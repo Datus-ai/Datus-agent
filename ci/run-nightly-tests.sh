@@ -910,7 +910,7 @@ cleanup_hana_nightly_environment() {
       return 1
     fi
   fi
-  rm -f -- "$state_root/docker-compose.yml" "$state_root/scripts/prepare_express.py" "$state_root/scripts/wait_for_hana.py"
+  rm -f -- "$state_root/libodbcHDB.so" "$state_root/docker-compose.yml" "$state_root/scripts/prepare_express.py" "$state_root/scripts/wait_for_hana.py"
   if [ -d "$state_root/scripts" ] && ! rmdir "$state_root/scripts"; then
     log "HANA private state contains unexpected files; preserving it for inspection: $state_root"
     test_exit_code=1
@@ -1890,7 +1890,17 @@ wait_for_compose_client_readiness() {
       wait_for_tcp_readiness "Spark Thrift" "${SPARK_HOST:-localhost}" "${SPARK_PORT:-10000}" 300
       ;;
     "HANA Agent Tests")
-      uv run --no-sync python "$(hana_nightly_state_root)/scripts/wait_for_hana.py"
+      local hana_state
+      hana_state="$(hana_nightly_state_root)" || return 1
+      uv run --no-sync python "$hana_state/scripts/wait_for_hana.py" || return 1
+      # The reference query uses datus-hana/hdbcli. The native metric query
+      # needs the SAP ODBC library in the pytest process on the Docker host.
+      if [ -z "${DOSI_HANA_ODBC_DRIVER:-}" ]; then
+        compose_cmd "$(compose_project_name "$group_name")" "$HANA_COMPOSE" exec -T --user hxeadm hana \
+          cat /usr/sap/HXE/HDB90/exe/libodbcHDB.so > "$hana_state/libodbcHDB.so" || return 1
+        test -s "$hana_state/libodbcHDB.so" || return 1
+        export HANA_TEST_ODBC_DRIVER="$hana_state/libodbcHDB.so"
+      fi
       ;;
   esac
 }
@@ -1991,6 +2001,7 @@ run_compose_suite() {
   fi
 
   if [ "$group_name" = "HANA Agent Tests" ]; then
+    local HANA_TEST_ODBC_DRIVER=""
     if ! prepare_hana_nightly_environment; then
       log "HANA Docker prerequisites or bootstrap preparation failed"
       test_exit_code=1

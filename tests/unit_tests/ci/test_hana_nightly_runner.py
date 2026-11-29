@@ -90,7 +90,7 @@ def _harness(command=None):
             'run_with_agent_home() { shift 2; "$@"; }',
             'sudo() { printf "sudo:%s\\n" "$*" >> "$LOG_FILE"; shift; if [[ "$1" == --preserve-env=* ]]; then shift; fi; "$@"; }',
             'uv() { shift; if [ "$1" = --no-sync ]; then shift; fi; if [ "$1" = pytest ]; then shift; "$PYTHON" "$OBSERVER" "$@"; else shift; "$PYTHON" "$@"; fi; }',
-            'compose_cmd() { printf "compose:%s:%s\\n" "$1" "$3" >> "$LOG_FILE"; if [ "$3" = down ] && [ "${FAIL_AT:-}" = cleanup ]; then return 6; fi; return 0; }',
+            'compose_cmd() { printf "compose:%s:%s\\n" "$1" "$3" >> "$LOG_FILE"; if [ "$3" = exec ]; then printf driver; fi; if [ "$3" = down ] && [ "${FAIL_AT:-}" = cleanup ]; then return 6; fi; return 0; }',
             'compose_up() { printf "up:%s\\n" "$2" >> "$LOG_FILE"; if [ "${FAIL_AT:-}" = up ]; then test_exit_code=5; return 5; fi; }',
             'compose_down() { compose_cmd "$2" "$1" down || true; }',
             'run_logged() { shift; "$@"; last_command_exit_code=$?; if [ "$last_command_exit_code" -ne 0 ]; then test_exit_code=$last_command_exit_code; fi; }',
