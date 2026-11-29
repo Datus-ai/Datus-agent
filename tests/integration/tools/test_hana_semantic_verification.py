@@ -43,6 +43,8 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
     if not os.environ.get("HANA_HOST") or not os.environ.get("HANA_USER") or not os.environ.get("HANA_PASSWORD"):
         pytest.skip("HANA_HOST, HANA_USER and HANA_PASSWORD are required")
     testing = pytest.importorskip("datus_hana.testing")
+    if driver := os.environ.get("HANA_TEST_ODBC_DRIVER"):
+        monkeypatch.setenv("DOSI_HANA_ODBC_DRIVER", driver)
     datasource = testing.config_from_env().model_dump(by_alias=True)
     datasource.update(type="hana", default=True)
     config = AgentConfig(
