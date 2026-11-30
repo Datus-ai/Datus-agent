@@ -370,3 +370,96 @@ async def test_report_missing_app_jsx_reports_not_found(tmp_path: Path):
     )
     assert result.success is False
     assert result.errorCode == "REPORT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_online_detail_keeps_all_code_and_analysis_above_old_bundle_limits(tmp_path: Path):
+    """Large saved results cannot crowd the entry point or source metadata out."""
+    report = _write_report(tmp_path)
+    payload = {
+        "executed_at": "2026-11-30",
+        "row_count": 1,
+        "columns": [{"name": "value", "type": "string"}],
+        "rows": [{"value": "x" * (5 * 1024 * 1024)}],
+        "datasource_id": "source1",
+    }
+    for i in range(6):
+        (report / "queries" / f"large_{i}.json").write_text(json.dumps(payload))
+    for i in range(210):
+        (report / "render" / f"part_{i}.jsx").write_text("export default () => null")
+    (report / "analysis").mkdir()
+    (report / "analysis" / "suggested_questions.json").write_text('[{"question":"Why?"}]')
+    result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    assert result.success
+    files = {file.path: file.content for file in result.data.files}
+    assert "render/app.jsx" in files
+    assert "render/part_209.jsx" in files
+    assert json.loads(files["analysis/suggested_questions.json"])[0]["question"] == "Why?"
+    metadata = json.loads(files["queries/large_5.json"])
+    assert metadata["row_count"] == 1
+    assert metadata["datasource_id"] == "source1"
+    assert "rows" not in metadata
+    assert sum(len(content) for content in files.values()) < 100_000
+
+
+@pytest.mark.asyncio
+async def test_report_queries_use_saved_rows_and_full_publish_keeps_them(tmp_path: Path):
+    report = _write_report(
+        tmp_path,
+        queries={
+            "q.sql": "SELECT value",
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds1",
+                    "row_count": 1,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [{"value": 42}],
+                }
+            ),
+        },
+    )
+    service = ReportService()
+    detail = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    metadata = next(file for file in detail.data.files if file.path == "queries/q.json")
+    assert "rows" not in json.loads(metadata.content)
+    result = await service.run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q")
+    assert result.success
+    assert result.data["rows"] == [{"value": 42}]
+    assert result.data["sql"] == "SELECT value"
+    full = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001", include_query_results=True)
+    saved = next(file for file in full.data.files if file.path == "queries/q.json")
+    assert json.loads(saved.content)["rows"] == result.data["rows"]
+    (report / "queries" / "q.json").write_text(
+        json.dumps(
+            {
+                "executed_at": "2026-11-30",
+                "datasource_id": "ds1",
+                "row_count": 0,
+                "columns": [{"name": "value", "type": "integer"}],
+                "rows": [],
+            }
+        )
+    )
+    fresh = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    assert (
+        json.loads(next(file for file in fresh.data.files if file.path == "queries/q.json").content)["row_count"] == 0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_slug", ["../outside", "q.json", "", "/etc/passwd"])
+async def test_query_rejects_path_inputs(tmp_path: Path, query_slug: str):
+    _write_report(tmp_path)
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug=query_slug)
+    assert not result.success
+
+
+@pytest.mark.asyncio
+async def test_query_cannot_read_a_symlink_outside_the_report(tmp_path: Path):
+    report = _write_report(tmp_path)
+    outside = tmp_path / "secret.json"
+    outside.write_text('{"secret":"must not be read"}')
+    (report / "queries" / "escape.json").symlink_to(outside)
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="escape")
+    assert not result.success

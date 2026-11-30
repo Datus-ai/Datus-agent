@@ -60,3 +60,10 @@ class ReportDetail(BaseModel):
             "the parsed structured form is on ``manifest`` above. Sorted by path."
         ),
     )
+
+
+class ReportQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    report_slug: str = Field(..., pattern=r"^[a-z0-9_]{1,80}$")
+    query_slug: str = Field(..., pattern=r"^[a-z0-9_]{1,64}$")
