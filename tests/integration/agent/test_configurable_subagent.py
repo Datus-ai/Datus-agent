@@ -169,7 +169,9 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
             "Use this supplied schema as the complete input: schools(CDSCode TEXT PRIMARY KEY, School TEXT). "
             "Draft a School ontology concept identified by CDSCode and map its name to School, "
             "keeping the semantic model and mapping consistent. No live discovery is requested. "
-            "Return the proposal without writing or publishing assets.",
+            "Request a single draft. Return the owner's first successful proposal as delivered, "
+            "including its short JSON summary. Wait for my feedback before asking for revisions. "
+            "Do not write or publish assets.",
         )
         calls = _task_calls(actions)
         assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
@@ -177,7 +179,9 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
         output = calls[0].output.get("raw_output", calls[0].output)
         session_id = output["result"]["session_id"]
         actions = await _run_chat(
-            node, "Revise that same proposal: name the School concept Academy and keep the other decisions."
+            node,
+            "Request one revision of that same proposal: name the School concept Academy and keep the other decisions. "
+            "Return the owner's revised JSON summary as delivered.",
         )
         calls = _task_calls(actions)
         assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
