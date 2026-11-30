@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 
 import pytest
@@ -66,7 +67,8 @@ class TestInitKimiConnectivity:
             success, error_msg = init._test_llm_connectivity()
 
             assert success is False, "kimi-k3 should fail without required sampling overrides"
-            assert "temperature" in error_msg.lower() or "top_p" in error_msg.lower(), (
+            assert "400" in error_msg, f"Expected a bad-request response from Kimi, got: {error_msg}"
+            assert re.search(r"\b(?:temperature|top_p)\b", error_msg, re.IGNORECASE), (
                 f"Error should mention a required sampling override, got: {error_msg}"
             )
             logger.info(f"kimi-k3 correctly rejected default params: {error_msg}")

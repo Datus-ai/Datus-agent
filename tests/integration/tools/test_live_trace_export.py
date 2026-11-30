@@ -1,5 +1,6 @@
 """Require receiver acknowledgement for a unique span sent by the Datus OTLP adapter."""
 
+import json
 import os
 import socket
 import subprocess
@@ -8,6 +9,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -43,7 +45,8 @@ def export_and_check(backend):
     if backend == "otlp":
         adapter["endpoint"] = os.environ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]
     elif backend == "datadog":
-        assert os.getenv("DD_OTLP_TRACES_ENDPOINT") or os.getenv("DATADOG_OTLP_TRACES_ENDPOINT"), (
+        endpoint = urlsplit(os.getenv("DD_OTLP_TRACES_ENDPOINT") or os.getenv("DATADOG_OTLP_TRACES_ENDPOINT", ""))
+        assert endpoint.scheme in {"http", "https"} and endpoint.hostname, (
             "Set DD_OTLP_TRACES_ENDPOINT to the dedicated Datadog Agent's OTLP HTTP trace receiver"
         )
 
@@ -86,7 +89,7 @@ def export_and_check(backend):
             trace_id = f"{context.trace_id:032x}"
             span_id = f"{context.span_id:016x}"
         manager.flush()
-        assert acknowledgements == [0], f"{backend} did not accept the span {trace_id}/{span_id}"
+        return {"trace_id": trace_id, "span_id": span_id, "rejected_spans": acknowledgements}
     finally:
         manager.shutdown()
 
@@ -158,14 +161,17 @@ def test_receiver_accepts_span(backend, tmp_path):
             env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = traces_url
             if not endpoint:
                 env.pop("OTEL_EXPORTER_OTLP_TRACES_HEADERS", None)
+        receipt = tmp_path / "receipt.json"
         subprocess.run(
-            [sys.executable, "-m", "tests.integration.tools.test_live_trace_export", backend],
+            [sys.executable, "-m", "tests.integration.tools.test_live_trace_export", backend, str(receipt)],
             cwd=tmp_path,
             env=env,
             timeout=75,
             check=True,
         )
+        ack = json.loads(receipt.read_text())
+        assert ack["rejected_spans"] == [0], f"{backend} failed to acknowledge {ack}"
 
 
 if __name__ == "__main__":
-    export_and_check(sys.argv[1])
+    Path(sys.argv[2]).write_text(json.dumps(export_and_check(sys.argv[1])))

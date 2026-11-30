@@ -150,7 +150,12 @@ def test_only_deepseek_has_blocking_live_generation():
             )
         else:
             assert live == {"mode": "not-tested", "nodeids": []}
-        assert config["deterministic"].get("nodeids") or config["deterministic"].get("inherits_from")
+        coverage = config["deterministic"]
+        parent = coverage.get("inherits_from")
+        inherited = providers[parent]["deterministic"]["nodeids"] if parent else []
+        cases = [*inherited, *coverage.get("nodeids", [])]
+        assert len(cases) >= 1, name
+        assert all((ROOT / case.split("::")[0]).is_file() for case in cases), cases
 
 
 def test_nightly_credential_sources_and_runner_model_pinning(tmp_path, monkeypatch):

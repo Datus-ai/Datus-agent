@@ -13,7 +13,7 @@ def test_search_and_fetch_published_document(tmp_path):
     config = AgentConfig(nodes={}, home=str(tmp_path), project_root=str(tmp_path), skip_init_dirs=True)
     web = WebTool(config)
     search = web.web_search(["SQLite SQL SELECT syntax"], include_domains=["sqlite.org"])
-    assert search.success, search.error
+    assert search.success == 1, search.error
     candidates = [
         row
         for row in search.result["results"]
@@ -21,5 +21,5 @@ def test_search_and_fetch_published_document(tmp_path):
     ]
     assert candidates, "Tavily returned no SQLite documentation"
     page = web.web_fetch(candidates[0]["url"])
-    assert page.success, page.error
+    assert page.success == 1, page.error
     assert page.result["title"] and "select" in page.result["content"].lower()

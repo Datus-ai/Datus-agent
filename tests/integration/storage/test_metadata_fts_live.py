@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import yaml
@@ -75,9 +76,11 @@ def bootstrap(config, strategy):
 
 
 def search(config, query):
-    result = invoke(config, "tests.integration.storage.test_metadata_fts_live", str(config), query)
-    assert result.returncode == 0, result.stdout
-    return json.loads(next(line[7:] for line in result.stdout.splitlines() if line.startswith("RESULT ")))
+    with TemporaryDirectory(dir=config.parent) as directory:
+        output = Path(directory) / "search.json"
+        result = invoke(config, "tests.integration.storage.test_metadata_fts_live", str(config), query, str(output))
+        assert result.returncode == 0, result.stdout
+        return json.loads(output.read_text())
 
 
 def build(config):
@@ -154,6 +157,6 @@ if __name__ == "__main__":
     config = load_agent_config(config=sys.argv[1], datasource="sales")
     tool = DBFuncTool(agent_config=config)
     try:
-        print("RESULT " + tool.search_table(sys.argv[2]).model_dump_json())
+        Path(sys.argv[3]).write_text(tool.search_table(sys.argv[2]).model_dump_json())
     finally:
         tool.close()

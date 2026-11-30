@@ -79,7 +79,7 @@ async def test_sql_node_returns_an_executable_query(live_product):
         )
     )
     actions = [a async for a in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(a.action_type == "execute_sql" and a.status == "success" for a in actions)
     assert node.result.sql, node.result.response
     with sqlite3.connect(Path(live_product.project_root).parent / "sales.sqlite") as db:
@@ -98,17 +98,20 @@ async def test_compare_explains_incorrect_aggregate(live_product):
         sql_task=SqlTask(
             datasource="sales",
             database_type="sqlite",
-            task="Return the sum of order amounts for East customers. Run and compare both queries; report the totals.",
+            task=(
+                "Return the sum of order amounts for East customers. Run both queries, report the totals, "
+                "and name the required region in your suggested fix."
+            ),
         ),
         sql_context=SQLContext(sql_query="SELECT SUM(amount) FROM orders"),
         expectation="SELECT SUM(o.amount) FROM orders o JOIN customers c ON o.customer_id=c.id WHERE c.region='East'",
     )
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(action.action_type == "execute_sql" and action.status == "success" for action in actions)
     assert re.search(r"\b350\b", node.result.explanation), node.result
     assert re.search(r"\b150\b", node.result.explanation), node.result
-    assert "region" in node.result.suggest.lower() or "east" in node.result.suggest.lower(), node.result
+    assert re.search(r"\beast\b", node.result.suggest, re.IGNORECASE), node.result
 
 
 @pytest.mark.asyncio
@@ -123,7 +126,7 @@ async def test_explore_profiles_order_data(live_product):
         scoped_tables=["orders"],
     )
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(action.action_type == "execute_sql" and action.status == "success" for action in actions)
     assert re.search(r"\b200\b", node.result.response), node.result.response
 
@@ -145,7 +148,7 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
         ),
     )
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(action.action_type == "validate_skill" and action.status == "success" for action in actions)
     assert (live_product.path_manager.project_skills_dir / "order-check" / "SKILL.md").is_file()
     loaded, message, content = SkillManager(agent_config=live_product).load_skill("order-check", "chat")
@@ -179,7 +182,7 @@ async def test_job_transfers_rows_between_datasources(live_product, tmp_path):
         )
     )
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(action.action_type == "transfer_query_result" and action.status == "success" for action in actions)
     with sqlite3.connect(target) as db:
         assert db.execute("SELECT region, total FROM regional_shipments ORDER BY region").fetchall() == [
@@ -204,7 +207,7 @@ async def test_feedback_archives_confirmed_caller_memory(live_product):
         )
     )
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-    assert node.result.success, node.result.error
+    assert node.result.success is True, node.result.error
     assert any(action.action_type == "add_memory" and action.status == "success" for action in actions)
     memory = Path(live_product.project_root) / ".datus" / "memory" / "chat" / "MEMORY.md"
     assert "ORCHID-445" in memory.read_text(encoding="utf-8")

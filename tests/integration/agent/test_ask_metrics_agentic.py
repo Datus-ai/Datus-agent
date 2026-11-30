@@ -120,7 +120,7 @@ class TestAskMetricsAgentic:
             a.action_type for a in actions if a.role == ActionRole.TOOL and a.status == ActionStatus.SUCCESS
         }
         assert {"list_metrics", "query_metrics"} <= successful_tools, successful_tools
-        assert node.result.success, node.result.error
+        assert node.result.success is True, node.result.error
 
         source = ask_metrics_agent_config.current_db_config().uri.removeprefix("sqlite:///")
         with sqlite3.connect(source) as db:

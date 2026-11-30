@@ -10,6 +10,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
+import backoff
 import httpx
 import pytest
 
@@ -91,7 +92,7 @@ async def test_slack_sql_round_trip(sales, route):
 
     user = AsyncWebClient(token=user_token)
     async with connected(SlackAdapter, "slack", options, config) as adapter:
-        assert adapter._listen_task is not None, "The nightly Slack bot could not authenticate"
+        assert isinstance(adapter._listen_task, asyncio.Task), "The nightly Slack bot could not authenticate"
         await asyncio.wait_for(asyncio.shield(adapter._listen_task), timeout=45)
         bot_user = adapter._bot_user_id
         assert bot_user, "The Slack token did not resolve to a bot identity"
@@ -104,19 +105,23 @@ async def test_slack_sql_round_trip(sales, route):
             channel_id = credential("DATUS_E2E_SLACK_GROUP_ID")
             text = f"<@{bot_user}> {QUESTION}"
         sent = await user.chat_postMessage(channel=channel_id, text=text)
+
+        @backoff.on_predicate(backoff.constant, interval=6, jitter=None)
+        async def matching_reply():
+            if route == "direct":
+                history = await user.conversations_history(channel=channel_id, oldest=sent["ts"], limit=15)
+            else:
+                history = await user.conversations_replies(channel=channel_id, ts=sent["ts"], limit=15)
+            for message in history["messages"]:
+                if message.get("user") == bot_user and expected.search(message.get("text", "").replace(",", "")):
+                    return message
+            return None
+
         try:
             async with asyncio.timeout(230):
-                while True:
-                    if route == "direct":
-                        history = await user.conversations_history(channel=channel_id, oldest=sent["ts"], limit=15)
-                    else:
-                        history = await user.conversations_replies(channel=channel_id, ts=sent["ts"], limit=15)
-                    for message in history["messages"]:
-                        if message.get("user") == bot_user and expected.search(
-                            message.get("text", "").replace(",", "")
-                        ):
-                            return
-                    await asyncio.sleep(6)
+                reply = await matching_reply()
+            assert reply["ts"] != sent["ts"]
+            assert reply["user"] == bot_user
         finally:
             # Delete only the user message created by this run.
             await user.chat_delete(channel=channel_id, ts=sent["ts"])
@@ -166,29 +171,35 @@ async def test_feishu_sql_round_trip(sales, route):
                 "content": json.dumps({"text": text}),
             },
         )
+
+        @backoff.on_predicate(backoff.constant, interval=3, jitter=None)
+        async def matching_reply():
+            messages = await feishu_api(
+                user,
+                "GET",
+                "im/v1/messages",
+                params={
+                    "container_id_type": "chat",
+                    "container_id": sent["chat_id"],
+                    "start_time": int(sent["create_time"]) // 1000,
+                    "sort_type": "ByCreateTimeDesc",
+                    "page_size": 20,
+                },
+            )
+            for message in messages["items"]:
+                if route == "group" and message.get("parent_id") != sent["message_id"]:
+                    continue
+                sender = message["sender"]
+                if sender["sender_type"] == "app" and sender["id"] == options["app_id"]:
+                    if expected.search(message["body"]["content"].replace(",", "")):
+                        return message
+            return None
+
         try:
             async with asyncio.timeout(230):
-                while True:
-                    messages = await feishu_api(
-                        user,
-                        "GET",
-                        "im/v1/messages",
-                        params={
-                            "container_id_type": "chat",
-                            "container_id": sent["chat_id"],
-                            "start_time": int(sent["create_time"]) // 1000,
-                            "sort_type": "ByCreateTimeDesc",
-                            "page_size": 20,
-                        },
-                    )
-                    for message in messages["items"]:
-                        if route == "group" and message.get("parent_id") != sent["message_id"]:
-                            continue
-                        sender = message["sender"]
-                        if sender["sender_type"] == "app" and sender["id"] == options["app_id"]:
-                            if expected.search(message["body"]["content"].replace(",", "")):
-                                return
-                    await asyncio.sleep(3)
+                reply = await matching_reply()
+            assert reply["message_id"] != sent["message_id"]
+            assert reply["sender"]["id"] == options["app_id"]
         finally:
             await feishu_api(user, "DELETE", f"im/v1/messages/{sent['message_id']}")
 

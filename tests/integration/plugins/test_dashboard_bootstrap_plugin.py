@@ -136,7 +136,7 @@ def _seed_dashboard(superset_url: str) -> tuple[int, str]:
         _ensure_seed_dashboard(adapter, item)
         dashboard_id = int(adapter.parse_dashboard_id(item["dashboard_url"]))
         dashboard = adapter.get_dashboard_info(dashboard_id)
-        assert dashboard is not None
+        assert int(dashboard.id) == dashboard_id
         return dashboard_id, dashboard.name
     finally:
         adapter.close()
@@ -329,7 +329,7 @@ def revenue_dashboard():
             db_name, f"postgresql+psycopg2://superset:superset@{host}:{port}/superset_examples"
         )
         db_id = db.get("id") or _find_superset_database_id(adapter, db_name)
-        assert db_id is not None
+        assert int(db_id) > 0
         cleanup.callback(adapter._request_json, "DELETE", f"database/{db_id}")
         dataset = adapter.create_dataset(
             DatasetSpec(name="datus_nightly_bi_sales", database_id=db_id, db_schema="public")
