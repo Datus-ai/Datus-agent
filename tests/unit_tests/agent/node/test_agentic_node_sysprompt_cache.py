@@ -376,7 +376,7 @@ class _DialectSnapshotNode(_SnapshotNode):
 @pytest.fixture
 def snapshot_skills(tmp_path):
     skills_dir = tmp_path / "snapshot_skills"
-    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql"):
+    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql", "db-mssql-sql"):
         skill_dir = skills_dir / name
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(
@@ -883,6 +883,48 @@ class TestDatasourceReminder:
         assert "Current datasource: warehouse_ora" in switched
         assert "database: sales_ora, compatibility mode: ORA" in switched
         assert "TD" not in switched
+
+    def test_explicit_datasource_uses_its_installed_skill(self, session_manager, snapshot_skills, snapshot_db_tools):
+        from unittest.mock import Mock, patch
+
+        from datus.agent.node.node_factory import create_node_input
+        from datus.tools.db_tools.db_manager import DBManager
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel, PermissionRule
+        from datus.tools.permission.permission_manager import PermissionManager
+
+        services = SimpleNamespace(
+            datasources={"local": SimpleNamespace(type="sqlite"), "sales": SimpleNamespace(type="mssql")}
+        )
+        cfg = _agent_config(current_datasource="local", services=services)
+        cfg.current_db_configs = lambda: services.datasources
+        local = snapshot_db_tools["sqlite_a"]
+        manager = Mock(spec=DBManager)
+        sources = {"local": local.connector, "sales": SimpleNamespace(database_name="AdventureWorks2022")}
+        manager.get_conn.side_effect = lambda name, database, **_: sources[name]
+        with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+            routed = DBFuncTool(manager, agent_config=cfg, default_datasource="local")
+        node = _DialectSnapshotNode(session_manager, cfg, snapshot_skills, db_func_tool=routed)
+        turn = create_node_input("Show sales", node, datasource="sales")
+        reminder = node._build_datasource_reminder(turn)
+        assert "Current datasource: sales (dialect: mssql, database: AdventureWorks2022)" in reminder
+        assert "Pass datasource='sales' to database tools" in reminder
+        assert "Load db-mssql-sql" in reminder
+        assert "Instructions for db-sqlite-sql" in node._get_session_system_prompt("1.2")
+
+        node.node_config["skills"] = "db-sqlite-*"
+        assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
+        node.node_config.pop("skills")
+        snapshot_skills.permission_manager = PermissionManager(
+            PermissionConfig(
+                rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.DENY)]
+            )
+        )
+        restricted = node._build_datasource_reminder(turn)
+        assert "Current datasource: sales (dialect: mssql" in restricted
+        assert "Load db-mssql-sql" not in restricted
+
+        node.db_func_tool = local
+        assert "Current datasource: local (dialect: sqlite" in node._build_datasource_reminder(turn)
 
     def test_enhanced_message_carries_reminder_in_envelope(self, session_manager):
         """The reminder rides inside the existing <system_reminder> envelope."""

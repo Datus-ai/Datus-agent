@@ -623,6 +623,11 @@ class DBFuncTool(BulkQueryTools):
         """Get the primary/default connector (for backward compatibility)."""
         return self._primary_connector
 
+    @property
+    def routable_datasources(self) -> tuple[str, ...]:
+        """Named overrides this tool can route within its configured scope."""
+        return tuple(self._datasources)
+
     @connection_scope
     def get_sql_generation_context(self, datasource: Optional[str] = None, database: str = "") -> Dict[str, Any]:
         """Resolve non-secret SQL hints from the same connector used by DB tools."""
