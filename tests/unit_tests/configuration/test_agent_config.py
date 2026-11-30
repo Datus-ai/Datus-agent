@@ -674,6 +674,26 @@ class TestLoadModelConfig:
         assert cfg.model == "gpt-4"
         assert cfg.max_retry == 3
         assert cfg.retry_interval == 2.0
+        assert cfg.reasoning_effort is None
+
+    @pytest.mark.parametrize("raw, expected", [(" XHIGH ", "xhigh"), ("none", "none"), ("max", "max"), (" ", None)])
+    def test_reasoning_effort(self, raw, expected):
+        cfg = load_model_config({"type": "openai", "model": "test", "reasoning_effort": raw})
+        assert cfg.reasoning_effort == expected
+
+    def test_yaml_reasoning_effort_off(self):
+        import yaml
+
+        cfg = load_model_config(yaml.safe_load("type: openai\nmodel: test\nreasoning_effort: off"))
+        assert cfg.reasoning_effort == "off"
+
+    @pytest.mark.parametrize("raw", [True, ["high"], 3], ids=["bool", "list", "int"])
+    def test_invalid_reasoning_effort(self, raw):
+        with patch("datus.configuration.agent_config.logger.warning") as warning:
+            cfg = load_model_config({"type": "openai", "model": "test", "reasoning_effort": raw})
+        assert cfg.reasoning_effort is None
+        warning.assert_called_once()
+        assert "reasoning_effort" in warning.call_args.args[0]
 
     def test_custom_retry_settings(self):
         data = {
@@ -2285,9 +2305,26 @@ class TestProviderConfigurationDispatch:
             cfg.set_active_reasoning_effort("nuclear")
 
     def test_set_active_reasoning_effort_none_clears_override(self, tmp_path):
-        cfg = self._make(tmp_path, target_reasoning_effort="high")
+        cfg = self._make(
+            tmp_path,
+            models={
+                "legacy": {
+                    "type": "openai",
+                    "model": "legacy-model",
+                    "reasoning_effort": "high",
+                    "enable_thinking": True,
+                }
+            },
+        )
+        cfg.set_active_reasoning_effort("off", persist=False)
+        active = cfg.active_model()
+        assert (active.reasoning_effort, active.enable_thinking) == ("off", False)
+        named = cfg.model_config("legacy")
+        assert (named.reasoning_effort, named.enable_thinking) == ("high", True)
         cfg.set_active_reasoning_effort(None, persist=False)
         assert cfg._target_reasoning_effort is None
+        restored = cfg.active_model()
+        assert (restored.reasoning_effort, restored.enable_thinking) == ("high", True)
 
     def test_model_overrides_reasoning_effort_picked_up(self, tmp_path):
         """``providers.yml`` ``model_overrides.<model>.reasoning_effort`` flows

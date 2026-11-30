@@ -19,6 +19,7 @@ from agents import ModelSettings, Runner, SQLiteSession, Tool, WebSearchTool
 from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
 from agents.run import RunConfig
+from openai.types.shared import Reasoning
 
 from datus.auth.oauth_config import CODEX_API_BASE_URL
 from datus.auth.oauth_manager import OAuthManager
@@ -303,6 +304,16 @@ class CodexModel(LLMBaseModel):
         except Exception:  # noqa: BLE001
             return None
 
+    def _resolve_reasoning(self) -> Optional[Reasoning]:
+        effort = self.model_config.reasoning_effort
+        if isinstance(effort, str):
+            effort = effort.strip().lower()
+            if effort == "off":
+                return None
+            if effort:
+                return Reasoning(effort=effort)
+        return Reasoning(effort="medium") if self.model_config.enable_thinking else None
+
     def _codex_model_settings(self, agent_name: Optional[str], session: Any) -> ModelSettings:
         """Build Codex ``ModelSettings`` that mirror the official client so the
         backend honours our ``prompt_cache_key`` (→ high prompt-cache hit rate).
@@ -328,6 +339,7 @@ class CodexModel(LLMBaseModel):
             extra_headers["chatgpt-account-id"] = account_id
 
         return ModelSettings(
+            reasoning=self._resolve_reasoning(),
             store=False,
             include_usage=True,
             # Mirror the OpenAI Responses path: when the hosted web_search tool
@@ -383,6 +395,8 @@ class CodexModel(LLMBaseModel):
 
     def _generate_direct_response(self, create_kwargs, *, json_output=False, retry_of=None):
         create_kwargs = self.check_request(create_kwargs, "max_output_tokens")
+        if "reasoning" not in create_kwargs and (reasoning := self._resolve_reasoning()) is not None:
+            create_kwargs["reasoning"] = reasoning.model_dump(exclude_none=True)
         client = self._get_client()
         with native_model_call(
             model=self.model_name,
