@@ -46,9 +46,11 @@ AGENT_TEST_CONFIG_BACKUP="${AGENT_TEST_CONFIG_BACKUP:-${TMPDIR:-/tmp}/datus-agen
 export LOG_FILE NIGHTLY_MANIFEST_FILE NIGHTLY_FAILURE_CLASSIFICATION_FILE PROVIDER_COVERAGE_MANIFEST_FILE NIGHTLY_TRACE_REFERENCES_FILE NIGHTLY_TRACE_SUMMARY_FILE NIGHTLY_PROCESS_DIAGNOSTICS_FILE NIGHTLY_HOME NIGHTLY_PROJECT_ROOT UNIT_TEST_HOME NIGHTLY_PYTEST_BASETEMP NIGHTLY_STARTED_AT EXTERNAL_REPOS_ROOT UV_CACHE_DIR
 
 NIGHTLY_PYTEST_ROOTS=(tests/integration tests/regression)
-# This cloud acceptance has no credentialed nightly group yet. Ignore it before
-# import so strict collection does not require its explicitly opt-in credentials.
-NIGHTLY_OPTIONAL_CLOUD_IGNORES=(--ignore tests/integration/adapters/test_snowflake_secrets.py)
+# Broad groups lack these cloud credentials. Databricks has a separate weekly step.
+NIGHTLY_OPTIONAL_CLOUD_IGNORES=(
+  --ignore tests/integration/adapters/test_snowflake_secrets.py
+  --ignore tests/integration/adapters/test_databricks.py
+)
 
 prepare_nightly_case_scope() {
   local deselected_nodeids

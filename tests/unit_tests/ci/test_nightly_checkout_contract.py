@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -537,13 +538,11 @@ def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_pat
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     command = next(line for line in script.splitlines() if line.startswith("run_") and f'"{group}"' in line)
     assert '"${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}"' in command
-    declaration = next(line for line in script.splitlines() if line.startswith("NIGHTLY_OPTIONAL_CLOUD_IGNORES=("))
+    declaration = re.search(r"^NIGHTLY_OPTIONAL_CLOUD_IGNORES=\([^)]*\)", script, re.MULTILINE)[0]
     cloud_dir = tmp_path / "tests/integration/adapters"
     cloud_dir.mkdir(parents=True)
-    (cloud_dir / "test_snowflake_secrets.py").write_text(
-        "from tests.nightly_requirements import require_opt_in_env\n"
-        "require_opt_in_env('ADAPTERS_SNOWFLAKE_SECRETS', 'README.md')\n"
-    )
+    for module in ("test_snowflake_secrets.py", "test_databricks.py"):
+        shutil.copyfile(REPO_ROOT / "tests/integration/adapters" / module, cloud_dir / module)
     (tmp_path / "tests/integration/test_ready.py").write_text("def test_ready():\n    assert True\n")
     result = subprocess.run(
         [
