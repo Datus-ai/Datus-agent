@@ -390,7 +390,7 @@ async def test_online_detail_keeps_all_code_and_analysis_above_old_bundle_limits
     (report / "analysis").mkdir()
     (report / "analysis" / "suggested_questions.json").write_text('[{"question":"Why?"}]')
     result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")
-    assert result.success
+    assert result.success is True
     files = {file.path: file.content for file in result.data.files}
     assert "render/app.jsx" in files
     assert "render/part_209.jsx" in files
@@ -424,7 +424,7 @@ async def test_report_queries_use_saved_rows_and_full_publish_keeps_them(tmp_pat
     metadata = next(file for file in detail.data.files if file.path == "queries/q.json")
     assert "rows" not in json.loads(metadata.content)
     result = await service.run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q")
-    assert result.success
+    assert result.success is True
     assert result.data["rows"] == [{"value": 42}]
     assert result.data["sql"] == "SELECT value"
     full = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001", include_query_results=True)

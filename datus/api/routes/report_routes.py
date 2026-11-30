@@ -1,7 +1,7 @@
 """API route for the visual-report artifact.
 
 ``GET /api/v1/report/detail`` — returns the render/ tree (app.jsx + sibling
-modules) plus the full set of queries/*.sql and queries/*.json files for
+modules) plus SQL and query metadata (without result rows) for
 a report produced by the ``gen_visual_report`` subagent.
 
 Publish and the companion ``ask_report`` subagent are not part of the
@@ -34,8 +34,8 @@ def _project_files_root(svc: ServiceDep) -> Path:
     response_model=Result[ReportDetail],
     summary="Get Report Artifact Detail",
     description=(
-        "Return the render/ tree (app.jsx + sibling modules) plus the full set of "
-        "queries/*.sql and queries/*.json files for a report produced by the "
+        "Return the complete render tree, analysis, SQL and query metadata. "
+        "Saved result rows are read through POST /report/query for a report produced by the "
         "gen_visual_report subagent."
     ),
 )
