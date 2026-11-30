@@ -59,10 +59,9 @@ def export_and_check(backend):
     name = f"datus.nightly.export.{run}"
     acknowledgements = []
 
-    def observe(response, **_kwargs):
-        # requests response hooks run after the real HTTP exchange. Match the actual
-        # serialized span so unrelated successful requests cannot satisfy this case.
-        batch = ExportTraceServiceRequest.FromString(response.request.body)
+    def observe(data, status_code, content, content_type):
+        # Match the serialized span so unrelated successful requests cannot satisfy this case.
+        batch = ExportTraceServiceRequest.FromString(data)
         for resource in batch.resource_spans:
             for scope in resource.scope_spans:
                 for sent in scope.spans:
@@ -70,19 +69,45 @@ def export_and_check(backend):
                         continue
                     if not any(a.key == "datus.nightly.run" and a.value.string_value == run for a in sent.attributes):
                         continue
-                    if response.status_code != 200:
+                    if status_code != 200:
                         continue
-                    if response.content and "json" in response.headers.get("Content-Type", ""):
-                        ack = Parse(response.text, ExportTraceServiceResponse())
+                    if content and "json" in content_type:
+                        ack = Parse(content.decode("utf-8"), ExportTraceServiceResponse())
                     else:
-                        ack = ExportTraceServiceResponse.FromString(response.content)
+                        ack = ExportTraceServiceResponse.FromString(content)
                     acknowledgements.append(ack.partial_success.rejected_spans)
 
     try:
-        # Observe the production exporter's HTTP session without replacing the
-        # exporter, the batch processor, the HTTP client, or the receiver.
         exporter = manager.adapters[0]._processor.span_exporter
-        exporter._session.hooks["response"].append(observe)
+        if hasattr(exporter, "_client"):
+            # The locked SDK uses its HTTP transport interface. Leave the real
+            # transport in place and inspect the bytes returned by the receiver.
+            transport = exporter._client._transport
+            send = transport.request
+
+            def observed_request(method, url, **kwargs):
+                response = send(method, url, **kwargs)
+                if response.status_code == 200:
+                    observe(
+                        kwargs["data"],
+                        response.status_code,
+                        response.content(),
+                        response.headers().get("content-type", ""),
+                    )
+                return response
+
+            transport.request = observed_request
+        else:
+            # Earlier supported SDKs export through a requests session.
+            def response_hook(response, **_kwargs):
+                observe(
+                    response.request.body,
+                    response.status_code,
+                    response.content,
+                    response.headers.get("Content-Type", ""),
+                )
+
+            exporter._session.hooks["response"].append(response_hook)
         with manager.span(name, {"datus.nightly.run": run}, run_id=run) as span:
             assert span is not None and span.is_recording()
             context = span.get_span_context()

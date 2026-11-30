@@ -290,14 +290,15 @@ class TestCompareStaticMethods:
         result = CompareAgenticNode._parse_comparison_output(None)
         assert result == {}
 
-    def test_parse_comparison_output_json_string(self, real_agent_config, mock_llm_create):
-        """_parse_comparison_output parses valid JSON string with output key."""
+    @pytest.mark.parametrize("fenced", [False, True])
+    def test_parse_comparison_output_json_string(self, fenced):
         from datus.agent.node.compare_agentic_node import CompareAgenticNode
 
-        # llm_result2json expects an "output" or "sql" key to succeed
-        json_str = json.dumps({"explanation": "Match", "suggest": "OK", "output": "done"})
-        result = CompareAgenticNode._parse_comparison_output(json_str)
-        assert result["explanation"] == "Match"
+        expected = {"explanation": "Unfiltered sales total 350 instead of 150.", "suggest": "Filter by East region."}
+        payload = json.dumps(expected)
+        if fenced:
+            payload = f"```json\n{payload}\n```"
+        assert CompareAgenticNode._parse_comparison_output(payload) == expected
 
     def test_prepare_prompt_components(self, real_agent_config, mock_llm_create):
         """_prepare_prompt_components returns system instruction, user prompt, and messages."""

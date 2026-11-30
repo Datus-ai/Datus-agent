@@ -390,7 +390,11 @@ def test_workflow_http_result_matches_source(tmp_path):
                         "workflow": "gen_sql_agentic",
                         "datasource": "sales",
                         "database_name": "sales",
-                        "task": "Return one row and one column total, summing order amounts for the East region. Verify the SQL and include it in your answer.",
+                        "task": (
+                            "Return the sum of East region order amounts as one row with one column. "
+                            "Use SUM(amount) AS total so the result column is named total. "
+                            "Verify the SQL and include it in your answer."
+                        ),
                         "mode": mode,
                         "task_id": uuid4().hex,
                     },
@@ -407,5 +411,7 @@ def test_workflow_http_result_matches_source(tmp_path):
                     result = response.json()
                     assert result["status"] == "completed", result
                     sql, rows = result["sql"], result["result"]
-                assert db.execute(sql).fetchall() == [(expected,)]
+                executed = db.execute(sql)
+                assert executed.fetchall() == [(expected,)]
+                assert executed.description[0][0] == "total"
                 assert rows == [{"total": str(expected)}], rows

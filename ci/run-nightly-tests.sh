@@ -579,7 +579,11 @@ compose_cmd() {
   local compose_file="$2"
   shift 2
 
-  docker_compose -p "$project_name" -f "$compose_file" "$@"
+  local -a files=(-f "$compose_file")
+  if [ "$compose_file" = "$AIRFLOW_COMPOSE" ]; then
+    files+=(-f "$REPO_ROOT/ci/nightly-airflow.compose.yml")
+  fi
+  docker_compose -p "$project_name" "${files[@]}" "$@"
 }
 
 compose_down() {

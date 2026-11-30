@@ -2,13 +2,15 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
+import json_repair
+
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.agent_config import AgentConfig
 from datus.prompts.prompt_manager import get_prompt_manager
 from datus.schemas.compare_node_models import CompareInput, CompareResult
 from datus.tools.func_tool import DBFuncTool
-from datus.utils.json_utils import llm_result2json
+from datus.utils.json_utils import strip_json_str
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -163,8 +165,8 @@ class CompareAgenticNode(AgenticNode):
             return {}
 
         if isinstance(raw_output, str):
-            result = llm_result2json(raw_output, expected_type=dict)
-            if result is None:
+            result = json_repair.loads(strip_json_str(raw_output))
+            if not isinstance(result, dict) or not (result.get("explanation") or result.get("suggest")):
                 snippet = (
                     (raw_output[:300] + "...") if isinstance(raw_output, str) and len(raw_output) > 300 else raw_output
                 )

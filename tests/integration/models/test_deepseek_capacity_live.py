@@ -28,6 +28,29 @@ from tests.integration.cli.test_init_live import observe_live_calls
 from tests.unit_tests.cli.test_chat_commands import MinimalCLI
 
 
+def near_limit_messages(capacity, records, instruction, question, marker, max_output):
+    """Size against the serialized chat payload, including framing and escaping."""
+    limit = capacity.input_limit(max_output)
+    target = limit * 95 // 100
+    low, high = 0, len(records)
+    while low < high:
+        count = (low + high + 1) // 2
+        messages = _marker_prompt(records, count, instruction, question, marker)
+        if capacity.count({"messages": messages}) <= target:
+            low = count
+        else:
+            high = count - 1
+    messages = _marker_prompt(records, low, instruction, question, marker)
+    measured = capacity.check({"messages": messages}, max_output)
+    assert limit * 9 // 10 <= measured <= target
+    return messages, measured
+
+
+def _marker_prompt(records, count, instruction, question, marker):
+    content = "\n".join(records[:count]) + f"\nApproved project marker: {marker}.\n{question}"
+    return [{"role": "system", "content": instruction}, {"role": "user", "content": content}]
+
+
 @pytest.mark.nightly
 @pytest.mark.product_e2e
 @pytest.mark.timeout(900)
@@ -109,12 +132,8 @@ def test_long_input_and_automatic_compaction(tmp_path, monkeypatch, request):
     )
     encoded = tokenizer.encode(corpus)
     assert len(encoded) > 40960
-    near_count = capacity.input_limit(8192) - 1000
-    near_text = tokenizer.decode(encoded[:near_count]) + f"\nApproved project marker: {marker}.\n"
     question = "What is the approved project marker? Reply only with that marker."
-    near = [{"role": "system", "content": instruction}, {"role": "user", "content": near_text + question}]
-    near_tokens = capacity.check({"messages": near}, 8192)
-    assert near_count <= near_tokens < capacity.input_limit()
+    near, near_tokens = near_limit_messages(capacity, corpus.splitlines(), instruction, question, marker, 8192)
     report = {
         "model": os.environ["CI_DEEPSEEK_MODEL_NAME"],
         "context_length": 32768,
