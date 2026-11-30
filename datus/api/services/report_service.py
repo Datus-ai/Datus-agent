@@ -24,14 +24,10 @@ from datus.api.models.report_models import ArtifactFile, ReportDetail
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.utils.artifact_files import iter_artifact_files
+from datus.utils.artifact_preview import read_preview_file, report_query_result
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
-
-# 25 MB total bundle ceiling — guards the wire response from a runaway
-# report that ships every probe SQL alongside its JSX.
-_MAX_BUNDLE_BYTES: int = 25 * 1024 * 1024
-_MAX_FILES: int = 200
 
 # Same shape as the SaaS-side ``visual_reports.slug`` column constraint.
 REPORT_SLUG_RE = re.compile(r"^[a-z0-9_]{1,80}$")
@@ -81,6 +77,7 @@ class ReportService:
         *,
         project_files_root: Path,
         report_slug: str,
+        include_query_results: bool = False,
     ) -> Result[ReportDetail]:
         """Load the on-disk artifact bundle for a report slug.
 
@@ -135,27 +132,18 @@ class ReportService:
             return Result(success=False, errorCode="REPORT_NOT_FOUND", errorMessage=str(exc))
 
         files: List[ArtifactFile] = []
-        total_bytes = 0
         app_jsx_seen = False
 
         for path in file_paths:
-            if len(files) >= _MAX_FILES:
-                logger.warning("Truncated artifact files at %d entries for %s", _MAX_FILES, report_slug)
-                break
             try:
-                content = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
-            except OSError as exc:
+                content = (
+                    (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
+                    if include_query_results
+                    else await asyncio.to_thread(read_preview_file, path, path.relative_to(report_dir).as_posix())
+                )
+            except (OSError, ValueError) as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, report_slug, exc)
                 return Result(success=False, errorCode="REPORT_NOT_FOUND", errorMessage=str(exc))
-            total_bytes += len(content.encode("utf-8"))
-            if total_bytes > _MAX_BUNDLE_BYTES:
-                logger.warning(
-                    "Report %s exceeded %d-byte bundle limit; truncating to %d files",
-                    report_slug,
-                    _MAX_BUNDLE_BYTES,
-                    len(files),
-                )
-                break
             rel = path.relative_to(report_dir).as_posix()
             files.append(ArtifactFile(path=rel, content=content))
             if rel == "render/app.jsx":
@@ -192,3 +180,30 @@ class ReportService:
                 files=files,
             ),
         )
+
+    async def run_query(self, *, project_files_root: Path, report_slug: str, query_slug: str) -> Result[dict]:
+        """Read a saved report result; never execute SQL or accept a filesystem path."""
+        report_dir = _resolve_report_dir(project_files_root, report_slug)
+        if report_dir is None:
+            return Result(success=False, errorCode="INVALID_REPORT_SLUG", errorMessage="Invalid report slug")
+        if not re.fullmatch(r"[a-z0-9_]{1,64}", query_slug):
+            return Result(success=False, errorCode="INVALID_QUERY_SLUG", errorMessage="Invalid query slug")
+
+        def read_result():
+            files = {}
+            for suffix in (".json", ".sql", ".metric.json"):
+                path = report_dir / "queries" / (query_slug + suffix)
+                if not path.resolve().is_relative_to(report_dir) or not path.is_file():
+                    continue
+                files["queries/" + path.name] = path.read_text(encoding="utf-8")
+            return report_query_result(files, query_slug)
+
+        try:
+            return Result(success=True, data=await asyncio.to_thread(read_result))
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("Cannot read report query %s/%s: %s", report_slug, query_slug, exc)
+            return Result(
+                success=False,
+                errorCode="REPORT_QUERY_NOT_FOUND",
+                errorMessage="Saved report query is missing or invalid",
+            )

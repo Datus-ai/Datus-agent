@@ -1,7 +1,7 @@
 """API route for the visual-report artifact.
 
 ``GET /api/v1/report/detail`` — returns the render/ tree (app.jsx + sibling
-modules) plus the full set of queries/*.sql and queries/*.json files for
+modules) plus SQL and query metadata (without result rows) for
 a report produced by the ``gen_visual_report`` subagent.
 
 Publish and the companion ``ask_report`` subagent are not part of the
@@ -17,7 +17,7 @@ from fastapi import APIRouter, Query
 
 from datus.api.deps import ServiceDep
 from datus.api.models.base_models import Result
-from datus.api.models.report_models import ReportDetail
+from datus.api.models.report_models import ReportDetail, ReportQueryRequest
 
 router = APIRouter(prefix="/api/v1", tags=["report"])
 
@@ -34,8 +34,8 @@ def _project_files_root(svc: ServiceDep) -> Path:
     response_model=Result[ReportDetail],
     summary="Get Report Artifact Detail",
     description=(
-        "Return the render/ tree (app.jsx + sibling modules) plus the full set of "
-        "queries/*.sql and queries/*.json files for a report produced by the "
+        "Return the complete render tree, analysis, SQL and query metadata. "
+        "Saved result rows are read through POST /report/query for a report produced by the "
         "gen_visual_report subagent."
     ),
 )
@@ -46,4 +46,11 @@ async def get_report_detail(
     return await svc.report.get_detail(
         project_files_root=_project_files_root(svc),
         report_slug=slug,
+    )
+
+
+@router.post("/report/query", response_model=Result[dict], summary="Read Saved Report Query")
+async def run_report_query(body: ReportQueryRequest, svc: ServiceDep) -> Result[dict]:
+    return await svc.report.run_query(
+        project_files_root=_project_files_root(svc), report_slug=body.report_slug, query_slug=body.query_slug
     )
