@@ -31,7 +31,12 @@ from datus.cli.cli_styles import (
     render_compact_progress_line,
     render_compact_summary_panel,
 )
-from datus.cli.execution_state import ExecutionInterrupted, PendingInputQueue, auto_submit_interaction
+from datus.cli.execution_state import (
+    ExecutionInterrupted,
+    InteractionBroker,
+    PendingInputQueue,
+    auto_submit_interaction,
+)
 from datus.cli.list_selector_app import ListItem, ListSelectorApp
 from datus.schemas.action_history import INTERRUPTED_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 from datus.schemas.node_models import SQLContext
@@ -836,7 +841,9 @@ class ChatCommands:
                 self.current_streaming_ctx = streaming_ctx
                 try:
                     with esc_cm as esc_guard, streaming_ctx:
-                        streaming_ctx.set_input_collector(self._make_input_collector(esc_guard))
+                        streaming_ctx.set_input_collector(
+                            self._make_input_collector(esc_guard, current_node.interaction_broker)
+                        )
                         try:
                             self.cli.run_on_bg_loop(
                                 run_chat_stream(),
@@ -1524,7 +1531,7 @@ class ChatCommands:
             # Fallback to simple display
             self.console.print(f"\n[bold yellow]SQL Summary File:[/] {sql_summary_file}")
 
-    def _make_input_collector(self, esc_guard):
+    def _make_input_collector(self, esc_guard, broker: Optional[InteractionBroker] = None):
         """Create a synchronous input collector callback for INTERACTION actions.
 
         Returns ``List[List[str]]`` via :class:`InteractionApp`.
@@ -1542,7 +1549,10 @@ class ChatCommands:
                 with esc_guard.paused():
                     app = InteractionApp(events)
                     tui_app = getattr(self.cli, "tui_app", None)
-                    result = app.run(tui_app=tui_app)
+                    expiry = broker.watch_expiry(action.action_id) if broker is not None else None
+                    result = app.run(tui_app=tui_app, expiry=expiry)
+                    if expiry is not None and expiry.done():
+                        return None
                     return result.answers
             except Exception as e:
                 logger.error(f"Error collecting interaction input: {e}")

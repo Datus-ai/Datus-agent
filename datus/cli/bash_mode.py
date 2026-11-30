@@ -175,22 +175,20 @@ class BashModeRun(BaseModel):
     duration: float = 0.0
 
 
-def _make_input_collector(cli: "DatusCLI") -> Callable[[ActionHistory, Console], Optional[List[List[str]]]]:
+def _make_input_collector(
+    cli: "DatusCLI", broker: Optional[InteractionBroker] = None
+) -> Callable[[ActionHistory, Console], Optional[List[List[str]]]]:
     """Synchronous INTERACTION collector for the streaming context.
 
     Mirrors ``ChatCommands._make_input_collector`` minus the escape guard —
     bash mode runs without the termios ESC listener, so there is nothing to
     pause around the wizard.
 
-    Never returns ``None``: a ``None`` makes the renderer skip the
-    interaction WITHOUT submitting, which would leave the permission gate's
-    ``broker.request()`` awaiting forever (the chat flow can break out via
-    its interrupt path; this standalone stream cannot). Any collector
-    failure degrades to the ESC/cancel answer ``[[""]]`` — the bash gate
-    treats it as a rejection, so errors fail closed instead of hanging.
+    An expired prompt needs no submission. Any collector failure degrades to
+    the ESC/cancel answer ``[[""]]`` so the gate fails closed.
     """
 
-    def collect(action: ActionHistory, console: Console) -> List[List[str]]:
+    def collect(action: ActionHistory, console: Console) -> Optional[List[List[str]]]:
         cancelled: List[List[str]] = [[""]]
         try:
             from datus.cli.interaction_app import InteractionApp
@@ -200,7 +198,10 @@ def _make_input_collector(cli: "DatusCLI") -> Callable[[ActionHistory, Console],
             if not events:
                 return cancelled
             app = InteractionApp(events)
-            result = app.run(tui_app=getattr(cli, "tui_app", None))
+            expiry = broker.watch_expiry(action.action_id) if broker is not None else None
+            result = app.run(tui_app=getattr(cli, "tui_app", None), expiry=expiry)
+            if expiry is not None and expiry.done():
+                return None
             answers = getattr(result, "answers", None)
             return answers if answers else cancelled
         except Exception as e:  # pragma: no cover - defensive
@@ -208,6 +209,19 @@ def _make_input_collector(cli: "DatusCLI") -> Callable[[ActionHistory, Console],
             return cancelled
 
     return collect
+
+
+async def _drive_permission_stream(
+    cli: "DatusCLI", stream: AsyncGenerator[ActionHistory, None], broker: InteractionBroker
+) -> None:
+    broker.reset_queue()
+    collector = _make_input_collector(cli, broker)
+    async for action in merge_interaction_stream(stream, broker):
+        if action.role == ActionRole.INTERACTION and action.status == ActionStatus.PROCESSING:
+            # Keep the broker's loop running while the wizard waits for input.
+            answers = await asyncio.to_thread(collector, action, cli.console)
+            if answers is not None:
+                await broker.submit(action.action_id, answers)
 
 
 def _resolve_permission_components(cli: "DatusCLI"):
@@ -383,21 +397,8 @@ def run_bash_mode_command(cli: "DatusCLI", command: str) -> BashModeRun:
         run.error = f"Bash mode unavailable: {exc}"
         return run
 
-    collector = _make_input_collector(cli)
-
-    async def _drive() -> None:
-        # ``reset_queue`` binds the broker queue to THIS loop; the gate runs as
-        # the merge's primary stream, and any INTERACTION request is answered
-        # here (the wizard runs off-loop via ``to_thread`` so the event loop
-        # stays responsive for the pending ``broker.submit``).
-        broker.reset_queue()
-        async for action in merge_interaction_stream(_gate_and_execute(cli, run, hooks, bash_tool), broker):
-            if action.role == ActionRole.INTERACTION and action.status == ActionStatus.PROCESSING:
-                answers = await asyncio.to_thread(collector, action, cli.console)
-                await broker.submit(action.action_id, answers)
-
     try:
-        asyncio.run(_drive())
+        asyncio.run(_drive_permission_stream(cli, _gate_and_execute(cli, run, hooks, bash_tool), broker))
     except Exception as exc:
         logger.error(f"Bash mode gate failed: {exc}", exc_info=True)
         if run.error is None:
@@ -517,17 +518,8 @@ def run_sql_gate(cli: "DatusCLI", sql: str) -> SqlGateResult:
         result.error = f"SQL gate unavailable: {exc}"
         return result
 
-    collector = _make_input_collector(cli)
-
-    async def _drive() -> None:
-        broker.reset_queue()
-        async for action in merge_interaction_stream(_sql_gate_stream(result, hooks, cli), broker):
-            if action.role == ActionRole.INTERACTION and action.status == ActionStatus.PROCESSING:
-                answers = await asyncio.to_thread(collector, action, cli.console)
-                await broker.submit(action.action_id, answers)
-
     try:
-        asyncio.run(_drive())
+        asyncio.run(_drive_permission_stream(cli, _sql_gate_stream(result, hooks, cli), broker))
     except Exception as exc:
         logger.error(f"SQL gate failed: {exc}", exc_info=True)
         if result.error is None:
@@ -593,17 +585,8 @@ def run_tool_gate(cli: "DatusCLI", tool_name: str, args: Dict[str, Any]) -> Tool
         result.error = f"Tool gate unavailable: {exc}"
         return result
 
-    collector = _make_input_collector(cli)
-
-    async def _drive() -> None:
-        broker.reset_queue()
-        async for action in merge_interaction_stream(_tool_gate_stream(result, hooks, tool_name, args), broker):
-            if action.role == ActionRole.INTERACTION and action.status == ActionStatus.PROCESSING:
-                answers = await asyncio.to_thread(collector, action, cli.console)
-                await broker.submit(action.action_id, answers)
-
     try:
-        asyncio.run(_drive())
+        asyncio.run(_drive_permission_stream(cli, _tool_gate_stream(result, hooks, tool_name, args), broker))
     except Exception as exc:
         logger.error(f"Tool gate failed for '{tool_name}': {exc}", exc_info=True)
         if result.error is None:

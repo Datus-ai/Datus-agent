@@ -1576,7 +1576,9 @@ class AgentConfig:
                 plugin_bash_rules=self.plugin_bash_rules.get(self.active_profile_name),
             )
         except Exception as e:
-            # Fail closed: malformed ``permissions.rules`` almost always means the
+            # BashCommandRules handles an invalid confirmation timeout in
+            # isolation, so it does not reach this profile-wide fallback.
+            # Fail closed: malformed permission rules almost always mean the
             # user was trying to *tighten* an otherwise permissive profile. If
             # the selected profile is ``dangerous`` and we silently dropped the
             # overrides we'd hand the user an ALLOW-everything posture — the
