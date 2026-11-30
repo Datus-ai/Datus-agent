@@ -176,7 +176,7 @@ class TestSchedulerAgenticExecution:
 @pytest.mark.product_e2e
 @pytest.mark.timeout(360)
 def test_chat_reads_live_airflow_version_through_plugin(
-    p0_external_sources, managed_plugin_runtime, tmp_path, monkeypatch
+    airflow_plugin_source, managed_plugin_runtime, tmp_path, monkeypatch
 ):
     """Exercise the documented main-agent/plugin entry point against the Compose service."""
     assert os.environ.get("DEEPSEEK_API_KEY"), "The Airflow chat scenario requires DeepSeek credentials"
@@ -190,7 +190,7 @@ def test_chat_reads_live_airflow_version_through_plugin(
     workspace.mkdir()
     with sqlite3.connect(workspace / "data.sqlite") as db:
         db.execute("CREATE TABLE sample(id INTEGER)")
-    managed_plugin_runtime.install(p0_external_sources.datus_plugins / "datus-airflow-plugin")
+    managed_plugin_runtime.install(airflow_plugin_source)
     plugin_home = managed_plugin_runtime.home / ".datus"
     config_file = plugin_home / "conf" / "agent.yml"
     config_file.parent.mkdir(parents=True, exist_ok=True)

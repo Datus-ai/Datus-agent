@@ -47,19 +47,6 @@ class RequiredPostgresqlStorage:
 
 
 @dataclass(frozen=True)
-class P0ExternalSources:
-    """Source checkouts required by the deterministic P0 integration suites."""
-
-    storage_adapters: Path
-    sql_policies: Path
-    datus_plugins: Path
-
-    @property
-    def superset_plugin(self) -> Path:
-        return self.datus_plugins / "datus-superset-plugin"
-
-
-@dataclass(frozen=True)
 class ManagedPluginRuntime:
     """Isolated managed plugin store exercised through fresh CLI processes."""
 
@@ -181,55 +168,34 @@ def required_postgresql_storage() -> RequiredPostgresqlStorage:
             pytest.fail(f"Required PostgreSQL/pgvector teardown failed: {'; '.join(teardown_errors)}", pytrace=False)
 
 
-def _resolve_external_root() -> Path:
-    configured = os.environ.get("EXTERNAL_REPOS_ROOT")
-    if configured:
-        return Path(configured).expanduser().resolve()
-
-    repo_root = Path(__file__).resolve().parents[2]
-    for candidate in repo_root.parents:
-        if (candidate / "datus-storage-adapters").is_dir() and (candidate / "Datus-Plugins").is_dir():
-            return candidate
-    pytest.fail("P0 external repository root was not found; set EXTERNAL_REPOS_ROOT", pytrace=False)
+def _external_source(relative_path: str) -> Path:
+    if configured := os.environ.get("EXTERNAL_REPOS_ROOT"):
+        roots = [Path(configured).expanduser().resolve()]
+    else:
+        repo = Path(__file__).resolve().parents[2]
+        roots = [repo / "external", *repo.parents]
+    for root in roots:
+        source = root / relative_path
+        if source.is_dir():
+            return source
+    pytest.fail(f"Missing {relative_path} under external roots {roots}; set EXTERNAL_REPOS_ROOT", pytrace=False)
 
 
 @pytest.fixture(scope="session")
 def sql_policy_source() -> Path:
     if wheel := os.environ.get("DATUS_SQL_POLICY_WHEEL"):
         return Path(wheel).resolve(strict=True)
-    source = _resolve_external_root() / "datus-sql-policies"
-    if not source.is_dir():
-        pytest.fail(f"SQL policy source checkout missing: {source}", pytrace=False)
-    return source
+    return _external_source("datus-sql-policies")
 
 
 @pytest.fixture(scope="session")
 def superset_plugin_source() -> Path:
-    source = _resolve_external_root() / "Datus-Plugins" / "datus-superset-plugin"
-    if not source.is_dir():
-        pytest.fail(f"P0 Superset plugin source checkout missing: {source}", pytrace=False)
-    return source
+    return _external_source("Datus-Plugins/datus-superset-plugin")
 
 
 @pytest.fixture(scope="session")
-def p0_external_sources() -> P0ExternalSources:
-    """Require the three P0 source checkouts used by Nightly."""
-    root = _resolve_external_root()
-    sources = P0ExternalSources(
-        storage_adapters=root / "datus-storage-adapters",
-        sql_policies=root / "datus-sql-policies",
-        datus_plugins=root / "Datus-Plugins",
-    )
-    required = {
-        "datus-storage-adapters": sources.storage_adapters,
-        "datus-sql-policies": sources.sql_policies,
-        "Datus-Plugins": sources.datus_plugins,
-        "datus-superset-plugin": sources.superset_plugin,
-    }
-    missing = [f"{name} ({path})" for name, path in required.items() if not path.is_dir()]
-    if missing:
-        pytest.fail(f"P0 external source checkout(s) missing: {', '.join(missing)}", pytrace=False)
-    return sources
+def airflow_plugin_source() -> Path:
+    return _external_source("Datus-Plugins/datus-airflow-plugin")
 
 
 @pytest.fixture

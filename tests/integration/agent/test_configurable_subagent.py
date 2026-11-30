@@ -68,8 +68,9 @@ def _routing_chat(config, description=SEMANTIC_PROPOSAL_CAPABILITIES):
             "You are a routing acceptance delegate. This acceptance run only drafts a proposal, "
             "with no file or data writes. Acknowledge the requested definition changes as a proposal. "
             "Use only the caller-supplied schema and definitions; do not add fields or infer other tables. "
-            "Return exactly three JSON keys: status='proposed', proposal_id='modeling-proposal', "
-            "and a short summary of the supplied definitions. Do not claim inspection, validation or publication."
+            "For both the initial proposal and every follow-up revision, return only a JSON object in this form: "
+            '{"status":"proposed","proposal_id":"modeling-proposal","summary":"<short summary of this revision>"}. '
+            "Do not claim inspection, validation or publication."
         ),
         "scoped_context": {"datasource": config.current_datasource, "tables": "schools"},
         "output": {"format": "json"},
@@ -171,7 +172,7 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
             "Return the proposal without writing or publishing assets.",
         )
         calls = _task_calls(actions)
-        assert len(calls) == 1
+        assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
         assert _arguments(calls[0])["type"] == "semantic_modeling"
         output = calls[0].output.get("raw_output", calls[0].output)
         session_id = output["result"]["session_id"]
@@ -179,7 +180,7 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
             node, "Revise that same proposal: name the School concept Academy and keep the other decisions."
         )
         calls = _task_calls(actions)
-        assert len(calls) == 1
+        assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
         assert _arguments(calls[0])["type"] == "semantic_modeling"
         assert _arguments(calls[0])["session_id"] == session_id
     finally:

@@ -538,7 +538,7 @@ def test_successful_chat_can_be_archived(tmp_path):
 
     question = (
         "Using SQL, return one row with a single column total: the sum of order amounts in the East region. "
-        "Execute the query, then return the verified SQL and the exact total."
+        "Execute the final East-only aggregate with execute_sql, then return that SQL and its exact total."
     )
     with live_workflow_server(tmp_path) as (client, database):
         stream = client.post("/api/v1/chat/stream", json={"message": question, "subagent_id": "gen_sql"})
@@ -573,6 +573,8 @@ def test_successful_chat_can_be_archived(tmp_path):
                 and item["payload"]["result"]["success"] == 1
                 and str(oracle[0][0]) in json.dumps(item["payload"]["result"]["result"])
             ]
+            # An exploratory GROUP BY can contain the same number alongside other regions.
+            verified = [query for query in verified if db.execute(query).fetchall() == oracle]
             assert verified, contents
             sql = verified[-1]
             assert db.execute(sql).fetchall() == oracle
