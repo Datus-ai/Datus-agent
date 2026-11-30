@@ -109,6 +109,42 @@ def _save(env, kind="report", query=None, **kwargs):
     return tools, saved
 
 
+@pytest.mark.parametrize("cleanup_operation", ["exists", "unlink"])
+def test_report_metric_cache_cleanup_failure_preserves_save_and_manifest(environment, monkeypatch, cleanup_operation):
+    from pathlib import Path
+
+    from datus.utils import artifact_preview
+
+    replace = artifact_preview.os.replace
+    cleanup_owner = artifact_preview.os.path if cleanup_operation == "exists" else artifact_preview.os
+    cleanup = getattr(cleanup_owner, cleanup_operation)
+    cleanup_attempts = []
+
+    def fail_cache_publish(source, target):
+        if Path(source).name.startswith(".metadata-"):
+            raise PermissionError("Cannot publish optional metadata cache")
+        return replace(source, target)
+
+    def fail_cache_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith(".metadata-"):
+            cleanup_attempts.append(path)
+            raise PermissionError("Cannot clean up optional metadata cache")
+        return cleanup(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifact_preview.os, "replace", fail_cache_publish)
+    monkeypatch.setattr(cleanup_owner, cleanup_operation, fail_cache_cleanup)
+    tools, saved = _save(environment)
+
+    assert saved.success == 1, saved.error
+    assert len(cleanup_attempts) == 1
+    result = json.loads((tools.queries_dir / "sales.json").read_text())
+    assert result["rows"] == [{"revenue": 25.0}]
+    assert (tools.queries_dir / "sales.metric.json").is_file()
+    manifest = json.loads((tools.report_dir / "manifest.json").read_text())
+    assert manifest["updated_at"] == result["executed_at"]
+    assert saved.result["manifest_warning"] is None
+
+
 @pytest.mark.parametrize("kind", ["report", "dashboard"])
 @pytest.mark.parametrize(
     "arrow_type, expected",

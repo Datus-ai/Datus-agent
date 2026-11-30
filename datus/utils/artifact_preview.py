@@ -75,8 +75,11 @@ def cache_result_metadata(path: Path, content: str) -> None:
         # The cache is never a condition for saving or reading a valid artifact.
         logger.debug("Cannot cache query metadata for %s", path, exc_info=True)
     finally:
-        if temporary is not None and os.path.exists(temporary):
-            os.unlink(temporary)
+        try:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+        except OSError:
+            logger.debug("Cannot clean up query metadata for %s", path, exc_info=True)
 
 
 def read_preview_file(path: Path, relative: str) -> str:
