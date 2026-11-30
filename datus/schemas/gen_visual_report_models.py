@@ -54,7 +54,7 @@ class QueryColumnMeta(BaseModel):
     type: ColumnSemanticType
 
 
-class QueryResultFile(ArtifactDatasource):
+class QueryResultMetadata(ArtifactDatasource):
     """Schema for ``queries/<slug>.json`` files."""
 
     model_config = ConfigDict(extra="forbid")
@@ -63,9 +63,20 @@ class QueryResultFile(ArtifactDatasource):
     execution_context: Optional[Dict[str, str]] = None
     row_count: int = Field(..., ge=0)
     columns: List[QueryColumnMeta] = Field(..., min_length=1)
-    rows: List[Dict[str, Any]] = Field(...)
     sql: Optional[str] = None
     source: Optional[Dict[str, Any]] = None
+
+
+class QueryResultSummary(QueryResultMetadata):
+    """Metadata returned online, with an identity for the saved result bytes."""
+
+    result_revision: str | None = None
+
+
+class QueryResultFile(QueryResultMetadata):
+    """Saved complete result; online detail returns QueryResultMetadata instead."""
+
+    rows: List[Dict[str, Any]] = Field(...)
 
     @model_validator(mode="after")
     def _row_count_matches(self) -> "QueryResultFile":

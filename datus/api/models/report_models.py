@@ -28,13 +28,10 @@ __all__ = [
 class ReportDetail(BaseModel):
     """Wire shape of ``GET /api/v1/report/detail`` (agent-only path).
 
-    ``files`` is the slug-relative flat list covering every artifact file
-    the report owns (render/ tree + queries/<slug>.sql / .json pre-baked
-    result pairs + analysis/ sidecars). Unlike dashboards, reports inline
-    their query results into the bundle — there's no live-query path at
-    view time, so ``@datus/web-common/modules/report`` (and the standalone
-    ``@datus/web-artifact-render`` UMD viewer it ships with) only needs
-    this list to render the entire artifact.
+    ``files`` contains the complete render/ tree, analysis, SQL and query metadata.
+    Online queries/<slug>.json entries omit rows. POST /report/query reads one
+    complete saved result. Internal publishers request include_query_results=True
+    so persistence and standalone HTML retain complete snapshots.
 
     A downstream SaaS host extends this with the publication-side
     fields (``subagent`` / ``report_id`` / ``published_version`` /
@@ -60,3 +57,10 @@ class ReportDetail(BaseModel):
             "the parsed structured form is on ``manifest`` above. Sorted by path."
         ),
     )
+
+
+class ReportQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    report_slug: str = Field(..., pattern=r"^[a-z0-9_]{1,80}$")
+    query_slug: str = Field(..., pattern=r"^[a-z0-9_]{1,64}$")
