@@ -126,6 +126,38 @@ def report_tools(unbound_tools: ReportArtifactTools) -> ReportArtifactTools:
     return unbound_tools
 
 
+def test_sql_save_prepares_metadata_for_repeated_large_report_previews(report_tools, project_root, monkeypatch):
+    import hashlib
+
+    from datus.utils import artifact_preview
+
+    paths = []
+    for index in range(129):
+        result = report_tools.save_query(
+            name=f"q{index}",
+            sql=f"SELECT {index} AS value",
+            goal="Read a saved value",
+            hypothesis="The saved result matches the SQL value.",
+        )
+        assert result.success == 1, result.error
+        path = project_root / result.result["json_path"]
+        paths.append(path)
+        cached = json.loads((path.parent.parent / ".datus" / "preview" / path.name).read_text())
+        metadata = json.loads(cached["metadata"])
+        assert metadata["result_revision"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert metadata["row_count"] == 1
+        assert "rows" not in metadata
+
+    def fallback(*_args):
+        pytest.fail("Newly saved SQL queries must not parse full results during preview")
+
+    monkeypatch.setattr(artifact_preview, "_cached_metadata", fallback)
+    for _ in range(2):
+        for path in paths:
+            metadata = json.loads(artifact_preview.read_preview_file(path, f"queries/{path.name}"))
+            assert metadata["columns"] == [{"name": "value", "type": "integer"}]
+
+
 # ----------------------------------------------------------------------------- #
 # helpers                                                                       #
 # ----------------------------------------------------------------------------- #

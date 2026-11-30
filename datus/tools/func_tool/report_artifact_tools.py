@@ -64,6 +64,7 @@ from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.metric_artifact_tools import MetricArtifactToolsMixin, _arrow_column_type
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.artifact_output import artifact_output_root, current_artifact_slug_factory
+from datus.utils.artifact_preview import cache_result_metadata
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -662,6 +663,8 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 _atomic_write_text(staging / json_path.name, json_blob)
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Failed to persist query files: {exc}")
+
+        cache_result_metadata(json_path, json_blob)
 
         # Refresh recency; finalize derives sources from the saved query files.
         # Failure is a warning: log it without failing the
