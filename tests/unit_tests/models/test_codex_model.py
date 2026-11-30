@@ -8,8 +8,9 @@ import json
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from pydantic import ValidationError
 
-from datus.configuration.agent_config import ModelConfig
+from datus.configuration.agent_config import ModelConfig, load_model_config
 from datus.utils.exceptions import DatusException
 
 
@@ -67,15 +68,55 @@ class TestCodexModelInit:
         assert _CODEX_DEFAULT_MAX_TOKENS == 16384
 
 
+class TestCodexReasoningEffort:
+    @pytest.mark.parametrize(
+        "options, expected",
+        [
+            ({"reasoning_effort": "high"}, "high"),
+            ({"reasoning_effort": "off", "enable_thinking": True}, None),
+            ({"enable_thinking": True}, "medium"),
+            ({"enable_thinking": False}, None),
+        ],
+        ids=["explicit", "off", "thinking", "default"],
+    )
+    def test_model_settings(self, mock_oauth, options, expected):
+        from datus.models.codex_model import CodexModel
+
+        config = load_model_config({"type": "codex", "model": "gpt-5.3-codex", **options})
+        model = CodexModel(model_config=config)
+        reasoning = model._codex_model_settings(None, None).reasoning
+        assert (reasoning.effort if reasoning else None) == expected
+
+    @pytest.mark.parametrize("path", ["agentic", "direct"])
+    def test_invalid_effort(self, mock_oauth, model_config, path):
+        from datus.models.codex_model import CodexModel
+
+        model_config.reasoning_effort = "hihg"
+        model = CodexModel(model_config=model_config)
+        model._client = MagicMock()
+        model._client.responses.create.return_value = _mock_stream("ok")
+        with pytest.raises(ValidationError, match="hihg"):
+            if path == "agentic":
+                model._codex_model_settings(None, None)
+            else:
+                model._generate_direct_response({"input": "hello"})
+
+
 class TestCodexModelGenerate:
+    @pytest.mark.parametrize(
+        "effort, extra",
+        [(None, {}), ("off", {}), ("high", {"reasoning": {"effort": "high"}})],
+        ids=["unset", "off", "high"],
+    )
     @patch("datus.models.codex_model.OAuthManager")
-    def test_generate_string_prompt(self, mock_oauth_cls, model_config):
+    def test_generate_string_prompt(self, mock_oauth_cls, model_config, effort, extra):
         from datus.models.codex_model import CodexModel
 
         mock_oauth = MagicMock()
         mock_oauth.get_access_token.return_value = "tok"
         mock_oauth_cls.return_value = mock_oauth
 
+        model_config.reasoning_effort = effort
         model = CodexModel(model_config=model_config)
 
         mock_client = MagicMock()
@@ -89,6 +130,7 @@ class TestCodexModelGenerate:
             input=[{"role": "user", "content": "Say hello"}],
             store=False,
             stream=True,
+            **extra,
         )
 
     @patch("datus.models.codex_model.OAuthManager")
@@ -158,14 +200,16 @@ class TestCodexModelJsonOutput:
         result = model.generate_with_json_output("Generate SQL")
         assert result == {"sql": "SELECT 1"}
 
+    @pytest.mark.parametrize("effort", [None, "off", "low"], ids=["unset", "off", "low"])
     @patch("datus.models.codex_model.OAuthManager")
-    def test_generate_with_schema(self, mock_oauth_cls, model_config):
+    def test_generate_with_schema(self, mock_oauth_cls, model_config, effort):
         from datus.models.codex_model import CodexModel
 
         mock_oauth = MagicMock()
         mock_oauth.get_access_token.return_value = "tok"
         mock_oauth_cls.return_value = mock_oauth
 
+        model_config.reasoning_effort = effort
         model = CodexModel(model_config=model_config)
 
         mock_client = MagicMock()
@@ -179,6 +223,10 @@ class TestCodexModelJsonOutput:
         # Verify schema was passed
         call_kwargs = mock_client.responses.create.call_args[1]
         assert call_kwargs["text"]["format"]["type"] == "json_schema"
+        if effort == "low":
+            assert call_kwargs["reasoning"] == {"effort": "low"}
+        else:
+            assert "reasoning" not in call_kwargs
 
     @pytest.mark.parametrize(
         "schema_extra, explicit_name, expected_name",

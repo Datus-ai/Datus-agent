@@ -5,7 +5,7 @@
 import hashlib
 import os
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
@@ -2520,23 +2520,13 @@ class AgentConfig:
         )
 
     def _apply_reasoning_override(self, config: ModelConfig) -> ModelConfig:
-        """Project-level ``reasoning_effort`` wins over catalog/agent.yml values.
-
-        Returns the same ``ModelConfig`` with ``reasoning_effort`` replaced by
-        :attr:`_target_reasoning_effort` when it is set. When the override is
-        ``"off"``, ``enable_thinking`` is also cleared so the legacy bool does
-        not reawaken reasoning via the adapter's fallback. Mutating the object
-        in place keeps the cached ``agent.models[name]`` entry coherent with
-        the active target, which matches how ``/model`` already reuses that
-        same instance across calls.
-        """
+        """Apply the active target's override to a copy, preserving the base model for named lookups."""
         override = self._target_reasoning_effort
         if override is None:
             return config
-        config.reasoning_effort = override
-        if override == "off":
-            config.enable_thinking = False
-        return config
+        return replace(
+            config, reasoning_effort=override, enable_thinking=False if override == "off" else config.enable_thinking
+        )
 
     def set_active_reasoning_effort(self, effort: Optional[str], persist: bool = True) -> None:
         """Switch the runtime reasoning effort level.
@@ -3114,6 +3104,17 @@ def _persist_agentic_node_override(name: str, entry: Dict[str, Any]) -> None:
         logger.warning(f"Failed to persist agentic_node override `{name}`: {e}")
 
 
+def _load_reasoning_effort(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if raw is False:  # YAML 1.1 parses unquoted off as False.
+        return "off"
+    if isinstance(raw, str):
+        return raw.strip().lower() or None
+    logger.warning(f"Ignoring reasoning_effort of type {type(raw).__name__}; expected a string")
+    return None
+
+
 def load_model_config(data: dict) -> ModelConfig:
     max_retry = data.get("max_retry")
     retry_interval = data.get("retry_interval")
@@ -3127,6 +3128,7 @@ def load_model_config(data: dict) -> ModelConfig:
         model=resolve_env(data["model"]),
         save_llm_trace=data.get("save_llm_trace", False),
         enable_thinking=data.get("enable_thinking", False),
+        reasoning_effort=_load_reasoning_effort(data.get("reasoning_effort")),
         strict_json_schema=data.get("strict_json_schema", True),
         default_headers=data.get("default_headers"),
         max_retry=int(max_retry) if max_retry is not None else 3,
