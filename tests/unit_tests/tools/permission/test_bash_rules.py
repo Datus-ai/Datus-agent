@@ -800,3 +800,12 @@ class TestDatusProfileFlagNormalization:
         rules = BashCommandRules(allow=["git greet:*"])
         d = evaluate_bash_command("git --profile prod greet", rules)
         assert d.level == PermissionLevel.ASK  # no normalization outside datus
+
+
+def test_bash_confirmation_timeout_is_inherited_and_explicitly_overridable():
+    base = BashCommandRules.from_dict({"confirmation_timeout_seconds": 45})
+    command_override = BashCommandRules.from_dict({"ask": ["git log:*"]})
+    timeout_override = BashCommandRules.from_dict({"confirmation_timeout_seconds": 90})
+
+    assert base.merge_with(command_override).confirmation_timeout_seconds == 45
+    assert base.merge_with(timeout_override).confirmation_timeout_seconds == 90

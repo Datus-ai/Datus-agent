@@ -578,6 +578,8 @@ def _build_interaction_result_content(action: ActionHistory) -> Optional[List[IM
     if not content:
         return None
     payload_data = {"content": content}
+    if timed_out_id := output.get("timed_out_interaction_id"):
+        payload_data["timedOutInteractionKey"] = timed_out_id
     return [IMessageContent(type="markdown", payload=payload_data)]
 
 

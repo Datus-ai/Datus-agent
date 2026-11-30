@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from datus.api.services.action_sse_converter import action_to_sse_event
 from datus.cli.execution_state import InteractionBroker
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
@@ -2555,6 +2556,25 @@ class BashHooksMixin:
 
 class TestBashCommandPermission(BashHooksMixin):
     """Command-level gating for ``bash_tools.bash`` via _handle_bash_permission."""
+
+    @pytest.mark.asyncio
+    async def test_unanswered_bash_approval_expires_and_retires_the_prompt(self):
+        broker = InteractionBroker()
+        hooks, manager = self._make_hooks(
+            broker, bash_commands={"ask": ["git log:*"], "confirmation_timeout_seconds": 0.01}
+        )
+        actions = broker.fetch()
+        task = asyncio.create_task(hooks.on_tool_start(self._ctx("git log -1"), MagicMock(), self._tool()))
+        prompt = await asyncio.wait_for(anext(actions), 1)
+        with pytest.raises(PermissionDeniedException, match="confirmation timed out"):
+            await asyncio.wait_for(task, 1)
+
+        notice = await asyncio.wait_for(anext(actions), 1)
+        notice_event = action_to_sse_event(notice, 1, "notice")
+        assert notice_event.data.payload.content[0].payload["timedOutInteractionKey"] == prompt.action_id
+        assert not await broker.submit(prompt.action_id, [["y"]])
+        assert not manager._session_approvals
+        await actions.aclose()
 
     @pytest.mark.asyncio
     async def test_allow_rule_bypasses_prompt(self, mock_broker):

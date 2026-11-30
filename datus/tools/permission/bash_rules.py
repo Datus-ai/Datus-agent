@@ -382,6 +382,9 @@ class BashCommandRules(BaseModel):
         default=PermissionLevel.ASK, description="Decision when no rule matches (ask unless overridden)"
     )
     classifier: BashClassifierConfig = Field(default_factory=BashClassifierConfig)
+    confirmation_timeout_seconds: float = Field(
+        default=300.0, gt=0, allow_inf_nan=False, description="Wait for manual Bash approval"
+    )
 
     model_config = ConfigDict(use_enum_values=True)
 
@@ -406,6 +409,8 @@ class BashCommandRules(BaseModel):
             kwargs["default"] = PermissionLevel(data["default"])
         if data.get("classifier") is not None:
             kwargs["classifier"] = BashClassifierConfig(**data["classifier"])
+        if "confirmation_timeout_seconds" in data:
+            kwargs["confirmation_timeout_seconds"] = data["confirmation_timeout_seconds"]
         return cls(**kwargs)
 
     def merge_with(self, override: Optional["BashCommandRules"]) -> "BashCommandRules":
@@ -433,6 +438,10 @@ class BashCommandRules(BaseModel):
             kwargs["classifier"] = override.classifier
         elif "classifier" in self.model_fields_set:
             kwargs["classifier"] = self.classifier
+        if "confirmation_timeout_seconds" in override.model_fields_set:
+            kwargs["confirmation_timeout_seconds"] = override.confirmation_timeout_seconds
+        elif "confirmation_timeout_seconds" in self.model_fields_set:
+            kwargs["confirmation_timeout_seconds"] = self.confirmation_timeout_seconds
         return BashCommandRules(**kwargs)
 
     def is_empty(self) -> bool:
