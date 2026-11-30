@@ -138,7 +138,7 @@ class InteractionApp:
             if expiry is not None:
 
                 def dismiss(_: asyncio.Future) -> None:
-                    if not app.is_done:
+                    if app.is_running and not app.is_done:
                         app.exit()
 
                 app.pre_run_callables.append(lambda: asyncio.wrap_future(expiry).add_done_callback(dismiss))
