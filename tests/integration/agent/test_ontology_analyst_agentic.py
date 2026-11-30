@@ -132,10 +132,11 @@ QUESTIONS = [
     ),
     pytest.param(
         "Looking only at flights scheduled to depart on 2026-08-14 and 2026-08-15, "
-        "how many delayed flights does each destination airport have?",
-        [r"LAX[^\d\n]*1\b", r"SFO[^\d\n]*1\b", r"JFK[^\d\n]*1\b"],
+        "how many delayed flights does each destination airport have? "
+        "Use a two-column Markdown table with the IATA code and count.",
+        [rf"(?m)^\s*\|\s*{code}\s*\|\s*1\s*\|\s*$" for code in ("LAX", "SFO", "JFK")],
         # SEA's only delayed flight departs outside the window.
-        [r"SEA[^\d\n]*[1-9]\b"],
+        [r"(?m)^\s*\|\s*SEA\s*\|\s*[1-9]\d*\s*\|\s*$"],
         id="delayed_flights_by_destination_in_window",
     ),
     pytest.param(
