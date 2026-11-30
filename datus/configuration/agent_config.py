@@ -295,6 +295,10 @@ class KbSearchConfig:
         return cls(mode=mode)
 
 
+def _is_databricks_warehouse(dialect: str, options: Mapping[str, Any]) -> bool:
+    return dialect == "databricks" and bool(options.get("warehouse_id") or options.get("http_path"))
+
+
 @dataclass
 class DbConfig:
     # Stable datasource identity supplied by the host; never a runtime/KB namespace.
@@ -319,7 +323,7 @@ class DbConfig:
 
     @property
     def is_databricks_warehouse(self) -> bool:
-        return self.type == "databricks" and any((self.extra or {}).get(key) for key in ("warehouse_id", "http_path"))
+        return _is_databricks_warehouse(self.type, self.extra or {})
 
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
@@ -2968,7 +2972,7 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
         dosi_db_config["schema"] = schema_name
     if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
         dosi_db_config["database"] = dosi_db_config["service_name"]
-    if db_config.is_databricks_warehouse:
+    if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config):
         # Datus calls the Unity Catalog schema its database. Dosi's legacy
         # database key is a catalog, so only forward unambiguous coordinates.
         if database := dosi_db_config.pop("database", None):
@@ -3006,7 +3010,7 @@ def _apply_runtime_db_context_to_dosi_profile(
         elif runtime_db_context and any(runtime_db_context.get(key) is not None for key in aliases):
             result.pop(canonical_key, None)
 
-    if result.get("type") == "databricks" and ("warehouse_id" in result or "http_path" in result):
+    if _is_databricks_warehouse(result.get("type", ""), result):
         if database := result.pop("database", None):
             runtime_schema = _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"])
             # Older callers may send both spellings with the configured default in one.
