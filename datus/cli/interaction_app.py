@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Set, Tuple
@@ -34,7 +35,7 @@ from rich.console import Console as RichConsole
 from rich.markdown import Markdown as RichMarkdown
 
 from datus.cli.cli_styles import CLR_CURRENT, CLR_CURSOR, CODE_THEME, SYM_CHECK
-from datus.cli.tui.wizard_host import EmbeddedWizard, resolve_with
+from datus.cli.tui.wizard_host import EmbeddedWizard, resolve_cancel, resolve_with
 from datus.schemas.interaction_event import InteractionEvent
 from datus.utils.loggings import get_logger
 
@@ -93,7 +94,7 @@ class InteractionApp:
 
     # ── public ──────────────────────────────────────────────────
 
-    def run(self, tui_app: Any = None) -> InteractionResult:
+    def run(self, tui_app: Any = None, *, expiry: Optional[Future[None]] = None) -> InteractionResult:
         """Run the app. Always returns a result (ESC fills defaults).
 
         Args:
@@ -102,10 +103,24 @@ class InteractionApp:
                 embeds in the parent's bottom slot via ``run_wizard``;
                 otherwise we fall back to a transient standalone
                 ``Application(full_screen=False)``.
+            expiry: Broker signal that closes this prompt without user input.
         """
+
+        def build_panel(done_future: asyncio.Future) -> EmbeddedWizard:
+            panel = self.build_embedded_panel(done_future)
+            if expiry is not None:
+
+                def watch() -> None:
+                    asyncio.wrap_future(expiry).add_done_callback(lambda _: resolve_cancel(done_future))
+
+                done_future.get_loop().call_soon_threadsafe(watch)
+            return panel
+
         try:
+            if expiry is not None and expiry.done():
+                return self._esc_result()
             if tui_app is not None and getattr(tui_app, "_loop", None) is not None:
-                result = tui_app.run_wizard(self.build_embedded_panel)
+                result = tui_app.run_wizard(build_panel)
                 if isinstance(result, InteractionResult):
                     return result
                 # ``None`` (cancel) maps to the ESC default.
@@ -113,27 +128,34 @@ class InteractionApp:
 
             kb = self._kb()
             root, initial_focus = self._build_root_container(kb)
-            self._app = Application(
+            app = self._app = Application(
                 layout=Layout(root, focused_element=initial_focus),
                 key_bindings=kb,
                 full_screen=False,
                 erase_when_done=True,
             )
-            self._on_done = lambda result: self._app.exit(result=result)
+            self._on_done = lambda result: app.exit(result=result)
+            if expiry is not None:
+
+                def dismiss(_: asyncio.Future) -> None:
+                    if not app.is_done:
+                        app.exit()
+
+                app.pre_run_callables.append(lambda: asyncio.wrap_future(expiry).add_done_callback(dismiss))
             try:
                 from datus.cli._cli_utils import _run_sub_application
 
-                result = _run_sub_application(self._app)
+                result = _run_sub_application(app)
                 if isinstance(result, InteractionResult):
                     return result
             finally:
-                self._on_done = None
                 self._app = None
         except (KeyboardInterrupt, EOFError):
             pass
         except Exception as exc:
             logger.error("InteractionApp crashed: %s", exc)
         finally:
+            self._on_done = None
             self._cleanup_content_files()
         return self._esc_result()
 

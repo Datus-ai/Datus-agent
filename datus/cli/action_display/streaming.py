@@ -854,9 +854,9 @@ class InlineStreamingContext:
                     self._stop_subagent_live()
                     user_input = self._input_collector(action, self.display.console)
                     if user_input is None:
-                        logger.warning("Interaction input aborted by collector")
+                        # Expired prompts need no answer. Keep draining queued actions.
                         self._processed_index += 1
-                        return
+                        continue
                     if not (self._broker and self._event_loop):
                         logger.error("Cannot submit interaction response: broker or event_loop is missing")
                         return

@@ -13,6 +13,7 @@ import pytest
 
 from datus.api.services.action_sse_converter import action_to_sse_event
 from datus.cli.execution_state import InteractionBroker
+from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.permission import permission_hooks as permission_hooks_module
@@ -2581,6 +2582,30 @@ class TestBashCommandPermission(BashHooksMixin):
         hooks, _ = self._make_hooks(mock_broker, bash_commands={"allow": ["git log:*"]})
 
         await hooks.on_tool_start(self._ctx("git log --oneline -5"), MagicMock(), self._tool())
+
+        mock_broker.request.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("invalid_timeout", [0, -1, "invalid"])
+    async def test_invalid_bash_timeout_preserves_deny_rule(self, mock_broker, invalid_timeout):
+        config = AgentConfig.__new__(AgentConfig)
+        config.plugins_enabled = False
+        permissions = config._init_permissions_config(
+            {
+                "profile": "dangerous",
+                "bash_commands": {"deny": ["git status"], "confirmation_timeout_seconds": invalid_timeout},
+            }
+        )
+        registry = ToolRegistry({"bash": "bash_tools"})
+        hooks = PermissionHooks(
+            broker=mock_broker,
+            permission_manager=PermissionManager(global_config=permissions),
+            node_name="chat",
+            tool_registry=registry,
+        )
+
+        with pytest.raises(PermissionDeniedException, match="git status"):
+            await hooks.on_tool_start(self._ctx("git status"), MagicMock(), self._tool())
 
         mock_broker.request.assert_not_called()
 

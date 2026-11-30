@@ -18,12 +18,15 @@ Tests cover:
 - _resolve_permission_components / _resolve_bash_tool: node reuse vs CLI-owned fallback
 """
 
+import asyncio
 import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from datus.cli.bash_mode import (
@@ -40,6 +43,7 @@ from datus.cli.bash_mode import (
 )
 from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.permission.permission_config import PermissionConfig
 from datus.tools.permission.permission_hooks import PermissionDeniedException, PermissionHooks
 
 _UNSET = object()
@@ -223,6 +227,35 @@ class TestInputCollector:
             patch("datus.cli.interaction_app.InteractionApp", return_value=wizard),
         ):
             assert collect(self._action(), MagicMock()) == [["y"]]
+
+    def test_bash_approval_timeout_dismisses_the_wizard_without_input(self, monkeypatch):
+        cli = _make_cli(
+            permissions_config=PermissionConfig.from_dict(
+                {"bash_commands": {"ask": ["git status"], "confirmation_timeout_seconds": 0.05}}
+            )
+        )
+        bash_tool = MagicMock()
+        forced_exit = False
+
+        def run_without_input(app):
+            def exit_if_stuck():
+                nonlocal forced_exit
+                forced_exit = True
+                app.exit()
+
+            with create_pipe_input() as stdin:
+                app.input = stdin
+                app.output = DummyOutput()
+                return app.run(pre_run=lambda: asyncio.get_running_loop().call_later(0.5, exit_if_stuck))
+
+        monkeypatch.setattr("datus.cli._cli_utils._run_sub_application", run_without_input)
+        monkeypatch.setattr("datus.cli.bash_mode._resolve_bash_tool", lambda cli: bash_tool)
+
+        run = run_bash_mode_command(cli, "git status")
+
+        assert not forced_exit
+        assert "confirmation timed out" in run.error
+        bash_tool.bash.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

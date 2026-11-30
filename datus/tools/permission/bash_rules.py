@@ -72,7 +72,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.utils.loggings import get_logger
@@ -392,8 +392,8 @@ class BashCommandRules(BaseModel):
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> Optional["BashCommandRules"]:
         """Create from the agent.yml ``bash_commands`` dict; None when absent.
 
-        Validation errors propagate so ``AgentConfig._init_permissions_config``
-        can apply its existing fail-closed fallback (revert to normal profile).
+        An invalid timeout is ignored so other Bash rules still apply.
+        Validation errors in those rules propagate to the profile loader.
         """
         if not data:
             return None
@@ -411,7 +411,14 @@ class BashCommandRules(BaseModel):
             kwargs["classifier"] = BashClassifierConfig(**data["classifier"])
         if "confirmation_timeout_seconds" in data:
             kwargs["confirmation_timeout_seconds"] = data["confirmation_timeout_seconds"]
-        return cls(**kwargs)
+        try:
+            return cls(**kwargs)
+        except ValidationError as exc:
+            if any(error["loc"] != ("confirmation_timeout_seconds",) for error in exc.errors()):
+                raise
+            logger.warning("Ignoring invalid permissions.bash_commands.confirmation_timeout_seconds")
+            kwargs.pop("confirmation_timeout_seconds")
+            return cls(**kwargs)
 
     def merge_with(self, override: Optional["BashCommandRules"]) -> "BashCommandRules":
         """Layer another ruleset on top: lists concatenate, scalars override.

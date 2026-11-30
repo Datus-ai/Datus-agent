@@ -30,7 +30,9 @@ import io
 import json
 import os
 import sqlite3
+from contextlib import aclosing
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -4043,6 +4045,57 @@ class TestMakeInputCollector:
         action = self._make_action("request_batch", {"contents": ["Q1?", "Q2?"], "choices": [{}, {}]})
         result = collector(action, console)
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_expired_embedded_prompt_releases_streaming_display(self, real_agent_config, mock_llm_create):
+        from datus.cli.action_display import ActionHistoryDisplay, InlineStreamingContext
+        from datus.cli.execution_state import InteractionBroker
+        from datus.schemas.interaction_event import InteractionEvent
+
+        chat_cmd, console = self._make(real_agent_config)
+        broker = InteractionBroker()
+        loop = asyncio.get_running_loop()
+        mounted = asyncio.Event()
+        forced_exit = False
+
+        def run_wizard(build_panel):
+            async def wait_for_input():
+                nonlocal forced_exit
+                done = loop.create_future()
+                build_panel(done)
+                mounted.set()
+                try:
+                    return await asyncio.wait_for(done, 1)
+                except TimeoutError:
+                    forced_exit = True
+                    return None
+
+            return asyncio.run_coroutine_threadsafe(wait_for_input(), loop).result(timeout=2)
+
+        chat_cmd.cli.tui_app = SimpleNamespace(_loop=loop, run_wizard=run_wizard)
+        request = asyncio.create_task(
+            broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
+        )
+        async with aclosing(broker.fetch()) as actions:
+            prompt = await anext(actions)
+            rendered = [prompt]
+            ctx = InlineStreamingContext(rendered, ActionHistoryDisplay(console), interaction_broker=broker)
+            ctx.set_event_loop(loop)
+            ctx.set_input_collector(chat_cmd._make_input_collector(self._make_esc_guard(), broker))
+            display_task = asyncio.create_task(asyncio.to_thread(ctx._process_actions))
+
+            await asyncio.wait_for(mounted.wait(), 1)
+            broker._expire(prompt.action_id)
+            with pytest.raises(TimeoutError):
+                await request
+            rendered.append(await anext(actions))
+            broker.emit_user_insert("Next action")
+            rendered.append(await anext(actions))
+            await display_task
+            ctx._process_actions()
+
+        assert not forced_exit
+        assert "Next action" in console.file.getvalue()
 
 
 # ===========================================================================
