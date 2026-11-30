@@ -463,3 +463,43 @@ async def test_query_cannot_read_a_symlink_outside_the_report(tmp_path: Path):
     (report / "queries" / "escape.json").symlink_to(outside)
     result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="escape")
     assert not result.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_sql", [None, "SELECT 42 AS value -- saved"])
+@pytest.mark.parametrize(
+    "metric, generated_sql",
+    [
+        ("null", None),
+        ("[]", None),
+        ('"corrupt"', None),
+        ("123", None),
+        ("false", None),
+        ("{broken", None),
+        ('{"generated_sql": ["invalid"]}', None),
+        ('{"generated_sql": "SELECT 42 AS value -- metric"}', "SELECT 42 AS value -- metric"),
+    ],
+)
+async def test_query_preserves_saved_rows_when_optional_metric_sql_is_invalid(
+    tmp_path, saved_sql, metric, generated_sql
+):
+    _write_report(
+        tmp_path,
+        queries={
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds1",
+                    "row_count": 1,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [{"value": 42}],
+                    "sql": saved_sql,
+                }
+            ),
+            "q.metric.json": metric,
+        },
+    )
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q")
+    assert result.success is True, result.errorMessage
+    assert result.data["rows"] == [{"value": 42}]
+    assert result.data["sql"] == (generated_sql or saved_sql)

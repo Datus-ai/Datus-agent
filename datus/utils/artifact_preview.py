@@ -108,6 +108,11 @@ def report_query_result(files: dict[str, str], query_slug: str) -> dict[str, Any
     result = QueryResultFile.model_validate_json(files[f"queries/{query_slug}.json"]).model_dump(mode="json")
     sql = files.get(f"queries/{query_slug}.sql")
     if sql is None and (metric := files.get(f"queries/{query_slug}.metric.json")):
-        sql = json.loads(metric).get("generated_sql")
+        try:
+            metadata = json.loads(metric)
+        except ValueError:
+            metadata = None
+        if isinstance(metadata, dict) and isinstance(metadata.get("generated_sql"), str):
+            sql = metadata["generated_sql"]
     result["sql"] = sql or result.get("sql")
     return result
