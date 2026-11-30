@@ -2908,6 +2908,7 @@ class TestStartChatDatasourceOverride:
             (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
             (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
             (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
             (True, {"db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
             (True, {"database": "orders"}, {"catalog": "cat_a", "database": "orders"}),
             (True, {"db_schema": ""}, {"catalog": "cat_a"}),

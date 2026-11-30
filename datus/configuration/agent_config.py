@@ -317,6 +317,10 @@ class DbConfig:
     default: bool = field(default=False, init=True)  # Whether this is the default database
     extra: Optional[Dict] = field(default=None, init=True)  # Adapter-specific fields stored here
 
+    @property
+    def is_databricks_warehouse(self) -> bool:
+        return self.type == "databricks" and any((self.extra or {}).get(key) for key in ("warehouse_id", "http_path"))
+
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
         return {key: value for key, value in asdict(self).items() if key != "datasource_id"}
@@ -1678,6 +1682,8 @@ class AgentConfig:
             return cfg.database or physical
         if cfg.database:
             return cfg.database
+        if cfg.is_databricks_warehouse:
+            return cfg.schema or (cfg.extra or {}).get("schema_name", "")
         if cfg.path_pattern:
             files = get_files_from_glob_pattern(cfg.path_pattern, cfg.type)
             return files[0]["name"] if files else ""
@@ -2254,8 +2260,13 @@ class AgentConfig:
             # resolved snapshot. Fill omitted levels before pinning so they
             # cannot be mistaken for explicit API clears downstream.
             configured = self.current_db_config() if self.current_datasource else None
+            coordinates = ("catalog", "database", "schema")
+            if configured and configured.is_databricks_warehouse:
+                supplied_schema = runtime_db_context.pop("schema")
+                runtime_db_context["database"] = runtime_db_context["database"] or supplied_schema
+                coordinates = ("catalog", "database")
             inherit_defaults = True
-            for coordinate in ("catalog", "database", "schema"):
+            for coordinate in coordinates:
                 default = (
                     self.default_database_name()
                     if coordinate == "database" and configured is not None
@@ -2957,9 +2968,7 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
         dosi_db_config["schema"] = schema_name
     if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
         dosi_db_config["database"] = dosi_db_config["service_name"]
-    if dosi_db_config.get("type") == "databricks" and (
-        "warehouse_id" in dosi_db_config or "http_path" in dosi_db_config
-    ):
+    if db_config.is_databricks_warehouse:
         # Datus calls the Unity Catalog schema its database. Dosi's legacy
         # database key is a catalog, so only forward unambiguous coordinates.
         if database := dosi_db_config.pop("database", None):
@@ -2999,8 +3008,10 @@ def _apply_runtime_db_context_to_dosi_profile(
 
     if result.get("type") == "databricks" and ("warehouse_id" in result or "http_path" in result):
         if database := result.pop("database", None):
+            runtime_schema = _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"])
+            # Older callers may send both spellings with the configured default in one.
             result["schema"] = (
-                _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"]) or database
+                runtime_schema if runtime_schema and database == (db_config or {}).get("schema") else database
             )
     return result or db_config
 

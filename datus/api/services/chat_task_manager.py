@@ -698,17 +698,12 @@ class ChatTaskManager:
                 if defaults.path_pattern
                 else agent_config.default_database_name(datasource)
             )
-        if (
-            defaults
-            and defaults.type == "databricks"
-            and any((defaults.extra or {}).get(key) for key in ("warehouse_id", "http_path"))
-        ):
+        if defaults and defaults.is_databricks_warehouse:
             # A warehouse has a single level below catalog. Resolve the request's
             # two spellings before inheriting a database from a previous turn.
-            if request.database is None:
+            if request.db_schema is not None and not request.database:
                 request.database = request.db_schema
             request.db_schema = ""
-            default_database = default_database or defaults.schema or ""
             if not previous.get("database") and previous.get("schema"):
                 previous["database"] = previous["schema"]
         inherit = previous.get("datasource") == datasource

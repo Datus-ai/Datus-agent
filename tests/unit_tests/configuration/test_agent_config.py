@@ -278,6 +278,8 @@ class TestDosiDbProfile:
         assert selected == {**original, "catalog": "other", "schema": "orders"}
         pinned = _apply_runtime_db_context_to_dosi_profile(original, {"database": "sales", "schema": "orders"})
         assert pinned == {**original, "schema": "orders"}
+        pinned = _apply_runtime_db_context_to_dosi_profile(original, {"database": "orders", "schema": "sales"})
+        assert pinned == {**original, "schema": "orders"}
 
     @pytest.mark.parametrize("adapter,dialect", [("greenplum", "postgres"), ("spark", "hive")])
     def test_compatible_wire_profiles_use_the_engine_dialect(self, adapter, dialect):
@@ -3251,13 +3253,15 @@ class TestCompactConfigMidTurnKeys:
 
 
 @pytest.mark.parametrize(
-    "overrides,expected",
+    "adapter,overrides,expected",
     [
-        ({"catalog_name": "cat_b"}, ("cat_b", "", "")),
-        ({"database_name": "next_db"}, ("cat_a", "next_db", "")),
+        ("postgresql", {"catalog_name": "cat_b"}, ("cat_b", "", "")),
+        ("postgresql", {"database_name": "next_db"}, ("cat_a", "next_db", "")),
+        ("databricks", {"schema_name": "orders"}, ("cat_a", "orders", "")),
+        ("databricks", {"database": "analytics"}, ("cat_a", "analytics", "")),
     ],
 )
-def test_cli_parent_changes_do_not_splice_configured_children(tmp_path, overrides, expected):
+def test_cli_parent_changes_do_not_splice_configured_children(tmp_path, adapter, overrides, expected):
     cfg = AgentConfig(
         nodes={},
         home=str(tmp_path),
@@ -3265,7 +3269,8 @@ def test_cli_parent_changes_do_not_splice_configured_children(tmp_path, override
         services={
             "datasources": {
                 "warehouse": {
-                    "type": "postgresql",
+                    "type": adapter,
+                    **({"http_path": "/sql/1.0/warehouses/wh"} if adapter == "databricks" else {}),
                     "catalog": "cat_a",
                     "database": "analytics",
                     "schema": "tenant_a",
