@@ -309,7 +309,6 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
                 "system_prompt": "chat",
                 "workspace_root": str(workspace),
                 "tools": "db_tools.*,filesystem_tools.*,skills.*",
-                "max_turns": 20 if scale else 15,
             }
         },
         observability={"tracing": {"enabled": False}},
@@ -402,7 +401,7 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
     report = {
         "model": model,
         "context_length": 65536,
-        "max_turns": config.agentic_nodes["chat"]["max_turns"],
+        "max_turns": nodes[0].max_turns if nodes else None,
         "dataset": f"constructed empty SQLite; {catalog_size} tables, {len(core_tables)} selected",
         "fixture_seconds": round(started - fixture_started, 2),
         "database_bytes": database.stat().st_size,

@@ -211,9 +211,8 @@ class TestDeepSeekModel:
         ]
 
         for prompt in prompts:
-            # deepseek-v4-flash may spend part of the output budget on
-            # reasoning before emitting the final answer.
-            result = self.model.generate(prompt, max_tokens=512)
+            # Exercise the configured output budget, including any reasoning tokens.
+            result = self.model.generate(prompt)
 
             assert result is not None, f"Response should not be None for prompt: {prompt}"
             assert isinstance(result, str), "Response should be a string"
