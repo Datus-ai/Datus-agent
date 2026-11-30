@@ -276,6 +276,8 @@ class TestDosiDbProfile:
             original, {"catalog_name": "other", "database_name": "orders", "schema_name": ""}
         )
         assert selected == {**original, "catalog": "other", "schema": "orders"}
+        pinned = _apply_runtime_db_context_to_dosi_profile(original, {"database": "sales", "schema": "orders"})
+        assert pinned == {**original, "schema": "orders"}
 
     @pytest.mark.parametrize("adapter,dialect", [("greenplum", "postgres"), ("spark", "hive")])
     def test_compatible_wire_profiles_use_the_engine_dialect(self, adapter, dialect):

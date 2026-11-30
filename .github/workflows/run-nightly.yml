@@ -793,7 +793,8 @@ jobs:
             const warehouseSelected = '${{ steps.weekly.outputs.databricks }}' === 'true';
             const warehouseOnly = '${{ steps.weekly.outputs.warehouse_only }}' === 'true';
             const warehouseResult = '${{ steps.databricks_tests.outcome }}';
-            const requiredStepsSucceeded = policyResult === 'success' && cleanupOutcome === 'success'
+            const requiredStepsSucceeded = '${{ job.status }}' === 'success'
+              && policyResult === 'success' && cleanupOutcome === 'success'
               && (warehouseOnly || (testOutcome === 'success' && testExitCode === '0'))
               && (!warehouseSelected || warehouseResult === 'success');
             const testStatus = requiredStepsSucceeded

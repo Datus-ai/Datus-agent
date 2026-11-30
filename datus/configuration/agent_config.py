@@ -2999,7 +2999,9 @@ def _apply_runtime_db_context_to_dosi_profile(
 
     if result.get("type") == "databricks" and ("warehouse_id" in result or "http_path" in result):
         if database := result.pop("database", None):
-            result["schema"] = database
+            result["schema"] = (
+                _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"]) or database
+            )
     return result or db_config
 
 

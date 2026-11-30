@@ -9,19 +9,19 @@ from uuid import uuid4
 
 import pytest
 
-from datus.tools.func_tool.database import DBFuncTool
+from tests.nightly_requirements import require_opt_in_env
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.regression,
-    pytest.mark.skipif(os.getenv("ADAPTERS_DATABRICKS") != "1", reason="Set ADAPTERS_DATABRICKS=1 to use a warehouse"),
-]
+require_opt_in_env("ADAPTERS_DATABRICKS", "tests/integration/adapters/README.md")
+
+from datus_databricks import DatabricksConfig, DatabricksConnector  # noqa: E402
+
+from datus.tools.func_tool.database import DBFuncTool  # noqa: E402
+
+pytestmark = [pytest.mark.integration, pytest.mark.regression]
 
 
 @pytest.fixture(scope="module")
 def warehouse_config():
-    from datus_databricks import DatabricksConfig
-
     return DatabricksConfig(
         host=os.environ["DATABRICKS_HOST"],
         warehouse_id=os.environ["DATABRICKS_WAREHOUSE_ID"],
@@ -51,8 +51,6 @@ def native_cursor(warehouse_config):
 
 @pytest.fixture
 def db_tool(warehouse_config):
-    from datus_databricks import DatabricksConnector
-
     with closing(DatabricksConnector(warehouse_config)) as connector:
         yield DBFuncTool(connector)
 
