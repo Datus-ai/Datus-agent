@@ -4,12 +4,17 @@
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from datus.schemas.gen_visual_report_models import QueryResultFile
+from datus.utils.loggings import get_logger
+
+logger = get_logger(__name__)
 
 _RESULT_PATH = re.compile(r"^queries/[a-z0-9_]{1,64}\.json$")
 
@@ -36,12 +41,55 @@ def result_metadata(content: str) -> str:
 @lru_cache(maxsize=128)
 def _cached_metadata(path: str, size: int, mtime: int, ctime: int) -> str:
     # Old artifacts need no migration. Retain only metadata, never the large rows.
-    return result_metadata(Path(path).read_text(encoding="utf-8"))
+    return result_metadata(Path(path).read_bytes().decode("utf-8"))
+
+
+def _fingerprint(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _metadata_path(path: Path) -> Path:
+    return path.parent.parent / ".datus" / "preview" / path.name
+
+
+def cache_result_metadata(path: Path, content: str) -> None:
+    """Write a disposable summary after the authoritative result is committed."""
+    target = _metadata_path(path)
+    temporary = None
+    try:
+        if not target.resolve().is_relative_to(path.parent.parent.resolve()):
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fingerprint = _fingerprint(path)
+        # A concurrent writer may already have replaced our result. Never attach
+        # our metadata to somebody else's file identity.
+        if path.read_bytes() != content.encode("utf-8") or _fingerprint(path) != fingerprint:
+            return
+        payload = json.dumps({"fingerprint": fingerprint, "metadata": result_metadata(content)})
+        fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".metadata-")
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(payload)
+        os.replace(temporary, target)
+    except (OSError, ValueError):
+        # The cache is never a condition for saving or reading a valid artifact.
+        logger.debug("Cannot cache query metadata for %s", path, exc_info=True)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def read_preview_file(path: Path, relative: str) -> str:
     if not is_query_result(relative):
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes().decode("utf-8")
+    cached = _metadata_path(path)
+    try:
+        if cached.resolve().is_relative_to(path.parent.parent.resolve()):
+            payload = json.loads(cached.read_text(encoding="utf-8"))
+            if payload.get("fingerprint") == _fingerprint(path) and isinstance(payload.get("metadata"), str):
+                return payload["metadata"]
+    except (OSError, ValueError, AttributeError):
+        pass
     stat = path.stat()
     return _cached_metadata(str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 

@@ -498,6 +498,10 @@ class MetricArtifactToolsMixin:
             with staged_query_files(self.queries_dir, name, remove_suffixes=(".sql", ".sql.j2")) as staging:
                 for filename, content in files.items():
                     _atomic_write_text(staging / filename, content + "\n")
+            if kind == "report":
+                from datus.utils.artifact_preview import cache_result_metadata
+
+                cache_result_metadata(self.queries_dir / f"{name}.json", files[f"{name}.json"] + "\n")
             artifact_dir = self.dashboard_dir if kind == "dashboard" else self.report_dir
             warning = touch_manifest_after_save(artifact_dir / "manifest.json", timestamp=payload.executed_at)
             return self.target.record_mutation(
