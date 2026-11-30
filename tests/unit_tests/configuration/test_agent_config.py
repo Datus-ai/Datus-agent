@@ -246,6 +246,37 @@ class TestDbConfigFilterKwargs:
 
 
 class TestDosiDbProfile:
+    def test_databricks_uses_the_runtime_database_as_unity_catalog_schema(self):
+        db = DbConfig.filter_kwargs(
+            DbConfig,
+            {
+                "type": "databricks",
+                "host": "workspace",
+                "warehouse_id": "wh",
+                "catalog": "main",
+                "schema": "analytics",
+                "database": "sales",
+                "auth_mode": "oauth_m2m",
+                "client_id": "test-id",
+                "client_secret": "test-secret",
+            },
+        )
+        original = _db_config_to_dosi_profile(db)
+        assert original == {
+            "type": "databricks",
+            "host": "workspace",
+            "warehouse_id": "wh",
+            "catalog": "main",
+            "schema": "sales",
+            "auth_mode": "oauth_m2m",
+            "client_id": "test-id",
+            "client_secret": "test-secret",
+        }
+        selected = _apply_runtime_db_context_to_dosi_profile(
+            original, {"catalog_name": "other", "database_name": "orders", "schema_name": ""}
+        )
+        assert selected == {**original, "catalog": "other", "schema": "orders"}
+
     @pytest.mark.parametrize("adapter,dialect", [("greenplum", "postgres"), ("spark", "hive")])
     def test_compatible_wire_profiles_use_the_engine_dialect(self, adapter, dialect):
         from datus.tools.semantic_tools.dosi.dialects import resolve_profile_dialect

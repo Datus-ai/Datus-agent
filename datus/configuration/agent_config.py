@@ -2957,6 +2957,13 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
         dosi_db_config["schema"] = schema_name
     if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
         dosi_db_config["database"] = dosi_db_config["service_name"]
+    if dosi_db_config.get("type") == "databricks" and (
+        "warehouse_id" in dosi_db_config or "http_path" in dosi_db_config
+    ):
+        # Datus calls the Unity Catalog schema its database. Dosi's legacy
+        # database key is a catalog, so only forward unambiguous coordinates.
+        if database := dosi_db_config.pop("database", None):
+            dosi_db_config["schema"] = database
     return dosi_db_config
 
 
@@ -2990,6 +2997,9 @@ def _apply_runtime_db_context_to_dosi_profile(
         elif runtime_db_context and any(runtime_db_context.get(key) is not None for key in aliases):
             result.pop(canonical_key, None)
 
+    if result.get("type") == "databricks" and ("warehouse_id" in result or "http_path" in result):
+        if database := result.pop("database", None):
+            result["schema"] = database
     return result or db_config
 
 

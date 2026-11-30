@@ -286,6 +286,39 @@ def test_nightly_installs_p0_plugins_only_through_managed_store():
     assert "EXTERNAL_REPOS_ROOT" in next(line for line in script.splitlines() if line.startswith("export LOG_FILE"))
 
 
+@pytest.mark.parametrize(
+    ("schedule_key", "group", "base", "weekly", "only"),
+    [
+        ("nightly-2026-11-29", "", "", True, False),
+        ("nightly-2026-11-30", "", "", False, False),
+        ("", "", "", False, False),
+        ("", "Databricks SQL Warehouse", "", True, True),
+        ("nightly-2026-11-29", "Trino Adapter Tests", "", False, False),
+        ("nightly-2026-11-29", "Databricks SQL Warehouse", "main", False, False),
+    ],
+)
+def test_weekly_databricks_selection(tmp_path, schedule_key, group, base, weekly, only):
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["run-nightly"]["steps"]
+    selector = next(step["run"] for step in steps if step.get("id") == "weekly")
+    output = tmp_path / "outputs"
+    subprocess.run(
+        [sys.executable, "-c", selector],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "SCHEDULE_KEY": schedule_key,
+            "NIGHTLY_GROUP_FILTER": group,
+            "PRODUCT_TEST_BASE_REF": base,
+        },
+        check=True,
+        timeout=10,
+    )
+    assert output.read_text().splitlines() == [
+        f"databricks={str(weekly).lower()}",
+        f"warehouse_only={str(only).lower()}",
+    ]
+
+
 def test_nightly_consumes_policy_releases_without_native_build_jobs():
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert set(workflow["jobs"]) == {"run-nightly"}
