@@ -2186,6 +2186,38 @@ class TestDBFuncToolExecuteSql:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "error_code, connector_error, expect_timeout_guidance",
+        [
+            ("500002", "read timeout", True),
+            (None, "error_code=500002, error_message=Connection to database timed out: read timeout", True),
+            (None, "error_code=500006, error_message=Unknown column", False),
+        ],
+    )
+    async def test_registered_sql_explains_connection_timeout_recovery(
+        self, error_code, connector_error, expect_timeout_guidance
+    ):
+        from datus.schemas.node_models import ExecuteSQLResult
+
+        connector = Mock(dialect="sqlite", supports_query_timeout_override=False)
+        connector.get_databases.return_value = []
+        connector.execute_query.return_value = ExecuteSQLResult(
+            success=False, error=connector_error, error_code=error_code
+        )
+        db = self._make_tool(connector)
+        tool = db.to_function_tool(db.execute_sql)
+        sql = "SELECT 1"
+
+        result = await tool.on_invoke_tool(None, json.dumps({"sql": sql}))
+
+        assert result["success"] == 0
+        assert result["result"] is None
+        assert result["error"].startswith(connector_error)
+        assert ("resubmitting the same SQL" in result["error"]) is expect_timeout_guidance
+        assert ("result is unverified" in result["error"]) is expect_timeout_guidance
+        connector.execute_query.assert_called_once_with(sql, result_format="list")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "override, seconds, guidance",
         [
             (None, 2, "Do not retry write statements without checking their outcome."),
