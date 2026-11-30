@@ -72,6 +72,7 @@ class ManagedPluginRuntime:
         check: bool = True,
         cwd: Path | None = None,
         timeout: float | None = None,
+        stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         host_home = Path.home()
         env = os.environ.copy()
@@ -88,6 +89,7 @@ class ManagedPluginRuntime:
                 check=False,
                 capture_output=True,
                 text=True,
+                input=stdin,
                 env=env,
                 cwd=cwd or self.home,
                 timeout=timeout,

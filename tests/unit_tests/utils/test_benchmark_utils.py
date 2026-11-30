@@ -988,3 +988,66 @@ class TestSingleFileGoldProviderRouting:
         result = provider.fetch("t1")
         assert result.dataframe is None
         assert "california_schools" in result.error
+
+
+def test_manifest_picks_current_attempt_with_legacy_trajectories_in_same_run(tmp_path):
+    from datus.utils.benchmark_utils import BenchmarkEvaluator
+
+    save = tmp_path / "save" / "sales" / "run"
+    trajectory = tmp_path / "trajectories" / "sales" / "run"
+    trajectory.mkdir(parents=True)
+    task_dir = save / "tasks" / "retried"
+    task_dir.mkdir(parents=True)
+    legacy = {"workflow": {"nodes": [{"id": "out", "type": "output", "result": {"success": True, "status": "done"}}]}}
+    for task in ("old", "retried"):
+        (trajectory / f"{task}_1700000000.yaml").write_text(yaml.safe_dump(legacy))
+        (save / f"{task}.csv").write_text("n\n1\n")
+    native_file = "task_retried.attempt-2.yaml"
+    native = {
+        "artifact_type": "trajectory",
+        "schema_version": 1,
+        "task_id": "retried",
+        "status": "completed",
+        "nodes": [
+            {
+                "id": "out",
+                "type": "output",
+                "status": "completed",
+                "actions": [{"name": "read_file", "role": "tool", "status": "success", "content": "orders.sql"}],
+            }
+        ],
+    }
+    (trajectory / native_file).write_text(yaml.safe_dump(native))
+    manifest = {
+        "artifact_type": "task_output",
+        "schema_version": 1,
+        "task_id": "retried",
+        "trajectory": {"path": native_file},
+        "outputs": [{"name": "sql_result", "root": "save", "path": "retried.csv"}],
+    }
+    manifest_file = task_dir / "task-output.json"
+    manifest_file.write_text(json.dumps(manifest))
+    provider = CsvPerTaskResultProvider(str(save))
+    evaluator = BenchmarkEvaluator(trajectory_parser=None, result_provider=provider, gold_result_provider=provider)
+
+    def evaluate():
+        return evaluator.evaluate_directory(
+            str(tmp_path / "trajectories"), ["old", "retried"], "sales", "run", save_run_root=save
+        )
+
+    report = evaluate()
+    assert report.task_ids["matched_task_ids"] == "old,retried"
+    assert report.details["retried"]["tool_calls"] == {"read_file": 1}
+
+    native.update(status="failed", error={"type": "timeout", "message": "tool timed out"})
+    (trajectory / native_file).write_text(yaml.safe_dump(native))
+    failed = evaluate()
+    assert failed.task_ids["matched_task_ids"] == "old"
+    assert failed.task_ids["failed_task_ids"] == "retried"
+    assert "tool timed out" in failed.details["retried"]["errors"]
+
+    manifest["trajectory"] = None
+    manifest_file.write_text(json.dumps(manifest))
+    missing = evaluate()
+    assert missing.task_ids["matched_task_ids"] == "old"
+    assert missing.task_ids["failed_task_ids"] == "retried"

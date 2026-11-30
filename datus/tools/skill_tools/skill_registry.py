@@ -10,9 +10,12 @@ and provides lazy loading of skill content.
 """
 
 import logging
+import os
 import re
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 import yaml
@@ -26,6 +29,24 @@ logger = logging.getLogger(__name__)
 
 # Regex to extract YAML frontmatter from SKILL.md
 FRONTMATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+MARKETPLACE_RECEIPT = ".datus-marketplace"
+
+
+@contextmanager
+def marketplace_write_lock(directory: Path):
+    """Serialize managed installs and removes across CLI processes."""
+    lock_path = directory / ".datus-marketplace.lock"
+    if os.name == "nt":
+        from datus.storage.semantic_model.artifact_file import windows_file_lock
+
+        with windows_file_lock(lock_path):
+            yield
+    else:
+        import fcntl
+
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            yield
 
 
 class SkillRegistry:
@@ -70,7 +91,13 @@ class SkillRegistry:
                 defaults without consulting CWD/project configuration.
         """
         self.config = config or SkillConfig.from_dict({}, agent_config=agent_config)
-        self._directories = directories or self.config.directories
+        self._directories = list(directories or self.config.directories)
+        if (
+            directories is None
+            and self.config.install_dir != "~/.datus/skills"
+            and self.config.install_dir not in self._directories
+        ):
+            self._directories.append(self.config.install_dir)
         self._skills: Dict[str, SkillMetadata] = {}
         self._scanned = False
         self._lock = threading.Lock()
@@ -178,6 +205,8 @@ class SkillRegistry:
 
             # Create metadata from frontmatter
             metadata = SkillMetadata.from_frontmatter(frontmatter, path.parent)
+            if self._managed_location(metadata) and (path.parent / MARKETPLACE_RECEIPT).is_file():
+                metadata.source = "marketplace"
             return metadata
 
         except yaml.YAMLError as e:
@@ -344,6 +373,12 @@ class SkillRegistry:
         with self._lock:
             return len(self._skills)
 
+    def _managed_location(self, skill: SkillMetadata) -> bool:
+        directory = Path(self.config.install_dir).expanduser().resolve()
+        return (
+            skill.location.parent == directory and skill.location.name == skill.name and not skill.location.is_symlink()
+        )
+
     def install_skill(self, name: str, skill_dir: Path) -> Optional[SkillMetadata]:
         """Register a marketplace-installed skill.
 
@@ -370,6 +405,8 @@ class SkillRegistry:
             logger.error(f"Marketplace skill name mismatch: requested '{name}' but SKILL.md declares '{metadata.name}'")
             return None
 
+        if self._managed_location(metadata):
+            (skill_dir / MARKETPLACE_RECEIPT).touch()
         metadata.source = "marketplace"
         with self._lock:
             self._skills[metadata.name] = metadata
@@ -379,7 +416,7 @@ class SkillRegistry:
     def remove_skill(self, name: str) -> bool:
         """Remove a skill from the registry.
 
-        Does NOT delete files from disk.
+        Remove files only for installations carrying a receipt in the configured marketplace directory.
 
         Args:
             name: Skill name
@@ -387,9 +424,19 @@ class SkillRegistry:
         Returns:
             True if removed, False if not found
         """
-        with self._lock:
-            if name in self._skills:
-                del self._skills[name]
-                logger.info(f"Removed skill from registry: {name}")
-                return True
+        skill = self.get_skill(name)
+        if skill is None:
             return False
+        if skill.source == "marketplace" and self._managed_location(skill):
+            with marketplace_write_lock(skill.location.parent):
+                if not skill.location.is_symlink() and (skill.location / MARKETPLACE_RECEIPT).is_file():
+                    # Detach the whole install before deleting it so scans never rediscover a partial bundle.
+                    with TemporaryDirectory(dir=skill.location.parent.parent) as trash:
+                        skill.location.rename(Path(trash) / "removed")
+                with self._lock:
+                    self._skills.pop(name, None)
+        else:
+            with self._lock:
+                self._skills.pop(name, None)
+        logger.info(f"Removed skill from registry: {name}")
+        return True

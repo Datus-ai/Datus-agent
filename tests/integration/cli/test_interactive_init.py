@@ -13,6 +13,18 @@ set_tracing_disabled(True)
 pytestmark = [pytest.mark.nightly, pytest.mark.provider_health]
 
 
+def test_deepseek_connectivity(tmp_path):
+    init = InteractiveInit(user_home=str(tmp_path))
+    init._pending_probe = {
+        "type": "deepseek",
+        "api_key": os.environ["DEEPSEEK_API_KEY"],
+        "model": os.environ["CI_DEEPSEEK_MODEL_NAME"],
+        "base_url": "https://api.deepseek.com",
+    }
+    success, error = init._test_llm_connectivity()
+    assert success, error
+
+
 class TestInitKimiConnectivity:
     """Integration test for kimi-k3 LLM connectivity during interactive init."""
 

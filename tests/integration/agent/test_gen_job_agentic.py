@@ -13,13 +13,6 @@ Two tiers:
   single-database ETL scenario (CREATE TABLE + INSERT ... SELECT) on an
   ISOLATED SQLite copy.
 
-Scope note: ``gen_job`` absorbed the migration subagent and can drive cross-DB
-transfers, but a clean second writable warehouse cannot be arranged
-deterministically in the nightly environment. Per the issue guidance, this
-smoke is intentionally scoped to a single-DB DDL/DML job on the isolated SQLite
-copy. The cross-DB ``transfer_query_result`` path stays covered by the unit
-tier.
-
 Isolation mirrors the gen_table test: copy the shared
 ``california_schools.sqlite`` to a tmp dir, repoint every datasource whose URI
 is that shared file to the copy, then clear the DBManager CLI cache. This
@@ -43,30 +36,6 @@ from datus.tools.db_tools import db_manager as _db_manager
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
-
-
-def _table_names(db_path: Path) -> set[str]:
-    """Return the set of user table names in a SQLite file."""
-    con = sqlite3.connect(str(db_path))
-    try:
-        rows = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    finally:
-        con.close()
-    return {r[0] for r in rows}
-
-
-def _quote_ident(name: str) -> str:
-    """Quote a SQL identifier so LLM-chosen table names are interpolated safely."""
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _row_count(db_path: Path, table: str) -> int:
-    """Return the row count of a table in a SQLite file."""
-    con = sqlite3.connect(str(db_path))
-    try:
-        return int(con.execute(f"SELECT COUNT(*) FROM {_quote_ident(table)}").fetchone()[0])
-    finally:
-        con.close()
 
 
 def _isolate_shared_sqlite(nightly_agent_config, tmp_dir: Path) -> Path:
@@ -153,7 +122,6 @@ class TestGenJobAgenticRealLLM:
     async def test_execute_stream_runs_single_db_etl(self, isolated_job_config):
         """LLM creates a target table and loads it from schools; last action SUCCESS."""
         config, db_path = isolated_job_config
-        tables_before = _table_names(db_path)
 
         node = GenJobAgenticNode(
             agent_config=config,
@@ -186,18 +154,6 @@ class TestGenJobAgenticRealLLM:
             f"last action_type should be gen_job_response, got {last.action_type}"
         )
 
-        # The ETL output must land in the ISOLATED copy: a new table was created
-        # and it holds at least one loaded row. Name-agnostic so the smoke stays
-        # robust to LLM identifier choices while still proving DDL + DML ran.
-        tables_after = _table_names(db_path)
-        new_tables = tables_after - tables_before
-        assert new_tables, f"no new table created in isolated db; before={tables_before}, after={tables_after}"
-
-        created = sorted(new_tables)[0]
-        query_result = node.db_func_tool.read_query(f"SELECT COUNT(*) AS n FROM {_quote_ident(created)}")
-        assert query_result.success == 1, f"job target table {created!r} not queryable: {query_result}"
-        # The ETL INSERT loaded rows, so the target table is non-empty. We read
-        # the count back through SQLite directly (the connector result is a
-        # compressed envelope) to assert a concrete, deterministic row count.
-        loaded_rows = _row_count(db_path, created)
-        assert loaded_rows >= 1, f"ETL target table {created!r} has no loaded rows: {loaded_rows}"
+        with sqlite3.connect(db_path) as db:
+            expected = db.execute("SELECT COUNT(*) FROM schools").fetchall()
+            assert db.execute("SELECT total_schools FROM nightly_job_school_summary").fetchall() == expected

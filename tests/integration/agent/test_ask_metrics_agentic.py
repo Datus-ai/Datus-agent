@@ -17,6 +17,8 @@ workspace models.
 
 import csv
 import io
+import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -98,7 +100,7 @@ class TestAskMetricsAgentic:
         node.input = AskMetricsNodeInput(
             user_message=(
                 "Using the available metrics, how many distinct schools are in the FRPM dataset, "
-                "and what is the total K-12 enrollment? List the metrics first, then query them."
+                "and what is the total K-12 enrollment? List the metrics first, then query them. Give exact counts."
             ),
         )
 
@@ -114,32 +116,17 @@ class TestAskMetricsAgentic:
         assert actions[0].role == ActionRole.USER
         assert actions[0].status == ActionStatus.PROCESSING
 
-        # The agent must have actually used the metric tools (not answered from
-        # thin air): at least one successful query_metrics / list_metrics call.
-        metric_tool_calls = [
-            a
-            for a in actions
-            if a.role == ActionRole.TOOL
-            and a.action_type in ("query_metrics", "list_metrics")
-            and a.status == ActionStatus.SUCCESS
-        ]
-        assert metric_tool_calls, (
-            f"ask_metrics should call list_metrics/query_metrics, got tool actions: "
-            f"{[a.action_type for a in actions if a.role == ActionRole.TOOL]}"
-        )
+        successful_tools = {
+            a.action_type for a in actions if a.role == ActionRole.TOOL and a.status == ActionStatus.SUCCESS
+        }
+        assert {"list_metrics", "query_metrics"} <= successful_tools, successful_tools
+        assert node.result.success, node.result.error
 
-        # Terminal action is a successful completion.
-        assert actions[-1].status == ActionStatus.SUCCESS, (
-            f"Last action should be SUCCESS, got {actions[-1].status}: {actions[-1].output}"
-        )
-
-        # The final answer should carry a real number from the query (the metric
-        # values are in the millions / thousands), not just an acknowledgement.
-        final_text = ""
-        for action in reversed(actions):
-            if action.role == ActionRole.ASSISTANT and action.output:
-                final_text = str(action.output)
-                break
-        assert any(ch.isdigit() for ch in final_text), (
-            f"Answer should contain a numeric metric value, got: {final_text[:500]}"
-        )
+        source = ask_metrics_agent_config.current_db_config().uri.removeprefix("sqlite:///")
+        with sqlite3.connect(source) as db:
+            schools, enrollment = db.execute(
+                'SELECT COUNT(DISTINCT CDSCode), SUM("Enrollment (K-12)") FROM frpm'
+            ).fetchone()
+        answer = node.result.markdown_report.replace(",", "")
+        for number in (schools, enrollment):
+            assert re.search(rf"\b{int(number)}\b", answer), answer

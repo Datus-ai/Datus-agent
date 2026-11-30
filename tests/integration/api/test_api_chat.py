@@ -19,8 +19,10 @@ so that total LLM round-trips stay minimal.
 
 import argparse
 import asyncio
+import csv
 import json
 import shutil
+import sqlite3
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -530,3 +532,71 @@ class TestAPIChatN9:
             )
         ).json()
         assert body["success"] is False
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(300)
+def test_successful_chat_can_be_archived(tmp_path):
+    """Archive the executed query from a live chat, then read back its CSV row."""
+    from tests.integration.api.test_api import live_workflow_server
+
+    question = (
+        "Using SQL, return one row with a single column total: the sum of order amounts in the East region. "
+        "Execute the query, then return the verified SQL and the exact total."
+    )
+    with live_workflow_server(tmp_path) as (client, database):
+        stream = client.post("/api/v1/chat/stream", json={"message": question, "subagent_id": "gen_sql"})
+        stream.raise_for_status()
+        events = parse_sse_body(stream.text)
+        assert not find_events(events, "error"), events
+        assert find_event(events, "end") is not None, events
+        session = find_event(events, "session")
+        assert session, events
+        sid = session["data"]["session_id"]
+        contents = [
+            item
+            for event in find_events(events, "message")
+            if event["data"]["payload"]["role"] == "assistant"
+            for item in event["data"]["payload"]["content"]
+        ]
+        queries = {
+            item["payload"]["callToolId"]: item["payload"]["toolParams"]["sql"]
+            for item in contents
+            if item["type"] == "call-tool" and item["payload"]["toolName"] == "execute_sql"
+        }
+        with sqlite3.connect(database) as db:
+            db.execute("PRAGMA query_only=ON")
+            oracle = db.execute("SELECT SUM(amount) FROM orders WHERE region='East'").fetchall()
+            # Archive the SQL attached to a successful tool result shown to the client.
+            verified = [
+                queries[item["payload"]["callToolId"]]
+                for item in contents
+                if item["type"] == "call-tool-result"
+                and item["payload"]["toolName"] == "execute_sql"
+                and item["payload"]["result"]["success"] == 1
+                and str(oracle[0][0]) in json.dumps(item["payload"]["result"]["result"])
+            ]
+            assert verified, contents
+            sql = verified[-1]
+            assert db.execute(sql).fetchall() == oracle
+
+        response = client.post(
+            "/api/v1/success-stories",
+            json={
+                "session_id": sid,
+                "subagent_id": "gen_sql",
+                "user_message": question,
+                "sql": sql,
+            },
+        )
+        response.raise_for_status()
+        archived = response.json()
+        assert archived["success"] is True, archived
+        csv_path = tmp_path / ".datus" / "benchmark" / "gen_sql" / "success_story.csv"
+        assert Path(archived["data"]["csv_path"]).resolve() == csv_path.resolve()
+        with csv_path.open(encoding="utf-8", newline="") as saved:
+            (row,) = csv.DictReader(saved)
+        assert row["session_id"] == sid and row["subagent_name"] == "gen_sql"
+        assert row["user_message"] == question and row["sql"] == sql
+        assert row["timestamp"] == archived["data"]["timestamp"]

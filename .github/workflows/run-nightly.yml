@@ -55,11 +55,17 @@ on:
         default: ""
         type: string
     secrets:
+      CI_DEEPSEEK_API_KEY:
+        description: "API credential for DeepSeek nightly runs."
+        required: true
       RELEASE_BOT_TOKEN:
         description: "Read token for private repositories required by Nightly."
         required: true
+      SLACK_NOTIFY_CI_URL:
+        description: "Incoming webhook for the private nightly CI channel."
+        required: false
       FEISHU_NOTIFY_CI_URL:
-        description: "Optional failure-notification webhook for direct reusable calls."
+        description: "Feishu notification webhook supplied by the organization."
         required: false
 
 permissions:
@@ -74,6 +80,7 @@ concurrency:
 
 jobs:
   run-nightly:
+    timeout-minutes: 360
     runs-on: [self-hosted, Linux, X64]
     env:
       DATUS_AGENT_REF: ${{ inputs.datus_agent_ref || github.ref_name }}
@@ -257,12 +264,15 @@ jobs:
             --reinstall-package datus-hana \
             --reinstall-package datus-storage-base \
             --reinstall-package datus-storage-postgresql \
-            pytest-playwright \
+            pytest-playwright slack-sdk aiohttp lark-oapi \
             ./external/datus-storage-adapters/datus-storage-base \
             "./external/datus-storage-adapters/datus-storage-postgresql[dev]" \
             ./external/datus-db-adapters/datus-db-core \
             ./external/datus-db-adapters/datus-sqlalchemy \
-            ./external/datus-db-adapters/datus-snowflake \
+            "./external/datus-db-adapters/datus-snowflake[aws]" \
+            ./external/datus-db-adapters/datus-athena \
+            ./external/datus-db-adapters/datus-clickzetta \
+            ./external/datus-db-adapters/datus-redshift \
             ./external/datus-db-adapters/datus-bigquery \
             ./external/datus-db-adapters/datus-postgresql \
             ./external/datus-db-adapters/datus-mysql \
@@ -452,6 +462,16 @@ jobs:
           done
           echo "Environment variables loaded successfully"
 
+      - name: Select the nightly DeepSeek model
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.CI_DEEPSEEK_API_KEY }}
+          CI_DEEPSEEK_MODEL_NAME: ${{ vars.CI_DEEPSEEK_MODEL_NAME }}
+        run: |
+          : "${DEEPSEEK_API_KEY:?Set GitHub secret CI_DEEPSEEK_API_KEY}"
+          : "${CI_DEEPSEEK_MODEL_NAME:?Set GitHub variable CI_DEEPSEEK_MODEL_NAME}"
+          printf 'DEEPSEEK_API_KEY=%s\nCI_DEEPSEEK_MODEL_NAME=%s\n' "$DEEPSEEK_API_KEY" "$CI_DEEPSEEK_MODEL_NAME" >> "$GITHUB_ENV"
+          uv run python ci/configure_nightly_model.py conf/agent.yml
+
       - name: Enable strict nightly test requirements
         run: |
           echo "DATUS_STRICT_NIGHTLY_REQUIREMENTS=1" >> $GITHUB_ENV
@@ -619,8 +639,11 @@ jobs:
 
       - name: Run nightly tests
         id: nightly_tests
-        timeout-minutes: 150
+        timeout-minutes: 330
         env:
+          FEISHU_NOTIFY_CI_URL: ${{ secrets.FEISHU_NOTIFY_CI_URL }}
+          SLACK_NOTIFY_CI_URL: ${{ secrets.SLACK_NOTIFY_CI_URL }}
+          DATUS_E2E_SLACK_GROUP_ID: ${{ vars.DATUS_E2E_SLACK_GROUP_ID }}
           EXTERNAL_REPOS_ROOT: ${{ github.workspace }}/external
           NIGHTLY_PYTEST_BASETEMP: ${{ runner.temp }}/datus-agent-nightly-pytest-${{ github.run_id }}-${{ github.run_attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

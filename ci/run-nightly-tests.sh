@@ -46,8 +46,7 @@ AGENT_TEST_CONFIG_BACKUP="${AGENT_TEST_CONFIG_BACKUP:-${TMPDIR:-/tmp}/datus-agen
 export LOG_FILE NIGHTLY_MANIFEST_FILE NIGHTLY_FAILURE_CLASSIFICATION_FILE PROVIDER_COVERAGE_MANIFEST_FILE NIGHTLY_TRACE_REFERENCES_FILE NIGHTLY_TRACE_SUMMARY_FILE NIGHTLY_PROCESS_DIAGNOSTICS_FILE NIGHTLY_HOME NIGHTLY_PROJECT_ROOT UNIT_TEST_HOME NIGHTLY_PYTEST_BASETEMP NIGHTLY_STARTED_AT EXTERNAL_REPOS_ROOT UV_CACHE_DIR
 
 NIGHTLY_PYTEST_ROOTS=(tests/integration tests/regression)
-# This cloud acceptance has no credentialed nightly group yet. Ignore it before
-# import so strict collection does not require its explicitly opt-in credentials.
+# The dedicated Snowflake group supplies its opt-in before module import.
 NIGHTLY_OPTIONAL_CLOUD_IGNORES=(--ignore tests/integration/adapters/test_snowflake_secrets.py)
 
 prepare_nightly_case_scope() {
@@ -1137,7 +1136,6 @@ trap handle_interrupt INT TERM
 rm -f "$AGENT_TEST_CONFIG_BACKUP"
 
 export DATUS_STRICT_NIGHTLY_REQUIREMENTS="${DATUS_STRICT_NIGHTLY_REQUIREMENTS:-1}"
-# Qwen init/capacity cases are excluded by the DeepSeek-only case scope.
 export ADAPTERS_PG="${ADAPTERS_PG:-1}"
 export ADAPTERS_MYSQL="${ADAPTERS_MYSQL:-1}"
 export ADAPTERS_CH="${ADAPTERS_CH:-1}"
@@ -2178,7 +2176,7 @@ run_logged "Gen Agent Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJE
   --deselect tests/integration/agent/test_semantic_modeling_agentic.py::test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm \
   --tb=short --verbose --timeout=600 --timeout-method=thread --reruns 1 --reruns-delay 5
 
-run_logged "Core Acceptance Tests" run_with_agent_home "${NIGHTLY_HOME}/core-acceptance/home" "${NIGHTLY_HOME}/core-acceptance/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/unit_tests/tools/registry/test_capabilities.py::test_generated_catalog_matches_source tests/integration/agent/test_core_acceptance.py tests/integration/agent/test_datasource_switch_acceptance.py tests/integration/api/test_chat_acceptance.py tests/integration/api/test_semantic_session_acceptance.py tests/integration/agent/test_semantic_modeling_agentic.py::test_dosi_authoring_validates_reconciles_and_queries_without_llm -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/core-acceptance"
+run_logged "Core Acceptance Tests" run_with_agent_home "${NIGHTLY_HOME}/core-acceptance/home" "${NIGHTLY_HOME}/core-acceptance/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/unit_tests/tools/registry/test_capabilities.py::test_generated_catalog_matches_source tests/integration/storage/test_platform_doc_acceptance.py tests/integration/agent/test_core_acceptance.py tests/integration/agent/test_datasource_switch_acceptance.py tests/integration/api/test_chat_acceptance.py tests/integration/api/test_semantic_session_acceptance.py tests/integration/agent/test_semantic_modeling_agentic.py::test_dosi_authoring_validates_reconciles_and_queries_without_llm -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/core-acceptance"
 run_logged "Core Real Model Tests" run_with_agent_home "${NIGHTLY_HOME}/core-real-model/home" "${NIGHTLY_HOME}/core-real-model/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/agent/test_core_live.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/core-real-model"
 run_logged "PostgreSQL Agent Storage Tests" run_with_agent_home "${NIGHTLY_HOME}/postgresql-agent-storage/home" "${NIGHTLY_HOME}/postgresql-agent-storage/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/storage/test_postgresql_semantic_kb.py tests/integration/storage/test_postgresql_feedback_store.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/postgresql-agent-storage"
 run_logged "SQL Policy Plugin Tests" run_with_agent_home "${NIGHTLY_HOME}/sql-policy-plugin/home" "${NIGHTLY_HOME}/sql-policy-plugin/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/sql-policy-plugin"
@@ -2192,6 +2190,8 @@ run_logged "Web UI Nightly Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_
 # so the broad "tests/" collection used by Main/Product E2E does not duplicate
 # them before their required server/compose setup is ready.
 NIGHTLY_DEDICATED_SUITE_DESELECTS=(
+  --deselect tests/integration/cli/test_init_live.py
+  --deselect tests/integration/models/test_deepseek_capacity_live.py
   --deselect tests/integration/tools/test_mcp_server.py
   --deselect tests/integration/agent/test_semantic_modeling_agentic.py
   --deselect tests/integration/agent/test_gen_dashboard_agentic.py
@@ -2239,7 +2239,7 @@ else
   # Keep Superset's production 50/s limit; earlier contracts must not consume
   # the next contract's budget or leak persisted dashboard/plugin state.
   run_compose_suite "Superset Product Tests - Chart Lifecycle" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-chart-lifecycle/home" "${NIGHTLY_HOME}/superset-chart-lifecycle/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/tools/test_bi_chart_lifecycle.py::test_table_grouping_repair_and_deleted_chart_validation -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-chart-lifecycle"
-  run_compose_suite "Superset Product Tests - Bootstrap" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-bootstrap/home" "${NIGHTLY_HOME}/superset-bootstrap/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-bootstrap"
+  run_compose_suite "Superset Product Tests - Bootstrap" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-bootstrap/home" "${NIGHTLY_HOME}/superset-bootstrap/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-bootstrap"
   run_compose_suite "Superset Product Tests - Dashboard" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-dashboard/home" "${NIGHTLY_HOME}/superset-dashboard/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-dashboard"
 fi
 run_compose_suite "BI Orchestration Contracts" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm --tb=short --verbose --timeout=600 --timeout-method=thread
@@ -2264,12 +2264,12 @@ run_compose_suite "GaussDB Adapter Tests" "$GAUSSDB_COMPOSE" "gaussdb:600" -- ru
 # Express has a dedicated memory budget and starts after other heavy services stop.
 run_compose_suite "HANA Agent Tests" "$HANA_COMPOSE" "hana:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest tests/integration/tools/test_hana_semantic_verification.py tests/integration/agent/test_hana_chat_agentic.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread
 
-# The provisioned vision model is not DeepSeek. Retain the manual lifecycle
-# helpers, but do not download or start it in the DeepSeek-only CI baseline.
-log "Skipping Self-hosted Vision Tests: CI real-provider tests are restricted to DeepSeek."
-manifest_record_suite "Self-hosted Vision Tests" blocking command skipped 0 "$(utc_now)" "$(utc_now)"
 
-run_logged_warn_only "Provider Health Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m "nightly and provider_health" "${NIGHTLY_PYTEST_ROOTS[@]}" "${NIGHTLY_FREQUENCY_DESELECTS[@]}" "${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}" --tb=short --verbose --timeout=300 --timeout-method=thread --reruns 1 --reruns-delay 5
+run_logged "DeepSeek Init and Capacity Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly DATUS_RUN_LIVE_INIT=1 DATUS_RUN_LIVE_INIT_SCALE=1 DATUS_RUN_LIVE_CAPACITY=1 uv run pytest tests/integration/cli/test_init_live.py tests/integration/models/test_deepseek_capacity_live.py --tb=short --timeout=1200 --timeout-method=thread
+run_logged "Snowflake Secret Tests" env ADAPTERS_SNOWFLAKE_SECRETS=1 uv run --no-sync pytest tests/integration/adapters/test_snowflake_secrets.py --tb=short --timeout=300
+run_logged "Inceptor Adapter Tests" env DOSI_TEST_HIVE_CONNECTIONS="${DATUS_E2E_INCEPTOR_CONNECTIONS:-}" DOSI_TEST_HIVE_CONNECTION=inceptor uv run --no-sync pytest tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics --tb=short --timeout=300
+
+run_logged "Provider Health Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m "nightly and provider_health" "${NIGHTLY_PYTEST_ROOTS[@]}" "${NIGHTLY_FREQUENCY_DESELECTS[@]}" "${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}" --tb=short --verbose --timeout=300 --timeout-method=thread --reruns 1 --reruns-delay 5
 
 run_logged_unfiltered "Flaky Log Classification" uv run python ci/check_flaky_registry.py --registry ci/flaky-registry.yml --log-file "$LOG_FILE" --warn-only
 
@@ -2277,10 +2277,13 @@ if [ -n "${PRODUCT_EXECUTION_DIR:-}" ]; then
   run_logged_unfiltered "Product Execution Evidence" uv run python ci/plan-product-tests.py --verify-execution "$PRODUCT_EXECUTION_DIR"
 fi
 
+collect_nightly_trace_diagnostics
+if [ -z "$NIGHTLY_GROUP_FILTER" ] && [ -z "${PRODUCT_TEST_BASE_REF:-}" ]; then
+  run_logged_unfiltered "Required E2E Evidence" uv run --no-sync python ci/harness/verify_nightly_e2e.py --manifest "$NIGHTLY_MANIFEST_FILE" --traces "$NIGHTLY_TRACE_SUMMARY_FILE"
+fi
 manifest_finalize
 provider_coverage_finalize
 failure_classification_finalize
-collect_nightly_trace_diagnostics
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "log_file=$LOG_FILE" >> "$GITHUB_OUTPUT"

@@ -116,13 +116,7 @@ also checks asynchronous I/O, disk space and available memory before bootstrap.
 A failure at an earlier check does not certify the remaining prerequisites.
 Host administrators must apply these settings before running the group.
 
-`Self-hosted Vision Tests` then provisions a CPU llama.cpp container with a pinned
-multi-architecture image digest and verified Qwen3-VL-2B model/projector hashes.
-The server binds a dynamic loopback port; the original test must call `read_image`
-and read a random six-digit code. Validated model files are cached across runs,
-while the container belongs to one run and is removed on cleanup. An explicitly
-configured external endpoint remains supported. Only the image/model receipt and
-server log are uploaded; its private environment file is excluded.
+The nightly image tool test reads a real PNG and reopens its SQLite session. Self-hosted vision inference is outside the DeepSeek-only nightly scope.
 
 Final cleanup writes `nightly-cleanup-status.json` and updates the step's final
 exit code. Notifications require successful policy preparation, tests and cleanup,
@@ -133,8 +127,7 @@ home. Their dedicated Chat tool configuration explicitly enables `skills.*`;
 both successful skill loading and a successful node terminal result are required.
 These checks certify loading/invocation, not completion of every script supplied
 by the example skill. GitHub document-fetch tests receive the workflow's existing
-read-only token. Provider health uses the supported Qwen test alias rather than
-the retired `qwen3-coder-plus`; product defaults are unchanged.
+read-only token. Provider health uses the GitHub variable `CI_DEEPSEEK_MODEL_NAME` and secret `CI_DEEPSEEK_API_KEY`.
 
 Core acceptance includes the regression-plan contracts A01 (same-session
 datasource switch and metric isolation), A11 (HTTP queued message consumed once)

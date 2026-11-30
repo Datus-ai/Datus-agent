@@ -272,7 +272,7 @@ class SkillCommands:
         if not removed:
             print_error(self.console, f"Failed to remove skill '{name}'", prefix=False)
             return
-        if skill_path and skill_path.exists():
+        if skill.source != "marketplace" and skill_path and skill_path.exists():
             shutil.rmtree(str(skill_path), ignore_errors=True)
             print_info(self.console, f"Deleted files at {skill_path}")
         print_success(self.console, f"Removed skill '{name}'", symbol=True)

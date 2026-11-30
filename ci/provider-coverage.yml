@@ -22,8 +22,9 @@ providers:
         - tests/unit_tests/models/test_reasoning_replay.py::TestShouldReplayReasoningContent
         - tests/unit_tests/models/test_image_model_roundtrip.py::test_deepseek_http_request_delivers_image_and_reasoning
     live_provider_health:
-      mode: warn-only
+      mode: blocking
       nodeids:
+        - tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge
         - tests/integration/models/test_deepseek_model.py::TestDeepSeekModel
 
   claude:
@@ -90,9 +91,19 @@ providers:
       mode: not-tested
       nodeids: []
 
+  openrouter:
+    required_env:
+      - OPENROUTER_API_KEY
+    deterministic:
+      nodeids:
+        - tests/unit_tests/configuration/test_agent_config.py::TestProviderConfigurationDispatch
+    live_provider_health:
+      mode: not-tested
+      nodeids: []
+
   alibaba_coding:
     required_env:
-      - DASHSCOPE_API_KEY
+      - ALIBABA_CODING_API_KEY
     deterministic:
       inherits_from: claude
       nodeids:
@@ -104,7 +115,7 @@ providers:
 
   bigmodel_coding:
     required_env:
-      - GLM_API_KEY
+      - BIGMODEL_CODING_API_KEY
     deterministic:
       inherits_from: claude
       nodeids:
@@ -115,7 +126,7 @@ providers:
 
   zai_coding:
     required_env:
-      - GLM_API_KEY
+      - ZAI_CODING_API_KEY
     deterministic:
       inherits_from: claude
       nodeids:
@@ -126,7 +137,7 @@ providers:
 
   minimax_coding:
     required_env:
-      - MINIMAX_API_KEY
+      - MINIMAX_CODING_API_KEY
     deterministic:
       inherits_from: claude
       nodeids:
@@ -137,7 +148,7 @@ providers:
 
   kimi_coding:
     required_env:
-      - KIMI_API_KEY
+      - KIMI_CODING_API_KEY
     deterministic:
       inherits_from: claude
       nodeids:

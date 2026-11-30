@@ -31,7 +31,13 @@ import yaml
 
 from datus.configuration.agent_config import AgentConfig, BenchmarkConfig
 from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
-from datus.utils.benchmark_artifacts import load_task_output_manifest, resolve_task_output_path
+from datus.utils.benchmark_artifacts import (
+    TASK_OUTPUT_MANIFEST,
+    load_task_output_manifest,
+    resolve_task_output_path,
+    resolve_task_trajectory_path,
+)
+from datus.utils.benchmark_trajectory import TRAJECTORY_ARTIFACT_TYPE, TRAJECTORY_SCHEMA_VERSION
 from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -464,6 +470,8 @@ def _extract_artifacts_from_action_history(
     action_history: Any,
     artifacts: WorkflowArtifacts,
     tool_calls: Optional[MutableMapping[str, int]] = None,
+    *,
+    native: bool = False,
 ) -> None:
     if not action_history:
         return
@@ -474,14 +482,14 @@ def _extract_artifacts_from_action_history(
         if role != "tool":
             continue
         input_payload = entry.get("input") or {}
-        function_name = str(input_payload.get("function_name", "") or "").lower()
+        function_name = str((entry.get("name") if native else input_payload.get("function_name")) or "").lower()
         if "." in function_name:
             function_name = function_name.split(".")[-1]
         if tool_calls is not None and function_name:
             tool_calls[function_name] = tool_calls.get(function_name, 0) + 1
 
         output_payload = entry.get("output") or {}
-        result_payload = _extract_result_payload(output_payload)
+        result_payload = entry.get("content") if native else _extract_result_payload(output_payload)
         if function_name in {"write_file", "read_file", "glob", "grep"}:
             _collect_file_artifacts(artifacts, result_payload)
         elif function_name in {"search_reference_sql", "get_reference_sql"}:
@@ -1320,6 +1328,36 @@ class TrajectoryParser:
                 artifacts=artifacts,
             )
 
+        if isinstance(data, dict) and data.get("artifact_type") == TRAJECTORY_ARTIFACT_TYPE:
+            if data.get("schema_version") != TRAJECTORY_SCHEMA_VERSION or data.get("task_id") != task_id:
+                return WorkflowAnalysis(
+                    task_id, None, "invalid", 0, errors=["Invalid trajectory version or task identity"]
+                )
+            nodes = data.get("nodes")
+            if not isinstance(nodes, list) or any(
+                not isinstance(node, dict) or not {"type", "status", "id"} <= node.keys() for node in nodes
+            ):
+                return WorkflowAnalysis(task_id, None, "invalid", 0, errors=["Invalid native trajectory nodes"])
+            status = data.get("status", "unknown")
+            analysis = WorkflowAnalysis(task_id, data.get("completed_at"), status, 0)
+            if status != "completed" or data.get("partial"):
+                error = data.get("error") or {}
+                analysis.errors.append(error.get("message") or f"Incomplete trajectory ({status})")
+            for node in nodes:
+                node_type = node["type"]
+                analysis.total_nodes += 1
+                analysis.node_types[node_type] = analysis.node_types.get(node_type, 0) + 1
+                _extract_artifacts_from_action_history(
+                    node.get("actions"), analysis.artifacts, analysis.tool_calls, native=True
+                )
+                if node_type == "output":
+                    success = status == "completed" and not data.get("partial") and node["status"] == "completed"
+                    error = (node.get("error") or {}).get("message")
+                    analysis.outputs.append(WorkflowOutput(node["id"], success, node["status"], error))
+                    if not success:
+                        analysis.errors.append(error or f"Output {node['id']} did not complete")
+            return analysis
+
         workflow = data.get("workflow") if isinstance(data, dict) else None
         if not workflow:
             errors.append("Invalid trajectory file format")
@@ -1572,30 +1610,40 @@ class BenchmarkEvaluator:
         target_task_ids: Iterable[str],
         datasource: str,
         run_id: Optional[str] = None,
+        *,
+        save_run_root: Optional[Path] = None,
     ) -> EvaluationReport:
-        trajectories = collect_latest_trajectory_files(trajectory_dir, datasource, run_id)
-        target_ids = {str(task_id) for task_id in target_task_ids}
-        trajectories = {task_id: path for task_id, path in trajectories.items() if task_id in target_ids}
-
-        return self.evaluate(trajectories)
+        legacy = collect_latest_trajectory_files(trajectory_dir, datasource, run_id)
+        run_root = Path(trajectory_dir) / datasource / (run_id or "")
+        evaluations = {}
+        for task_id in dict.fromkeys(str(value) for value in target_task_ids):
+            path = legacy.get(task_id)
+            if save_run_root is not None and (save_run_root / "tasks" / task_id / TASK_OUTPUT_MANIFEST).is_file():
+                try:
+                    path = resolve_task_trajectory_path(save_run_root, run_root, task_id)
+                    if path is None:
+                        raise ValueError("Task output manifest has no trajectory")
+                except (OSError, ValueError, DatusException) as exc:
+                    analysis = WorkflowAnalysis(task_id, None, "invalid", 0, errors=[str(exc)])
+                    evaluations[task_id] = TaskEvaluation(task_id, analysis, [])
+                    continue
+            if path is not None:
+                evaluations[task_id] = self._evaluate_task(task_id, path)
+        return self.report_builder.build(evaluations)
 
     def evaluate(self, trajectories: Mapping[str, Path]) -> EvaluationReport:
-        evaluations: Dict[str, TaskEvaluation] = {}
-        for task_id, trajectory_path in trajectories.items():
-            analysis = self.parser.parse(trajectory_path, task_id)
-            comparison_records: list[ComparisonRecord] = []
+        return self.report_builder.build(
+            {task_id: self._evaluate_task(task_id, path) for task_id, path in trajectories.items()}
+        )
 
-            for output in analysis.outputs:
-                if output.success and output.status not in FAIL_STATUSES:
-                    comparison_records.append(self._build_comparison_record(task_id, analysis))
-
-            evaluations[task_id] = TaskEvaluation(
-                task_id=task_id,
-                analysis=analysis,
-                comparisons=comparison_records,
-            )
-
-        return self.report_builder.build(evaluations)
+    def _evaluate_task(self, task_id: str, path: Path) -> TaskEvaluation:
+        analysis = self.parser.parse(path, task_id)
+        comparisons = [
+            self._build_comparison_record(task_id, analysis)
+            for output in analysis.outputs
+            if output.success and output.status not in FAIL_STATUSES
+        ]
+        return TaskEvaluation(task_id, analysis, comparisons)
 
     def _build_comparison_record(self, task_id: str, analysis: WorkflowAnalysis) -> ComparisonRecord:
         actual = self.result_provider.fetch(task_id)
@@ -2175,6 +2223,7 @@ def evaluate_benchmark(
     benchmark_root = Path(agent_config.benchmark_path(benchmark_platform))
     question_file_path = _ensure_question_file_path(benchmark_root, benchmark_config)
 
+    target_task_ids = tuple(target_task_ids or ())
     allowed_task_ids = {str(task_id) for task_id in target_task_ids} if target_task_ids else None
 
     configured_dialect = getattr(agent_config, "db_type", "")
@@ -2188,8 +2237,11 @@ def evaluate_benchmark(
     # Use base save directory for providers, they will handle subdirectories
     save_base_dir = Path(agent_config._save_dir)
     agent_result_provider = CsvPerTaskResultProvider(str(save_base_dir), datasource=datasource, run_id=run_id)
+    # Pin all providers to the same run, even when another benchmark starts during evaluation.
+    save_run_root = agent_result_provider.directory
+    selected_run = run_id or (save_run_root.name if save_run_root != save_base_dir / datasource else None)
     result_sql_provider = AgentResultSqlProvider(
-        str(save_base_dir), datasource=datasource, run_id=run_id, dialect=dialect
+        str(save_base_dir), datasource=datasource, run_id=selected_run, dialect=dialect
     )
     try:
         gold_sql_provider = _build_gold_sql_provider(benchmark_config, benchmark_root, question_file_path, dialect)
@@ -2213,7 +2265,11 @@ def evaluate_benchmark(
     )
 
     report = evaluator.evaluate_directory(
-        str(trajectory_directory), target_task_ids, datasource=datasource, run_id=run_id
+        str(trajectory_directory),
+        target_task_ids,
+        datasource=datasource,
+        run_id=selected_run,
+        save_run_root=save_run_root,
     )
     return report.to_dict()
 

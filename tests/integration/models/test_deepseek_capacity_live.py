@@ -1,10 +1,10 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Real Qwen long-input acceptance and automatic context preparation.
+"""Real DeepSeek long-input acceptance and automatic context preparation.
 
 Opt in with DATUS_RUN_LIVE_CAPACITY=1. This deliberately sends a long
-synthetic transcript, configured with a 262,144-token client budget. It does
+synthetic transcript, configured with a 32,768-token client budget. It does
 not assert that the hosted provider itself enforces that same window.
 """
 
@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 import pytest
-from tokenizers import Tokenizer
+import tiktoken
 
 from datus.agent.node.context_rewriter import MidTurnCompactor
 from datus.cli.chat_commands import ChatCommands
@@ -32,10 +32,10 @@ from tests.unit_tests.cli.test_chat_commands import MinimalCLI
 @pytest.mark.product_e2e
 @pytest.mark.timeout(900)
 @pytest.mark.skipif(os.environ.get("DATUS_RUN_LIVE_CAPACITY") != "1", reason="Explicit live capacity opt-in required")
-def test_qwen_long_input_and_automatic_compaction(tmp_path, monkeypatch, request):
-    key_name = next((n for n in ("DASHSCOPE_API_KEY", "QWEN_API_KEY") if os.environ.get(n)), None)
-    if key_name is None:
-        pytest.skip("Set DASHSCOPE_API_KEY or QWEN_API_KEY")
+def test_long_input_and_automatic_compaction(tmp_path, monkeypatch, request):
+    key_name = "DEEPSEEK_API_KEY"
+    if not os.environ.get(key_name):
+        pytest.fail("Set DEEPSEEK_API_KEY")
     monkeypatch.chdir(tmp_path)
     for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST", "LANGFUSE_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
@@ -51,18 +51,18 @@ def test_qwen_long_input_and_automatic_compaction(tmp_path, monkeypatch, request
     config = AgentConfig(
         nodes={},
         home=str(tmp_path / "home"),
-        project_name="synthetic-qwen-capacity",
+        project_name="synthetic-deepseek-capacity",
         project_root=str(workspace),
         target="live",
         models={
             "live": {
-                "type": "qwen",
-                "model": "qwen3.5-27b",
+                "type": "deepseek",
+                "model": os.environ["CI_DEEPSEEK_MODEL_NAME"],
                 "api_key": "${" + key_name + "}",
-                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "context_length": 262144,
+                "base_url": "https://api.deepseek.com",
+                "context_length": 32768,
                 "max_tokens": 8192,
-                "tokenizer_ref": "Qwen/Qwen3.5-27B",
+                "tokenizer_ref": "tiktoken:cl100k_base",
                 "enable_thinking": False,
                 "max_retry": 1,
                 "temperature": 0,
@@ -102,19 +102,25 @@ def test_qwen_long_input_and_automatic_compaction(tmp_path, monkeypatch, request
     capacity = model.request_capacity()
     instruction = "You maintain database project notes. Preserve approved decisions and markers."
     marker = "CAPACITY_OK_73A1"
-    tokenizer = Tokenizer.from_pretrained("Qwen/Qwen3.5-27B")
+    tokenizer = tiktoken.get_encoding("cl100k_base")
     corpus = "\n".join(
         f"Obsolete catalog record {i:06d}: tenant archive ledger event snapshot; not selected for core analysis."
-        for i in range(22000)
+        for i in range(4000)
     )
-    encoded = tokenizer.encode(corpus).ids
-    assert len(encoded) > 280000
-    near_text = tokenizer.decode(encoded[:238000]) + f"\nApproved project marker: {marker}.\n"
+    encoded = tokenizer.encode(corpus)
+    assert len(encoded) > 40960
+    near_count = capacity.input_limit(8192) - 1000
+    near_text = tokenizer.decode(encoded[:near_count]) + f"\nApproved project marker: {marker}.\n"
     question = "What is the approved project marker? Reply only with that marker."
     near = [{"role": "system", "content": instruction}, {"role": "user", "content": near_text + question}]
     near_tokens = capacity.check({"messages": near}, 8192)
-    assert 235000 < near_tokens < capacity.input_limit()
-    report = {"model": "qwen3.5-27b", "context_length": 262144, "input_limit": capacity.input_limit(), "calls": calls}
+    assert near_count <= near_tokens < capacity.input_limit()
+    report = {
+        "model": os.environ["CI_DEEPSEEK_MODEL_NAME"],
+        "context_length": 32768,
+        "input_limit": capacity.input_limit(),
+        "calls": calls,
+    }
     report_path = Path(os.environ.get("DATUS_LIVE_CAPACITY_REPORT", str(tmp_path / "report.json")))
     started = time.monotonic()
     try:
@@ -125,12 +131,12 @@ def test_qwen_long_input_and_automatic_compaction(tmp_path, monkeypatch, request
             {"role": "user", "content": "Record this approved project decision and retain it for later turns."},
             {
                 "role": "assistant",
-                "content": f"Approved project marker: {marker}.\n" + tokenizer.decode(encoded[:280000]),
+                "content": f"Approved project marker: {marker}.\n" + tokenizer.decode(encoded[:40960]),
             },
             {"role": "user", "content": question},
         ]
         original_tokens = capacity.count({"instructions": instruction, "input": history, "tools": []})
-        assert original_tokens > 262144
+        assert original_tokens > 32768
         with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
             model.check_request({"messages": history, "max_tokens": 8192})
         report["original_tokens"] = original_tokens

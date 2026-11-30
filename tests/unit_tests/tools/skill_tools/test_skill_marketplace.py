@@ -5,6 +5,7 @@
 
 import base64
 import json
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -125,6 +126,35 @@ class TestSkillMarketplaceClient:
 
 class TestSkillManagerMarketplace:
     """Tests for SkillManager marketplace methods."""
+
+    def test_restart_and_invalid_update_preserve_managed_install(self, tmp_path, monkeypatch):
+        from datus.tools.skill_tools.skill_config import SkillConfig
+        from datus.tools.skill_tools.skill_manager import SkillManager
+
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "SKILL.md").write_text(SKILL_MD)
+        installs = tmp_path / "managed"
+        config = SkillConfig(directories=[], install_dir=str(installs))
+        manager = SkillManager(config=config)
+        client = manager._get_marketplace_client()
+        monkeypatch.setattr(client, "download_bundle", lambda name, version, dest: shutil.copytree(source, dest / name))
+        legacy = installs / "test-skill"
+        shutil.copytree(source, legacy)
+        notes = legacy / "notes.txt"
+        notes.write_text("user notes")
+        assert not manager.install_from_marketplace("test-skill")[0]
+        assert notes.read_text() == "user notes"
+        notes.unlink()
+        # Explicit reinstall can recognize the byte-identical bundle left by an older client.
+        assert manager.install_from_marketplace("test-skill")[0]
+        fresh = SkillManager(config=config)
+        assert fresh.get_skill("test-skill").source == "marketplace"
+        (source / "SKILL.md").write_text(SKILL_MD.replace("name: test-skill", "name: unrelated"))
+        assert not manager.install_from_marketplace("test-skill")[0]
+        assert (legacy / "SKILL.md").read_text() == SKILL_MD
+        assert fresh.registry.remove_skill("test-skill")
+        assert SkillManager(config=config).get_skill("test-skill") is None
 
     def test_search_marketplace_handles_error(self):
         from datus.tools.skill_tools.skill_config import SkillConfig

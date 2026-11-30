@@ -9,6 +9,7 @@ CI-level: zero external dependencies. All Agent, TaskStore, and LLM calls mocked
 """
 
 import argparse
+import asyncio
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -169,14 +170,16 @@ class TestGetAgent:
 
     def test_creates_agent_for_new_datasource(self):
         service = _make_service()
-        service.agent_config = MagicMock()
-        mock_agent = MagicMock()
+        service.agent_config = argparse.Namespace(current_datasource="original")
 
-        with patch("datus.api.service.Agent", return_value=mock_agent):
-            agent = service.get_agent("new_ns")
+        with patch("datus.api.service.Agent", side_effect=lambda args, config: MagicMock(global_config=config)):
+            first = service.get_agent("new_ns")
+            second = service.get_agent("another_ns")
 
-        assert agent is mock_agent
-        assert "new_ns" in service.agents
+        assert first is service.agents["new_ns"]
+        assert first.global_config.current_datasource == "new_ns"
+        assert second.global_config.current_datasource == "another_ns"
+        assert service.agent_config.current_datasource == "original"
 
     def test_returns_cached_agent_for_existing_datasource(self):
         service = _make_service()
@@ -262,7 +265,13 @@ class TestRunWorkflow:
         mock_agent = MagicMock()
         mock_agent.global_config.output_dir = "/tmp/out"
         mock_runner = MagicMock()
-        mock_runner.run.return_value = {"status": "completed"}
+
+        # The sync runner executes agentic nodes via asyncio.run. Invoking it
+        # directly on the FastAPI request loop fails before the model is called.
+        async def complete():
+            return {"status": "completed"}
+
+        mock_runner.run.side_effect = lambda task: asyncio.run(complete())
         mock_context = MagicMock()
         mock_context.sql_query = "SELECT 1"
         mock_context.sql_return = "id\n1"

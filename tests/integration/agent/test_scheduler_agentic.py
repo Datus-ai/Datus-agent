@@ -14,10 +14,14 @@ Requires:
 
 import copy
 import importlib.util
+import json
 import os
+import re
+import sqlite3
 
 import pytest
 import requests
+import yaml
 
 from datus.utils.loggings import get_logger
 
@@ -141,7 +145,12 @@ class TestSchedulerAgenticExecution:
             agent_config=scheduler_agent_config,
             execution_mode="workflow",
         )
-        node.input = SchedulerNodeInput(user_message="List all scheduled jobs currently in Airflow.")
+        node.input = SchedulerNodeInput(
+            user_message=(
+                "Use list_scheduler_jobs to list scheduled jobs in Airflow. State how many jobs are present, "
+                "using a digit even if zero."
+            )
+        )
 
         ahm = ActionHistoryManager()
         actions = []
@@ -155,3 +164,87 @@ class TestSchedulerAgenticExecution:
             f"Last action should be SUCCESS, got {actions[-1].status}: {actions[-1].output}"
         )
         assert actions[-1].action_type == "scheduler_response"
+        listings = [a for a in actions if a.action_type == "list_scheduler_jobs" and a.status == ActionStatus.SUCCESS]
+        assert listings, "The agent must consult Airflow before reporting jobs"
+        independent = requests.get(f"{AIRFLOW_URL}/dags", auth=(AIRFLOW_USER, AIRFLOW_PASS), timeout=10)
+        independent.raise_for_status()
+        total = independent.json()["total_entries"]
+        assert re.search(rf"\b{total}\b", node.result.response), node.result.response
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(360)
+def test_chat_reads_live_airflow_version_through_plugin(
+    p0_external_sources, managed_plugin_runtime, tmp_path, monkeypatch
+):
+    """Exercise the documented main-agent/plugin entry point against the Compose service."""
+    assert os.environ.get("DEEPSEEK_API_KEY"), "The Airflow chat scenario requires DeepSeek credentials"
+    monkeypatch.setenv("AIRFLOW_PASSWORD", AIRFLOW_PASS)
+    version = requests.get(f"{AIRFLOW_URL}/version", auth=(AIRFLOW_USER, AIRFLOW_PASS), timeout=10)
+    version.raise_for_status()
+    server_version = version.json()["version"]
+    assert server_version
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with sqlite3.connect(workspace / "data.sqlite") as db:
+        db.execute("CREATE TABLE sample(id INTEGER)")
+    managed_plugin_runtime.install(p0_external_sources.datus_plugins / "datus-airflow-plugin")
+    plugin_home = managed_plugin_runtime.home / ".datus"
+    config_file = plugin_home / "conf" / "agent.yml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "home": str(plugin_home),
+                    "project_root": str(workspace),
+                    "project_name": "nightly_airflow",
+                    "target": "deepseek",
+                    "models": {
+                        "deepseek": {
+                            "type": "deepseek",
+                            "model": "${CI_DEEPSEEK_MODEL_NAME:-deepseek-v4-flash}",
+                            "api_key": "${DEEPSEEK_API_KEY}",
+                        }
+                    },
+                    "nodes": {"chat": {"model": "deepseek"}},
+                    "services": {"datasources": {"sample": {"type": "sqlite", "uri": str(workspace / "data.sqlite")}}},
+                    "plugins": {
+                        "airflow": {
+                            "local": {
+                                "default": True,
+                                "api_base_url": AIRFLOW_URL,
+                                "username": AIRFLOW_USER,
+                                "password": "${AIRFLOW_PASSWORD}",
+                                "allow_commands": "version",
+                            }
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run = managed_plugin_runtime.run(
+        "--config",
+        str(config_file),
+        "--datasource",
+        "sample",
+        "--print",
+        "Use the installed Airflow plugin's version command on profile local. "
+        "What exact Apache Airflow server version is running there?",
+        cwd=workspace,
+        timeout=300,
+    )
+    contents = [item for line in run.stdout.splitlines() if line.strip() for item in json.loads(line)["content"]]
+    commands = [
+        item["payload"].get("toolParams", {}).get("command", "")
+        for item in contents
+        if item["type"] == "call-tool" and item["payload"].get("toolName") == "bash"
+    ]
+    assert any("datus airflow" in command and "version" in command for command in commands), commands
+    answers = [item["payload"]["content"] for item in contents if item["type"] == "markdown"]
+    assert answers and server_version in answers[-1], answers
