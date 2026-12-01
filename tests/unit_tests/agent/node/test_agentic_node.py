@@ -2726,19 +2726,3 @@ def test_failed_late_channel_transform_cannot_leave_an_unwrapped_tool():
         AgenticNode._ensure_interaction_channel(node)
     assert [tool.name for tool in node.tools] == ["ask_user"]
     assert node.tools[0] is not ask
-
-
-@pytest.mark.ci
-def test_subagent_failure_output_keeps_action_timestamps_parseable():
-    from datetime import datetime
-
-    from datus.schemas.configurable_agentic_node_models import ConfigurableNodeResult
-
-    result = ConfigurableNodeResult(
-        success=False,
-        error="subagent failed",
-        action_history=[{"end_time": datetime(2026, 11, 23, 8, 52, 43)}],
-    )
-    output = AgenticNode._error_output(result, RuntimeError("subagent failed"))
-
-    assert output["action_history"] == [{"end_time": "2026-11-23T08:52:43"}]

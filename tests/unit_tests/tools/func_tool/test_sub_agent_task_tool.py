@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import AsyncGenerator
@@ -1003,6 +1004,15 @@ class TestConvertToFuncResult:
             "tokens_used": 73,
             "session_id": "semantic_modeling_session_blocked01",
         }
+
+    def test_configurable_failure_timestamps_are_serializable_without_changing_the_child_trace(self, task_tool):
+        timestamp = datetime(2026, 11, 23, 8, 52, 43)
+        output = {"success": False, "error": "Subagent failed.", "action_history": [{"end_time": timestamp}]}
+
+        result = task_tool._convert_to_func_result(output, configurable=True)
+
+        assert result.result["action_history"] == [{"end_time": "2026-11-23T08:52:43"}]
+        assert output["action_history"] == [{"end_time": timestamp}]
 
     def test_markdown_report_result(self, task_tool):
         output = {"response": "Metric answer", "markdown_report": "## Metric answer", "tokens_used": 25}

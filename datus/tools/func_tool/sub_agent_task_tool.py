@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from agents import Tool
+from pydantic_core import to_jsonable_python
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.inherited_memory_overrides import inherited_memory
@@ -1403,7 +1404,9 @@ class SubAgentTaskTool:
                 if output_payload is not None and key in output_payload
             }
             if configurable and output_payload is not None:
-                result_payload = dict(output_payload)
+                # The SDK stringifies tool results before saving them or sending them
+                # to the model. Keep timestamps in the partial trace readable on replay.
+                result_payload = to_jsonable_python(output_payload)
             if session_id:
                 result_payload["session_id"] = session_id
             if subagent_type:
