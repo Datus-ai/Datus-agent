@@ -2934,16 +2934,21 @@ class TestStartChatDatasourceOverride:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "selection,expected",
+        "warehouse,selection,expected",
         [
-            ({"catalog": "cat_b"}, {"catalog": "cat_b"}),
-            ({"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
-            ({"database": "other"}, {"catalog": "cat_a", "database": "other"}),
-            ({}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (False, {"catalog": "cat_b"}, {"catalog": "cat_b"}),
+            (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
+            (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
+            (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"database": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"db_schema": ""}, {"catalog": "cat_a"}),
+            (True, {}, {"catalog": "cat_a", "database": "analytics"}),
         ],
     )
     async def test_parent_changes_invalidate_children_and_empty_schema_is_explicit(
-        self, real_agent_config, monkeypatch, selection, expected
+        self, real_agent_config, monkeypatch, warehouse, selection, expected
     ):
         import json
 
@@ -2952,6 +2957,8 @@ class TestStartChatDatasourceOverride:
         source = real_agent_config.current_datasource
         cfg = real_agent_config.current_db_config()
         cfg.catalog, cfg.database, cfg.schema = "cat_a", "analytics", "tenant_a"
+        if warehouse:
+            cfg.type, cfg.extra = "databricks", {"warehouse_id": "wh"}
         previous = {"datasource": source, "catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}
         manager = ChatTaskManager()
         sessions = MagicMock()

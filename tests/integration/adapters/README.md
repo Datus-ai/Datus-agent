@@ -59,6 +59,31 @@ Keep `--no-sync` after installing the adapter: the Agent lockfile currently pins
 
 The suite verifies `DBFuncTool` and YAML → `DbConfig` → `DBManager` → adapter registration, including metadata and read-only checks. Supply `CLICKHOUSE_USER/PASSWORD/DATABASE` for the selected test service. Once opted in, connection failures fail the suite.
 
+### Databricks SQL Warehouse
+
+Use Python 3.12 and a warehouse with read access to `samples.tpcds_sf1`.
+Set `DATABRICKS_HOST`, `DATABRICKS_WAREHOUSE_ID`, and `DATABRICKS_TOKEN` for PAT access.
+For Delta MERGE, set `DATABRICKS_CATALOG` to a test catalog where the principal can create
+schemas. From the Agent checkout, with sibling adapter and testkit checkouts, run:
+
+```bash
+uv sync --locked --group ci
+uv pip install ../datus-db-adapters/{datus-db-core,datus-sqlalchemy,datus-databricks} '../datus-db-testkit[databricks]'
+DATUS_TESTKIT_ROOT="$(cd ../datus-db-testkit && pwd)" ADAPTERS_DATABRICKS=1 \
+  .venv/bin/python -m pytest -q tests/integration/adapters/test_databricks.py \
+  -o addopts= -o log_cli=false --tb=short --show-capture=no --log-disable=databricks.sql.unsafe
+```
+
+The TPC-DS, QUALIFY and invalid-column cases compare the Agent SQL tool with the native
+driver. Select these with `-k 'not delta_merge'` for read-only access. Only MERGE requests
+a schema from testkit and releases it on teardown. For interrupted runs, enable
+`TESTKIT_DATABRICKS_REAP_ENABLED=true` in the testkit repository.
+
+The Agent Nightly workflow selects this suite on Sunday's Beijing schedule key. To run it
+alone, dispatch **Run Nightly Tests** with `nightly_group_filter=Databricks SQL Warehouse`.
+The job summary lists the three source commits and the artifact records per-case outcomes.
+The runner needs read access to the private testkit repository through `RELEASE_BOT_TOKEN`.
+
 ### Trino HTTPS
 
 Private CA profiles require the upcoming `datus-trino>=0.1.4`,
