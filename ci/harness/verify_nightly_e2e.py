@@ -27,8 +27,9 @@ def verify(coverage, manifest, trace_rows):
     for group in coverage["flow_groups"].values():
         for flow in group["flows"]:
             flow_id = flow["id"]
-            required = flow["coverage"]["nightly"].get("required_e2e", [])
-            if not required:
+            nightly = flow["coverage"]["nightly"]
+            required = nightly.get("required_e2e", [])
+            if not required and nightly.get("status") != "manual":
                 failures.append(f"{flow_id}: no required E2E declared")
             for case in required:
                 if not case.startswith(("tests/integration/", "tests/regression/")) or "::test_" not in case:

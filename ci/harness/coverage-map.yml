@@ -288,7 +288,7 @@ flow_groups:
           - https://github.com/Datus-ai/Datus-agent/issues/910
 
       - id: chat_surface.im_gateway
-        title: IM Gateway (nightly channel delivery for Slack and Feishu)
+        title: IM Gateway
         priority: p1
         quality_sensitive: false
         docs:
@@ -314,15 +314,8 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: covered
-            required_e2e:
-              - tests/integration/gateway/test_live_channels.py::test_notification_webhook_accepts_nightly_message[slack]
-              - tests/integration/gateway/test_live_channels.py::test_notification_webhook_accepts_nightly_message[feishu]
-              - tests/integration/gateway/test_live_channels.py::test_slack_sql_round_trip[direct]
-              - tests/integration/gateway/test_live_channels.py::test_slack_sql_round_trip[group]
-              - tests/integration/gateway/test_live_channels.py::test_feishu_sql_round_trip[direct]
-              - tests/integration/gateway/test_live_channels.py::test_feishu_sql_round_trip[group]
-            notes: Use dedicated Slack and Feishu tenants for both direct and group-thread SQL round trips.
+            status: manual
+            notes: Slack and Feishu conversation round trips run on demand with dedicated bot and user accounts.
           weekly_benchmark:
             status: not_applicable
         gaps:

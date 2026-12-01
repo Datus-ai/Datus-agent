@@ -30,6 +30,14 @@ def test_accepts_successful_exact_variant_and_observation():
     assert verify(COVERAGE, manifest(), TRACE) == []
 
 
+def test_manual_gateway_flow_needs_no_nightly_evidence():
+    gateway = {"id": "chat_surface.im_gateway", "coverage": {"nightly": {"status": "manual"}}}
+    coverage = {"flow_groups": {"chat": {"flows": [FLOW, gateway]}}}
+    assert verify(coverage, manifest(), TRACE) == []
+    gateway["coverage"]["nightly"]["status"] = "covered"
+    assert verify(coverage, manifest(), TRACE) == ["chat_surface.im_gateway: no required E2E declared"]
+
+
 @pytest.mark.parametrize(
     "change",
     [

@@ -1,14 +1,12 @@
 """Real Slack/Feishu direct and group-message round trips. Use tenant-owned CI bot and human test identities."""
 
 import asyncio
-import http.client
 import json
 import os
 import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
 
 import backoff
 import httpx
@@ -22,7 +20,12 @@ from datus.gateway.models import ChannelConfig
 from datus.utils.path_manager import reset_path_manager
 from tests.helpers.product_acceptance import isolated_connectors, product_config
 
-pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e, pytest.mark.asyncio]
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(
+        os.getenv("DATUS_RUN_LIVE_IM") != "1", reason="Manual IM round trips require DATUS_RUN_LIVE_IM=1"
+    ),
+]
 
 
 def credential(name):
@@ -202,28 +205,3 @@ async def test_feishu_sql_round_trip(sales, route):
             assert reply["sender"]["id"] == options["app_id"]
         finally:
             await feishu_api(user, "DELETE", f"im/v1/messages/{sent['message_id']}")
-
-
-@pytest.mark.parametrize("channel", ["slack", "feishu"])
-async def test_notification_webhook_accepts_nightly_message(channel):
-    """Exercise the channel-bound notification credential independently of bot conversations."""
-    webhook = credential(f"{channel.upper()}_NOTIFY_CI_URL")
-    message = f"Datus nightly notification check (run {os.environ.get('GITHUB_RUN_ID', 'local')})"
-    payload = {"text": message} if channel == "slack" else {"msg_type": "text", "content": {"text": message}}
-    # httpx logs the complete request URL at INFO, which would expose the webhook token.
-    endpoint = urlsplit(webhook)
-    assert endpoint.scheme == "https" and endpoint.hostname
-    connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=20)
-    try:
-        path = endpoint.path + ("?" + endpoint.query if endpoint.query else "")
-        connection.request("POST", path, body=json.dumps(payload), headers={"Content-Type": "application/json"})
-        response = connection.getresponse()
-        assert response.status == 200, f"{channel} webhook returned HTTP {response.status}"
-        body = response.read()
-    finally:
-        connection.close()
-    if channel == "slack":
-        assert body.strip() == b"ok"
-    else:
-        receipt = json.loads(body)
-        assert receipt.get("code", receipt.get("StatusCode")) == 0, "Feishu rejected the notification"

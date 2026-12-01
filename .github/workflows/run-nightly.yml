@@ -61,9 +61,6 @@ on:
       RELEASE_BOT_TOKEN:
         description: "Read token for private repositories required by Nightly."
         required: true
-      SLACK_NOTIFY_CI_URL:
-        description: "Incoming webhook for the private nightly CI channel."
-        required: false
       FEISHU_NOTIFY_CI_URL:
         description: "Feishu notification webhook supplied by the organization."
         required: false
@@ -627,23 +624,10 @@ jobs:
           path: ${{ github.workspace }}/.datus_test_data/data
           key: ${{ steps.kb-cache-key.outputs.key }}
 
-      - name: Verify FEISHU_WEBHOOK_URL
-        env:
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_NOTIFY_CI_URL }}
-        run: |
-          if [ -n "$FEISHU_WEBHOOK_URL" ]; then
-            echo "FEISHU_WEBHOOK_URL is set (length: ${#FEISHU_WEBHOOK_URL} characters)"
-          else
-            echo "FEISHU_WEBHOOK_URL is not set or empty"
-          fi
-
       - name: Run nightly tests
         id: nightly_tests
         timeout-minutes: 330
         env:
-          FEISHU_NOTIFY_CI_URL: ${{ secrets.FEISHU_NOTIFY_CI_URL }}
-          SLACK_NOTIFY_CI_URL: ${{ secrets.SLACK_NOTIFY_CI_URL }}
-          DATUS_E2E_SLACK_GROUP_ID: ${{ vars.DATUS_E2E_SLACK_GROUP_ID }}
           EXTERNAL_REPOS_ROOT: ${{ github.workspace }}/external
           NIGHTLY_PYTEST_BASETEMP: ${{ runner.temp }}/datus-agent-nightly-pytest-${{ github.run_id }}-${{ github.run_attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

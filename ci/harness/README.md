@@ -168,7 +168,7 @@ in merge-group runs.
 
 ## Full nightly E2E requirements
 
-For each documented flow, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
+For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
 
 ### Accounts and runner services
 
@@ -178,8 +178,8 @@ Supply runtime credentials through the runner's protected nightly environment. U
 | --- | --- |
 | Agent, dashboard, init and capacity | Set GitHub Actions secret `CI_DEEPSEEK_API_KEY` and repository variable `CI_DEEPSEEK_MODEL_NAME`. The configured model must support tool calls and long input. The runner also needs the existing embedding models and benchmark fixtures. Core SQL and CLI benchmark tests use isolated local data. |
 | Provider generation and web search | The DeepSeek credential above covers the model challenge. Web search requires `TAVILY_API_KEY` and public documentation access. |
-| Slack | Set GitHub secret `SLACK_NOTIFY_CI_URL` to an incoming webhook for `#datus-nightly-ci`. For round trips, use a dedicated Socket Mode app/bot plus human test user, DM and group history/write access, and a test group with both members. Configure `DATUS_E2E_SLACK_APP_TOKEN`, `DATUS_E2E_SLACK_BOT_TOKEN`, `DATUS_E2E_SLACK_USER_TOKEN`, `DATUS_E2E_SLACK_GROUP_ID`. |
-| Feishu | Use the organization secret `FEISHU_NOTIFY_CI_URL` for webhook delivery. For round trips, use a dedicated long-connection application, bot, renewable user access token and group with bot and test user. Configure `DATUS_E2E_FEISHU_APP_ID`, `DATUS_E2E_FEISHU_APP_SECRET`, `DATUS_E2E_FEISHU_BOT_OPEN_ID`, `DATUS_E2E_FEISHU_USER_ACCESS_TOKEN`, `DATUS_E2E_FEISHU_GROUP_ID`. |
+| Nightly report | The workflow sends its final result to Feishu using the organization secret `FEISHU_NOTIFY_CI_URL`. |
+| Manual IM conversations | With dedicated bot and user credentials, run `DATUS_RUN_LIVE_IM=1 pytest tests/integration/gateway/test_live_channels.py` for Slack and Feishu direct and group conversations. |
 | Hosted data engines | Set `DATUS_E2E_DATASOURCES_FILE` to an agent YAML containing profiles under `agent.services.datasources` named `athena`, `aurora_mysql`, `aurora_postgresql`, `bigquery`, `clickzetta`, `dws`, `hologres`, `maxcompute`, `oracle`, and `redshift`. Use the documented adapter types and auth settings. Aurora profiles require `aurora: true`. Allow query execution and network access to each engine. Athena needs a workgroup with a results location. |
 | Snowflake and Inceptor | Snowflake key-pair user, warehouse, database and scoped AWS Secrets Manager create/read/delete access; see `tests/integration/adapters/test_snowflake_secrets.py` for the variables. Set `DATUS_E2E_INCEPTOR_CONNECTIONS` to an HS2 profiles YAML with a real `datasources.inceptor` profile and access to `system.columns_v`. |
 | Managed BI, scheduler, storage and HANA | Existing sibling source checkouts and private policy-release token, Docker Compose and capacity for the databases, HANA Express, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
