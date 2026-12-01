@@ -858,13 +858,18 @@ class AgenticNode(Node):
         from datus.utils.node_utils import build_datasource_prompt_context, resolve_database_name_for_prompt
 
         ds_ctx = build_datasource_prompt_context(agent_config)
+        available = ds_ctx.get("available_datasources") or {}
+        requested = getattr(user_input, "datasource", None)
         datasource = ds_ctx.get("datasource")
+        targets = getattr(self.db_func_tool, "routable_datasources", ())
+        if isinstance(requested, str) and requested in available and requested in targets:
+            datasource = requested
         if not datasource:
             return ""
 
         details: List[str] = []
         namespace_hint = ""
-        dialect = ds_ctx.get("current_datasource_dialect")
+        dialect = available.get(datasource) or ds_ctx.get("current_datasource_dialect")
         if dialect:
             details.append(f"dialect: {dialect}")
         catalog = getattr(user_input, "catalog", "") or ""
@@ -889,7 +894,9 @@ class AgenticNode(Node):
             logger.debug("Unable to read connector SQL-generation context: %s", e)
         if not isinstance(sql_context, dict):
             sql_context = {}
-        database = requested_database or sql_context.get("database") or resolve_database_name_for_prompt(connector, "")
+        database = requested_database or sql_context.get("database")
+        if not database and datasource == ds_ctx.get("datasource"):
+            database = resolve_database_name_for_prompt(connector, "")
         if database:
             details.append(f"database: {database}")
         server_type = sql_context.get("server_type")
@@ -903,15 +910,38 @@ class AgenticNode(Node):
         if isinstance(sql_context.get("namespace_hint"), str):
             namespace_hint = sql_context["namespace_hint"].strip()
         schema = getattr(user_input, "db_schema", "") or ""
-        if schema:
+        if schema and datasource == ds_ctx.get("datasource"):
             details.append(f"schema: {schema}")
         suffix = f" ({', '.join(details)})" if details else ""
         line = (
             f"Current datasource: {datasource}{suffix}. This is the authoritative "
             "target for this turn; generate SQL for THIS dialect."
         )
+        if datasource != ds_ctx.get("datasource"):
+            line += f" Pass datasource={datasource!r} to database tools for this turn."
         if namespace_hint:
             line += f" {namespace_hint}"
+
+        # A tool call can target a second datasource while the cached system prompt
+        # still contains the primary connector's skill. Name the installed dialect
+        # skill in the live reminder so the model can load the matching rules.
+        skill_manager = getattr(self, "skill_manager", None)
+        if (
+            dialect
+            and skill_manager
+            and any(getattr(tool, "name", None) == "load_skill" for tool in (getattr(self, "tools", None) or ()))
+        ):
+            from datus.tools.db_tools import connector_registry
+
+            dialect_name = str(getattr(dialect, "value", dialect)).lower()
+            metadata = connector_registry.get_metadata(dialect_name)
+            skill_name = f"db-{metadata.db_type if metadata else dialect_name}-sql"
+            if skill_name not in self._get_database_skill_candidates():
+                available_skills = skill_manager.get_available_skills(
+                    self.get_node_name(), self._available_skill_patterns(), node_class=self.get_node_class_name()
+                )
+                if any(skill.name == skill_name for skill in available_skills):
+                    line += f" Load {skill_name} before generating SQL for this datasource."
 
         # The uploads catalog is a *second* datasource, and nothing else tells the
         # model it exists: this reminder names only the current one, and no prompt
@@ -919,7 +949,6 @@ class AgenticNode(Node):
         # writes the primary dialect against DuckDB views, or does not look for
         # uploaded files at all. Config-only check — deliberately no query to
         # count tables, which would cost a round trip on every single turn.
-        available = ds_ctx.get("available_datasources") or {}
         if LOCAL_FILES_DATASOURCE in available and datasource != LOCAL_FILES_DATASOURCE:
             line += (
                 f" Uploaded data files are separately queryable via "
@@ -3552,6 +3581,10 @@ class AgenticNode(Node):
             self.permission_manager.set_permission_callback(callback)
         logger.debug(f"Permission callback set for node '{self.get_node_name()}'")
 
+    def _available_skill_patterns(self) -> Optional[List[str]]:
+        patterns = self.node_config.get("skills", "")
+        return self.skill_manager.parse_skill_patterns(patterns) if patterns else None
+
     def _get_available_skills_context(self) -> str:
         """
         Generate <available_skills> XML context for system prompt injection.
@@ -3565,15 +3598,9 @@ class AgenticNode(Node):
         if not self.skill_manager:
             return ""
 
-        # Get skill patterns from node config (e.g., "sql-*, data-*")
-        skill_patterns_str = self.node_config.get("skills", "")
-        skill_patterns = None
-        if skill_patterns_str:
-            skill_patterns = self.skill_manager.parse_skill_patterns(skill_patterns_str)
-
         return self.skill_manager.generate_available_skills_xml(
             node_name=self.get_node_name(),
-            patterns=skill_patterns,
+            patterns=self._available_skill_patterns(),
             node_class=self.get_node_class_name(),
         )
 
