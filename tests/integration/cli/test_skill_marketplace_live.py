@@ -37,7 +37,13 @@ def test_town_skill_publish_install_update_remove(managed_plugin_runtime, tmp_pa
         (source / "references" / "version.txt").write_text(version)
 
     # Feed the login secret through stdin to avoid exposing it in process listings and failure commands.
-    skill("login", "--email", os.environ["DATUS_TEST_TOWN_EMAIL"], stdin=os.environ["DATUS_TEST_TOWN_PASSWORD"] + "\n")
+    skill(
+        "login",
+        "--email",
+        os.environ["DATUS_TEST_TOWN_EMAIL"],
+        stdin=os.environ["DATUS_TEST_TOWN_PASSWORD"] + "\n",
+        sensitive_stdin=True,
+    )
     assert auth_file.is_file(), "Town login did not persist credentials"
     # The public CLI removes local installs. Remote fixture teardown uses Town's authenticated skills API.
     with httpx.Client(

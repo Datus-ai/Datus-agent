@@ -60,6 +60,7 @@ class ManagedPluginRuntime:
         cwd: Path | None = None,
         timeout: float | None = None,
         stdin: str | None = None,
+        sensitive_stdin: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         __tracebackhide__ = True
         host_home = Path.home()
@@ -75,7 +76,8 @@ class ManagedPluginRuntime:
             completed = subprocess.run(
                 command,
                 check=False,
-                capture_output=True,
+                stdout=subprocess.DEVNULL if sensitive_stdin else subprocess.PIPE,
+                stderr=subprocess.DEVNULL if sensitive_stdin else subprocess.PIPE,
                 text=True,
                 input=stdin,
                 env=env,
@@ -85,18 +87,23 @@ class ManagedPluginRuntime:
         except subprocess.TimeoutExpired as exc:
             # pytest runs with --showlocals. Do not retain provider credentials
             # in a traceback frame when a managed command times out.
-            env.clear()
             raise subprocess.TimeoutExpired(
                 exc.cmd,
                 exc.timeout,
                 output=exc.output,
                 stderr=exc.stderr,
             ) from None
+        except OSError as exc:
+            if sensitive_stdin:
+                raise RuntimeError(f"Could not start managed login ({type(exc).__name__})") from None
+            raise
+        finally:
+            env.clear()
+            stdin = None
 
         if check and completed.returncode != 0:
             # ``subprocess.run(check=True)`` retains the full environment in
             # its failing frame, which --showlocals would publish to CI logs.
-            env.clear()
             error = subprocess.CalledProcessError(
                 completed.returncode,
                 completed.args,
