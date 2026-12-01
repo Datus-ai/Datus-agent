@@ -46,6 +46,7 @@ from datus.tools.semantic_tools.dosi.model import (
     load_document,
     metric_payloads,
     queryable_grains,
+    validation_diagnostics,
 )
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.models import (
@@ -1047,6 +1048,7 @@ class DosiRuntime:
         issues: List[ValidationIssue] = []
         valid = True
         qualify = len(model_paths) > 1
+        seen_hints: set[tuple[str, str]] = set()
         contract_digests: set[str] = set()
         compiled_metrics: List[Dict[str, Any]] = []
         compiled_metric_digests: Dict[str, str] = {}
@@ -1075,23 +1077,14 @@ class DosiRuntime:
                 compiled_metric_digests.update(payload.get("compiled_metric_digests") or {})
                 loaded_metric_names.update(payload.get("loaded_metric_names") or [])
             prefix = f"[semantic_model_file={Path(model_path).name}] " if qualify else ""
-            for issue in payload.get("issues", []):
+            for severity, location, _, message, hint in validation_diagnostics(payload, seen_hints):
+                detail = f"{prefix}{message}"
                 issues.append(
                     ValidationIssue(
-                        severity=issue.get("severity") or "error",
-                        message=(f"{prefix}{issue.get('code', 'issue')}: {issue.get('message', '')}"),
-                        location=issue.get("location") or None,
-                    )
-                )
-            for err in payload.get("compile_errors", []):
-                message = f"{prefix}{err.get('code', 'compile_error')}: {err.get('message', '')}"
-                if err.get("hint"):
-                    message = f"{message} | {err['hint']}"
-                issues.append(
-                    ValidationIssue(
-                        severity="error",
-                        message=message,
-                        location=err.get("location") or None,
+                        severity=severity or "error",
+                        message=f"{detail} | {hint}" if hint else detail,
+                        location=location or None,
+                        repair_hint=hint,
                     )
                 )
 
