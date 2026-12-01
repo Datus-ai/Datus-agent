@@ -12,6 +12,7 @@ def test_blocked_database_operation_and_close_allow_gateway_process_exit():
     program = textwrap.dedent(
         '''
         import asyncio
+        import faulthandler
         import threading
         from types import SimpleNamespace
         import datus.agent.node.agentic_node as nodes
@@ -56,11 +57,13 @@ def test_blocked_database_operation_and_close_allow_gateway_process_exit():
             await gateway.shutdown()
             print('gateway-shutdown-complete', flush=True)
 
+        # Bound shutdown and interpreter exit independently of cold imports on CI.
+        faulthandler.dump_traceback_later(12, exit=True)
         asyncio.run(main())
         print('process-exit-complete', flush=True)
         '''
     )
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=12)
+    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stderr
     assert "gateway-shutdown-complete" in result.stdout
     assert "process-exit-complete" in result.stdout
