@@ -85,6 +85,7 @@ def parse_tool_args(
     args_str: Any,
     *,
     tool_name: str = "unknown",
+    tool_call_id: Optional[str] = None,
     params_schema: Optional[dict] = None,
 ) -> tuple[dict, str, Optional[str]]:
     """Parse tool arguments, repairing malformed JSON objects when possible.
@@ -114,7 +115,7 @@ def parse_tool_args(
                 f"{exc} in arguments for tool '{tool_name}'. "
                 "The tool was not executed. Retry with one complete JSON object using unique keys.",
             )
-        except (json.JSONDecodeError, TypeError) as exc:
+        except json.JSONDecodeError as exc:
             original_error = exc
             parsed = None
             # Function-tool arguments must be a JSON object. Limiting repair to
@@ -130,7 +131,11 @@ def parse_tool_args(
                     logger.warning(
                         "Repaired malformed JSON arguments for tool '%s': %s",
                         tool_name,
-                        original_error,
+                        exc,
+                        tool_call_id=tool_call_id,
+                        json_error_position=exc.pos,
+                        json_input_length=len(stripped),
+                        json_error_at_end=exc.pos == len(stripped),
                     )
                     error = (
                         f"Malformed JSON arguments for tool '{tool_name}' were repaired for replay. "
@@ -328,6 +333,7 @@ def trans_to_function_tool(
             args_dict, canonical_json, error = parse_tool_args(
                 args_str,
                 tool_name=method_to_call.__name__,
+                tool_call_id=getattr(tool_ctx, "tool_call_id", None),
                 params_schema=corrected_schema,
             )
             write_back_tool_args(tool_ctx, canonical_json)
