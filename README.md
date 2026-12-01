@@ -104,6 +104,32 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # Lin
 
 See [CLAUDE.md](CLAUDE.md) for development conventions, architecture patterns, and testing rules.
 
+### Incremental E2E admission
+
+The `E2E admission` check compares each pull request or merge group with its
+merge base. For a new flow, tool or route detected by the gate, add a pytest
+case and map it to the owning flow or rule in `ci/harness/coverage-map.yml`.
+The gate runs selected local cases by ID and checks registration for cases that
+need a live provider. An empty selection starts no E2E suite.
+
+**When to use `Nightly-Exempt`.** Use it for an internal refactor that preserves tool inputs, outputs and side effects. A
+new tool or a change to the agent's observable behavior normally needs coverage.
+Documentation-only edits need no trailer.
+
+Put the trailer at the end of the commit that changes the files, after a blank
+line, and give a nonempty reason. If another non-merge commit in the PR or
+merge group touches the same file without a reason, that file still needs
+coverage. Added tests still go through registration and selection. Other CI and
+scheduled runs keep their usual behavior.
+
+```text
+refactor(agent): extract tool argument normalization
+
+Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
+```
+
+[Detailed admission rules](ci/acceptance-gate.md)
+
 ### Developing a plugin
 
 Extending Datus does not require touching its core: declare CLI commands, skills, and prompt context in a `datus-plugin.yml` manifest, then pack it for distribution and per-project activation. The [plugin development guide](https://docs.datus.ai/latest/plugin/development/) walks through the full flow.
