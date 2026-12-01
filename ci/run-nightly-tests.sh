@@ -46,9 +46,15 @@ AGENT_TEST_CONFIG_BACKUP="${AGENT_TEST_CONFIG_BACKUP:-${TMPDIR:-/tmp}/datus-agen
 export LOG_FILE NIGHTLY_MANIFEST_FILE NIGHTLY_FAILURE_CLASSIFICATION_FILE PROVIDER_COVERAGE_MANIFEST_FILE NIGHTLY_TRACE_REFERENCES_FILE NIGHTLY_TRACE_SUMMARY_FILE NIGHTLY_PROCESS_DIAGNOSTICS_FILE NIGHTLY_HOME NIGHTLY_PROJECT_ROOT UNIT_TEST_HOME NIGHTLY_PYTEST_BASETEMP NIGHTLY_STARTED_AT EXTERNAL_REPOS_ROOT UV_CACHE_DIR
 
 NIGHTLY_PYTEST_ROOTS=(tests/integration tests/regression)
-# Broad groups lack these cloud credentials. Databricks has a separate weekly step.
+# Manual services are outside daily coverage. Databricks has a separate weekly step.
 NIGHTLY_OPTIONAL_CLOUD_IGNORES=(
   --ignore tests/integration/adapters/test_snowflake_secrets.py
+  --ignore tests/integration/adapters/test_external_datasources_live.py
+  --ignore tests/integration/cli/test_skill_marketplace_live.py
+  --ignore tests/integration/tools/test_live_web_tools.py
+  --ignore tests/regression/test_vscode_studio_live.py
+  --deselect 'tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[langsmith]'
+  --deselect 'tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[datadog]'
   --ignore tests/integration/adapters/test_databricks.py
 )
 
@@ -2304,8 +2310,6 @@ run_compose_suite "HANA Agent Tests" "$HANA_COMPOSE" "hana:1200" -- run_with_age
 
 
 run_logged "DeepSeek Init and Capacity Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly DATUS_RUN_LIVE_INIT=1 DATUS_RUN_LIVE_INIT_SCALE=1 DATUS_RUN_LIVE_CAPACITY=1 uv run pytest tests/integration/cli/test_init_live.py tests/integration/models/test_deepseek_capacity_live.py --tb=short --timeout=1200 --timeout-method=thread
-run_logged "Snowflake Secret Tests" env ADAPTERS_SNOWFLAKE_SECRETS=1 uv run --no-sync pytest tests/integration/adapters/test_snowflake_secrets.py --tb=short --timeout=300
-run_logged "Inceptor Adapter Tests" env DOSI_TEST_HIVE_CONNECTIONS="${DATUS_E2E_INCEPTOR_CONNECTIONS:-}" DOSI_TEST_HIVE_CONNECTION=inceptor uv run --no-sync pytest tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics --tb=short --timeout=300
 
 run_logged "Provider Health Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m "nightly and provider_health" "${NIGHTLY_PYTEST_ROOTS[@]}" "${NIGHTLY_FREQUENCY_DESELECTS[@]}" "${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}" --tb=short --verbose --timeout=300 --timeout-method=thread --reruns 1 --reruns-delay 5
 

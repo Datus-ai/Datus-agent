@@ -55,6 +55,7 @@ on:
         default: ""
         type: string
     secrets:
+      BRAINTRUST_API_KEY: {required: false}
       CI_DEEPSEEK_API_KEY:
         description: "API credential for DeepSeek nightly runs."
         required: true
@@ -662,6 +663,8 @@ jobs:
           EXTERNAL_REPOS_ROOT: ${{ github.workspace }}/external
           NIGHTLY_PYTEST_BASETEMP: ${{ runner.temp }}/datus-agent-nightly-pytest-${{ github.run_id }}-${{ github.run_attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRAINTRUST_API_KEY: ${{ secrets.BRAINTRUST_API_KEY }}
+          BRAINTRUST_PROJECT_NAME: ${{ vars.BRAINTRUST_PROJECT_NAME || 'datus-nightly-ci' }}
           LANGFUSE_TRACING_ENABLED: "true"
           NIGHTLY_REQUIRE_LANGFUSE_TRACING: "1"
         run: |

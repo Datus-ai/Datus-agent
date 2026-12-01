@@ -477,18 +477,6 @@ flow_groups:
               - tests/integration/adapters/test_hive.py::test_read_query_executes_select
               - tests/integration/adapters/test_spark.py::test_read_query_executes_select
               - tests/integration/adapters/test_gaussdb.py::test_read_query_executes_select
-              - tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics
-              - tests/integration/adapters/test_snowflake_secrets.py::test_secret_profile_connects_from_yaml_and_reopens
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[athena]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[aurora_mysql]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[aurora_postgresql]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[bigquery]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[clickzetta]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[dws]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[hologres]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[maxcompute]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[oracle]
-              - tests/integration/adapters/test_external_datasources_live.py::test_configured_datasource_executes_query[redshift]
             nodeids:
               - tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm
               - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
@@ -971,14 +959,13 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/cli/test_skill_marketplace_live.py::test_town_skill_publish_install_update_remove
               - tests/integration/tools/test_skill_execution.py::TestRealLLMSkillExecution::test_agent_invokes_local_skill
             nodeids:
               - tests/integration/tools/test_skill.py
               - tests/integration/tools/test_skill_execution.py
               - tests/integration/tools/test_skill_execution.py::TestLocalSkillDiscoveryAndExecutionGate::test_skill_func_tool_exposes_load_skill
               - tests/integration/tools/test_skill_execution.py::TestRealLLMSkillExecution::test_agent_invokes_local_skill
-            notes: Exercise project-local skill loading through the real model and the configured test marketplace.
+            notes: Exercise project-local skill loading through the real model.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1132,10 +1119,8 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: covered
-            required_e2e:
-              - tests/regression/test_vscode_studio_live.py::test_explorer_reads_live_sqlite_catalog
-            notes: Launch the pinned Datus Studio VSIX in VS Code and read back the SQLite catalog from this checkout.
+            status: manual
+            notes: Run the desktop extension E2E manually with the pinned VSIX.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1195,10 +1180,8 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: covered
-            required_e2e:
-              - tests/integration/tools/test_live_web_tools.py::test_search_and_fetch_published_document
-            notes: Use Tavily and direct HTTP fetch against public documentation. Hosted tools on other model providers are outside nightly scope.
+            status: manual
+            notes: Run the Tavily search and fetch E2E manually with a provisioned API key.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1328,12 +1311,10 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[langsmith]
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[braintrust]
-              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[datadog]
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[otlp]
               - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
-            notes: Require a retrievable Langfuse observation associated with a passing required test.
+            notes: Require a retrievable Langfuse observation for a passing required test and successful exports to Braintrust and the local OTLP receiver.
           weekly_benchmark:
             status: covered
             notes: datus-benchmark collects Langfuse trace summaries after PR #36.

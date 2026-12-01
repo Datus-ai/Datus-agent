@@ -160,11 +160,6 @@ def nightly_case_scope() -> list[dict[str, str]]:
         ),
         ("tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents", "deepseek"),
         ("tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop", "deepseek"),
-        ("tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics", "inceptor"),
-        (
-            "tests/integration/adapters/test_snowflake_secrets.py::test_secret_profile_connects_from_yaml_and_reopens",
-            "snowflake",
-        ),
         (
             "tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification",
             "hana-express",

@@ -24,10 +24,10 @@ def test_dedicated_live_cases_remain_required_without_weekly_opt_ins(monkeypatch
     for name in ("DASHSCOPE_API_KEY", "QWEN_API_KEY", "DEEPSEEK_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     cases = {case["nodeid"]: case for case in nightly_manifest.nightly_case_scope()}
-    for nodeid in (INIT, SCALE, CAPACITY, INCEPTOR):
+    for nodeid in (INIT, SCALE, CAPACITY):
         assert cases[nodeid]["status"] == "required"
         assert cases[nodeid]["frequency"] == "nightly"
-    assert cases[INCEPTOR]["target"] == "inceptor"
+    assert INCEPTOR not in cases
     assert all(case["reason"] for case in cases.values())
 
 
