@@ -910,7 +910,7 @@ class AgenticNode(Node):
         if isinstance(sql_context.get("namespace_hint"), str):
             namespace_hint = sql_context["namespace_hint"].strip()
         schema = getattr(user_input, "db_schema", "") or ""
-        if schema:
+        if schema and datasource == ds_ctx.get("datasource"):
             details.append(f"schema: {schema}")
         suffix = f" ({', '.join(details)})" if details else ""
         line = (
@@ -926,7 +926,11 @@ class AgenticNode(Node):
         # still contains the primary connector's skill. Name the installed dialect
         # skill in the live reminder so the model can load the matching rules.
         skill_manager = getattr(self, "skill_manager", None)
-        if dialect and skill_manager:
+        if (
+            dialect
+            and skill_manager
+            and any(getattr(tool, "name", None) == "load_skill" for tool in (getattr(self, "tools", None) or ()))
+        ):
             from datus.tools.db_tools import connector_registry
 
             dialect_name = str(getattr(dialect, "value", dialect)).lower()

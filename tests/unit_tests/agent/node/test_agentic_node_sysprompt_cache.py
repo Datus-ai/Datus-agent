@@ -904,9 +904,15 @@ class TestDatasourceReminder:
         with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
             routed = DBFuncTool(manager, agent_config=cfg, default_datasource="local")
         node = _DialectSnapshotNode(session_manager, cfg, snapshot_skills, db_func_tool=routed)
-        turn = create_node_input("Show sales", node, datasource="sales")
+        from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
+
+        turn = create_node_input("Show sales", node, datasource="sales", db_schema="primary_only")
+        node.tools = []
+        assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
+        node.tools = SkillFuncTool(snapshot_skills, node.get_node_name()).available_tools()
         reminder = node._build_datasource_reminder(turn)
         assert "Current datasource: sales (dialect: mssql, database: AdventureWorks2022)" in reminder
+        assert "primary_only" not in reminder
         assert "Pass datasource='sales' to database tools" in reminder
         assert "Load db-mssql-sql" in reminder
         assert "Instructions for db-sqlite-sql" in node._get_session_system_prompt("1.2")
