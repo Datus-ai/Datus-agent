@@ -10,13 +10,14 @@ CI-level: zero external dependencies. All Agent, TaskStore, and LLM calls mocked
 
 import argparse
 import asyncio
+import json
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
 from datus.api.legacy_models import FeedbackRequest, FeedbackStatus, RunWorkflowRequest
-from datus.api.service import DatusAPIService
+from datus.api.service import DatusAPIService, generate_sse_stream
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 
 # ---------------------------------------------------------------------------
@@ -436,6 +437,38 @@ class TestDatusAPIServiceAcceptance:
 
 
 class TestRunWorkflowStream:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_id", [None, "explicit-id"])
+    async def test_sse_tracks_the_same_task_that_the_agent_executes(self, caller_id):
+        service = _make_service()
+        service.task_store = MagicMock()
+        agent = MagicMock()
+        agent.global_config.output_dir = "/tmp/out"
+        service.agents["test_ns"] = agent
+        executed_ids = []
+
+        async def run_stream(task, action_history_manager):
+            executed_ids.append(task.id)
+            yield ActionHistory(
+                action_id="completed",
+                role=ActionRole.WORKFLOW,
+                messages="done",
+                action_type="workflow_completion",
+                status=ActionStatus.SUCCESS,
+            )
+
+        agent.run_stream = run_stream
+        request = _make_request(task_id=caller_id)
+        with patch("datus.api.service.service", service):
+            events = [event async for event in generate_sse_stream(request, "client")]
+        assert events[0].startswith("event: started\n")
+        task_id = json.loads(events[0].split("data: ", 1)[1])["task_id"]
+        assert task_id == (caller_id or executed_ids[0])
+        assert executed_ids == [task_id]
+        service.task_store.create_task.assert_called_once_with(task_id, request.task)
+        service.task_store.update_task.assert_called_once_with(task_id, status="completed")
+        assert events[1].startswith("event: done\n")
+
     @pytest.mark.asyncio
     async def test_yields_actions_from_agent(self):
         service = _make_service()

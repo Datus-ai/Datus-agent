@@ -350,7 +350,8 @@ async def generate_sse_stream(req: RunWorkflowRequest, current_client: str):
         # Execute workflow with streaming
         sql_query = None
 
-        async for action in service.run_workflow_stream(req, current_client):
+        stream_request = req.model_copy(update={"task_id": task_id})
+        async for action in service.run_workflow_stream(stream_request, current_client):
             # Map different action types to SSE events
             if action.action_type == "sql_generation" and action.status == "success":
                 if action.output and "sql_query" in action.output:
