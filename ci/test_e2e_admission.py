@@ -28,6 +28,14 @@ class TestFeature:
             {path + "::TestFeature::test_added", path + "::TestFeature::test_values[new]"},
         )
 
+    def test_removing_last_parametrization_selects_bare_nodeid(self):
+        path = "tests/integration/test_feature.py"
+        after = ast.parse("@pytest.mark.acceptance\ndef test_x(): pass")
+        for values in ("[1, 2]", "load_old()"):
+            with self.subTest(values=values):
+                before = ast.parse(f'@pytest.mark.parametrize("x", {values})\ndef test_x(x): pass')
+                self.assertEqual(gate.new_cases(path, before, after), {path + "::test_x": {"acceptance"}})
+
     def test_unresolvable_new_parameter_fails_closed(self):
         before = 'import pytest\n@pytest.mark.parametrize("x", load_old())\ndef test_x(x): pass'
         after = before.replace("load_old", "load_new")

@@ -140,6 +140,10 @@ def new_cases(path, before, after):
             result[case] = marks
             continue
         previous = old[case][1]
+        if previous and not params:
+            # The bare node ID replaces the old bracketed variants.
+            result[case] = marks
+            continue
         if [ast.dump(x) for x in params] == [ast.dump(x) for x in previous]:
             continue
         resolution_errors = (ValueError, TypeError, AttributeError, IndexError)
