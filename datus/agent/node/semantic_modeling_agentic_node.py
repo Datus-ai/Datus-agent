@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from json import JSONDecodeError
 from typing import Any, Final, Iterable, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -365,6 +366,16 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     def _selected_osi_artifact(self) -> tuple[str, str, str]:
         return self.authoring_session._selected_osi_artifact()
+
+    @staticmethod
+    def _format_execution_error(exc: BaseException) -> str:
+        detail = AgenticNode._format_execution_error(exc)
+        step = getattr(exc, "semantic_finalization_detail", None)
+        if not step:
+            return detail
+        if isinstance(exc, JSONDecodeError):
+            detail = f"Invalid JSON ({detail})"
+        return f"{step} {detail}"
 
     def _finalize_selected_osi_artifact(self) -> str:
         """Validate and reconcile with the same host-owned session used by plugins."""

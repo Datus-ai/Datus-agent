@@ -2391,6 +2391,70 @@ class TestCompleteAction:
         assert complete_actions[0].parent_action_id == "call_fail"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("description", ["Build the market asset model", None])
+    async def test_failed_subagent_names_the_step_in_tool_result_and_sse(self, task_tool, description):
+        from datus.api.services.action_sse_converter import action_to_sse_event
+        from datus.schemas.action_bus import ActionBus
+
+        bus = ActionBus()
+        task_tool.set_action_bus(bus)
+        detail = "Could not prepare the semantic model. JSON is empty."
+        child_error = ActionHistory.create_action(
+            role=ActionRole.ASSISTANT,
+            action_type="error",
+            messages=detail,
+            input_data=None,
+            status=ActionStatus.FAILED,
+            output_data={"success": False, "error": detail},
+        )
+        node = _build_persistent_mock_node(
+            node_name="semantic_modeling", session_id_to_assign="semantic_modeling_session_asset"
+        )
+
+        async def stream(_history):
+            yield child_error
+
+        node.execute_stream_with_interactions = stream
+        with (
+            patch.object(task_tool, "_create_node", return_value=node),
+            patch.object(task_tool, "_build_node_input", return_value=Mock()),
+        ):
+            result = await task_tool.task(
+                type="semantic_modeling", prompt="Build it", description=description, call_id="call_asset"
+            )
+
+        label = description or "semantic_modeling"
+        assert result.success == 0
+        assert result.error == f"{label} failed. {detail}"
+        assert result.result["task_description"] == label
+        assert result.result["session_id"] == "semantic_modeling_session_asset"
+        assert child_error.output["error"] == detail
+
+        forwarded = bus._queue.get_nowait()
+        assert forwarded.parent_action_id == "call_asset"
+        assert action_to_sse_event(forwarded, 1, "child") is None
+        completion = bus._queue.get_nowait()
+        assert completion.status == ActionStatus.FAILED
+        assert completion.output["error"] == result.error
+
+        tool_result = ActionHistory.create_action(
+            role=ActionRole.TOOL,
+            action_type="task",
+            status=ActionStatus.FAILED,
+            messages="",
+            input_data={"function_name": "task", "arguments": {"description": description}},
+            output_data=result.model_dump(),
+        )
+        tool_result.action_id = "complete_call_asset"
+        event = action_to_sse_event(tool_result, 2, "task-result")
+        card, notice = event.data.payload.content
+        assert card.type == "call-tool-result"
+        assert card.payload["callToolId"] == "call_asset"
+        assert card.payload["error"] == result.error
+        assert notice.type == "error"
+        assert notice.payload["content"] == result.error
+
+    @pytest.mark.asyncio
     async def test_complete_action_not_emitted_without_bus(self, task_tool):
         """Without an ActionBus, no complete action is emitted and no error occurs."""
         assert task_tool._action_bus is None
@@ -3164,7 +3228,11 @@ class TestSessionPersistence:
         assert result.success == 0
         assert "Subagent stream failed" in result.error
         assert "Max turns exceeded" in result.error
-        assert result.result == {"session_id": "gen_sql_session_maxturn1", "type": "gen_sql"}
+        assert result.result == {
+            "session_id": "gen_sql_session_maxturn1",
+            "type": "gen_sql",
+            "task_description": "gen_sql",
+        }
         # Session handle release still ran in finally — partial .db survives on disk.
         node._session_manager.close_all_sessions.assert_called_once()
         node._session_manager.delete_session.assert_not_called()

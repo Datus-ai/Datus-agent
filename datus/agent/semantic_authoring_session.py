@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Iterator, List, Optional
 
 import yaml
 
@@ -534,10 +535,28 @@ class SemanticAuthoringSession:
 
         return self.snapshot()
 
+    @contextmanager
+    def _finalization_step(self, step: str) -> Iterator[None]:
+        try:
+            yield
+        except Exception as exc:
+            model_name = (self.osi_target_state.selected or {}).get("semantic_model_name")
+            target = f"semantic model {model_name!r}" if model_name else "the semantic model"
+            message = f"Could not {step} {target}."
+            exc.semantic_finalization_detail = message
+            logger.exception(message)
+            raise
+
     def reconcile_artifact(self) -> dict[str, Any]:
         """Project a prepared, validated revision into the KB; retain its rollback checkpoint."""
-        prepared = self.prepare_artifact()
-        snapshot = self.validate_artifact()
+        with self._finalization_step("prepare"):
+            prepared = self.prepare_artifact()
+        with self._finalization_step("revalidate"):
+            snapshot = self.validate_artifact()
+        with self._finalization_step("sync the knowledge base for"):
+            return self._reconcile_validated_artifact(prepared, snapshot)
+
+    def _reconcile_validated_artifact(self, prepared: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
         _, resolved, _ = self._selected_osi_artifact()
         revision = snapshot["artifact_sha256"]
         with semantic_artifact_lock(Path(resolved), load_before_lock=False):
@@ -572,4 +591,5 @@ class SemanticAuthoringSession:
 
     def finalize(self) -> str:
         self.reconcile_artifact()
-        return self.complete()["semantic_model_file"]
+        with self._finalization_step("complete finalization for"):
+            return self.complete()["semantic_model_file"]
