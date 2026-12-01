@@ -239,9 +239,12 @@ def test_nightly_feishu_notification_drains_response_and_has_timeout():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     notification = workflow.split("- name: Send Feishu notification", maxsplit=1)[1]
 
-    assert "await new Promise((resolve) =>" in notification
-    assert "res.resume();" in notification
+    assert "await new Promise((resolve, reject)" in notification
+    assert "res.on('data'," in notification
     assert "res.on('end'" in notification
+    assert "JSON.parse(body)" in notification
+    assert "res.statusCode !== 200 || code !== 0" in notification
+    assert notification.count("https.request(") == 1
     assert "req.setTimeout(10_000" in notification
 
 

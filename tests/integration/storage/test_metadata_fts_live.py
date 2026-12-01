@@ -48,6 +48,7 @@ def invoke(config, *args):
             "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
             "PYTHON_DOTENV_DISABLED": "1",
             "HF_HUB_OFFLINE": "1",
+            "PYTHONFAULTHANDLER": "1",
             "COLUMNS": "240",
         },
         text=True,
@@ -79,7 +80,9 @@ def search(config, query):
     with TemporaryDirectory(dir=config.parent) as directory:
         output = Path(directory) / "search.json"
         result = invoke(config, "tests.integration.storage.test_metadata_fts_live", str(config), query, str(output))
-        assert result.returncode == 0, result.stdout
+        assert result.returncode == 0, (
+            f"Search worker exited {result.returncode} (result written: {output.is_file()}).\n{result.stdout}"
+        )
         return json.loads(output.read_text())
 
 

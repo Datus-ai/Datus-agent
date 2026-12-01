@@ -720,6 +720,7 @@ class TestCompactMidTurn:
 
         assert result["mode"] == "minor" and result["success"] is True
         assert result["major_error"] == "llm down"
+        assert result["major_error_reason"] == "RuntimeError"
         assert result["archived_count"] == 2
         node._session.replace_items.assert_awaited_once_with(result["items"])
         assert not any(it.get("role") == "assistant" for it in result["items"])
@@ -737,6 +738,7 @@ class TestCompactMidTurn:
 
         assert result["mode"] == "noop" and result["success"] is True
         assert result["major_error"] == "llm down"
+        assert result["major_error_reason"] == "RuntimeError"
         assert result["items"] is items
         node._session.replace_items.assert_not_awaited()
         node._session.replace_items.assert_not_awaited()

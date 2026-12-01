@@ -102,7 +102,7 @@ def test_long_input_and_automatic_compaction(tmp_path, monkeypatch, request):
 
     configure_logging(
         level="WARNING",
-        console_output=False,
+        console_output=True,
         log_dir=str(tmp_path / "logs"),
         agent_config=config,
         redact={"enabled": True, "patterns": [re.escape(os.environ[key_name])]},

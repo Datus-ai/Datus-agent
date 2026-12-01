@@ -10,25 +10,28 @@ deterministic test queries the fixture database; the second test also uses a
 real LLM to answer a question.
 
 The committed OSI model defines metrics over the ``frpm`` table of
-california_schools.sqlite. Only this function-scoped fixture points Dosi at
-the committed model directory, so other nightly suites can use their own
-workspace models.
+california_schools.sqlite. Each test copies the database and semantic model
+into a temporary project with its own knowledge base.
 """
 
 import csv
 import io
+import os
 import re
+import shutil
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
+from datus.configuration.agent_config_loader import load_agent_config
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
 from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import parse_query_result_text
+from tests.conftest import TEST_CONF_DIR, isolate_bird_sqlite_databases
 
 logger = get_logger(__name__)
 
@@ -37,17 +40,23 @@ FIXTURE_SEMANTIC_MODELS_DIR = Path(__file__).parents[2] / "data" / "semantic_mod
 
 
 @pytest.fixture
-def ask_metrics_agent_config(nightly_agent_config, monkeypatch):
-    """Point the function-scoped Dosi config at the queryable FRPM model."""
-    assert (FIXTURE_SEMANTIC_MODELS_DIR / "frpm.yml").is_file(), (
-        f"Missing committed fixture semantic model: {FIXTURE_SEMANTIC_MODELS_DIR / 'frpm.yml'}"
+def ask_metrics_agent_config(tmp_path, monkeypatch):
+    """Keep the subject tree, Dosi catalog and SQLite database in the same isolated project."""
+    acceptance_config = Path(os.getenv("DATUS_ACCEPTANCE_CONFIG", str(TEST_CONF_DIR / "agent.yml"))).resolve()
+    monkeypatch.chdir(tmp_path)
+    config = load_agent_config(
+        config=str(acceptance_config),
+        datasource="bird_school",
+        project_root=str(tmp_path),
+        home=str(tmp_path / "home"),
+        reload=True,
+        force=True,
+        yes=True,
     )
-    monkeypatch.setattr(
-        nightly_agent_config.path_manager,
-        "semantic_model_path",
-        lambda datasource: FIXTURE_SEMANTIC_MODELS_DIR,
-    )
-    return nightly_agent_config
+    isolate_bird_sqlite_databases(config, tmp_path, ("california_schools",))
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    shutil.copy2(FIXTURE_SEMANTIC_MODELS_DIR / "frpm.yml", model_dir / "frpm.yml")
+    return config
 
 
 def _build_node(agent_config) -> AskMetricsAgenticNode:
@@ -81,7 +90,7 @@ class TestAskMetricsAgentic:
         metric_names = {
             line[2:].split(" -- ", 1)[0] for line in str(result.result or "").splitlines() if line.startswith("- ")
         }
-        assert "school_count" in metric_names, f"Fixture metrics not loaded, got: {sorted(metric_names)}"
+        assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
 
         queried = node.semantic_tools.query_metrics(metrics=["school_count", "total_enrollment_k12"])
         assert queried.success == 1, f"query_metrics failed: {queried.error}"
