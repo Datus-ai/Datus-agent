@@ -292,6 +292,14 @@ class TestCompareStaticMethods:
             parsed = CompareAgenticNode._parse_comparison_output(raw_output)
             assert parsed["suggest"] == "Please verify the response format manually."
 
+    @pytest.mark.parametrize("field", ["explanation", "suggest"])
+    def test_present_empty_string_preserves_missing_field_default(self, field):
+        from datus.agent.node.compare_agentic_node import CompareAgenticNode
+
+        payload = {field: ""}
+        for raw_output in (payload, json.dumps(payload)):
+            assert CompareAgenticNode._parse_comparison_output(raw_output) == payload
+
     def test_parse_comparison_output_none(self, real_agent_config, mock_llm_create):
         """_parse_comparison_output returns empty dict for None."""
         from datus.agent.node.compare_agentic_node import CompareAgenticNode

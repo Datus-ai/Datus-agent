@@ -170,7 +170,7 @@ class CompareAgenticNode(AgenticNode):
 
         if isinstance(result, dict):
             fields = {key: result[key] for key in ("explanation", "suggest") if key in result}
-            if any(fields.values()) and all(isinstance(value, str) for value in fields.values()):
+            if fields and all(isinstance(value, str) for value in fields.values()):
                 return fields
 
         snippet = str(raw_output)
