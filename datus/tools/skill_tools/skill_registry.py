@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 # Regex to extract YAML frontmatter from SKILL.md
 FRONTMATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+MARKETPLACE_LOCK = ".datus-marketplace.lock"
 MARKETPLACE_RECEIPT = ".datus-marketplace"
 MARKETPLACE_TRANSACTION_PREFIX = ".datus-marketplace-txn-"
 
@@ -51,7 +52,7 @@ def _skill_files(root: Path):
 @contextmanager
 def marketplace_write_lock(directory: Path):
     """Serialize managed installs and removes across CLI processes."""
-    lock_path = directory / ".datus-marketplace.lock"
+    lock_path = directory / MARKETPLACE_LOCK
     if os.name == "nt":
         from datus.storage.semantic_model.artifact_file import windows_file_lock
 
@@ -63,6 +64,21 @@ def marketplace_write_lock(directory: Path):
         with lock_path.open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             yield
+
+
+@contextmanager
+def marketplace_scan_lock(lock_path: Path):
+    """Read a managed directory under its writer's persistent sidecar lock."""
+    with lock_path.open("rb") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_RLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+        yield
 
 
 class SkillRegistry:
@@ -107,13 +123,10 @@ class SkillRegistry:
                 defaults without consulting CWD/project configuration.
         """
         self.config = config or SkillConfig.from_dict({}, agent_config=agent_config)
-        self._directories = list(directories or self.config.directories)
-        if (
-            directories is None
-            and self.config.install_dir != "~/.datus/skills"
-            and self.config.install_dir not in self._directories
-        ):
-            self._directories.append(self.config.install_dir)
+        if directories is None:
+            self._directories = self.config.discovery_directories()
+        else:
+            self._directories = list(directories or self.config.directories)
         self._skills: Dict[str, SkillMetadata] = {}
         self._scanned = False
         self._lock = threading.Lock()
@@ -127,75 +140,94 @@ class SkillRegistry:
 
         Thread-safe - uses lock to prevent concurrent scanning.
         """
+        directory = Path(self.config.install_dir).expanduser().resolve()
+        lock_path = directory / MARKETPLACE_LOCK
         with self._lock:
             if self._scanned:
-                logger.debug("Skill directories already scanned, skipping")
                 return
+            if not lock_path.exists():
+                # Discovery also works on read-only roots. If the first writer
+                # creates its persistent lock during this scan, discard the
+                # snapshot and repeat under that lock.
+                skills = self._discover()
+                if not lock_path.exists():
+                    self._skills.update(skills)
+                    self._scanned = True
+                    return
 
-            seen_names: Dict[str, Path] = {}
-            seen_directories: set[Path] = set()
-            seen_skill_files: set[Path] = set()
-            total_found = 0
+        # Installation and removal both take the filesystem lock before the
+        # registry lock. Readers must acquire them in the same order.
+        with marketplace_scan_lock(lock_path), self._lock:
+            if not self._scanned:
+                self._skills.update(self._discover())
+                self._scanned = True
 
-            for directory in self._directories:
-                dir_path = Path(directory).expanduser().resolve()
-                if dir_path in seen_directories:
-                    logger.debug(f"Skipping duplicate skills directory: {dir_path}")
-                    continue
-                seen_directories.add(dir_path)
+    def _discover(self) -> Dict[str, SkillMetadata]:
+        skills: Dict[str, SkillMetadata] = {}
+        seen_names: Dict[str, Path] = {}
+        seen_directories: set[Path] = set()
+        seen_skill_files: set[Path] = set()
+        total_found = 0
 
-                if not dir_path.exists():
-                    logger.debug(f"Skills directory not found: {dir_path}")
-                    continue
+        for directory in self._directories:
+            dir_path = Path(directory).expanduser().resolve()
+            if dir_path in seen_directories:
+                logger.debug(f"Skipping duplicate skills directory: {dir_path}")
+                continue
+            seen_directories.add(dir_path)
 
-                if not dir_path.is_dir():
-                    logger.warning(f"Skills path is not a directory: {dir_path}")
-                    continue
+            if not dir_path.exists():
+                logger.debug(f"Skills directory not found: {dir_path}")
+                continue
 
-                logger.debug(f"Scanning skills directory: {dir_path}")
+            if not dir_path.is_dir():
+                logger.warning(f"Skills path is not a directory: {dir_path}")
+                continue
 
-                # Find all SKILL.md files (case-insensitive)
-                for skill_file in _skill_files(dir_path):
-                    try:
-                        if skill_file.is_symlink():
-                            skill_file = skill_file.resolve()
-                            if any(p.startswith(MARKETPLACE_TRANSACTION_PREFIX) for p in skill_file.parts):
-                                continue
-                        if skill_file in seen_skill_files:
-                            logger.debug(f"Skipping duplicate skill file: {skill_file}")
+            logger.debug(f"Scanning skills directory: {dir_path}")
+
+            # Find all SKILL.md files (case-insensitive)
+            for skill_file in _skill_files(dir_path):
+                try:
+                    if skill_file.is_symlink():
+                        skill_file = skill_file.resolve()
+                        if any(p.startswith(MARKETPLACE_TRANSACTION_PREFIX) for p in skill_file.parts):
                             continue
-                        seen_skill_files.add(skill_file)
+                    if skill_file in seen_skill_files:
+                        logger.debug(f"Skipping duplicate skill file: {skill_file}")
+                        continue
+                    seen_skill_files.add(skill_file)
 
-                        metadata = self._parse_skill_file(skill_file)
-                        if metadata:
-                            total_found += 1
+                    metadata = self._parse_skill_file(skill_file)
+                    if metadata:
+                        total_found += 1
 
-                            # Check for duplicates
-                            if metadata.name in seen_names:
-                                existing_path = seen_names[metadata.name]
-                                if skill_file.parent == existing_path:
-                                    logger.debug(
-                                        f"Skipping duplicate skill name '{metadata.name}' from same path: "
-                                        f"{skill_file.parent}"
-                                    )
-                                    continue
-                                if self.config.warn_duplicates:
-                                    logger.warning(
-                                        f"Duplicate skill name '{metadata.name}': "
-                                        f"found at {skill_file.parent}, "
-                                        f"already exists at {existing_path}"
-                                    )
+                        # Check for duplicates
+                        if metadata.name in seen_names:
+                            existing_path = seen_names[metadata.name]
+                            if skill_file.parent == existing_path:
+                                logger.debug(
+                                    f"Skipping duplicate skill name '{metadata.name}' from same path: "
+                                    f"{skill_file.parent}"
+                                )
                                 continue
+                            if self.config.warn_duplicates:
+                                logger.warning(
+                                    f"Duplicate skill name '{metadata.name}': "
+                                    f"found at {skill_file.parent}, "
+                                    f"already exists at {existing_path}"
+                                )
+                            continue
 
-                            seen_names[metadata.name] = skill_file.parent
-                            self._skills[metadata.name] = metadata
-                            logger.debug(f"Discovered skill: {metadata.name} at {skill_file.parent}")
+                        seen_names[metadata.name] = skill_file.parent
+                        skills[metadata.name] = metadata
+                        logger.debug(f"Discovered skill: {metadata.name} at {skill_file.parent}")
 
-                    except Exception as e:
-                        logger.error(f"Failed to parse skill file {skill_file}: {e}")
+                except Exception as e:
+                    logger.error(f"Failed to parse skill file {skill_file}: {e}")
 
-            self._scanned = True
-            logger.info(f"Skill registry: discovered {len(self._skills)} skills from {total_found} SKILL.md files")
+        logger.info(f"Skill registry: discovered {len(skills)} skills from {total_found} SKILL.md files")
+        return skills
 
     def _parse_skill_file(self, path: Path) -> Optional[SkillMetadata]:
         """Parse a SKILL.md file and extract metadata from frontmatter.
@@ -451,6 +483,14 @@ class SkillRegistry:
             path = skill.location
             try:
                 with marketplace_write_lock(path.parent):
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        with self._lock:
+                            if self._skills.get(name) is not skill:
+                                return False
+                            del self._skills[name]
+                        return True
                     file_stat = (path / "SKILL.md").stat()
                     if (
                         path.is_symlink()

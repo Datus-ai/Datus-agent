@@ -226,6 +226,19 @@ class SkillConfig(BaseModel):
     auto_sync: bool = Field(default=False, description="Auto-sync promoted skills on startup")
     install_dir: str = Field(default="~/.datus/skills", description="Directory for marketplace-installed skills")
 
+    def discovery_directories(self) -> List[str]:
+        """Place a custom install root ahead of the packaged fallback."""
+        directories = list(self.directories)
+        if self.install_dir == "~/.datus/skills" or _contains_directory(directories, self.install_dir):
+            return directories
+        builtin = _builtin_skills_dir()
+        index = next(
+            (i for i, directory in enumerate(directories) if builtin and _same_directory(directory, builtin)),
+            len(directories),
+        )
+        directories.insert(index, self.install_dir)
+        return directories
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any], *, agent_config: Optional[Any] = None) -> "SkillConfig":
         """Create SkillConfig from dictionary (agent.yml format).
