@@ -38,6 +38,38 @@ from datus.tools.proxy.tool_result_channel import ToolResultChannel
 
 
 @pytest.mark.asyncio
+async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
+    task = ChatTask(session_id="task-errors", asyncio_task=MagicMock())
+    manager = ChatTaskManager()
+    timestamp = datetime(2026, 11, 23, 8, 52, 43)
+    event = SSEEvent(
+        id=1,
+        event="message",
+        data=SSEMessageData(
+            type=SSEDataType.CREATE_MESSAGE,
+            payload=SSEMessagePayload(
+                message_id="task-result",
+                role="assistant",
+                content=[
+                    IMessageContent(
+                        type="call-tool-result",
+                        payload={
+                            "callToolId": "delegate",
+                            "result": {"success": 0, "result": {"action_history": [{"end_time": timestamp}]}},
+                        },
+                    )
+                ],
+            ),
+        ),
+    )
+
+    await manager._push_event(task, event)
+
+    saved = task.tool_result_contents["tool-result:delegate"]["parts"][0]
+    assert saved["payload"]["result"]["result"]["action_history"][0]["end_time"] == "2026-11-23T08:52:43"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["added", "modified", "deleted", "rollback", "error", "cancelled"])
 async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path, real_agent_config, outcome):
     """Aggregate each terminal outcome into one replayable diff without adding history content."""
