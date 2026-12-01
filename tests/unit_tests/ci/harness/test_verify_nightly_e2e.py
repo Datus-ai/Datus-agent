@@ -6,7 +6,14 @@ CASE = "tests/integration/sample.py::test_market[slack]"
 FLOW = {"id": "chat", "coverage": {"nightly": {"required_e2e": [CASE]}}}
 COVERAGE = {"flow_groups": {"chat": {"flows": [FLOW]}}}
 TRACE = [
-    {"outcome": "passed", "trace_fetch_status": "fetched", "trace_id": "1", "nodeid": CASE, "observation_count": 1}
+    {
+        "suite": "product",
+        "outcome": "passed",
+        "trace_fetch_status": "fetched",
+        "trace_id": "1",
+        "nodeid": CASE,
+        "observation_count": 1,
+    }
 ]
 
 
@@ -14,6 +21,7 @@ def manifest():
     return {
         "suites": [
             {
+                "name": "product",
                 "mode": "blocking",
                 "status": "passed",
                 "execution": {
@@ -66,3 +74,10 @@ def test_warn_only_and_empty_trace_cannot_satisfy_gate():
     assert verify(COVERAGE, manifest(), [{**TRACE[0], "observation_count": 0}])
     assert verify(COVERAGE, manifest(), [{**TRACE[0], "outcome": "failed"}])
     assert verify({"flow_groups": {"chat": {"flows": [{"id": "new", "coverage": {"nightly": {}}}]}}}, report, [])
+
+
+def test_trace_from_another_suite_cannot_satisfy_gate():
+    report = manifest()
+    report["suites"].append({**report["suites"][0], "name": "repeat", "status": "failed"})
+    failures = verify(COVERAGE, report, [{**TRACE[0], "suite": "repeat"}])
+    assert failures == ["quality_and_ops.observability: no required passing E2E has a retrievable Langfuse trace"]

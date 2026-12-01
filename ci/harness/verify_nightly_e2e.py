@@ -9,19 +9,20 @@ import yaml
 
 
 def verify(coverage, manifest, trace_rows):
-    passed = set()
+    passing_executions = set()
     for suite in manifest.get("suites", []):
         if suite.get("mode") != "blocking" or suite.get("status") != "passed":
             continue
         execution = suite.get("execution") or {}
         if execution.get("completed") is not True or execution.get("exit_code") != 0:
             continue
-        passed.update(
-            case
+        passing_executions.update(
+            (suite["name"], case)
             for case in set(execution.get("executed", [])) & set(execution.get("collected", []))
             if execution.get("outcomes", {}).get(case) == "passed"
         )
 
+    passed = {case for _, case in passing_executions}
     failures = []
     checked = set()
     for group in coverage["flow_groups"].values():
@@ -39,13 +40,13 @@ def verify(coverage, manifest, trace_rows):
                 checked.add(case)
     if not checked:
         failures.append("No E2E cases in the coverage map")
-    passed_cases = passed & checked
     if not any(
         row.get("outcome") == "passed"
         and row.get("trace_fetch_status") == "fetched"
         and row.get("trace_id")
         and row.get("observation_count", 0) > 0
-        and row.get("nodeid") in passed_cases
+        and row.get("nodeid") in checked
+        and (row.get("suite"), row.get("nodeid")) in passing_executions
         for row in trace_rows
     ):
         failures.append("quality_and_ops.observability: no required passing E2E has a retrievable Langfuse trace")
