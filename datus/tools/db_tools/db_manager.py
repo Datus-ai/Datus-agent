@@ -386,6 +386,11 @@ class DBManager:
         # name. Both are real database names — never the datasource name.
         return (connector.database_name or resolved), connector
 
+    def datasource_dialect(self, datasource: str) -> str:
+        """Look up the configured dialect without opening a connection."""
+        config = self._db_configs.get(datasource)
+        return _normalize_dialect_name(config.type) if config is not None else ""
+
     def missing_connector_type(self, datasource: str) -> Optional[str]:
         """Return ``datasource``'s (normalized) db type when its connector is
         not registered yet, else ``None``.
@@ -396,10 +401,7 @@ class DBManager:
         to phrase the announcement accurately (about to install / installing /
         already failed).
         """
-        cfg = self._db_configs.get(datasource)
-        if cfg is None:
-            return None
-        db_type = _normalize_dialect_name(cfg.type)
+        db_type = self.datasource_dialect(datasource)
         if not db_type or connector_registry.is_registered(db_type):
             return None
         return db_type

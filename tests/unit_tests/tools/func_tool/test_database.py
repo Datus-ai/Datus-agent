@@ -3996,6 +3996,40 @@ def test_persisted_artifact_binding_keeps_original_database_after_the_turn_switc
     manager.close()
 
 
+@pytest.mark.parametrize("dialect, expected_db", [("trino", ""), ("postgresql", "sales")])
+def test_persisted_artifact_replays_legacy_trino_schema(dialect, expected_db, monkeypatch):
+    manager = DBManager({"warehouse": DbConfig(type=dialect, catalog="iceberg")})
+    # Capture the configuration at the adapter boundary after DBManager resolves the saved coordinates.
+    build = Mock(return_value=Mock())
+    monkeypatch.setattr(manager, "_build_conn", build)
+    tool = DBFuncTool.__new__(DBFuncTool)
+    tool._db_manager = manager
+    saved = {"datasource": "warehouse", "catalog": "iceberg", "database": "sales", "schema": "sales"}
+    try:
+        tool.connector_for_execution_context(saved)
+        config = build.call_args.args[0]
+        assert (config.catalog, config.database or "", config.schema) == ("iceberg", expected_db, "sales")
+    finally:
+        tool.close()
+        manager.close()
+
+
+@pytest.mark.parametrize("schema", ["finance", ""])
+def test_persisted_trino_artifact_rejects_ambiguous_database(schema, monkeypatch):
+    manager = DBManager({"warehouse": DbConfig(type="trino")})
+    build = Mock()
+    monkeypatch.setattr(manager, "_build_conn", build)
+    tool = DBFuncTool.__new__(DBFuncTool)
+    tool._db_manager = manager
+    try:
+        with pytest.raises(ValueError, match="saved Trino"):
+            tool.connector_for_execution_context({"datasource": "warehouse", "database": "sales", "schema": schema})
+        build.assert_not_called()
+    finally:
+        tool.close()
+        manager.close()
+
+
 class TestDatasourceIdentity:
     """Expose configured physical coordinates without returning credential-bearing fields."""
 
