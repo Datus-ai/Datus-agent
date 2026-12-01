@@ -698,6 +698,14 @@ class ChatTaskManager:
                 if defaults.path_pattern
                 else agent_config.default_database_name(datasource)
             )
+        if defaults and defaults.is_databricks_warehouse:
+            # A warehouse has a single level below catalog. Resolve the request's
+            # two spellings before inheriting a database from a previous turn.
+            if request.db_schema is not None and not request.database:
+                request.database = request.db_schema
+            request.db_schema = ""
+            if not previous.get("database") and previous.get("schema"):
+                previous["database"] = previous["schema"]
         inherit = previous.get("datasource") == datasource
         use_defaults = True
         resolved = []
@@ -1802,7 +1810,7 @@ class ChatTaskManager:
                         },
                     )
                     record["parts"] = [p for p in record["parts"] if p["type"] != part.type]
-                    record["parts"].append(copy.deepcopy(part.model_dump()))
+                    record["parts"].append(part.model_dump(mode="json"))
         logger.debug(f"Pushing event: {event}")
         async with task.condition:
             task.events.append(event)

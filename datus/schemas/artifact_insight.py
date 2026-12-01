@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from datus.schemas.analysis_artifacts import Insight, QueryBrief, SubjectAssetRef, SuggestedQuestion
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.schemas.gen_visual_dashboard_models import QueryTemplateMetaFile
-from datus.schemas.gen_visual_report_models import QueryResultFile
+from datus.schemas.gen_visual_report_models import QueryResultSummary
 from datus.schemas.key_tables_schema import KeyTablesSchemaFile
 from datus.schemas.metric_artifact_query import MetricQueryFile
 
@@ -37,7 +37,7 @@ class InsightQuery(BaseModel):
     goal: str | None = None
     sql: str | None = None
     brief: QueryBrief | None = None
-    result: QueryResultFile | None = None
+    result: QueryResultSummary | None = None
     template: QueryTemplateMetaFile | None = None
     lineage: QueryLineage
 

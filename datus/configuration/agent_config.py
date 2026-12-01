@@ -295,6 +295,10 @@ class KbSearchConfig:
         return cls(mode=mode)
 
 
+def _is_databricks_warehouse(dialect: str, options: Mapping[str, Any]) -> bool:
+    return dialect == "databricks" and bool(options.get("warehouse_id") or options.get("http_path"))
+
+
 @dataclass
 class DbConfig:
     # Stable datasource identity supplied by the host; never a runtime/KB namespace.
@@ -316,6 +320,10 @@ class DbConfig:
     catalog: str = field(default="", init=True)
     default: bool = field(default=False, init=True)  # Whether this is the default database
     extra: Optional[Dict] = field(default=None, init=True)  # Adapter-specific fields stored here
+
+    @property
+    def is_databricks_warehouse(self) -> bool:
+        return _is_databricks_warehouse(self.type, self.extra or {})
 
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
@@ -1576,7 +1584,9 @@ class AgentConfig:
                 plugin_bash_rules=self.plugin_bash_rules.get(self.active_profile_name),
             )
         except Exception as e:
-            # Fail closed: malformed ``permissions.rules`` almost always means the
+            # BashCommandRules handles an invalid confirmation timeout in
+            # isolation, so it does not reach this profile-wide fallback.
+            # Fail closed: malformed permission rules almost always mean the
             # user was trying to *tighten* an otherwise permissive profile. If
             # the selected profile is ``dangerous`` and we silently dropped the
             # overrides we'd hand the user an ALLOW-everything posture — the
@@ -1676,6 +1686,8 @@ class AgentConfig:
             return cfg.database or physical
         if cfg.database:
             return cfg.database
+        if cfg.is_databricks_warehouse:
+            return cfg.schema or (cfg.extra or {}).get("schema_name", "")
         if cfg.path_pattern:
             files = get_files_from_glob_pattern(cfg.path_pattern, cfg.type)
             return files[0]["name"] if files else ""
@@ -2252,8 +2264,13 @@ class AgentConfig:
             # resolved snapshot. Fill omitted levels before pinning so they
             # cannot be mistaken for explicit API clears downstream.
             configured = self.current_db_config() if self.current_datasource else None
+            coordinates = ("catalog", "database", "schema")
+            if configured and configured.is_databricks_warehouse:
+                supplied_schema = runtime_db_context.pop("schema")
+                runtime_db_context["database"] = runtime_db_context["database"] or supplied_schema
+                coordinates = ("catalog", "database")
             inherit_defaults = True
-            for coordinate in ("catalog", "database", "schema"):
+            for coordinate in coordinates:
                 default = (
                     self.default_database_name()
                     if coordinate == "database" and configured is not None
@@ -2955,6 +2972,11 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
         dosi_db_config["schema"] = schema_name
     if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
         dosi_db_config["database"] = dosi_db_config["service_name"]
+    if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config):
+        # Datus calls the Unity Catalog schema its database. Dosi's legacy
+        # database key is a catalog, so only forward unambiguous coordinates.
+        if database := dosi_db_config.pop("database", None):
+            dosi_db_config["schema"] = database
     return dosi_db_config
 
 
@@ -2988,6 +3010,13 @@ def _apply_runtime_db_context_to_dosi_profile(
         elif runtime_db_context and any(runtime_db_context.get(key) is not None for key in aliases):
             result.pop(canonical_key, None)
 
+    if _is_databricks_warehouse(result.get("type", ""), result):
+        if database := result.pop("database", None):
+            runtime_schema = _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"])
+            # Older callers may send both spellings with the configured default in one.
+            result["schema"] = (
+                runtime_schema if runtime_schema and database == (db_config or {}).get("schema") else database
+            )
     return result or db_config
 
 

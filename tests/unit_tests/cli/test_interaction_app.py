@@ -13,6 +13,7 @@ and the answer-collection logic (``_confirm``).
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -129,6 +130,27 @@ class TestEmbeddedPanel:
         app = InteractionApp([_evt()])
         assert app._on_done is None
         app._finish(InteractionResult(answers=[[""]]))  # No raise.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("running", "done"), [(False, False), (True, True)])
+async def test_standalone_expiry_skips_an_app_that_already_exited(running, done):
+    expiry = Future()
+    app = MagicMock(is_running=running, is_done=done, pre_run_callables=[])
+
+    def run_sub_application(application):
+        for callback in application.pre_run_callables:
+            callback()
+
+    with (
+        patch("datus.cli.interaction_app.Application", return_value=app),
+        patch("datus.cli._cli_utils._run_sub_application", side_effect=run_sub_application),
+    ):
+        InteractionApp([_evt()]).run(expiry=expiry)
+        expiry.set_result(None)
+        await asyncio.wrap_future(expiry)
+
+    app.exit.assert_not_called()
 
 
 # ─────────────────────────────────────────────────────────────────────

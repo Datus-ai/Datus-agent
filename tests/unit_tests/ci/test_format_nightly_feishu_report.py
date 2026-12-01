@@ -54,18 +54,29 @@ def test_nightly_notification_requires_verified_policy_release(exit_code, policy
 
 @pytest.mark.component
 @pytest.mark.parametrize(
-    "exit_code,policy_result,test_outcome,cleanup_outcome,expected",
+    "exit_code,policy_result,test_outcome,cleanup_outcome,warehouse_only,job_status,expected",
     [
-        ("0", "success", "success", "success", "PASSED"),
-        ("1", "success", "success", "success", "FAILED"),
-        ("", "success", "success", "success", "FAILED"),
-        *[("0", "success", outcome, "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
-        *[("0", "success", "success", outcome, "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
-        *[("0", outcome, "success", "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
+        ("0", "success", "success", "success", False, "success", "PASSED"),
+        ("1", "success", "success", "success", False, "success", "FAILED"),
+        ("", "success", "success", "success", False, "success", "FAILED"),
+        *[
+            ("0", "success", outcome, "success", False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        *[
+            ("0", "success", "success", outcome, False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        *[
+            ("0", outcome, "success", "success", False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        ("", "success", "skipped", "success", True, "success", "PASSED"),
+        ("", "success", "skipped", "success", True, "failure", "FAILED"),
     ],
 )
 def test_workflow_notification_requires_test_and_cleanup_step_success(
-    exit_code, policy_result, test_outcome, cleanup_outcome, expected
+    exit_code, policy_result, test_outcome, cleanup_outcome, warehouse_only, job_status, expected
 ):
     """Execute the deployed caller's status decision without sending a webhook."""
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/run-nightly.yml").read_text())
@@ -77,6 +88,10 @@ def test_workflow_notification_requires_test_and_cleanup_step_success(
     end = deployed_script.index("const today =", start)
     status_script = textwrap.dedent(deployed_script[start:end])
     values = {
+        "job.status": job_status,
+        "steps.weekly.outputs.databricks": str(warehouse_only).lower(),
+        "steps.weekly.outputs.warehouse_only": str(warehouse_only).lower(),
+        "steps.databricks_tests.outcome": "success" if warehouse_only else "skipped",
         "steps.policy_release.outcome": policy_result,
         "steps.nightly_tests.outputs.test_exit_code": exit_code,
         "steps.nightly_tests.outcome": test_outcome,

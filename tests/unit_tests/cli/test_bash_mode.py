@@ -18,12 +18,15 @@ Tests cover:
 - _resolve_permission_components / _resolve_bash_tool: node reuse vs CLI-owned fallback
 """
 
+import asyncio
 import io
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from datus.cli.bash_mode import (
@@ -38,8 +41,10 @@ from datus.cli.bash_mode import (
     _ToolContextShim,
     run_bash_mode_command,
 )
+from datus.cli.execution_state import InteractionBroker
 from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.permission.permission_config import PermissionConfig
 from datus.tools.permission.permission_hooks import PermissionDeniedException, PermissionHooks
 
 _UNSET = object()
@@ -223,6 +228,51 @@ class TestInputCollector:
             patch("datus.cli.interaction_app.InteractionApp", return_value=wizard),
         ):
             assert collect(self._action(), MagicMock()) == [["y"]]
+
+    def test_bash_approval_timeout_dismisses_the_wizard_without_input(self, monkeypatch):
+        class ReadyBroker(InteractionBroker):
+            def reset_queue(self):
+                super().reset_queue()
+                self.loop = asyncio.get_running_loop()
+
+            def watch_expiry(self, action_id):
+                self.prompt_id = action_id
+                return super().watch_expiry(action_id)
+
+        broker = ReadyBroker()
+        cli = _make_cli(permissions_config=PermissionConfig.from_dict({"bash_commands": {"ask": ["git status"]}}))
+        bash_tool = MagicMock()
+        wizard_started = False
+        forced_exit = False
+
+        def run_without_input(app):
+            def exit_if_stuck():
+                nonlocal forced_exit
+                forced_exit = True
+                app.exit()
+
+            def pre_run():
+                nonlocal wizard_started
+                wizard_started = True
+                loop = asyncio.get_running_loop()
+                loop.call_later(1, exit_if_stuck)
+                loop.call_soon(broker.loop.call_soon_threadsafe, broker._expire, broker.prompt_id)
+
+            with create_pipe_input() as stdin:
+                app.input = stdin
+                app.output = DummyOutput()
+                return app.run(pre_run=pre_run)
+
+        monkeypatch.setattr("datus.cli.bash_mode.InteractionBroker", lambda: broker)
+        monkeypatch.setattr("datus.cli._cli_utils._run_sub_application", run_without_input)
+        monkeypatch.setattr("datus.cli.bash_mode._resolve_bash_tool", lambda cli: bash_tool)
+
+        run = run_bash_mode_command(cli, "git status")
+
+        assert wizard_started
+        assert not forced_exit
+        assert "confirmation timed out" in run.error
+        bash_tool.bash.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -623,6 +623,11 @@ class DBFuncTool(BulkQueryTools):
         """Get the primary/default connector (for backward compatibility)."""
         return self._primary_connector
 
+    @property
+    def routable_datasources(self) -> tuple[str, ...]:
+        """Named overrides this tool can route within its configured scope."""
+        return tuple(self._datasources)
+
     @connection_scope
     def get_sql_generation_context(self, datasource: Optional[str] = None, database: str = "") -> Dict[str, Any]:
         """Resolve non-secret SQL hints from the same connector used by DB tools."""
@@ -3379,11 +3384,24 @@ class DBFuncTool(BulkQueryTools):
                     result=rows,
                     execution_context=self.execution_context(connector, datasource),
                 )
-            if getattr(result, "error_code", None) == ErrorCode.DB_EXECUTION_TIMEOUT.code:
+            error_code = getattr(result, "error_code", None)
+            if error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code:
                 state = _sql_tool_state.get()
                 if state is not None:
                     state.timed_out = True
-            return FuncToolResult(success=0, error=result.error)
+            error = result.error
+            # Some connectors serialize the DB error code only in the message.
+            connection_timeout = ErrorCode.DB_CONNECTION_TIMEOUT.code
+            if error_code == connection_timeout or (
+                isinstance(error, str) and error.startswith(f"error_code={connection_timeout},")
+            ):
+                error = (
+                    f"{error or 'The database connection timed out.'} "
+                    "Avoid immediately resubmitting the same SQL on the same connection. "
+                    "Check the datasource or try a smaller read when it can answer the question. "
+                    "The result is unverified until a query succeeds."
+                )
+            return FuncToolResult(success=0, error=error)
         except Exception as e:
             return FuncToolResult(success=0, error=str(e))
 

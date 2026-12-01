@@ -732,6 +732,49 @@ class TestChatServiceGetHistorySubagent:
             ("thinking", "The subagent finished.", 0, None),
         ]
 
+    def test_failed_subagent_replays_a_contextual_error_after_its_steps(self, chat_svc):
+        description = "Build the market asset model"
+        error = f"{description} failed. Could not prepare semantic model 'market_asset'."
+        self._write(
+            self._main_manager(chat_svc),
+            self.MAIN,
+            [
+                {"role": "user", "content": "Build the asset model"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_task1",
+                    "name": "task",
+                    "arguments": json.dumps(
+                        {"type": "semantic_modeling", "prompt": "Build it", "description": description}
+                    ),
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_task1",
+                    "output": json.dumps(
+                        {
+                            "success": 0,
+                            "error": error,
+                            "result": {"session_id": self.SUB, "task_description": description},
+                        }
+                    ),
+                },
+                self._assistant("The model could not be generated."),
+            ],
+        )
+        self._write(self._sub_manager(chat_svc), self.SUB, self._sub_run("Build it", "call_read1", "Validated."))
+
+        result = chat_svc.get_history(self.MAIN, user_id=self.USER)
+
+        assert result.success is True
+        parts = [part for message in result.data.messages for part in message.content]
+        notices = [part for part in parts if part.type == "error"]
+        assert [part.payload["content"] for part in notices] == [error]
+        preceding = parts[parts.index(notices[0]) - 1]
+        assert preceding.type == "call-tool-result"
+        assert preceding.payload["callToolId"] == "call_task1"
+        assert preceding.payload["error"] == error
+
     def test_nested_history_uses_saved_result_contents_from_the_parent_scope(self, chat_svc):
         main = self._main_manager(chat_svc)
         self._write(

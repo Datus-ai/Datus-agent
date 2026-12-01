@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -289,6 +290,39 @@ def test_nightly_installs_p0_plugins_only_through_managed_store():
     assert "EXTERNAL_REPOS_ROOT" in next(line for line in script.splitlines() if line.startswith("export LOG_FILE"))
 
 
+@pytest.mark.parametrize(
+    ("schedule_key", "group", "base", "weekly", "only"),
+    [
+        ("nightly-2026-11-29", "", "", True, False),
+        ("nightly-2026-11-30", "", "", False, False),
+        ("", "", "", False, False),
+        ("", "Databricks SQL Warehouse", "", True, True),
+        ("nightly-2026-11-29", "Trino Adapter Tests", "", False, False),
+        ("nightly-2026-11-29", "Databricks SQL Warehouse", "main", False, False),
+    ],
+)
+def test_weekly_databricks_selection(tmp_path, schedule_key, group, base, weekly, only):
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["run-nightly"]["steps"]
+    selector = next(step["run"] for step in steps if step.get("id") == "weekly")
+    output = tmp_path / "outputs"
+    subprocess.run(
+        [sys.executable, "-c", selector],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "SCHEDULE_KEY": schedule_key,
+            "NIGHTLY_GROUP_FILTER": group,
+            "PRODUCT_TEST_BASE_REF": base,
+        },
+        check=True,
+        timeout=10,
+    )
+    assert output.read_text().splitlines() == [
+        f"databricks={str(weekly).lower()}",
+        f"warehouse_only={str(only).lower()}",
+    ]
+
+
 def test_nightly_consumes_policy_releases_without_native_build_jobs():
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert set(workflow["jobs"]) == {"run-nightly"}
@@ -507,13 +541,11 @@ def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_pat
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     command = next(line for line in script.splitlines() if line.startswith("run_") and f'"{group}"' in line)
     assert '"${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}"' in command
-    declaration = next(line for line in script.splitlines() if line.startswith("NIGHTLY_OPTIONAL_CLOUD_IGNORES=("))
+    declaration = re.search(r"^NIGHTLY_OPTIONAL_CLOUD_IGNORES=\([^)]*\)", script, re.MULTILINE)[0]
     cloud_dir = tmp_path / "tests/integration/adapters"
     cloud_dir.mkdir(parents=True)
-    (cloud_dir / "test_snowflake_secrets.py").write_text(
-        "from tests.nightly_requirements import require_opt_in_env\n"
-        "require_opt_in_env('ADAPTERS_SNOWFLAKE_SECRETS', 'README.md')\n"
-    )
+    for module in ("test_snowflake_secrets.py", "test_databricks.py"):
+        shutil.copyfile(REPO_ROOT / "tests/integration/adapters" / module, cloud_dir / module)
     (tmp_path / "tests/integration/test_ready.py").write_text("def test_ready():\n    assert True\n")
     result = subprocess.run(
         [

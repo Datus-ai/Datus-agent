@@ -1604,13 +1604,21 @@ class PermissionHooks(AgentHooks):
                     for seg in decision.ask_segments
                 )
             )
-            choice = await self._request_bash_confirmation(
-                command,
-                decision,
-                offer_project=offer_project,
-                review_verdict=review_verdict,
-                review_enabled=bool(review_config and review_config.enabled),
-            )
+            try:
+                choice = await self._request_bash_confirmation(
+                    command,
+                    decision,
+                    offer_project=offer_project,
+                    review_verdict=review_verdict,
+                    review_enabled=bool(review_config and review_config.enabled),
+                    timeout_seconds=rules.confirmation_timeout_seconds,
+                )
+            except TimeoutError as exc:
+                raise PermissionDeniedException(
+                    "Bash permission confirmation timed out. Proceed with an allowed alternative.",
+                    tool_category="bash_tools",
+                    tool_name="bash",
+                ) from exc
             if choice in ("y", "a") or (choice == "p" and offer_project):
                 # The reviewer flagged this (or could not decide) and the user
                 # overrode it — record that so the tool action shows both the
@@ -1728,6 +1736,7 @@ class PermissionHooks(AgentHooks):
         decision: BashRuleDecision,
         *,
         offer_project: bool,
+        timeout_seconds: float,
         review_verdict: Optional["AutoReviewVerdict"] = None,
         review_enabled: bool = False,
     ) -> str:
@@ -1765,7 +1774,8 @@ class PermissionHooks(AgentHooks):
                     choices=choices,
                     default_choice="n",
                 )
-            ]
+            ],
+            timeout_seconds=timeout_seconds,
         )
         return answers[0][0] if answers and answers[0] else ""
 

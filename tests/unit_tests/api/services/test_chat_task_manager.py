@@ -38,6 +38,38 @@ from datus.tools.proxy.tool_result_channel import ToolResultChannel
 
 
 @pytest.mark.asyncio
+async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
+    task = ChatTask(session_id="task-errors", asyncio_task=MagicMock())
+    manager = ChatTaskManager()
+    timestamp = datetime(2026, 11, 23, 8, 52, 43)
+    event = SSEEvent(
+        id=1,
+        event="message",
+        data=SSEMessageData(
+            type=SSEDataType.CREATE_MESSAGE,
+            payload=SSEMessagePayload(
+                message_id="task-result",
+                role="assistant",
+                content=[
+                    IMessageContent(
+                        type="call-tool-result",
+                        payload={
+                            "callToolId": "delegate",
+                            "result": {"success": 0, "result": {"action_history": [{"end_time": timestamp}]}},
+                        },
+                    )
+                ],
+            ),
+        ),
+    )
+
+    await manager._push_event(task, event)
+
+    saved = task.tool_result_contents["tool-result:delegate"]["parts"][0]
+    assert saved["payload"]["result"]["result"]["action_history"][0]["end_time"] == "2026-11-23T08:52:43"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["added", "modified", "deleted", "rollback", "error", "cancelled"])
 async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path, real_agent_config, outcome):
     """Aggregate each terminal outcome into one replayable diff without adding history content."""
@@ -2902,16 +2934,21 @@ class TestStartChatDatasourceOverride:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "selection,expected",
+        "warehouse,selection,expected",
         [
-            ({"catalog": "cat_b"}, {"catalog": "cat_b"}),
-            ({"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
-            ({"database": "other"}, {"catalog": "cat_a", "database": "other"}),
-            ({}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (False, {"catalog": "cat_b"}, {"catalog": "cat_b"}),
+            (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
+            (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
+            (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"database": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"db_schema": ""}, {"catalog": "cat_a"}),
+            (True, {}, {"catalog": "cat_a", "database": "analytics"}),
         ],
     )
     async def test_parent_changes_invalidate_children_and_empty_schema_is_explicit(
-        self, real_agent_config, monkeypatch, selection, expected
+        self, real_agent_config, monkeypatch, warehouse, selection, expected
     ):
         import json
 
@@ -2920,6 +2957,8 @@ class TestStartChatDatasourceOverride:
         source = real_agent_config.current_datasource
         cfg = real_agent_config.current_db_config()
         cfg.catalog, cfg.database, cfg.schema = "cat_a", "analytics", "tenant_a"
+        if warehouse:
+            cfg.type, cfg.extra = "databricks", {"warehouse_id": "wh"}
         previous = {"datasource": source, "catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}
         manager = ChatTaskManager()
         sessions = MagicMock()

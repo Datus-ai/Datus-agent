@@ -150,6 +150,7 @@ agent:
   #   # sub-command to ``.datus/config.yml``'s ``bash_allow`` list, so
   #   # re-running the same chain later does not prompt again.
   #   # bash_commands:
+  #   #   confirmation_timeout_seconds: 300  # Manual approval wait before the command starts
   #   #   allow:
   #   #     - "git status"            # exact: not "git status --short"
   #   #     - "git log:*"             # prefix: any arguments

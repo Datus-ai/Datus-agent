@@ -54,11 +54,6 @@ from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 logger = get_logger(__name__)
 
 _MAX_QUERY_ROWS = 100_000
-# 25 MB total bundle ceiling — guards the wire response from a runaway
-# dashboard that ships every probe SQL alongside its JSX.
-_MAX_BUNDLE_BYTES: int = 25 * 1024 * 1024
-_MAX_FILES: int = 200
-
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -294,27 +289,14 @@ class DashboardService:
             return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
 
         files: List[ArtifactFile] = []
-        total_bytes = 0
         app_jsx_seen = False
 
         for path in file_paths:
-            if len(files) >= _MAX_FILES:
-                logger.warning("Truncated artifact files at %d entries for %s", _MAX_FILES, dashboard_slug)
-                break
             try:
                 content = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
             except OSError as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, dashboard_slug, exc)
                 return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
-            total_bytes += len(content.encode("utf-8"))
-            if total_bytes > _MAX_BUNDLE_BYTES:
-                logger.warning(
-                    "Dashboard %s exceeded %d-byte bundle limit; truncating to %d files",
-                    dashboard_slug,
-                    _MAX_BUNDLE_BYTES,
-                    len(files),
-                )
-                break
             rel = path.relative_to(dashboard_dir).as_posix()
             files.append(ArtifactFile(path=rel, content=content))
             if rel == "render/app.jsx":

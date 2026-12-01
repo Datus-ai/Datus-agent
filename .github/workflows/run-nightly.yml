@@ -23,7 +23,7 @@ on:
         default: ""
         type: string
       nightly_group_filter:
-        description: "Optional regex for NIGHTLY_GROUP_FILTER. Leave empty to run the full nightly suite."
+        description: "Optional regex for NIGHTLY_GROUP_FILTER. Use Databricks SQL Warehouse alone for the weekly warehouse suite. Leave empty for the full nightly suite."
         required: false
         default: ""
         type: string
@@ -58,6 +58,11 @@ on:
       CI_DEEPSEEK_API_KEY:
         description: "API credential for DeepSeek nightly runs."
         required: true
+      DATABRICKS_HOST: {required: false}
+      DATABRICKS_WAREHOUSE_ID: {required: false}
+      DATABRICKS_CATALOG: {required: false}
+      DATABRICKS_AUTH_MODE: {required: false}
+      DATABRICKS_TOKEN: {required: false}
       RELEASE_BOT_TOKEN:
         description: "Read token for private repositories required by Nightly."
         required: true
@@ -89,6 +94,30 @@ jobs:
       # registry builds from uv.lock over those checkout packages.
       UV_NO_SYNC: "1"
     steps:
+      - name: Select weekly warehouse regression
+        id: weekly
+        env:
+          SCHEDULE_KEY: ${{ inputs.schedule_key }}
+        shell: python3 {0}
+        run: |
+          import os
+          from datetime import datetime
+
+          group = os.environ["NIGHTLY_GROUP_FILTER"]
+          targeted = bool(os.environ["PRODUCT_TEST_BASE_REF"])
+          warehouse_only = group == "Databricks SQL Warehouse" and not targeted
+          selected = warehouse_only
+          if not group and not targeted:
+              try:
+                  day = datetime.strptime(os.environ["SCHEDULE_KEY"], "nightly-%Y-%m-%d")
+              except ValueError:
+                  pass
+              else:
+                  selected = day.isoweekday() == 7
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"databricks={str(selected).lower()}", file=output)
+              print(f"warehouse_only={str(warehouse_only).lower()}", file=output)
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -244,6 +273,7 @@ jobs:
           echo "key=${RUNNER_OS}-kb-v6-datus_agent_nightly-${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
+        id: dependencies
         run: |
           uv sync --locked --group ci
           # No --upgrade: keep the locked framework packages; adapters only add
@@ -625,6 +655,7 @@ jobs:
           key: ${{ steps.kb-cache-key.outputs.key }}
 
       - name: Run nightly tests
+        if: steps.weekly.outputs.warehouse_only != 'true'
         id: nightly_tests
         timeout-minutes: 330
         env:
@@ -644,6 +675,52 @@ jobs:
           NIGHTLY_PYTEST_BASETEMP: ${{ runner.temp }}/datus-agent-nightly-pytest-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           ci/run-nightly-tests.sh --cleanup-only
+
+      - name: Checkout Databricks testkit
+        id: databricks_testkit
+        if: ${{ !cancelled() && steps.weekly.outputs.databricks == 'true' && steps.dependencies.outcome == 'success' }}
+        uses: actions/checkout@v4
+        with:
+          repository: Datus-ai/datus-db-testkit
+          ref: main
+          path: external/datus-db-testkit
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+          persist-credentials: false
+
+      - name: Install Databricks test dependencies
+        id: databricks_deps
+        if: ${{ !cancelled() && steps.databricks_testkit.outcome == 'success' }}
+        run: |
+          uv pip install --no-cache-dir --reinstall-package datus-databricks --reinstall-package datus-db-testkit \
+            ./external/datus-db-adapters/{datus-db-core,datus-sqlalchemy,datus-databricks} \
+            './external/datus-db-testkit[databricks]'
+          for repo in . external/datus-db-adapters external/datus-db-testkit; do
+            printf -- '- %s at %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Run Databricks Agent SQL regression
+        id: databricks_tests
+        if: ${{ !cancelled() && steps.databricks_deps.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          ADAPTERS_DATABRICKS: "1"
+          DATUS_TESTKIT_ROOT: ${{ github.workspace }}/external/datus-db-testkit
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_WAREHOUSE_ID: ${{ secrets.DATABRICKS_WAREHOUSE_ID }}
+          DATABRICKS_CATALOG: ${{ secrets.DATABRICKS_CATALOG }}
+          DATABRICKS_AUTH_MODE: ${{ secrets.DATABRICKS_AUTH_MODE }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          for key in DATABRICKS_HOST DATABRICKS_WAREHOUSE_ID DATABRICKS_CATALOG DATABRICKS_TOKEN; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "::error::Missing required Databricks secret $key"
+              exit 1
+            fi
+          done
+          .venv/bin/python -m pytest tests/integration/adapters/test_databricks.py -v \
+            -o addopts= -o log_cli=false --tb=short --show-capture=no --log-disable=databricks.sql.unsafe \
+            -p ci.pytest_fail_on_skip_plugin --fail-on-skip \
+            -p ci.pytest_gate_plugin --gate-report=test-results/databricks/agent.json
 
       - name: Upload test results
         if: always()
@@ -668,6 +745,7 @@ jobs:
             nightly-trace-summary.jsonl
             nightly-process-diagnostics.json
             test-results/mcp/
+            test-results/databricks/agent.json
             test-results/hana/
             test-results/web-e2e/
           retention-days: 7
@@ -719,12 +797,15 @@ jobs:
             const testExitCode = '${{ steps.nightly_tests.outputs.test_exit_code }}';
             const testOutcome = '${{ steps.nightly_tests.outcome }}';
             const cleanupOutcome = '${{ steps.nightly_cleanup.outcome }}';
-            const requiredStepsSucceeded = policyResult === 'success'
-              && testOutcome === 'success'
-              && cleanupOutcome === 'success'
-              && testExitCode === '0';
+            const warehouseSelected = '${{ steps.weekly.outputs.databricks }}' === 'true';
+            const warehouseOnly = '${{ steps.weekly.outputs.warehouse_only }}' === 'true';
+            const warehouseResult = '${{ steps.databricks_tests.outcome }}';
+            const requiredStepsSucceeded = '${{ job.status }}' === 'success'
+              && policyResult === 'success' && cleanupOutcome === 'success'
+              && (warehouseOnly || (testOutcome === 'success' && testExitCode === '0'))
+              && (!warehouseSelected || warehouseResult === 'success');
             const testStatus = requiredStepsSucceeded
-              ? nightlyStatus(testExitCode, policyResult)
+              ? nightlyStatus(warehouseOnly ? '0' : testExitCode, policyResult)
               : 'FAILED';
             const today = new Date().toISOString().split('T')[0];
             const messageBody = buildNightlyFeishuMessage({
@@ -732,7 +813,8 @@ jobs:
               runNumber: '${{ github.run_number }}',
               runUrl: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
               date: today,
-            }) + `\nSQL policy Release preparation: ${policyResult}`;
+            }) + `\nSQL policy Release preparation: ${policyResult}`
+              + (warehouseSelected ? `\nDatabricks SQL Warehouse: ${warehouseResult}` : '');
 
             // Send to Feishu
             const https = require('https');
