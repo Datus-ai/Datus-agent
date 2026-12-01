@@ -72,8 +72,7 @@ def dosi_validation_text_payload(
         "derive_expression_mismatch": (
             "upsert_osi_metrics does not generate expression SQL. Supply a complete expression matching "
             "the derive expansion, including member filters, NULL handling and arithmetic. "
-            "Read capability-derive.yaml and the authoring skill's complete metric examples. "
-            "A rejected batch writes none of its metrics; repair it before referencing new members."
+            "Read capability-derive.yaml and the authoring skill's complete metric examples."
         ),
         "window_in_metric": (
             "Put ranking/frame semantics in the DATUS window object, not OVER(...) in expression. "
@@ -108,8 +107,8 @@ def validate_dosi_document(document: dict[str, Any] | str) -> None:
     payload = dosi_validation_text_payload(document) if isinstance(document, str) else dosi_validation_payload(document)
     if payload.get("valid"):
         return
-    messages = validation_messages(payload) or ["native Dosi validation failed"]
-    raise DosiAuthoringError("; ".join(messages))
+    messages = validation_messages(payload)
+    raise DosiAuthoringError("\n".join(messages) or "native Dosi validation failed")
 
 
 class DosiMetricAuthor(MetricAuthor):

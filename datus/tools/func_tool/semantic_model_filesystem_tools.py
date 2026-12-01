@@ -121,7 +121,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             if validation_error:
                 return FuncToolResult(
                     success=0,
-                    error=f"Invalid OSI semantic model edit: {validation_error}",
+                    error=f"Invalid OSI semantic model edit: {validation_error}\nNo changes were written.",
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:

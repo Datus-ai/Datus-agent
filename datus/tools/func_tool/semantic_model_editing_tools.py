@@ -179,7 +179,7 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI dataset update: {validation_error}",
+                        error=f"Invalid OSI dataset update: {validation_error}\nNo datasets were written.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
@@ -297,7 +297,7 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI dataset deletion: {validation_error}",
+                        error=f"Invalid OSI dataset deletion: {validation_error}\nNo datasets were deleted.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
@@ -468,7 +468,10 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI metric update: {validation_error}",
+                        error=(
+                            f"Invalid OSI metric update: {validation_error}\n"
+                            "No metrics were written. Repair the batch before referencing new members."
+                        ),
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
 
@@ -596,7 +599,7 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI metric deletion: {validation_error}",
+                        error=f"Invalid OSI metric deletion: {validation_error}\nNo metrics were deleted.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
