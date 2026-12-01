@@ -739,15 +739,8 @@ jobs:
 
             const feishuWebhookUrl = process.env.FEISHU_WEBHOOK_URL;
 
-            if (feishuWebhookUrl) {
-              console.log('FEISHU_WEBHOOK_URL is set in JS environment.');
-            } else {
-              console.error('FEISHU_WEBHOOK_URL is not set in JS environment.');
-            }
-
             if (!feishuWebhookUrl) {
-              console.error('FEISHU_WEBHOOK_URL environment variable is not set');
-              return;
+              throw new Error('Missing Feishu nightly webhook');
             }
 
             const url = new URL(feishuWebhookUrl);
@@ -777,29 +770,28 @@ jobs:
               }
             };
 
-            await new Promise((resolve) => {
+            await new Promise((resolve, reject) => {
               const req = https.request(options, (res) => {
-                // Drain the response so the socket can close immediately instead
-                // of keeping the workflow alive until the server's keep-alive timeout.
-                res.resume();
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', chunk => { body += chunk; });
+                res.on('error', () => reject(new Error('Could not read Feishu acknowledgement')));
                 res.on('end', () => {
-                  console.log('Feishu notification sent:', res.statusCode);
-                  resolve();
+                  try {
+                    const receipt = JSON.parse(body);
+                    const code = receipt.code ?? receipt.StatusCode;
+                    if (res.statusCode !== 200 || code !== 0) {
+                      throw new Error('Feishu rejected the report');
+                    }
+                    console.log('Feishu accepted the final report (HTTP 200, code 0)');
+                    resolve();
+                  } catch {
+                    reject(new Error('Feishu did not acknowledge the final report'));
+                  }
                 });
-                res.on('error', (error) => {
-                  console.error('Error reading Feishu response:', error);
-                  resolve();
-                });
               });
-
-              req.setTimeout(10_000, () => {
-                req.destroy(new Error('Feishu notification timed out after 10 seconds'));
-              });
-              req.on('error', (error) => {
-                console.error('Error sending to Feishu:', error);
-                resolve();
-              });
-
+              req.setTimeout(10_000, () => req.destroy(new Error('Feishu notification timed out')));
+              req.on('error', () => reject(new Error('Feishu report request failed')));
               req.write(data);
               req.end();
             });
