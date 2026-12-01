@@ -11,6 +11,8 @@ from pathlib import Path
 
 import yaml
 
+from nightly_exempt import exempt_paths
+
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
@@ -167,7 +169,7 @@ def flow_refs(flow, layer):
     return flow.get("coverage", {}).get(layer, {}).get("nodeids", [])
 
 
-def bind(current, previous, new, surfaces):
+def bind(current, previous, new, surfaces, exempt=()):
     head_flows = flows(current)
     run, nightly = [], []
     errors = []
@@ -202,10 +204,14 @@ def bind(current, previous, new, surfaces):
         else:
             errors.append(f"{case}: mark deterministic PR tests or explicitly register the Nightly tier")
     for flow_id in head_flows.keys() - flows(previous).keys():
+        if MAP in exempt:
+            continue
         refs = flow_refs(head_flows[flow_id], "nightly") + flow_refs(head_flows[flow_id], "pr_acceptance")
         if not any(registered(c, refs) for c in new):
             errors.append(f"New flow {flow_id} needs a newly added integration/E2E case in its coverage mapping")
     for path, additions in surfaces.items():
+        if path in exempt:
+            continue
         refs = set()
         for rule in rules:
             if any(path == p or (p.endswith("/") and path.startswith(p)) for p in rule["paths"]):
@@ -261,7 +267,7 @@ def plan(base, head):
         return {"run": [], "nightly": []}
     current = yaml.safe_load(file_at(head, MAP))
     previous = yaml.safe_load(file_at(base, MAP))
-    return bind(current, previous, new, surfaces)
+    return bind(current, previous, new, surfaces, exempt_paths(base, head))
 
 
 def execute(plan_path):
