@@ -111,6 +111,7 @@ merge base. For a new flow, tool or route detected by the gate, add a pytest
 case and map it to the owning flow or rule in `ci/harness/coverage-map.yml`.
 The gate runs selected local cases by ID and checks registration for cases that
 need a live provider. An empty selection starts no E2E suite.
+The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
 
 **When to use `Nightly-Exempt`.** Use it for an internal refactor that preserves tool inputs, outputs and side effects. A
 new tool or a change to the agent's observable behavior normally needs coverage.

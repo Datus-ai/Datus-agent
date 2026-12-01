@@ -34,6 +34,46 @@ class TestFeature:
         with self.assertRaisesRegex(ValueError, "explicit literal"):
             gate.new_cases("tests/e2e/test_feature.py", ast.parse(before), ast.parse(after))
 
+    def test_constructor_row_requires_explicit_id(self):
+        before = '@pytest.mark.parametrize("x", [0])\ndef test_x(x): pass'
+        after = before.replace("[0]", "[0, Case(1)]")
+        with self.assertRaisesRegex(ValueError, "call rows"):
+            gate.new_cases("test_f.py", ast.parse(before), ast.parse(after))
+        after = after.replace("Case(1)", 'pytest.param(Case(1), id="custom")')
+        self.assertEqual(
+            set(gate.new_cases("test_f.py", ast.parse(before), ast.parse(after))), {"test_f.py::test_x[custom]"}
+        )
+
+    def test_dynamic_base_selects_each_resolvable_head_variant(self):
+        before = '@pytest.mark.parametrize("x", load_old())\ndef test_x(x): pass'
+        after = before.replace("load_old()", '[Case(1), Case(2)], ids=["one", "two"]')
+        self.assertEqual(
+            set(gate.new_cases("test_f.py", ast.parse(before), ast.parse(after))),
+            {
+                "test_f.py::test_x[one]",
+                "test_f.py::test_x[two]",
+            },
+        )
+
+    def test_stacked_decorators_and_module_marks_follow_pytest_order(self):
+        before = """import pytest
+pytestmark = [pytest.mark.parametrize("m", ["m1"]), pytest.mark.parametrize("n", ["n1"])]
+@pytest.mark.parametrize("c", ["c1"])
+@pytest.mark.parametrize("d", ["d1"])
+class TestOuter:
+    @pytest.mark.parametrize("i", ["i1"])
+    class TestInner:
+        @pytest.mark.parametrize("f", ["f1"])
+        def test_x(self, f, i, c, d, m, n): pass
+"""
+        after = before.replace('["c1"]', '["c1", "c2"]')
+        self.assertEqual(
+            set(gate.new_cases("test_f.py", ast.parse(before), ast.parse(after))),
+            {
+                "test_f.py::TestOuter::TestInner::test_x[f1-i1-d1-c2-m1-n1]",
+            },
+        )
+
     def test_empty_execution_does_not_import_or_run_pytest(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "plan.json"

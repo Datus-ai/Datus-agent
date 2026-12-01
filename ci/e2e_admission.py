@@ -10,7 +10,6 @@ from itertools import product
 from pathlib import Path
 
 import yaml
-
 from nightly_exempt import exempt_paths
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -63,6 +62,8 @@ def literal_ids(decorator):
     ids = []
     for row in values.elts:
         if isinstance(row, ast.Call):
+            if ast.unparse(row.func) != "pytest.param":
+                raise ValueError("use pytest.param(..., id=...) or explicit literal ids= for call rows")
             explicit = next((k.value for k in row.keywords if k.arg == "id"), None)
             if explicit is not None:
                 val = ast.literal_eval(explicit)
@@ -100,12 +101,12 @@ def test_definitions(tree, path):
     def visit(items, prefix, inherited):
         for node in items:
             if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                visit(node.body, prefix + node.name + "::", node.decorator_list + inherited)
+                visit(node.body, prefix + node.name + "::", node.decorator_list[::-1] + inherited)
             if isinstance(node, FUNCTIONS) and node.name.startswith("test_"):
-                marks = node.decorator_list + inherited
+                marks = node.decorator_list[::-1] + inherited
                 result[path + "::" + prefix + node.name] = (
                     pytest_marks(marks),
-                    [*reversed(parametrizations(node.decorator_list)), *reversed(parametrizations(inherited))],
+                    parametrizations(marks),
                 )
 
     module_marks = [
@@ -141,10 +142,17 @@ def new_cases(path, before, after):
         previous = old[case][1]
         if [ast.dump(x) for x in params] == [ast.dump(x) for x in previous]:
             continue
+        resolution_errors = (ValueError, TypeError, AttributeError, IndexError)
         try:
-            added = variant_ids(params) - variant_ids(previous)
-        except (ValueError, TypeError, AttributeError, IndexError) as exc:
+            added = variant_ids(params)
+        except resolution_errors as exc:
             raise ValueError(f"{case}: could not isolate new parameter IDs; use explicit literal ids=: {exc}") from exc
+        try:
+            old_ids = variant_ids(previous)
+        except resolution_errors:
+            # A dynamic baseline cannot narrow the resolvable candidate selection.
+            old_ids = set()
+        added -= old_ids
         if params:
             result.update({f"{case}[{key}]": marks for key in added})
     return result

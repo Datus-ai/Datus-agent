@@ -107,6 +107,7 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # 格
 ### 增量 E2E 准入
 
 每个 PR 和合并队列候选都会运行 `E2E admission`，与合并基点比较。新增流程、工具或路由被识别后，应补充 pytest 用例，并在 `ci/harness/coverage-map.yml` 绑定所属流程或规则。准入按 ID 执行选中的本地用例；需要真实服务的用例核对 Nightly 登记。没有选中用例时不启动 E2E 套件。
+准入扫描 `tests/integration/`、`tests/integration_tests/` 和 `tests/regression/` 下的 `test_*.py` 文件。
 
 **何时可以豁免。** 例如，拆分内部函数且工具的输入、输出和副作用都保持一致。新增工具或改变 Agent 的对外行为通常需要覆盖。纯文档改动无需填写豁免。
 
