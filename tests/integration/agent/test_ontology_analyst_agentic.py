@@ -93,7 +93,13 @@ async def _ask(node, question: str) -> tuple[str, list]:
     final_output = actions[-1].output or {}
     answer = final_output.get("response") or final_output.get("markdown_report") or ""
     assert answer, f"No final answer in {final_output}"
-    return answer.replace("*", "").replace("`", ""), actions
+    return _normalize_answer(answer), actions
+
+
+def _normalize_answer(answer: str) -> str:
+    answer = answer.replace("*", "").replace("`", "")
+    # Unwrap emphasis around whole table cells while preserving identifiers and counts.
+    return re.sub(r"(?<=\|)([ \t]*)(__?)([^|_\n]+?)\2([ \t]*)(?=\|)", r"\1\3\4", answer)
 
 
 def test_startup_loads_the_concept_catalog(ontology_agent_config):

@@ -1333,10 +1333,14 @@ class TrajectoryParser:
                 return WorkflowAnalysis(
                     task_id, None, "invalid", 0, errors=["Invalid trajectory version or task identity"]
                 )
+            if data.get("error") is not None and not isinstance(data["error"], Mapping):
+                return WorkflowAnalysis(task_id, None, "invalid", 0, errors=["Invalid native trajectory error"])
             nodes = data.get("nodes")
             if not isinstance(nodes, list) or any(
                 not isinstance(node, dict)
                 or not all(isinstance(node.get(key), str) for key in ("type", "status", "id"))
+                or (node.get("error") is not None and not isinstance(node["error"], Mapping))
+                or not isinstance(node.get("actions", []), list)
                 for node in nodes
             ):
                 return WorkflowAnalysis(task_id, None, "invalid", 0, errors=["Invalid native trajectory nodes"])

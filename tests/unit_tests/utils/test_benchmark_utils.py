@@ -11,6 +11,7 @@ CI-level: zero external dependencies, all file I/O mocked or done with tmp_path.
 import json
 
 import pandas as pd
+import pytest
 import yaml
 
 from datus.utils.benchmark_utils import (
@@ -1063,3 +1064,15 @@ def test_native_trajectory_rejects_non_string_node_fields(tmp_path):
         result = TrajectoryParser().parse(path, "t")
         assert result.status == "invalid"
         assert result.errors == ["Invalid native trajectory nodes"]
+
+
+@pytest.mark.parametrize(
+    "trajectory_fields,node_fields",
+    [({"error": "timeout"}, {}), ({}, {"error": "timeout"}), ({}, {"actions": 1}), ({}, {"actions": None})],
+)
+def test_invalid_native_errors_and_actions_do_not_abort_evaluation(tmp_path, trajectory_fields, node_fields):
+    node = {"id": "out", "type": "output", "status": "failed", **node_fields}
+    artifact = {"artifact_type": "trajectory", "schema_version": 1, "task_id": "t", "status": "failed", "nodes": [node]}
+    path = tmp_path / "trajectory.yaml"
+    path.write_text(yaml.safe_dump({**artifact, **trajectory_fields}))
+    assert TrajectoryParser().parse(path, "t").status == "invalid"

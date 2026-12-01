@@ -30,6 +30,7 @@ pytestmark = [
 
 
 def credential(name):
+    __tracebackhide__ = True
     value = os.environ.get(name)
     if not value:
         pytest.fail(f"Missing nightly gateway credential: {name}", pytrace=False)
@@ -38,6 +39,7 @@ def credential(name):
 
 @pytest.fixture
 def sales(tmp_path, monkeypatch):
+    __tracebackhide__ = True
     key = credential("DEEPSEEK_API_KEY")
     reset_path_manager()
     try:
@@ -68,6 +70,7 @@ QUESTION = "Use execute_sql to sum all amounts in the orders table. Reply with t
 
 @asynccontextmanager
 async def connected(adapter_class, name, options, config):
+    __tracebackhide__ = True
     manager = ChatTaskManager(default_interactive=False)
     channel = ChannelConfig(adapter=name, datasource="sales", verbose="quiet")
     adapter = adapter_class(f"nightly_{name}", options, ChannelBridge(config, manager), channel)
@@ -84,6 +87,7 @@ async def connected(adapter_class, name, options, config):
 @pytest.mark.parametrize("route", ["direct", "group"])
 async def test_slack_sql_round_trip(sales, route):
     """Send as a human over Slack and read the bot's reply in the expected conversation."""
+    __tracebackhide__ = True
     config, expected = sales
     options = {
         "app_token": credential("DATUS_E2E_SLACK_APP_TOKEN"),
@@ -112,6 +116,7 @@ async def test_slack_sql_round_trip(sales, route):
 
         @backoff.on_predicate(backoff.constant, interval=6, jitter=None)
         async def matching_reply():
+            __tracebackhide__ = True
             if route == "direct":
                 history = await user.conversations_history(channel=channel_id, oldest=sent["ts"], limit=15)
             else:
@@ -132,6 +137,7 @@ async def test_slack_sql_round_trip(sales, route):
 
 
 async def feishu_api(client, method, path, **kwargs):
+    __tracebackhide__ = True
     response = await client.request(method, path, **kwargs)
     response.raise_for_status()
     result = response.json()
@@ -142,6 +148,7 @@ async def feishu_api(client, method, path, **kwargs):
 @pytest.mark.parametrize("route", ["direct", "group"])
 async def test_feishu_sql_round_trip(sales, route):
     """Send with user_access_token and verify the live Feishu application's reply."""
+    __tracebackhide__ = True
     config, expected = sales
     options = {
         "app_id": credential("DATUS_E2E_FEISHU_APP_ID"),
@@ -178,6 +185,7 @@ async def test_feishu_sql_round_trip(sales, route):
 
         @backoff.on_predicate(backoff.constant, interval=3, jitter=None)
         async def matching_reply():
+            __tracebackhide__ = True
             messages = await feishu_api(
                 user,
                 "GET",

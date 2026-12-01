@@ -1558,6 +1558,11 @@ check_compose_host_ports_available() {
   local label
   local port
 
+  local bind_address=0.0.0.0
+  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
+    bind_address=127.0.0.1
+  fi
+
   while IFS= read -r spec; do
     [ -n "$spec" ] || continue
     label="${spec%%:*}"
@@ -1565,7 +1570,7 @@ check_compose_host_ports_available() {
     if [ -z "$port" ]; then
       continue
     fi
-    if ! can_bind_host_port "$port"; then
+    if ! can_bind_host_port "$port" "$bind_address"; then
       echo "Host port is already in use for ${group_name}: ${label} port ${port}" | tee -a "$LOG_FILE" >&2
       log_host_port_owner "$port"
       failed=1
