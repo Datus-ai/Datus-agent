@@ -1468,7 +1468,7 @@ dump_compose_diagnostics() {
 can_bind_host_port() {
   local port="$1"
 
-  python3 - "$port" <<'PY'
+  python3 - "$port" "${2:-0.0.0.0}" <<'PY'
 import socket
 import sys
 
@@ -1476,7 +1476,7 @@ port = int(sys.argv[1])
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", port))
+    sock.bind((sys.argv[2], port))
 finally:
     sock.close()
 PY
@@ -2054,7 +2054,7 @@ run_compose_suite() {
     return 0
   fi
   if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ] &&
-    [ "${TRINO_HOST_PORT:-0}" != "0" ] && ! can_bind_host_port "$TRINO_HOST_PORT"; then
+    [ "${TRINO_HOST_PORT:-0}" != "0" ] && ! can_bind_host_port "$TRINO_HOST_PORT" 127.0.0.1 2>/dev/null; then
     log "Trino port $TRINO_HOST_PORT is occupied; Docker will allocate a port for $project_name"
     export TRINO_HOST_PORT=0
   fi

@@ -30,9 +30,10 @@ def test_configured_datasource_executes_query(profile_name):
     assert path, "Set DATUS_E2E_DATASOURCES_FILE to a runner-owned YAML file with agent.services.datasources"
     profiles = yaml.safe_load(Path(path).read_text())["agent"]["services"]["datasources"]
     profile = profiles[profile_name]
-    assert profile["type"] == profile_name.removeprefix("aurora_")
-    assert profile.get("aurora", False) is profile_name.startswith("aurora_")
-    manager = DBManager({profile_name: DbConfig.filter_kwargs(DbConfig, profile)})
+    config = DbConfig.filter_kwargs(DbConfig, profile)
+    assert config.type == profile_name.removeprefix("aurora_")
+    assert (config.extra or {}).get("aurora", False) is profile_name.startswith("aurora_")
+    manager = DBManager({profile_name: config})
     try:
         with manager.acquire_conn(profile_name) as connection:
             sql = "SELECT 17 + 25 AS result" + (" FROM dual" if profile_name == "oracle" else "")
