@@ -17,7 +17,6 @@ into a temporary project with its own knowledge base.
 import csv
 import io
 import os
-import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -32,6 +31,7 @@ from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
 from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import parse_query_result_text
 from tests.conftest import TEST_CONF_DIR, isolate_bird_sqlite_databases
+from tests.helpers.reported_numbers import reported_numbers
 
 logger = get_logger(__name__)
 
@@ -136,6 +136,6 @@ class TestAskMetricsAgentic:
             schools, enrollment = db.execute(
                 'SELECT COUNT(DISTINCT CDSCode), SUM("Enrollment (K-12)") FROM frpm'
             ).fetchone()
-        answer = node.result.markdown_report.replace(",", "")
+        answer = node.result.markdown_report
         for number in (schools, enrollment):
-            assert re.search(rf"\b{int(number)}\b", answer), answer
+            assert number in reported_numbers(answer), answer

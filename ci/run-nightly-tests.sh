@@ -586,7 +586,11 @@ compose_cmd() {
   if [ "$compose_file" = "$AIRFLOW_COMPOSE" ]; then
     files+=(-f "$REPO_ROOT/ci/nightly-airflow.compose.yml")
   fi
-  docker_compose -p "$project_name" "${files[@]}" "$@"
+  if [ "$compose_file" = "${TRINO_COMPOSE:-}" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
+    TRINO_HOST_PORT="127.0.0.1:${TRINO_HOST_PORT:-0}" docker_compose -p "$project_name" "${files[@]}" "$@"
+  else
+    docker_compose -p "$project_name" "${files[@]}" "$@"
+  fi
 }
 
 compose_down() {
@@ -1225,7 +1229,7 @@ if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
   export TIDB_PASSWORD=
   export TIDB_DATABASE=test
 
-  export TRINO_HOST_PORT="${TRINO_HOST_PORT:-28080}"
+  export TRINO_HOST_PORT="${TRINO_HOST_PORT:-0}"
   export TRINO_HOST=127.0.0.1
   export TRINO_PORT="$TRINO_HOST_PORT"
   export TRINO_USER=trino
@@ -1524,7 +1528,7 @@ compose_host_port_specs() {
       printf 'TiDB query:%s\nTiDB status:%s\n' "${TIDB_HOST_PORT:-24000}" "${TIDB_STATUS_HOST_PORT:-20080}"
       ;;
     "Trino Adapter Tests")
-      printf 'Trino HTTP:%s\n' "${TRINO_HOST_PORT:-28080}"
+      printf 'Trino HTTP:%s\n' "${TRINO_HOST_PORT:-0}"
       ;;
     "Greenplum Adapter Tests")
       printf 'Greenplum:%s\n' "${GREENPLUM_HOST_PORT:-15434}"
@@ -1793,6 +1797,18 @@ wait_for_doris_client_readiness() {
   return 0
 }
 
+resolve_trino_published_port() {
+  local group="Trino Adapter Tests" project binding
+  project="$(compose_project_name "$group")" || return 1
+  binding="$(compose_cmd "$project" "$TRINO_COMPOSE" port trino 8080)" || return 1
+  if [[ ! "$binding" =~ ^127\.0\.0\.1:([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" -le 0 ] || [ "${BASH_REMATCH[1]}" -gt 65535 ]; then
+    log "Invalid published Trino port for $project: $binding"
+    return 1
+  fi
+  export TRINO_PORT="${BASH_REMATCH[1]}"
+  log "Trino client will use $binding"
+}
+
 wait_for_trino_client_readiness() {
   local timeout_seconds="${1:-300}"
   local deadline=$((SECONDS + timeout_seconds))
@@ -1885,6 +1901,9 @@ wait_for_compose_client_readiness() {
       wait_for_http_readiness "TiDB" "http://${TIDB_HOST:-127.0.0.1}:${TIDB_STATUS_HOST_PORT:-20080}/status" 300
       ;;
     "Trino Adapter Tests")
+      if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
+        resolve_trino_published_port || return 1
+      fi
       wait_for_trino_client_readiness 300
       ;;
     "Greenplum Adapter Tests")
@@ -2034,6 +2053,11 @@ run_compose_suite() {
     manifest_record_suite "$group_name" "blocking" "compose" "failed" 1 "$started_at" "$(utc_now)" "$@"
     return 0
   fi
+  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ] &&
+    [ "${TRINO_HOST_PORT:-0}" != "0" ] && ! can_bind_host_port "$TRINO_HOST_PORT"; then
+    log "Trino port $TRINO_HOST_PORT is occupied; Docker will allocate a port for $project_name"
+    export TRINO_HOST_PORT=0
+  fi
   if ! check_compose_host_ports_available "$group_name"; then
     log "Skipping ${group_name} startup because required host ports are unavailable"
     manifest_record_suite "$group_name" "blocking" "compose" "failed" "$test_exit_code" "$started_at" "$(utc_now)" "$@"
@@ -2074,6 +2098,10 @@ run_compose_suite() {
     return 0
   fi
 
+  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
+    host_ports="Trino HTTP:$TRINO_PORT"
+    manifest_record_compose_project "$group_name" "$project_name" "$compose_file" "$host_ports"
+  fi
   NIGHTLY_CURRENT_COMPOSE_FILE="$compose_file"
   NIGHTLY_CURRENT_COMPOSE_PROJECT="$project_name"
   NIGHTLY_CURRENT_HOST_PORTS="$host_ports"

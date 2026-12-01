@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from io import StringIO
 from typing import Any, AsyncGenerator, Dict, List
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -98,7 +99,7 @@ class DatusAPIService:
     def _generate_task_id(self, client_id: str) -> str:
         """Generate task ID using client_id and timestamp."""
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        return f"{client_id}_{timestamp}"
+        return f"{client_id}_{timestamp}_{uuid4().hex}"
 
     def get_agent(self, datasource: str) -> Agent:
         """Get or create an agent for the specified datasource."""

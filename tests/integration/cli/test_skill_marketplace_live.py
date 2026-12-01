@@ -26,6 +26,7 @@ def test_town_skill_publish_install_update_remove(managed_plugin_runtime, tmp_pa
     monkeypatch.setenv("COLUMNS", "150")
 
     def skill(*args, **kwargs):
+        __tracebackhide__ = True
         return managed_plugin_runtime.run("skill", *args, "--marketplace", url, timeout=70, **kwargs).stdout
 
     def write_version(version):

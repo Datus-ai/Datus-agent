@@ -10,6 +10,7 @@ import pytest
 
 from datus.utils.path_manager import reset_path_manager
 from tests.helpers.product_acceptance import isolated_connectors, local_telemetry, product_config
+from tests.helpers.reported_numbers import reported_numbers
 from tests.integration.agent.test_core_acceptance import run_chat
 
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
@@ -40,13 +41,13 @@ async def test_question_is_answered_with_real_sql(live_product):
     successful_sql = [a for a in actions if a.action_type == "execute_sql" and a.status == "success"]
     assert successful_sql, "The answer must be backed by an actual SQL execution"
     assert any("350" in json.dumps(a.output) for a in successful_sql)
-    assert re.search(r"\b350(?:\.0+)?\b", node.result.response)
+    assert 350 in reported_numbers(node.result.response)
 
 
 @pytest.mark.asyncio
 async def test_followup_keeps_the_original_question(live_product):
     node, _ = await run_chat(live_product, "Use SQL to compute the total order amount for all customers.")
-    assert "350" in node.result.response
+    assert 350 in reported_numbers(node.result.response)
     node, actions = await run_chat(
         live_product,
         "Now compute that total for East customers only. Use the customers table to resolve the region.",
@@ -54,7 +55,7 @@ async def test_followup_keeps_the_original_question(live_product):
     )
     assert any(a.action_type == "execute_sql" and a.status == "success" for a in actions)
     assert any(a.action_type == "execute_sql" and "150" in json.dumps(a.output) for a in actions)
-    assert re.search(r"\b150(?:\.0+)?\b", node.result.response)
+    assert 150 in reported_numbers(node.result.response)
 
 
 @pytest.mark.asyncio
@@ -109,8 +110,8 @@ async def test_compare_explains_incorrect_aggregate(live_product):
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
     assert node.result.success is True, node.result.error
     assert any(action.action_type == "execute_sql" and action.status == "success" for action in actions)
-    assert re.search(r"\b350\b", node.result.explanation), node.result
-    assert re.search(r"\b150\b", node.result.explanation), node.result
+    assert 350 in reported_numbers(node.result.explanation), node.result
+    assert 150 in reported_numbers(node.result.explanation), node.result
     assert re.search(r"\beast\b", node.result.suggest, re.IGNORECASE), node.result
 
 
@@ -128,7 +129,7 @@ async def test_explore_profiles_order_data(live_product):
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
     assert node.result.success is True, node.result.error
     assert any(action.action_type == "execute_sql" and action.status == "success" for action in actions)
-    assert re.search(r"\b200\b", node.result.response), node.result.response
+    assert 200 in reported_numbers(node.result.response), node.result.response
 
 
 @pytest.mark.asyncio

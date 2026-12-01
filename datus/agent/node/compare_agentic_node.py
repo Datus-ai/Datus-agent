@@ -158,27 +158,29 @@ class CompareAgenticNode(AgenticNode):
         """
         Convert model output into a dictionary with explanation and suggestions.
         """
-        if isinstance(raw_output, dict):
-            return raw_output
-
         if raw_output is None:
             return {}
-
         if isinstance(raw_output, str):
             result = json_repair.loads(strip_json_str(raw_output))
-            if not isinstance(result, dict) or not (result.get("explanation") or result.get("suggest")):
-                snippet = (
-                    (raw_output[:300] + "...") if isinstance(raw_output, str) and len(raw_output) > 300 else raw_output
-                )
-                logger.warning(f"Failed to parse comparison output as JSON. Raw: {snippet}")
-                return {
-                    "explanation": f"Failed to parse comparison output as JSON. Raw: {snippet}",
-                    "suggest": "Please verify the response format manually.",
-                }
-            return result
+        elif isinstance(raw_output, dict):
+            result = raw_output
+        else:
+            logger.debug(f"Unexpected comparison output type: {type(raw_output)}")
+            return {}
 
-        logger.debug(f"Unexpected comparison output type: {type(raw_output)}")
-        return {}
+        if isinstance(result, dict):
+            fields = {key: result[key] for key in ("explanation", "suggest") if key in result}
+            if any(fields.values()) and all(isinstance(value, str) for value in fields.values()):
+                return fields
+
+        snippet = str(raw_output)
+        if len(snippet) > 300:
+            snippet = snippet[:300] + "..."
+        logger.warning(f"Failed to parse comparison output as JSON. Raw: {snippet}")
+        return {
+            "explanation": f"Failed to parse comparison output as JSON. Raw: {snippet}",
+            "suggest": "Please verify the response format manually.",
+        }
 
     # ── template hooks ──────────────────────────────────────────────────
 

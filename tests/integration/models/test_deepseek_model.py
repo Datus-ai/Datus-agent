@@ -61,7 +61,9 @@ class TestDeepSeekModel:
         """Test initialization with DeepSeek V3 model."""
         model = DeepSeekModel(agent_config.models["deepseek"])
 
-        result = model.generate("Hello", max_tokens=50)
+        # CI's deepseek slot can target a reasoning model whose output budget
+        # also covers reasoning tokens before its first visible token.
+        result = model.generate("Reply only with the word Hello.", max_tokens=1024)
 
         assert result is not None, "Response should not be None"
         assert isinstance(result, str), "Response should be a string"

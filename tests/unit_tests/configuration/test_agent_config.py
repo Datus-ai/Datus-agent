@@ -188,6 +188,16 @@ class TestDbConfigFilterKwargs:
         cfg = DbConfig.filter_kwargs(DbConfig, kwargs)
         assert cfg.extra == {"custom_option": "value123"}
 
+    @pytest.mark.parametrize("overrides", [{}, {"aurora": True, "timeout": 5}])
+    def test_explicit_extra_mapping_reaches_runtime_profile(self, monkeypatch, overrides):
+        monkeypatch.setenv("TEST_AWS_REGION", "us-east-1")
+        extra = {"aws": {"region": "${TEST_AWS_REGION}"}, "timeout": 2, "ssl_verify_cert": False}
+        db = DbConfig.filter_kwargs(DbConfig, {"type": "postgresql", "extra": extra, **overrides})
+        expected = {**extra, "aws": {"region": "us-east-1"}, **overrides}
+        assert db.extra == expected
+        assert all(_db_config_to_dosi_profile(db)[key] == value for key, value in expected.items())
+        assert extra["aws"]["region"] == "${TEST_AWS_REGION}"
+
     def test_snowflake_auth_fields_are_first_class(self):
         kwargs = {
             "type": "snowflake",

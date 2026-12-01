@@ -5,7 +5,9 @@ from ci.harness.verify_nightly_e2e import verify
 CASE = "tests/integration/sample.py::test_market[slack]"
 FLOW = {"id": "chat", "coverage": {"nightly": {"required_e2e": [CASE]}}}
 COVERAGE = {"flow_groups": {"chat": {"flows": [FLOW]}}}
-TRACE = [{"trace_fetch_status": "fetched", "trace_id": "1", "nodeid": CASE, "observation_count": 1}]
+TRACE = [
+    {"outcome": "passed", "trace_fetch_status": "fetched", "trace_id": "1", "nodeid": CASE, "observation_count": 1}
+]
 
 
 def manifest():
@@ -62,4 +64,5 @@ def test_warn_only_and_empty_trace_cannot_satisfy_gate():
     report["suites"][0]["mode"] = "warn-only"
     assert verify(COVERAGE, report, TRACE)
     assert verify(COVERAGE, manifest(), [{**TRACE[0], "observation_count": 0}])
+    assert verify(COVERAGE, manifest(), [{**TRACE[0], "outcome": "failed"}])
     assert verify({"flow_groups": {"chat": {"flows": [{"id": "new", "coverage": {"nightly": {}}}]}}}, report, [])

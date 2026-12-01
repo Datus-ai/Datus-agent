@@ -42,10 +42,16 @@ def _is_airflow_running() -> bool:
 
 
 @pytest.fixture(scope="module")
-def scheduler_agent_config():
-    """Load acceptance config with scheduler agentic node configured."""
+def scheduler_deepseek_key():
     if not os.environ.get("DEEPSEEK_API_KEY"):
+        if os.environ.get("DATUS_STRICT_NIGHTLY_REQUIREMENTS") == "1":
+            pytest.fail("Scheduler nightly tests require DEEPSEEK_API_KEY", pytrace=False)
         pytest.skip("DEEPSEEK_API_KEY not set")
+
+
+@pytest.fixture(scope="module")
+def scheduler_agent_config(scheduler_deepseek_key):
+    """Load acceptance config with scheduler agentic node configured."""
     if not _is_airflow_running():
         pytest.skip(f"Airflow not reachable at {AIRFLOW_URL}. Run docker compose up -d")
     for package_name in ("datus_scheduler_core", "datus_scheduler_airflow"):
@@ -148,7 +154,7 @@ class TestSchedulerAgenticExecution:
         node.input = SchedulerNodeInput(
             user_message=(
                 "Use list_scheduler_jobs to list scheduled jobs in Airflow. State how many jobs are present, "
-                "using a digit even if zero."
+                "on a separate line in the exact format Jobs: N, where N is the integer count."
             )
         )
 
@@ -169,17 +175,17 @@ class TestSchedulerAgenticExecution:
         independent = requests.get(f"{AIRFLOW_URL}/dags", auth=(AIRFLOW_USER, AIRFLOW_PASS), timeout=10)
         independent.raise_for_status()
         total = independent.json()["total_entries"]
-        assert re.search(rf"\b{total}\b", node.result.response), node.result.response
+        counts = re.findall(r"(?im)^\s*jobs:\s*(\d+)\s*$", node.result.response.replace("*", "").replace("`", ""))
+        assert counts == [str(total)], node.result.response
 
 
 @pytest.mark.nightly
 @pytest.mark.product_e2e
 @pytest.mark.timeout(360)
 def test_chat_reads_live_airflow_version_through_plugin(
-    airflow_plugin_source, managed_plugin_runtime, tmp_path, monkeypatch
+    airflow_plugin_source, managed_plugin_runtime, scheduler_deepseek_key, tmp_path, monkeypatch
 ):
     """Exercise the documented main-agent/plugin entry point against the Compose service."""
-    assert os.environ.get("DEEPSEEK_API_KEY"), "The Airflow chat scenario requires DeepSeek credentials"
     monkeypatch.setenv("AIRFLOW_PASSWORD", AIRFLOW_PASS)
     version = requests.get(f"{AIRFLOW_URL}/version", auth=(AIRFLOW_USER, AIRFLOW_PASS), timeout=10)
     version.raise_for_status()

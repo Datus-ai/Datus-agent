@@ -283,6 +283,15 @@ class TestCompareStaticMethods:
         assert result["explanation"] == "Good"
         assert result["suggest"] == "None needed"
 
+    @pytest.mark.parametrize("invalid", [None, ["Mismatch"]])
+    def test_invalid_comparison_field_uses_fallback(self, invalid):
+        from datus.agent.node.compare_agentic_node import CompareAgenticNode
+
+        payload = {"explanation": invalid, "suggest": "Add a filter"}
+        for raw_output in (payload, json.dumps(payload)):
+            parsed = CompareAgenticNode._parse_comparison_output(raw_output)
+            assert parsed["suggest"] == "Please verify the response format manually."
+
     def test_parse_comparison_output_none(self, real_agent_config, mock_llm_create):
         """_parse_comparison_output returns empty dict for None."""
         from datus.agent.node.compare_agentic_node import CompareAgenticNode

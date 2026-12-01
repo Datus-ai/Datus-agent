@@ -156,6 +156,97 @@ class TestSkillManagerMarketplace:
         assert fresh.registry.remove_skill("test-skill")
         assert SkillManager(config=config).get_skill("test-skill") is None
 
+    def test_transactions_hidden_from_ancestor_scan_with_readonly_install_parent(self, tmp_path, monkeypatch):
+        from datus.tools.skill_tools.skill_config import SkillConfig
+        from datus.tools.skill_tools.skill_manager import SkillManager
+        from datus.tools.skill_tools.skill_registry import SkillRegistry
+
+        installs = tmp_path / "managed"
+        installs.mkdir()
+        config = SkillConfig(directories=[str(tmp_path)], install_dir=str(installs))
+        manager = SkillManager(config=config)
+
+        def download(name, version, destination):
+            skill_dir = destination / name
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(SKILL_MD)
+            assert skill_dir.is_relative_to(installs)
+            assert SkillRegistry(config=config).get_skill_count() == 0
+            return skill_dir
+
+        monkeypatch.setattr(manager._get_marketplace_client(), "download_bundle", download)
+        tmp_path.chmod(0o555)
+        try:
+            installed, message = manager.install_from_marketplace("test-skill")
+            assert installed is True, message
+            registry = SkillRegistry(config=config)
+            skill = registry.get_skill("test-skill")
+            assert skill.location == installs / "test-skill"
+            assert skill.source == "marketplace"
+            assert registry.remove_skill("test-skill") is True
+            assert SkillRegistry(config=config).get_skill_count() == 0
+        finally:
+            tmp_path.chmod(0o755)
+
+    def test_legacy_remove_racing_reinstall_preserves_new_bundle(self, tmp_path, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from datus.tools.skill_tools import skill_registry
+        from datus.tools.skill_tools.skill_config import SkillConfig
+        from datus.tools.skill_tools.skill_manager import SkillManager
+
+        installs = tmp_path / "managed"
+        legacy = installs / "test-skill"
+        legacy.mkdir(parents=True)
+        (legacy / "SKILL.md").write_text(SKILL_MD)
+        config = SkillConfig(directories=[], install_dir=str(installs))
+        remover, installer = SkillManager(config=config), SkillManager(config=config)
+        assert remover.get_skill("test-skill").source != "marketplace"
+        monkeypatch.setattr(
+            installer._get_marketplace_client(),
+            "download_bundle",
+            lambda name, version, dest: shutil.copytree(legacy, dest / name),
+        )
+        published, removal_requested = Event(), Event()
+        register = installer.registry.install_skill
+        lock = skill_registry.marketplace_write_lock
+
+        def register_after_removal_starts(name, dest):
+            published.set()
+            assert removal_requested.wait(5)
+            return register(name, dest)
+
+        def removal_lock(directory):
+            removal_requested.set()
+            return lock(directory)
+
+        monkeypatch.setattr(installer.registry, "install_skill", register_after_removal_starts)
+        monkeypatch.setattr(skill_registry, "marketplace_write_lock", removal_lock)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            installing = workers.submit(installer.install_from_marketplace, "test-skill")
+            assert published.wait(5)
+            removing = workers.submit(remover.registry.remove_skill, "test-skill", delete_local_files=True)
+            assert installing.result(timeout=10)[0] is True
+            assert removing.result(timeout=10) is False
+        assert (legacy / "SKILL.md").read_text() == SKILL_MD
+        assert SkillManager(config=config).get_skill("test-skill").source == "marketplace"
+
+    def test_confirmed_local_removal_preserves_replaced_receipt_free_skill(self, tmp_path):
+        from datus.tools.skill_tools.skill_config import SkillConfig
+        from datus.tools.skill_tools.skill_registry import SkillRegistry
+
+        skill = tmp_path / "test-skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text(SKILL_MD)
+        registry = SkillRegistry(config=SkillConfig(directories=[str(tmp_path)], install_dir=str(tmp_path)))
+        assert registry.get_skill("test-skill").location == skill
+        skill.rename(tmp_path / "previous")
+        skill.mkdir()
+        (skill / "SKILL.md").write_text(SKILL_MD)
+        assert registry.remove_skill("test-skill", delete_local_files=True) is False
+        assert (skill / "SKILL.md").read_text() == SKILL_MD
+
     def test_search_marketplace_handles_error(self):
         from datus.tools.skill_tools.skill_config import SkillConfig
         from datus.tools.skill_tools.skill_manager import SkillManager

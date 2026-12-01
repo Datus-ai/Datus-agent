@@ -16,7 +16,14 @@ import pytest
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
 
 PROVIDER_ENV = {
-    "langsmith": ("LANGSMITH_API_KEY", "LANGCHAIN_API_KEY", "LANGSMITH_PROJECT", "LANGSMITH_ENDPOINT"),
+    "langsmith": (
+        "LANGSMITH_API_KEY",
+        "LANGCHAIN_API_KEY",
+        "LANGSMITH_PROJECT",
+        "LANGCHAIN_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        "LANGCHAIN_ENDPOINT",
+    ),
     "braintrust": (
         "BRAINTRUST_API_KEY",
         "BRAINTRUST_PROJECT_ID",
@@ -165,13 +172,47 @@ def local_collector(tmp_path):
                 time.sleep(0.2)
         yield f"http://{binding}/v1/traces"
     finally:
-        subprocess.run(["docker", "stop", "--time", "3", container], check=True, timeout=15)
+        remove_collector(container)
 
 
-@pytest.mark.parametrize("backend", PROVIDER_ENV)
-def test_receiver_accepts_span(backend, tmp_path):
-    # Global OTel providers can only be installed once per interpreter. Isolate
-    # destinations and credentials as well as the provider and SDK processors.
+def remove_collector(container):
+    # A timed-out Docker client can leave the daemon still removing the container.
+    # Confirm its absence even when the CLI reports a timeout or an already-removed ID.
+    for _ in range(2):
+        try:
+            subprocess.run(["docker", "rm", "--force", container], timeout=30, capture_output=True)
+        except subprocess.TimeoutExpired:
+            pass
+        remaining = subprocess.check_output(
+            ["docker", "container", "ls", "--all", "--quiet", "--no-trunc", "--filter", f"id={container}"],
+            timeout=20,
+            text=True,
+        ).strip()
+        if not remaining:
+            return
+    raise RuntimeError(f"Could not remove the nightly OTLP collector {container}")
+
+
+def check_receiver_environment(backend):
+    requirements = {
+        "langsmith": [("LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")],
+        "braintrust": [
+            ("BRAINTRUST_API_KEY",),
+            ("BRAINTRUST_PARENT", "BRAINTRUST_PROJECT_ID", "BRAINTRUST_PROJECT_NAME"),
+        ],
+        "datadog": [("DD_OTLP_TRACES_ENDPOINT", "DATADOG_OTLP_TRACES_ENDPOINT")],
+    }
+    missing = [
+        " or ".join(names)
+        for names in requirements.get(backend, ())
+        if not any(os.environ.get(name, "").strip() for name in names)
+    ]
+    if missing:
+        raise RuntimeError(f"{backend} trace receiver missing required environment: {'; '.join(missing)}")
+
+
+def run_export_worker(backend, tmp_path, receipt, local_url):
+    check_receiver_environment(backend)
     repo = Path(__file__).resolve().parents[3]
     env = {
         "HOME": str(tmp_path),
@@ -179,21 +220,40 @@ def test_receiver_accepts_span(backend, tmp_path):
         "PYTHONPATH": str(repo),
         **{key: os.environ[key] for key in PROVIDER_ENV[backend] if os.environ.get(key)},
     }
-    endpoint = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-    receiver = local_collector(tmp_path) if backend == "otlp" and not endpoint else nullcontext(endpoint)
-    with receiver as traces_url:
-        if backend == "otlp":
-            env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = traces_url
-            if not endpoint:
-                env.pop("OTEL_EXPORTER_OTLP_TRACES_HEADERS", None)
-        receipt = tmp_path / "receipt.json"
+    if local_url:
+        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = local_url
+        env.pop("OTEL_EXPORTER_OTLP_TRACES_HEADERS", None)
+    try:
+        # Child SDK errors may include request headers. Do not attach child output
+        # or the credentials passed to Popen to pytest's --showlocals traceback.
         subprocess.run(
             [sys.executable, "-m", "tests.integration.tools.test_live_trace_export", backend, str(receipt)],
             cwd=tmp_path,
             env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=75,
             check=True,
         )
+        return
+    except subprocess.CalledProcessError as error:
+        failure = f"exited with status {error.returncode}"
+    except subprocess.TimeoutExpired:
+        failure = "timed out after 75 seconds"
+    except OSError as error:
+        failure = f"could not start ({type(error).__name__})"
+    finally:
+        env.clear()
+    raise RuntimeError(f"{backend} trace export {failure}. Check the receiver and {', '.join(PROVIDER_ENV[backend])}.")
+
+
+@pytest.mark.parametrize("backend", PROVIDER_ENV)
+def test_receiver_accepts_span(backend, tmp_path):
+    # Global OTel providers can only be installed once per interpreter.
+    use_local = backend == "otlp" and not os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    with local_collector(tmp_path) if use_local else nullcontext() as local_url:
+        receipt = tmp_path / "receipt.json"
+        run_export_worker(backend, tmp_path, receipt, local_url)
         ack = json.loads(receipt.read_text())
         assert ack["rejected_spans"] == [0], f"{backend} failed to acknowledge {ack}"
 

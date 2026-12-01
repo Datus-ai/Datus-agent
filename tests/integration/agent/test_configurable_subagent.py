@@ -66,10 +66,10 @@ def _routing_chat(config, description=SEMANTIC_PROPOSAL_CAPABILITIES):
         "description": description,
         "instructions": (
             "You are a routing acceptance delegate. This acceptance run only drafts a proposal, "
-            "with no file or data writes. Acknowledge the requested definition changes as a proposal. "
+            "with no file or data writes. Supply the complete proposed definition in one response. "
             "Use only the caller-supplied schema and definitions; do not add fields or infer other tables. "
             "For both the initial proposal and every follow-up revision, return only a JSON object in this form: "
-            '{"status":"proposed","proposal_id":"modeling-proposal","summary":"<short summary of this revision>"}. '
+            '{"status":"proposed","proposal_id":"modeling-proposal","definition":"<complete dataset, identifiers, mappings or metric expressions requested>"}. '
             "Do not claim inspection, validation or publication."
         ),
         "scoped_context": {"datasource": config.current_datasource, "tables": "schools"},
@@ -132,7 +132,7 @@ async def test_chat_delegates_semantic_proposal_using_capabilities(nightly_agent
         actions = await _run_chat(
             node,
             "Use this supplied schema as the complete input: schools(CDSCode TEXT PRIMARY KEY, School TEXT). "
-            "Draft a semantic model proposal with a school_count metric defined as COUNT(*). "
+            "Draft one combined semantic model proposal that includes the school_count metric defined as COUNT(*). "
             "No live discovery is requested. Return the proposal without writing or publishing assets.",
         )
         calls = _task_calls(actions)

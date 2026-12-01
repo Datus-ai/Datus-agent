@@ -751,3 +751,31 @@ printf 'status=%s test_exit_code=%s\n' "$status" "$test_exit_code"
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "binding,expected", [("127.0.0.1:38301", 0), ("127.0.0.1:0", 1), ("0.0.0.0:38301", 1), ("", 1)]
+)
+def test_trino_uses_only_its_compose_published_port(binding, expected):
+    harness = """
+set -eu
+TRINO_COMPOSE=trino.yml
+AIRFLOW_COMPOSE=airflow.yml
+TRINO_HOST_PORT=0
+log() { :; }
+compose_project_name() { echo current-project; }
+docker_compose() {
+  [ "$*" = "-p current-project -f trino.yml port trino 8080" ]
+  [ "$TRINO_HOST_PORT" = "127.0.0.1:0" ]
+  printf '%s' "$BINDING"
+}
+""" + "\n".join(_bash_function_source(name) for name in ("compose_cmd", "resolve_trino_published_port"))
+    result = subprocess.run(
+        ["bash", "-c", harness + '\nresolve_trino_published_port\nprintf "%s" "$TRINO_PORT"'],
+        env={"PATH": os.defpath, "BINDING": binding},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == expected, result.stderr
+    if expected == 0:
+        assert result.stdout == "38301"

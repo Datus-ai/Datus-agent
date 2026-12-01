@@ -375,7 +375,8 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
             "Do not paginate the unrelated tables. Initialize all of " + ", ".join(order_tables) + " in sales "
             "and customers in crm. Check the structure of every named table and document relevant differences. "
             if scale
-            else "Only orders in sales and customers in crm. "
+            else "Only orders in sales and customers in crm. Write the sales guidance to knowledge/sales.md, "
+            "write customer guidance to knowledge/crm.md, and link both documents from AGENTS.md. "
         )
         + "Read README.md and metrics.sql. "
         "Document useful order and customer guidance, including order_revenue and its booked filter. "

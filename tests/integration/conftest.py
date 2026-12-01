@@ -61,6 +61,7 @@ class ManagedPluginRuntime:
         timeout: float | None = None,
         stdin: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        __tracebackhide__ = True
         host_home = Path.home()
         env = os.environ.copy()
         # Keep build caches and rustup's toolchain selection when isolating the

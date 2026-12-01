@@ -21,6 +21,7 @@ from datus.utils.path_manager import reset_path_manager
 from tests.helpers.product_acceptance import isolated_connectors, product_config
 
 pytestmark = [
+    pytest.mark.timeout(300),
     pytest.mark.asyncio,
     pytest.mark.skipif(
         os.getenv("DATUS_RUN_LIVE_IM") != "1", reason="Manual IM round trips require DATUS_RUN_LIVE_IM=1"

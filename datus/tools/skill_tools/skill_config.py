@@ -14,7 +14,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from datus.validation.report import TargetFilter
 
@@ -312,6 +312,8 @@ class SkillMetadata(BaseModel):
         agent: Subagent type when context=fork (Explore, Plan, general-purpose)
         content: Full SKILL.md content (lazy loaded)
     """
+
+    _file_identity: tuple[int, int] | None = PrivateAttr(default=None)
 
     name: str = Field(..., description="Unique skill name")
     description: str = Field(..., description="Human-readable description")

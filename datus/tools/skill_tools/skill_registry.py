@@ -9,6 +9,7 @@ Scans configured directories for SKILL.md files, parses their frontmatter,
 and provides lazy loading of skill content.
 """
 
+import fnmatch
 import logging
 import os
 import re
@@ -30,6 +31,21 @@ logger = logging.getLogger(__name__)
 # Regex to extract YAML frontmatter from SKILL.md
 FRONTMATTER_PATTERN = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 MARKETPLACE_RECEIPT = ".datus-marketplace"
+MARKETPLACE_TRANSACTION_PREFIX = ".datus-marketplace-txn-"
+
+
+def marketplace_transaction(directory: Path):
+    """Stage on the same writable filesystem as the install, hidden from skill discovery."""
+    return TemporaryDirectory(prefix=MARKETPLACE_TRANSACTION_PREFIX, dir=directory)
+
+
+def _skill_files(root: Path):
+    if any(part.startswith(MARKETPLACE_TRANSACTION_PREFIX) for part in root.parts):
+        return
+    for parent, directories, files in root.walk():
+        directories[:] = [name for name in directories if not name.startswith(MARKETPLACE_TRANSACTION_PREFIX)]
+        for name in fnmatch.filter(files, "SKILL.md"):
+            yield parent / name
 
 
 @contextmanager
@@ -139,9 +155,12 @@ class SkillRegistry:
                 logger.debug(f"Scanning skills directory: {dir_path}")
 
                 # Find all SKILL.md files (case-insensitive)
-                for skill_file in dir_path.rglob("SKILL.md"):
+                for skill_file in _skill_files(dir_path):
                     try:
-                        skill_file = skill_file.resolve()
+                        if skill_file.is_symlink():
+                            skill_file = skill_file.resolve()
+                            if any(p.startswith(MARKETPLACE_TRANSACTION_PREFIX) for p in skill_file.parts):
+                                continue
                         if skill_file in seen_skill_files:
                             logger.debug(f"Skipping duplicate skill file: {skill_file}")
                             continue
@@ -188,7 +207,9 @@ class SkillRegistry:
             SkillMetadata if successfully parsed, None otherwise
         """
         try:
-            content = path.read_text(encoding="utf-8")
+            with path.open(encoding="utf-8") as stream:
+                file_stat = os.fstat(stream.fileno())
+                content = stream.read()
 
             # Extract YAML frontmatter
             match = FRONTMATTER_PATTERN.match(content)
@@ -205,7 +226,12 @@ class SkillRegistry:
 
             # Create metadata from frontmatter
             metadata = SkillMetadata.from_frontmatter(frontmatter, path.parent)
-            if self._managed_location(metadata) and (path.parent / MARKETPLACE_RECEIPT).is_file():
+            metadata._file_identity = (file_stat.st_dev, file_stat.st_ino)
+            if (
+                self._managed_location(metadata)
+                and not path.parent.is_symlink()
+                and (path.parent / MARKETPLACE_RECEIPT).is_file()
+            ):
                 metadata.source = "marketplace"
             return metadata
 
@@ -375,9 +401,7 @@ class SkillRegistry:
 
     def _managed_location(self, skill: SkillMetadata) -> bool:
         directory = Path(self.config.install_dir).expanduser().resolve()
-        return (
-            skill.location.parent == directory and skill.location.name == skill.name and not skill.location.is_symlink()
-        )
+        return skill.location.parent == directory and skill.location.name == skill.name
 
     def install_skill(self, name: str, skill_dir: Path) -> Optional[SkillMetadata]:
         """Register a marketplace-installed skill.
@@ -406,6 +430,9 @@ class SkillRegistry:
             return None
 
         if self._managed_location(metadata):
+            if skill_dir.is_symlink():
+                logger.warning("Refusing to register a linked marketplace directory: %s", skill_dir)
+                return None
             (skill_dir / MARKETPLACE_RECEIPT).touch()
         metadata.source = "marketplace"
         with self._lock:
@@ -413,28 +440,32 @@ class SkillRegistry:
             logger.info(f"Installed marketplace skill: {metadata.name} at {skill_dir}")
         return metadata
 
-    def remove_skill(self, name: str) -> bool:
-        """Remove a skill from the registry.
-
-        Remove files only for installations carrying a receipt in the configured marketplace directory.
-
-        Args:
-            name: Skill name
-
-        Returns:
-            True if removed, False if not found
-        """
+    def remove_skill(self, name: str, *, delete_local_files: bool = False) -> bool:
+        """Forget a skill, detaching its files for managed installs or confirmed local deletions."""
         skill = self.get_skill(name)
         if skill is None:
             return False
-        if skill.source == "marketplace" and self._managed_location(skill):
-            with marketplace_write_lock(skill.location.parent):
-                if not skill.location.is_symlink() and (skill.location / MARKETPLACE_RECEIPT).is_file():
-                    # Detach the whole install before deleting it so scans never rediscover a partial bundle.
-                    with TemporaryDirectory(dir=skill.location.parent.parent) as trash:
-                        skill.location.rename(Path(trash) / "removed")
-                with self._lock:
-                    self._skills.pop(name, None)
+        managed = skill.source == "marketplace"
+        remove_files = self._managed_location(skill) if managed else delete_local_files
+        if remove_files:
+            path = skill.location
+            try:
+                with marketplace_write_lock(path.parent):
+                    file_stat = (path / "SKILL.md").stat()
+                    if (
+                        path.is_symlink()
+                        or skill._file_identity != (file_stat.st_dev, file_stat.st_ino)
+                        or (path / MARKETPLACE_RECEIPT).is_file() != managed
+                    ):
+                        logger.warning("Skill changed since discovery; leaving %s untouched", path)
+                        return False
+                    with marketplace_transaction(path.parent) as trash:
+                        path.rename(Path(trash) / "removed")
+                    with self._lock:
+                        self._skills.pop(name, None)
+            except OSError as exc:
+                logger.error("Could not remove skill %s: %s", name, exc)
+                return False
         else:
             with self._lock:
                 self._skills.pop(name, None)

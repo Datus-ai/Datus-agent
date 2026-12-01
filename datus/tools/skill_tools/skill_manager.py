@@ -13,14 +13,19 @@ import filecmp
 import fnmatch
 import logging
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.skill_tools.skill_config import SkillConfig, SkillMetadata
-from datus.tools.skill_tools.skill_registry import MARKETPLACE_RECEIPT, SkillRegistry, marketplace_write_lock
+from datus.tools.skill_tools.skill_registry import (
+    MARKETPLACE_RECEIPT,
+    MARKETPLACE_TRANSACTION_PREFIX,
+    SkillRegistry,
+    marketplace_transaction,
+    marketplace_write_lock,
+)
 
 if TYPE_CHECKING:
     from datus.configuration.agent_config import AgentConfig
@@ -452,12 +457,13 @@ class SkillManager:
         try:
             if not name or Path(name).name != name or name in {".", ".."} or "\\" in name:
                 raise ValueError("Expected a single skill name")
+            if name.startswith(MARKETPLACE_TRANSACTION_PREFIX):
+                raise ValueError("Skill name conflicts with the marketplace transaction directory prefix")
             client = self._get_marketplace_client()
             install_dir = Path(self.config.install_dir).expanduser().resolve()
             install_dir.mkdir(parents=True, exist_ok=True)
             dest = install_dir / name
-            # Stage beside the scan root. An incomplete transfer must never modify a working install.
-            with TemporaryDirectory(dir=install_dir.parent) as temp_dir:
+            with marketplace_transaction(install_dir) as temp_dir:
                 staging = Path(temp_dir)
                 downloaded = client.download_bundle(name, version, staging / "incoming")
                 with marketplace_write_lock(install_dir):

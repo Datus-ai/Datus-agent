@@ -1051,3 +1051,15 @@ def test_manifest_picks_current_attempt_with_legacy_trajectories_in_same_run(tmp
     missing = evaluate()
     assert missing.task_ids["matched_task_ids"] == "old"
     assert missing.task_ids["failed_task_ids"] == "retried"
+
+
+def test_native_trajectory_rejects_non_string_node_fields(tmp_path):
+    path = tmp_path / "trajectory.yaml"
+    for field in ("id", "type", "status"):
+        node = {"id": "out", "type": "output", "status": "completed", field: []}
+        path.write_text(
+            yaml.safe_dump({"artifact_type": "trajectory", "schema_version": 1, "task_id": "t", "nodes": [node]})
+        )
+        result = TrajectoryParser().parse(path, "t")
+        assert result.status == "invalid"
+        assert result.errors == ["Invalid native trajectory nodes"]

@@ -1335,7 +1335,9 @@ class TrajectoryParser:
                 )
             nodes = data.get("nodes")
             if not isinstance(nodes, list) or any(
-                not isinstance(node, dict) or not {"type", "status", "id"} <= node.keys() for node in nodes
+                not isinstance(node, dict)
+                or not all(isinstance(node.get(key), str) for key in ("type", "status", "id"))
+                for node in nodes
             ):
                 return WorkflowAnalysis(task_id, None, "invalid", 0, errors=["Invalid native trajectory nodes"])
             status = data.get("status", "unknown")

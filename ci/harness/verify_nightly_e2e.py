@@ -41,7 +41,8 @@ def verify(coverage, manifest, trace_rows):
         failures.append("No E2E cases in the coverage map")
     passed_cases = passed & checked
     if not any(
-        row.get("trace_fetch_status") == "fetched"
+        row.get("outcome") == "passed"
+        and row.get("trace_fetch_status") == "fetched"
         and row.get("trace_id")
         and row.get("observation_count", 0) > 0
         and row.get("nodeid") in passed_cases

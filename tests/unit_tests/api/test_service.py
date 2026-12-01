@@ -148,7 +148,7 @@ class TestGenerateTaskId:
         task_id = service._generate_task_id("client")
         # Format: {client_id}_{YYYYMMDDHHMMSS}
         parts = task_id.split("_")
-        assert len(parts) == 2
+        assert len(parts) == 3
         assert parts[1].isdigit()
 
 
