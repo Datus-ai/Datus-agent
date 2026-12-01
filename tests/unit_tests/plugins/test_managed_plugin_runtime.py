@@ -144,8 +144,9 @@ def test_sensitive_stdin_is_not_retained_in_child_diagnostics(tmp_path, timeout)
         "import sys,time; value=sys.stdin.readline(); print(value, flush=True); "
         "print(value, file=sys.stderr, flush=True); " + ("time.sleep(30)" if timeout else "sys.exit(9)")
     )
+    password = "login-test-sentinel"
     with pytest.raises(subprocess.TimeoutExpired if timeout else subprocess.CalledProcessError) as raised:
-        _runtime(tmp_path).run("-c", program, stdin="login-test-sentinel\n", sensitive_stdin=True, timeout=1)
+        _runtime(tmp_path).run("-c", program, stdin=password + "\n", sensitive_stdin=True, timeout=1)
     assert raised.value.stdout is None
     assert raised.value.stderr is None
-    assert "login-test-sentinel" not in "".join(traceback.format_exception(raised.value))
+    assert password not in "".join(traceback.format_exception(raised.value))
