@@ -4954,7 +4954,7 @@ class AgenticNode(Node):
         """
         from datus.models.model_error import classify_model_error
 
-        output = error_result.model_dump()
+        output = error_result.model_dump(mode="json")
         code = classify_model_error(exc)
         if code is not None:
             output["error_code"] = code.name

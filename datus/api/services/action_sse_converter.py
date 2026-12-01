@@ -133,7 +133,10 @@ def _build_tool_result_content(action: ActionHistory) -> List[IMessageContent]:
     if function_name == "task" and error_message and isinstance(result, dict) and result.get("task_description"):
         # Keep the notice at the point of failure. The parent card gets the
         # same result by callToolId, and history can replay both from the result.
-        contents.append(IMessageContent(type="error", payload={"content": error_message}))
+        notice = {"content": error_message}
+        if error_code := result.get("error_code"):
+            notice["errorCode"] = error_code
+        contents.append(IMessageContent(type="error", payload=notice))
     return contents
 
 

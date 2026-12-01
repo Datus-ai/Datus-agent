@@ -2391,21 +2391,27 @@ class TestCompleteAction:
         assert complete_actions[0].parent_action_id == "call_fail"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("description", ["Build the market asset model", None])
-    async def test_failed_subagent_names_the_step_in_tool_result_and_sse(self, task_tool, description):
+    @pytest.mark.parametrize(
+        "description,error_code",
+        [("Build the market asset model", "MODEL_NOT_FOUND"), (None, None)],
+    )
+    async def test_failed_subagent_names_the_step_in_tool_result_and_sse(self, task_tool, description, error_code):
         from datus.api.services.action_sse_converter import action_to_sse_event
         from datus.schemas.action_bus import ActionBus
 
         bus = ActionBus()
         task_tool.set_action_bus(bus)
         detail = "Could not prepare the semantic model. JSON is empty."
+        output = {"success": False, "error": detail}
+        if error_code:
+            output["error_code"] = error_code
         child_error = ActionHistory.create_action(
             role=ActionRole.ASSISTANT,
             action_type="error",
             messages=detail,
             input_data=None,
             status=ActionStatus.FAILED,
-            output_data={"success": False, "error": detail},
+            output_data=output,
         )
         node = _build_persistent_mock_node(
             node_name="semantic_modeling", session_id_to_assign="semantic_modeling_session_asset"
@@ -2452,7 +2458,10 @@ class TestCompleteAction:
         assert card.payload["callToolId"] == "call_asset"
         assert card.payload["error"] == result.error
         assert notice.type == "error"
-        assert notice.payload["content"] == result.error
+        expected = {"content": result.error}
+        if error_code:
+            expected["errorCode"] = error_code
+        assert notice.payload == expected
 
     @pytest.mark.asyncio
     async def test_complete_action_not_emitted_without_bus(self, task_tool):
