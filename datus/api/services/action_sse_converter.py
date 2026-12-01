@@ -128,7 +128,16 @@ def _build_tool_result_content(action: ActionHistory) -> List[IMessageContent]:
     if error_message:
         payload_data["error"] = error_message
 
-    return [IMessageContent(type="call-tool-result", payload=payload_data)]
+    contents = [IMessageContent(type="call-tool-result", payload=payload_data)]
+    result = result_payload.get("result")
+    if function_name == "task" and error_message and isinstance(result, dict) and result.get("task_description"):
+        # Keep the notice at the point of failure. The parent card gets the
+        # same result by callToolId, and history can replay both from the result.
+        notice = {"content": error_message}
+        if error_code := result.get("error_code"):
+            notice["errorCode"] = error_code
+        contents.append(IMessageContent(type="error", payload=notice))
+    return contents
 
 
 def _normalize_tool_result_payload(
@@ -923,6 +932,8 @@ def action_to_sse_event(
             if not contents:
                 return None
         elif status == ActionStatus.FAILED:
+            if action.depth > 0 and source.get("_error_reported_by_task_result"):
+                return None
             contents = _build_error_content(action)
         else:
             contents = _build_thinking_content(action)

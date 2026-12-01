@@ -5002,8 +5002,16 @@ class AgenticNode(Node):
         from datus.utils.exceptions import DatusException
 
         if isinstance(exc, DatusException):
-            return f"[{exc.code}] {exc}"
-        return model_error_message(exc) or str(exc)
+            detail = f"[{exc.code}] {exc}"
+        else:
+            detail = model_error_message(exc) or str(exc)
+
+        context = getattr(exc, "execution_error_context", None)
+        if not context:
+            return detail
+        if isinstance(exc, json.JSONDecodeError):
+            detail = f"Invalid JSON ({detail})"
+        return f"{context} {detail}"
 
     def _ensure_interaction_channel(self) -> None:
         """Mount the interactive session channel after resource-tool selection and rebuilds.

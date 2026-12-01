@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from agents import Tool
+from pydantic_core import to_jsonable_python
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.inherited_memory_overrides import inherited_memory
@@ -891,6 +892,8 @@ class SubAgentTaskTool:
             # Iterate the async generator directly (we're already in async context)
             action_history_manager = ActionHistoryManager()
             final_output = None
+            terminal_failure = None
+            task_label = (description or "").strip() or subagent_type
 
             # When parent broker is injected, INTERACTION actions flow through the
             # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
@@ -923,6 +926,16 @@ class SubAgentTaskTool:
                                 action.input["_task_description"] = description
                         first_user_seen = True
 
+                    terminal_error = (
+                        action.role == ActionRole.ASSISTANT
+                        and action.status == ActionStatus.FAILED
+                        and getattr(action, "depth", 0) == 0
+                    )
+                    if terminal_error:
+                        output = action.output if isinstance(action.output, dict) else {}
+                        detail = output.get("error") or action.messages or "The subagent did not complete the task."
+                        terminal_failure = self._task_failure(task_label, detail, output)
+
                     # Forward sub-action to the ActionBus (real-time CoT streaming)
                     if self._action_bus is not None:
                         # The yielded action is also stored in the child node's
@@ -940,6 +953,12 @@ class SubAgentTaskTool:
                             forwarded_action.input = {
                                 **action.input,
                                 "_proxied": action.input.get("function_name") in node.proxied_tool_names,
+                            }
+                        if terminal_error:
+                            forwarded_action.output = terminal_failure
+                            forwarded_action.input = {
+                                **(action.input if isinstance(action.input, dict) else {}),
+                                "_error_reported_by_task_result": True,
                             }
                         forwarded_action.depth = 1
                         if call_id:
@@ -975,9 +994,19 @@ class SubAgentTaskTool:
                     e,
                     exc_info=True,
                 )
-                final_output = {"success": False, "error": f"Subagent stream failed: {e}"}
+                terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
             finally:
-                self._emit_complete_action(subagent_type, call_id, stream_start_time, tool_count, subagent_status)
+                if terminal_failure is not None:
+                    final_output = terminal_failure
+                    subagent_status = ActionStatus.FAILED
+                self._emit_complete_action(
+                    subagent_type,
+                    call_id,
+                    stream_start_time,
+                    tool_count,
+                    subagent_status,
+                    error=terminal_failure["error"] if terminal_failure is not None else None,
+                )
                 # Release in-memory handles WITHOUT deleting the .db file — the parent
                 # LLM may resume this session_id on a later turn.
                 try:
@@ -1054,6 +1083,15 @@ class SubAgentTaskTool:
             result = result.model_copy(update={"db_read_only": True})
         return result
 
+    @staticmethod
+    def _task_failure(task_label: str, detail: str, output: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return {
+            **(output or {}),
+            "success": False,
+            "error": f"{task_label} failed. {detail}",
+            "task_description": task_label,
+        }
+
     def _emit_complete_action(
         self,
         subagent_type: str,
@@ -1061,6 +1099,8 @@ class SubAgentTaskTool:
         stream_start_time: datetime,
         tool_count: int,
         status: ActionStatus,
+        *,
+        error: Optional[str] = None,
     ) -> None:
         """Emit a ``subagent_complete`` action to signal that a sub-agent has finished."""
         if self._action_bus is None:
@@ -1078,6 +1118,8 @@ class SubAgentTaskTool:
         complete.end_time = datetime.now()
         complete.start_time = stream_start_time
         complete.output = {"subagent_type": subagent_type, "tool_count": tool_count}
+        if error:
+            complete.output["error"] = error
         self._action_bus.put(complete)
 
     # ── input building ─────────────────────────────────────────────────
@@ -1356,11 +1398,15 @@ class SubAgentTaskTool:
                     "business_validation",
                     "validation",
                     "reconciliation",
+                    "task_description",
+                    "error_code",
                 )
                 if output_payload is not None and key in output_payload
             }
             if configurable and output_payload is not None:
-                result_payload = dict(output_payload)
+                # The SDK stringifies tool results before saving them or sending them
+                # to the model. Keep timestamps in the partial trace readable on replay.
+                result_payload = to_jsonable_python(output_payload)
             if session_id:
                 result_payload["session_id"] = session_id
             if subagent_type:

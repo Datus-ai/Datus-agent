@@ -6,12 +6,17 @@
 
 import csv
 import io
+from json import JSONDecodeError
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
+from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
+from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+from datus.agent.semantic_authoring_session import SemanticAuthoringSession
 from datus.storage.metric.store import MetricRAG
 from datus.tools.permission.profiles import get_profile
 from datus.tools.semantic_tools.metric_identity import metric_uid
@@ -339,3 +344,20 @@ async def test_cancelled_plugin_turn_rolls_back_authored_files_before_reconcilia
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await node.aclose()
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("node_class", [SemanticModelingAgenticNode, ConfigurableAgenticNode])
+def test_finalization_explains_the_stage_of_an_invalid_json_error(monkeypatch, tmp_path, node_class):
+    session = SemanticAuthoringSession(Mock(project_root=tmp_path))
+    session.osi_target_state.selected = {"semantic_model_name": "market_asset"}
+    failure = JSONDecodeError("Expecting value", "", 0)
+    monkeypatch.setattr(session, "snapshot", Mock(side_effect=failure))
+
+    with pytest.raises(JSONDecodeError) as raised:
+        session.prepare_artifact()
+
+    assert raised.value is failure
+    assert node_class._format_execution_error(raised.value) == (
+        "Could not prepare semantic model 'market_asset'. Invalid JSON (Expecting value: line 1 column 1 (char 0))"
+    )

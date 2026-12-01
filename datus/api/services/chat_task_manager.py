@@ -1802,7 +1802,7 @@ class ChatTaskManager:
                         },
                     )
                     record["parts"] = [p for p in record["parts"] if p["type"] != part.type]
-                    record["parts"].append(copy.deepcopy(part.model_dump()))
+                    record["parts"].append(part.model_dump(mode="json"))
         logger.debug(f"Pushing event: {event}")
         async with task.condition:
             task.events.append(event)
