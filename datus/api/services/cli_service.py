@@ -41,7 +41,6 @@ from datus.utils.sql_utils import (
     SQLType,
     is_single_statement,
     parse_sql_type,
-    write_statement_reads_data,
 )
 from datus.utils.time_utils import now_utc_iso
 
@@ -433,24 +432,21 @@ class CLIService:
             sql_type = parse_sql_type(request.sql_query, connector.dialect)
             is_write = sql_type in _WRITE_SQL_TYPES and is_single_statement(request.sql_query)
 
-            from datus.tools.policy_runtime import PolicyRuntime
+            from datus.tools.policy_runtime import write_read_policy_error
 
-            if (
-                is_write
-                and write_statement_reads_data(request.sql_query, connector.dialect)
-                and (policy_context or PolicyRuntime(self.agent_config).requires_bound_read(policy_context))
-            ):
-                # A write can carry a read: `CREATE TABLE mine AS SELECT * FROM
-                # orders` copies the rows a policy just filtered into a table no
-                # policy covers. The plugin cannot help — it hooks reads only —
-                # so on a project that has policies at all, a write that embeds
-                # a query is refused here.
-                message = (
-                    "This project has row-level policies or column masking, so a write statement that "
-                    "reads from a query is not allowed here — it would copy filtered "
-                    "rows into a table no policy covers. Create views and derived "
-                    "tables on the database side instead."
-                )
+            message = None
+            if is_write:
+                try:
+                    message = write_read_policy_error(
+                        request.sql_query,
+                        dialect=connector.dialect,
+                        agent_config=self.agent_config,
+                        policy_context=policy_context,
+                        datasource=datasource,
+                    )
+                except DatusException as exc:
+                    message = str(exc)
+            if message:
                 # Every other exit from here closes the action it opened;
                 # returning without doing so leaves it PROCESSING forever
                 # and the refusal never reaches the history.

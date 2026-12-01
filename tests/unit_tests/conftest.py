@@ -449,3 +449,31 @@ def mock_llm_create():
     mock_model = MockLLMModel()
     with patch("datus.models.base.LLMBaseModel.create_model", return_value=mock_model):
         yield mock_model
+
+
+@pytest.fixture
+def datasource_policy(monkeypatch):
+    """An optional SQL provider protecting one datasource in a mixed project."""
+    from types import SimpleNamespace
+
+    class Provider:
+        def validate_context(self, context, *, datasource=None):
+            if "sql_policy" in context and not isinstance(context["sql_policy"], dict):
+                return SimpleNamespace(allowed=False, reason="Invalid effective SQL policy snapshot")
+            if datasource in (None, "protected") and "tenant" not in context:
+                return SimpleNamespace(allowed=False, reason="Tenant required")
+            return SimpleNamespace(allowed=True)
+
+        def requires_bound_read(self, context, *, datasource=None):
+            return datasource in (None, "protected")
+
+        def bind_read(self, *, read_context, policy_context):
+            # A required provider failing to bind must stop the read.
+            return None
+
+        def before_metric_read(self, **kwargs):
+            return SimpleNamespace(allowed=False, reason="Expected native binding")
+
+    factories = {"sql-policy": lambda profile: Provider()}
+    monkeypatch.setattr("datus.tools.policy_runtime.collect_plugin_policy_runtime_factories", lambda _: factories)
+    return factories

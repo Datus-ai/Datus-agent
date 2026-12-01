@@ -50,6 +50,7 @@ def _mock_agent_config(**attrs) -> Mock:
     """
     config = Mock()
     config.sql_read_only = False
+    config.policy_context = {}
     # PolicyRuntime treats ``active_plugin_names`` as an optional AgentConfig
     # protocol method.  A bare Mock fabricates that method and returns another
     # Mock, which is not a valid iterable once an earlier test has populated
@@ -57,6 +58,7 @@ def _mock_agent_config(**attrs) -> Mock:
     # security switches above so this helper behaves like an AgentConfig with
     # no active plugins.
     config.active_plugin_names.return_value = set()
+    config.get_plugin_profile.return_value = {}
     for key, value in attrs.items():
         setattr(config, key, value)
     return config
@@ -220,7 +222,7 @@ class TestExecuteDDLStatementValidation:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector)
+            return DBFuncTool(connector, default_datasource="warehouse")
 
     @pytest.mark.parametrize(
         "sql",
@@ -310,7 +312,7 @@ class TestDBFuncToolExecuteWrite:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector)
+            return DBFuncTool(connector, default_datasource="warehouse")
 
     def test_execute_write_insert_success(self):
         mock_connector = Mock()
@@ -2148,7 +2150,7 @@ class TestDBFuncToolExecuteSql:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector, agent_config=agent_config)
+            return DBFuncTool(connector, agent_config=agent_config, default_datasource="warehouse")
 
     @pytest.mark.asyncio
     async def test_registered_sql_passes_the_override_to_the_selected_connector(self, monkeypatch):
@@ -3128,7 +3130,7 @@ class TestExecuteSqlWriteLaundering:
             config = _mock_agent_config()
             config.active_model.return_value.model = "gpt-4o"
             config.policy_context = policy_context
-            tool = DBFuncTool(connector, agent_config=config)
+            tool = DBFuncTool(connector, agent_config=config, default_datasource="warehouse")
         return tool
 
     def _connector(self):
@@ -3158,9 +3160,29 @@ class TestExecuteSqlWriteLaundering:
         result = tool.execute_sql(sql)
 
         assert result.success == 0
-        assert "row-level policies" in result.error
+        assert "no implementation is loaded" in result.error
         connector.execute_ddl.assert_not_called()
         connector.execute_insert.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "entry,sql,method",
+        [
+            ("execute_sql", "INSERT INTO mine SELECT * FROM orders", "execute_insert"),
+            ("execute_write", "INSERT INTO mine SELECT * FROM orders", "execute_insert"),
+            ("execute_ddl", "CREATE TABLE mine AS SELECT * FROM orders", "execute_ddl"),
+        ],
+    )
+    @pytest.mark.parametrize("fixed,allowed", [("protected", False), ("native", True), (None, False)])
+    def test_write_reads_respect_connector_binding(self, datasource_policy, entry, sql, method, fixed, allowed):
+        connector = self._connector()
+        tool = self._tool(connector, {"tenant": "west"})
+        tool._default_datasource = fixed
+        result = getattr(tool, entry)(sql, datasource="other")
+        assert result.success == int(allowed), result.error
+        if allowed:
+            getattr(connector, method).assert_called_once_with(sql)
+        else:
+            getattr(connector, method).assert_not_called()
 
     def test_a_plain_write_still_runs(self):
         """Enabling a policy must not turn the agent read-only."""

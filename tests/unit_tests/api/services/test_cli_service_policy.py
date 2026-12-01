@@ -258,3 +258,25 @@ def test_read_detection_uses_a_dialect_sqlglot_knows(sql, reads):
     from datus.utils.sql_utils import write_statement_reads_data
 
     assert write_statement_reads_data(sql, "postgresql") is reads
+
+
+@pytest.mark.parametrize(
+    "source,context,allowed",
+    [
+        ("native", {"region": "west"}, True),
+        ("protected", {"tenant": "west"}, False),
+        ("native", {"row_filter": {"access_mode": "denied"}}, False),
+        ("native", {"sql_policy": []}, False),
+        ("native", None, False),
+        ("native", {}, True),
+    ],
+)
+def test_write_reads_use_the_routed_datasource(monkeypatch, datasource_policy, source, context, allowed):
+    connector = _Connector()
+    svc = _service(monkeypatch, connector, MagicMock())
+    svc.current_datasource = source
+    svc.agent_config.policy_context = {"row_filter": {"access_mode": "denied"}}
+    sql = "INSERT INTO mine SELECT * FROM orders"
+    result = svc._execute_sql_sync(ExecuteSQLInput(sql_query=sql), "task", context)
+    assert result.success is allowed
+    assert connector.executed == ([sql] if allowed else [])

@@ -251,6 +251,22 @@ class TestQualityToolGate:
         assert "cannot be called directly" in result.error
         assert "OUTSIDE_UPLOADS_SECRET" not in str(result)
 
+    @pytest.mark.parametrize("fixed,allowed", [("demo", True), ("protected", False), (None, False)])
+    def test_quality_respects_bound_datasource(self, tool, tmp_path, datasource_policy, fixed, allowed):
+        from types import SimpleNamespace
+
+        tool._default_datasource = fixed
+        tool.agent_config = SimpleNamespace(policy_context={"tenant": "west"})
+        cfg = self._write(
+            tmp_path, "check.json", [{"name": "rows", "expect": "nonzero", "sql": "SELECT count(*) FROM keepme"}]
+        )
+        result = tool.check_datasource_quality(config_path=cfg, datasource="other")
+        assert result.success == int(allowed), result.error
+        if allowed:
+            assert next(check for check in result.result["checks"] if check["check"] == "rows")["status"] == "PASS"
+        else:
+            assert "bound SQL read policy" in result.error
+
     @pytest.mark.parametrize("context", [{"user_id": "restricted"}, {}])
     def test_bound_read_policy_blocks_raw_quality_queries(self, tool, monkeypatch, context):
         """Both request scope and configured read policies must prevent raw DuckDB reads."""
@@ -304,6 +320,7 @@ class TestQualityToolGate:
         result = tool.check_datasource_quality(config_path=cfg)
 
         assert result.success == 1
+        assert result.result["datasource"] == "default"
         assert result.result["summary"]["total"] > 0
         assert any(c["check"] == "rows exist" and c["status"] == "PASS" for c in result.result["checks"])
 
@@ -383,7 +400,7 @@ class TestQualityToolMalformedConfig:
         connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb")))
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE keepme (id BIGINT)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     @pytest.mark.acceptance
     def test_non_string_sql_is_a_named_configuration_error(self, tool, tmp_path):
@@ -541,7 +558,7 @@ class TestGeneratorMetaDiscovery:
                 "INSERT INTO orders SELECT i, DATE '2024-01-01' + INTERVAL (i % 600) DAY, 10.0 + i "
                 "FROM range(1, 2000) t(i)"
             )
-        return DBFuncTool(connector), tmp_path
+        return DBFuncTool(connector, default_datasource="demo"), tmp_path
 
     def _write_meta(self, root, where):
         target = root / where
@@ -783,7 +800,7 @@ class TestVerdictCarriesItsNextStep:
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE dim_thing (thing_id BIGINT, thing_name VARCHAR)")
             con.execute("INSERT INTO dim_thing SELECT i, 'Thing ' || i FROM range(1, 30) t(i)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     def _next(self, tool, assertions, tmp_path):
         cfg = tmp_path / "checks.json"
@@ -865,7 +882,7 @@ class TestAssertionsThatDisappear:
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE dim_thing (thing_id BIGINT, thing_name VARCHAR)")
             con.execute("INSERT INTO dim_thing SELECT i, 'Thing ' || i FROM range(1, 30) t(i)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     ZERO = "SELECT count(*) FROM dim_thing WHERE 1 = 0"
 
