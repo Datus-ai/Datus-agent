@@ -2926,6 +2926,44 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     assert semantic_tools.agent_config.datasource_configs["warehouse"].schema == "public"
 
 
+@pytest.mark.parametrize("selected", ["", "finance"])
+def test_databricks_metric_metadata_matches_runtime_schema(semantic_tools, monkeypatch, selected):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    config = DbConfig(
+        type="databricks", catalog="main", schema="analytics", extra={"warehouse_id": "wh", "schema_name": "stale"}
+    )
+    configs = {"warehouse": config}
+    semantic_tools.agent_config.datasource_configs = configs
+    manager = DBManager(configs)
+    observed = []
+
+    def open_connector(dialect, options):
+        assert dialect == "databricks"
+        observed.append(options)
+        return SimpleNamespace(dialect="databricks", close=lambda: None)
+
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr(
+        semantic_tools,
+        "_runtime_db_context",
+        lambda: {"datasource": "warehouse", "catalog": "other", "database": "", "schema": selected},
+    )
+    bound = SimpleNamespace(context_json=json.dumps({"catalog": "other", "schema": selected}))
+    runtime = SimpleNamespace(requires_bound_read=lambda *a, **kw: True, bind_read=lambda **kw: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.connector_registry.is_registered", lambda dialect: True)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.connector_registry.create_connector", open_connector)
+    try:
+        assert semantic_tools._bind_dosi_read() is bound
+        assert [(c["catalog"], c.get("schema", ""), c.get("schema_name", "")) for c in observed] == [
+            ("other", selected, "")
+        ]
+    finally:
+        manager.close()
+
+
 def test_dosi_policy_uses_trusted_request_context(semantic_tools, monkeypatch):
     from types import MappingProxyType
 

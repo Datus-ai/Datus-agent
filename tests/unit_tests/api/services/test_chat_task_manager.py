@@ -2940,11 +2940,12 @@ class TestStartChatDatasourceOverride:
             (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
             (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
             (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
-            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
-            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
-            (True, {"database": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"catalog": "cat_b", "db_schema": ""}, {"catalog": "cat_b"}),
+            (True, {"catalog": "configured"}, {"catalog": "configured"}),
             (True, {"db_schema": ""}, {"catalog": "cat_a"}),
-            (True, {}, {"catalog": "cat_a", "database": "analytics"}),
+            (True, {}, {"catalog": "cat_a", "schema": "tenant_a"}),
         ],
     )
     async def test_parent_changes_invalidate_children_and_empty_schema_is_explicit(
@@ -2958,8 +2959,10 @@ class TestStartChatDatasourceOverride:
         cfg = real_agent_config.current_db_config()
         cfg.catalog, cfg.database, cfg.schema = "cat_a", "analytics", "tenant_a"
         if warehouse:
-            cfg.type, cfg.extra = "databricks", {"warehouse_id": "wh"}
-        previous = {"datasource": source, "catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}
+            cfg.type, cfg.extra, cfg.database = "databricks", {"warehouse_id": "wh"}, ""
+        if selection.get("catalog") == "configured":
+            cfg.catalog = "configured"
+        previous = {"datasource": source, "catalog": "cat_a", "database": cfg.database, "schema": "tenant_a"}
         manager = ChatTaskManager()
         sessions = MagicMock()
         sessions.load_session_meta.return_value = json.dumps(previous)

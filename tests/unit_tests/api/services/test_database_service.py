@@ -1520,19 +1520,29 @@ class TestSchemaOnlyDialectCatalog:
         ):
             yield
 
-    def test_schemas_become_the_catalog_roots(self, real_agent_config):
+    @pytest.mark.parametrize("other_catalog", [False, True])
+    def test_schemas_become_the_catalog_roots(self, real_agent_config, other_catalog):
         svc = DatasourceService(agent_config=real_agent_config)
         connector = self._connector(["APP", "REPORTING"], {"APP": ["ORDERS", "CUSTOMERS"], "REPORTING": ["KPI"]})
 
+        request = ListDatabasesInput()
+        if other_catalog:
+            connector.dialect = "databricks"
+            connector.catalog_name = "main"
+            request = ListDatabasesInput(catalog_name="secondary")
+            connector.get_tables.side_effect = lambda **scope: [
+                f"secondary.{scope['schema_name']}.{table}"
+                for table in (["ORDERS", "CUSTOMERS"] if scope["schema_name"] == "APP" else ["KPI"])
+            ]
         with self._namespaces("schema"):
-            infos = svc._get_connection_info(connector, "oracle_ds", ListDatabasesInput())
+            infos = svc._get_connection_info(connector, "warehouse", request)
 
         assert [i.name for i in infos] == ["APP", "REPORTING"]
         # Already the root — nesting it under itself would print the name twice.
-        assert all(i.schema_name is None for i in infos)
+        assert all(i.schema_name is None and i.root_kind == "schema" for i in infos)
         assert [obj.name for obj in infos[0].objects] == ["CUSTOMERS", "ORDERS"]
         assert infos[0].tables_count == 2
-        assert [i.current for i in infos] == [True, False]
+        assert [i.current for i in infos] == [not other_catalog, False]
         assert all(i.connection_status == "connected" for i in infos)
 
     def test_one_unreadable_schema_does_not_hide_the_others(self, real_agent_config):
