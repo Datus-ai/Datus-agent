@@ -668,6 +668,26 @@ jobs:
           LANGFUSE_TRACING_ENABLED: "true"
           NIGHTLY_REQUIRE_LANGFUSE_TRACING: "1"
         run: |
+          sample_hana() {
+            project="datus-nightly-hana-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            while true; do
+              cid=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=hana)
+              if [[ -n "$cid" ]]; then
+                pid=$(docker inspect --format '{{.State.Pid}}' "$cid") || continue
+                group=$(awk -F: '$1==0 {print $3}' "/proc/$pid/cgroup") || continue
+                dir="/sys/fs/cgroup$group"
+                echo "HANA resource sample $(date -u +%FT%TZ) host_load=$(cut -d' ' -f1-3 /proc/loadavg)"
+                for f in cpu.max cpu.weight cpu.stat cpu.pressure memory.current memory.peak memory.events memory.pressure io.pressure; do
+                  if [[ -r "$dir/$f" ]]; then echo "$f $(tr '\n' ' ' < "$dir/$f")"; fi
+                done
+                docker logs --timestamps --tail 10 "$cid" 2>&1 | grep -E 'Startup finished!| Ready at:' | tail -2 || true
+              fi
+              sleep 30
+            done
+          }
+          sample_hana &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
           ci/run-nightly-tests.sh
 
       - name: Stop nightly services
