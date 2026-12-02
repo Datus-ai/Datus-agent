@@ -15,7 +15,7 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Union
@@ -660,9 +660,23 @@ class DBFuncTool(BulkQueryTools):
         from datus.schemas.database_context import DatabaseExecutionContext
 
         coordinates = DatabaseExecutionContext.from_mapping(context)
+        if self._db_manager is not None:
+            self._require_scoped_datasource(coordinates.datasource)
+
+        if coordinates.database:
+            dialect = (
+                self._db_manager.datasource_dialect(coordinates.datasource)
+                if self._db_manager is not None
+                else self.connector.dialect
+            )
+            if dialect == "trino":
+                # Older Trino adapters copied the schema into both saved coordinates.
+                if coordinates.database != coordinates.schema:
+                    raise ValueError("Invalid saved Trino context: database must match the saved schema")
+                coordinates = replace(coordinates, database="")
+
         if self._db_manager is None:
             return self.connector
-        self._require_scoped_datasource(coordinates.datasource)
         connector = borrow_connector(self, coordinates.datasource, coordinates.database, context=coordinates)
         return self._track_connector(connector, coordinates.datasource)
 
