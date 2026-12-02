@@ -3677,7 +3677,11 @@ class DBFuncTool(BulkQueryTools):
 
     def _resolve_effective_datasource(self, datasource: Optional[str]) -> str:
         """Display label for logs and artifacts; policy checks require the confirmed identity."""
-        return self._resolve_policy_datasource(datasource) or self._default_datasource or "default"
+        if self._db_manager is None:
+            services = getattr(self.agent_config, "services", None)
+            source = self._default_datasource or getattr(services, "default_datasource", None)
+            return source if isinstance(source, str) and source.strip() else "default"
+        return self._resolve_policy_datasource(datasource) or "default"
 
     @staticmethod
     def _validate_adapter_sql_analysis(sql: str, connector: BaseSqlConnector) -> Optional[FuncToolResult]:
