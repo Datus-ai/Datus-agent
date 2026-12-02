@@ -118,6 +118,17 @@ class SemanticAuthoringDraft:
             "datasource": self.scope.config.current_datasource,
         }
 
+    def has_net_changes(self, selected_path: str | Path | None) -> bool:
+        """Only the selected model can be edited through the host's draft tools."""
+        if not selected_path:
+            return False
+        path = Path(selected_path)
+        baseline = self.baseline.get(path.relative_to(self.root).as_posix())
+        try:
+            return path.read_bytes() != baseline
+        except FileNotFoundError:
+            return baseline is not None
+
     def _contents(self, files: dict[str, str]) -> dict[str, bytes]:
         contents = {name: (self.root / name).read_bytes() for name in self.baseline}
         # Newly planned semantic models are not present in the original snapshot.

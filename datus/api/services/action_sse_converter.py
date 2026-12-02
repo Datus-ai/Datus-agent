@@ -397,6 +397,10 @@ def _build_response_content(action: ActionHistory) -> List[IMessageContent]:
         contents.append(_sql_response_content(sql, resolved=bool(action_output.get("sql_file_path"))))
 
     response = action_output.get("response") or action_output.get("content") or action_output.get("raw_output") or ""
+    if action.action_type == "semantic_modeling_response" and (
+        data.get("_defer_model_output") or "success" in action_output
+    ):
+        return [IMessageContent(type="markdown", payload={"content": response})] if response else []
     structured = _build_structured_response_content(response, _response_protocol(action), include_sql=not contents)
     if structured is not None:
         # Prefer the host's resolved SQL (which may have been loaded from a
@@ -818,7 +822,8 @@ def action_to_sse_event(
         status = action.status
         source = action.input if isinstance(action.input, dict) else {}
         if source.get("_defer_model_output") is True and (
-            action.action_type == "thinking_delta" or _is_plain_assistant_response(action)
+            action.action_type in ("thinking_delta", "message", "response", "final_response")
+            and role == ActionRole.ASSISTANT
         ):
             return None
 
@@ -939,6 +944,17 @@ def action_to_sse_event(
             contents = _build_thinking_content(action)
             if contents is None:
                 return None  # Skip empty content
+
+        if action.action_type == "semantic_modeling_response" and isinstance(action.output, dict):
+            for part in contents:
+                if part.type in ("markdown", "error"):
+                    part.payload.update(
+                        {
+                            key: action.output[key]
+                            for key in ("status", "semantic_models", "ontology_file", "mapping_files", "recovery")
+                            if action.output.get(key)
+                        }
+                    )
 
         sse_data = SSEMessageData(
             type=sse_type,

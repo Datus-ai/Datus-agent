@@ -211,11 +211,15 @@ class PrintModeRunner:
 
                 if (
                     action.role == ActionRole.ASSISTANT
-                    and action.status == ActionStatus.SUCCESS
+                    and (action.status == ActionStatus.SUCCESS or action.action_type == "semantic_modeling_response")
                     and action.action_type
                     and action.action_type.endswith("_response")
                 ):
-                    contents = build_response_content(action)
+                    if action.status == ActionStatus.FAILED:
+                        error = action.output.get("error") or action.output.get("response") or action.messages
+                        contents = [MessageContent(type="error", payload={"content": error})]
+                    else:
+                        contents = build_response_content(action)
                     if json_output and action.depth == 0 and "data" in action.output:
                         contents.append(MessageContent(type="json", payload={"data": action.output["data"]}))
                     self._write_payload(

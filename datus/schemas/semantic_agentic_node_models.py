@@ -142,7 +142,7 @@ class SemanticModelingNodeResult(SemanticNodeResult):
     )
     status: Optional[Literal["generated", "skipped", "blocked"]] = Field(
         default=None,
-        description="Unified semantic-modeling outcome; None is reserved for execution errors.",
+        description="Formal modeling outcome, or None for a conversational reply or execution error.",
     )
     blocker_code: Optional[
         Literal[

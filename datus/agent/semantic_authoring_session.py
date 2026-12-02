@@ -392,6 +392,22 @@ class SemanticAuthoringSession:
             or state.artifact_snapshot_path
         )
 
+    def has_pending_kb_reconcile(self) -> bool:
+        """Metric touches can need KB cleanup even when the YAML already matches."""
+        return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
+
+    def has_net_changes(self) -> bool:
+        state = self.osi_target_state
+        if not state.artifact_snapshot_path:
+            # A metric touch may request KB reconciliation without any file write.
+            return False
+        path = Path(state.artifact_snapshot_path)
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            return state.artifact_snapshot_existed
+        return not state.artifact_snapshot_existed or content != state.artifact_snapshot_content
+
     @staticmethod
     def _metric_definitions(content: bytes) -> list[Any]:
         if not content:
