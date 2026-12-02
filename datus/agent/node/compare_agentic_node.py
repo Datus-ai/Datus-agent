@@ -2,13 +2,15 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
+import json_repair
+
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.agent_config import AgentConfig
 from datus.prompts.prompt_manager import get_prompt_manager
 from datus.schemas.compare_node_models import CompareInput, CompareResult
 from datus.tools.func_tool import DBFuncTool
-from datus.utils.json_utils import llm_result2json
+from datus.utils.json_utils import strip_json_str
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -156,27 +158,29 @@ class CompareAgenticNode(AgenticNode):
         """
         Convert model output into a dictionary with explanation and suggestions.
         """
-        if isinstance(raw_output, dict):
-            return raw_output
-
         if raw_output is None:
             return {}
-
         if isinstance(raw_output, str):
-            result = llm_result2json(raw_output, expected_type=dict)
-            if result is None:
-                snippet = (
-                    (raw_output[:300] + "...") if isinstance(raw_output, str) and len(raw_output) > 300 else raw_output
-                )
-                logger.warning(f"Failed to parse comparison output as JSON. Raw: {snippet}")
-                return {
-                    "explanation": f"Failed to parse comparison output as JSON. Raw: {snippet}",
-                    "suggest": "Please verify the response format manually.",
-                }
-            return result
+            result = json_repair.loads(strip_json_str(raw_output))
+        elif isinstance(raw_output, dict):
+            result = raw_output
+        else:
+            logger.debug(f"Unexpected comparison output type: {type(raw_output)}")
+            return {}
 
-        logger.debug(f"Unexpected comparison output type: {type(raw_output)}")
-        return {}
+        if isinstance(result, dict):
+            fields = {key: result[key] for key in ("explanation", "suggest") if key in result}
+            if fields and all(isinstance(value, str) for value in fields.values()):
+                return fields
+
+        snippet = str(raw_output)
+        if len(snippet) > 300:
+            snippet = snippet[:300] + "..."
+        logger.warning(f"Failed to parse comparison output as JSON. Raw: {snippet}")
+        return {
+            "explanation": f"Failed to parse comparison output as JSON. Raw: {snippet}",
+            "suggest": "Please verify the response format manually.",
+        }
 
     # ── template hooks ──────────────────────────────────────────────────
 

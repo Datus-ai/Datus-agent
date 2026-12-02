@@ -39,21 +39,6 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 
-def _table_names(db_path: Path) -> set[str]:
-    """Return the set of user table names in a SQLite file."""
-    con = sqlite3.connect(str(db_path))
-    try:
-        rows = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    finally:
-        con.close()
-    return {r[0] for r in rows}
-
-
-def _quote_ident(name: str) -> str:
-    """Quote a SQL identifier so LLM-chosen table names are interpolated safely."""
-    return '"' + name.replace('"', '""') + '"'
-
-
 def _isolate_shared_sqlite(nightly_agent_config, tmp_dir: Path) -> Path:
     """Copy the shared benchmark SQLite file and repoint every datasource at it.
 
@@ -141,7 +126,6 @@ class TestGenTableAgenticRealLLM:
     async def test_execute_stream_creates_table(self, isolated_table_config):
         """LLM authors + executes CREATE TABLE; last action is SUCCESS."""
         config, db_path = isolated_table_config
-        tables_before = _table_names(db_path)
 
         node = GenTableAgenticNode(
             agent_config=config,
@@ -150,9 +134,9 @@ class TestGenTableAgenticRealLLM:
         node.input = SemanticNodeInput(
             user_message=(
                 "Create a new summary table named nightly_school_counts that stores, "
-                "per county, the number of schools. Read it from the schools table "
+                "per county, the number of schools in columns county and school_count. Read it from the schools table "
                 "(group by the County column). Use a CREATE TABLE ... AS SELECT statement "
-                "and execute it with the execute_ddl tool. This is an explicit, "
+                "and execute it with the execute_sql tool. This is an explicit, "
                 "non-destructive create request."
             ),
         )
@@ -173,14 +157,7 @@ class TestGenTableAgenticRealLLM:
             f"last action_type should be gen_table_response, got {last.action_type}"
         )
 
-        # The DDL must have landed in the ISOLATED copy: exactly the new table(s)
-        # the run created appear, and at least one is non-empty/queryable. The
-        # assertion is name-agnostic so it stays robust to the LLM choosing a
-        # slightly different identifier while still proving a real CREATE TABLE ran.
-        tables_after = _table_names(db_path)
-        new_tables = tables_after - tables_before
-        assert new_tables, f"no new table created in isolated db; before={tables_before}, after={tables_after}"
-
-        created = sorted(new_tables)[0]
-        query_result = node.db_func_tool.read_query(f"SELECT COUNT(*) AS n FROM {_quote_ident(created)}")
-        assert query_result.success == 1, f"created table {created!r} not queryable: {query_result}"
+        with sqlite3.connect(db_path) as db:
+            expected = db.execute("SELECT County, COUNT(*) FROM schools GROUP BY County ORDER BY County").fetchall()
+            actual = db.execute("SELECT county, school_count FROM nightly_school_counts ORDER BY county").fetchall()
+            assert actual == expected

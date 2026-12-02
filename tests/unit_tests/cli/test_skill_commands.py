@@ -26,7 +26,8 @@ from rich.console import Console
 
 from datus.cli.skill_app import SkillSelection
 from datus.cli.skill_commands import SkillCommands
-from datus.tools.skill_tools.skill_config import SkillMetadata
+from datus.tools.skill_tools.skill_config import SkillConfig, SkillMetadata
+from datus.tools.skill_tools.skill_manager import SkillManager
 
 pytestmark = pytest.mark.ci
 
@@ -232,11 +233,10 @@ class TestRemove:
         skill_dir = tmp_path / "foo"
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text("---\nname: foo\ndescription: d\n---\n")
-        skill = _meta("foo", location=skill_dir)
-        mgr = _fake_manager(skills=[skill])
+        mgr = SkillManager(config=SkillConfig(directories=[str(tmp_path)], install_dir=str(tmp_path)))
         with patch.object(cmds, "_get_skill_manager", return_value=mgr):
             cmds._do_remove("foo", confirmed=True)
-        mgr.registry.remove_skill.assert_called_once_with("foo")
+        assert mgr.get_skill("foo") is None
         assert not skill_dir.exists()
         assert "Removed skill" in cli.console.file.getvalue()
 
@@ -605,7 +605,7 @@ class TestCmdRemoveWrapper:
             patch("datus.cli.skill_commands.confirm_prompt", return_value=True),
         ):
             cmds._cmd_remove(["foo"])
-        mgr.registry.remove_skill.assert_called_once_with("foo")
+        mgr.registry.remove_skill.assert_called_once_with("foo", delete_local_files=True)
 
     def test_do_remove_not_confirmed_is_noop(self, commands):
         cmds, _ = commands

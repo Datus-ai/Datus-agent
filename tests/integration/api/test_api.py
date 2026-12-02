@@ -1,9 +1,21 @@
 import argparse
+import csv
+import io
+import os
+import socket
+import sqlite3
+import subprocess
 import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
+import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from httpx import ASGITransport, AsyncClient
 
 from datus.api.legacy_models import FeedbackResponse, RunWorkflowResponse
@@ -264,3 +276,149 @@ class TestAPI:
         assert resp.status_code == 200, f"Expected 200, got {resp.status_code}"
         data = resp.json()
         assert "version" in data, "Root endpoint should contain 'version'"
+
+
+@contextmanager
+def live_workflow_server(workspace: Path):
+    """Launch the production API entry point against a fresh writable project."""
+    assert os.getenv("DEEPSEEK_API_KEY"), "Live HTTP workflows require DEEPSEEK_API_KEY"
+    database = workspace / "sales.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE orders (region TEXT, amount INTEGER)")
+        db.executemany("INSERT INTO orders VALUES (?, ?)", [("East", 109), ("West", 300), ("East", 67)])
+    config = workspace / "conf" / "agent.yml"
+    config.parent.mkdir()
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "home": str(workspace / ".datus"),
+                    "project_root": str(workspace),
+                    "project_name": "rest_sales",
+                    "target": "deepseek",
+                    "models": {
+                        "deepseek": {
+                            "type": "deepseek",
+                            "model": "${CI_DEEPSEEK_MODEL_NAME:-deepseek-v4-flash}",
+                            "api_key": "${DEEPSEEK_API_KEY}",
+                        }
+                    },
+                    "nodes": {"chat": {"model": "deepseek"}},
+                    "agentic_nodes": {
+                        "gen_sql": {"model": "deepseek", "system_prompt": "gen_sql", "tools": "db_tools.*"}
+                    },
+                    "services": {"datasources": {"sales": {"type": "sqlite", "uri": str(database), "default": True}}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with configured_api_server(workspace, config, "sales") as client:
+        yield client, database
+
+
+@contextmanager
+def configured_api_server(workspace: Path, config: Path, datasource: str):
+    """Run this checkout's API using the supplied project and its managed plugin store."""
+    with socket.socket() as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        port = candidate.getsockname()[1]
+    log = workspace / "api.log"
+    with log.open("w") as output, httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=240) as client:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "datus.api.main",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--config",
+                str(config),
+                "--datasource",
+                datasource,
+                "--no-interactive",
+                "--workflow",
+                "gen_sql_agentic",
+            ],
+            cwd=workspace,
+            env={**os.environ, "HOME": str(workspace), "PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 50
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    if client.get("/openapi.json", timeout=2).status_code == 200:
+                        break
+                except httpx.ConnectError:
+                    pass
+                time.sleep(0.25)
+            else:
+                pytest.fail(f"Live API failed to start (exit={process.poll()}); see {log}")
+            yield client
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(600)
+def test_workflow_http_result_matches_source(tmp_path):
+    """Clients can run gen_sql -> execute_sql -> output synchronously and via SSE."""
+    from tests.integration.api.test_api_chat import parse_sse_body
+
+    with live_workflow_server(tmp_path) as (client, database):
+        auth = client.post(
+            "/auth/token",
+            data={
+                "client_id": "datus_client",
+                "client_secret": "datus_secret_key",
+                "grant_type": "client_credentials",
+            },
+        )
+        auth.raise_for_status()
+        client.headers["Authorization"] = f"Bearer {auth.json()['access_token']}"
+        with sqlite3.connect(database) as db:
+            db.execute("PRAGMA query_only=ON")
+            expected = db.execute("SELECT SUM(amount) FROM orders WHERE region='East'").fetchone()[0]
+            for mode in ("async", "sync"):
+                response = client.post(
+                    "/workflows/run",
+                    headers={"Accept": "text/event-stream" if mode == "async" else "application/json"},
+                    json={
+                        "workflow": "gen_sql_agentic",
+                        "datasource": "sales",
+                        "database_name": "sales",
+                        "task": (
+                            "Return the sum of East region order amounts as one row with one column. "
+                            "Use SUM(amount) AS total so the result column is named total. "
+                            "Verify the SQL and include it in your answer."
+                        ),
+                        "mode": mode,
+                        "task_id": uuid4().hex,
+                    },
+                )
+                response.raise_for_status()
+                if mode == "async":
+                    events = parse_sse_body(response.text)
+                    assert not any(event["event"] == "error" for event in events), events
+                    assert events[-1]["event"] == "done", events
+                    (output,) = [event["data"] for event in events if event["event"] == "output_ready"]
+                    sql = output["sql_query"]
+                    rows = list(csv.DictReader(io.StringIO(output["sql_result"])))
+                else:
+                    result = response.json()
+                    assert result["status"] == "completed", result
+                    sql, rows = result["sql"], result["result"]
+                executed = db.execute(sql)
+                assert executed.fetchall() == [(expected,)]
+                assert executed.description[0][0] == "total"
+                assert rows == [{"total": str(expected)}], rows

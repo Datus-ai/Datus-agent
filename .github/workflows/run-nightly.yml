@@ -55,6 +55,10 @@ on:
         default: ""
         type: string
     secrets:
+      BRAINTRUST_API_KEY: {required: false}
+      CI_DEEPSEEK_API_KEY:
+        description: "API credential for DeepSeek nightly runs."
+        required: true
       DATABRICKS_HOST: {required: false}
       DATABRICKS_WAREHOUSE_ID: {required: false}
       DATABRICKS_CATALOG: {required: false}
@@ -64,7 +68,7 @@ on:
         description: "Read token for private repositories required by Nightly."
         required: true
       FEISHU_NOTIFY_CI_URL:
-        description: "Optional failure-notification webhook for direct reusable calls."
+        description: "Feishu notification webhook supplied by the organization."
         required: false
 
 permissions:
@@ -79,6 +83,7 @@ concurrency:
 
 jobs:
   run-nightly:
+    timeout-minutes: 360
     runs-on: [self-hosted, Linux, X64]
     env:
       DATUS_AGENT_REF: ${{ inputs.datus_agent_ref || github.ref_name }}
@@ -287,12 +292,15 @@ jobs:
             --reinstall-package datus-hana \
             --reinstall-package datus-storage-base \
             --reinstall-package datus-storage-postgresql \
-            pytest-playwright \
+            pytest-playwright slack-sdk aiohttp lark-oapi \
             ./external/datus-storage-adapters/datus-storage-base \
             "./external/datus-storage-adapters/datus-storage-postgresql[dev]" \
             ./external/datus-db-adapters/datus-db-core \
             ./external/datus-db-adapters/datus-sqlalchemy \
-            ./external/datus-db-adapters/datus-snowflake \
+            "./external/datus-db-adapters/datus-snowflake[aws]" \
+            ./external/datus-db-adapters/datus-athena \
+            ./external/datus-db-adapters/datus-clickzetta \
+            ./external/datus-db-adapters/datus-redshift \
             ./external/datus-db-adapters/datus-bigquery \
             ./external/datus-db-adapters/datus-postgresql \
             ./external/datus-db-adapters/datus-mysql \
@@ -482,6 +490,16 @@ jobs:
           done
           echo "Environment variables loaded successfully"
 
+      - name: Select the nightly DeepSeek model
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.CI_DEEPSEEK_API_KEY }}
+          CI_DEEPSEEK_MODEL_NAME: ${{ vars.CI_DEEPSEEK_MODEL_NAME }}
+        run: |
+          : "${DEEPSEEK_API_KEY:?Set GitHub secret CI_DEEPSEEK_API_KEY}"
+          : "${CI_DEEPSEEK_MODEL_NAME:?Set GitHub variable CI_DEEPSEEK_MODEL_NAME}"
+          printf 'DEEPSEEK_API_KEY=%s\nCI_DEEPSEEK_MODEL_NAME=%s\n' "$DEEPSEEK_API_KEY" "$CI_DEEPSEEK_MODEL_NAME" >> "$GITHUB_ENV"
+          uv run python ci/configure_nightly_model.py conf/agent.yml
+
       - name: Enable strict nightly test requirements
         run: |
           echo "DATUS_STRICT_NIGHTLY_REQUIREMENTS=1" >> $GITHUB_ENV
@@ -637,24 +655,16 @@ jobs:
           path: ${{ github.workspace }}/.datus_test_data/data
           key: ${{ steps.kb-cache-key.outputs.key }}
 
-      - name: Verify FEISHU_WEBHOOK_URL
-        env:
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_NOTIFY_CI_URL }}
-        run: |
-          if [ -n "$FEISHU_WEBHOOK_URL" ]; then
-            echo "FEISHU_WEBHOOK_URL is set (length: ${#FEISHU_WEBHOOK_URL} characters)"
-          else
-            echo "FEISHU_WEBHOOK_URL is not set or empty"
-          fi
-
       - name: Run nightly tests
         if: steps.weekly.outputs.warehouse_only != 'true'
         id: nightly_tests
-        timeout-minutes: 150
+        timeout-minutes: 330
         env:
           EXTERNAL_REPOS_ROOT: ${{ github.workspace }}/external
           NIGHTLY_PYTEST_BASETEMP: ${{ runner.temp }}/datus-agent-nightly-pytest-${{ github.run_id }}-${{ github.run_attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRAINTRUST_API_KEY: ${{ secrets.BRAINTRUST_API_KEY }}
+          BRAINTRUST_PROJECT_NAME: ${{ vars.BRAINTRUST_PROJECT_NAME || 'datus-nightly-ci' }}
           LANGFUSE_TRACING_ENABLED: "true"
           NIGHTLY_REQUIRE_LANGFUSE_TRACING: "1"
         run: |
@@ -814,15 +824,8 @@ jobs:
 
             const feishuWebhookUrl = process.env.FEISHU_WEBHOOK_URL;
 
-            if (feishuWebhookUrl) {
-              console.log('FEISHU_WEBHOOK_URL is set in JS environment.');
-            } else {
-              console.error('FEISHU_WEBHOOK_URL is not set in JS environment.');
-            }
-
             if (!feishuWebhookUrl) {
-              console.error('FEISHU_WEBHOOK_URL environment variable is not set');
-              return;
+              throw new Error('Missing Feishu nightly webhook');
             }
 
             const url = new URL(feishuWebhookUrl);
@@ -852,29 +855,28 @@ jobs:
               }
             };
 
-            await new Promise((resolve) => {
+            await new Promise((resolve, reject) => {
               const req = https.request(options, (res) => {
-                // Drain the response so the socket can close immediately instead
-                // of keeping the workflow alive until the server's keep-alive timeout.
-                res.resume();
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', chunk => { body += chunk; });
+                res.on('error', () => reject(new Error('Could not read Feishu acknowledgement')));
                 res.on('end', () => {
-                  console.log('Feishu notification sent:', res.statusCode);
-                  resolve();
+                  try {
+                    const receipt = JSON.parse(body);
+                    const code = receipt.code ?? receipt.StatusCode;
+                    if (res.statusCode !== 200 || code !== 0) {
+                      throw new Error('Feishu rejected the report');
+                    }
+                    console.log('Feishu accepted the final report (HTTP 200, code 0)');
+                    resolve();
+                  } catch {
+                    reject(new Error('Feishu did not acknowledge the final report'));
+                  }
                 });
-                res.on('error', (error) => {
-                  console.error('Error reading Feishu response:', error);
-                  resolve();
-                });
               });
-
-              req.setTimeout(10_000, () => {
-                req.destroy(new Error('Feishu notification timed out after 10 seconds'));
-              });
-              req.on('error', (error) => {
-                console.error('Error sending to Feishu:', error);
-                resolve();
-              });
-
+              req.setTimeout(10_000, () => req.destroy(new Error('Feishu notification timed out')));
+              req.on('error', () => reject(new Error('Feishu report request failed')));
               req.write(data);
               req.end();
             });

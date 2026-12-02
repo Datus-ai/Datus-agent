@@ -182,6 +182,12 @@ def validate_nodeids(repo_root: Path, flow_id: str, layer_name: str, layer: dict
     nodeids = normalize_str_list(
         layer.get("nodeids"), errors, f"{flow_id}.coverage.{layer_name}.nodeids", allow_empty=True
     )
+    if "required_e2e" in layer:
+        required = normalize_str_list(layer["required_e2e"], errors, f"{flow_id}.coverage.{layer_name}.required_e2e")
+        for nodeid in required:
+            if "::test_" not in nodeid or not nodeid.startswith(("tests/integration/", "tests/regression/")):
+                errors.append(f"{flow_id}: expected a concrete E2E test: {nodeid}")
+        nodeids = [*nodeids, *required]
     for nodeid in nodeids:
         if not class_or_function_exists(repo_root, nodeid):
             errors.append(f"{flow_id}.coverage.{layer_name}: nodeid target does not exist: {nodeid}")

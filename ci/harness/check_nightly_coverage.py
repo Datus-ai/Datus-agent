@@ -126,7 +126,7 @@ def classify_flow(group_id: str, flow: dict[str, Any], ran_set: set[str]) -> Flo
     coverage = flow.get("coverage") if isinstance(flow.get("coverage"), dict) else {}
     nightly = coverage.get("nightly") if isinstance(coverage.get("nightly"), dict) else {}
     status = str(nightly.get("status", "")) or "missing"
-    nodeids = [n for n in (nightly.get("nodeids") or []) if isinstance(n, str)]
+    nodeids = [n for n in (nightly.get("required_e2e") or nightly.get("nodeids") or []) if isinstance(n, str)]
 
     result = FlowResult(
         flow_id=str(flow.get("id", "")),

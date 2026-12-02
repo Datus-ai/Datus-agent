@@ -343,7 +343,9 @@ class DbConfig:
                 if v is not None and v != "" and k not in internal_fields:
                     extra_params[k] = _resolve_nested_value(v)
                 continue
-            if not v:
+            if k == "extra" and isinstance(v, dict):
+                params[k] = _resolve_nested_value(v)
+            elif not v:
                 params[k] = v
             else:
                 params[k] = resolve_env(str(v))

@@ -10,7 +10,7 @@
 | Capacity, image round-trip and native observability model contracts | Affected model / shared-runtime PRs | Real initialized adapters and SDK paths with external IO replaced. Includes nested JSON tool schemas and native model calls. |
 | Remaining affected unit tests | PR diff | Exact-file / longest-prefix unit owners retain explicit consumers, including harness-marked unit tests. Shared model adapters include observability and node consumers. |
 | `tests/integration/agent/test_core_live.py` | Scheduled Nightly; explicit branch evaluation | Real LLM answers independent business questions: total 350 and East-region total 150. Checks SQL tool results and answers through Chat, then runs GenSQL and independently executes its generated query. Credentials missing means failure. |
-| Existing node-specific real-model suites | Scheduled Nightly and affected branch evaluation | The live plan expands for nodes, models, configuration, prompts, skills, tools, storage, context, API and CLI changes. Semantic modeling, Superset and Airflow retain dedicated service setup. CI calls only DeepSeek. Qwen init/capacity and other provider health cases and the provisioned vision model are explicitly excluded in `nightly_manifest.py`; their coverage is not claimed. Local HTTP adapter checks and all provider unit tests remain enabled. |
+| Existing node-specific real-model suites | Scheduled Nightly and affected branch evaluation | The live plan expands for nodes, models, configuration, prompts, skills, tools, storage, context, API and CLI changes. Semantic modeling, Superset and Airflow retain dedicated service setup. All nightly live model calls use the configured DeepSeek model, including init and capacity. The runner prerequisites are listed below. |
 
 `tests/helpers/product_acceptance.py` owns a small independent business dataset:
 three orders total 350, East customers contribute 150 and West customers 200.
@@ -154,7 +154,7 @@ gh workflow run run-nightly.yml --ref main \
 
 The comparison selects product targets and required service groups. In this mode
 the derived group filter takes precedence over `nightly_group_filter`;
-selected tests cannot silently skip. Qwen-only init evaluation is excluded by the DeepSeek-only CI policy.
+selected tests cannot silently skip. Full Nightly runs DeepSeek init and capacity in a dedicated group.
 The base fetch restores shallow history before computing the merge-base diff.
 Each executed pytest group writes a report under a fresh
 `ci/product-execution.*` directory. The final verification checks every planned
@@ -165,6 +165,24 @@ Without a group filter or `product_test_base_ref`, Nightly runs its core accepta
 live SQL, PostgreSQL storage, SQL policy, semantic modeling and Superset suites
 alongside the broader adapter, provider, UI and product suites. Real LLMs are not required
 in merge-group runs.
+
+## Full nightly E2E requirements
+
+For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
+
+### Accounts and runner services
+
+Supply runtime credentials through the runner's protected nightly environment. Use CI-owned fixtures and tenants for these tests.
+
+| Surface | Required setup |
+| --- | --- |
+| Agent, dashboard, init and capacity | Set GitHub Actions secret `CI_DEEPSEEK_API_KEY` and repository variable `CI_DEEPSEEK_MODEL_NAME`. The configured model must support tool calls and long input. The runner also needs the existing embedding models and benchmark fixtures. Core SQL and CLI benchmark tests use isolated local data. |
+| Nightly report | The workflow sends its final result to Feishu using the organization secret `FEISHU_NOTIFY_CI_URL`. |
+| Manual IM conversations | With dedicated bot and user credentials, run `DATUS_RUN_LIVE_IM=1 pytest tests/integration/gateway/test_live_channels.py` for Slack and Feishu direct and group conversations. |
+| Managed BI, scheduler, storage and HANA | Existing sibling source checkouts and private policy-release token, Docker Compose and capacity for the databases, HANA Express, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
+| Image tool | Local filesystem and SQLite session storage. The nightly image test covers real image decoding and session resume. Visual inference and non-DeepSeek hosted search are outside nightly scope. |
+| Tracing | Langfuse public/secret keys with observation readback. GitHub secret `BRAINTRUST_API_KEY` with access to the CI project (`BRAINTRUST_PROJECT_NAME` repository variable, default `datus-nightly-ci`), and Docker for the pinned generic OTLP collector. A runner-owned collector may be selected with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and optional `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. |
+| Platform documentation | GitHub read token and network access to the documented GitHub and website fixtures. |
 
 ## PR routing and merge queue
 
@@ -271,8 +289,11 @@ there is no source-build fallback.
 The wheel is installed through the real managed-plugin CLI into an isolated HOME,
 not the global Agent environment. The existing contract checks SQL row filtering,
 Dosi metrics, denied and unrestricted contexts, HTTP Chat enforcement, and native
-payload equality with the downloaded wheel, without an external LLM. The fixture
-accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
+payload equality with the downloaded wheel. The nightly group also starts the checkout's
+HTTP server and calls DeepSeek using the GitHub secret `CI_DEEPSEEK_API_KEY` and
+the variable `CI_DEEPSEEK_MODEL_NAME`. The model must submit unfiltered SQL, receive
+only the scoped row, and report its freshly seeded amount in the final chat reply.
+The fixture accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
 Agent uses its normal test environment,
 and Dosi stays on its published dependency. Nightly performs no Policy/Dosi Rust
 builds; Policy's own build/release workflows own those checks.
@@ -339,8 +360,7 @@ uv run python ci/plan-product-tests.py --base-ref origin/main
 uv run pytest tests/integration/agent/test_core_live.py --no-showlocals
 ```
 
-Live core defaults to `deepseek/deepseek-v4-flash` with `DEEPSEEK_API_KEY`.
-`DATUS_PRODUCT_MODEL=provider/model` and `DATUS_PRODUCT_API_KEY` override it.
+Live core uses `CI_DEEPSEEK_MODEL_NAME`. The workflow exports the GitHub secret `CI_DEEPSEEK_API_KEY` as `DEEPSEEK_API_KEY` after loading runner settings.
 
 ## Cleanup retained coverage
 

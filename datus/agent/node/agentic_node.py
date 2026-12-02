@@ -2680,6 +2680,14 @@ class AgenticNode(Node):
                     except Exception as exc:  # noqa: BLE001 — degrade to the archive result
                         logger.error("Mid-turn major compact failed to summarize: %s", exc)
                         result["major_error"] = str(exc)
+                        # The final capacity exception can reach a caller. Keep raw provider
+                        # messages in the existing log and report only the structured cause.
+                        if isinstance(exc, ContextCapacityError):
+                            result["major_error_reason"] = exc.reason
+                        elif isinstance(exc, DatusException):
+                            result["major_error_reason"] = exc.code.name
+                        else:
+                            result["major_error_reason"] = type(exc).__name__
                     finally:
                         self._emit_compact_display_action(compact_action_id, "summary", result if major_ok else None)
 

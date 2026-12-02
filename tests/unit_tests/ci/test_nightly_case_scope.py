@@ -10,26 +10,24 @@ import pytest
 from ci import nightly_manifest
 from tests.unit_tests.ci.test_hive_nightly_runner import ROOT, _function
 
-INIT = "tests/integration/cli/test_init_live.py::test_qwen_scoped_init_supplements_existing_documents"
-SCALE = "tests/integration/cli/test_init_live.py::test_qwen_init_large_catalog_in_one_loop"
-CAPACITY = "tests/integration/models/test_qwen_capacity_live.py::test_qwen_long_input_and_automatic_compaction"
+INIT = "tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents"
+SCALE = "tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop"
+CAPACITY = "tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction"
 INCEPTOR = "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics"
 
 
 @pytest.mark.parametrize("scale,capacity", [(False, False), (True, False), (False, True), (True, True)])
-def test_non_deepseek_cases_stay_excluded_even_with_weekly_opt_ins(monkeypatch, scale, capacity):
+def test_dedicated_live_cases_remain_required_without_weekly_opt_ins(monkeypatch, scale, capacity):
     monkeypatch.setenv("DATUS_RUN_LIVE_INIT_SCALE", "1" if scale else "0")
     monkeypatch.setenv("DATUS_RUN_LIVE_CAPACITY", "1" if capacity else "0")
     # Unavailable credentials must not make core flows disappear from the plan.
     for name in ("DASHSCOPE_API_KEY", "QWEN_API_KEY", "DEEPSEEK_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     cases = {case["nodeid"]: case for case in nightly_manifest.nightly_case_scope()}
-    assert cases[INIT]["status"] == "not_applicable"
-    assert cases[INIT]["frequency"] == "nightly"
-    assert cases[SCALE]["status"] == "not_applicable"
-    assert cases[CAPACITY.split("::")[0]]["status"] == "not_applicable"
-    assert cases[INCEPTOR]["status"] == "not_applicable"
-    assert cases[INCEPTOR]["target"] == "apache-hive"
+    for nodeid in (INIT, SCALE, CAPACITY):
+        assert cases[nodeid]["status"] == "required"
+        assert cases[nodeid]["frequency"] == "nightly"
+    assert INCEPTOR not in cases
     assert all(case["reason"] for case in cases.values())
 
 
@@ -133,17 +131,57 @@ def test_provider_health_and_broad_groups_use_the_same_exclusions():
         command = next(line for line in script.splitlines() if line.startswith("run_") and f'"{group}"' in line)
         assert '"${NIGHTLY_FREQUENCY_DESELECTS[@]}"' in command
     assert "\nrun_self_hosted_vision_suite\n" not in script
-    assert 'manifest_record_suite "Self-hosted Vision Tests" blocking command skipped' in script
+    assert 'run_logged "Provider Health Tests"' in script
 
 
-def test_only_deepseek_claims_live_provider_coverage():
+def test_only_deepseek_has_blocking_live_generation():
     import yaml
 
     providers = yaml.safe_load((ROOT / "ci/provider-coverage.yml").read_text())["providers"]
-    live = {key for key, value in providers.items() if value["live_provider_health"].get("nodeids")}
-    assert live == {"deepseek"}
-    assert providers["qwen"]["live_provider_health"] == {"mode": "not-tested", "nodeids": []}
-    assert all(
-        value["deterministic"].get("nodeids") or value["deterministic"].get("inherits_from")
-        for value in providers.values()
+    catalog = yaml.safe_load((ROOT / "datus/conf/providers.yml").read_text())["providers"]
+    assert set(providers) == set(catalog)
+    for name, config in providers.items():
+        live = config["live_provider_health"]
+        if name == "deepseek":
+            assert live["mode"] == "blocking"
+            assert (
+                "tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge"
+                in live["nodeids"]
+            )
+        else:
+            assert live == {"mode": "not-tested", "nodeids": []}
+        coverage = config["deterministic"]
+        parent = coverage.get("inherits_from")
+        inherited = providers[parent]["deterministic"]["nodeids"] if parent else []
+        cases = [*inherited, *coverage.get("nodeids", [])]
+        assert len(cases) >= 1, name
+        assert all((ROOT / case.split("::")[0]).is_file() for case in cases), cases
+
+
+def test_nightly_credential_sources_and_runner_model_pinning(tmp_path, monkeypatch):
+    import yaml
+
+    from ci.configure_nightly_model import pin_model
+    from datus.configuration.agent_config import load_model_config
+
+    workflow = (ROOT / ".github/workflows/run-nightly.yml").read_text()
+    assert "DEEPSEEK_API_KEY: ${{ secrets.CI_DEEPSEEK_API_KEY }}" in workflow
+    assert "CI_DEEPSEEK_MODEL_NAME: ${{ vars.CI_DEEPSEEK_MODEL_NAME }}" in workflow
+    assert workflow.index("- name: Load environment variables") < workflow.index("ci/configure_nightly_model.py")
+    path = tmp_path / "agent.yml"
+    path.write_text(
+        "agent:\n  target: other\n  target_provider: other\n  target_model: old\n"
+        "  nodes: {generate: {model: other}}\n  agentic_nodes: {chat: {model: other}}\n"
+        "  services: {example: {setting: keep}}\n"
     )
+    pin_model(path)
+    agent = yaml.safe_load(path.read_text())["agent"]
+    assert agent["target"] == "deepseek" and not {"target_provider", "target_model"}.intersection(agent)
+    assert agent["nodes"]["generate"]["model"] == agent["agentic_nodes"]["chat"]["model"] == "deepseek"
+    assert agent["services"] == {"example": {"setting": "keep"}}
+    tracked = yaml.safe_load((ROOT / "tests/conf/agent.yml").read_text())["agent"]
+    monkeypatch.setenv("CI_DEEPSEEK_MODEL_NAME", "nightly-selected")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    for config in (agent["models"]["deepseek"], tracked["models"]["deepseek"], tracked["models"]["deepseek-r1"]):
+        model = load_model_config(config)
+        assert (model.type, model.model, model.api_key) == ("deepseek", "nightly-selected", "test-key")

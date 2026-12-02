@@ -93,7 +93,13 @@ async def _ask(node, question: str) -> tuple[str, list]:
     final_output = actions[-1].output or {}
     answer = final_output.get("response") or final_output.get("markdown_report") or ""
     assert answer, f"No final answer in {final_output}"
-    return answer.replace("*", "").replace("`", ""), actions
+    return _normalize_answer(answer), actions
+
+
+def _normalize_answer(answer: str) -> str:
+    answer = answer.replace("*", "").replace("`", "")
+    # Unwrap emphasis around whole table cells while preserving identifiers and counts.
+    return re.sub(r"(?<=\|)([ \t]*)(__?)([^|_\n]+?)\2([ \t]*)(?=\|)", r"\1\3\4", answer)
 
 
 def test_startup_loads_the_concept_catalog(ontology_agent_config):
@@ -132,10 +138,11 @@ QUESTIONS = [
     ),
     pytest.param(
         "Looking only at flights scheduled to depart on 2026-08-14 and 2026-08-15, "
-        "how many delayed flights does each destination airport have?",
-        [r"LAX[^\d\n]*1\b", r"SFO[^\d\n]*1\b", r"JFK[^\d\n]*1\b"],
+        "how many delayed flights does each destination airport have? "
+        "Use a two-column Markdown table with the IATA code and count.",
+        [rf"(?m)^\s*\|\s*{code}\s*\|\s*1\s*\|\s*$" for code in ("LAX", "SFO", "JFK")],
         # SEA's only delayed flight departs outside the window.
-        [r"SEA[^\d\n]*[1-9]\b"],
+        [r"(?m)^\s*\|\s*SEA\s*\|\s*[1-9]\d*\s*\|\s*$"],
         id="delayed_flights_by_destination_in_window",
     ),
     pytest.param(

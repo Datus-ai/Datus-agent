@@ -9,6 +9,7 @@ High-level coordinator that combines SkillRegistry with PermissionManager
 to provide a unified interface for skill operations.
 """
 
+import filecmp
 import fnmatch
 import logging
 from pathlib import Path
@@ -18,7 +19,13 @@ from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.skill_tools.skill_config import SkillConfig, SkillMetadata
-from datus.tools.skill_tools.skill_registry import SkillRegistry
+from datus.tools.skill_tools.skill_registry import (
+    MARKETPLACE_RECEIPT,
+    MARKETPLACE_TRANSACTION_PREFIX,
+    SkillRegistry,
+    marketplace_transaction,
+    marketplace_write_lock,
+)
 
 if TYPE_CHECKING:
     from datus.configuration.agent_config import AgentConfig
@@ -448,17 +455,40 @@ class SkillManager:
             Tuple of (success, message)
         """
         try:
-            from pathlib import Path
-
+            if not name or Path(name).name != name or name in {".", ".."} or "\\" in name:
+                raise ValueError("Expected a single skill name")
+            if name.startswith(MARKETPLACE_TRANSACTION_PREFIX):
+                raise ValueError("Skill name conflicts with the marketplace transaction directory prefix")
             client = self._get_marketplace_client()
-            install_dir = Path(self.config.install_dir).expanduser()
+            install_dir = Path(self.config.install_dir).expanduser().resolve()
             install_dir.mkdir(parents=True, exist_ok=True)
-
-            # Download and extract
-            dest = client.download_bundle(name, version, install_dir)
-
-            # Register in local registry
-            self.registry.install_skill(name, dest)
+            dest = install_dir / name
+            with marketplace_transaction(install_dir) as temp_dir:
+                staging = Path(temp_dir)
+                downloaded = client.download_bundle(name, version, staging / "incoming")
+                with marketplace_write_lock(install_dir):
+                    previous = staging / "previous"
+                    if dest.is_symlink():
+                        raise ValueError(f"Refusing to replace linked skill directory: {dest}")
+                    if dest.exists():
+                        if not (dest / MARKETPLACE_RECEIPT).is_file():
+                            # Older installs have no receipt and share a directory with hand-authored skills.
+                            # An explicit reinstall of identical bundle contents can safely adopt one.
+                            if not _same_skill_files(dest, downloaded):
+                                raise ValueError(
+                                    f"{dest} contains untracked files; reinstall its matching version or move it aside"
+                                )
+                        dest.rename(previous)
+                    try:
+                        downloaded.rename(dest)
+                        if self.registry.install_skill(name, dest) is None:
+                            raise ValueError("Downloaded SKILL.md is missing, invalid, or has a different name")
+                    except BaseException:
+                        if dest.exists():
+                            dest.rename(staging / "failed")
+                        if previous.exists():
+                            previous.rename(dest)
+                        raise
 
             return True, f"Installed {name}@{version} to {dest}"
         except Exception as e:
@@ -518,3 +548,18 @@ class SkillManager:
         except Exception as e:
             logger.error(f"Failed to sync promoted skills: {e}")
         return synced
+
+
+def _same_skill_files(existing: Path, downloaded: Path) -> bool:
+    """Recognize an unchanged pre-receipt install without taking ownership of unrelated local files."""
+    existing_files = {path.relative_to(existing) for path in existing.rglob("*")}
+    downloaded_files = {path.relative_to(downloaded) for path in downloaded.rglob("*")}
+    if existing_files != downloaded_files:
+        return False
+    for relative in existing_files:
+        old, new = existing / relative, downloaded / relative
+        if old.is_symlink() or old.is_dir() != new.is_dir():
+            return False
+        if not old.is_dir() and (not old.is_file() or not filecmp.cmp(old, new, shallow=False)):
+            return False
+    return True

@@ -1097,3 +1097,18 @@ def test_file_estimation_preserves_tool_schemas_and_business_data():
     business = {"type": "input_file", "file_data": "A" * 10000}
     payload = {"messages": [{"role": "tool", "content": business}], "tools": [{"parameters": business}]}
     assert capacity.count(payload) > 20000
+
+
+def test_live_capacity_fixture_fits_serialized_chat_budget():
+    from tests.integration.models.test_deepseek_capacity_live import near_limit_messages
+
+    capacity = RequestCapacity("deepseek/deepseek-v4-flash", 32768, 8192, tokenizer_ref="tiktoken:cl100k_base")
+    records = [f'Catalog record "{number}": tenant archive ledger event.' for number in range(4000)]
+    messages, tokens = near_limit_messages(
+        capacity, records, "Maintain project notes.", "Return the marker.", "A73", 8192
+    )
+    assert messages[-1]["content"].endswith("Approved project marker: A73.\nReturn the marker.")
+    assert 0.9 * capacity.input_limit(8192) <= tokens <= 0.95 * capacity.input_limit(8192)
+    assert capacity.check({"messages": messages, "temperature": 0, "max_tokens": 8192}, 8192) < capacity.input_limit(
+        8192
+    )

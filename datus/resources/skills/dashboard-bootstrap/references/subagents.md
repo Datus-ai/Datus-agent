@@ -16,7 +16,7 @@ Run this optional step only after all reference-SQL and semantic-modeling tasks 
    - `sqls`: exact canonical subject references, each formed from the synchronized reference SQL's `subject_tree` plus its `name`.
 5. Derive and validate the subject references rather than treating task outputs as ready-to-store identifiers:
    - include only metrics selected for this dashboard or explicitly confirmed in its scope, plus their required dependencies; do not enumerate every metric in a shared domain model;
-   - for each included authored or reused metric, verify its actual post-sync subject path and name through maintained discovery/subject-tree evidence, using returned model files when applicable; write `<metric.subject_path>.<metric.name>`;
+   - for each included authored or reused metric, verify its actual post-sync subject path and name through maintained discovery/subject-tree evidence, using returned model files when applicable; use `context_search_tools.search_metrics` on the active datasource and write `<metric.subject_path>.<metric.name>` from the matching stored row. If it has no matching row, return to semantic modeling for synchronization before creating either node;
    - a verified `skipped/no_semantic_change` result can supply existing metrics even when `semantic_models=[]`. Keep the verified chart coverage and resolve those exact maintained metric references; an empty authored-file list does not mean an empty metric scope;
    - for each successful `gen_sql_summary` result, read its returned `sql_summary_file` and write `<subject_tree>.<name>`;
    - apply Datus reference-path quoting to every segment and confirm each exact leaf resolves in the matching post-sync subject tree;

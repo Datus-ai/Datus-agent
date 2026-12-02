@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import argparse
+import copy
 import csv
 import os
 import time
@@ -10,10 +11,12 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from io import StringIO
 from typing import Any, AsyncGenerator, Dict, List
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from datus.agent.agent import Agent
 from datus.api.auth import load_auth_provider
@@ -96,7 +99,7 @@ class DatusAPIService:
     def _generate_task_id(self, client_id: str) -> str:
         """Generate task ID using client_id and timestamp."""
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        return f"{client_id}_{timestamp}"
+        return f"{client_id}_{timestamp}_{uuid4().hex}"
 
     def get_agent(self, datasource: str) -> Agent:
         """Get or create an agent for the specified datasource."""
@@ -104,9 +107,10 @@ class DatusAPIService:
             if not self.agent_config:
                 raise HTTPException(status_code=500, detail="Agent configuration not available")
 
-            self.agent_config.current_datasource = datasource
-            # Create agent instance
-            self.agents[datasource] = Agent(self.args, self.agent_config)
+            # Cached agents can run concurrently. Each owns its datasource selection.
+            config = copy.copy(self.agent_config)
+            config.current_datasource = datasource
+            self.agents[datasource] = Agent(self.args, config)
             logger.info(f"Created new agent for datasource: {datasource}")
 
         return self.agents[datasource]
@@ -168,9 +172,10 @@ class DatusAPIService:
             # Create SQL task
             sql_task = self._create_sql_task(request, task_id, agent)
 
-            # Execute workflow synchronously using isolated runner
+            # Synchronous agentic nodes drive their own event loop. Keep the
+            # runner in a worker and task-store operations on the request loop.
             runner = agent.create_workflow_runner()
-            result = runner.run(sql_task)
+            result = await run_in_threadpool(runner.run, sql_task)
             workflow = runner.workflow
             execution_time = time.time() - start_time
 
@@ -345,7 +350,8 @@ async def generate_sse_stream(req: RunWorkflowRequest, current_client: str):
         # Execute workflow with streaming
         sql_query = None
 
-        async for action in service.run_workflow_stream(req, current_client):
+        stream_request = req.model_copy(update={"task_id": task_id})
+        async for action in service.run_workflow_stream(stream_request, current_client):
             # Map different action types to SSE events
             if action.action_type == "sql_generation" and action.status == "success":
                 if action.output and "sql_query" in action.output:
