@@ -84,9 +84,11 @@ Resolution order: `.datus/config.yml` → `agent.target` in `agent.yml`.
 - **New Node**: file in `datus/agent/node/`, inherit `Node` or `AgenticNode`, register type in `datus/configuration/node_type.py`, add factory mapping in `Node.new_instance()` (`node.py`)
 - **New LLM provider (existing interface)**: add entry to `conf/providers.yml` and `datus/conf/providers.yml`; optionally add `model_specs`. No Python needed
 - **New LLM model (new SDK/auth)**: file in `datus/models/`, inherit `LLMBaseModel` (`base.py`), register in `MODEL_TYPE_MAP`, add to `PROVIDER_MODELS` in `tests/regression/test_regression_llm.py`
-- **New MCP tool** — define a class in `datus/tools/func_tool/` with `@mcp_tool_class` and mark exposed methods with `@mcp_tool`.
+- **New MCP tool** — define a class in `datus/tools/func_tool/` with `@mcp_tool_class(name=..., availability_property=...)`.
+  - Decorate each exposed method with `@mcp_tool()` and `@tool_contract(access=..., direct_call=...)`. Set the tool category through the class's `permission_category` or the contract's `category` argument.
   - Define or inherit both factory class methods, `create_dynamic(cls, agent_config, sub_agent_name=None)` and `create_static(cls, agent_config, sub_agent_name=None, database_name=None)`.
   - Explicitly import the class in `datus/mcp_server.py` to trigger registration. For dynamic mode, add `ToolContext` properties for the tool instance and its availability, matching the decorator's `name` and `availability_property`.
+  - Regenerate the native tool catalog with `uv run python datus/tools/registry/catalog_builder.py`.
   - See [`DateParsingTools`](datus/tools/func_tool/date_parsing_tools.py) for an example.
 
 ### Permission Configuration Mutability
