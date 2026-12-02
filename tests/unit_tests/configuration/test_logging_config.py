@@ -253,6 +253,7 @@ def test_web_logging_uses_configured_home(tmp_path, monkeypatch):
     config = tmp_path / "agent.yml"
     config.write_text(f"agent:\n  home: {home}\n  logging:\n    level: INFO\n")
     monkeypatch.delenv("DATUS_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
     # Keep the real path-manager and logging setup while avoiding an HTTP server.
     token = path_manager.set_current_path_manager(str(tmp_path / "old-home"))
     monkeypatch.setattr("datus.cli.web.chatbot.create_web_app", lambda args: object())

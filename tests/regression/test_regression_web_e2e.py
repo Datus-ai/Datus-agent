@@ -16,6 +16,7 @@ Prerequisites:
 
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -79,7 +80,12 @@ def web_artifacts(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def web_server(web_artifacts):
+def web_token():
+    return secrets.token_urlsafe(32)
+
+
+@pytest.fixture(scope="module")
+def web_server(web_artifacts, web_token):
     """Start the FastAPI web chatbot server, wait for ready, yield URL, then terminate."""
     chatbot_dist = local_chatbot_dist()
     log_path = web_artifacts / "server.log"
@@ -108,6 +114,7 @@ def web_server(web_artifacts):
                     "--datasource",
                     "ssb_sqlite",
                 ],
+                env={**os.environ, "DATUS_API_TOKEN": web_token},
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )
@@ -120,8 +127,8 @@ def web_server(web_artifacts):
                     )
                     break
                 try:
-                    resp = requests.get(f"{web_url}/health", timeout=2)
-                    if resp.status_code == 200:
+                    resp = requests.head(f"{web_url}/api/v1/auth", headers={"X-Datus-API-Token": web_token}, timeout=2)
+                    if resp.status_code == 204:
                         yield web_url
                         return
                 except (requests.ConnectionError, requests.Timeout):
@@ -141,7 +148,7 @@ def web_server(web_artifacts):
 
 
 @pytest.fixture
-def web_page(page, web_server, web_artifacts, request):
+def web_page(page, web_server, web_token, web_artifacts, request):
     """Persist network, console, screenshot and trace evidence, including on reruns."""
     events = []
     # Browser smoke tests must render using local assets, without external services.
@@ -158,6 +165,11 @@ def web_page(page, web_server, web_artifacts, request):
     stem = request.node.name
     page.context.tracing.start(screenshots=True, snapshots=True, sources=True)
     try:
+        page.goto(web_server, wait_until="domcontentloaded")
+        page.get_by_label("Datus API token").fill(web_token)
+        with page.expect_response(lambda response: response.url == f"{web_server}/api/v1/config/datasources") as roster:
+            page.get_by_role("button", name="Open chatbot").click()
+        assert roster.value.status == 200
         yield page
     finally:
         try:
@@ -172,17 +184,15 @@ def web_page(page, web_server, web_artifacts, request):
 class TestWebE2E:
     """Playwright end-to-end tests for the web chatbot UI."""
 
-    def test_page_loads(self, web_page, web_server):
+    def test_page_loads(self, web_page):
         """R13-E01: Page loads successfully with chatbot root."""
         page = web_page
-        page.goto(web_server, wait_until="domcontentloaded")
         expect(page.locator("#chatbot-root")).to_be_visible()
         expect(page.locator("#chatbot-root > *").first).to_be_visible(timeout=10_000)
 
-    def test_chat_input_exists(self, web_page, web_server):
+    def test_chat_input_exists(self, web_page):
         """R13-E03: Chat input is visible and interactable."""
         page = web_page
-        page.goto(web_server, wait_until="domcontentloaded")
         # The chatbot component should render an input area
         chat_input = page.locator("#chatbot-root textarea, #chatbot-root input[type='text']")
         expect(chat_input.first).to_be_visible(timeout=10_000)

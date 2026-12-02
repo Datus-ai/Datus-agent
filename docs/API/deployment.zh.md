@@ -15,10 +15,11 @@ uv sync
 ### 前台启动（默认）
 
 ```bash
-datus-api --host 0.0.0.0 --port 8000
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+datus-api --port 8000
 
 # 或通过 uv 运行
-uv run datus-api --host 0.0.0.0 --port 8000
+uv run datus-api --port 8000
 ```
 
 ### 后台守护进程模式
@@ -76,9 +77,15 @@ datus-api --daemon --pid-file /var/run/datus-api.pid --daemon-log-file /var/log/
 | `DATUS_DATASOURCE`     | `--datasource`   | 默认 `default` |
 | `DATUS_OUTPUT_DIR`    | `--output-dir`  | 默认 `./output` |
 | `DATUS_LOG_LEVEL`     | `--log-level`   | 默认 `INFO` |
-| `DATUS_CORS_ORIGINS`  | —               | 逗号分隔来源,默认 `*` |
+| `DATUS_API_TOKEN` | — | 必填，服务端与授权客户端共享的管理令牌 |
+| `DATUS_ALLOWED_HOSTS` | — | 允许的额外主机名，以逗号分隔。默认允许 `localhost`、`127.0.0.1`、`[::1]` |
+| `DATUS_CORS_ORIGINS` | — | 允许跨域访问的完整来源，以逗号分隔。默认只允许同源 |
 
-`DATUS_CORS_ORIGINS` 非 `*` 时,CORS 中间件会启用 `allow_credentials=true`。
+启动服务前设置令牌。调用方通过 `X-Datus-API-Token` 请求头发送该令牌，持有者可以读取配置和管理工具。
+`datus --web` 使用相同的环境变量，在打开的页面输入令牌即可。页面刷新后需要重新输入。
+使用反向代理时，将客户端请求的主机名加入 `DATUS_ALLOWED_HOSTS`，通过 HTTPS 传输令牌。
+独立前端还需配置完整来源，例如 `DATUS_CORS_ORIGINS=https://studio.example.com`。
+直接通过 `file://` 打开的导出仪表盘无法调用实时查询；实时查询客户端需要受信任的 HTTP(S) 来源和 API 令牌。
 
 ## 配置文件解析优先级
 
@@ -111,11 +118,13 @@ datus-api --port 8000 &
 curl http://127.0.0.1:8000/health
 
 # 3. 列出 catalog(以用户 alice 身份)
-curl -H 'X-Datus-User-Id: alice' \
+curl -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
+  -H 'X-Datus-User-Id: alice' \
   'http://127.0.0.1:8000/api/v1/catalog/list'
 
 # 4. 流式 chat
 curl -N -X POST http://127.0.0.1:8000/api/v1/chat/stream \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'X-Datus-User-Id: alice' \
   -d '{"message": "上周新增用户数是多少?"}'

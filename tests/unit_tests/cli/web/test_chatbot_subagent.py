@@ -30,9 +30,11 @@ class TestSubagentCLIParam:
         args = parser.parser.parse_args(["--chatbot-dist", "/some/path"])
         assert args.chatbot_dist == "/some/path"
 
-    def test_run_web_interface_creates_app(self):
+    def test_run_web_interface_creates_app(self, monkeypatch):
         """run_web_interface should create a FastAPI app and start uvicorn.Server."""
         from datus.cli.web.chatbot import run_web_interface
+
+        monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
 
         args = Namespace(
             config="conf/agent.yml",
