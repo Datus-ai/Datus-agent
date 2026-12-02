@@ -17,6 +17,7 @@ import inspect
 import json
 import os
 import uuid
+from collections.abc import Sequence
 from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -922,21 +923,16 @@ class AgenticNode(Node):
         if namespace_hint:
             line += f" {namespace_hint}"
 
-        # A tool call can target a second datasource while the cached system prompt
-        # still contains the primary connector's skill. Name the installed dialect
-        # skill in the live reminder so the model can load the matching rules.
         skill_manager = getattr(self, "skill_manager", None)
         if (
             dialect
             and skill_manager
             and any(getattr(tool, "name", None) == "load_skill" for tool in (getattr(self, "tools", None) or ()))
         ):
-            from datus.tools.db_tools import connector_registry
+            from datus.tools.func_tool.database import canonical_skill_dialect
 
-            dialect_name = str(getattr(dialect, "value", dialect)).lower()
-            metadata = connector_registry.get_metadata(dialect_name)
-            skill_name = f"db-{metadata.db_type if metadata else dialect_name}-sql"
-            if skill_name not in self._get_database_skill_candidates():
+            skill_name = f"db-{canonical_skill_dialect(dialect)}-sql"
+            if skill_name not in getattr(self, "_host_injected_skills", ()):
                 available_skills = skill_manager.get_available_skills(
                     self.get_node_name(), self._available_skill_patterns(), node_class=self.get_node_class_name()
                 )
@@ -3126,22 +3122,25 @@ class AgenticNode(Node):
         return [pattern.strip() for pattern in patterns.split(",") if pattern.strip()]
 
     def _get_database_skill_candidates(self) -> List[str]:
-        """Return the optional dialect skill for the DB tool's bound connector."""
+        """Return dialect skills in the bound DB tool's routing order."""
+        from datus.tools.func_tool.database import canonical_skill_dialect
+
         db_func_tool = getattr(self, "db_func_tool", None)
         if db_func_tool is None:
             return []
+        dialects = getattr(db_func_tool, "accessible_db_types", None)
+        if (
+            isinstance(dialects, Sequence)
+            and not isinstance(dialects, str)
+            and all(isinstance(d, str) for d in dialects)
+        ):
+            return [f"db-{d}-sql" for d in dialects]
         try:
-            connector = db_func_tool.connector
-            if connector is None:
-                return []
-            db_type = connector.get_type()
+            dialect = canonical_skill_dialect(db_func_tool.connector.get_type())
         except Exception as exc:
             logger.debug("Failed to read bound database type for skill candidates: %s", exc)
             return []
-
-        db_type = getattr(db_type, "value", db_type)
-        normalized = str(db_type or "").strip().lower().replace("_", "-")
-        return [f"db-{normalized}-sql"] if normalized else []
+        return [f"db-{dialect}-sql"] if dialect else []
 
     def _render_required_skill_content(self, skill_name: str, content: str) -> str:
         """Render node-specific runtime values into a required skill."""
@@ -3159,13 +3158,15 @@ class AgenticNode(Node):
         the host injects them at prompt-build time instead of advertising them
         in ``<available_skills>`` and hoping the LLM calls ``load_skill``.
         Permission checks are skipped — the node itself mandates these skills —
-        but ``allowed_agents`` scoping still applies.
+        but ``allowed_agents`` scoping still applies. Secondary dialect skills
+        follow the node selection and require permission to load automatically.
 
         Raises:
             DatusException: When a required skill cannot be loaded. A missing
                 authoring spec would silently degrade every generation, so this
                 fails fast instead.
         """
+        self._host_injected_skills: set[str] = set()
         required_skills = self._get_required_skills()
         if getattr(self, "_init_context", None) is not None:
             required_skills = list(dict.fromkeys([*required_skills, "init"]))
@@ -3189,18 +3190,29 @@ class AgenticNode(Node):
         # Database skills follow a convention but remain adapter-optional. Only
         # inject candidates actually contributed by an installed adapter; class-
         # declared required skills retain their fail-fast contract.
-        database_skills = [name for name in database_candidates if self.skill_manager.get_skill(name) is not None]
+        # When the bound adapter is unidentified, every known dialect is secondary.
+        required_skill_names = set(required_skills)
+        primary_count = 0 if database_candidates and getattr(self.db_func_tool, "bound_db_type", None) == "" else 1
+        primary = database_candidates[:primary_count]
+        database_skills = [name for name in primary if self.skill_manager.get_skill(name) is not None]
+        optional_secondary = [name for name in database_candidates[primary_count:] if name not in required_skill_names]
+        optional_secondary_names = set(optional_secondary)
+        if optional_secondary:
+            available = self.skill_manager.get_available_skills(
+                self.get_node_name(), self._available_skill_patterns(), node_class=self.get_node_class_name()
+            )
+            available_names = {skill.name for skill in available}
+            database_skills.extend(name for name in optional_secondary if name in available_names)
         skills_to_inject = list(dict.fromkeys([*required_skills, *database_skills]))
         if not skills_to_inject:
             return ""
 
-        required_skill_names = set(required_skills)
         sections = []
         for skill_name in skills_to_inject:
             success, message, content = self.skill_manager.load_skill(
                 skill_name,
                 self._required_skill_agent(skill_name),
-                check_permission=False,
+                check_permission=skill_name in optional_secondary_names,
                 node_class=self.get_node_class_name(),
             )
             if not success or not content:
@@ -3221,6 +3233,7 @@ class AgenticNode(Node):
             content = self._render_required_skill_content(skill_name, content)
             content = self.skill_manager.format_skill_content(skill_name, content)
             sections.append(f"<required_skill name={xml_quoteattr(skill_name)}>\n{content}\n</required_skill>")
+            self._host_injected_skills.add(skill_name)
             logger.debug("Resolved skill '%s' for '%s'", skill_name, self.get_node_name())
 
         return "\n\n".join(sections)
