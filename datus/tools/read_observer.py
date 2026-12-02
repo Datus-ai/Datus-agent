@@ -22,7 +22,7 @@ class ReadObservation:
     phase: Literal["before_sql", "after_sql", "metric_compile"]
     agent_config: Any
     policy_context: dict[str, Any]
-    datasource: str
+    datasource: str | None
     sql: str | None = None
     applied_policy_ids: tuple[str, ...] = ()
     runtime_names: tuple[str, ...] = ()

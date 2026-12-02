@@ -236,7 +236,8 @@ class DBFuncTool(BulkQueryTools):
                                   or None to auto-create a DBManager from agent_config.
             agent_config: Agent configuration (required when connector_or_manager is None or DBManager)
             default_datasource: Datasource key (top-level ``services.datasources`` entry). Overrides
-                                ``agent_config.current_datasource`` for connector routing.
+                                ``agent_config.current_datasource`` for connector routing. With a single
+                                connector, pass its configured key to identify it to SQL policies.
             default_database: Physical database name. Metadata only (the connector targets the database
                               configured for its datasource); defaults to the datasource config's ``database``.
             sub_agent_name: Optional sub-agent name for scoped context
@@ -266,6 +267,7 @@ class DBFuncTool(BulkQueryTools):
         """
         # A grouped scope declares its own default independently of the
         # project's current connection. Keep the live policy config unchanged.
+        connector_datasource = default_datasource
         storage_config = agent_config
         if agent_config is not None and sub_agent_name:
             self.agent_config = agent_config
@@ -318,7 +320,12 @@ class DBFuncTool(BulkQueryTools):
             self._primary_connector = self._resolve_connector(self._default_datasource, self._default_database)
             self._is_multi_connector = True
         else:
-            self._init_single_db_connector(connector_or_manager)
+            services = getattr(agent_config, "services", None)
+            source = default_datasource or getattr(services, "default_datasource", None)
+            self._init_single_db_connector(connector_or_manager, source if isinstance(source, str) else "")
+            # Project and scope defaults cannot identify a connector supplied by the caller.
+            if connector_datasource and connector_datasource.strip():
+                self._track_connector(connector_or_manager, connector_datasource)
 
         self._compressor: Optional[DataCompressor] = None
         self._compressor_config = agent_config
@@ -375,7 +382,9 @@ class DBFuncTool(BulkQueryTools):
     def policy_context(self) -> Dict[str, Any]:
         """Request-scoped policy inputs, read fresh from the config."""
         policy_context = getattr(self.agent_config, "policy_context", None)
-        return dict(policy_context) if isinstance(policy_context, dict) else {}
+        if policy_context is not None and not isinstance(policy_context, dict):
+            raise DatusException(ErrorCode.TOOL_INVALID_INPUT, message="policy_context must be a JSON object")
+        return dict(policy_context or {})
 
     @property
     def read_only(self) -> bool:
@@ -604,10 +613,10 @@ class DBFuncTool(BulkQueryTools):
         for lease in leases:
             lease.release()
 
-    def _init_single_db_connector(self, connector: BaseSqlConnector):
+    def _init_single_db_connector(self, connector: BaseSqlConnector, datasource: str):
         # Legacy single connector mode
         self._db_manager = None
-        self._default_datasource = ""
+        self._default_datasource = datasource
         self._default_database = ""
         # Empty rather than absent: the attribute is read unconditionally when
         # deciding which tools to mount, so leaving it unset makes this mode
@@ -3040,14 +3049,16 @@ class DBFuncTool(BulkQueryTools):
                     status and a one-line explanation.
         """
         try:
-            # QualityChecker uses raw DuckDB queries, not the bound SQL read
-            # surface. Refuse contexts requiring row filters or column masks.
+            # QualityChecker runs raw DuckDB queries, so it cannot apply read policies.
             from datus.tools.policy_runtime import PolicyRuntime
 
-            if PolicyRuntime(self.agent_config).requires_bound_read(self.policy_context):
+            confirmed_datasource = self._resolve_policy_datasource(datasource)
+            if PolicyRuntime(self.agent_config).protects_raw_reads(
+                self.policy_context, datasource=confirmed_datasource
+            ):
                 return FuncToolResult(
                     success=0,
-                    error="Quality checks are unavailable when a bound SQL read policy is required.",
+                    error="Quality checks require a datasource that can be read without SQL read policies.",
                 )
             config: Dict[str, Any] = {}
             if config_path:
@@ -3076,7 +3087,7 @@ class DBFuncTool(BulkQueryTools):
                     # caller would see an opaque "Quality check failed" instead of the real cause.
                     offending.append(f"{name}: 'sql' must be a non-empty string")
                     continue
-                guard_error = self._reject_unsafe_uploads_sql(sql, datasource)
+                guard_error = self._reject_unsafe_uploads_sql(sql, confirmed_datasource)
                 if guard_error is not None:
                     offending.append(f"{name}: {guard_error.error}")
                     continue
@@ -3103,7 +3114,7 @@ class DBFuncTool(BulkQueryTools):
                 checks = QualityChecker(connection, config, meta).run()
 
             result: Dict[str, Any] = {
-                "datasource": self._resolve_effective_datasource(datasource),
+                "datasource": confirmed_datasource or "default",
                 "summary": {k: v for k, v in summarize(checks).items() if k not in ("failures", "warnings")},
                 "checks": checks,
             }
@@ -3209,7 +3220,6 @@ class DBFuncTool(BulkQueryTools):
             looks_like_sql_file_ref,
             parse_sql_statement_kind,
             parse_sql_type,
-            write_statement_reads_data,
         )
 
         try:
@@ -3276,36 +3286,6 @@ class DBFuncTool(BulkQueryTools):
             )
             if refusal:
                 return refusal
-
-            # A write can carry a read. `CREATE TABLE mine AS SELECT * FROM
-            # orders` is approved as a write, runs on the raw connector, and
-            # lands every row the policy just withheld in a table no policy
-            # covers — the person who may only SELECT two stores now owns all
-            # four. The plugin cannot see it: it hooks reads, and this is a
-            # write. With request or configured read protection, a write
-            # that embeds a query is refused before it is dispatched.
-            #
-            # The permission prompt is not this check. It asks whether the
-            # *user* consents to a write; consenting to a write they are
-            # allowed to make is not consent to read rows they are not.
-            #
-            # Ordered after the read-only gate above: a hardened deployment
-            # refuses every write outright, so it never needs to reason about
-            # what the write reads.
-            from datus.tools.policy_runtime import PolicyRuntime
-
-            if write_statement_reads_data(sql, connector.dialect) and (
-                self.policy_context or PolicyRuntime(self.agent_config).requires_bound_read(self.policy_context)
-            ):
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        "This project has row-level policies or column masking, so a write statement that "
-                        "reads from a query is not allowed — it would copy filtered rows "
-                        "into a table no policy covers. Create views and derived tables "
-                        "on the database side instead."
-                    ),
-                )
 
             if sql_type in (SQLType.INSERT, SQLType.UPDATE, SQLType.DELETE):
                 return self.execute_write(
@@ -3452,9 +3432,9 @@ class DBFuncTool(BulkQueryTools):
         validation_error, _ = self._validate_read_sql(sql, connector)
         if validation_error:
             return ExecuteSQLResult(success=False, error=validation_error.error, sql_query=sql)
-        effective_datasource = self._resolve_effective_datasource(datasource)
-        effective_policy_context = self.policy_context if policy_context is None else policy_context
         try:
+            effective_datasource = self._resolve_policy_datasource(datasource, connector=connector)
+            effective_policy_context = self.policy_context if policy_context is None else policy_context
             from datus.tools.policy_runtime import PolicyRuntime
             from datus.tools.read_observer import ReadObservation, notify_read
 
@@ -3688,12 +3668,41 @@ class DBFuncTool(BulkQueryTools):
         )
         return FuncToolResult(success=0, error=build_oversize_message(estimated, MAX_ESTIMATED_ROWS))
 
+    def _resolve_policy_datasource(
+        self, datasource: Optional[str], *, connector: Optional[BaseSqlConnector] = None
+    ) -> Optional[str]:
+        """Return the configured identity selected by connector routing."""
+        if self._db_manager is None:
+            if connector is None:
+                connector = self._primary_connector
+            return self._connector_datasources.get(id(connector))
+        source = datasource or self._default_datasource
+        if connector is not None and self._connector_datasources.get(id(connector), source) != source:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Datasource does not match the routed connector")
+        if source not in self._datasources:
+            raise DatusException(ErrorCode.POLICY_DENIED, message=f"Cannot confirm datasource {source!r}")
+        return source
+
+    def _write_read_policy_error(
+        self, sql: str, connector: BaseSqlConnector, datasource: Optional[str]
+    ) -> Optional[str]:
+        from datus.tools.policy_runtime import write_read_policy_error
+
+        return write_read_policy_error(
+            sql,
+            dialect=connector.dialect,
+            agent_config=self.agent_config,
+            policy_context=self.policy_context,
+            datasource=self._resolve_policy_datasource(datasource),
+        )
+
     def _resolve_effective_datasource(self, datasource: Optional[str]) -> str:
-        effective_datasource = datasource or self._default_datasource
-        if not effective_datasource and self.agent_config:
+        """Display label for logs and artifacts; policy checks require the confirmed identity."""
+        if self._db_manager is None:
             services = getattr(self.agent_config, "services", None)
-            effective_datasource = getattr(services, "default_datasource", "") or ""
-        return effective_datasource or "default"
+            source = self._default_datasource or getattr(services, "default_datasource", None)
+            return source if isinstance(source, str) and source.strip() else "default"
+        return self._resolve_policy_datasource(datasource) or "default"
 
     @staticmethod
     def _validate_adapter_sql_analysis(sql: str, connector: BaseSqlConnector) -> Optional[FuncToolResult]:
@@ -3898,8 +3907,11 @@ class DBFuncTool(BulkQueryTools):
             )
 
         try:
+            policy_error = self._write_read_policy_error(cleaned, connector, datasource)
+            if policy_error:
+                return FuncToolResult(success=0, error=policy_error)
             out_of_scope = self._check_sql_table_scope(cleaned, connector)
-        except ValueError as error:
+        except (DatusException, ValueError) as error:
             return FuncToolResult(success=0, error=str(error))
         if out_of_scope:
             return FuncToolResult(
@@ -4022,6 +4034,9 @@ class DBFuncTool(BulkQueryTools):
                     ),
                 )
 
+            policy_error = self._write_read_policy_error(normalized_sql, connector, datasource)
+            if policy_error:
+                return FuncToolResult(success=0, error=policy_error)
             out_of_scope = self._check_sql_table_scope(normalized_sql, connector)
             if out_of_scope:
                 return FuncToolResult(

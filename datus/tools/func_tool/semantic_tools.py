@@ -1417,10 +1417,10 @@ class SemanticTools:
         elif not isinstance(context, Mapping):
             raise DatusException(ErrorCode.POLICY_DENIED, message="Policy context must be a mapping")
         context = dict(context)
-        if not runtime.requires_bound_read(context):
-            return None
         current = self._runtime_db_context()
         datasource = current.get("datasource") or self.agent_config.current_datasource
+        if not runtime.requires_bound_read(context, datasource=datasource):
+            return None
         manager = db_manager_instance(self.agent_config.datasource_configs)
         connector = manager.get_conn(datasource, current.get("database", ""))
         # File-backed connections must retain the live session's attachments
@@ -1442,32 +1442,33 @@ class SemanticTools:
                 weakref.finalize(self, scoped_manager.close)
             connector = self._policy_metadata_managers[key][1]
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
-        if bound is not None:
-            actual = json.loads(bound.context_json)
-            names = None
-            for namespace in ("catalog", "database", "schema"):
-                # SQLite's Agent database label is the file stem; its SQL
-                # namespace is always main (or an explicit ATTACH alias).
-                if connector.dialect == "sqlite" and namespace == "database":
-                    continue
-                expected = current.get(namespace)
-                if connector.dialect == "oracle" and namespace == "database":
-                    # Match both the adapter and Dosi: service_name wins over
-                    # the legacy database alias, including a chat selection
-                    # which still carries that alias in its runtime context.
-                    profile = self._extract_db_config(datasource) or {}
-                    expected = profile.get("service_name") or expected
-                if expected and actual.get(namespace) != expected:
-                    from datus.tools.sql_read_context import SqlReadContext
+        if bound is None:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")
+        actual = json.loads(bound.context_json)
+        names = None
+        for namespace in ("catalog", "database", "schema"):
+            # SQLite's Agent database label is the file stem; its SQL
+            # namespace is always main (or an explicit ATTACH alias).
+            if connector.dialect == "sqlite" and namespace == "database":
+                continue
+            expected = current.get(namespace)
+            if connector.dialect == "oracle" and namespace == "database":
+                # Match both the adapter and Dosi: service_name wins over
+                # the legacy database alias, including a chat selection
+                # which still carries that alias in its runtime context.
+                profile = self._extract_db_config(datasource) or {}
+                expected = profile.get("service_name") or expected
+            if expected and actual.get(namespace) != expected:
+                from datus.tools.sql_read_context import SqlReadContext
 
-                    if names is None:
-                        names = SqlReadContext(connector, datasource)
-                    if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
-                        continue
-                    raise DatusException(
-                        ErrorCode.POLICY_DENIED,
-                        message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
-                    )
+                if names is None:
+                    names = SqlReadContext(connector, datasource)
+                if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
+                    continue
+                raise DatusException(
+                    ErrorCode.POLICY_DENIED,
+                    message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+                )
         return bound
 
     def _runtime_unavailable_message(self) -> str:

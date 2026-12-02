@@ -1598,7 +1598,7 @@ async def test_saved_dashboard_executes_after_rename_without_rewriting_bundle(da
 @pytest.mark.parametrize("selection", ["single", "default", "explicit"])
 @pytest.mark.parametrize("stable_id", ["", "stable-warehouse"])
 def test_single_connector_save_resolves_configured_identity(dashboard_tools, selection, stable_id):
-    """Default saves use a configured source while explicit overrides remain authoritative."""
+    """A saved query uses the fixed connector identity even when the caller supplies an override."""
     import json
 
     from datus.configuration.agent_config import DbConfig, ServicesConfig
@@ -1620,7 +1620,7 @@ def test_single_connector_save_resolves_configured_identity(dashboard_tools, sel
     )
     assert result.success == 1, result.error
     payload = json.loads((dashboard_tools.queries_dir / "configured.params.json").read_text())
-    expected = "stable-secondary" if source else stable_id or "warehouse"
+    expected = stable_id or "warehouse"
     assert payload["datasource_id"] == expected
     assert payload["execution_context"]["datasource_id"] == expected
     assert "datasource" not in payload

@@ -2897,7 +2897,7 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     from datus.configuration.agent_config import DbConfig
 
     bound = SimpleNamespace(context_json=json.dumps({"database": actual_database, "schema": "sales"}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     manager = Mock()
     manager.get_conn.return_value.dialect = "postgres"
@@ -2929,15 +2929,20 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
 def test_dosi_policy_uses_trusted_request_context(semantic_tools, monkeypatch):
     from types import MappingProxyType
 
+    monkeypatch.setattr(semantic_tools, "_runtime_db_context", lambda: {"datasource": "native"})
     contexts = []
-    runtime = SimpleNamespace(requires_bound_read=lambda value: contexts.append(value) or False)
+    runtime = SimpleNamespace(
+        requires_bound_read=lambda value, *, datasource: (
+            contexts.append((value, datasource)) or datasource == "protected"
+        )
+    )
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     semantic_tools.agent_config.policy_context = {"tenant_id": "configured"}
     semantic_tools._policy_context_provider = lambda: MappingProxyType(
         {"tenant_id": "request", "sql_policy": {"version": "v2"}}
     )
     assert semantic_tools._bind_dosi_read() is None
-    assert contexts == [{"tenant_id": "request", "sql_policy": {"version": "v2"}}]
+    assert contexts == [({"tenant_id": "request", "sql_policy": {"version": "v2"}}, "native")]
 
 
 @pytest.mark.parametrize("context", ["invalid", ["tenant_id", 42]])
@@ -2964,7 +2969,7 @@ def test_evicted_preview_requires_its_original_policy_scope(semantic_tools, monk
 
 def test_dosi_sqlite_policy_uses_main_namespace_instead_of_file_stem(semantic_tools, monkeypatch):
     bound = SimpleNamespace(context_json=json.dumps({"database": "main", "catalog": None, "schema": None}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     connector = SimpleNamespace(dialect="sqlite")
     manager = SimpleNamespace(get_conn=lambda *_: connector)
@@ -2982,7 +2987,7 @@ def test_dosi_duckdb_namespace_comparison_uses_live_identifier_rules(semantic_to
     from datus.utils.exceptions import DatusException
 
     bound = SimpleNamespace(context_json=json.dumps({"database": "memory", "schema": "main"}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     with duckdb.connect() as db:
         connector = SimpleNamespace(
@@ -3021,7 +3026,7 @@ def test_dosi_oracle_namespace_uses_the_configured_service_target(
         lambda *_: SimpleNamespace(canonical_name=lambda name: name),
     )
     bound = SimpleNamespace(context_json=json.dumps({"database": actual_database}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     connector = SimpleNamespace(dialect="oracle")
     manager = SimpleNamespace(get_conn=lambda *_: connector)
