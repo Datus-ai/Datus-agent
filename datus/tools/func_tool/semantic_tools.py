@@ -55,6 +55,7 @@ from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.query_result_text import omitted_rows_line
 from datus.utils.result_pagination import native_pagination, validate_page
+from datus.utils.sql_utils import table_name_field_order
 
 logger = get_logger(__name__)
 
@@ -1457,30 +1458,37 @@ class SemanticTools:
         if bound is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")
         actual = json.loads(bound.context_json)
+        dialect = connector.dialect
+        namespaces = (field.removesuffix("_name") for field in table_name_field_order(dialect)[:-1])
+        coordinates = {name: current.get(name) for name in namespaces}
+        if dialect == "sqlite":
+            # The selected file stem and SQLite's SQL namespace (main) differ.
+            coordinates.pop("database", None)
+        elif dialect == "oracle":
+            # The bound service is a connection target even for schema-only adapters.
+            profile = self._extract_db_config(datasource) or {}
+            coordinates["database"] = profile.get("service_name") or current.get("database")
+        elif dialect == "hana":
+            coordinates["database"] = current.get("database")  # Connection tenant.
+
         names = None
-        for namespace in ("catalog", "database", "schema"):
-            # SQLite's Agent database label is the file stem; its SQL
-            # namespace is always main (or an explicit ATTACH alias).
-            if connector.dialect == "sqlite" and namespace == "database":
+        for namespace, expected in coordinates.items():
+            value = actual.get(namespace)
+            if not expected or value == expected:
                 continue
-            expected = current.get(namespace)
-            if connector.dialect == "oracle" and namespace == "database":
-                # Match both the adapter and Dosi: service_name wins over
-                # the legacy database alias, including a chat selection
-                # which still carries that alias in its runtime context.
-                profile = self._extract_db_config(datasource) or {}
-                expected = profile.get("service_name") or expected
-            if expected and actual.get(namespace) != expected:
+            if dialect in {"duckdb", "hive", "trino", "mysql", "tidb", "spark"} and isinstance(value, str):
                 from datus.tools.sql_read_context import SqlReadContext
 
                 if names is None:
-                    names = SqlReadContext(connector, datasource)
-                if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
+                    names = SqlReadContext(
+                        connector, datasource, capture_metadata=dialect in {"mysql", "tidb", "spark"}
+                    )
+                if names.canonical_name(value) == names.canonical_name(expected):
                     continue
-                raise DatusException(
-                    ErrorCode.POLICY_DENIED,
-                    message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
-                )
+            raise DatusException(
+                ErrorCode.POLICY_DENIED,
+                message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+            )
         return bound
 
     def _runtime_unavailable_message(self) -> str:

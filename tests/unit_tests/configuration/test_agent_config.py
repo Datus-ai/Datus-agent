@@ -314,16 +314,25 @@ class TestDosiDbProfile:
         assert result["schema"] == "sales"
         assert "schema_name" not in result
 
-    @pytest.mark.parametrize("database", [None, "legacy_alias"])
-    def test_oracle_service_name_maps_to_the_engine_connection_database(self, database):
+    @pytest.mark.parametrize(
+        "adapter,database,expected",
+        [
+            ("oracle", None, "FREEPDB1"),
+            ("oracle", "legacy_alias", "FREEPDB1"),
+            ("external_sql", "", "FREEPDB1"),
+            ("external_sql", "explicit_db", "explicit_db"),
+        ],
+    )
+    def test_service_name_maps_to_the_engine_connection_database(self, adapter, database, expected):
         cfg = DbConfig(
-            type="oracle",
+            type=adapter,
             host="localhost",
             database=database,
             extra={"service_name": "FREEPDB1", "schema_name": "SALES"},
         )
         profile = _db_config_to_dosi_profile(cfg)
-        assert profile["database"] == "FREEPDB1"
+        assert profile["service_name"] == "FREEPDB1"
+        assert profile["database"] == expected
         assert profile["schema"] == "SALES"
         assert "schema_name" not in profile
 
