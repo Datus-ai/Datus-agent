@@ -787,7 +787,7 @@ jobs:
           retention-days: 7
 
       - name: Send Feishu notification
-        if: always()
+        if: ${{ false }}
         uses: actions/github-script@v7
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_NOTIFY_CI_URL }}
