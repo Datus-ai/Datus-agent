@@ -71,8 +71,34 @@ def _change_model(draft):
     return name, content
 
 
+def test_net_change_check_reads_only_the_selected_model(draft, monkeypatch):
+    related = draft.live_root / "subject/semantic_models/warehouse"
+    (related / "other.yaml").write_text("name: other\n")
+    workspace = SemanticAuthoringDraft(draft.scope)
+    try:
+        selected = workspace.root / "subject/semantic_models/warehouse/sales.yaml"
+        paths_read = []
+        read_bytes = Path.read_bytes
+
+        def record_read(path):
+            paths_read.append(path)
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", record_read)
+        assert not workspace.has_net_changes(None)
+        assert paths_read == []
+        assert not workspace.has_net_changes(selected)
+        assert paths_read == [selected]
+    finally:
+        workspace.close()
+
+
 def test_semantic_draft_stays_private_then_publishes_validated_json_bundle(draft):
     name, content = _change_model(draft)
+    assert draft.has_net_changes(draft.root / name)
+    (draft.root / name).write_bytes(draft.baseline[name])
+    assert not draft.has_net_changes(draft.root / name)
+    (draft.root / name).write_bytes(content)
     assert (draft.live_root / name).read_bytes() != content
     files = _files()
     checked = draft.inspect(files, "subject/ontology/Sales.mapping.json")

@@ -170,7 +170,11 @@ def _subagent_run_actions(
                 blocks = [raw_output] if isinstance(raw_output, str) else []
             content = merge_assistant_response(blocks, saved_text, saved["content"])
             if content is not None:
-                action.input = {**data, "_node_class": saved["node_class"], "_response_content": content}
+                action.input = {
+                    **data,
+                    "_node_class": saved["node_class"],
+                    "_response_content": saved["content"] if saved.get("deferred") else content,
+                }
                 break
     return actions
 
@@ -254,6 +258,8 @@ def _actions_to_payloads(
     }
     replayed_ask_user_ids: set[str] = set()
     for action_index, action in enumerate(messages):
+        if isinstance(action.input, dict) and action.input.get("_response_content") == []:
+            continue
         if action.role == ActionRole.ASSISTANT and response_context:
             data = action.input if isinstance(action.input, dict) else {}
             action = action.model_copy(update={"input": {**response_context, **data}})

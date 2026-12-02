@@ -520,13 +520,37 @@ def create_runtime(config, host):
 
 
 @pytest.mark.asyncio
-async def test_invalid_json_output_fails_instead_of_claiming_a_structured_result(real_agent_config, mock_llm_create):
-    node = create_interactive_node("research", _configure(real_agent_config, output={"format": "json"}))
+async def test_invalid_json_output_fails_instead_of_claiming_a_structured_result(
+    real_agent_config, mock_llm_create, plugin_env
+):
+    plugin_env(
+        "private",
+        """manifest_version: 1
+agents:
+  research:
+    instructions: Return the structured result.
+    output:
+      format: json
+""",
+    )
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["list_existing_osi_semantic_models"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": ["subject/semantic_models/**"],
+            },
+            source={"plugin": "private", "agent": "research"},
+        ),
+    )
     mock_llm_create.reset(responses=[MockLLMResponse(content="This is not JSON")])
     try:
         await _run(node)
         assert not node.result.success
         assert node.result.data is None
+        assert "Expecting value" in node.result.error
     finally:
         await node.aclose()
 
@@ -761,5 +785,109 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
             finally:
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverted", [True, False], ids=["reverted-to-baseline", "unpublished-edit"])
+async def test_unpublished_semantic_draft_finalizes_once_and_releases_snapshot(
+    real_agent_config, mock_llm_create, plugin_env, monkeypatch, reverted
+):
+    from unittest.mock import Mock
+
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.agent.semantic_authoring_session import SemanticAuthoringSession
+    from datus.tools.permission.profiles import get_profile
+
+    plugin_env(
+        "private",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+        files={
+            "runtime.py": """
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+
+    async def finalize(self, result, context):
+        state = await self.authoring.state()
+        return {"success": not state["net_changed"], "draft_state": state}
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+        },
+    )
+    datasource = real_agent_config.current_datasource
+    relative = f"subject/semantic_models/{datasource}/schools.yml"
+    model = Path(real_agent_config.project_root) / relative
+    model.parent.mkdir(parents=True, exist_ok=True)
+    baseline = b"""version: 0.2.0.dev0
+name: schools
+description: Original description
+datasets:
+  - name: schools
+    source: main.schools
+    fields:
+      - name: CDSCode
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: CDSCode}]
+"""
+    model.write_bytes(baseline)
+    real_agent_config.permissions_config = get_profile("dangerous")
+    real_agent_config.active_profile_name = "dangerous"
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            source={"plugin": "private", "agent": "research"},
+            tools=["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "filesystem_tools.edit_file"],
+            scoped_context={"datasource": datasource, "project_files": [relative]},
+        ),
+    )
+    reply = "The original description is still in place." if reverted else "I edited the description."
+    calls = [
+        MockToolCall("list_existing_osi_semantic_models", {}),
+        MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}),
+        MockToolCall(
+            "edit_file", {"path": relative, "old_string": "Original description", "new_string": "Temporary description"}
+        ),
+    ]
+    if reverted:
+        calls.append(
+            MockToolCall(
+                "edit_file",
+                {"path": relative, "old_string": "Temporary description", "new_string": "Original description"},
+            )
+        )
+    mock_llm_create.reset(responses=[MockLLMResponse(content=reply, tool_calls=calls)])
+    publish, reconcile = Mock(), Mock()
+    monkeypatch.setattr(SemanticAuthoringDraft, "publish", publish)
+    monkeypatch.setattr(SemanticAuthoringSession, "reconcile_artifact", reconcile)
+    try:
+        actions = await _run(node)
+        assert [entry["output"]["success"] for entry in mock_llm_create.tool_results] == [1] * len(calls)
+        assert len(mock_llm_create.call_history) == 1
+        result = actions[-1].output
+        assert result["success"] is reverted
+        assert result["draft_state"] == {
+            "selected": True,
+            "changed": True,
+            "net_changed": not reverted,
+            "pending_kb_reconcile": False,
+        }
+        assert result["response"] == reply
+        assert not node._semantic_authoring_session.osi_target_state.artifact_snapshot_path
+        assert model.read_bytes() == baseline
+        assert (node._semantic_draft.root / relative).read_bytes() == baseline
+        publish.assert_not_called()
+        reconcile.assert_not_called()
     finally:
         await node.aclose()

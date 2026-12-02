@@ -190,7 +190,7 @@ def _assistant_content_fingerprint(event: SSEEvent) -> str:
             continue
         payload = getattr(item, "payload", {}) or {}
         content = payload.get("content")
-        if content:
+        if content and payload.get("kind") != "compact_summary":
             parts.append(str(content).strip())
     if not parts:
         return ""
@@ -267,8 +267,13 @@ def _message_id_of(event: SSEEvent) -> str:
 
 
 def _is_turn_error_action(action) -> bool:
-    """True for the main agent's terminal ``error`` action (not a sub-agent's)."""
-    return action.action_type == "error" and action.status == ActionStatus.FAILED and getattr(action, "depth", 0) == 0
+    """Recognize top-level terminal failures, including failed node result wrappers."""
+    return (
+        action.role == ActionRole.ASSISTANT
+        and (action.action_type == "error" or action.action_type.endswith("_response"))
+        and action.status == ActionStatus.FAILED
+        and getattr(action, "depth", 0) == 0
+    )
 
 
 def _turn_error_message(action) -> str:
@@ -317,7 +322,11 @@ def _is_visible_assistant_response(action, event: SSEEvent, *, tool_result_seen:
         return False
     if getattr(action, "depth", 0) > 0:
         return False
-    if not action.action_type or action.action_type == "thinking_delta" or action.action_type.endswith("_response"):
+    if (
+        not action.action_type
+        or action.action_type in ("thinking_delta", "compact_summary")
+        or action.action_type.endswith("_response")
+    ):
         return False
     if not _has_visible_content(event):
         return False
@@ -1203,6 +1212,7 @@ class ChatTaskManager:
                 seen_assistant_message_fingerprints: dict[str, str] = {}
                 pending_delta_ids: dict[tuple[int, Optional[str]], str] = {}
                 response_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
+                deferred_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 async for action in node.execute_stream_with_interactions(action_history):
                     action_count += 1
                     if _is_turn_error_action(action):
@@ -1245,6 +1255,21 @@ class ChatTaskManager:
                                 # action id. Replace this producer's JSON stream
                                 # instead of leaving it above a new summary bubble.
                                 message_id = pending_id
+
+                    provenance = action.input if isinstance(action.input, dict) else {}
+                    if (
+                        provenance.get("_defer_model_output") is True
+                        and action.role == ActionRole.ASSISTANT
+                        and action.status == ActionStatus.SUCCESS
+                        and action.action_type in ("message", "response", "final_response")
+                    ):
+                        output = action.output if isinstance(action.output, dict) else {}
+                        raw = output.get("response") or output.get("content") or output.get("raw_output")
+                        if isinstance(raw, str) and raw:
+                            deferred_sources[scope] = (message_id, raw)
+                            # Hide each provisional row on replay. The host result replaces the
+                            # final matching row, including after a recovery attempt.
+                            self._record_node_response(task, action, (message_id, raw), [], deferred=True)
 
                     source = response_sources.get(scope)
                     is_resolved_sql_update = bool(source and _is_resolved_sql_file_response(action))
@@ -1320,6 +1345,13 @@ class ChatTaskManager:
                             )
                             if original is not None:
                                 sse.data.payload.content = [IMessageContent(**part) for part in original]
+                        if scope in deferred_sources and (
+                            action.action_type == "error"
+                            or (action.action_type.endswith("_response") and action.action_type != "final_response")
+                        ):
+                            self._record_node_response(
+                                task, action, deferred_sources.pop(scope), sse.data.payload.content, deferred=True
+                            )
                         await self._push_event(task, sse)
                         event_id += 1
                         _remember_assistant_message(sse, seen_assistant_message_fingerprints)
@@ -1597,11 +1629,14 @@ class ChatTaskManager:
             logger.warning("Turn settlement hook failed for session %s", task.session_id, exc_info=True)
 
     @staticmethod
-    def _record_node_response(task, action, source: tuple[str, str], contents: List[IMessageContent]) -> None:
+    def _record_node_response(
+        task, action, source: tuple[str, str], contents: List[IMessageContent], *, deferred: bool = False
+    ) -> None:
         part = {
             "type": "node-response",
             "payload": {
                 "parent_action_id": action.parent_action_id,
+                **({"deferred": True} if deferred else {}),
                 "raw_output": source[1],
                 "node_class": _response_node_class(action),
                 "content": [item.model_dump() for item in contents],

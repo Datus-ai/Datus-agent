@@ -4072,6 +4072,10 @@ class AgenticNode(Node):
         from datus.utils.tool_result_store import ACTIVE_RESULT_STORE
 
         response_provenance = self._response_provenance(ctx.user_input)
+        # Deferred nodes classify the complete provider message after the attempt.
+        # A tool round or provider retry starts a new message. An adapter's
+        # final_response already contains its aggregate and replaces the blocks.
+        deferred_blocks = [] if response_provenance.get("_defer_model_output") else None
         result_store_token = ACTIVE_RESULT_STORE.set(None)
         try:
             async for stream_action in self.model.generate_with_tools_stream(
@@ -4101,6 +4105,16 @@ class AgenticNode(Node):
                     }
 
                 if (
+                    deferred_blocks is not None
+                    and action_to_yield.depth == 0
+                    and (
+                        action_to_yield.role in (ActionRole.TOOL, ActionRole.USER, ActionRole.INTERACTION)
+                        or action_to_yield.action_type in ("retry_notification", "final_response")
+                    )
+                ):
+                    deferred_blocks.clear()
+
+                if (
                     action_to_yield.role == ActionRole.ASSISTANT
                     and action_to_yield.status == ActionStatus.SUCCESS
                     and action_to_yield.output
@@ -4111,14 +4125,18 @@ class AgenticNode(Node):
                         candidate = (
                             output.get("content", "") or output.get("response", "") or output.get("raw_output", "")
                         )
-                        # Preserve dict candidates (used by Deliverable for structured
-                        # outputs); coerce only when the candidate is a non-empty
-                        # non-string scalar.
-                        if isinstance(candidate, str):
-                            if candidate:
-                                ctx.response_content = candidate
-                        elif candidate:
+                        if candidate:
                             ctx.response_content = candidate
+                            if (
+                                deferred_blocks is not None
+                                and action_to_yield.depth == 0
+                                and action_to_yield.action_type in ("message", "response", "final_response")
+                            ):
+                                deferred_blocks.append(
+                                    candidate
+                                    if isinstance(candidate, str)
+                                    else json.dumps(candidate, ensure_ascii=False)
+                                )
                 elif action_to_yield.role == ActionRole.TOOL and action_to_yield.status == ActionStatus.SUCCESS:
                     tool_output = action_to_yield.output if isinstance(action_to_yield.output, dict) else {}
                     summary = tool_output.get("summary") or tool_output.get("status_message") or ""
@@ -4126,6 +4144,8 @@ class AgenticNode(Node):
                         ctx.last_tool_summary = summary.strip()
 
                 yield action_to_yield
+            if deferred_blocks is not None:
+                ctx.response_content = "".join(deferred_blocks)
         finally:
             ACTIVE_RESULT_STORE.reset(result_store_token)
             self._current_action_history = None

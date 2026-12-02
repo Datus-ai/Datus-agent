@@ -15,11 +15,35 @@ from datus.api.services.chat_service import (
     _DEFAULT_MAX_SESSION_PAGE_SIZE,
     _DEFAULT_SESSION_PAGE_SIZE,
     ChatService,
+    _actions_to_payloads,
 )
 from datus.api.services.chat_task_manager import ChatTask, ChatTaskManager
 from datus.models.session_manager import SessionManager
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.exceptions import ErrorCode
+
+
+def test_history_renders_deferred_completion_after_identical_compaction_summary():
+    text = "The sales model already covers these metrics."
+    actions = [
+        ActionHistory(
+            action_id=kind,
+            action_type=kind,
+            role=ActionRole.ASSISTANT,
+            status=ActionStatus.SUCCESS,
+            input={"_node_class": "semantic_modeling", "_defer_model_output": True},
+            output=output,
+        )
+        for kind, output in [
+            ("compact_summary", {"summary": text}),
+            ("semantic_modeling_response", {"response": text, "success": True}),
+        ]
+    ]
+    messages, _ = _actions_to_payloads(actions, 0)
+    assert [part.payload for message in messages for part in message.content] == [
+        {"content": text, "kind": "compact_summary", "summary_token": 0},
+        {"content": text},
+    ]
 
 
 @pytest.mark.asyncio
