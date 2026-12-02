@@ -1,0 +1,6 @@
+services:
+  hana:
+    # The adapter defaults to a two-CPU local trial. The shared eight-vCPU
+    # runner also serves concurrent builds during the database tests.
+    cpus: ${HANA_CPU_LIMIT:-4}
+    cpu_shares: 4096

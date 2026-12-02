@@ -591,6 +591,8 @@ compose_cmd() {
   local -a files=(-f "$compose_file")
   if [ "$compose_file" = "$AIRFLOW_COMPOSE" ]; then
     files+=(-f "$REPO_ROOT/ci/nightly-airflow.compose.yml")
+  elif [ "$compose_file" = "${HANA_COMPOSE:-}" ]; then
+    files+=(-f "$REPO_ROOT/ci/nightly-hana.compose.yml")
   fi
   if [ "$compose_file" = "${TRINO_COMPOSE:-}" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
     TRINO_HOST_PORT="127.0.0.1:${TRINO_HOST_PORT:-0}" docker_compose -p "$project_name" "${files[@]}" "$@"
