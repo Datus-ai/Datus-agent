@@ -1639,11 +1639,6 @@ class TestSetPermissionCallbackExtended:
 
 
 class TestExecuteSync:
-    def test_execute_returns_base_result(self):
-        node = _make_simple_node()
-        result = node.execute()
-        assert isinstance(result, BaseResult)
-
     def test_execute_success_result(self):
         node = _make_simple_node()
         result = node.execute()

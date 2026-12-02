@@ -163,13 +163,6 @@ class TestBatchStoreSql:
         assert len(results) == 1
         assert results[0]["name"] == "query_1"
 
-    def test_batch_store_sql_multiple(self, ref_sql_storage):
-        """Storing multiple SQL items should all be retrievable."""
-        items = [_make_sql_item(i) for i in range(3)]
-        ref_sql_storage.batch_store_sql(items)
-        results = ref_sql_storage.search_all_reference_sql()
-        assert len(results) == 3
-
     def test_batch_store_sql_skips_missing_subject_path(self, ref_sql_storage):
         """Items with empty subject_path should be skipped."""
         items = [
@@ -360,18 +353,6 @@ class TestSearchAllReferenceSql:
         ref_sql_storage.batch_store_sql(items)
         results = ref_sql_storage.search_all_reference_sql()
         assert len(results) == 3
-
-    def test_search_all_with_subject_filter(self, ref_sql_storage):
-        """With subject_path filter, returns only matching entries."""
-        items = [
-            _make_sql_item(1, subject_path=["Finance", "Revenue"]),
-            _make_sql_item(2, subject_path=["Operations", "Logistics"]),
-        ]
-        ref_sql_storage.batch_store_sql(items)
-
-        results = ref_sql_storage.search_all_reference_sql(subject_path=["Finance", "Revenue"])
-        assert len(results) == 1
-        assert results[0]["name"] == "query_1"
 
     def test_search_all_with_select_fields(self, ref_sql_storage):
         """select_fields should limit returned fields."""

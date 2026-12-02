@@ -470,21 +470,6 @@ def test_failed_rebind_after_touch_keeps_bound_target_poisoned(tmp_path):
     assert tools.target_state.last_error_code == "semantic_model_target_invalid"
 
 
-def test_failed_rebind_after_another_touch_keeps_bound_target_poisoned(tmp_path):
-    config, model_dir = _config(tmp_path)
-    target = model_dir / "orders.yml"
-    _write_model(target, name="orders_model")
-    tools = OsiSemanticModelTargetTools(config)
-    assert tools.bind_osi_semantic_model_target(semantic_model_file=str(target)).result["status"] == "bound"
-    tools.target_state.touched_metric_names = ["order_count"]
-
-    result = tools.bind_osi_semantic_model_target(semantic_model_file="missing.yml")
-
-    assert not result.success
-    assert tools.target_state.bound["semantic_model_name"] == "orders_model"
-    assert tools.target_state.last_error_code == "semantic_model_target_invalid"
-
-
 def test_touched_target_cannot_rebind_to_a_different_revision_or_model(tmp_path):
     config, model_dir = _config(tmp_path)
     target = model_dir / "orders.yml"

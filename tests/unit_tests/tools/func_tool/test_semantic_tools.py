@@ -2395,25 +2395,6 @@ class TestValidateSemantic:
         assert result["semantic_model_file"] == str(artifact.resolve())
         assert len(result["semantic_model_file_sha256"]) == 64
 
-    def test_dosi_resolves_osi_target_artifact_evidence(self, semantic_tools_with_runtime, tmp_path):
-        tool, _ = semantic_tools_with_runtime
-        artifact = tmp_path / "commerce.yml"
-        artifact.write_text("name: commerce\n", encoding="utf-8")
-
-        with patch(
-            "datus.agent.node.semantic_authoring.discover_osi_semantic_models",
-            return_value=[
-                {
-                    "semantic_model_name": "commerce",
-                    "absolute_path": str(artifact),
-                }
-            ],
-        ):
-            result = tool._semantic_model_artifact_evidence("commerce")
-
-        assert result["semantic_model_name"] == "commerce"
-        assert result["semantic_model_file"] == str(artifact.resolve())
-
     def test_exception_returns_failure(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
 

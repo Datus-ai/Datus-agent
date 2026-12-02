@@ -111,9 +111,7 @@ class TestSQLCompleterGetCompletions:
     def test_join_context_suggests_tables(self):
         c = SQLCompleter()
         c.update_tables({"users": ["id"], "orders": ["id"]})
-        # "FROM " with empty word_before_cursor means all tables should show
-        # Use "FROM u" to get "users" specifically
-        doc = Document("SELECT * FROM u", cursor_position=15)
+        doc = Document("SELECT * FROM orders JOIN u")
         completions = list(c.get_completions(doc))
         texts = [comp.text for comp in completions]
         assert "users" in texts

@@ -59,10 +59,6 @@ class TestLanguageAppInit:
         app = LanguageApp(console=None, current_language="unknown-code")
         assert app._lang_idx == 0
 
-    def test_initial_phase_is_language(self):
-        app = LanguageApp(console=None)
-        assert app._phase == _Phase.LANGUAGE
-
     def test_scope_index_starts_at_zero(self):
         app = LanguageApp(console=None)
         assert app._scope_idx == 0

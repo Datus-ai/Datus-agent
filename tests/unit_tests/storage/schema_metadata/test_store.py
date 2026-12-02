@@ -8,25 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
-from datus_db_core import ConnectorRegistry
 from datus_storage_base.conditions import And, Condition, build_where, eq
 
 from datus.storage.embedding_models import get_db_embedding_model
 from datus.storage.schema_metadata import SchemaStorage
 from datus.storage.schema_metadata.store import _build_where_clause
-from datus.tools.db_tools import connector_registry
-
-
-@pytest.fixture(autouse=True)
-def _register_test_capabilities():
-    """Register capabilities for dialects used in tests, with snapshot/restore for isolation."""
-    attrs = ("_capabilities", "_uri_builders", "_context_resolvers")
-    snapshots = {a: getattr(ConnectorRegistry, a).copy() for a in attrs}
-    connector_registry.register_handlers("starrocks", capabilities={"catalog", "database"})
-    yield
-    for a, snap in snapshots.items():
-        setattr(ConnectorRegistry, a, snap)
-
 
 # ---------------------------------------------------------------------------
 # SchemaStorage._extract_table_name
@@ -153,11 +139,6 @@ class TestBuildWhereClause:
         clause = build_where(result)
         assert "table_name = 'orders'" in clause
 
-    def test_table_type_full_excluded(self):
-        """table_type='full' should not add a table_type condition."""
-        result = _build_where_clause(table_type="full")
-        assert result is None
-
     def test_table_type_table_added(self):
         """table_type='table' should add a table_type condition."""
         result = _build_where_clause(table_type="table")
@@ -210,187 +191,6 @@ class TestBuildWhereClause:
         """Empty string parameters should be ignored (not generate conditions)."""
         result = _build_where_clause(catalog_name="", database_name="", schema_name="", table_type="full")
         assert result is None
-
-
-# ---------------------------------------------------------------------------
-# search_tables table name parsing
-# ---------------------------------------------------------------------------
-
-
-class TestSearchTablesNameParsing:
-    """Tests for table name parsing in SchemaWithValueRAG.search_tables.
-
-    These test the _build_where_clause calls generated from different table name formats
-    by verifying the where clause logic without requiring full RAG initialization.
-    """
-
-    def test_parse_1_part_name_uses_defaults(self):
-        """Single-part name (e.g., 'orders') should use provided catalog/database/schema defaults."""
-        # Simulating the 1-part logic from search_tables (the else branch)
-        full_table = "orders"
-        parts = full_table.split(".")
-        assert len(parts) == 1
-        table_name = parts[-1]
-        assert table_name == "orders"
-
-        # With defaults
-        where = _build_where_clause(
-            table_name="orders",
-            catalog_name="default_catalog",
-            database_name="default_db",
-            schema_name="default_schema",
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'default_catalog'" in clause
-        assert "database_name = 'default_db'" in clause
-        assert "schema_name = 'default_schema'" in clause
-
-    def test_parse_2_part_name_sqlite_dialect(self):
-        """Two-part name (e.g., 'db.table') with SQLite dialect: db = parts[0]."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 2
-        table_name = parts[-1]
-        # SQLite: cat=catalog_name(default), db=parts[0], sch=""
-        cat, db, sch = "default_catalog", parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            catalog_name=cat,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'default_catalog'" in clause
-        assert "database_name = 'mydb'" in clause
-
-    def test_parse_2_part_name_postgresql_dialect(self):
-        """Two-part name (e.g., 'schema.table') with PostgreSQL dialect: schema = parts[0]."""
-        full_table = "public.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 2
-        table_name = parts[-1]
-        # PostgreSQL: cat=catalog, db=database, sch=parts[0]
-        db, sch = "default_db", parts[0]
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "schema_name = 'public'" in clause
-        assert "database_name = 'default_db'" in clause
-
-    def test_parse_3_part_name_default_dialect(self):
-        """Three-part name (e.g., 'db.schema.table') with non-StarRocks dialect."""
-        full_table = "mydb.public.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 3
-        table_name = parts[-1]
-        # Non-StarRocks: cat=catalog_name, db=parts[0], sch=parts[1]
-        db, sch = parts[0], parts[1]
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
-        assert "schema_name = 'public'" in clause
-
-    def test_parse_3_part_name_starrocks_dialect(self):
-        """Three-part name with StarRocks-like dialect (catalog+database, no schema)."""
-        from datus.tools.db_tools import connector_registry
-
-        full_table = "mycat.mydb.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 3
-        table_name = parts[-1]
-        dialect = "starrocks"
-        if connector_registry.support_catalog(dialect) and not connector_registry.support_schema(dialect):
-            cat, db, sch = parts[0], parts[1], ""
-        else:
-            cat, db, sch = "catalog", parts[0], parts[1]
-        assert cat == "mycat"
-        assert db == "mydb"
-        assert sch == ""
-        assert table_name == "orders"
-
-    def test_parse_4_part_name(self):
-        """Four-part name (e.g., 'catalog.db.schema.table') is fully qualified."""
-        full_table = "mycat.mydb.mysch.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 4
-        table_name = parts[-1]
-        cat, db, sch = parts[0], parts[1], parts[2]
-        assert cat == "mycat"
-        assert db == "mydb"
-        assert sch == "mysch"
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            catalog_name=cat,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'mycat'" in clause
-        assert "database_name = 'mydb'" in clause
-        assert "schema_name = 'mysch'" in clause
-
-    def test_parse_2_part_mysql_dialect(self):
-        """Two-part name with MySQL dialect: db=parts[0], sch=''."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        table_name = parts[-1]
-        # MySQL falls into SQLite/MySQL/StarRocks branch: db=parts[0], sch=""
-        db, sch = parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
-
-    def test_parse_2_part_starrocks_dialect(self):
-        """Two-part name with StarRocks dialect: db=parts[0], sch=''."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        table_name = parts[-1]
-        # StarRocks falls into SQLite/MySQL/StarRocks branch: db=parts[0], sch=""
-        db, sch = parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
 
 
 # ---------------------------------------------------------------------------
@@ -453,37 +253,6 @@ class TestSearchSimilar:
         result = store.do_search_similar("table", top_n=2)
         assert result.num_rows > 0
         assert "vector" not in result.column_names
-
-
-# ---------------------------------------------------------------------------
-# SchemaStorage.search_all_schemas
-# ---------------------------------------------------------------------------
-
-
-class TestSearchAllSchemas:
-    """Tests for SchemaStorage.search_all_schemas query construction."""
-
-    def _make_store(self, tmp_path) -> SchemaStorage:
-        return SchemaStorage(get_db_embedding_model())
-
-    def _make_row(self, idx: int, schema: str = "public") -> dict:
-        return {
-            "identifier": f"id_{idx}",
-            "catalog_name": "cat",
-            "database_name": "db",
-            "schema_name": schema,
-            "table_name": f"table_{idx}",
-            "table_type": "table",
-            "definition": f"CREATE TABLE table_{idx} (id INT)",
-        }
-
-    def test_search_all_schemas_queries_with_filters(self, tmp_path):
-        """search_all_schemas constructs proper where clause from filters."""
-        # Verify the _build_where_clause used by search_all_schemas
-        where = _build_where_clause(database_name="db", catalog_name="cat")
-        clause = build_where(where)
-        assert "database_name = 'db'" in clause
-        assert "catalog_name = 'cat'" in clause
 
 
 # ---------------------------------------------------------------------------

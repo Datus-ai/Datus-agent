@@ -3750,47 +3750,16 @@ class TestIsAgentSwitch:
 
 class TestSessionPreservationOnSwitch:
     def test_session_copied_on_switch_with_correct_prefix(self, chat_cmd):
-        """When switching agents, session is copied and the new id has the target node prefix.
+        chat_cmd.current_node = MagicMock(session_id="chat_session_abc123")
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch", return_value="gen_sql_session_def456") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        The copy must happen *before* node construction so the new id flows into
-        the constructor — no post-construct mutation.
-        """
-        from datus.agent.node.node_factory import resolve_node_name
-
-        old_node = MagicMock()
-        old_node.session_id = "chat_session_abc123"
-        old_node.get_node_name.return_value = "chat"
-        chat_cmd.current_node = old_node
-        chat_cmd.current_subagent_name = None  # was on chat
-
-        # Capture session_id forwarded to factory and return a stub node with that id.
-        def _create_new_node(name, session_id=None):
-            stub = MagicMock()
-            stub.session_id = session_id
-            return stub
-
-        chat_cmd._create_new_node = MagicMock(side_effect=_create_new_node)
-        chat_cmd._copy_session_for_switch = MagicMock(return_value="gen_sql_session_def456")
-
-        # Simulate _execute_chat logic for agent switch
-        subagent_name = "gen_sql"
-        need_new_node = chat_cmd._should_create_new_node(subagent_name)
-        is_switch = chat_cmd._is_agent_switch(subagent_name)
-
-        assert need_new_node is True
-        assert is_switch is True
-
-        prev_session_id = chat_cmd.current_node.session_id if is_switch and chat_cmd.current_node else None
-        new_session_id = (
-            chat_cmd._copy_session_for_switch(prev_session_id, resolve_node_name(subagent_name))
-            if prev_session_id
-            else None
-        )
-        chat_cmd.current_node = chat_cmd._create_new_node(subagent_name, session_id=new_session_id)
-
-        # Verify the new session_id has the target node prefix, not the source prefix
-        assert chat_cmd.current_node.session_id == "gen_sql_session_def456"
-        chat_cmd._copy_session_for_switch.assert_called_once_with("chat_session_abc123", "gen_sql")
+        copy.assert_called_once_with("chat_session_abc123", "gen_sql")
+        create.assert_called_once_with("gen_sql", session_id="gen_sql_session_def456")
 
     def test_copy_session_delegates_to_session_manager(self, chat_cmd):
         """_copy_session_for_switch delegates to SessionManager.copy_session."""
@@ -3811,20 +3780,15 @@ class TestSessionPreservationOnSwitch:
         assert result is None
 
     def test_session_id_not_carried_on_fresh_start(self, chat_cmd):
-        """First node creation (no previous node) does not carry session_id."""
-        chat_cmd.current_node = None
-        chat_cmd.current_subagent_name = None
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        new_node = MagicMock()
-        new_node.session_id = None
-        chat_cmd._create_new_node = MagicMock(return_value=new_node)
-
-        is_switch = chat_cmd._is_agent_switch("gen_sql")
-        assert is_switch is False
-
-        chat_cmd.current_node = chat_cmd._create_new_node("gen_sql")
-        # session_id remains None (will be auto-generated on first use)
-        assert chat_cmd.current_node.session_id is None
+        copy.assert_not_called()
+        create.assert_called_once_with("gen_sql", session_id=None)
 
 
 # ---------------------------------------------------------------------------
