@@ -354,8 +354,18 @@ class PolicyRuntime:
 
     def protects_raw_reads(self, policy_context: Optional[Dict[str, Any]], *, datasource: Optional[str]) -> bool:
         """Raw write and quality paths cannot enforce a read policy or infer an unknown target."""
-        return self.requires_bound_read(policy_context, datasource=datasource) or (
-            not datasource and bool(self._runtimes)
+        if self.requires_bound_read(policy_context, datasource=datasource):
+            return True
+        if not datasource:
+            return bool(self._runtimes)
+        # An ordinary read runs these hooks without a native binding. Raw reads cannot run them.
+        return any(
+            not callable(getattr(runtime, "requires_bound_read", None))
+            and any(
+                callable(getattr(runtime, hook, None))
+                for hook in ("before_sql_read", "after_read_result", "after_read_batch")
+            )
+            for _, runtime in self._runtimes
         )
 
     def bind_read(self, *, connector: Any, datasource: Optional[str], policy_context: Optional[Dict[str, Any]]):

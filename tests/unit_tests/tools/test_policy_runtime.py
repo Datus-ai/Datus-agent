@@ -371,14 +371,14 @@ def test_invalid_runtime_decision_fails_closed(monkeypatch):
         runtime.validate_context({})
 
 
-def make_db_tool(connector, agent_config):
+def make_db_tool(connector, agent_config, *, default_datasource=None):
     with (
         patch("datus.tools.func_tool.database.SchemaWithValueRAG") as mock_rag,
         patch("datus.tools.func_tool.database.SemanticDatasetRAG") as mock_sem,
     ):
         mock_rag.return_value.schema_store.table_size.return_value = 0
         mock_sem.return_value.get_size.return_value = 0
-        return DBFuncTool(connector, agent_config=agent_config)
+        return DBFuncTool(connector, agent_config=agent_config, default_datasource=default_datasource)
 
 
 def connector():
@@ -739,17 +739,26 @@ def test_metric_hook_rejects_non_string_filters(monkeypatch, invalid_where):
 @pytest.mark.parametrize("fixed,allowed", [("protected", False), ("native", True), (None, False)])
 def test_single_connector_policy_uses_bound_identity(datasource_policy, fixed, allowed):
     cfg = config({"tenant": "west"})
-    cfg.services = SimpleNamespace(default_datasource=fixed)
+    cfg.services = SimpleNamespace(default_datasource="native")
     db = connector()
-    tool = make_db_tool(db, cfg)
-    result = tool.execute_read_enforced("SELECT * FROM orders", db, datasource="other")
+    tool = make_db_tool(db, cfg, default_datasource=fixed)
+    result = tool.execute_read_enforced("SELECT 1", db, datasource="other")
     assert result.success is allowed
     if allowed:
-        db.execute_query.assert_called_once_with("SELECT * FROM orders", result_format="list")
+        db.execute_query.assert_called_once_with("SELECT 1", result_format="list")
     else:
         assert result.error_code == ErrorCode.POLICY_DENIED.code
         assert ("returned no bound policy" if fixed else "confirm the datasource") in result.error
         db.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize("hook", ["before_sql_read", "after_read_result", "after_read_batch"])
+def test_raw_reads_respect_an_independent_read_hook(datasource_policy, hook):
+    # The native provider explicitly allows this source. Another policy still needs its hook to run.
+    datasource_policy["other"] = lambda _: SimpleNamespace(**{hook: Mock()})
+    runtime = PolicyRuntime(config())
+    assert runtime.protects_raw_reads({"region": "west"}, datasource="native")
+    assert runtime.bind_read(connector=None, datasource="native", policy_context={"region": "west"}) is None
 
 
 def test_inactive_bound_provider_preserves_other_hooks(datasource_policy):
@@ -780,8 +789,9 @@ def test_inactive_bound_provider_preserves_other_hooks(datasource_policy):
 def test_invalid_or_denied_context_blocks_native_reads(datasource_policy, context):
     db = connector()
     cfg = config()
-    cfg.services = SimpleNamespace(default_datasource="native")
-    result = make_db_tool(db, cfg).execute_read_enforced("SELECT 1", db, policy_context=context)
+    result = make_db_tool(db, cfg, default_datasource="native").execute_read_enforced(
+        "SELECT 1", db, policy_context=context
+    )
     assert not result.success
     db.execute_query.assert_not_called()
 
@@ -841,8 +851,8 @@ def test_matched_provider_rewrites_and_verifies_the_actual_read(monkeypatch, rel
 
     runtime_with(Provider(), monkeypatch)
     cfg = config()
-    cfg.services = SimpleNamespace(default_datasource="warehouse")
-    result = make_db_tool(db, cfg).execute_read_enforced(f"SELECT * FROM {relation}", db, datasource="other")
+    tool = make_db_tool(db, cfg, default_datasource="warehouse")
+    result = tool.execute_read_enforced(f"SELECT * FROM {relation}", db, datasource="other")
     assert result.success is True, result.error
     db.execute_query.assert_called_once_with(scoped_sql, result_format="list")
     verify.assert_called_once_with()

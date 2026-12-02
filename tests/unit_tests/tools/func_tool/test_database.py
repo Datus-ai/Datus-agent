@@ -3116,7 +3116,7 @@ class TestExecuteSqlWriteLaundering:
     unit test: the console path had the same hole and was fixed on its own.
     """
 
-    def _tool(self, connector, policy_context):
+    def _tool(self, connector, policy_context, *, default_datasource="warehouse"):
         with (
             patch("datus.tools.func_tool.database.SchemaWithValueRAG") as rag,
             patch("datus.tools.func_tool.database.SemanticDatasetRAG") as sem,
@@ -3130,7 +3130,7 @@ class TestExecuteSqlWriteLaundering:
             config = _mock_agent_config()
             config.active_model.return_value.model = "gpt-4o"
             config.policy_context = policy_context
-            tool = DBFuncTool(connector, agent_config=config, default_datasource="warehouse")
+            tool = DBFuncTool(connector, agent_config=config, default_datasource=default_datasource)
         return tool
 
     def _connector(self):
@@ -3175,8 +3175,7 @@ class TestExecuteSqlWriteLaundering:
     @pytest.mark.parametrize("fixed,allowed", [("protected", False), ("native", True), (None, False)])
     def test_write_reads_respect_connector_binding(self, datasource_policy, entry, sql, method, fixed, allowed):
         connector = self._connector()
-        tool = self._tool(connector, {"tenant": "west"})
-        tool._default_datasource = fixed
+        tool = self._tool(connector, {"tenant": "west"}, default_datasource=fixed)
         result = getattr(tool, entry)(sql, datasource="other")
         assert result.success == int(allowed), result.error
         if allowed:

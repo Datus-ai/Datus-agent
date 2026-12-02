@@ -251,11 +251,20 @@ class TestQualityToolGate:
         assert "cannot be called directly" in result.error
         assert "OUTSIDE_UPLOADS_SECRET" not in str(result)
 
-    @pytest.mark.parametrize("fixed,allowed", [("demo", True), ("protected", False), (None, False)])
-    def test_quality_respects_bound_datasource(self, tool, tmp_path, datasource_policy, fixed, allowed):
+    @pytest.mark.parametrize(
+        "fixed,result_policy,allowed",
+        [("demo", False, True), ("protected", False, False), (None, False, False), ("demo", True, False)],
+    )
+    def test_quality_respects_bound_datasource(self, tool, tmp_path, datasource_policy, fixed, result_policy, allowed):
         from types import SimpleNamespace
 
-        tool._default_datasource = fixed
+        from datus.tools.func_tool.database import DBFuncTool
+
+        if result_policy:
+            datasource_policy["mask"] = lambda _: SimpleNamespace(
+                after_read_result=lambda rows, **kwargs: SimpleNamespace(allowed=True, result=[])
+            )
+        tool = DBFuncTool(tool.connector, default_datasource=fixed)
         tool.agent_config = SimpleNamespace(policy_context={"tenant": "west"})
         cfg = self._write(
             tmp_path, "check.json", [{"name": "rows", "expect": "nonzero", "sql": "SELECT count(*) FROM keepme"}]
@@ -265,7 +274,7 @@ class TestQualityToolGate:
         if allowed:
             assert next(check for check in result.result["checks"] if check["check"] == "rows")["status"] == "PASS"
         else:
-            assert "bound SQL read policy" in result.error
+            assert "without SQL read policies" in result.error
 
     @pytest.mark.parametrize("context", [{"user_id": "restricted"}, {}])
     def test_bound_read_policy_blocks_raw_quality_queries(self, tool, monkeypatch, context):
@@ -280,7 +289,7 @@ class TestQualityToolGate:
         ):
             result = tool.check_datasource_quality()
         assert result.success == 0
-        assert "bound SQL read policy" in result.error
+        assert "without SQL read policies" in result.error
         run.assert_not_called()
 
     @pytest.mark.acceptance

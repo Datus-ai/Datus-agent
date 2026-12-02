@@ -236,7 +236,8 @@ class DBFuncTool(BulkQueryTools):
                                   or None to auto-create a DBManager from agent_config.
             agent_config: Agent configuration (required when connector_or_manager is None or DBManager)
             default_datasource: Datasource key (top-level ``services.datasources`` entry). Overrides
-                                ``agent_config.current_datasource`` for connector routing.
+                                ``agent_config.current_datasource`` for connector routing. With a single
+                                connector, pass its configured key to identify it to SQL policies.
             default_database: Physical database name. Metadata only (the connector targets the database
                               configured for its datasource); defaults to the datasource config's ``database``.
             sub_agent_name: Optional sub-agent name for scoped context
@@ -266,6 +267,7 @@ class DBFuncTool(BulkQueryTools):
         """
         # A grouped scope declares its own default independently of the
         # project's current connection. Keep the live policy config unchanged.
+        connector_datasource = default_datasource
         storage_config = agent_config
         if agent_config is not None and sub_agent_name:
             self.agent_config = agent_config
@@ -321,6 +323,9 @@ class DBFuncTool(BulkQueryTools):
             services = getattr(agent_config, "services", None)
             source = default_datasource or getattr(services, "default_datasource", None)
             self._init_single_db_connector(connector_or_manager, source if isinstance(source, str) else "")
+            # Project and scope defaults cannot identify a connector supplied by the caller.
+            if connector_datasource and connector_datasource.strip():
+                self._track_connector(connector_or_manager, connector_datasource)
 
         self._compressor: Optional[DataCompressor] = None
         self._compressor_config = agent_config
@@ -3023,8 +3028,7 @@ class DBFuncTool(BulkQueryTools):
                     status and a one-line explanation.
         """
         try:
-            # QualityChecker uses raw DuckDB queries, not the bound SQL read
-            # surface. Refuse contexts requiring row filters or column masks.
+            # QualityChecker runs raw DuckDB queries, so it cannot apply read policies.
             from datus.tools.policy_runtime import PolicyRuntime
 
             confirmed_datasource = self._resolve_policy_datasource(datasource)
@@ -3033,7 +3037,7 @@ class DBFuncTool(BulkQueryTools):
             ):
                 return FuncToolResult(
                     success=0,
-                    error="Quality checks are unavailable when a bound SQL read policy is required.",
+                    error="Quality checks require a datasource that can be read without SQL read policies.",
                 )
             config: Dict[str, Any] = {}
             if config_path:
@@ -3648,9 +3652,9 @@ class DBFuncTool(BulkQueryTools):
     ) -> Optional[str]:
         """Return the configured identity selected by connector routing."""
         if self._db_manager is None:
-            services = getattr(self.agent_config, "services", None)
-            source = self._default_datasource or getattr(services, "default_datasource", None)
-            return source if isinstance(source, str) and source.strip() else None
+            if connector is None:
+                connector = self._primary_connector
+            return self._connector_datasources.get(id(connector))
         source = datasource or self._default_datasource
         if connector is not None and self._connector_datasources.get(id(connector), source) != source:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Datasource does not match the routed connector")
@@ -3673,7 +3677,7 @@ class DBFuncTool(BulkQueryTools):
 
     def _resolve_effective_datasource(self, datasource: Optional[str]) -> str:
         """Display label for logs and artifacts; policy checks require the confirmed identity."""
-        return self._resolve_policy_datasource(datasource) or "default"
+        return self._resolve_policy_datasource(datasource) or self._default_datasource or "default"
 
     @staticmethod
     def _validate_adapter_sql_analysis(sql: str, connector: BaseSqlConnector) -> Optional[FuncToolResult]:
