@@ -15,10 +15,11 @@ This registers the `datus-api` console script.
 ### Foreground (default)
 
 ```bash
-datus-api --host 0.0.0.0 --port 8000
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+datus-api --port 8000
 
 # Or via uv
-uv run datus-api --host 0.0.0.0 --port 8000
+uv run datus-api --port 8000
 ```
 
 ### Daemon (background) Mode
@@ -76,9 +77,15 @@ datus-api --daemon --pid-file /var/run/datus-api.pid --daemon-log-file /var/log/
 | `DATUS_DATASOURCE`    | `--datasource`   | Defaults to `default` |
 | `DATUS_OUTPUT_DIR`   | `--output-dir`  | Defaults to `./output` |
 | `DATUS_LOG_LEVEL`    | `--log-level`   | Defaults to `INFO` |
-| `DATUS_CORS_ORIGINS` | —               | Comma-separated origins, default `*` |
+| `DATUS_API_TOKEN` | — | Required administrative token shared with authorized clients |
+| `DATUS_ALLOWED_HOSTS` | — | Additional comma-separated hostnames. Defaults allow `localhost`, `127.0.0.1` and `[::1]` |
+| `DATUS_CORS_ORIGINS` | — | Additional comma-separated browser origins. Defaults to same-origin access |
 
-When `DATUS_CORS_ORIGINS` is anything other than `*`, the CORS middleware enables `allow_credentials=true`.
+Set the token before starting the service. Clients send it in the `X-Datus-API-Token` header. It grants administrative access, including configuration and tool management.
+For `datus --web`, set the same environment variable and enter the token on the landing page. Reloading the page requires signing in again.
+For a reverse proxy, add the hostname clients use to `DATUS_ALLOWED_HOSTS` and use HTTPS to transport the token.
+For a separate frontend, also set its exact origin, for example `DATUS_CORS_ORIGINS=https://studio.example.com`.
+Exported dashboards opened via `file://` cannot issue live queries. Live-query clients require a trusted HTTP(S) origin and the API token.
 
 ## Configuration resolution priority
 
@@ -112,11 +119,13 @@ datus-api --port 8000 &
 curl http://127.0.0.1:8000/health
 
 # 3. List catalogs (identifies as user "alice")
-curl -H 'X-Datus-User-Id: alice' \
+curl -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
+  -H 'X-Datus-User-Id: alice' \
   'http://127.0.0.1:8000/api/v1/catalog/list'
 
 # 4. Send a streaming chat
 curl -N -X POST http://127.0.0.1:8000/api/v1/chat/stream \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'X-Datus-User-Id: alice' \
   -d '{"message": "How many users signed up last week?"}'

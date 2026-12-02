@@ -73,7 +73,7 @@ class TestReadTemplate:
         html = _read_template()
         assert "DatusChatbot" in html
         assert "chatbot-root" in html
-        assert "{{ request_origin_json }}" in html
+        assert "window.location.href" in html
         assert "{{ user_name_json }}" in html
         assert "{{ chatbot_js }}" in html
         assert "{{ chatbot_css }}" in html
@@ -347,7 +347,7 @@ agent:
         "/chatbot-assets/datus-chatbot.umd.js"
     )
     assert "api-root" not in response.text
-    assert "http://testserver" in response.text
+    assert "window.location.href" in response.text
     assert 'Ada \\"Data\\"' in response.text
 
 
@@ -360,6 +360,10 @@ agent:
 @pytest.mark.usefixtures("isolated_logging")
 class TestRunWebInterface:
     """Tests for run_web_interface entry point."""
+
+    @pytest.fixture(autouse=True)
+    def configured_token(self, monkeypatch):
+        monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
 
     def test_calls_uvicorn_server(self):
         from datus.cli.web.chatbot import run_web_interface
@@ -476,7 +480,7 @@ class TestTemplateFile:
         assert "chatbot-root" in content
         assert "{{ chatbot_js }}" in content
         assert "{{ chatbot_css }}" in content
-        assert "{{ request_origin_json }}" in content
+        assert "window.location.href" in content
         assert "{{ user_name_json }}" in content
 
 

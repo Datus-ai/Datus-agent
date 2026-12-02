@@ -14,6 +14,7 @@ service_module = importlib.import_module("datus.api.service")
 
 @pytest.mark.asyncio
 async def test_settlements_scheduled_by_cache_shutdown_are_drained(monkeypatch):
+    monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
     settled = []
 
     class FakeService:

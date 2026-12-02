@@ -4,32 +4,35 @@ A FastAPI-based HTTP server that provides REST API access to the Datus Agent fun
 
 ## Quick Start
 
+Configure the shared administrative token before startup. See the [deployment guide](../../docs/API/deployment.md) for reverse proxy and browser settings.
+
 ### Foreground Mode
 ```bash
-python datus/api/server.py
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+datus-api
 ```
 
 ### Daemon Mode
 ```bash
 # Start the server in background
-python datus/api/server.py --daemon
+datus-api --daemon
 
 # Check server status
-python datus/api/server.py --action status
+datus-api --action status
 
 # Stop the server
-python datus/api/server.py --action stop
+datus-api --action stop
 
 # Restart the server
-python datus/api/server.py --action restart
+datus-api --action restart
 ```
 
 ## Configuration
 
 ### Basic Options
 ```bash
-python datus/api/server.py \
-  --host 0.0.0.0 \
+datus-api \
+  --host 127.0.0.1 \
   --port 8000 \
   --workers 4 \
   --log-level info
@@ -37,7 +40,7 @@ python datus/api/server.py \
 
 ### Agent Configuration
 ```bash
-python datus/api/server.py \
+datus-api \
   --datasource your_datasource \
   --config conf/agent.yml \
   --max_steps 20 \
@@ -46,7 +49,7 @@ python datus/api/server.py \
 
 ### Daemon Options
 ```bash
-python datus/api/server.py \
+datus-api \
   --daemon \
   --pid-file /custom/path/server.pid \
   --daemon-log-file /custom/path/server.log
@@ -78,6 +81,7 @@ curl http://localhost:8000/health
 ### Get Access Token
 ```bash
 curl -X POST "http://localhost:8000/auth/token" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "grant_type=client_credentials&client_id=your_id&client_secret=your_secret"
 ```
@@ -85,6 +89,7 @@ curl -X POST "http://localhost:8000/auth/token" \
 ### Run Workflow (Synchronous)
 ```bash
 curl -X POST "http://localhost:8000/workflows/run" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -98,6 +103,7 @@ curl -X POST "http://localhost:8000/workflows/run" \
 ### Run Workflow (Streaming)
 ```bash
 curl -X POST "http://localhost:8000/workflows/run" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -H "Accept: text/event-stream" \
@@ -112,6 +118,7 @@ curl -X POST "http://localhost:8000/workflows/run" \
 ### Record Feedback
 ```bash
 curl -X POST "http://localhost:8000/workflows/feedback" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -124,7 +131,7 @@ curl -X POST "http://localhost:8000/workflows/feedback" \
 
 For development with auto-reload:
 ```bash
-python datus/api/server.py --reload
+datus-api --reload
 ```
 
 Note: `--daemon` and `--reload` are mutually exclusive.
@@ -133,7 +140,7 @@ Note: `--daemon` and `--reload` are mutually exclusive.
 
 ### Check if server is running
 ```bash
-python datus/api/server.py --action status
+datus-api --action status
 ```
 
 ### View logs
