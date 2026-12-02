@@ -424,15 +424,17 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
             nodeids:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/api/test_api_chat.py
               - tests/integration/adapters/test_starrocks.py
             notes: >
               The managed-plugin test installs the real policy package and exercises fresh-process
               CLI discovery, SQL row filtering, semantic argument rewriting, API context validation,
-              deny behavior, and user-permission precedence without an LLM.
+              deny behavior, and user-permission precedence. A live DeepSeek HTTP chat must return only
+              the scoped store and its freshly seeded amount after submitting unfiltered SQL.
           weekly_benchmark:
             status: covered
             notes: Baisheng weekly benchmark can run against StarRocks with request-scoped market filters.
@@ -1007,9 +1009,10 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
             nodeids:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
             notes: >

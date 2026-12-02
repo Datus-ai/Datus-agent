@@ -289,8 +289,11 @@ there is no source-build fallback.
 The wheel is installed through the real managed-plugin CLI into an isolated HOME,
 not the global Agent environment. The existing contract checks SQL row filtering,
 Dosi metrics, denied and unrestricted contexts, HTTP Chat enforcement, and native
-payload equality with the downloaded wheel, without an external LLM. The fixture
-accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
+payload equality with the downloaded wheel. The nightly group also starts the checkout's
+HTTP server and calls DeepSeek using the GitHub secret `CI_DEEPSEEK_API_KEY` and
+the variable `CI_DEEPSEEK_MODEL_NAME`. The model must submit unfiltered SQL, receive
+only the scoped row, and report its freshly seeded amount in the final chat reply.
+The fixture accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
 Agent uses its normal test environment,
 and Dosi stays on its published dependency. Nightly performs no Policy/Dosi Rust
 builds; Policy's own build/release workflows own those checks.

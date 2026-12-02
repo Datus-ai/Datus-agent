@@ -313,6 +313,13 @@ def live_workflow_server(workspace: Path):
         ),
         encoding="utf-8",
     )
+    with configured_api_server(workspace, config, "sales") as client:
+        yield client, database
+
+
+@contextmanager
+def configured_api_server(workspace: Path, config: Path, datasource: str):
+    """Run this checkout's API using the supplied project and its managed plugin store."""
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
@@ -330,7 +337,7 @@ def live_workflow_server(workspace: Path):
                 "--config",
                 str(config),
                 "--datasource",
-                "sales",
+                datasource,
                 "--no-interactive",
                 "--workflow",
                 "gen_sql_agentic",
@@ -351,7 +358,7 @@ def live_workflow_server(workspace: Path):
                 time.sleep(0.25)
             else:
                 pytest.fail(f"Live API failed to start (exit={process.poll()}); see {log}")
-            yield client, database
+            yield client
         finally:
             process.terminate()
             try:
