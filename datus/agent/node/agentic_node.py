@@ -3183,28 +3183,28 @@ class AgenticNode(Node):
         # inject candidates actually contributed by an installed adapter; class-
         # declared required skills retain their fail-fast contract.
         # When the bound adapter is unidentified, every known dialect is secondary.
+        required_skill_names = set(required_skills)
         primary_count = 0 if database_candidates and getattr(self.db_func_tool, "bound_db_type", None) == "" else 1
         primary = database_candidates[:primary_count]
         database_skills = [name for name in primary if self.skill_manager.get_skill(name) is not None]
-        secondary_skills = database_candidates[primary_count:]
-        if secondary_skills:
+        optional_secondary = [name for name in database_candidates[primary_count:] if name not in required_skill_names]
+        optional_secondary_names = set(optional_secondary)
+        if optional_secondary:
             available = self.skill_manager.get_available_skills(
                 self.get_node_name(), self._available_skill_patterns(), node_class=self.get_node_class_name()
             )
             available_names = {skill.name for skill in available}
-            database_skills.extend(name for name in secondary_skills if name in available_names)
-            required_skills = [name for name in required_skills if name not in secondary_skills]
+            database_skills.extend(name for name in optional_secondary if name in available_names)
         skills_to_inject = list(dict.fromkeys([*required_skills, *database_skills]))
         if not skills_to_inject:
             return ""
 
-        required_skill_names = set(required_skills)
         sections = []
         for skill_name in skills_to_inject:
             success, message, content = self.skill_manager.load_skill(
                 skill_name,
                 self._required_skill_agent(skill_name),
-                check_permission=skill_name in secondary_skills,
+                check_permission=skill_name in optional_secondary_names,
                 node_class=self.get_node_class_name(),
             )
             if not success or not content:

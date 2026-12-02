@@ -584,6 +584,32 @@ class TestBoundDatabaseSkillSnapshot:
         assert node._get_session_system_prompt("1.2") == prompt
         assert node.build_count == 1
 
+    def test_explicit_required_secondary_skill_preserves_fail_fast_and_bypasses_patterns(
+        self, session_manager, snapshot_skills
+    ):
+        from datus.utils.exceptions import DatusException
+
+        class _RequiredSecondaryNode(_DialectSnapshotNode):
+            REQUIRED_SKILLS = "db-postgresql-sql"
+
+        class _MissingRequiredSecondaryNode(_DialectSnapshotNode):
+            REQUIRED_SKILLS = "db-oracle-sql"
+
+        installed_tool = SimpleNamespace(bound_db_type="sqlite", accessible_db_types=("sqlite", "postgresql"))
+        node = _RequiredSecondaryNode(session_manager, _agent_config(), snapshot_skills, db_func_tool=installed_tool)
+        node.node_config["skills"] = "db-sqlite-*"
+        prompt = node._required_skill_context()
+        assert '<required_skill name="db-postgresql-sql">' in prompt
+        assert '<required_skill name="db-sqlite-sql">' in prompt
+
+        missing_tool = SimpleNamespace(bound_db_type="sqlite", accessible_db_types=("sqlite", "oracle"))
+        missing_node = _MissingRequiredSecondaryNode(
+            session_manager, _agent_config(), snapshot_skills, db_func_tool=missing_tool
+        )
+        missing_node.node_config["skills"] = "db-sqlite-*"
+        with pytest.raises(DatusException, match="db-oracle-sql"):
+            missing_node._required_skill_context()
+
 
 class TestSnapshotMeta:
     @pytest.mark.parametrize("explicit,node_version,expected", [(None, "0.9", "0.9"), ("1.1", "0.9", "1.1")])
