@@ -33,6 +33,7 @@ async def init_local_schema_async(
     init_database_name: str = "",
     pool_size: int = 4,
     emit: Optional[BatchEventEmitter] = None,
+    init_schema_name: Optional[str] = None,
 ):
     """Async version: Initialize local schema from the configured database.
 
@@ -74,6 +75,7 @@ async def init_local_schema_async(
         init_database_name,
         pool_size,
         emit,
+        init_schema_name=init_schema_name,
     )
 
 
@@ -149,7 +151,7 @@ def init_local_schema(
                 db_config,
                 db_manager,
                 database_name=database,
-                schema_name="",
+                schema_name=init_schema_name or "",
                 table_type=table_type,
                 build_mode=build_mode,
                 event_helper=event_helper,
@@ -235,9 +237,8 @@ def init_duckdb_schema(
     build_mode: str = "overwrite",
     event_helper: Optional[BatchEventHelper] = None,
 ):
-    # means schema_name here
     database_name = database_name or getattr(db_config, "database", "")
-    schema_name = schema_name or getattr(db_config, "schema", "")
+    table_schema = schema_name or getattr(db_config, "schema", "")
 
     all_schema_tables, all_value_tables = exists_table_value(
         table_lineage_store,
@@ -252,7 +253,7 @@ def init_duckdb_schema(
     sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
     if table_type == "table" or table_type == "full":
         # Get all tables with DDL
-        tables = sql_connector.get_tables_with_ddl(schema_name=schema_name)
+        tables = sql_connector.get_tables_with_ddl(schema_name=table_schema)
         for table in tables:
             if not table.get("database_name"):
                 table["database_name"] = database_name
@@ -270,7 +271,8 @@ def init_duckdb_schema(
         )
 
     if (table_type == "view" or table_type == "full") and hasattr(sql_connector, "get_views_with_ddl"):
-        views = sql_connector.get_views_with_ddl(schema_name=database_name)
+        # Preserve the existing view scope when no schema filter was requested.
+        views = sql_connector.get_views_with_ddl(schema_name=schema_name or database_name)
         store_tables(
             table_lineage_store,
             database_name,

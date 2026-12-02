@@ -856,21 +856,24 @@ class TestInitLocalSchema:
         mock_init_sqlite.assert_called_once()
         assert mock_init_sqlite.call_args.kwargs["database"] == "db2"
 
-    def test_duckdb_does_not_pass_database_filter_as_schema_name(self):
-        """init_database_name must not leak into DuckDB's schema_name argument."""
+    @pytest.mark.parametrize(
+        "selection,table_schema,view_schema",
+        [(None, "analytics", "db2"), ("finance", "finance", "finance")],
+    )
+    def test_duckdb_does_not_pass_database_filter_as_schema_name(self, selection, table_schema, view_schema):
         from datus.storage.schema_metadata.local_init import init_local_schema
 
-        mock_store = MagicMock()
-        agent_config, _ = self._make_real_agent_config(db_type=DBType.DUCKDB, db_name="db1")
+        agent_config, db = self._make_real_agent_config(db_type=DBType.DUCKDB, db_name="db1")
+        db.schema = "analytics"
         agent_config.list_databases.return_value = ["db1", "db2"]
-        db_manager, _ = _make_db_manager()
+        manager, connector = _make_db_manager()
 
-        with patch("datus.storage.schema_metadata.local_init.init_duckdb_schema") as mock_init_duckdb:
-            init_local_schema(mock_store, agent_config, db_manager, init_database_name="db2")
+        with patch("datus.storage.schema_metadata.local_init.exists_table_value", return_value=({}, set())):
+            init_local_schema(MagicMock(), agent_config, manager, init_database_name="db2", init_schema_name=selection)
 
-        mock_init_duckdb.assert_called_once()
-        assert mock_init_duckdb.call_args.kwargs["database_name"] == "db2"
-        assert mock_init_duckdb.call_args.kwargs["schema_name"] == ""
+        manager.get_conn.assert_called_once_with("test_ns", "db2")
+        connector.get_tables_with_ddl.assert_called_once_with(schema_name=table_schema)
+        connector.get_views_with_ddl.assert_called_once_with(schema_name=view_schema)
 
     @pytest.mark.parametrize("connection_database,init_database", [("", ""), ("TENANT", ""), ("TENANT", "TENANT")])
     def test_schema_only_datasource_stores_metadata_without_database_namespace(
@@ -915,10 +918,11 @@ class TestInitLocalSchema:
         assert values == []
         store.after_init.assert_called_once_with(build_mode="overwrite")
 
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("selection,expected", [(None, ""), ("", ""), ("finance", "finance")])
-    def test_databricks_bootstrap_switches_catalog_before_collecting_schema(self, selection, expected):
+    async def test_databricks_bootstrap_switches_catalog_before_collecting_schema(self, selection, expected):
         from datus.schemas.database_context import DatabaseExecutionContext
-        from datus.storage.schema_metadata.local_init import init_local_schema
+        from datus.storage.schema_metadata.local_init import init_local_schema_async
 
         config, db = self._make_real_agent_config("databricks", db_name="")
         db.catalog, db.schema = "main", "analytics"
@@ -931,7 +935,7 @@ class TestInitLocalSchema:
                 side_effect=lambda key, **_: key in {"catalog", "schema"},
             ),
         ):
-            init_local_schema(
+            await init_local_schema_async(
                 MagicMock(), config, manager, table_type="table", init_catalog_name="other", init_schema_name=selection
             )
         manager.get_conn.assert_called_once_with(
