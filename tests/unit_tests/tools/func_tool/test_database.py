@@ -3824,6 +3824,8 @@ class TestHeaderRowNormalisation:
             result = tool.load_file_as_table(path="book.xlsx", range="A1:B2")
         assert result.success == 0
         assert "inspect_only=true" in result.error
+        assert "register" in result.error.lower()
+        assert "omit" in result.error.lower()
         load.assert_not_called()
 
 

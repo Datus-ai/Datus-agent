@@ -305,6 +305,7 @@ class ValidationIssue(BaseModel):
     severity: Literal["error", "warning", "info"] = Field(..., description="Severity level: error, warning, info")
     message: str = Field(..., description="Issue description")
     location: Optional[str] = Field(None, description="Location in config where issue was found")
+    repair_hint: Optional[str] = Field(default=None, exclude=True, description="Hint included at the end of message")
 
 
 class ValidationResult(BaseModel):

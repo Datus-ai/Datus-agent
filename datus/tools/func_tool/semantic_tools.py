@@ -39,6 +39,7 @@ from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
 from datus.tools.semantic_tools.dosi.attribution_text import render_attribution
 from datus.tools.semantic_tools.dosi.engine import has_model_files
+from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -546,6 +547,9 @@ def extract_time_query_capabilities(raw_dimensions) -> Dict[str, Any]:
 def _serialize_validation_issue(issue) -> dict:
     if hasattr(issue, "model_dump"):
         issue_data = issue.model_dump(mode="json")
+        if isinstance(issue, ValidationIssue) and issue.repair_hint:
+            issue_data["message"] = issue.message.removesuffix(f" | {issue.repair_hint}")
+            issue_data["hint"] = issue.repair_hint
     else:
         issue_data = {"severity": "error", "message": str(issue)}
 
@@ -556,8 +560,13 @@ def _serialize_validation_issue(issue) -> dict:
 
 
 def _is_no_metrics_present_issue(issue: dict) -> bool:
-    message = str(issue.get("message") or "")
-    return NO_METRICS_PRESENT_MESSAGE in message
+    # MetricFlow exposed this uncoded error both as plain text and as a serialized validation issue.
+    if issue.get("severity") != "error" or issue.get("code"):
+        return False
+    return issue.get("message") in (
+        NO_METRICS_PRESENT_MESSAGE,
+        f"message='{NO_METRICS_PRESENT_MESSAGE}' context=None",
+    )
 
 
 def _validation_has_errors(issues: List[dict]) -> bool:
@@ -582,12 +591,19 @@ def _compact_validation_issues(
     compact: List[_CompactValidationIssue] = []
     for issue in issues[:limit]:
         message = str(issue.get("message") or "").strip()
-        if len(message) > message_limit:
-            message = f"{message[:message_limit]}... [truncated]"
+        hint = issue.get("hint")
+        suffix = f" | {hint}" if hint else ""
+        # Reserve up to half for the cause. Either part can use any space the other doesn't need.
+        hint_limit = message_limit - min(len(message), message_limit // 2)
+        if len(suffix) > hint_limit:
+            suffix = suffix[: max(0, hint_limit - 3)] + "..."[:hint_limit]
+        detail_limit = message_limit - len(suffix)
+        if len(message) > detail_limit:
+            message = f"{message[:detail_limit]}... [truncated]"
         compact.append(
             _CompactValidationIssue(
                 severity=str(issue.get("severity") or "error").lower(),
-                message=message,
+                message=message + suffix,
                 location=issue.get("location"),
             )
         )
@@ -602,21 +618,14 @@ def _compact_validation_issues(
 
 
 def _format_validation_error(issues: List[dict]) -> str:
-    count = len(issues)
-    if count == 0:
-        return "0 validation errors"
-
-    messages = []
-    for issue in issues[:3]:
-        message = str(issue.get("message") or "").strip()
-        if message:
-            messages.append(message)
-
-    if not messages:
-        return f"{count} validation errors"
-
-    suffix = f"; ... {count - len(messages)} more" if count > len(messages) else ""
-    return f"{count} validation errors: {'; '.join(messages)}{suffix}"
+    errors = [issue for issue in issues if issue.get("severity") == "error"]
+    if not errors:
+        return "Semantic validation failed"
+    first = _one_line(errors[0].get("message") or "")
+    if len(first) > 120:
+        first = first[:120].rstrip() + "..."
+    summary = f"{len(errors)} validation errors"
+    return f"{summary}: {first}" if first else summary
 
 
 def _run_async(coro):
@@ -2618,7 +2627,7 @@ class SemanticTools:
                 effective_issues = [issue for issue in issues_data if not _is_no_metrics_present_issue(issue)]
 
             effective_valid = validation_result.valid or (
-                scope == "semantic_model" and not _validation_has_errors(effective_issues)
+                _validation_has_errors(ignored_issues) and not _validation_has_errors(effective_issues)
             )
 
             if issues_data:
@@ -2669,7 +2678,7 @@ class SemanticTools:
             tool_result = FuncToolResult(
                 success=1 if effective_valid else 0,
                 result=result_payload,
-                error=None if effective_valid else _format_validation_error(compact_issues),
+                error=None if effective_valid else _format_validation_error(effective_issues),
             )
             if self.generation_evidence:
                 self.generation_evidence.record_validation_result(tool_result)

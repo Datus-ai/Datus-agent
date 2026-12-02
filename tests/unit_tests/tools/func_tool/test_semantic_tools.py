@@ -2071,6 +2071,15 @@ class TestGetDataset:
 
 
 class TestValidateSemantic:
+    @pytest.fixture
+    def file_validation_tool(self, tmp_path, semantic_tools):
+        from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
+
+        model_file = tmp_path / "model.yaml"
+        model_file.write_text("version: 0.2.0.dev0\nname: model\ndatasets: []\n")
+        semantic_tools._runtime = DosiRuntime(DosiConfig(semantic_model_path=str(model_file)))
+        return semantic_tools
+
     def test_valid_result(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         evidence = GenerationEvidence()
@@ -2130,48 +2139,80 @@ class TestValidateSemantic:
         assert "compiled_metrics" not in result.result
         assert evidence.compiled_validation_passed(artifact, ["revenue"])
 
-    def test_invalid_result(self, semantic_tools_with_runtime):
-        tool, mock_runtime = semantic_tools_with_runtime
+    @pytest.mark.parametrize("scope", ["all", "semantic_model"])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "bad config",
+            'bad config: unknown version "No metrics present in the model."',
+            {"code": "invalid_datus_extension", "message": "No metrics present in the model."},
+        ],
+        ids=["plain", "quoted-text", "coded-error"],
+    )
+    def test_invalid_result(self, file_validation_tool, scope, error):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
+
+        tool = file_validation_tool
         evidence = GenerationEvidence()
         tool.generation_evidence = evidence
-
-        mock_issue = Mock()
-        mock_issue.model_dump.return_value = {"severity": "error", "message": "bad config"}
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = [mock_issue]
-
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
-            result = tool.validate_semantic()
+        with patch.object(load_binding(), "validate", return_value={"valid": False, "compile_errors": [error]}):
+            result = tool.validate_semantic(scope=scope)
 
         assert result.success == 0
         assert result.result["valid"] is False
         assert len(result.result["issues"]) == 1
+        assert result.result["issues"][0]["severity"] == "error"
+        detail = error if isinstance(error, str) else error["message"]
+        assert detail in result.result["issues"][0]["message"]
+        assert result.result["ignored_issues"] == []
         assert "1 validation errors" in result.error
-        assert "bad config" in result.error
+        assert detail in result.error
         assert evidence.validation_passed is False
 
-    def test_invalid_result_is_compact_for_large_backend_errors(self, semantic_tools_with_runtime):
-        tool, _ = semantic_tools_with_runtime
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = []
-        for index in range(20):
-            issue = Mock()
-            issue.model_dump.return_value = {
-                "severity": "error",
-                "message": f"issue {index}: " + ("x" * 5000),
-            }
-            mock_validation.issues.append(issue)
+    def test_invalid_result_is_compact_for_large_backend_errors(self, file_validation_tool):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
 
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
-            result = tool.validate_semantic()
+        hint = "Check the referenced dataset column."
+        native = {
+            "valid": False,
+            "issues": [{"severity": "warning", "message": "issue 0"}],
+            "compile_errors": [
+                {
+                    "code": "unknown_column",
+                    "location": f"metric_{index}",
+                    "message": f"issue {index}: " + ("x" * 5000 if index != 2 else "quantity"),
+                    "hint": hint,
+                }
+                for index in range(1, 20)
+            ],
+        }
+        native["compile_errors"][2]["hint"] = "Check the model alias. " * 100
+        for index, size in enumerate((550, 595, 596, 597), start=3):
+            native["compile_errors"][index].update(
+                message="column quantity does not exist",
+                hint=f"Check metric {index}. ".ljust(size, "x"),
+            )
+        with patch.object(load_binding(), "validate", return_value=native):
+            result = file_validation_tool.validate_semantic()
 
         assert result.success == 0
         assert result.result["issue_count"] == 20
         assert len(result.result["issues"]) == 9
+        messages = [issue["message"] for issue in result.result["issues"]]
+        assert sum(message.count(hint) for message in messages) == 1
+        assert "issue 1:" in messages[1] and "[truncated]" in messages[1]
+        assert "issue 2: quantity" in messages[2]
+        assert "issue 3:" in messages[3] and "Check the model alias." in messages[3]
+        for index, message in enumerate(messages[4:8], start=3):
+            assert "unknown_column: column quantity does not exist" in message
+            assert f"Check metric {index}." in message
+        assert all(len(message) <= 600 + len("... [truncated]") for message in messages)
         assert len(json.dumps(result.result, ensure_ascii=False)) < 8_000
-        assert len(result.error) < 2_500
+        assert "19 validation errors" in result.error
+        assert "issue 1" in result.error
+        assert "issue 0" not in result.error
+        assert "issue 2:" not in result.error
+        assert len(result.error) < 200
         assert "additional validation issue" in result.result["issues"][-1]["message"]
 
     def test_all_scope_keeps_no_metrics_validation_error(self, semantic_tools_with_runtime):
@@ -2197,30 +2238,36 @@ class TestValidateSemantic:
         assert result.result["ignored_issues"] == []
         assert evidence.validation_passed is False
 
-    def test_semantic_model_scope_ignores_no_metrics_validation_error(self, semantic_tools_with_runtime):
-        tool, mock_runtime = semantic_tools_with_runtime
+    @pytest.mark.parametrize(
+        "issues",
+        [
+            ["No metrics present in the model."],
+            [{"severity": "error", "message": "message='No metrics present in the model.' context=None"}],
+            [],
+        ],
+        ids=["plain", "legacy-metricflow", "unexplained-failure"],
+    )
+    def test_semantic_model_scope_only_overrides_no_metrics_failure(self, file_validation_tool, issues):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
+
+        tool = file_validation_tool
         evidence = GenerationEvidence()
         tool.generation_evidence = evidence
 
-        mock_issue = Mock()
-        mock_issue.model_dump.return_value = {
-            "severity": "error",
-            "message": "No metrics present in the model.",
-        }
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = [mock_issue]
-
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
+        with patch.object(load_binding(), "validate", return_value={"valid": False, "issues": issues}):
             with patch.object(tool, "_reload_runtime", return_value=True):
                 result = tool.validate_semantic(scope="semantic_model")
 
-        assert result.success == 1
-        assert result.result["valid"] is True
+        has_no_metrics_issue = bool(issues)
+        assert result.success == int(has_no_metrics_issue)
+        assert result.result["valid"] is has_no_metrics_issue
         assert result.result["issues"] == []
-        assert result.result["ignored_issues"] == [{"severity": "error", "message": "No metrics present in the model."}]
+        assert result.result["ignored_issue_count"] == len(issues)
+        assert result.result["ignored_issues"] == [
+            {"severity": "error", "message": issue} if isinstance(issue, str) else issue for issue in issues
+        ]
         assert result.result["scope"] == "semantic_model"
-        assert evidence.validation_passed is True
+        assert evidence.validation_passed is has_no_metrics_issue
 
     def test_semantic_model_scope_keeps_real_validation_errors(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime

@@ -55,7 +55,11 @@ def test_complete_skill_patterns_compile_with_native_engine(dialect):
 
 
 def test_native_authoring_errors_explain_complete_object_repairs():
-    from datus.tools.semantic_tools.dosi.authoring import dosi_validation_text_payload
+    from datus.tools.semantic_tools.dosi.authoring import (
+        DosiAuthoringError,
+        dosi_validation_text_payload,
+        validate_dosi_document,
+    )
 
     document = yaml.safe_load(_advanced_model("STARROCKS"))
     metrics = document["metrics"]
@@ -63,16 +67,28 @@ def test_native_authoring_errors_explain_complete_object_repairs():
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     mismatch = next(e for e in result["compile_errors"] if e["code"] == "derive_expression_mismatch")
     assert "does not generate" in mismatch["hint"]
-    assert "rejected batch" in mismatch["hint"]
-    from datus.tools.semantic_tools.dosi.model import validation_messages
-
-    assert "metric 'average_order_value'" in "; ".join(validation_messages(result))
-
-    metrics[2] = yaml.safe_load(_advanced_model("STARROCKS"))["metrics"][2]
+    second_ratio = copy.deepcopy(metrics[2])
+    second_ratio["name"] = "another_ratio"
+    second_ratio["expression"]["dialects"][0]["expression"] = "COUNT(DISTINCT orders.order_id)"
+    metrics.append(second_ratio)
     metrics[3]["expression"]["dialects"][0]["expression"] = "RANK() OVER (ORDER BY SUM(orders.amount))"
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     window = next(e for e in result["compile_errors"] if e["code"] == "window_in_metric")
     assert "capability-window.yaml" in window["hint"]
+    with pytest.raises(DosiAuthoringError) as rejected:
+        validate_dosi_document(document)
+    text = str(rejected.value)
+    assert "derive_expression_mismatch (2)" in text.splitlines()[0]
+    assert "window_in_metric" in text.splitlines()[0]
+    for issue in result["compile_errors"]:
+        assert issue["location"] in text
+        assert issue["message"] in text
+    assert {"metric 'average_order_value'", "metric 'another_ratio'"} <= {
+        issue["location"] for issue in result["compile_errors"]
+    }
+    assert text.count("capability-derive.yaml") == 1
+    assert text.count("capability-window.yaml") == 1
+    assert "rejected batch" not in text
 
 
 @pytest.fixture

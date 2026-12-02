@@ -2624,7 +2624,14 @@ class DBFuncTool(BulkQueryTools):
                     return FuncToolResult(result=details)
 
                 if range or include:
-                    return FuncToolResult(success=0, error="range and include require inspect_only=true.")
+                    return FuncToolResult(
+                        success=0,
+                        error=(
+                            "range and include require inspect_only=true. "
+                            "To inspect cells, retry with inspect_only=true. "
+                            "To register the file as a table, omit range and include."
+                        ),
+                    )
 
                 loaded, skipped = load_file(
                     target,

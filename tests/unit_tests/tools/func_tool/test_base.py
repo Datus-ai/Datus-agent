@@ -244,6 +244,31 @@ class TestTransToFunctionTool:
         assert "Invalid JSON" in result["error"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("tail, at_end", [("}", False), ("", True)])
+    async def test_malformed_arguments_log_parse_position_without_argument_values(self, monkeypatch, tail, at_end):
+        class FileTool:
+            @tool_contract(access="restricted", direct_call=False, category="tools")
+            def inspect(self, path: str, header_row: int = 1) -> FuncToolResult:
+                pytest.fail("Malformed arguments must not reach the tool")
+
+        warning = MagicMock()
+        monkeypatch.setattr("datus.tools.func_tool.base.logger.warning", warning)
+        incomplete = '{"path":"private.xlsx","header_row":'
+        raw = incomplete + tail
+        context = SimpleNamespace(tool_arguments=raw, tool_call={"arguments": raw}, tool_call_id="call_fixture")
+        result = await self._make_tool_from_method(FileTool().inspect).on_invoke_tool(context, raw)
+
+        assert result["success"] == 0
+        assert json.loads(context.tool_arguments)["path"] == "private.xlsx"
+        assert context.tool_call["arguments"] == context.tool_arguments
+        warning.assert_called_once()
+        assert warning.call_args.kwargs["tool_call_id"] == "call_fixture"
+        assert warning.call_args.kwargs["json_error_position"] == len(incomplete)
+        assert warning.call_args.kwargs["json_input_length"] == len(raw)
+        assert warning.call_args.kwargs["json_error_at_end"] is at_end
+        assert "private.xlsx" not in str(warning.call_args)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("second_path", ["SKILL.md", "unexpected.md"])
     async def test_duplicate_paths_do_not_write_either_file(self, tmp_path, second_path):
         original = tmp_path / "SKILL.md"

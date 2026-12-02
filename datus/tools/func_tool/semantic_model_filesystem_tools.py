@@ -53,10 +53,11 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
     @tool_contract(access="write", direct_call=False)
     def edit_file(self, path: str, old_string: str, new_string: str) -> FuncToolResult:  # type: ignore[override]
-        """Replace one exact text occurrence on the selected target, validating before writing.
+        """Apply one exact text replacement on the selected target after whole-model validation.
 
         Prefer dataset/metric upserts for those objects; use this for relationships or metadata.
-        A failed whole-model validation writes nothing.
+        Loading a legacy model may upgrade its on-disk format before validation.
+        On validation failure, written=False means the requested replacement was not applied.
 
         Args:
             path: Path of the once-selected semantic model.
@@ -121,7 +122,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             if validation_error:
                 return FuncToolResult(
                     success=0,
-                    error=f"Invalid OSI semantic model edit: {validation_error}",
+                    error=f"Invalid OSI semantic model edit: {validation_error}\nThe requested edit was not applied.",
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:
