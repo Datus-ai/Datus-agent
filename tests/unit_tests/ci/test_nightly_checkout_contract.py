@@ -399,9 +399,26 @@ def test_nightly_runs_postgresql_storage_adapter_tests_from_checkout():
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
 
     assert 'STORAGE_ADAPTERS_ROOT="$(default_repo_root' in script
-    assert 'run_logged "PostgreSQL Storage Adapter Tests"' in script
+    assert 'run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env' in script
     assert 'uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests"' in script
     assert '"PostgreSQL Storage Adapter Tests"' in script.split("DOCKER_GROUPS=(", maxsplit=1)[1]
+
+
+@pytest.mark.parametrize(("run_id", "expected"), [("ci-run", "true"), ("", "false")])
+def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expected):
+    wrapper = _bash_function_source("run_postgresql_storage_tests")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            wrapper + "\n" + """run_postgresql_storage_tests bash -c 'echo "$TESTCONTAINERS_RYUK_DISABLED"; exit 7'""",
+        ],
+        env={**os.environ, "DATUS_TEST_RUN_ID": run_id, "TESTCONTAINERS_RYUK_DISABLED": "false"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 7
+    assert result.stdout.strip() == expected
 
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
