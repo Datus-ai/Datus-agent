@@ -300,10 +300,12 @@ def test_invalid_plugin_context_requirements_fail_closed(monkeypatch, answer):
 
 
 def test_empty_legacy_metric_provider_needs_no_connection(monkeypatch):
-    legacy = SimpleNamespace(policies=[], before_metric_read=lambda **kwargs: None)
+    legacy = SimpleNamespace(policies=[], before_metric_read=Mock(), before_sql_read=Mock(), after_read_result=Mock())
     runtime = runtime_with(legacy, monkeypatch)
     assert not runtime.requires_bound_read({})
     assert runtime.bind_read(connector=None, datasource="warehouse", policy_context={}) is None
+    assert not runtime.protects_raw_reads({}, datasource="warehouse")
+    assert runtime.protects_raw_reads({"region": "west"}, datasource="warehouse")
 
 
 @pytest.mark.parametrize("sql", ["SHOW TABLES", "DESCRIBE main.orders"])
@@ -758,6 +760,7 @@ def test_raw_reads_respect_an_independent_read_hook(datasource_policy, hook):
     datasource_policy["other"] = lambda _: SimpleNamespace(**{hook: Mock()})
     runtime = PolicyRuntime(config())
     assert runtime.protects_raw_reads({"region": "west"}, datasource="native")
+    assert runtime.protects_raw_reads({}, datasource="native")
     assert runtime.bind_read(connector=None, datasource="native", policy_context={"region": "west"}) is None
 
 

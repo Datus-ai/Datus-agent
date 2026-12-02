@@ -358,15 +358,15 @@ class PolicyRuntime:
             return True
         if not datasource:
             return bool(self._runtimes)
-        # An ordinary read runs these hooks without a native binding. Raw reads cannot run them.
-        return any(
-            not callable(getattr(runtime, "requires_bound_read", None))
-            and any(
-                callable(getattr(runtime, hook, None))
-                for hook in ("before_sql_read", "after_read_result", "after_read_batch")
-            )
-            for _, runtime in self._runtimes
-        )
+        read_hooks = ("before_sql_read", "after_read_result", "after_read_batch")
+        for _, runtime in self._runtimes:
+            if callable(getattr(runtime, "requires_bound_read", None)):
+                continue  # This provider already answered for the selected datasource.
+            if not policy_context and getattr(runtime, "policies", None) == []:
+                continue  # An empty legacy rule list has no work without a request policy context.
+            if any(callable(getattr(runtime, hook, None)) for hook in read_hooks):
+                return True
+        return False
 
     def bind_read(self, *, connector: Any, datasource: Optional[str], policy_context: Optional[Dict[str, Any]]):
         context = self._normalize_context(policy_context)
