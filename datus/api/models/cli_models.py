@@ -33,6 +33,8 @@ class ExecuteSQLInput(BaseModel):
     # runs on the project's default warehouse instead.
     datasource: Optional[str] = Field(None, description="Datasource to execute against; null means the current one")
     database_name: Optional[str] = Field(None, description="Database name")
+    catalog_name: Optional[str] = Field(None, description="Target catalog for a schema selection")
+    schema_name: Optional[str] = Field(None, description="Target schema; an empty string clears the selection")
     sql_query: str = Field(..., description="SQL query to execute")
     result_format: str = Field("arrow", description="Result format (arrow, csv, json)")
     system: bool = Field(False, description="Whether this is a system command")

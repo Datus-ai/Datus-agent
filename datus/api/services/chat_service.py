@@ -713,7 +713,11 @@ class ChatService:
             context = None
             if raw_context:
                 try:
-                    context = DatabaseExecutionContext.from_mapping(json.loads(raw_context)).to_dict()
+                    saved = DatabaseExecutionContext.from_mapping(json.loads(raw_context))
+                    context = saved.to_dict()
+                    source = self.agent_config.datasource_configs.get(saved.datasource)
+                    if getattr(source, "type", None) == "databricks":
+                        context["schema"] = saved.schema
                 except (ValueError, TypeError, AttributeError):
                     logger.warning("Ignoring malformed execution context for session %s", session_id)
             return Result[ChatHistoryData](

@@ -52,6 +52,7 @@ async def init_local_schema_async(
         table_type: Which object types to initialise
         init_catalog_name: Optional catalog filter
         init_database_name: Optional database filter
+        init_schema_name: Optional native schema filter
         pool_size: Reserved for future multi-threading support
         emit: Optional callback to stream BatchEvent progress events
     """
@@ -86,6 +87,7 @@ def init_local_schema(
     init_database_name: str = "",
     pool_size: int = 4,  # TODO: support multi-threading
     emit: Optional[BatchEventEmitter] = None,
+    init_schema_name: Optional[str] = None,
 ):
     """Initialize local schema from the configured database.
 
@@ -97,6 +99,7 @@ def init_local_schema(
         table_type: Which object types to initialise
         init_catalog_name: Optional catalog filter
         init_database_name: Optional database filter
+        init_schema_name: Optional native schema filter
         pool_size: Reserved for future multi-threading support
         emit: Optional callback to stream BatchEvent progress events
     """
@@ -159,6 +162,7 @@ def init_local_schema(
                 db_manager,
                 catalog_name=init_catalog_name,
                 database_name=database or init_database_name,
+                schema_name=init_schema_name,
                 table_type=table_type,
                 build_mode=build_mode,
                 event_helper=event_helper,
@@ -289,13 +293,19 @@ def init_other_three_level_schema(
     table_type: TABLE_TYPE = "table",
     build_mode: str = "overwrite",
     event_helper: Optional[BatchEventHelper] = None,
+    schema_name: Optional[str] = None,
 ):
     db_type = db_config.type
     database_name = database_name or getattr(db_config, "database", "")
-    schema_name = getattr(db_config, "schema", "")
-    catalog_name = catalog_name or getattr(db_config, "catalog", "")
-
-    sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
+    configured_catalog = getattr(db_config, "catalog", "")
+    catalog_name = catalog_name or configured_catalog
+    if db_type == "databricks":
+        scope = db_config.schema_execution_context(agent_config.current_datasource, catalog_name, schema_name)
+        schema_name = scope.schema
+        sql_connector = db_manager.get_conn(scope.datasource, context=scope)
+    else:
+        schema_name = schema_name or getattr(db_config, "schema", "")
+        sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
 
     if not database_name and hasattr(sql_connector, "database_name"):
         database_name = getattr(sql_connector, "database_name", "")

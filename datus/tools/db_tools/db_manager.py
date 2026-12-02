@@ -519,7 +519,10 @@ class DBManager:
         if context is not None:
             if context.datasource != datasource or (context.database and context.database != db_name):
                 raise ValueError("Connection context does not match its datasource/database")
-            db_config = dataclasses.replace(db_config, catalog=context.catalog, schema=context.schema)
+            extra = db_config.extra
+            if db_config.is_databricks_warehouse:
+                extra = {k: v for k, v in (extra or {}).items() if k not in {"catalog", "schema", "schema_name"}}
+            db_config = dataclasses.replace(db_config, catalog=context.catalog, schema=context.schema, extra=extra)
             cache_key = (db_name, context.catalog, context.schema)
         key = (datasource, cache_key)
         with self._condition:

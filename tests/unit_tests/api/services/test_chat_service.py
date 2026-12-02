@@ -501,11 +501,21 @@ class TestChatServiceGetHistory:
         fake_sm.get_session_messages.return_value = raw_messages
         return patch("datus.api.services.chat_service.SessionManager", return_value=fake_sm)
 
-    def test_get_history_renders_assistant_actions(self, chat_svc):
+    @pytest.mark.parametrize("dialect", ["databricks", "sqlite"])
+    def test_get_history_renders_assistant_actions(self, chat_svc, monkeypatch, dialect):
         """Assistant actions convert to SSE payloads instead of erroring out."""
         raw = [{"role": "assistant", "actions": [self._assistant_response("a1", "hello")]}]
-        with self._patch_messages(raw):
+        source = chat_svc.agent_config.current_datasource
+        monkeypatch.setattr(chat_svc.agent_config.datasource_configs[source], "type", dialect)
+        coordinates = {"datasource": source, "catalog": "samples"}
+        with self._patch_messages(raw) as session_manager:
+            session_manager.return_value.load_session_meta.side_effect = lambda sid, key: (
+                json.dumps(coordinates) if key == "execution_context" else None
+            )
             result = chat_svc.get_history("sid")
+
+        expected = {**coordinates, "schema": ""} if dialect == "databricks" else coordinates
+        assert result.data.execution_context == expected
 
         assert result.success is True
         assert len(result.data.messages) == 1

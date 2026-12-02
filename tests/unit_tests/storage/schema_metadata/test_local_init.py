@@ -915,6 +915,32 @@ class TestInitLocalSchema:
         assert values == []
         store.after_init.assert_called_once_with(build_mode="overwrite")
 
+    @pytest.mark.parametrize("selection,expected", [(None, ""), ("", ""), ("finance", "finance")])
+    def test_databricks_bootstrap_switches_catalog_before_collecting_schema(self, selection, expected):
+        from datus.schemas.database_context import DatabaseExecutionContext
+        from datus.storage.schema_metadata.local_init import init_local_schema
+
+        config, db = self._make_real_agent_config("databricks", db_name="")
+        db.catalog, db.schema = "main", "analytics"
+        manager, connector = _make_db_manager()
+        connector.schema_name = expected or "warehouse_default"
+        with (
+            patch("datus.storage.schema_metadata.local_init.exists_table_value", return_value=({}, set())),
+            patch(
+                "datus.storage.schema_metadata.local_init.supports_namespace",
+                side_effect=lambda key, **_: key in {"catalog", "schema"},
+            ),
+        ):
+            init_local_schema(
+                MagicMock(), config, manager, table_type="table", init_catalog_name="other", init_schema_name=selection
+            )
+        manager.get_conn.assert_called_once_with(
+            "test_ns", context=DatabaseExecutionContext("test_ns", "other", "", expected)
+        )
+        connector.get_tables_with_ddl.assert_called_once_with(
+            catalog_name="other", database_name="", schema_name=expected or "warehouse_default"
+        )
+
     def test_schema_only_datasource_filters_a_different_connection_target(self):
         from datus.storage.schema_metadata.local_init import init_local_schema
 

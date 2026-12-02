@@ -278,6 +278,9 @@ class DatasourceService:
             except Exception as exc:
                 logger.warning("Failed to list %ss in %s.%s.%s: %s", kind, catalog, database, schema, exc)
                 errors.append(f"{kind} catalog could not be read: {exc}")
+        if getattr(connector, "dialect", "") == "databricks":
+            # Warehouse listings contain qualified identifiers; the catalog tree carries their parents separately.
+            kinds = {parse_table_name_parts(name, "databricks")["table_name"]: kind for name, kind in kinds.items()}
         objects = [CatalogObject(name=name, kind=kinds[name]) for name in sorted(kinds)]
         return objects, "; ".join(errors) or None
 
@@ -299,6 +302,7 @@ class DatasourceService:
         has_schema = supports_namespace("schema", connector=connector, dialect=dialect)
         catalog_name = request.catalog_name or getattr(connector, "catalog_name", None)
         now = now_utc_iso()
+        schema_root = has_schema and not supports_namespace("database", connector=connector, dialect=dialect)
 
         def _disconnected(db_name: str) -> DatabaseInfo:
             return DatabaseInfo(
@@ -331,6 +335,7 @@ class DatasourceService:
                 uri=_get_uri(connector),
                 type=dialect,
                 current=(db_name == connector.database_name) if current is None else current,
+                root_kind="schema" if schema_root else "database",
                 catalog_name=catalog_name,
                 schema_name=schema,
                 connection_status="connected",
@@ -380,7 +385,8 @@ class DatasourceService:
         # addresses as schema.table, which is exactly the identifier such a dialect
         # accepts. Only when nothing else produced a root, so a dialect that does
         # report a database keeps its existing shape.
-        if not db_names and has_schema and not supports_namespace("database", connector=connector, dialect=dialect):
+        if not db_names and schema_root:
+            same_catalog = not request.catalog_name or request.catalog_name == connector.catalog_name
             try:
                 schemas = (
                     [request.schema_name]
@@ -393,7 +399,7 @@ class DatasourceService:
             except Exception as e:
                 logger.warning("Failed to get schemas for schema-only dialect=%s: %s", dialect, e)
                 # The only root we can name here is the connector's own schema.
-                return [_listing_failed(connector.schema_name, str(e), current=True)]
+                return [_listing_failed(connector.schema_name if same_catalog else "", str(e), current=same_catalog)]
 
             for schema in schemas:
                 try:
@@ -402,15 +408,18 @@ class DatasourceService:
                     )
                 except Exception as e:
                     logger.warning("Failed to get tables for schema=%s dialect=%s: %s", schema, dialect, e)
-                    db_infos.append(_listing_failed(schema, str(e), current=(schema == connector.schema_name)))
+                    db_infos.append(
+                        _listing_failed(schema, str(e), current=(same_catalog and schema == connector.schema_name))
+                    )
                     continue
 
                 db_infos.append(
                     DatabaseInfo(
                         name=schema,
+                        root_kind="schema",
                         uri=_get_uri(connector),
                         type=dialect,
-                        current=(schema == connector.schema_name),
+                        current=(same_catalog and schema == connector.schema_name),
                         catalog_name=catalog_name,
                         # Already the root: nesting it under itself would render the
                         # same name twice in a catalog tree.
@@ -667,7 +676,8 @@ class DatasourceService:
                         catalog_name=identity[0],
                         database_name=identity[1],
                         schema_name=identity[2],
-                        table_name=table_name,
+                        # Databricks parses the identifier again, including quoted literal dots.
+                        table_name=full_path if getattr(connector, "dialect", "") == "databricks" else table_name,
                     )
                     if not schema_info:
                         return Result(

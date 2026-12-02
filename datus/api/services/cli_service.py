@@ -31,6 +31,7 @@ from datus.schemas.action_history import (
     ActionRole,
     ActionStatus,
 )
+from datus.tools.db_tools.capabilities import get_effective_capabilities
 from datus.tools.db_tools.db_manager import DBManager
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_seconds
@@ -366,6 +367,21 @@ class CLIService:
                         errorCode=ErrorCode.SQL_EXECUTION_ERROR,
                         errorMessage="SQL execution was cancelled",
                     )
+                if request.database_name and connector.dialect == "databricks":
+                    return Result(
+                        success=False,
+                        errorCode=ErrorCode.INVALID_PARAMETERS,
+                        errorMessage="Select a schema for this datasource",
+                    )
+                if request.catalog_name is not None or request.schema_name is not None:
+                    capabilities = get_effective_capabilities(connector, connector.dialect)
+                    if "schema" in capabilities and "database" not in capabilities:
+                        if request.database_name:
+                            raise ValueError("Select a schema for this datasource")
+                        config = self.agent_config.datasource_configs[datasource]
+                        scope = config.schema_execution_context(datasource, request.catalog_name, request.schema_name)
+                        with self.db_manager.acquire_conn(datasource, context=scope) as scoped:
+                            return self._execute_resolved_sql(request, task_id, policy_context, datasource, scoped)
                 return self._execute_resolved_sql(request, task_id, policy_context, datasource, connector)
             finally:
                 execution_lock.release()

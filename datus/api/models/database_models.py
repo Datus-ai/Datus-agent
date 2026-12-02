@@ -16,7 +16,10 @@ class CatalogObject(BaseModel):
 class DatabaseInfo(BaseModel):
     """Information about a database connection."""
 
-    name: str = Field(..., description="Database name")
+    root_kind: Literal["database", "schema"] = Field(
+        default="database", description="Kind of namespace named by this row"
+    )
+    name: str = Field(..., description="Root namespace name")
     # Which configured datasource this database came from. A project can bind
     # several, and a client rendering them in one tree cannot address a table
     # without knowing which connection profile to reach it through.
