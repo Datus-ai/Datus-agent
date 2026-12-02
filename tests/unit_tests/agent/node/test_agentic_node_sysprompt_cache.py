@@ -376,7 +376,7 @@ class _DialectSnapshotNode(_SnapshotNode):
 @pytest.fixture
 def snapshot_skills(tmp_path):
     skills_dir = tmp_path / "snapshot_skills"
-    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql", "db-mssql-sql"):
+    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql", "db-mssql-sql", "db-postgresql-sql"):
         skill_dir = skills_dir / name
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(
@@ -401,6 +401,83 @@ def snapshot_db_tools(tmp_path):
 
 
 class TestBoundDatabaseSkillSnapshot:
+    def test_legacy_tool_uses_bound_connector_alias(self, session_manager, snapshot_skills):
+        from unittest.mock import MagicMock
+
+        tool = MagicMock()
+        tool.connector.get_type.return_value = "sqlserver"
+        node = _DialectSnapshotNode(session_manager, _agent_config(), snapshot_skills, db_func_tool=tool)
+        assert node._get_database_skill_candidates() == ["db-mssql-sql"]
+        assert "Instructions for db-mssql-sql" in node._get_session_system_prompt("1.2")
+
+    def test_scoped_dialects_and_reference_access_on_snapshot_replay(
+        self, session_manager, snapshot_skills, snapshot_db_tools, tmp_path, monkeypatch
+    ):
+        from unittest.mock import Mock, patch
+
+        from datus.configuration.agent_config import DbConfig
+        from datus.schemas.agent_models import SubAgentConfig
+        from datus.tools.db_tools.db_manager import DBManager
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+
+        configs = {
+            name: DbConfig(type=dialect)
+            for name, dialect in (
+                ("other", "mssql"),
+                ("sales", "postgres"),
+                ("local_files", "duckdb"),
+                ("main", "sqlite"),
+                ("archive", "postgresql"),
+            )
+        }
+        cfg = _agent_config(current_datasource="other", services=SimpleNamespace(datasources=configs))
+        cfg.current_db_configs = lambda: {**configs, "sales": {"type": "postgres"}}
+        cfg.sub_agent_config = lambda _: SubAgentConfig(
+            scoped_context={
+                "datasource": "main",
+                "tables_by_datasource": {k: "orders" for k in configs if k != "other"},
+            }
+        )
+        connector = snapshot_db_tools["sqlite_a"].connector
+        manager = Mock(spec=DBManager)
+        manager.get_conn.return_value = connector
+        with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+            tool = DBFuncTool(manager, agent_config=cfg, sub_agent_name="chat")
+        manager.reset_mock()
+        monkeypatch.setattr(connector, "connect", Mock(side_effect=AssertionError("unexpected connect")))
+        node = _DialectSnapshotNode(session_manager, cfg, snapshot_skills, db_func_tool=tool)
+        names = ["db-sqlite-sql", "db-duckdb-sql", "db-postgresql-sql"]
+        assert node._get_database_skill_candidates() == names
+        prompt = node._get_session_system_prompt("1.2")
+        assert re.findall(r'<required_skill name="([^"]+)">', prompt) == ["snapshot-guide", *names]
+        snapshot = session_manager.load_system_prompt_snapshot(node.session_id)
+        assert snapshot["database_skill"] == ",".join(names)
+        assert snapshot["injected_skills_sha256"] == hashlib.sha256(prompt.split("\n\n", 1)[1].encode()).hexdigest()
+
+        fresh_manager = SkillManager(config=snapshot_skills.config)
+        resumed = _DialectSnapshotNode(session_manager, cfg, fresh_manager, db_func_tool=tool)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        filesystem = FilesystemFuncTool(
+            root_path=str(workspace), strict=True, path_allowlist_provider=resumed._with_loaded_skill_roots
+        )
+        outside = tmp_path / "outside.md"
+        outside.write_text("private")
+        assert resumed._get_session_system_prompt("1.2") == prompt
+        assert resumed.build_count == 0
+        for name in names:
+            references = fresh_manager.get_skill(name).location / "references"
+            references.mkdir()
+            reference = references / "syntax.md"
+            reference.write_text(name)
+            escape = references / "escape.md"
+            escape.symlink_to(outside)
+            assert filesystem.read_file(str(reference)).result == name
+            assert not filesystem.write_file(str(reference), "changed").success
+            assert not filesystem.read_file(str(escape)).success
+        assert manager.mock_calls == []
+        connector.connect.assert_not_called()
+
     def test_same_named_skill_update_rebuilds_with_current_body(
         self, session_manager, snapshot_skills, snapshot_db_tools
     ):
@@ -909,15 +986,23 @@ class TestDatasourceReminder:
         turn = create_node_input("Show sales", node, datasource="sales", db_schema="primary_only")
         node.tools = []
         assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
+        snapshot_skills.permission_manager = PermissionManager(
+            PermissionConfig(
+                rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.ALLOW)]
+            )
+        )
         node.tools = SkillFuncTool(snapshot_skills, node.get_node_name()).available_tools()
+        prompt = node._get_session_system_prompt("1.2")
+        assert "Instructions for db-mssql-sql" in prompt
         reminder = node._build_datasource_reminder(turn)
         assert "Current datasource: sales (dialect: mssql, database: AdventureWorks2022)" in reminder
         assert "primary_only" not in reminder
         assert "Pass datasource='sales' to database tools" in reminder
-        assert "Load db-mssql-sql" in reminder
+        assert "Load db-mssql-sql" not in reminder
         assert "Instructions for db-sqlite-sql" in node._get_session_system_prompt("1.2")
 
         node.node_config["skills"] = "db-sqlite-*"
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
         assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
         node.node_config.pop("skills")
         snapshot_skills.permission_manager = PermissionManager(
@@ -925,9 +1010,25 @@ class TestDatasourceReminder:
                 rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.DENY)]
             )
         )
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
         restricted = node._build_datasource_reminder(turn)
         assert "Current datasource: sales (dialect: mssql" in restricted
         assert "Load db-mssql-sql" not in restricted
+
+        snapshot_skills.permission_manager = PermissionManager(
+            PermissionConfig(
+                rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.ASK)]
+            )
+        )
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
+        assert "Load db-mssql-sql" in node._build_datasource_reminder(turn)
+
+        # Even when the primary identity is unavailable, sales is still subject to ASK.
+        cfg.current_db_configs = lambda: {"sales": services.datasources["sales"]}
+        with patch.object(local.connector, "get_type", return_value=""):
+            assert node._get_database_skill_candidates() == ["db-mssql-sql"]
+            assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
+            assert "Load db-mssql-sql" in node._build_datasource_reminder(turn)
 
         node.db_func_tool = local
         assert "Current datasource: local (dialect: sqlite" in node._build_datasource_reminder(turn)

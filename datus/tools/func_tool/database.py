@@ -180,6 +180,14 @@ def _pattern_matches(pattern: str, value: str) -> bool:
     return fnmatchcase(value, normalized_pattern)
 
 
+def canonical_skill_dialect(value: Any) -> str:
+    """Map an adapter key or enum to its dialect skill name component."""
+    key = getattr(value, "value", value)
+    if not isinstance(key, str):
+        return ""
+    return connector_registry._resolve_key(key.strip()).replace("_", "-")
+
+
 @mcp_tool_class(
     name="db_tool",
     availability_property="has_db_tools",
@@ -627,6 +635,43 @@ class DBFuncTool(BulkQueryTools):
     def routable_datasources(self) -> tuple[str, ...]:
         """Named overrides this tool can route within its configured scope."""
         return tuple(self._datasources)
+
+    @staticmethod
+    def _config_skill_dialect(config: Any) -> str:
+        raw_type = config.get("type") if isinstance(config, dict) else getattr(config, "type", None)
+        return canonical_skill_dialect(raw_type)
+
+    @property
+    def bound_db_type(self) -> str:
+        """Identify the bound adapter, independently of whether any secondary is routable."""
+        if self._is_multi_connector:
+            config = self.agent_config.current_db_configs().get(self._default_datasource)
+            dialect = self._config_skill_dialect(config)
+            if dialect:
+                return dialect
+        connector = self._primary_connector
+        try:
+            get_type = getattr(connector, "get_type", None)
+            raw_type = get_type() if get_type is not None else getattr(connector, "dialect", None)
+            return canonical_skill_dialect(raw_type)
+        except Exception as exc:
+            logger.debug("Failed to read bound database type: %s", exc)
+            return ""
+
+    @property
+    def accessible_db_types(self) -> tuple[str, ...]:
+        """Return the bound dialect followed by distinct, routable secondary dialects."""
+        primary = self.bound_db_type
+        dialects = (primary,) if primary else ()
+        if not self._is_multi_connector:
+            return dialects
+        configs = self.agent_config.current_db_configs()
+        secondary = {
+            self._config_skill_dialect(configs.get(source))
+            for source in self.routable_datasources
+            if source != self._default_datasource
+        }
+        return (*dialects, *sorted(secondary - {"", primary}))
 
     @connection_scope
     def get_sql_generation_context(self, datasource: Optional[str] = None, database: str = "") -> Dict[str, Any]:
