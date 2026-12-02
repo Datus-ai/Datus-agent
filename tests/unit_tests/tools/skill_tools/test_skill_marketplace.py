@@ -167,21 +167,33 @@ class TestSkillManagerMarketplace:
         (builtin / "SKILL.md").write_text(SKILL_MD)
         monkeypatch.setattr(skill_config, "_builtin_skills_dir", lambda: str(packaged))
         monkeypatch.setattr(skill_config, "_adapter_skill_directories", lambda config: [])
+        other = project / "other"
+        other.mkdir(parents=True)
+        (other / "SKILL.md").write_text(SKILL_MD.replace("name: test-skill", "name: other"))
         config = SkillConfig.from_dict({"directories": [str(project)], "install_dir": str(installs)})
         manager = SkillManager(config=config)
         assert manager.get_skill("test-skill").location == builtin
+        assert manager.registry.remove_skill("other")
         monkeypatch.setattr(
             manager._get_marketplace_client(),
             "download_bundle",
             lambda name, version, dest: shutil.copytree(builtin, dest / name),
         )
         assert manager.install_from_marketplace("test-skill")[0]
+        assert manager.get_skill("test-skill").location == installs / "test-skill"
         assert SkillManager(config=config).get_skill("test-skill").location == installs / "test-skill"
+        assert manager.registry.remove_skill("test-skill")
+        assert manager.get_skill("test-skill").location == builtin
+
         shutil.copytree(builtin, project / "test-skill")
+        assert manager.install_from_marketplace("test-skill")[0]
+        assert manager.get_skill("test-skill").location == project / "test-skill"
+        assert manager.get_skill("other") is None
+        assert (other / "SKILL.md").is_file()
         assert SkillManager(config=config).get_skill("test-skill").location == project / "test-skill"
 
     def test_refresh_during_detached_install_waits_for_replacement(self, tmp_path, monkeypatch):
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import Future, ThreadPoolExecutor
         from threading import Event
 
         from datus.tools.skill_tools import skill_registry
@@ -201,13 +213,14 @@ class TestSkillManagerMarketplace:
         assert manager.install_from_marketplace("test-skill")[0]
         (source / "SKILL.md").write_text(SKILL_MD.replace("1.0.0", "2.0.0"))
         detached, scan_started = Event(), Event()
+        overlap = Future()
         rename, scan_lock = Path.rename, skill_registry.marketplace_scan_lock
 
         def pause_detached(path, target):
             renamed = rename(path, target)
             if path == installs / "test-skill":
                 detached.set()
-                assert scan_started.wait(5)
+                overlap.set_result(scan_started.wait(5))
             return renamed
 
         def observe_scan(path):
@@ -222,6 +235,7 @@ class TestSkillManagerMarketplace:
             refresh = workers.submit(manager.refresh)
             assert update.result(timeout=5)[0]
             refresh.result(timeout=5)
+        assert overlap.result(timeout=5) is True, "Refresh did not overlap the detached interval"
         assert manager.get_skill("test-skill").version == "2.0.0"
 
     def test_first_writer_starting_during_scan_discards_partial_snapshot(self, tmp_path, monkeypatch):

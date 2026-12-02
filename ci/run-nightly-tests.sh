@@ -1929,7 +1929,27 @@ wait_for_compose_client_readiness() {
     "HANA Agent Tests")
       local hana_state
       hana_state="$(hana_nightly_state_root)" || return 1
-      uv run --no-sync python "$hana_state/scripts/wait_for_hana.py" || return 1
+      uv run --no-sync python - "$hana_state/scripts/wait_for_hana.py" <<'PYHANA' || return 1
+import runpy
+import sys
+
+from datus_db_core import DatusDbException
+
+try:
+    runpy.run_path(sys.argv[1], run_name="__main__")
+except DatusDbException as exc:
+    # The helper uses hdbcli for SYSTEM provisioning. Its final SELECT through
+    # the dedicated user's connector can time out even after Docker reports healthy.
+    detail = str(exc)
+    if "HANA connection failed (code=-10807)" not in detail or "[89012] Socket recv timeout" not in detail:
+        raise
+    from datus_hana import HanaConnector
+    from datus_hana.testing import config_from_env
+
+    print("HANA dedicated-user SQL probe timed out after provisioning; checking it once more", flush=True)
+    if not HanaConnector(config_from_env()).test_connection():
+        raise RuntimeError("HANA readiness query did not return 1") from exc
+PYHANA
       # The reference query uses datus-hana/hdbcli. The native metric query
       # needs the SAP ODBC library in the pytest process on the Docker host.
       if [ -z "${DOSI_HANA_ODBC_DRIVER:-}" ]; then

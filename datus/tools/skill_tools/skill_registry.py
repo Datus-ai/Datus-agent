@@ -129,6 +129,7 @@ class SkillRegistry:
             self._directories = list(directories or self.config.directories)
         self._skills: Dict[str, SkillMetadata] = {}
         self._scanned = False
+        self._changed_names: set[str] = set()
         self._lock = threading.Lock()
 
     def scan_directories(self) -> None:
@@ -143,7 +144,7 @@ class SkillRegistry:
         directory = Path(self.config.install_dir).expanduser().resolve()
         lock_path = directory / MARKETPLACE_LOCK
         with self._lock:
-            if self._scanned:
+            if self._scanned and not self._changed_names:
                 return
             if not lock_path.exists():
                 # Discovery also works on read-only roots. If the first writer
@@ -151,16 +152,37 @@ class SkillRegistry:
                 # snapshot and repeat under that lock.
                 skills = self._discover()
                 if not lock_path.exists():
-                    self._skills.update(skills)
-                    self._scanned = True
+                    self._publish_discovery(skills)
                     return
 
         # Installation and removal both take the filesystem lock before the
         # registry lock. Readers must acquire them in the same order.
         with marketplace_scan_lock(lock_path), self._lock:
-            if not self._scanned:
-                self._skills.update(self._discover())
-                self._scanned = True
+            if not self._scanned or self._changed_names:
+                self._publish_discovery(self._discover())
+
+    def _publish_discovery(self, discovered: Dict[str, SkillMetadata]) -> None:
+        if self._scanned:
+            # Re-evaluate just the changed names, preserving unrelated entries
+            # explicitly registered or forgotten in this registry.
+            for name in self._changed_names:
+                if name in discovered:
+                    self._skills[name] = discovered[name]
+                else:
+                    self._skills.pop(name, None)
+        else:
+            self._skills.update(discovered)
+        self._changed_names.clear()
+        self._scanned = True
+
+    @contextmanager
+    def _current_skills(self):
+        while True:
+            with self._lock:
+                if self._scanned and not self._changed_names:
+                    yield self._skills
+                    return
+            self.scan_directories()
 
     def _discover(self) -> Dict[str, SkillMetadata]:
         skills: Dict[str, SkillMetadata] = {}
@@ -288,11 +310,8 @@ class SkillRegistry:
         Returns:
             SkillMetadata if found, None otherwise
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            return self._skills.get(name)
+        with self._current_skills() as skills:
+            return skills.get(name)
 
     def list_skills(self) -> List[SkillMetadata]:
         """List all discovered skills.
@@ -302,11 +321,8 @@ class SkillRegistry:
         Returns:
             List of SkillMetadata for all skills
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            return list(self._skills.values())
+        with self._current_skills() as skills:
+            return list(skills.values())
 
     def load_skill_content(self, name: str) -> Optional[str]:
         """Load full SKILL.md content for a skill.
@@ -360,11 +376,7 @@ class SkillRegistry:
         Returns:
             True if skill exists
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            return name in self._skills
+        return self.get_skill(name) is not None
 
     def get_skills_by_tag(self, tag: str) -> List[SkillMetadata]:
         """Get all skills with a specific tag.
@@ -377,11 +389,7 @@ class SkillRegistry:
         Returns:
             List of skills with the given tag
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            return [skill for skill in self._skills.values() if tag in skill.tags]
+        return [skill for skill in self.list_skills() if tag in skill.tags]
 
     def get_validators(self, node_name: str, node_class: Optional[str] = None) -> List[SkillMetadata]:
         """Return validator skills active for a given node.
@@ -400,11 +408,7 @@ class SkillRegistry:
         Returns:
             Ordered list of SkillMetadata matching the filter
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            skills = list(self._skills.values())
+        skills = self.list_skills()
 
         result: List[SkillMetadata] = []
         for skill in skills:
@@ -425,11 +429,8 @@ class SkillRegistry:
         Returns:
             Number of skills in registry
         """
-        if not self._scanned:
-            self.scan_directories()
-
-        with self._lock:
-            return len(self._skills)
+        with self._current_skills() as skills:
+            return len(skills)
 
     def _managed_location(self, skill: SkillMetadata) -> bool:
         directory = Path(self.config.install_dir).expanduser().resolve()
@@ -469,6 +470,10 @@ class SkillRegistry:
         metadata.source = "marketplace"
         with self._lock:
             self._skills[metadata.name] = metadata
+            if self._managed_location(metadata) and any(
+                skill_dir.resolve().is_relative_to(Path(root).expanduser().resolve()) for root in self._directories
+            ):
+                self._changed_names.add(metadata.name)
             logger.info(f"Installed marketplace skill: {metadata.name} at {skill_dir}")
         return metadata
 
@@ -490,6 +495,7 @@ class SkillRegistry:
                             if self._skills.get(name) is not skill:
                                 return False
                             del self._skills[name]
+                            self._changed_names.add(name)
                         return True
                     file_stat = (path / "SKILL.md").stat()
                     if (
@@ -503,6 +509,7 @@ class SkillRegistry:
                         path.rename(Path(trash) / "removed")
                     with self._lock:
                         self._skills.pop(name, None)
+                        self._changed_names.add(name)
             except OSError as exc:
                 logger.error("Could not remove skill %s: %s", name, exc)
                 return False
