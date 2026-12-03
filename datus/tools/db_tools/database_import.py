@@ -31,6 +31,7 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 class DatabaseImportError(Exception):
@@ -97,16 +98,14 @@ def _source_metadata(
     table_comments = {r[0]: r[2] for r in rows if r[2]}
 
     fks: Dict[str, Set[str]] = {}
+    table_names = {t.translate(_ASCII_LOWER): t for t in tables}
     try:
-        for t, ctype, text in con.execute(
-            "SELECT table_name, constraint_type, constraint_text FROM duckdb_constraints() "
-            f"WHERE database_name = {_sql_literal(alias)}"
+        for t, parent in con.execute(
+            "SELECT table_name, referenced_table FROM duckdb_constraints() "
+            f"WHERE database_name = {_sql_literal(alias)} AND constraint_type = 'FOREIGN KEY'"
         ).fetchall():
-            if ctype != "FOREIGN KEY":
-                continue
-            m = re.search(r"REFERENCES\s+[\"`]?([\w.]+)[\"`]?", text or "", re.IGNORECASE)
-            if m:
-                fks.setdefault(t, set()).add(m.group(1).split(".")[-1])
+            # The reference can spell the catalogued table name differently (e.g. PRODUCTS).
+            fks.setdefault(t, set()).add(table_names[parent.translate(_ASCII_LOWER)])
     except Exception as e:  # noqa: BLE001 - constraint introspection is best-effort
         logger.debug("could not read source constraints: %s", e)
 
