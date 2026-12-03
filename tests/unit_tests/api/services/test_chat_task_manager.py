@@ -70,11 +70,96 @@ async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("both_write", [False, True])
+async def test_overlapping_turns_only_report_their_own_semantic_writes(tmp_path, real_agent_config, both_write):
+    """A live read-only turn must not inherit another session's semantic edit."""
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+    from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
+
+    model = tmp_path / "subject/semantic_models/ds/model.yml"
+    model.parent.mkdir(parents=True)
+    original = "# original\n"
+    first = "# written by session A\n"
+    second = "# written by session B\n"
+    model.write_text(original)
+    real_agent_config._project_root = tmp_path
+    b_started = asyncio.Event()
+    a_written = asyncio.Event()
+    b_finished = asyncio.Event()
+
+    def write_model(text):
+        """Use the same atomic write path as the semantic authoring tools."""
+        with semantic_artifact_lock(model, load_before_lock=False):
+            atomic_write_text(model, text)
+
+    class FakeNode:
+        permission_manager = PermissionManager(global_config=get_profile("auto"), active_profile="auto")
+        proxied_tool_names = set()
+
+        def __init__(self, session_id):
+            self.session_id = session_id
+
+        def get_node_name(self):
+            return "chat"
+
+        async def execute_stream_with_interactions(self, action_history_manager):
+            if self.session_id == "session-a":
+                await b_started.wait()
+                await asyncio.to_thread(write_model, first)
+                a_written.set()
+                await b_finished.wait()
+            else:
+                b_started.set()
+                await a_written.wait()
+                if both_write:
+                    await asyncio.to_thread(write_model, second)
+            yield ActionHistory(
+                action_id=self.session_id,
+                role=ActionRole.ASSISTANT,
+                action_type="chat_response",
+                input={},
+                output={"response": "done"},
+                status=ActionStatus.SUCCESS,
+            )
+
+        async def get_last_turn_usage(self):
+            return None
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, node_id, **kwargs: FakeNode(node_id)
+    manager._create_node_input = lambda **kwargs: SimpleNamespace(**kwargs)
+    a = await manager.start_chat(real_agent_config, StreamChatInput(message="A", source="web", session_id="session-a"))
+    b = await manager.start_chat(real_agent_config, StreamChatInput(message="B", source="web", session_id="session-b"))
+    try:
+        await asyncio.wait_for(b.asyncio_task, timeout=5)
+        b_finished.set()
+        await asyncio.wait_for(a.asyncio_task, timeout=5)
+        assert a.status == b.status == "completed"
+
+        def reported_bytes(task):
+            return [
+                (change["oldText"], change["newText"])
+                for event in task.events
+                if isinstance(event.data, SSEMessageData)
+                for part in event.data.payload.content
+                if part.type == "semantic-model-diff"
+                for change in part.payload["files"]
+            ]
+
+        assert reported_bytes(b) == ([(first, second)] if both_write else [])
+        assert reported_bytes(a) == [(original, first)]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["added", "modified", "deleted", "rollback", "error", "cancelled"])
 async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path, real_agent_config, outcome):
     """Aggregate each terminal outcome into one replayable diff without adding history content."""
     from datus.api.models.cli_models import StreamChatInput
     from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+    from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
 
     root = tmp_path / "subject" / "semantic_models" / "ds"
     root.mkdir(parents=True)
@@ -83,6 +168,9 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
         model.write_text("metrics: [old, retained]\n")
     real_agent_config._project_root = tmp_path
     history_actions = []
+    write_results = []
+    files = FilesystemFuncTool(root_path=str(tmp_path), strict=True)
+    relative_model = model.relative_to(tmp_path).as_posix()
 
     class FakeNode:
         session_id = "llm-semantic-diff"
@@ -95,16 +183,20 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
 
         async def execute_stream_with_interactions(self, action_history_manager):
             """Perform real file writes before the requested success, failure or cancellation."""
-            model.write_text("metrics: [old, retained, new]\n")
-            model.write_text("metrics: [retained, new]\n")
+            write_results.append(
+                await asyncio.to_thread(files.write_file, relative_model, "metrics: [old, retained, new]\n")
+            )
+            write_results.append(await asyncio.to_thread(files.edit_file, relative_model, "old, retained", "retained"))
             if outcome == "deleted":
-                model.unlink()
+                write_results.append(await asyncio.to_thread(files.delete_file, relative_model))
             if outcome == "error":
                 raise RuntimeError("terminal failure")
             if outcome == "cancelled":
                 raise asyncio.CancelledError
             if outcome == "rollback":
-                model.write_text("metrics: [old, retained]\n")
+                write_results.append(
+                    await asyncio.to_thread(files.write_file, relative_model, "metrics: [old, retained]\n")
+                )
             yield ActionHistory(
                 action_id="final",
                 role=ActionRole.ASSISTANT,
@@ -135,6 +227,7 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
         for event in task.events
         if event.event == "message" and event.data.payload.content[0].type == "semantic-model-diff"
     ]
+    assert [result.success for result in write_results] == ([1, 1, 1] if outcome in {"deleted", "rollback"} else [1, 1])
     assert len(notifications) == (0 if outcome == "rollback" else 1)
     payloads = [event.data.payload.content[0].payload for event in notifications]
     expected_changes = (
@@ -175,7 +268,7 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
 ):
     """Keep SSE consumers open until the final diff survives repeated stop requests."""
     from datus.api.models.cli_models import StreamChatInput
-    from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+    from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
 
     root = tmp_path / "subject" / "semantic_models" / "ds"
     root.mkdir(parents=True)
@@ -190,7 +283,8 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
 
     async def write_then_stream(action_history_manager):
         """Change the real YAML before the fake model reaches its terminal outcome."""
-        model.write_text("metrics: [final]\n")
+        with semantic_artifact_lock(model, load_before_lock=False):
+            atomic_write_text(model, "metrics: [final]\n")
         async for action in stream(action_history_manager):
             yield action
 
@@ -201,19 +295,9 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     task = ChatTask(session_id="repeated-stop", asyncio_task=MagicMock())
     callback = task.on_turn_end = MagicMock()
     manager._tasks[task.session_id] = task
-    loop = asyncio.get_running_loop()
-    scan_started = asyncio.Event()
-    release_scan = threading.Event()
     publication_started = asyncio.Event()
     release_publication = asyncio.Event()
-    changes = SemanticModelSnapshot.changes
     push_event = manager._push_event
-
-    def blocked_changes(snapshot):
-        """Hold the worker scan while the run receives several cancellations."""
-        loop.call_soon_threadsafe(scan_started.set)
-        assert release_scan.wait(timeout=3)
-        return changes(snapshot)
 
     async def blocked_publication(current, event):
         """Hold the actual SSE append to verify consumers cannot finish early."""
@@ -226,7 +310,6 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
         """Exercise the real live SSE consumer while publication is pending."""
         return [event async for event in manager.consume_events(task, start_from=0)]
 
-    monkeypatch.setattr(SemanticModelSnapshot, "changes", blocked_changes)
     monkeypatch.setattr(manager, "_push_event", blocked_publication)
     runner = asyncio.create_task(
         manager._run_loop(
@@ -238,17 +321,6 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     task.asyncio_task = runner
     consumer = asyncio.create_task(consume())
     try:
-        await asyncio.wait_for(scan_started.wait(), timeout=2)
-        for _ in range(2):
-            runner.cancel()
-            await asyncio.sleep(0)
-        assert not runner.done()
-        assert task.status == "running"
-        assert not task.settled
-        assert manager.get_task(task.session_id) is task
-        assert not consumer.done()
-
-        release_scan.set()
         await asyncio.wait_for(publication_started.wait(), timeout=2)
         for _ in range(2):
             runner.cancel()
@@ -292,7 +364,6 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
         assert [event.data.error for event in errors] == (["model failed"] if outcome == "error" else [])
         assert all(notifications[0].id < event.id for event in errors)
     finally:
-        release_scan.set()
         release_publication.set()
         runner.cancel()
         consumer.cancel()

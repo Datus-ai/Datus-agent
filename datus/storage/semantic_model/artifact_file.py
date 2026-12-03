@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Iterator, Optional
 
+from datus.storage.semantic_model.turn_changes import track_semantic_model_write
+
 #: Weak values so the registry does not grow for the life of the process. A sandbox pod that
 #: edits thousands of files would otherwise keep a lock object per path forever. This is safe
 #: because every holder keeps a strong local reference for the duration of the ``with``: an entry
@@ -221,7 +223,8 @@ def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int]
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, target_path)
+        with track_semantic_model_write(target_path):
+            os.replace(temp_path, target_path)
     except BaseException:
         if fd >= 0:
             os.close(fd)

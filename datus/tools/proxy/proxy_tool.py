@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 from agents import FunctionTool
 from agents.tool_context import ToolContext
 
+from datus.storage.semantic_model.turn_changes import record_proxied_semantic_model_write
 from datus.tools.proxy.tool_result_channel import DEFAULT_RESULT_TIMEOUT, ToolResultChannel
 from datus.tools.registry.contracts import clone_registered_tool
 from datus.utils.loggings import get_logger
@@ -53,6 +54,11 @@ def create_proxy_tool(original: FunctionTool, channel: ToolResultChannel) -> Fun
         )
         try:
             result = await channel.wait_for(call_id, timeout=DEFAULT_RESULT_TIMEOUT)
+            if isinstance(result, dict) and "semantic_model_change" in result:
+                result = result.copy()
+                receipt = result.pop("semantic_model_change")
+                if result.get("success") == 1 and isinstance(receipt, dict):
+                    await asyncio.to_thread(record_proxied_semantic_model_write, original.name, args_str, receipt)
             waited_ms = int((time.monotonic() - started) * 1000)
             logger.info(
                 f"Proxy tool '{original.name}' received client result, call_id={call_id}, waited_ms={waited_ms}"

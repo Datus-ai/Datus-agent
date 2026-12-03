@@ -42,7 +42,6 @@ from datus.api.services.action_sse_converter import (
 )
 from datus.api.services.background_drain import track_background_task
 from datus.api.services.chat_extensions import ChatNodeFactory, ChatToolBinder
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
 from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
@@ -50,6 +49,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.at_context import AtContextInput
 from datus.schemas.node_models import Metric, ReferenceSql, TableSchema
+from datus.storage.semantic_model.turn_changes import SemanticModelTurnChanges
 from datus.tools.proxy.proxy_tool import apply_proxy_tools
 from datus.utils.artifact_output import session_user_scope
 from datus.utils.catalog_scope import catalog_scope_matches, catalog_scope_tokens
@@ -923,14 +923,14 @@ class ChatTaskManager:
         # own snapshot when its stream closes, which on a cancel or a crash is
         # before this method's ``finally`` runs — so keep a copy to bill from.
         last_usage = None
-        semantic_snapshot = None
+        semantic_changes = None
         semantic_diff_task: Optional[asyncio.Task[None]] = None
 
         async def publish_semantic_diff() -> None:
-            """Compare settled YAML snapshots and append a live-only SSE message."""
+            """Append a live-only SSE message for this turn's committed writes."""
             nonlocal event_id
             try:
-                changes = await asyncio.to_thread(semantic_snapshot.changes)
+                changes = await asyncio.to_thread(semantic_changes.changes)
                 if not changes:
                     return
                 # Buffered for SSE resume only. Never add this to the node's action
@@ -963,7 +963,7 @@ class ChatTaskManager:
         async def emit_semantic_diff(*, finish_on_cancel: bool = False) -> None:
             """Reuse one publisher and drain it despite cancellation during terminal cleanup."""
             nonlocal semantic_diff_task
-            if semantic_snapshot is None:
+            if semantic_changes is None:
                 return
             if semantic_diff_task is None:
                 semantic_diff_task = asyncio.create_task(publish_semantic_diff())
@@ -982,7 +982,8 @@ class ChatTaskManager:
         try:
             start_time = datetime.now()
             if (request.source or self._default_source) == "web":
-                semantic_snapshot = await asyncio.to_thread(SemanticModelSnapshot.capture, agent_config.project_root)
+                semantic_changes = SemanticModelTurnChanges(agent_config.project_root)
+                trace_stack.enter_context(semantic_changes.activate())
 
             # Snapshot the turn counter BEFORE the run so the @-context persist
             # below only fires when this run actually adds a new user turn.
@@ -1466,7 +1467,7 @@ class ChatTaskManager:
 
             await self._persist_message_contents(task, agent_config, node.session_id, user_id)
 
-            # Compare only after every pass, host finalization and rollback has finished.
+            # Publish only after every pass, host finalization and rollback has finished.
             await emit_semantic_diff()
 
             # 7. End event

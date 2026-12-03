@@ -11,6 +11,7 @@ from agents import Tool
 from wcmatch import glob as wc_glob
 
 from datus.storage.semantic_model.artifact_file import path_mutation_lock
+from datus.storage.semantic_model.turn_changes import track_semantic_model_write
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
 from datus.tools.func_tool._visual_artifact_helpers import artifact_write_lock, is_intent_file
@@ -517,7 +518,7 @@ class FilesystemFuncTool(BaseTool):
 
             try:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                with _file_mutation_lock(target_path):
+                with _file_mutation_lock(target_path), track_semantic_model_write(target_path):
                     target_path.write_text(content, encoding="utf-8")
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File written successfully: {resolved.display}")
@@ -578,7 +579,8 @@ class FilesystemFuncTool(BaseTool):
                         )
                     if not target_path.is_file():
                         return FuncToolResult(success=0, error=f"Path is not a regular file: {resolved.display}")
-                    target_path.unlink()
+                    with track_semantic_model_write(target_path):
+                        target_path.unlink()
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File deleted successfully: {resolved.display}")
             except PermissionError:
@@ -642,7 +644,8 @@ class FilesystemFuncTool(BaseTool):
                     if error is not None:
                         return FuncToolResult(success=0, error=error)
 
-                    target_path.write_text(new_content, encoding="utf-8")
+                    with track_semantic_model_write(target_path):
+                        target_path.write_text(new_content, encoding="utf-8")
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File edited successfully: {resolved.display}")
             except UnicodeDecodeError:

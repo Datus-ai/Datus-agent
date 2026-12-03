@@ -694,7 +694,10 @@ async def submit_tool_result(
                 return Result(success=True, data=ToolResultData(call_tool_id=request.call_tool_id, status="received"))
 
     logger.info(f"Received tool_result: session_id={request.session_id}, call_id={request.call_tool_id}")
-    delivered = await task.node.tool_channel.publish(request.call_tool_id, request.tool_result.model_dump())
+    result = request.tool_result.model_dump()
+    if request.semantic_model_change is not None and request.tool_result.success == 1:
+        result["semantic_model_change"] = request.semantic_model_change.model_dump()
+    delivered = await task.node.tool_channel.publish(request.call_tool_id, result)
     if (
         delivered
         and isinstance(review_context, SemanticPlanReviewContext)

@@ -15,11 +15,18 @@ class ToolResult(BaseModel):
     result: Optional[Any] = Field(None, description="Tool execution result data if successful")
 
 
+class SemanticModelWriteReceipt(BaseModel):
+    filePath: str
+    oldText: str | None
+    newText: str | None
+
+
 class ToolResultInput(BaseModel):
     """Input model for receiving tool execution results from frontend."""
 
     session_id: Optional[str] = Field(None, description="Session ID for the active chat task")
     call_tool_id: str = Field(..., description="Unique identifier for the tool call", examples=["tc_abc123"])
+    semantic_model_change: SemanticModelWriteReceipt | None = None
     tool_result: ToolResult = Field(
         ...,
         description="Tool execution result containing success status and data/error",

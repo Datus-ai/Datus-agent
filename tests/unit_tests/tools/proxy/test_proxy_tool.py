@@ -5,11 +5,15 @@
 """Unit tests for proxy_tool module."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from datus.api.models.chat_models import ToolResultInput
+from datus.api.routes.chat_routes import submit_tool_result
+from datus.storage.semantic_model.turn_changes import SemanticModelTurnChanges
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.proxy.proxy_tool import (
     _FS_DEPENDENT_NODES,
@@ -100,6 +104,44 @@ class TestMatches:
 
 @pytest.mark.ci
 class TestCreateProxyTool:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("matching_path", [True, False])
+    async def test_successful_ide_receipt_is_only_recorded_for_the_requested_model(self, tmp_path, matching_path):
+        channel = ToolResultChannel()
+        original = registered_test_tool(
+            name="write_file",
+            description="Write file",
+            params_json_schema={"type": "object", "properties": {}},
+            on_invoke_tool=lambda ctx, args: {"success": 1},
+        )
+        proxy = create_proxy_tool(original, channel)
+        tracker = SemanticModelTurnChanges(tmp_path)
+        requested = "subject/semantic_models/shop/model.yaml"
+        receipt = {
+            "filePath": requested if matching_path else "subject/semantic_models/shop/another.yaml",
+            "oldText": None,
+            "newText": "# model\n",
+        }
+        node = SimpleNamespace(scope="user", tool_channel=channel)
+        svc = SimpleNamespace(task_manager=SimpleNamespace(get_task=lambda _: SimpleNamespace(node=node)))
+        ctx = SimpleNamespace(user_id="user")
+
+        response = await submit_tool_result(
+            ToolResultInput(
+                session_id="session",
+                call_tool_id="call",
+                tool_result={"success": 1, "result": "saved"},
+                semantic_model_change=receipt,
+            ),
+            svc,
+            ctx,
+        )
+        assert response.success is True
+        with tracker.activate():
+            result = await proxy.on_invoke_tool(SimpleNamespace(tool_call_id="call"), json.dumps({"path": requested}))
+        assert result == {"success": 1, "result": "saved", "error": None}
+        assert tracker.changes() == ([{**receipt, "changeType": "added"}] if matching_path else [])
+
     @pytest.mark.asyncio
     async def test_proxy_tool_waits_for_channel(self):
         channel = ToolResultChannel()

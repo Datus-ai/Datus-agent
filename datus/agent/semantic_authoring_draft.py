@@ -21,6 +21,7 @@ from datus.storage.semantic_model.artifact_file import (
     ontology_bundle_lock,
     semantic_artifact_lock,
 )
+from datus.storage.semantic_model.turn_changes import track_semantic_model_write
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.engine import EngineHandle, document_kind, plan_ontologies
 
@@ -424,7 +425,8 @@ class SemanticAuthoringDraft:
                 if name in self.baseline:
                     atomic_write_bytes(path, self.baseline[name])
                 else:
-                    path.unlink(missing_ok=True)
+                    with track_semantic_model_write(path):
+                        path.unlink(missing_ok=True)
             except OSError as exc:
                 failures.append(exc)
             else:

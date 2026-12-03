@@ -12,6 +12,7 @@ from typing import Any, Callable
 import yaml
 
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
+from datus.storage.semantic_model.turn_changes import track_semantic_model_write
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
@@ -85,7 +86,8 @@ class SemanticModelWorkspace:
                     atomic_write_text(target_path, restored_content)
                     rollback_content: bytes | None = original_content
                 else:
-                    target_path.unlink(missing_ok=True)
+                    with track_semantic_model_write(target_path):
+                        target_path.unlink(missing_ok=True)
                     rollback_content = None
             except (OSError, UnicodeDecodeError):
                 return False
