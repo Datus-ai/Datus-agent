@@ -852,7 +852,9 @@ class TestStreamChatActions:
             action_id="resp_1",
             role=ActionRole.ASSISTANT,
             messages="SQL generated" if final_success else "Finalization failed",
-            action_type="gen_sql_response" if final_success else "error",
+            action_type="gen_sql_response"
+            if final_success
+            else ("semantic_modeling_response" if provider_action == "response" else "error"),
             input=None,
             output={"sql": "SELECT 1", "response": "Final answer", "data": {"count": 3}}
             if final_success
@@ -891,7 +893,11 @@ class TestStreamChatActions:
         assert data["message_id"] == "resp_1"
         assert data["role"] == "assistant"
         assert "Draft ready" not in output
-        assert ("Final answer" if final_success else "Finalization failed") in output
+        assert (
+            "Final answer"
+            if final_success
+            else ("Invalid JSON" if provider_action == "response" else "Finalization failed")
+        ) in output
         structured = [item["payload"]["data"] for item in data["content"] if item["type"] == "json"]
         assert structured == ([{"count": 3}] if final_success and provider_action == "final_response" else [])
 

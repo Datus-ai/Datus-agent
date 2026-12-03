@@ -15,11 +15,35 @@ from datus.api.services.chat_service import (
     _DEFAULT_MAX_SESSION_PAGE_SIZE,
     _DEFAULT_SESSION_PAGE_SIZE,
     ChatService,
+    _actions_to_payloads,
 )
 from datus.api.services.chat_task_manager import ChatTask, ChatTaskManager
 from datus.models.session_manager import SessionManager
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.exceptions import ErrorCode
+
+
+def test_history_renders_deferred_completion_after_identical_compaction_summary():
+    text = "The sales model already covers these metrics."
+    actions = [
+        ActionHistory(
+            action_id=kind,
+            action_type=kind,
+            role=ActionRole.ASSISTANT,
+            status=ActionStatus.SUCCESS,
+            input={"_node_class": "semantic_modeling", "_defer_model_output": True},
+            output=output,
+        )
+        for kind, output in [
+            ("compact_summary", {"summary": text}),
+            ("semantic_modeling_response", {"response": text, "success": True}),
+        ]
+    ]
+    messages, _ = _actions_to_payloads(actions, 0)
+    assert [part.payload for message in messages for part in message.content] == [
+        {"content": text, "kind": "compact_summary", "summary_token": 0},
+        {"content": text},
+    ]
 
 
 @pytest.mark.asyncio
@@ -501,11 +525,21 @@ class TestChatServiceGetHistory:
         fake_sm.get_session_messages.return_value = raw_messages
         return patch("datus.api.services.chat_service.SessionManager", return_value=fake_sm)
 
-    def test_get_history_renders_assistant_actions(self, chat_svc):
+    @pytest.mark.parametrize("dialect", ["databricks", "sqlite"])
+    def test_get_history_renders_assistant_actions(self, chat_svc, monkeypatch, dialect):
         """Assistant actions convert to SSE payloads instead of erroring out."""
         raw = [{"role": "assistant", "actions": [self._assistant_response("a1", "hello")]}]
-        with self._patch_messages(raw):
+        source = chat_svc.agent_config.current_datasource
+        monkeypatch.setattr(chat_svc.agent_config.datasource_configs[source], "type", dialect)
+        coordinates = {"datasource": source, "catalog": "samples"}
+        with self._patch_messages(raw) as session_manager:
+            session_manager.return_value.load_session_meta.side_effect = lambda sid, key: (
+                json.dumps(coordinates) if key == "execution_context" else None
+            )
             result = chat_svc.get_history("sid")
+
+        expected = {**coordinates, "schema": ""} if dialect == "databricks" else coordinates
+        assert result.data.execution_context == expected
 
         assert result.success is True
         assert len(result.data.messages) == 1

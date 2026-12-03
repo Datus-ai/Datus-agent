@@ -1036,7 +1036,8 @@ class ChatCommands:
                     is_success = final_action.status == ActionStatus.SUCCESS
                     has_validation_report = bool(final_action.output.get("validation_report"))
 
-                    if is_success:
+                    semantic_response = final_action.action_type == "semantic_modeling_response"
+                    if is_success and not semantic_response:
                         sql = final_action.output.get("sql")
                         response = final_action.output.get("response")
 
@@ -1054,10 +1055,8 @@ class ChatCommands:
                     # itself gates downstream SQL / markdown rendering by status;
                     # ``skip_markdown_body`` is forwarded so the streaming
                     # context's already-flushed body does not get reprinted.
-                    if is_success or has_validation_report:
+                    if is_success or has_validation_report or semantic_response:
                         self._render_final_response(final_action, skip_markdown_body=streamed_body)
-
-                    if is_success or has_validation_report:
                         # Merge node_final_action back for history tracking.
                         # FAILED-with-validation_report turns are kept so
                         # Ctrl+O (``_full_screen_reprint``) can replay them;
@@ -1174,6 +1173,12 @@ class ChatCommands:
         if validation_report:
             self._display_validation_report(validation_report)
 
+        if final_action.action_type == "semantic_modeling_response":
+            if models := final_action.output.get("semantic_models"):
+                self._display_semantic_model(models)
+            if body := final_action.output.get("error") or final_action.output.get("response"):
+                self._display_markdown_response(body)
+            return
         if final_action.status != ActionStatus.SUCCESS:
             return
 
@@ -1343,7 +1348,7 @@ class ChatCommands:
             if (
                 action.role != ActionRole.ASSISTANT
                 or action.depth != 0
-                or action.status != ActionStatus.SUCCESS
+                or (action.status != ActionStatus.SUCCESS and action.action_type != "semantic_modeling_response")
                 or not action.action_type
             ):
                 continue
@@ -1761,7 +1766,7 @@ class ChatCommands:
                 self._render_final_response(final_action)
                 return
             output = final_action.output if isinstance(final_action.output, dict) else None
-            if output and output.get("validation_report"):
+            if output and (output.get("validation_report") or final_action.action_type == "semantic_modeling_response"):
                 self._render_final_response(final_action)
 
         if self.all_turn_actions:

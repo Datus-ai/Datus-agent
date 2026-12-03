@@ -205,3 +205,38 @@ def test_storage_setup_preserves_existing_artifact_projections():
     _prepare_storage(config)
 
     assert config.check_init_storage_config.call_args_list == [call("semantic_model"), call("metric")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action_type,wrapper_status,output",
+    [
+        ("response", "success", {"response": "plain"}),
+        ("semantic_modeling_response", "success", {"success": True, "status": None, "response": "plain"}),
+        ("semantic_modeling_response", "success", {}),
+        ("semantic_modeling_response", "success", {"success": False, "status": "blocked", "error": "Choose a model"}),
+        ("semantic_modeling_response", "failed", {"success": True, "status": "generated"}),
+    ],
+)
+async def test_batch_callers_require_successful_formal_delivery(action_type, wrapper_status, output):
+    from datus.storage.semantic_model.auto_create import create_semantic_model_for_table
+
+    async def stream(_history):
+        yield SimpleNamespace(action_type=action_type, status=wrapper_status, output=output, messages="batch result")
+
+    node = MagicMock()
+    node.execute_stream = stream
+    with patch("datus.storage.semantic_model.semantic_modeling_init.SemanticModelingAgenticNode", return_value=node):
+        success, error, _ = await _run_semantic_modeling_batch(
+            _config(),
+            [_query(1)],
+            subject_tree=None,
+            target_hint="",
+            event_helper=MagicMock(),
+            batch_index=0,
+            action_callback=None,
+        )
+    assert not success and error
+    with patch("datus.agent.node.semantic_modeling_agentic_node.SemanticModelingAgenticNode", return_value=node):
+        success, error = await create_semantic_model_for_table("orders", _config())
+    assert not success and error

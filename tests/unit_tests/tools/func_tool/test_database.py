@@ -64,6 +64,30 @@ def _mock_agent_config(**attrs) -> Mock:
     return config
 
 
+def test_accessible_db_types_use_configured_adapter_before_connector_fallback():
+    config = _mock_agent_config(current_datasource="sales")
+    configs = {"sales": DbConfig(type="sqlserver"), "warehouse": {"type": "greenplum"}}
+    config.current_db_configs.return_value = configs
+    manager = Mock(spec=DBManager)
+    connector = Mock(dialect="postgresql")
+    connector.get_type.return_value = "postgres"
+    manager.get_conn.return_value = connector
+    with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+        tool = DBFuncTool(manager, agent_config=config, default_datasource="warehouse")
+    assert tool.accessible_db_types == ("greenplum", "mssql")
+    del configs["warehouse"]
+    assert tool.accessible_db_types == ("postgresql", "mssql")
+
+
+def test_single_connector_without_get_type_uses_its_dialect():
+    connector = SimpleNamespace(dialect="ClickZetta")
+    config = _mock_agent_config(current_datasource="other")
+    with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+        tool = DBFuncTool(connector, agent_config=config)
+    assert tool.accessible_db_types == ("clickzetta",)
+    config.current_db_configs.assert_not_called()
+
+
 class TestDBFuncToolCompressorModelName:
     """Verify that DBFuncTool uses agent_config's model name for DataCompressor."""
 

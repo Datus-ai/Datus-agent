@@ -22,7 +22,7 @@ from datus.tools.permission.profiles import get_profile
 from datus.tools.semantic_tools.metric_identity import metric_uid
 from datus.utils.exceptions import DatusException
 from datus.utils.query_result_text import parse_query_result_text
-from tests.unit_tests.mock_llm_model import MockLLMResponse
+from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 _RUNTIME = """
@@ -361,3 +361,113 @@ def test_finalization_explains_the_stage_of_an_invalid_json_error(monkeypatch, t
     assert node_class._format_execution_error(raised.value) == (
         "Could not prepare semantic model 'market_asset'. Invalid JSON (Expecting value: line 1 column 1 (char 0))"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["builtin", "configurable", "plugin"])
+@pytest.mark.parametrize("generated", [True, False], ids=["generated", "plain"])
+async def test_deleting_an_absent_metric_reconciles_only_on_delivery(
+    real_agent_config, mock_llm_create, plugin_env, agent, generated
+):
+    real_agent_config.active_profile_name = "dangerous"
+    real_agent_config.permissions_config = get_profile("dangerous")
+    model = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "schools.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    original = b"""version: 0.2.0.dev0
+name: schools
+datasets:
+  - name: schools
+    source: main.schools
+    fields:
+      - name: CDSCode
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: CDSCode}]
+metrics: []
+"""
+    model.write_bytes(original)
+    metric_store = MetricRAG(real_agent_config)
+    metric_store.upsert_batch(
+        [
+            {
+                "name": "missing_metric",
+                "semantic_model_name": "schools",
+                "subject_path": ["Schools"],
+                "description": "A stale projection",
+                "yaml_path": str(model),
+            }
+        ]
+    )
+    assert [r["name"] for r in metric_store.list_artifact_rows(str(model))] == ["missing_metric"]
+    relative = model.relative_to(real_agent_config.project_root).as_posix()
+    if agent == "builtin":
+        node = SemanticModelingAgenticNode(real_agent_config)
+    else:
+        spec = {
+            "node_class": "configurable",
+            "tools": ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "delete_osi_metrics"],
+            "scoped_context": {"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        }
+        if agent == "plugin":
+            plugin_env(
+                "cleaner",
+                """manifest_version: 1
+agents:
+  cleanup:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+                files={
+                    "runtime.py": """
+import json
+
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+
+    async def finalize(self, result, context):
+        state = await self.authoring.state()
+        response = result["response"]
+        envelope = json.loads(response) if response.startswith("{") else {}
+        if envelope.get("status") == "generated" and state["pending_kb_reconcile"]:
+            snapshot = await self.authoring.prepare()
+            await self.authoring.publish({}, expected_revision=snapshot["artifact_sha256"])
+            await self.authoring.reconcile()
+            await self.authoring.complete()
+        return {"draft_state": state}
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+                },
+            )
+            spec["source"] = {"plugin": "cleaner", "agent": "cleanup"}
+        real_agent_config.agentic_nodes["cleanup"] = spec
+        node = create_interactive_node("cleanup", real_agent_config)
+
+    reply = '{"status":"generated","output":"Removed the stale metric."}' if generated else "The YAML is already clean."
+    calls = [
+        MockToolCall("list_existing_osi_semantic_models", {}),
+        MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}),
+        MockToolCall("delete_osi_metrics", {"path": relative, "metric_names": ["missing_metric"]}),
+    ]
+    mock_llm_create.reset(responses=[MockLLMResponse(content=reply, tool_calls=calls)])
+    node.input = create_node_input("Check the missing metric.", node)
+    try:
+        actions = [action async for action in node.execute_stream()]
+        result = actions[-1].output
+        assert result["success"] is True, result
+        assert mock_llm_create.tool_results[-1]["output"]["result"]["already_absent"] == ["missing_metric"]
+        assert model.read_bytes() == original
+        assert [r["name"] for r in metric_store.list_artifact_rows(str(model))] == (
+            [] if generated else ["missing_metric"]
+        )
+        assert result.get("draft_state") == (
+            {"selected": True, "changed": True, "net_changed": False, "pending_kb_reconcile": True}
+            if agent == "plugin"
+            else None
+        )
+        assert result["response"] == ("Removed the stale metric." if generated and agent == "builtin" else reply)
+    finally:
+        await node.aclose()

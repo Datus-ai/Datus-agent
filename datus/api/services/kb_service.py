@@ -355,6 +355,7 @@ class KbService:
             table_type=args.schema_linking_type,
             init_catalog_name=args.catalog,
             init_database_name=args.database_name,
+            init_schema_name=getattr(args, "schema_name", None),
             pool_size=pool_size,
             emit=emit,
         )
@@ -721,6 +722,7 @@ class KbService:
             schema_linking_type=request.schema_linking_type,
             catalog=request.catalog or "",
             database_name=request.database_name or "",
+            schema_name=request.schema_name,
             pool_size=1,
             kb_update_strategy=request.strategy,
             metrics_batch_size=request.metrics_batch_size,

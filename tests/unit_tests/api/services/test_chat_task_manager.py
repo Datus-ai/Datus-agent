@@ -2940,11 +2940,12 @@ class TestStartChatDatasourceOverride:
             (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
             (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
             (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
-            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
-            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "database": "orders"}),
-            (True, {"database": "orders"}, {"catalog": "cat_a", "database": "orders"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"catalog": "cat_b", "db_schema": ""}, {"catalog": "cat_b"}),
+            (True, {"catalog": "configured"}, {"catalog": "configured"}),
             (True, {"db_schema": ""}, {"catalog": "cat_a"}),
-            (True, {}, {"catalog": "cat_a", "database": "analytics"}),
+            (True, {}, {"catalog": "cat_a", "schema": "tenant_a"}),
         ],
     )
     async def test_parent_changes_invalidate_children_and_empty_schema_is_explicit(
@@ -2958,8 +2959,10 @@ class TestStartChatDatasourceOverride:
         cfg = real_agent_config.current_db_config()
         cfg.catalog, cfg.database, cfg.schema = "cat_a", "analytics", "tenant_a"
         if warehouse:
-            cfg.type, cfg.extra = "databricks", {"warehouse_id": "wh"}
-        previous = {"datasource": source, "catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}
+            cfg.type, cfg.extra, cfg.database = "databricks", {"warehouse_id": "wh"}, ""
+        if selection.get("catalog") == "configured":
+            cfg.catalog = "configured"
+        previous = {"datasource": source, "catalog": "cat_a", "database": cfg.database, "schema": "tenant_a"}
         manager = ChatTaskManager()
         sessions = MagicMock()
         sessions.load_session_meta.return_value = json.dumps(previous)
@@ -4198,3 +4201,106 @@ async def test_shutdown_during_metadata_loading_prevents_late_registration(real_
         release.set()
         await asyncio.gather(registering, return_exceptions=True)
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_type,outcome,body,failed",
+    [
+        ("final_response", None, '{"status":"generated","output":"example"}', False),
+        ("final_response", None, "Semantic model changes were not published.", True),
+        ("final_response", "generated", "Validated files saved to the project.", False),
+        ("message", "generated", "Validated files saved to the project.", False),
+        ("final_response", "blocked", "Choose the model to edit.", True),
+        ("final_response", "kb_sync_failed", "Saved files: orders.yaml. KB synchronization requires recovery.", True),
+    ],
+)
+async def test_deferred_model_result_replays_host_display(real_agent_config, terminal_type, outcome, body, failed):
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.api.services.chat_service import ChatService
+    from datus.models.session_manager import SessionManager
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    sid = "semantic_modeling_session_replay"
+    storage = SessionManager(session_dir=real_agent_config.session_dir)
+    session = storage.get_session(sid)
+    raw = '{"status":"generated","output":"proposed delivery"}'
+
+    retained = (
+        {"semantic_models": ["orders.yaml"], "recovery": {"required": True, "files_retained": True}}
+        if outcome == "kb_sync_failed"
+        else {}
+    )
+
+    class Node:
+        session_id = sid
+
+        def get_node_name(self):
+            return "semantic_modeling"
+
+        async def get_last_turn_usage(self):
+            return None
+
+        async def execute_stream_with_interactions(self, history):
+            await session.add_items(
+                [
+                    {"role": "user", "content": "check"},
+                    {"role": "assistant", "content": "Partial draft"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "output_text", "text": "terminal preface"},
+                            {"type": "output_text", "text": raw},
+                        ],
+                    },
+                ]
+            )
+            source = {"_node_class": "semantic_modeling", "_defer_model_output": True}
+            for kind, output in [
+                ("compact_summary", {"summary": "Earlier context compacted"}),
+                ("thinking_delta", {"delta": raw}),
+                ("response", {"raw_output": "Partial draft", "is_thinking": False}),
+                (terminal_type, {"response": raw}),
+                (
+                    "semantic_modeling_response",
+                    {
+                        "response": body,
+                        "error": body if failed else None,
+                        "success": not failed,
+                        "status": outcome,
+                        **retained,
+                    },
+                ),
+            ]:
+                yield ActionHistory(
+                    action_id=kind,
+                    action_type=kind,
+                    role=ActionRole.ASSISTANT,
+                    input=source,
+                    output=output,
+                    status=ActionStatus.FAILED
+                    if failed and kind == "semantic_modeling_response"
+                    else ActionStatus.SUCCESS,
+                )
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, **kwargs: Node()
+    task = ChatTask(session_id=sid, asyncio_task=MagicMock())
+    await manager._run_loop(
+        task, real_agent_config, StreamChatInput(message="check", session_id=sid, stream_response=True)
+    )
+    assert task.status == ("error" if failed else "completed")
+    assert task.error == (body if failed else None)
+    live = [
+        part
+        for event in task.events
+        if event.event == "message" and event.data.payload.role == "assistant"
+        for part in event.data.payload.content
+        if part.type in ("markdown", "error", "thinking", "thinking-delta")
+    ]
+    assert live.pop(0).payload["kind"] == "compact_summary"
+    assert [(p.type, p.payload["content"]) for p in live] == [("error" if failed else "markdown", body)]
+    assert live[0].payload == {"content": body, **({"status": outcome} if outcome else {}), **retained}
+    history = ChatService(real_agent_config).get_history(sid)
+    replay = [part for msg in history.data.messages if msg.role == "assistant" for part in msg.content]
+    assert replay == live

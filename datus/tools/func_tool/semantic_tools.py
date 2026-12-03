@@ -26,7 +26,11 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 from agents import Tool
 from pydantic import BaseModel
 
-from datus.configuration.agent_config import AgentConfig, _db_config_to_dosi_profile
+from datus.configuration.agent_config import (
+    AgentConfig,
+    _apply_runtime_db_context_to_dosi_profile,
+    _db_config_to_dosi_profile,
+)
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
 from datus.tools.func_tool.base import (
     FuncToolResult,
@@ -1344,8 +1348,6 @@ class SemanticTools:
 
     def runtime_connection_config(self, runtime_db_context: Optional[Dict[str, str]] = None) -> DosiConfig:
         """Build the request's connection profile without discovering project models."""
-        from datus.configuration.agent_config import _apply_runtime_db_context_to_dosi_profile
-
         if runtime_db_context is None:
             runtime_db_context = self._runtime_db_context()
         datasource = runtime_db_context.get("datasource") or self.agent_config.current_datasource
@@ -1421,26 +1423,36 @@ class SemanticTools:
         datasource = current.get("datasource") or self.agent_config.current_datasource
         if not runtime.requires_bound_read(context, datasource=datasource):
             return None
-        manager = db_manager_instance(self.agent_config.datasource_configs)
-        connector = manager.get_conn(datasource, current.get("database", ""))
-        # File-backed connections must retain the live session's attachments
-        # and temporary objects. Server metadata uses an isolated connector
-        # when the request selects a catalog/schema, including ask_metrics
-        # turns which do not mount a database tool to switch the shared one.
-        if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
-            key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
-            if key not in self._policy_metadata_managers:
-                config = self.agent_config.datasource_configs[datasource]
-                overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
-                extra = dict(config.extra or {})
-                for name in overrides:
-                    extra.pop(name, None)
-                    extra.pop(name + "_name", None)
-                scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
-                scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
-                self._policy_metadata_managers[key] = (scoped_manager, scoped)
+        config = self.agent_config.datasource_configs.get(datasource)
+        if getattr(config, "type", "") == "databricks" and any(k in current for k in ("catalog", "schema")):
+            scope = config.schema_execution_context(datasource, current.get("catalog"), current.get("schema"))
+            if scope not in self._policy_metadata_managers:
+                scoped_manager = DBManager({datasource: config})
+                scoped = scoped_manager.get_conn(datasource, context=scope)
+                self._policy_metadata_managers[scope] = (scoped_manager, scoped)
                 weakref.finalize(self, scoped_manager.close)
-            connector = self._policy_metadata_managers[key][1]
+            connector = self._policy_metadata_managers[scope][1]
+        else:
+            manager = db_manager_instance(self.agent_config.datasource_configs)
+            connector = manager.get_conn(datasource, current.get("database", ""))
+            # File-backed connections must retain the live session's attachments
+            # and temporary objects. Server metadata uses an isolated connector
+            # when the request selects a catalog/schema, including ask_metrics
+            # turns which do not mount a database tool to switch the shared one.
+            if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
+                key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
+                if key not in self._policy_metadata_managers:
+                    config = self.agent_config.datasource_configs[datasource]
+                    overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
+                    extra = dict(config.extra or {})
+                    for name in overrides:
+                        extra.pop(name, None)
+                        extra.pop(name + "_name", None)
+                    scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
+                    scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
+                    self._policy_metadata_managers[key] = (scoped_manager, scoped)
+                    weakref.finalize(self, scoped_manager.close)
+                connector = self._policy_metadata_managers[key][1]
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
         if bound is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")

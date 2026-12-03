@@ -80,6 +80,8 @@ class BootstrapKbInput(BaseModel):
         ),
     )
 
+    schema_name: Optional[str] = Field(None, description="Optional native schema for metadata collection")
+
     # semantic_modeling / semantic_model / metrics source
     success_story: Optional[str] = Field(
         default=None,

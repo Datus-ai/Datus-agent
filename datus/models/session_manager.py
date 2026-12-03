@@ -1540,7 +1540,11 @@ class SessionManager:
                         parts = []
                         for part in record["parts"]:
                             payload = part.get("payload", {})
-                            if part.get("type") == "node-response" and isinstance(payload.get("content"), list):
+                            if (
+                                part.get("type") == "node-response"
+                                and not payload.get("deferred")
+                                and isinstance(payload.get("content"), list)
+                            ):
                                 content = merge_assistant_response(blocks, assistant_text, payload["content"])
                                 part = {**part, "payload": {**payload, "content": content}}
                             parts.append(part)
@@ -1765,6 +1769,15 @@ class SessionManager:
                 break
 
         if not last_assistant or not last_assistant.messages:
+            return None
+
+        provenance = last_assistant.input if isinstance(last_assistant.input, dict) else {}
+        if provenance.get("_defer_model_output") and isinstance(provenance.get("_response_content"), list):
+            current_assistant_group["content"] = "\n".join(
+                part["payload"]["content"]
+                for part in provenance["_response_content"]
+                if part.get("type") in ("markdown", "error")
+            )
             return None
 
         result_json = llm_result2json(last_assistant.messages)
@@ -2063,6 +2076,11 @@ class SessionManager:
                         if role == "assistant":
                             # Assistant message - aggregate consecutive ones
                             content_array = message_json.get("content", [])
+                            if isinstance(content_array, str) and any(
+                                part.get("type") == "node-response" and part.get("payload", {}).get("deferred")
+                                for part in content_map.get(row_id, [])
+                            ):
+                                content_array = [{"type": "text", "text": content_array}]
                             had_prior_assistant_text = any(
                                 action.role == ActionRole.ASSISTANT for action in current_actions
                             )
@@ -2143,6 +2161,7 @@ class SessionManager:
                                                 **thinking_action.input,
                                                 "_node_class": saved.get("node_class"),
                                                 "_response_content": saved.get("content"),
+                                                "_defer_model_output": saved.get("deferred", False),
                                             }
                                     current_actions.append(thinking_action)
 

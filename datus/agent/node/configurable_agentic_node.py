@@ -24,6 +24,7 @@ from datus.agent.agent_registry import resolve_configurable_agent
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
 from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers
+from datus.agent.node.semantic_modeling_agentic_node import is_generated_modeling_response
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
 from datus.agent.semantic_authoring_session import (
@@ -326,6 +327,7 @@ class ConfigurableAgenticNode(AgenticNode):
         if self._uses_semantic_authoring:
             from datus.agent.node.semantic_authoring import authoring_prompt_snapshot_meta
 
+            meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
             meta.update(authoring_prompt_snapshot_meta(self.agent_config, "semantic_modeling"))
         meta["agent_definition_sha256"] = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
         return meta
@@ -381,6 +383,7 @@ class ConfigurableAgenticNode(AgenticNode):
                     raise TypeError("create_runtime must return a runtime object")
             self._runtime_initialized = True
         self._turn_context = {
+            "execution_mode": self.execution_mode,
             "agent_name": self.get_node_name(),
             "session_id": self.session_id,
             "input": ctx.user_input.model_dump(mode="json"),
@@ -652,6 +655,7 @@ class ConfigurableAgenticNode(AgenticNode):
             native_tools=", ".join(tool.name for tool in self.tools),
             mcp_tools=", ".join(f"{item.connection_ref}.{name}" for item in self.spec.mcp for name in item.tools)
             or "None",
+            allow_conversational_response=self.execution_mode != "workflow",
             authoring_scope="full",
             semantic_model_dir=f"subject/semantic_models/{self.agent_config.current_datasource}",
             knowledge_base_dir="subject",
@@ -752,7 +756,12 @@ class ConfigurableAgenticNode(AgenticNode):
         session = self._get_semantic_authoring_session()
         if operation == "state":
             await self._authorize_host_tool(candidates[0], {})
-            return {"selected": session.osi_target_state.selected is not None, "changed": session._target_was_mutated()}
+            return {
+                "selected": session.osi_target_state.selected is not None,
+                "changed": session._target_was_mutated(),
+                "net_changed": self._has_net_semantic_changes(),
+                "pending_kb_reconcile": session.has_pending_kb_reconcile(),
+            }
         path = session.osi_target_state.selected_path
         if not path:
             raise RuntimeError(missing_semantic_target_guidance(self._tool_ids_allowed_by_profile(selected)))
@@ -832,6 +841,16 @@ class ConfigurableAgenticNode(AgenticNode):
             "output_instructions": self.spec.output.instructions,
         }
 
+    def _has_net_semantic_changes(self) -> bool:
+        session = self._semantic_authoring_session
+        if session is None:
+            return False
+        if self._semantic_draft is not None:
+            return not self._semantic_draft.published and self._semantic_draft.has_net_changes(
+                session.osi_target_state.selected_path
+            )
+        return session.has_net_changes()
+
     def _build_success_result(self, ctx: StreamRunContext) -> ConfigurableNodeResult:
         content = ctx.response_content
         response = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
@@ -853,8 +872,30 @@ class ConfigurableAgenticNode(AgenticNode):
                 # Keep the same object the base stream serializes after this hook.
                 result.__dict__.update(merged.__dict__)
                 result.__pydantic_extra__ = merged.__pydantic_extra__
+        if not result.success:
+            return
+        if self._semantic_draft is not None and self._semantic_draft.published:
+            if not self._semantic_draft_completed:
+                raise RuntimeError("Complete the published semantic bundle before returning success")
+            return
+
         session = self._semantic_authoring_session
-        if result.success and session is not None and session._target_was_mutated() and self._runtime is None:
+        if session is None:
+            return
+        state = session.osi_target_state
+        kb_delivery = session.has_pending_kb_reconcile() and (
+            getattr(result, "status", None) == "generated"
+            or (self._runtime is None and is_generated_modeling_response(result.response, self.execution_mode))
+        )
+        if not self._has_net_semantic_changes() and not kb_delivery:
+            if state.artifact_snapshot_path:
+                # The edits already restored the baseline. Release the snapshot
+                # and mutation markers without rewriting the file on close.
+                original = state.artifact_snapshot_content if state.artifact_snapshot_existed else None
+                state.record_artifact_rollback(original)
+            return
+
+        if self._runtime is None:
             await self._call_semantic_authoring("reconcile_artifact")
             completed = await self._call_semantic_authoring("complete")
             result.__pydantic_extra__ = {
@@ -862,20 +903,8 @@ class ConfigurableAgenticNode(AgenticNode):
                 "semantic_models": [completed["semantic_model_file"]],
                 "business_validation": completed["business_validation"],
             }
-        if (
-            result.success
-            and session is not None
-            and session._target_was_mutated()
-            and session.osi_target_state.artifact_snapshot_path
-        ):
+        elif state.artifact_snapshot_path or not session._reconciled_sha256:
             raise RuntimeError("Complete semantic authoring through the host before returning success")
-        if (
-            result.success
-            and self._semantic_draft is not None
-            and self._semantic_draft.published
-            and not self._semantic_draft_completed
-        ):
-            raise RuntimeError("Complete the published semantic bundle before returning success")
         if False:  # pragma: no cover - async generator protocol
             yield
 

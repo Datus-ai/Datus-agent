@@ -119,7 +119,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
                     yield action
             finally:
                 result = getattr(self, "result", None)
-                if result is not None and not getattr(result, "success", False):
+                if not (result is not None and getattr(result, "success", False)):
                     workspace = getattr(self, "semantic_model_workspace", None)
                     try:
                         if workspace is not None and workspace.rollback_failed_authoring():
@@ -292,6 +292,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         meta["semantic_target_scope"] = "agent_bound_v4"
         meta["semantic_evidence_policy"] = "direct_sql_and_business_checks_v2"
         meta["metric_identity_policy"] = "cuid2_v1"
+        meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
         meta.update(authoring_prompt_snapshot_meta(self.agent_config, self.NODE_NAME))
         return meta
 

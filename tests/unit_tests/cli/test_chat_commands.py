@@ -4238,6 +4238,19 @@ class TestRenderFinalResponseValidationReport:
             status=status,
         )
 
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_semantic_wrapper_renders_host_text_verbatim(self, real_agent_config, mock_llm_create, failed):
+        cmds = _make_chat_commands(real_agent_config)
+        text = '{"status":"generated","output":"example"}'
+        action = self._make_action(
+            ActionStatus.FAILED if failed else ActionStatus.SUCCESS,
+            {"error": "Draft not published" if failed else None, "response": text},
+        )
+        action.action_type = "semantic_modeling_response"
+        with patch.object(cmds, "_display_markdown_response") as display:
+            cmds._render_final_response(action)
+        display.assert_called_once_with("Draft not published" if failed else text)
+
     def test_renders_validation_report_on_failed_status(self, real_agent_config, mock_llm_create):
         """FAILED action with a validation_report must still trigger the panel."""
         cmds = _make_chat_commands(real_agent_config)
