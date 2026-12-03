@@ -149,6 +149,19 @@ class TestEditMemory:
         assert r.success == 1
         assert read_memory_raw(str(tmp_path), "chat") == "keep this"
 
+    def test_forget_final_entry_copied_with_display_newline(self, tool, tmp_path):
+        tool.add_memory("Fiscal calendar code: orchid")
+        result = tool.edit_memory("Fiscal calendar code: orchid\n", "")
+        assert result.success == 1 and result.result["used_bytes"] == 0
+        assert read_memory_raw(str(tmp_path), "chat") == ""
+
+    def test_forget_duplicate_last_line_remains_ambiguous(self, tool, tmp_path):
+        tool.add_memory("same fact")
+        tool.add_memory("same fact")
+        result = tool.edit_memory("same fact\n", "")
+        assert result.success == 0 and "exactly once" in result.error
+        assert read_memory_raw(str(tmp_path), "chat") == "same fact\nsame fact"
+
     def test_empty_old_string_rejected(self, tool):
         tool.add_memory("anything")
         r = tool.edit_memory("", "x")
