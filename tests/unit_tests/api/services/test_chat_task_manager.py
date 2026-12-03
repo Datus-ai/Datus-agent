@@ -71,13 +71,15 @@ async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
 
 @pytest.mark.asyncio
 async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_path, real_agent_config):
-    """Allow the same project delta in authoring turns and suppress it in a metric query."""
+    """Each authoring turn reports its own files; a concurrent metric query reports none."""
     from datus.api.models.cli_models import StreamChatInput
     from datus.schemas.action_history import SUBAGENT_COMPLETE_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 
-    model = tmp_path / "subject/semantic_models/ds/model.yaml"
-    model.parent.mkdir(parents=True)
-    model.write_text("# before\n")
+    author_file = "subject/semantic_models/ds/model.yaml"
+    editor_file = "subject/semantic_models/other_ds/model.yaml"
+    (tmp_path / author_file).parent.mkdir(parents=True)
+    (tmp_path / editor_file).parent.mkdir(parents=True)
+    (tmp_path / author_file).write_text("# before\n")
     real_agent_config._project_root = tmp_path
     ready = {name: asyncio.Event() for name in ("reader", "editor")}
     model_written = asyncio.Event()
@@ -96,10 +98,18 @@ async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_pat
             if self.session_id == "author":
                 for started in ready.values():
                     await started.wait()
-                model.write_text("# authored\n")
+                (tmp_path / author_file).write_text("# authored\n")
                 model_written.set()
                 yield ActionHistory(
                     action_id="semantic-modeler",
+                    role=ActionRole.ASSISTANT,
+                    action_type="semantic_modeling_response",
+                    input={"_node_class": "semantic_modeling"},
+                    output={"success": True, "semantic_models": [author_file]},
+                    status=ActionStatus.SUCCESS,
+                )
+                yield ActionHistory(
+                    action_id="semantic-modeler-complete",
                     role=ActionRole.SYSTEM,
                     action_type=SUBAGENT_COMPLETE_ACTION_TYPE,
                     output={"subagent_type": "semantic_modeling", "tool_count": 1},
@@ -111,13 +121,19 @@ async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_pat
             await model_written.wait()
             tool = "query_metrics" if self.session_id == "reader" else "upsert_osi_metrics"
             if self.session_id == "editor":
-                model.write_text("# updated by another author\n")
+                (tmp_path / editor_file).write_text("# updated by another author\n")
             yield ActionHistory(
                 action_id=f"complete_{self.session_id}",
                 role=ActionRole.TOOL,
                 action_type=tool,
                 input={"function_name": tool},
-                output={"success": True},
+                output={
+                    "success": True,
+                    "raw_output": {
+                        "success": 1,
+                        "result": {"semantic_model_file": str(tmp_path / editor_file), "created": ["metric"]},
+                    },
+                },
                 status=ActionStatus.SUCCESS,
             )
 
@@ -148,8 +164,8 @@ async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_pat
             for task in tasks
         }
         assert {session: len(cards) for session, cards in diffs.items()} == {"reader": 0, "author": 1, "editor": 1}
-        assert diffs["author"][0]["files"][0]["oldText"] == "# before\n"
-        assert diffs["editor"][0]["files"][0]["newText"] == "# updated by another author\n"
+        assert [change["filePath"] for change in diffs["author"][0]["files"]] == [author_file]
+        assert [change["filePath"] for change in diffs["editor"][0]["files"]] == [editor_file]
     finally:
         await manager.shutdown()
 
@@ -184,6 +200,15 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
             model.write_text("metrics: [retained, new]\n")
             if outcome == "deleted":
                 model.unlink()
+            tool = "delete_file" if outcome == "deleted" else "write_file"
+            yield ActionHistory(
+                action_id="complete_write",
+                role=ActionRole.TOOL,
+                action_type=tool,
+                input={"function_name": tool, "arguments": {"path": str(model)}},
+                output={"success": True},
+                status=ActionStatus.SUCCESS,
+            )
             if outcome == "error":
                 raise RuntimeError("terminal failure")
             if outcome == "cancelled":
@@ -244,7 +269,11 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
     replayed = [item async for item in manager.consume_events(task, start_from=0)]
     assert [item for item in replayed if item in notifications] == notifications
     assert not task.message_contents
-    assert not task.tool_result_contents
+    assert all(
+        part["type"] != "semantic-model-diff"
+        for result in task.tool_result_contents.values()
+        for part in result["parts"]
+    )
     assert task.node is None
     assert task.llm_session_id == "llm-semantic-diff"
     reference = weakref.ref(node)
@@ -262,6 +291,7 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     """Keep SSE consumers open until the final diff survives repeated stop requests."""
     from datus.api.models.cli_models import StreamChatInput
     from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 
     root = tmp_path / "subject" / "semantic_models" / "ds"
     root.mkdir(parents=True)
@@ -277,6 +307,14 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     async def write_then_stream(action_history_manager):
         """Change the real YAML before the fake model reaches its terminal outcome."""
         model.write_text("metrics: [final]\n")
+        yield ActionHistory(
+            action_id="complete_write",
+            role=ActionRole.TOOL,
+            action_type="write_file",
+            input={"function_name": "write_file", "arguments": {"path": str(model)}},
+            output={"success": True},
+            status=ActionStatus.SUCCESS,
+        )
         async for action in stream(action_history_manager):
             yield action
 
@@ -295,11 +333,11 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     changes = SemanticModelSnapshot.changes
     push_event = manager._push_event
 
-    def blocked_changes(snapshot):
+    def blocked_changes(snapshot, paths):
         """Hold the worker scan while the run receives several cancellations."""
         loop.call_soon_threadsafe(scan_started.set)
         assert release_scan.wait(timeout=3)
-        return changes(snapshot)
+        return changes(snapshot, paths)
 
     async def blocked_publication(current, event):
         """Hold the actual SSE append to verify consumers cannot finish early."""

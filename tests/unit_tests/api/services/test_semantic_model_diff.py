@@ -7,47 +7,102 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot, is_semantic_authoring_action
-from datus.schemas.action_history import SUBAGENT_COMPLETE_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
+from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
+from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+MODEL_PATH = "subject/semantic_models/ds/model.yml"
 
 
 @pytest.mark.parametrize(
-    "tool,status,arguments,expected",
+    "tool,status,arguments,output,expected",
     [
-        ("upsert_osi_metrics", ActionStatus.SUCCESS, {}, True),
-        ("delete_osi_metrics", ActionStatus.FAILED, {}, False),
-        ("query_metrics", ActionStatus.SUCCESS, {}, False),
-        ("validate_semantic", ActionStatus.SUCCESS, {}, False),
-        ("write_semantic_model_plan_file", ActionStatus.SUCCESS, {}, False),
-        ("edit_file", ActionStatus.SUCCESS, '{"path":"subject/semantic_models/ds/model.yml"}', True),
-        ("delete_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/model.yaml"}, True),
-        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/notes.md"}, False),
-        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/../notes.yml"}, False),
-        ("write_file", ActionStatus.SUCCESS, {}, False),
-        ("read_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/model.yml"}, False),
+        ("edit_file", ActionStatus.SUCCESS, json.dumps({"path": MODEL_PATH}), {}, {MODEL_PATH}),
+        ("delete_file", ActionStatus.SUCCESS, {"path": MODEL_PATH}, {}, {MODEL_PATH}),
+        (
+            "write_file",
+            ActionStatus.SUCCESS,
+            {"path": " ./subject/semantic_models/ds/nested/../model.yml "},
+            {},
+            {MODEL_PATH},
+        ),
+        ("write_file", ActionStatus.SUCCESS, {"path": "model.yml"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/../notes.yml"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/notes.md"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {}, {}, set()),
+        ("write_file", ActionStatus.FAILED, {"path": MODEL_PATH}, {}, set()),
+        ("read_file", ActionStatus.SUCCESS, {"path": MODEL_PATH}, {}, set()),
+        ("query_metrics", ActionStatus.SUCCESS, {}, {"semantic_model_file": MODEL_PATH}, set()),
+        (
+            "upsert_osi_metrics",
+            ActionStatus.SUCCESS,
+            {},
+            {"success": 1, "result": {"semantic_model_file": MODEL_PATH, "updated": ["revenue"]}},
+            {MODEL_PATH},
+        ),
+        (
+            "upsert_osi_metrics",
+            ActionStatus.SUCCESS,
+            {"path": MODEL_PATH},
+            {"success": 1, "result": {"semantic_model_file": MODEL_PATH, "unchanged": ["revenue"]}},
+            set(),
+        ),
     ],
 )
-def test_only_successful_semantic_writes_qualify_the_turn(tmp_path, tool, status, arguments, expected):
+def test_semantic_diff_paths_from_successful_writes(tmp_path, tool, status, arguments, output, expected):
     action = ActionHistory(
         action_id="complete_call",
         role=ActionRole.TOOL,
         action_type=tool,
         input={"function_name": tool, "arguments": arguments},
+        output=output,
         status=status,
     )
-    assert is_semantic_authoring_action(action, SimpleNamespace(), tmp_path) is expected
+    assert semantic_model_paths(action, tmp_path) == expected
 
 
-@pytest.mark.parametrize("name,expected", [("semantic_modeling", True), ("ask_metrics", False), (None, False)])
-def test_only_a_semantic_modeling_subagent_qualifies_the_turn(tmp_path, name, expected):
+@pytest.mark.parametrize(
+    "provenance,status,retained,expected",
+    [
+        ("semantic_modeling", ActionStatus.SUCCESS, False, {MODEL_PATH}),
+        ("configurable", ActionStatus.SUCCESS, False, {MODEL_PATH}),
+        ("configurable", ActionStatus.FAILED, True, {MODEL_PATH}),
+        ("configurable", ActionStatus.FAILED, False, set()),
+        ("chat", ActionStatus.SUCCESS, False, set()),
+    ],
+)
+def test_semantic_diff_paths_from_host_completion(tmp_path, provenance, status, retained, expected):
     action = ActionHistory(
         action_id="subagent-complete",
-        role=ActionRole.SYSTEM,
-        action_type=SUBAGENT_COMPLETE_ACTION_TYPE,
-        output={"subagent_type": name},
+        role=ActionRole.ASSISTANT,
+        action_type="semantic_modeling_response",
+        input={"_node_class": provenance},
+        output={"semantic_models": [MODEL_PATH], "recovery": {"files_retained": retained}},
+        status=status,
+    )
+    assert semantic_model_paths(action, tmp_path) == expected
+
+
+def test_normalizes_absolute_path_aliases_for_the_same_project(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    action = ActionHistory(
+        action_id="subagent-complete",
+        role=ActionRole.ASSISTANT,
+        action_type="semantic_modeling_response",
+        input={"_node_class": "semantic_modeling"},
+        output={
+            "semantic_models": [
+                MODEL_PATH,
+                str(alias / MODEL_PATH),
+                str(project / MODEL_PATH),
+                str(tmp_path / "another-project" / MODEL_PATH),
+            ]
+        },
         status=ActionStatus.SUCCESS,
     )
-    assert is_semantic_authoring_action(action, SimpleNamespace(), tmp_path) is expected
+    assert semantic_model_paths(action, project) == {MODEL_PATH}
 
 
 @pytest.mark.asyncio
