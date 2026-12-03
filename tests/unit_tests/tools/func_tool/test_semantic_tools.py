@@ -2905,6 +2905,7 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
     scoped_configs = []
     scoped_manager = Mock()
+    scoped_manager.get_conn.return_value.dialect = "postgres"
     monkeypatch.setattr(
         "datus.tools.db_tools.db_manager.DBManager", lambda configs: scoped_configs.append(configs) or scoped_manager
     )
@@ -2924,6 +2925,35 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     scoped_manager.get_conn.assert_called_once_with("warehouse", "selected")
     assert scoped_configs[0]["warehouse"].schema == "sales"
     assert semantic_tools.agent_config.datasource_configs["warehouse"].schema == "public"
+
+
+def test_dosi_policy_metadata_follows_datasource_switch_with_static_schema(semantic_tools, monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    configs = {name: DbConfig(type="postgres", host=host) for name, host in [("first", "db-a"), ("second", "db-b")]}
+    semantic_tools.agent_config.datasource_configs = configs
+    semantic_tools.set_runtime_db_context({"schema": "sales"})
+    manager = DBManager(configs)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr(
+        DBManager,
+        "_build_conn",
+        lambda self, cfg: SimpleNamespace(dialect=cfg.type, host=cfg.host, schema=cfg.schema, close=lambda: None),
+    )
+    runtime = Mock()
+    runtime.requires_bound_read.return_value = True
+    runtime.bind_read.return_value = SimpleNamespace(context_json='{"schema": "sales"}')
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+
+    for source in ("first", "second"):
+        semantic_tools.agent_config.current_datasource = source
+        semantic_tools._bind_dosi_read()
+
+    assert [
+        (call.kwargs["datasource"], call.kwargs["connector"].host, call.kwargs["connector"].schema)
+        for call in runtime.bind_read.call_args_list
+    ] == [("first", "db-a", "sales"), ("second", "db-b", "sales")]
 
 
 @pytest.mark.parametrize("selected", ["", "finance"])
@@ -3048,21 +3078,99 @@ def test_dosi_duckdb_namespace_comparison_uses_live_identifier_rules(semantic_to
                 semantic_tools._bind_dosi_read()
 
 
+@pytest.mark.parametrize(
+    "fields,selected,actual,denied",
+    [
+        ({"schema"}, {"database": "service", "schema": "Sales"}, {"schema": "Sales"}, None),
+        ({"schema"}, {"schema": "", "catalog": "unused"}, {"schema": "Sales"}, None),
+        ({"schema"}, {"schema": "Sales"}, {"schema": "sales"}, "schema"),
+        ({"schema"}, {"schema": "Sales"}, {}, "schema"),
+        ({"catalog", "database"}, {"catalog": "C", "database": "D"}, {"catalog": "c", "database": "D"}, "catalog"),
+        ({"database"}, {"database": "D"}, {"database": "other"}, "database"),
+    ],
+)
+def test_dosi_policy_compares_external_adapter_coordinates(
+    semantic_tools, monkeypatch, fields, selected, actual, denied
+):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools import connector_registry
+    from datus.utils.exceptions import DatusException
+
+    dialect = "external_sql"
+    monkeypatch.setitem(connector_registry._capabilities, dialect, fields)
+    bound = SimpleNamespace(context_json=json.dumps(actual))
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    manager = Mock()
+    manager.get_conn.return_value = SimpleNamespace(dialect=dialect)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.DBManager", lambda _: manager)
+    semantic_tools.agent_config.datasource_configs = {"warehouse": DbConfig(type=dialect)}
+    semantic_tools.set_runtime_db_context({"datasource": "warehouse", **selected})
+    if denied:
+        with pytest.raises(DatusException, match=f"Dosi {denied} does not match"):
+            semantic_tools._bind_dosi_read()
+    else:
+        assert semantic_tools._bind_dosi_read() is bound
+
+
+def test_runtime_connection_keeps_service_database_until_explicitly_cleared(semantic_tools, tmp_path):
+    from datus.configuration.agent_config import AgentConfig
+
+    config = AgentConfig(
+        nodes={},
+        home=str(tmp_path),
+        skip_init_dirs=True,
+        services={"datasources": {"warehouse": {"type": "external_sql", "service_name": "svc", "default": True}}},
+    )
+    semantic_tools.agent_config = config
+    config.override_by_args(datasource="warehouse", schema="sales")
+    assert semantic_tools.runtime_connection_config().db_config["database"] == "svc"
+    config.set_runtime_db_context(datasource="warehouse", schema="sales")
+    assert semantic_tools.runtime_connection_config().db_config["database"] == "svc"
+    config.set_runtime_db_context(datasource="warehouse", database="", schema="sales")
+    assert "database" not in semantic_tools.runtime_connection_config().db_config
+
+
+@pytest.mark.parametrize("case_mode", [0, 1, 2])
+def test_dosi_mysql_database_comparison_uses_server_case_mode(semantic_tools, monkeypatch, case_mode):
+    from datus.tools.db_tools import connector_registry
+    from datus.utils.exceptions import DatusException
+
+    monkeypatch.setitem(connector_registry._capabilities, "mysql", {"database"})
+    connector = SimpleNamespace(
+        dialect="mysql",
+        get_current_context=lambda: {"database_name": "sales"},
+        execute_query=lambda *_, **__: SimpleNamespace(
+            success=True, sql_return=[{"lower_case_table_names": case_mode}]
+        ),
+    )
+    bound = SimpleNamespace(context_json=json.dumps({"database": "sales"}))
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    manager = SimpleNamespace(get_conn=lambda *_: connector)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    semantic_tools.set_runtime_db_context({"datasource": "warehouse", "database": "SALES"})
+    if case_mode:
+        assert semantic_tools._bind_dosi_read() is bound
+    else:
+        with pytest.raises(DatusException, match="Dosi database does not match"):
+            semantic_tools._bind_dosi_read()
+
+
 @pytest.mark.parametrize("service_name", ["FREEPDB1", None])
 @pytest.mark.parametrize("actual_database,allowed", [("FREEPDB1", True), ("OTHERPDB", False)])
 def test_dosi_oracle_namespace_uses_the_configured_service_target(
     semantic_tools, monkeypatch, service_name, actual_database, allowed
 ):
     from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools import connector_registry
     from datus.utils.exceptions import DatusException
 
+    monkeypatch.setitem(connector_registry._capabilities, "oracle", {"schema"})
     database = "legacy_alias" if service_name else "FREEPDB1"
     config = DbConfig(type="oracle", database=database, extra={"service_name": service_name})
     semantic_tools.agent_config.current_db_config.return_value = config
-    monkeypatch.setattr(
-        "datus.tools.sql_read_context.SqlReadContext",
-        lambda *_: SimpleNamespace(canonical_name=lambda name: name),
-    )
     bound = SimpleNamespace(context_json=json.dumps({"database": actual_database}))
     runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
