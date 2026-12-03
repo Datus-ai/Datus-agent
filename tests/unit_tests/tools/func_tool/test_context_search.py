@@ -620,7 +620,7 @@ def test_search_metrics_passes_filters(build_context_search_tools):
     )
 
     assert result.success == 1
-    assert result.result == [{**metric, "scope_reference": 'Revenue.Sales."Total Revenue".total_revenue'}]
+    assert result.result == [{**metric, "scope_reference": '@Metrics Revenue.Sales."Total Revenue".total_revenue'}]
     metric_rag.search_metrics.assert_called_once_with(
         query_text="revenue",
         subject_path=["Revenue", "Sales"],

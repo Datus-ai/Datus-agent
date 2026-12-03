@@ -307,6 +307,7 @@ def test_runtime_common_table_filter_cannot_widen_a_grouped_source(real_agent_co
     [
         ("tables", "sch*,satscores", "schools"),
         ("metrics", "Finance.Revenue", "Finance.Revenue.Daily"),
+        ("metrics", "Finance.Revenue", "@Metrics Finance.Revenue.Daily"),
         ("sqls", "Finance.Reports", "Finance.Reports.Monthly"),
     ],
 )
@@ -324,6 +325,20 @@ def test_runtime_partial_scope_preserves_static_bounds_and_rejects_widening(real
         scope.prepare(ScopedContext.model_validate({field: ""}))
     scope.prepare(None)
     assert getattr(scope.effective, field) == parent
+
+
+@pytest.mark.parametrize(
+    "parent,child",
+    [
+        ("@Metrics Sales.revenue", "Sales.revenue"),
+        ("@Metrics Sales.revenue", "@Metrics Sales.revenue.refunds"),
+        ("Sales.revenue", "@Metrics Sales.revenue"),
+    ],
+)
+def test_runtime_metric_scope_keeps_items_distinct_from_directories(real_agent_config, parent, child):
+    scope = _scope(real_agent_config, {"metrics": parent})
+    with pytest.raises(DatusException, match="must narrow"):
+        scope.prepare(ScopedContext(metrics=child))
 
 
 @pytest.mark.parametrize("kind", ["metrics", "sqls"])

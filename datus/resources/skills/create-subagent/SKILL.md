@@ -30,14 +30,14 @@ scoped_context.sqls
 - Store `tools` and each populated Knowledge Base scope as comma-separated strings, matching the `SubAgentConfig` contract.
 - Require at least one of `tables`, `metrics`, or `sqls`. Keep `datasource` equal to the active datasource that owns those artifacts.
 - Put fully qualified physical table references in `tables`.
-- Put canonical dotted subject references in `metrics` and `sqls`. For one exact item, join its stored `subject_path` and item `name` as `<subject-path>.<name>`. A bare subject path intentionally selects its whole subtree and must not be used when the caller requested exact items.
+- Put canonical dotted subject references in `metrics` and `sqls`. For an exact metric, copy the search result’s `scope_reference` including its `@Metrics ` prefix. It encodes the stored `subject_path` and item `name` as `@Metrics <subject-path>.<name>`. An exact reference SQL uses `<subject-path>.<name>`. A bare subject path intentionally selects its whole subtree and must not be used when the caller requested exact items.
 - Never put a metric storage ID, metric name by itself, SQL summary ID, YAML path, checksum, or plugin query ID in `metrics` or `sqls`.
 - Use only scope references derived from successfully built and synchronized artifacts. Never invent a subject path or create missing context here.
 
 ## Step 1 — Validate names and scope
 
 1. Reject names reserved for builtin system agents: `semantic_modeling`, `gen_sql_summary`, `gen_sql`, `ask_metrics`, `ontology_analyst`, `gen_visual_report`, `gen_visual_dashboard`, `gen_table`, `gen_job`, `gen_skill`, `gen_dashboard`, `scheduler`, and `feedback`.
-2. Normalize metric and reference-SQL entries with Datus reference-path semantics: join subject-path segments with `.`, double-quote segments that require quoting, then append the item name for exact-item scope.
+2. Keep the complete `@Metrics <path>.<name>` token for each exact metric. For reference SQL, join the quoted subject-path segments and name with `.`.
 3. Resolve every metric and reference-SQL entry against the corresponding post-sync shared Knowledge Base subject tree. Refuse unresolved or ambiguous entries; never silently omit an invalid scope token.
 4. Deduplicate every comma-separated scope while preserving its first-seen order.
 5. Reject a node whose context is empty, mixes artifacts from different datasources, or requests a broad subject subtree without making that broader scope explicit.
@@ -68,7 +68,7 @@ agent:
       scoped_context:
         datasource: warehouse
         tables: analytics.orders
-        metrics: Finance.Sales.revenue,Finance.Sales.order_count
+        metrics: '@Metrics Finance.Sales.revenue,@Metrics Finance.Sales.order_count'
         sqls: Finance.Reporting.revenue_by_month
     superset_revenue_overview_attribution:
       system_prompt: superset_revenue_overview_attribution
@@ -78,7 +78,7 @@ agent:
       scoped_context:
         datasource: warehouse
         tables: analytics.orders
-        metrics: Finance.Sales.revenue,Finance.Sales.order_count
+        metrics: '@Metrics Finance.Sales.revenue,@Metrics Finance.Sales.order_count'
         sqls: Finance.Reporting.revenue_by_month
 ```
 

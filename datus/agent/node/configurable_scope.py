@@ -24,7 +24,7 @@ from datus.tools.func_tool.fs_path_policy import PathAllowlist, PathZone, classi
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.exceptions import DatusException, ErrorCode, InvalidToolArgument, ToolScopeDenied
-from datus.utils.reference_paths import split_reference_path
+from datus.utils.reference_paths import EXACT_METRIC_PREFIX, split_metric_scope_reference, split_reference_path
 from datus.utils.sql_utils import parse_table_name_parts
 
 
@@ -149,8 +149,18 @@ class ConfigurableScope:
                 )
                 for key, bound in parse_table_name_parts(parent, dialect).items()
             )
-        parts = split_reference_path(child.replace("/", "."))
+        if field == "metrics" and parent.startswith(EXACT_METRIC_PREFIX):
+            # An exact metric has no children. Equality was handled above.
+            return False
         bounds = split_reference_path(parent.replace("/", "."))
+        if field == "metrics" and child.startswith(EXACT_METRIC_PREFIX):
+            parts = split_metric_scope_reference(child)
+            # A legacy bound can denote a directory with the same spelling as the metric.
+            # Only a containing subject is known to include the exact item in every tree.
+            return 0 < len(bounds) < len(parts) and all(
+                fnmatchcase(value, bound) for value, bound in zip(parts, bounds)
+            )
+        parts = split_reference_path(child.replace("/", "."))
         return (
             not any(any(c in part for c in "*%?[") for part in parts)
             and len(parts) >= len(bounds)

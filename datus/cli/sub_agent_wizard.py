@@ -39,7 +39,12 @@ from datus.tools.func_tool import PlatformDocSearchTool
 from datus.tools.mcp_tools import MCPTool
 from datus.utils.constants import SYS_SUB_AGENTS, DBType
 from datus.utils.loggings import get_logger
-from datus.utils.reference_paths import normalize_reference_path, quote_path_segment, split_reference_path
+from datus.utils.reference_paths import (
+    EXACT_METRIC_PREFIX,
+    normalize_reference_path,
+    quote_path_segment,
+    split_reference_path,
+)
 
 logger = get_logger(__name__)
 
@@ -1608,10 +1613,13 @@ class SubAgentWizard:
                     normalized.append(normalized_entry)
             return normalized
 
-        def _normalize_reference_entries(entries: List[str]) -> List[str]:
+        def _normalize_reference_entries(entries: List[str], *, metrics: bool = False) -> List[str]:
             """Normalize metrics / reference-sql paths, preserving necessary quoting."""
             normalized: List[str] = []
             for entry in entries:
+                if metrics and entry.startswith(EXACT_METRIC_PREFIX):
+                    normalized.append(entry)
+                    continue
                 parts = split_reference_path(entry)
                 if parts:
                     normalized.append(".".join(quote_path_segment(p) for p in parts))
@@ -1627,7 +1635,7 @@ class SubAgentWizard:
         metric_entries = self.selected_metrics or [
             line.strip() for line in self.metrics_area.text.split("\n") if line.strip()
         ]
-        metrics = _normalize_reference_entries(metric_entries)
+        metrics = _normalize_reference_entries(metric_entries, metrics=True)
         if metrics:
             scoped_context["metrics"] = ", ".join(metrics)
 

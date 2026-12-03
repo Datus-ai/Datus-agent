@@ -16,7 +16,7 @@ from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
-from datus.utils.reference_paths import quote_path_segment, split_reference_path
+from datus.utils.reference_paths import format_metric_scope_reference
 
 logger = get_logger(__name__)
 
@@ -310,7 +310,10 @@ class ContextSearchTools:
             return FuncToolResult(
                 success=1,
                 error=None,
-                result=[{**row, "scope_reference": _metric_scope_reference(row)} for row in metrics],
+                result=[
+                    {**row, "scope_reference": format_metric_scope_reference(row.get("subject_path"), row.get("name"))}
+                    for row in metrics
+                ],
             )
         except Exception as e:
             logger.error(f"Failed to search metrics for '{query_text}': {e}")
@@ -424,19 +427,6 @@ class ContextSearchTools:
 
         logger.debug(f"search_semantic_objects returned {len(results)} object(s)")
         return FuncToolResult(success=1, error=None, result=results)
-
-
-def _metric_scope_reference(metric: Dict[str, Any]) -> Optional[str]:
-    """Format one metric for scoped_context without expanding or changing its stored identity."""
-    path = metric.get("subject_path")
-    if not isinstance(path, list) or not path:
-        return None
-    parts = [*path, metric.get("name")]
-    # Scope filters interpret separators and glob patterns even within quoted segments.
-    if any(not isinstance(part, str) or not part or any(ch in part for ch in ",/\r\n*?[") for part in parts):
-        return None
-    reference = ".".join(quote_path_segment(part) for part in parts)
-    return reference if split_reference_path(reference) == parts else None
 
 
 def _fill_subject_tree(

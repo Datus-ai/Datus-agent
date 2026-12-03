@@ -16,7 +16,7 @@ from typing import Callable, List, Optional
 from datus_storage_base.conditions import Node, and_, eq, like, or_
 
 from datus.utils.loggings import get_logger
-from datus.utils.reference_paths import split_reference_path
+from datus.utils.reference_paths import EXACT_METRIC_PREFIX, split_metric_scope_reference, split_reference_path
 from datus.utils.sql_utils import parse_table_name_parts
 
 logger = get_logger(__name__)
@@ -54,10 +54,11 @@ class ScopedFilterBuilder:
         return conditions[0] if len(conditions) == 1 else or_(*conditions)
 
     @staticmethod
-    def build_subject_filter(paths_str: str, subject_tree) -> Optional[Node]:
+    def build_subject_filter(paths_str: str, subject_tree, *, metrics: bool = False) -> Optional[Node]:
         """Build a filter for metrics/reference_sql from subject paths.
 
-        Mirrors the two-pass logic in
+        For metrics, `@Metrics <path>.<name>` binds the literal name to its exact parent.
+        Unprefixed tokens retain the two-pass logic in
         ``BaseSubjectEmbeddingStore.search_with_subject_filter``:
 
         1. Try all parts as a full subject path (``descendant=True``).
@@ -86,6 +87,15 @@ class ScopedFilterBuilder:
         matcher = subject_tree.snapshot_matcher() if callable(snapshot_factory) else None
         token_conditions: List[Node] = []
         for token in tokens:
+            if metrics and token.startswith(EXACT_METRIC_PREFIX):
+                parts = split_metric_scope_reference(token)
+                if not parts:
+                    raise ValueError("Invalid exact metric scope reference.")
+                match = matcher or subject_tree.get_matched_children_id
+                parent_ids = match(parts[:-1], False)
+                if parent_ids:
+                    token_conditions.append(and_(_build_id_condition(parent_ids), eq("name", parts[-1])))
+                continue
             # Normalize '/' separators to '.' before parsing so paths like
             # "Finance/Revenue" are handled consistently with "Finance.Revenue".
             normalized_token = token.replace("/", ".")

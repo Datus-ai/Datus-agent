@@ -10,6 +10,8 @@ from typing import List
 
 REFERENCE_PATH_REGEX = r'(?:(?:"[^"@\r\n]*"|[^@\s".]+)(?:\.(?:"[^"@\r\n]*"|[^@\s".]+))*)(?:\.)?'
 
+EXACT_METRIC_PREFIX = "@Metrics "
+
 
 def normalize_reference_path(path: str) -> str:
     """
@@ -156,3 +158,25 @@ def quote_path_segment(segment: str) -> str:
     if _NEEDS_QUOTE_CHARS.intersection(cleaned):
         return f'"{cleaned}"'
     return cleaned
+
+
+def format_metric_scope_reference(subject_path: List[str] | None, name: str | None) -> str | None:
+    """Format a single metric as an explicit scoped_context selection."""
+    if not isinstance(subject_path, list) or not subject_path:
+        return None
+    parts = [*subject_path, name]
+    # Scope lists use CSV separators and subject matching supports globs.
+    if any(not isinstance(part, str) or not part or any(ch in part for ch in ",/\r\n*?[") for part in parts):
+        return None
+    path = ".".join(quote_path_segment(part) for part in parts)
+    return EXACT_METRIC_PREFIX + path if split_reference_path(path) == parts else None
+
+
+def split_metric_scope_reference(token: str) -> List[str]:
+    """Parse a canonical exact metric selection, returning no parts for other tokens."""
+    if not token.startswith(EXACT_METRIC_PREFIX):
+        return []
+    parts = split_reference_path(token[len(EXACT_METRIC_PREFIX) :])
+    if len(parts) >= 2 and format_metric_scope_reference(parts[:-1], parts[-1]) == token:
+        return parts
+    return []
