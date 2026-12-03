@@ -1671,6 +1671,7 @@ execution:
         - datus/api/routes/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/tools/proxy/test_proxy_tool.py
     - id: datus-api-services
       paths:
         - datus/api/services/
@@ -2209,6 +2210,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/gateway/adapters/test_wecom.py
         - tests/unit_tests/models/test_base.py
+        - tests/unit_tests/tools/proxy/test_proxy_tool.py
     - id: skill-payloads
       paths:
         - datus/resources/skills/
