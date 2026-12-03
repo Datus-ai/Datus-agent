@@ -695,6 +695,53 @@ async def test_unselected_semantic_model_guidance_uses_available_tools(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_draft", [False, True])
+async def test_semantic_host_reads_committed_plan_within_current_file_scope(
+    real_agent_config, mock_llm_create, use_draft
+):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.schemas.agent_models import ScopedContext
+    from tests.unit_tests.semantic_plan_support import plan_writer
+
+    config = _configure(
+        real_agent_config,
+        tools=["list_existing_osi_semantic_models", "write_semantic_model_plan_file", "read_file"],
+        scoped_context={
+            "datasource": real_agent_config.current_datasource,
+            "project_files": [".datus/semantic-model-plans/**"],
+        },
+    )
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    try:
+        if use_draft:
+            node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+            node._semantic_authoring_session = None
+        session = node._get_semantic_authoring_session()
+        writer = session.semantic_plan_file_tool
+        saved = writer.commit(writer.prepare("sales", {"summary": "Review sales"}))
+        assert saved.success == 1, saved.error
+        path = saved.result["path"]
+        read = session.filesystem_func_tool.read_file(path)
+        assert read.success == 1, read.error
+        assert json.loads(read.result)["plan"]["summary"] == "Review sales"
+        foreign = plan_writer(node.execution_scope.root).write_semantic_model_plan_file(
+            "sales", {"summary": "Private plan"}
+        )
+        assert foreign.success == 1, foreign.error
+        fs = session.filesystem_func_tool
+        assert fs.read_file(foreign.result["path"]).success == 0
+        files = fs.glob("**/semantic-model-plan.json")
+        matches = fs.grep("Private plan")
+        assert files.success == matches.success == 1
+        assert foreign.result["path"] not in files.result["files"]
+        assert matches.result["matches"] == []
+        node.execution_scope.prepare(ScopedContext(project_files=["subject/**"]))
+        assert not session.filesystem_func_tool.read_file(path).success
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("accept", [False, True])
 async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_config, mock_llm_create, accept):
     from types import SimpleNamespace

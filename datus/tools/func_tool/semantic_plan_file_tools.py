@@ -606,6 +606,19 @@ def _graph_text(graph: dict) -> str:
     return json.dumps(graph, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
 
 
+def standalone_plan_model(path: Path) -> str | None:
+    """Return the model of a standalone plan, excluding chat-bound or invalid graphs."""
+    try:
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        metadata = graph["plan"]
+        if metadata.get("id") == path.parent.name and "model_file" not in metadata:
+            model = graph["model"]
+            return model if isinstance(model, str) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 class SemanticPlanFileTools:
     """Store a reviewable plan graph without approving its design."""
 
@@ -618,11 +631,13 @@ class SemanticPlanFileTools:
         *,
         target_state: OsiSemanticModelTargetState | None = None,
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
+        missing_target_guidance: Callable[[], str] | None = None,
         path_allowed: Callable[[Path], bool] | None = None,
     ):
         self.project_root = Path(project_root).resolve()
         self._target_state = target_state
         self._chat_identity = chat_identity
+        self._missing_target_guidance = missing_target_guidance
         self.path_allowed = path_allowed
         self._plan_ids: dict[str, str] = {}
         self._revisions: dict[str, int] = {}
@@ -680,7 +695,7 @@ class SemanticPlanFileTools:
                 include the resulting dependencies; use delete only when explicitly requested.
 
         Returns:
-            Workspace-relative JSON graph path, revision and object counts, or a
+            Project-relative JSON graph path, revision and object counts, or a
             validation/write error. The semantic model file is never changed.
         """
         # CLI and non-reviewed API calls still execute directly. The web review
@@ -693,6 +708,28 @@ class SemanticPlanFileTools:
             if result.success:
                 result.result["review_status"] = "applied"
             return result
+
+    def _chat_plan_path(self, model_file: str) -> Path:
+        owner, chat_id = self._chat_identity() if self._chat_identity else (None, None)
+        if not chat_id:
+            raise ValueError("A chat session is required for semantic planning")
+        identity = json.dumps([owner, chat_id, model_file])
+        plan_id = uuid5(NAMESPACE_URL, f"datus:chat-semantic-model-plan:{identity}").hex
+        return self.project_root / ".datus/semantic-model-plans" / plan_id / "semantic-model-plan.json"
+
+    def allows_chat_plan_read(self, path: Path) -> bool:
+        """Authorize the exact unredirected file for the current chat and selected model."""
+        state = self._target_state
+        if state is None or not state.selected_path or state.last_error_code:
+            return False
+        try:
+            model_file = Path(state.selected_path).resolve().relative_to(self.project_root).as_posix()
+            if path != self._chat_plan_path(model_file) or path.resolve(strict=True) != path:
+                return False
+            self._check_plan_path(path)
+            return path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def _check_plan_path(self, target: Path) -> None:
         if self.path_allowed is not None and not self.path_allowed(target):
@@ -709,15 +746,9 @@ class SemanticPlanFileTools:
             if not path.resolve().is_relative_to(self.project_root):
                 continue
             try:
-                graph = json.loads(path.read_text(encoding="utf-8"))
-                metadata = graph.get("plan", {})
-                if (
-                    graph.get("model") == model_name
-                    and metadata.get("id") == path.parent.name
-                    and "model_file" not in metadata
-                ):
+                if standalone_plan_model(path) == model_name:
                     candidates.append((path.stat().st_mtime_ns, path.parent.name))
-            except (OSError, ValueError, AttributeError):
+            except OSError:
                 continue
         return max(candidates)[1] if candidates else None
 
@@ -771,29 +802,27 @@ class SemanticPlanFileTools:
                 state = self._target_state
                 if state is None and self._chat_identity is None:
                     return self._prepare_standalone(model_name, plan)
+                if state is not None and state.selected is None and self._missing_target_guidance is not None:
+                    raise ValueError(self._missing_target_guidance())
                 if state is None or not state.selected or not state.selected_path or state.last_error_code:
                     raise ValueError("Select the exact OSI semantic-model target before writing a plan")
                 if state.selected["semantic_model_name"] != model_name:
                     raise ValueError("The plan must use the selected semantic-model name")
                 model_path = Path(state.selected_path).resolve()
                 model_file = model_path.relative_to(self.project_root).as_posix()
-                if self._chat_identity is None:
-                    raise ValueError("A chat session is required for semantic planning")
-                owner, chat_id = self._chat_identity()
-                if not chat_id:
-                    raise ValueError("A chat session is required for semantic planning")
-                identity = json.dumps([owner, chat_id, model_file])
-                plan_id = uuid5(NAMESPACE_URL, f"datus:chat-semantic-model-plan:{identity}").hex
+                target = self._chat_plan_path(model_file)
+                plan_id = target.parent.name
                 if self._plan_id is not None and self._plan_id != plan_id:
                     raise ValueError("The semantic-model target cannot change during plan review")
-                target = self.project_root / ".datus/semantic-model-plans" / plan_id / "semantic-model-plan.json"
                 self._check_plan_path(target)
                 old_text = target.read_text(encoding="utf-8") if target.exists() else None
                 previous = json.loads(old_text).get("plan", {}).get("revision", 0) if old_text else 0
                 revision = max(previous, self._revision) + 1
                 model_content, model_revision = _model_content(model_path)
                 if (state.artifact_sha256 or None) != model_revision:
-                    raise ValueError(f"{model_file} changed after selection; select the current target again")
+                    raise ValueError(
+                        f"{model_file} changed after selection; start a fresh turn and reselect the target"
+                    )
                 if model_content is None and (state.mode != "planned" or state.selected.get("exists")):
                     raise ValueError(f"Cannot read existing model {model_file}")
                 if self._baseline is None:
