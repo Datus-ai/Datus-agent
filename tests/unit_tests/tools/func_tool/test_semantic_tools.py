@@ -159,7 +159,29 @@ class TestQueryMetricsCompression:
         assert calls == [(["revenue"], params)]
 
     def test_tool_schema_exposes_dosi_time_range_and_query_arguments(self, semantic_tools):
-        schema = trans_to_function_tool(semantic_tools.query_metrics).params_json_schema
+        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
+
+        query_tool = next(tool for tool in semantic_tools.available_tools() if tool.name == "query_metrics")
+        schema = query_tool.params_json_schema
+        verifier = SemanticVerificationTools(None, semantic_tools, None, lambda: None)
+        verify_tool = verifier.available_tools()[0]
+        definitions = verify_tool.params_json_schema["$defs"]
+        plan = definitions["MetricQueryCheck"]["properties"]
+        for field, terms in {
+            "dimensions": ["group", "metric_time", "dimension_datasets", "get_dataset"],
+            "time_start": ["filter", "no time grouping"],
+            "time_end": ["filter", "no time grouping"],
+            "time_granularity": ["selected temporal", "requires_time_axis", "supported grain"],
+            "where": ["before aggregation", "after aggregation", "window"],
+            "context_filter": ["input rows", "before aggregation"],
+        }.items():
+            description = " ".join(schema["properties"][field]["description"].split())
+            assert description == " ".join(plan[field]["description"].split())
+            assert all(term in description for term in terms)
+        output = definitions["SemanticOutputCheck"]["properties"]
+        assert "including case" in output["reference_column"]["description"]
+        mapping = output["dimension_mapping"]["description"]
+        assert "including case" in mapping and '{"month": "metric_time"}' in mapping
 
         start_description = schema["properties"]["time_start"]["description"].lower()
         end_description = schema["properties"]["time_end"]["description"].lower()

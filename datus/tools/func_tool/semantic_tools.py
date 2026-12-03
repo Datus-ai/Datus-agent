@@ -2171,27 +2171,19 @@ class SemanticTools:
 
         Args:
             metrics: List of metric names to query
-            dimensions: Optional list of dimensions to group by, as `dataset.field`,
-                        from the datasets get_metric lists under `dimension_datasets`
-                        (get_dataset shows their fields). To group by the metric's time axis, use
-                        `metric_time`, with `time_granularity` for its grain.
-            time_start: Optional inclusive start of a half-open time range (ISO date YYYY-MM-DD)
-            time_end: Optional exclusive end of a half-open time range (ISO date YYYY-MM-DD)
-            time_granularity: Optional time granularity for aggregation ('day', 'week', 'month', 'quarter', 'year')
-            where: Optional SQL boolean expression (without the WHERE keyword). Each
-                   top-level AND condition runs where its columns exist: a condition on a
-                   selected metric (`revenue > 1000`) filters the result rows after
-                   aggregation, like HAVING; in a query with a window metric, a condition
-                   on group-by fields only also filters the result, so the kept rows keep
-                   the ranks and partition counts of the whole population; every other
-                   condition filters rows before aggregation.
-            context_filter: Optional SQL boolean expression every part of the query
-                   applies to its input rows before aggregation, where it can read
-                   the columns — the
-                   metrics, the rows a fixed value is computed over, the population
-                   a window ranks. `where="market = 'North'"` shows North's rank
-                   among all markets; `context_filter="market = 'North'"` ranks
-                   North's rows against each other.
+            dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
+                from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
+            time_start: Inclusive start of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_end: Exclusive end of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_granularity: Grain for each selected temporal dimension. A grain requires a temporal dimension in
+                dimensions. When requires_time_axis is true, group by the effective metric time axis at a supported
+                grain.
+            where: SQL boolean expression without WHERE. Each top-level AND condition is placed separately. Ordinary
+                source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
+                results after aggregation. In window queries, conditions on grouping fields alone filter results
+                after the window calculation, preserving ranks and partition counts.
+            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
+                query that can read its columns, including fixed values and window populations.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
