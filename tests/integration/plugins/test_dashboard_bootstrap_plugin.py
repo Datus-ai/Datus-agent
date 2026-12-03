@@ -406,6 +406,7 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     monkeypatch,
 ):
     """Drive the documented REPL shortcut, then open its saved agent scopes in a fresh config."""
+    from datus.agent.node.node_factory import create_interactive_node
     from datus.storage.metric import MetricRAG
     from datus.storage.reference_sql import ReferenceSqlRAG
     from datus.tools.func_tool.semantic_tools import SemanticTools
@@ -487,7 +488,7 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
         metrics = MetricRAG(saved, sub_agent_name=node_name).search_all_metrics()
         assert [[*row["subject_path"], row["name"]] for row in metrics] == [metric_path], node_name
 
-    attribution = SemanticTools(saved, sub_agent_name=f"{name}_attribution", enforce_metric_scope=True)
+    attribution = create_interactive_node(f"{name}_attribution", saved).semantic_tools
     assert _query_metric_total(attribution, metric_path[-1]) == pytest.approx(float(expected_revenue))
     denied = attribution.query_metrics(metrics=[other_name])
     assert denied.success == 0
