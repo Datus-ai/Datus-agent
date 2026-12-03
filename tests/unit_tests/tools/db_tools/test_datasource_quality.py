@@ -491,6 +491,74 @@ def test_the_weekday_check_still_searches_and_says_what_it_used(trend_con):
     weekday = next(r["detail"] for r in results if r["check"] == "weekday cycle")
     assert weekday.startswith("observing "), weekday
 
+    # No weekend measurements for the headline metric; the second metric has real zeros.
+    trend_con.execute(
+        "UPDATE ods_sales SET gmv_amt = CASE WHEN dayofweek(stat_dt) BETWEEN 1 AND 5 THEN 100 END, "
+        "discount_amt = CASE WHEN dayofweek(stat_dt) BETWEEN 1 AND 5 THEN 1 ELSE 0 END"
+    )
+    checks = QualityChecker(trend_con, meta={"weekly_shape": "weekday_heavy"}).run()
+    cycle = next(check for check in checks if check["check"] == "weekday cycle")
+    assert cycle["status"] == "PASS"
+    assert "discount_amt" in cycle["detail"] and "0.00x" in cycle["detail"]
+
+
+@pytest.mark.acceptance
+@pytest.mark.parametrize(
+    ("days", "last_day", "shape", "status", "detail"),
+    [
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-05-01", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "flat", "FAIL", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-17'", "2026-02-02", "weekday_heavy", "PASS", "0.12x"),
+        (
+            "dayofweek(d) BETWEEN 1 AND 5 OR d IN ('2026-01-11', '2026-01-17')",
+            "2026-02-02",
+            "weekday_heavy",
+            "PASS",
+            "0.14x",
+        ),
+        ("dayofweek(d) IN (0, 6)", "2026-02-01", "weekend_heavy", "PASS", "zero weekday"),
+        ("true", "2026-01-07", "weekday_heavy", "FAIL", "insufficient"),
+        ("true", "2026-02-01", "flat", "PASS", "1.00x"),
+    ],
+)
+def test_weekday_cycle_measures_the_observed_calendar(days, last_day, shape, status, detail):
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            # Jan 11, when present, is explicitly unmeasured. The sparse cases average over
+            # eight weekend days if it is absent, seven if it contains a NULL.
+            "CREATE TABLE receipts AS SELECT d::DATE AS received_date, "
+            "CASE WHEN d <> DATE '2026-01-11' THEN 10 END AS received_qty "
+            f"FROM generate_series(DATE '2026-01-05', ?::DATE, INTERVAL 1 DAY) AS series(d) WHERE {days}",
+            [last_day],
+        )
+        checks = QualityChecker(connection, meta={"roles": {"receipts": "fact"}, "weekly_shape": shape}).run()
+
+    cycle = next(check for check in checks if check["check"] == "weekday cycle")
+    assert cycle["status"] == status
+    assert detail in cycle["detail"]
+
+
+@pytest.mark.acceptance
+def test_short_transaction_series_remains_visible_alongside_a_long_snapshot():
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE receipts AS SELECT d::DATE AS received_date, 10 AS received_qty "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-01-30', INTERVAL 1 DAY) AS dates(d) "
+            "WHERE dayofweek(d) BETWEEN 1 AND 5"
+        )
+        connection.execute(
+            "CREATE TABLE balances AS SELECT d::DATE AS balance_date, 100 AS balance_amt "
+            "FROM generate_series(DATE '2025-11-01', DATE '2026-01-30', INTERVAL 1 DAY) AS dates(d) "
+            "WHERE dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2025-11-01'"
+        )
+        meta = {"roles": {"receipts": "fact", "balances": "snapshot"}, "weekly_shape": "weekday_heavy"}
+        checks = {row["check"]: row for row in QualityChecker(connection, meta=meta).run()}
+
+    assert checks["weekday cycle"]["status"] == "PASS"
+    assert "receipts.received_qty: weekend/weekday = 0.00x" in checks["weekday cycle"]["detail"]
+    assert "balances.balance_amt" in checks["time trend"]["detail"]
+
 
 # ---------------------------------------------------------------------------
 # A check that verified nothing is not a pass

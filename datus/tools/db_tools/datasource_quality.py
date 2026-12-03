@@ -19,6 +19,7 @@ build artifact.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date as _date
 from decimal import Decimal
@@ -177,7 +178,8 @@ class QualityChecker:
         else:
             ok, why = want
             note = f" ({why})" if ok else f"  <- profile['weekly_shape'] = {shape!r}, and the data does not show it"
-        self.add("weekday cycle", ok, f"observing {table}.{column}: weekend/weekday = {r:.2f}x" + note)
+        ratio = "zero weekday volume" if r == math.inf else f"{r:.2f}x"
+        self.add("weekday cycle", ok, f"observing {table}.{column}: weekend/weekday = {ratio}" + note)
 
     def tables(self) -> List[str]:
         return [r[0] for r in self.q(f"SELECT table_name FROM duckdb_tables() WHERE {_OWN_CATALOG} ORDER BY 1")]
@@ -362,8 +364,9 @@ class QualityChecker:
     # ------------------------------------------------------------------ time signal
 
     def _main_daily(self):
-        """Pick day-grain tables plus a main amount/count column to observe the time signal on."""
-        out = []
+        """Pick a trend headline and weekly candidates in one scan of the eligible columns."""
+        headline = None
+        weekly_groups = []
         # ROLE2KIND folds metric_daily into "fact" so the layering counts stay a closed set;
         # everything fact-shaped is therefore reachable through "fact" alone.
         cands = [t for t, k in self.kind.items() if k == "summary"] + sorted(
@@ -376,8 +379,9 @@ class QualityChecker:
                 if d.upper() not in ("DATE", "TIMESTAMP") or any(a in c for a in AUDIT_COLS):
                     continue  # audit timestamps are not business dates
                 expr = _q(c) if d.upper() == "DATE" else f"CAST({_q(c)} AS DATE)"
-                if (self.one(f"SELECT count(DISTINCT {expr}) FROM {_q(t)}", 0) or 0) > 60:
-                    dcs.append(expr)
+                dates = self.one(f"SELECT count(DISTINCT {expr}) FROM {_q(t)}", 0)
+                if dates:
+                    dcs.append((expr, dates))
             if not dcs:
                 continue
             ncs = [
@@ -390,38 +394,70 @@ class QualityChecker:
                 continue
             pref = [c for c in ncs if any(h in c for h in METRIC_PREFER)]
             pool = sorted(pref or ncs, key=lambda c: -(self.one(f"SELECT sum({_q(c)}) FROM {_q(t)}", 0) or 0))
-            out.append((t, dcs[:2], pool[:4]))
-        return out
+            weekly_groups.append((t, [expr for expr, _ in dcs[:2]], pool[:4]))
+            if headline is None:
+                trend_date = next((expr for expr, dates in dcs if dates >= 61), None)
+                if trend_date is not None:
+                    headline = (t, trend_date, pool[0])
+        return headline, weekly_groups
 
-    def _weekly_dev(self, t: str, dc: str, c: str) -> float:
-        we = self.one(
-            f"SELECT avg(v) FROM (SELECT {dc} d, sum({_q(c)}) v FROM {_q(t)} GROUP BY 1) WHERE dayofweek(d) IN (0,6)", 0
+    def _weekly_dev(self, t: str, dc: str, c: str) -> Optional[float]:
+        rows = self.q(
+            f"WITH daily AS (SELECT {dc} AS d, sum({_q(c)}) AS v FROM {_q(t)} "
+            f"WHERE {dc} IS NOT NULL GROUP BY 1), "
+            "days AS (SELECT d, v, dayofweek(d) IN (0,6) AS weekend FROM daily) "
+            "SELECT weekend, min(d), max(d), count(*), count(v), sum(v) FROM days GROUP BY weekend"
         )
-        wd = self.one(
-            f"SELECT avg(v) FROM (SELECT {dc} d, sum({_q(c)}) v FROM {_q(t)} GROUP BY 1) WHERE dayofweek(d) NOT IN (0,6)",
-            0,
-        )
-        return (we / wd) if (we and wd) else 1.0
+        if not rows:
+            return None
+        role = ((self.meta or {}).get("roles") or {}).get(t, self.kind.get(t))
+        calendar_days = {}
+        if role in ("fact", "detail", "downstream"):
+            # No transactions on a date means zero volume. Count dates in the closed interval
+            # without materialising a calendar, even if the observations are years apart.
+            first = min(row[1] for row in rows)
+            last = max(row[2] for row in rows)
+            span = (last - first).days + 1
+            weeks, extra = divmod(span, 7)
+            weekend_days = 2 * weeks + sum((first.weekday() + offset) % 7 >= 5 for offset in range(extra))
+            calendar_days = {True: weekend_days, False: span - weekend_days}
+
+        averages = {weekend: 0.0 for weekend, days in calendar_days.items() if days}
+        for weekend, _, _, observed, measured, volume in rows:
+            # A recorded day with all NULLs is unknown. For snapshots and daily measurements,
+            # unrecorded days are unknown too.
+            denominator = calendar_days.get(weekend, observed) - (observed - measured)
+            averages[weekend] = volume / denominator if measured else None
+        weekend, weekday = averages.get(True), averages.get(False)
+        if weekend is None or weekday is None or weekend == weekday == 0:
+            return None
+        return weekend / weekday if weekday else math.inf
+
+    def _check_weekday_cycle(self, groups) -> None:
+        # Keep the headline when it shows a cycle. For a flat or unavailable
+        # headline, look for the strongest measurable cycle across candidates.
+        ratios = ((t, c, self._weekly_dev(t, dc, c)) for t, dates, metrics in groups for dc in dates for c in metrics)
+        measured = (candidate for candidate in ratios if candidate[2] is not None)
+        best = next(measured, None)
+        if best is None:
+            self.add("weekday cycle", False, "insufficient data to compare weekend and weekday volume")
+            return
+        if abs(best[2] - 1.0) < 0.12:
+            for candidate in measured:
+                if abs(candidate[2] - 1.0) > abs(best[2] - 1.0):
+                    best = candidate
+        self._weekly_verdict(*best)
 
     def check_time(self) -> None:
-        groups = self._main_daily()
-        if not groups:
-            self.add("time signal", False, "no table with a business date; trend/cycle cannot be assessed")
+        headline, weekly_groups = self._main_daily()
+        if headline is None:
+            if weekly_groups:
+                self.add("time signal", False, "insufficient dated observations for a time trend")
+                self._check_weekday_cycle(weekly_groups)
+            else:
+                self.add("time signal", False, "no usable business date and metric; trend/cycle cannot be assessed")
             return
-        # Span, trend, stock baseline and event attribution describe the BUSINESS, so they observe
-        # the headline series: ``_main_daily`` already ranks tables by row count and columns by
-        # magnitude with preferred names first, so the head of the first group is it.
-        #
-        # They used to observe whichever (table, date, metric) had the strongest weekday deviation,
-        # which is the right question for the weekday check alone and a lottery for the rest. A
-        # production run measured the trend on a discount column, then on ad revenue, then on
-        # discounts again - the winner moved whenever the data did - and got PASS, FAIL and PASS on
-        # what was substantially the same database. It spent four rounds chasing the flip.
-        headline = next(((t, dcs[0], mcs[0]) for t, dcs, mcs in groups if dcs and mcs), None)
-        if not headline:
-            self.add("time signal", False, "no observable numeric metric found")
-            return
-
+        # Trend and event checks stay on the headline, regardless of which series shows a weekly cycle.
         t, dc, mc = headline
         span_rows = self.q(f"SELECT min({dc}), max({dc}), count(DISTINCT {dc}) FROM {_q(t)}")
         if not span_rows or span_rows[0][0] is None or span_rows[0][1] is None:
@@ -471,19 +507,7 @@ class QualityChecker:
                     ),
                 )
 
-        # The weekday check is the one that legitimately hunts: a downstream fact (ship/settle date)
-        # smooths the weekly shape away and a cumulative stock column never had one, so a flat
-        # reading on the headline series says nothing until the alternatives have been tried.
-        wt, wmc, r = t, mc, self._weekly_dev(t, dc, mc)
-        if abs(r - 1.0) < 0.12:
-            for ct, cdcs, cmcs in groups:
-                for cdc in cdcs:
-                    for cmc in cmcs:
-                        cand = self._weekly_dev(ct, cdc, cmc)
-                        if abs(cand - 1.0) > abs(r - 1.0):
-                            wt, wmc, r = ct, cmc, cand
-        if r:
-            self._weekly_verdict(wt, wmc, r)
+        self._check_weekday_cycle(weekly_groups)
 
         if self.date_table:
             dtbl = self.date_table
