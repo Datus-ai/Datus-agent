@@ -7,7 +7,47 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+from datus.api.services.semantic_model_diff import SemanticModelSnapshot, is_semantic_authoring_action
+from datus.schemas.action_history import SUBAGENT_COMPLETE_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
+
+
+@pytest.mark.parametrize(
+    "tool,status,arguments,expected",
+    [
+        ("upsert_osi_metrics", ActionStatus.SUCCESS, {}, True),
+        ("delete_osi_metrics", ActionStatus.FAILED, {}, False),
+        ("query_metrics", ActionStatus.SUCCESS, {}, False),
+        ("validate_semantic", ActionStatus.SUCCESS, {}, False),
+        ("write_semantic_model_plan_file", ActionStatus.SUCCESS, {}, False),
+        ("edit_file", ActionStatus.SUCCESS, '{"path":"subject/semantic_models/ds/model.yml"}', True),
+        ("delete_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/model.yaml"}, True),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/notes.md"}, False),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/../notes.yml"}, False),
+        ("write_file", ActionStatus.SUCCESS, {}, False),
+        ("read_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/model.yml"}, False),
+    ],
+)
+def test_only_successful_semantic_writes_qualify_the_turn(tmp_path, tool, status, arguments, expected):
+    action = ActionHistory(
+        action_id="complete_call",
+        role=ActionRole.TOOL,
+        action_type=tool,
+        input={"function_name": tool, "arguments": arguments},
+        status=status,
+    )
+    assert is_semantic_authoring_action(action, SimpleNamespace(), tmp_path) is expected
+
+
+@pytest.mark.parametrize("name,expected", [("semantic_modeling", True), ("ask_metrics", False), (None, False)])
+def test_only_a_semantic_modeling_subagent_qualifies_the_turn(tmp_path, name, expected):
+    action = ActionHistory(
+        action_id="subagent-complete",
+        role=ActionRole.SYSTEM,
+        action_type=SUBAGENT_COMPLETE_ACTION_TYPE,
+        output={"subagent_type": name},
+        status=ActionStatus.SUCCESS,
+    )
+    assert is_semantic_authoring_action(action, SimpleNamespace(), tmp_path) is expected
 
 
 @pytest.mark.asyncio

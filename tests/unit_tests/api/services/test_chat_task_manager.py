@@ -70,6 +70,91 @@ async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
 
 
 @pytest.mark.asyncio
+async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_path, real_agent_config):
+    """Allow the same project delta in authoring turns and suppress it in a metric query."""
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import SUBAGENT_COMPLETE_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
+
+    model = tmp_path / "subject/semantic_models/ds/model.yaml"
+    model.parent.mkdir(parents=True)
+    model.write_text("# before\n")
+    real_agent_config._project_root = tmp_path
+    ready = {name: asyncio.Event() for name in ("reader", "editor")}
+    model_written = asyncio.Event()
+
+    class FakeNode:
+        permission_manager = PermissionManager(global_config=get_profile("auto"), active_profile="auto")
+        proxied_tool_names = set()
+
+        def __init__(self, session_id):
+            self.session_id = session_id
+
+        def get_node_name(self):
+            return "chat"
+
+        async def execute_stream_with_interactions(self, action_history_manager):
+            if self.session_id == "author":
+                for started in ready.values():
+                    await started.wait()
+                model.write_text("# authored\n")
+                model_written.set()
+                yield ActionHistory(
+                    action_id="semantic-modeler",
+                    role=ActionRole.SYSTEM,
+                    action_type=SUBAGENT_COMPLETE_ACTION_TYPE,
+                    output={"subagent_type": "semantic_modeling", "tool_count": 1},
+                    status=ActionStatus.SUCCESS,
+                )
+                return
+
+            ready[self.session_id].set()
+            await model_written.wait()
+            tool = "query_metrics" if self.session_id == "reader" else "upsert_osi_metrics"
+            if self.session_id == "editor":
+                model.write_text("# updated by another author\n")
+            yield ActionHistory(
+                action_id=f"complete_{self.session_id}",
+                role=ActionRole.TOOL,
+                action_type=tool,
+                input={"function_name": tool},
+                output={"success": True},
+                status=ActionStatus.SUCCESS,
+            )
+
+        async def get_last_turn_usage(self):
+            return None
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, node_id, **kwargs: FakeNode(node_id)
+    manager._create_node_input = lambda **kwargs: SimpleNamespace(**kwargs)
+    try:
+        tasks = [
+            await manager.start_chat(real_agent_config, StreamChatInput(message=name, source="web", session_id=name))
+            for name in ("reader", "author", "editor")
+        ]
+        await asyncio.wait_for(asyncio.gather(*(task.asyncio_task for task in tasks)), timeout=6)
+        assert {task.session_id: task.status for task in tasks} == dict.fromkeys(
+            ("reader", "author", "editor"), "completed"
+        )
+
+        diffs = {
+            task.session_id: [
+                part.payload
+                for event in task.events
+                if isinstance(event.data, SSEMessageData)
+                for part in event.data.payload.content
+                if part.type == "semantic-model-diff"
+            ]
+            for task in tasks
+        }
+        assert {session: len(cards) for session, cards in diffs.items()} == {"reader": 0, "author": 1, "editor": 1}
+        assert diffs["author"][0]["files"][0]["oldText"] == "# before\n"
+        assert diffs["editor"][0]["files"][0]["newText"] == "# updated by another author\n"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["added", "modified", "deleted", "rollback", "error", "cancelled"])
 async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path, real_agent_config, outcome):
     """Aggregate each terminal outcome into one replayable diff without adding history content."""
@@ -129,6 +214,7 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
         task,
         real_agent_config,
         StreamChatInput(message="update metrics", source="web", session_id="semantic-turn"),
+        sub_agent_id="semantic_modeling",
     )
     notifications = [
         event
@@ -233,6 +319,7 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
             task,
             real_agent_config,
             StreamChatInput(message="update metrics", source="web", session_id=task.session_id),
+            sub_agent_id="semantic_modeling",
         )
     )
     task.asyncio_task = runner

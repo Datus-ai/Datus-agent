@@ -42,7 +42,11 @@ from datus.api.services.action_sse_converter import (
 )
 from datus.api.services.background_drain import track_background_task
 from datus.api.services.chat_extensions import ChatNodeFactory, ChatToolBinder
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+from datus.api.services.semantic_model_diff import (
+    SEMANTIC_MODELING_SUBAGENT,
+    SemanticModelSnapshot,
+    is_semantic_authoring_action,
+)
 from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
@@ -924,6 +928,7 @@ class ChatTaskManager:
         # before this method's ``finally`` runs — so keep a copy to bill from.
         last_usage = None
         semantic_snapshot = None
+        semantic_authoring = False
         semantic_diff_task: Optional[asyncio.Task[None]] = None
 
         async def publish_semantic_diff() -> None:
@@ -963,7 +968,7 @@ class ChatTaskManager:
         async def emit_semantic_diff(*, finish_on_cancel: bool = False) -> None:
             """Reuse one publisher and drain it despite cancellation during terminal cleanup."""
             nonlocal semantic_diff_task
-            if semantic_snapshot is None:
+            if semantic_snapshot is None or not semantic_authoring:
                 return
             if semantic_diff_task is None:
                 semantic_diff_task = asyncio.create_task(publish_semantic_diff())
@@ -983,6 +988,10 @@ class ChatTaskManager:
             start_time = datetime.now()
             if (request.source or self._default_source) == "web":
                 semantic_snapshot = await asyncio.to_thread(SemanticModelSnapshot.capture, agent_config.project_root)
+                semantic_authoring = (
+                    sub_agent_id is not None
+                    and resolve_subagent(agent_config, sub_agent_id)[0] == SEMANTIC_MODELING_SUBAGENT
+                )
 
             # Snapshot the turn counter BEFORE the run so the @-context persist
             # below only fires when this run actually adds a new user turn.
@@ -1200,7 +1209,7 @@ class ChatTaskManager:
             turn_error: Optional[str] = None
 
             async def _run_pass() -> None:
-                nonlocal event_id, action_count, collect_turn_stats, last_usage, turn_error
+                nonlocal event_id, action_count, collect_turn_stats, last_usage, turn_error, semantic_authoring
                 turn_error = None  # a continuation pass that succeeds clears it
                 # Per-run render state — reset each pass. A continuation pass is a
                 # fresh turn, so its reply must not be dropped as a duplicate of an
@@ -1214,6 +1223,10 @@ class ChatTaskManager:
                 deferred_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 async for action in node.execute_stream_with_interactions(action_history):
                     action_count += 1
+                    if semantic_snapshot is not None and not semantic_authoring:
+                        semantic_authoring = is_semantic_authoring_action(
+                            action, agent_config, semantic_snapshot.project_root
+                        )
                     if _is_turn_error_action(action):
                         turn_error = _turn_error_message(action)
                     running = getattr(node, "running_turn_usage", None)
