@@ -605,25 +605,37 @@ def test_collect_sql_entries_handles_exception(build_context_search_tools):
 
 
 def test_search_metrics_passes_filters(build_context_search_tools):
+    metric = {"subject_path": ["Revenue", "Sales", "Total Revenue"], "name": "total_revenue"}
     tools, metric_rag, _, _ = build_context_search_tools(
         metric_cfg={
             "entries": METRIC_ENTRIES,
-            "search_return": [{"name": "monthly_sales"}],
+            "search_return": [metric],
         }
     )
 
     result = tools.search_metrics(
         query_text="revenue",
-        subject_path=["Sales", "Revenue", "Monthly"],
+        subject_path=["Revenue", "Sales"],
         top_n=3,
     )
 
     assert result.success == 1
+    assert result.result == [{**metric, "scope_reference": 'Revenue.Sales."Total Revenue".total_revenue'}]
     metric_rag.search_metrics.assert_called_once_with(
         query_text="revenue",
-        subject_path=["Sales", "Revenue", "Monthly"],
+        subject_path=["Revenue", "Sales"],
         top_n=3,
     )
+
+
+@pytest.mark.parametrize("path", [[], ["Sales,Finance"], ["Sales/Finance"], ["Sales*"], ['Sales"North']])
+def test_search_metrics_keeps_hits_without_a_representable_scope(build_context_search_tools, path):
+    metric = {"subject_path": path, "name": "total_revenue"}
+    tools, *_ = build_context_search_tools(metric_cfg={"search_return": [metric]})
+
+    result = tools.search_metrics("total_revenue")
+
+    assert result.result == [{**metric, "scope_reference": None}]
 
 
 def test_search_metrics_handles_failure(build_context_search_tools):

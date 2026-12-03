@@ -428,7 +428,8 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     metric_path = split_reference_path(scope["metrics"])
     assert len(metric_path) >= 2
     metrics = MetricRAG(saved, sub_agent_name=name).search_all_metrics(subject_path=metric_path)
-    assert len(metrics) == 1 and metrics[0]["name"] == metric_path[-1]
+    assert len(metrics) == 1
+    assert metric_path == [*metrics[0]["subject_path"], metrics[0]["name"]]
     semantic = SemanticTools(saved)
     result = semantic.query_metrics(metrics=[metric_path[-1]])
     assert result.success == 1, result.error

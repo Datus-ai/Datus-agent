@@ -98,7 +98,7 @@ For an existing non-builtin node, update only `system_prompt`, `node_class`, `ag
 2. Apply one targeted file edit that preserves the rest of `agent.yml`, including all sibling `agentic_nodes`. Never replace the whole map with only the requested nodes.
 3. Do not write credentials, BI connection details, or full connection URIs.
 4. Re-read the file, parse it as YAML, and verify every requested managed field round-trips exactly.
-5. Resolve the persisted `metrics` and `sqls` again against their subject trees. If any value no longer resolves, treat verification as failed rather than accepting datasource-only visibility.
+5. Resolve the persisted `metrics` and `sqls` again against their subject trees. If any value no longer resolves, treat verification as failed rather than accepting datasource-only visibility. For exact metrics, compare each saved token with the selected search result's `scope_reference`. A parent subject that currently returns just one metric still selects a subtree and fails this check.
 6. If verification fails, restore the complete pre-edit file, verify the restoration, report the failure, and do not claim that any node was created.
 
 The operation is idempotent: an identical request makes no file change.
