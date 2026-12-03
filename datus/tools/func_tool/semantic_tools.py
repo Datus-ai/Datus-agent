@@ -1441,7 +1441,7 @@ class SemanticTools:
             # when the request selects a catalog/schema, including ask_metrics
             # turns which do not mount a database tool to switch the shared one.
             if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
-                key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
+                key = (datasource, current.get("catalog", ""), current.get("database", ""), current.get("schema", ""))
                 if key not in self._policy_metadata_managers:
                     config = self.agent_config.datasource_configs[datasource]
                     overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}

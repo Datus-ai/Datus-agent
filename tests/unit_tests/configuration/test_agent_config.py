@@ -443,6 +443,24 @@ class TestDosiDbProfile:
             "db_schema": "runtime_schema_name",
         }
 
+    def test_runtime_context_keyword_overrides_replace_inherited_aliases(self, tmp_path):
+        cfg = AgentConfig(
+            nodes={},
+            home=str(tmp_path),
+            skip_init_dirs=True,
+            services={"datasources": {"warehouse": {"type": "external_sql", "service_name": "svc"}}},
+        )
+        cfg.set_runtime_db_context(datasource="warehouse", schema="sales")
+        cfg.set_runtime_db_context(cfg.runtime_db_context(), catalog_name="reporting")
+        snapshot = cfg.runtime_db_context()
+        assert snapshot["database"] == snapshot["database_name"] == "svc"
+
+        cfg.set_runtime_db_context(snapshot, database="", schema_name="orders")
+        updated = cfg.runtime_db_context()
+        assert updated["database"] == updated["database_name"] == ""
+        assert updated["schema"] == updated["db_schema"] == updated["schema_name"] == "orders"
+        assert updated["catalog"] == "reporting"
+
     def test_explicitly_cleared_runtime_fields_remove_profile_defaults(self):
         profile = {"type": "postgresql", "database": "analytics", "schema": "tenant_a"}
         cleared = _apply_runtime_db_context_to_dosi_profile(profile, {"database": "analytics", "schema": ""})

@@ -2927,6 +2927,35 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     assert semantic_tools.agent_config.datasource_configs["warehouse"].schema == "public"
 
 
+def test_dosi_policy_metadata_follows_datasource_switch_with_static_schema(semantic_tools, monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    configs = {name: DbConfig(type="postgres", host=host) for name, host in [("first", "db-a"), ("second", "db-b")]}
+    semantic_tools.agent_config.datasource_configs = configs
+    semantic_tools.set_runtime_db_context({"schema": "sales"})
+    manager = DBManager(configs)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr(
+        DBManager,
+        "_build_conn",
+        lambda self, cfg: SimpleNamespace(dialect=cfg.type, host=cfg.host, schema=cfg.schema, close=lambda: None),
+    )
+    runtime = Mock()
+    runtime.requires_bound_read.return_value = True
+    runtime.bind_read.return_value = SimpleNamespace(context_json='{"schema": "sales"}')
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+
+    for source in ("first", "second"):
+        semantic_tools.agent_config.current_datasource = source
+        semantic_tools._bind_dosi_read()
+
+    assert [
+        (call.kwargs["datasource"], call.kwargs["connector"].host, call.kwargs["connector"].schema)
+        for call in runtime.bind_read.call_args_list
+    ] == [("first", "db-a", "sales"), ("second", "db-b", "sales")]
+
+
 @pytest.mark.parametrize("selected", ["", "finance"])
 def test_databricks_metric_metadata_matches_runtime_schema(semantic_tools, monkeypatch, selected):
     from datus.configuration.agent_config import DbConfig

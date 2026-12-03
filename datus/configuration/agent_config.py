@@ -1666,10 +1666,13 @@ class AgentConfig:
 
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]] = None, **kwargs: Any) -> None:
         """Pin a request/CLI scoped catalog/database/schema context for adapters."""
-        values: Dict[str, Any] = {}
-        if runtime_db_context:
-            values.update(runtime_db_context)
-        values.update({key: value for key, value in kwargs.items() if value is not None})
+        values = dict(runtime_db_context or {})
+        overrides = {key: value for key, value in kwargs.items() if value is not None}
+        for aliases in _RUNTIME_DB_CONTEXT_ALIASES.values():
+            if any(key in overrides for key in aliases):
+                for key in aliases:
+                    values.pop(key, None)
+        values.update(overrides)
 
         # Pin the service-derived default before the snapshot turns omitted
         # coordinates into empty strings. An explicit empty database clears it.
