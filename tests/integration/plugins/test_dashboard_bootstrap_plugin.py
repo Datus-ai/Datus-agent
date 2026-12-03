@@ -404,6 +404,13 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     saved = load_agent_config(config=str(config_file), datasource="superset", reload=True, force=True, yes=True)
     name = build_sub_agent_name("superset", title)
     pair = yaml.safe_load(config_file.read_text())["agent"]["agentic_nodes"]
+    expected = {name, f"{name}_attribution"}
+    assert expected <= pair.keys(), (
+        f"Missing dashboard nodes {sorted(expected - pair.keys())}; "
+        f"created nodes: {sorted(pair.keys() - document['agent']['agentic_nodes'].keys())}; "
+        f"export manifests: {len(list((workspace / 'reference_sql').rglob('manifest.json')))}; "
+        f"semantic models: {len(list((workspace / 'subject' / 'semantic_models').rglob('*.yml')))}"
+    )
     assert pair[name]["node_class"] == "gen_sql"
     assert pair[f"{name}_attribution"]["node_class"] == "gen_visual_report"
     scope = pair[name]["scoped_context"]

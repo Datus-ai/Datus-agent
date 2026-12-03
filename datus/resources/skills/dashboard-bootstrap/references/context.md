@@ -19,6 +19,7 @@ task(
 - Run independent calls with concurrency at most 3.
 - Let one failed item fail independently; continue other confirmed reference items.
 - Confirm the returned `sql_summary_file`, then verify the exact reference is discoverable in the subject tree or reference-SQL search. A YAML file alone proves only `written`; if reconciliation is absent or fails, report `index_pending` and retry the owning builtin path. Do not invent an index-delay diagnosis or write index rows.
+- On a fresh project the main chat's tool list can predate the first index. After the indexing task has finished, if the lookup tool wasn't mounted at startup, use a fresh read-only `task(type="explore")` on the same datasource and scope to look up the selected subject and SQL name. Keep any permission denial or failed lookup as a blocker.
 - Keep original source SQL separate from derived or target SQL. A rendered target template is a parameter-specific example, not recovered source chart SQL; retain its sample parameters and provenance when explicitly selected for indexing.
 - Do not mine extra knowledge unless it was separately confirmed and routed by `storage-classify`.
 
