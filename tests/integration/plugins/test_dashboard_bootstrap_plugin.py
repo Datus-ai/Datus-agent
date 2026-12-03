@@ -473,8 +473,12 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     reference = ReferenceSqlRAG(saved, sub_agent_name=name)
     sql_path = split_reference_path(scope["sqls"])
     assert len(sql_path) >= 2
-    entries = reference.search_all_reference_sql(subject_path=sql_path)
-    assert len(entries) == 1 and entries[0]["name"] == sql_path[-1]
+    entries = reference.search_all_reference_sql()
+    visible_paths = [[*row["subject_path"], row["name"]] for row in entries]
+    assert visible_paths == [sql_path], (
+        f"Saved SQL scope {scope['sqls']!r} exposes {visible_paths!r}. "
+        f"Indexed SQL paths: {[(r['subject_path'], r['name']) for r in ReferenceSqlRAG(saved).search_all_reference_sql()]}"
+    )
     assert "datus_nightly_bi_sales" in entries[0]["sql"].lower()
     metric_path = split_metric_scope_reference(scope["metrics"])
     assert len(metric_path) >= 2

@@ -160,8 +160,8 @@ def quote_path_segment(segment: str) -> str:
     return cleaned
 
 
-def format_metric_scope_reference(subject_path: List[str] | None, name: str | None) -> str | None:
-    """Format a single metric as an explicit scoped_context selection."""
+def format_subject_scope_path(subject_path: List[str] | None, name: str | None) -> str | None:
+    """Encode the stored subject and name as a lossless dotted scope path."""
     if not isinstance(subject_path, list) or not subject_path:
         return None
     parts = [*subject_path, name]
@@ -169,7 +169,13 @@ def format_metric_scope_reference(subject_path: List[str] | None, name: str | No
     if any(not isinstance(part, str) or not part or any(ch in part for ch in ",/\r\n*?[") for part in parts):
         return None
     path = ".".join(quote_path_segment(part) for part in parts)
-    return EXACT_METRIC_PREFIX + path if split_reference_path(path) == parts else None
+    return path if split_reference_path(path) == parts else None
+
+
+def format_metric_scope_reference(subject_path: List[str] | None, name: str | None) -> str | None:
+    """Format a single metric as an explicit scoped_context selection."""
+    path = format_subject_scope_path(subject_path, name)
+    return EXACT_METRIC_PREFIX + path if path else None
 
 
 def split_metric_scope_reference(token: str) -> List[str]:
