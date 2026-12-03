@@ -61,6 +61,25 @@ def ref_sql_storage(tmp_path) -> ReferenceSqlStorage:
     return ReferenceSqlStorage(embedding_model=get_db_embedding_model())
 
 
+def test_synced_sql_scope_survives_a_same_named_directory(real_agent_config, tmp_path):
+    from datus.storage.reference_sql.artifact_sync import sync_reference_sql_artifact_to_kb
+
+    artifact = tmp_path / "total.yaml"
+    artifact.write_text(yaml.safe_dump({"name": "total", "subject_tree": "Sales", "sql": "SELECT 1"}))
+    synced = sync_reference_sql_artifact_to_kb(str(artifact), real_agent_config)
+    assert synced["success"], synced
+    real_agent_config.agentic_nodes["reader"] = {"scoped_context": {"sqls": synced["scope_reference"]}}
+    selected = ReferenceSqlRAG(real_agent_config, sub_agent_name="reader")
+    assert [row["name"] for row in selected.search_all_reference_sql()] == ["total"]
+
+    writer = ReferenceSqlRAG(real_agent_config)
+    writer.store_batch([_make_sql_item(2, ["Sales", "total"], name="refunds")])
+    assert [row["name"] for row in selected.search_all_reference_sql()] == ["total"]
+    real_agent_config.agentic_nodes["directory"] = {"scoped_context": {"sqls": "Sales.total"}}
+    directory = ReferenceSqlRAG(real_agent_config, sub_agent_name="directory")
+    assert [row["name"] for row in directory.search_all_reference_sql()] == ["refunds"]
+
+
 def test_context_sql_scope_denies_missing_subject_and_recovers(real_agent_config, mock_llm_create):
     from datus.tools.func_tool.context_search import ContextSearchTools
 

@@ -410,7 +410,7 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     from datus.storage.metric import MetricRAG
     from datus.storage.reference_sql import ReferenceSqlRAG
     from datus.tools.func_tool.semantic_tools import SemanticTools
-    from datus.utils.reference_paths import split_metric_scope_reference, split_reference_path
+    from datus.utils.reference_paths import split_scope_reference
 
     assert os.environ.get("DEEPSEEK_API_KEY"), "Confirmed bootstrap requires the live DeepSeek provider"
     url, dashboard_id, title, host, port, expected_revenue, expected_orders = revenue_dashboard
@@ -471,7 +471,7 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
     assert hashlib.sha256(sql).hexdigest() == query["sha256"]
 
     reference = ReferenceSqlRAG(saved, sub_agent_name=name)
-    sql_path = split_reference_path(scope["sqls"])
+    sql_path = split_scope_reference(scope["sqls"], field="sqls")
     assert len(sql_path) >= 2
     entries = reference.search_all_reference_sql()
     visible_paths = [[*row["subject_path"], row["name"]] for row in entries]
@@ -480,7 +480,7 @@ def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
         f"Indexed SQL paths: {[(r['subject_path'], r['name']) for r in ReferenceSqlRAG(saved).search_all_reference_sql()]}"
     )
     assert "datus_nightly_bi_sales" in entries[0]["sql"].lower()
-    metric_path = split_metric_scope_reference(scope["metrics"])
+    metric_path = split_scope_reference(scope["metrics"], field="metrics")
     assert len(metric_path) >= 2
     # A directory with the selected metric's name must never grant its children to either agent.
     other_name = _publish_order_metric(saved, subject_path=metric_path)

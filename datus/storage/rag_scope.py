@@ -91,9 +91,7 @@ def _build_sub_agent_filter(
                     "Refusing to return unscoped storage."
                 ),
             )
-        condition = ScopedFilterBuilder.build_subject_filter(
-            scope_value, subject_tree, metrics=check_scope_attr == "metrics"
-        )
+        condition = ScopedFilterBuilder.build_subject_filter(scope_value, subject_tree, field=check_scope_attr)
         if fail_closed and condition is None:
             raise ValueError(f"Configured {check_scope_attr} scope does not resolve to an existing subject.")
         return condition

@@ -40,7 +40,7 @@ class TestSyncReferenceSqlArtifactToKb:
 
         assert result["success"] is True
         assert "Synced reference SQL" in result["message"]
-        assert result["scope_reference"] == 'Sales."Quarterly Revenue".test_reference_sql'
+        assert result["scope_reference"] == '@Sql Sales."Quarterly Revenue".test_reference_sql'
         mock_rag.upsert_batch.assert_called_once()
         stored = mock_rag.upsert_batch.call_args.args[0][0]
         assert stored == {

@@ -40,7 +40,7 @@ from datus.tools.mcp_tools import MCPTool
 from datus.utils.constants import SYS_SUB_AGENTS, DBType
 from datus.utils.loggings import get_logger
 from datus.utils.reference_paths import (
-    EXACT_METRIC_PREFIX,
+    EXACT_SCOPE_PREFIX,
     normalize_reference_path,
     quote_path_segment,
     split_reference_path,
@@ -1613,11 +1613,11 @@ class SubAgentWizard:
                     normalized.append(normalized_entry)
             return normalized
 
-        def _normalize_reference_entries(entries: List[str], *, metrics: bool = False) -> List[str]:
+        def _normalize_reference_entries(entries: List[str], *, field: str) -> List[str]:
             """Normalize metrics / reference-sql paths, preserving necessary quoting."""
             normalized: List[str] = []
             for entry in entries:
-                if metrics and entry.startswith(EXACT_METRIC_PREFIX):
+                if entry.startswith(EXACT_SCOPE_PREFIX[field]):
                     normalized.append(entry)
                     continue
                 parts = split_reference_path(entry)
@@ -1635,12 +1635,12 @@ class SubAgentWizard:
         metric_entries = self.selected_metrics or [
             line.strip() for line in self.metrics_area.text.split("\n") if line.strip()
         ]
-        metrics = _normalize_reference_entries(metric_entries, metrics=True)
+        metrics = _normalize_reference_entries(metric_entries, field="metrics")
         if metrics:
             scoped_context["metrics"] = ", ".join(metrics)
 
         sql_entries = self.selected_sqls or [line.strip() for line in self.sqls_area.text.split("\n") if line.strip()]
-        sqls = _normalize_reference_entries(sql_entries)
+        sqls = _normalize_reference_entries(sql_entries, field="sqls")
         if sqls:
             scoped_context["sqls"] = ", ".join(sqls)
 

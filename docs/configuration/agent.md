@@ -486,10 +486,10 @@ scoped_context:
   datasource: finance
   tables: mart.finance_daily, mart.finance_budget
   metrics: '@Metrics finance.revenue.daily_revenue'
-  sqls: finance.revenue.region_rollup
+  sqls: '@Sql finance.revenue.region_rollup'
 ```
 
-For one metric, copy its `scope_reference` from `search_metrics`, including the `@Metrics ` prefix, and quote the YAML value. An unprefixed subject path selects its subtree. Existing unprefixed tokens retain their directory-first lookup and item-name fallback.
+For one metric, copy its `scope_reference` from `search_metrics`, including the `@Metrics ` prefix, and quote the YAML value. An unprefixed subject path selects its subtree. Existing unprefixed tokens retain their directory-first lookup and item-name fallback. For one reference SQL query, copy the `@Sql ` scope reference returned by `gen_sql_summary`.
 
 When writing YAML manually, set `datasource` explicitly. The unified agent TUI's Custom-tab wizard fills it from the current database automatically.
 
@@ -517,7 +517,7 @@ agent:
         datasource: finance
         tables: mart.finance_daily
         metrics: '@Metrics finance.revenue.daily_revenue'
-        sqls: finance.revenue.region_rollup
+        sqls: '@Sql finance.revenue.region_rollup'
 
     sales_dashboard:
       node_class: gen_dashboard

@@ -10,7 +10,7 @@ from typing import List
 
 REFERENCE_PATH_REGEX = r'(?:(?:"[^"@\r\n]*"|[^@\s".]+)(?:\.(?:"[^"@\r\n]*"|[^@\s".]+))*)(?:\.)?'
 
-EXACT_METRIC_PREFIX = "@Metrics "
+EXACT_SCOPE_PREFIX = {"metrics": "@Metrics ", "sqls": "@Sql "}
 
 
 def normalize_reference_path(path: str) -> str:
@@ -160,7 +160,7 @@ def quote_path_segment(segment: str) -> str:
     return cleaned
 
 
-def format_subject_scope_path(subject_path: List[str] | None, name: str | None) -> str | None:
+def format_scope_reference(subject_path: List[str] | None, name: str | None, *, field: str) -> str | None:
     """Encode the stored subject and name as a lossless dotted scope path."""
     if not isinstance(subject_path, list) or not subject_path:
         return None
@@ -169,20 +169,15 @@ def format_subject_scope_path(subject_path: List[str] | None, name: str | None) 
     if any(not isinstance(part, str) or not part or any(ch in part for ch in ",/\r\n*?[") for part in parts):
         return None
     path = ".".join(quote_path_segment(part) for part in parts)
-    return path if split_reference_path(path) == parts else None
+    return EXACT_SCOPE_PREFIX[field] + path if split_reference_path(path) == parts else None
 
 
-def format_metric_scope_reference(subject_path: List[str] | None, name: str | None) -> str | None:
-    """Format a single metric as an explicit scoped_context selection."""
-    path = format_subject_scope_path(subject_path, name)
-    return EXACT_METRIC_PREFIX + path if path else None
-
-
-def split_metric_scope_reference(token: str) -> List[str]:
-    """Parse a canonical exact metric selection, returning no parts for other tokens."""
-    if not token.startswith(EXACT_METRIC_PREFIX):
+def split_scope_reference(token: str, *, field: str) -> List[str]:
+    """Parse a canonical exact item for the given scope field."""
+    prefix = EXACT_SCOPE_PREFIX[field]
+    if not token.startswith(prefix):
         return []
-    parts = split_reference_path(token[len(EXACT_METRIC_PREFIX) :])
-    if len(parts) >= 2 and format_metric_scope_reference(parts[:-1], parts[-1]) == token:
+    parts = split_reference_path(token[len(prefix) :])
+    if len(parts) >= 2 and format_scope_reference(parts[:-1], parts[-1], field=field) == token:
         return parts
     return []

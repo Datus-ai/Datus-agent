@@ -16,7 +16,7 @@ from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
-from datus.utils.reference_paths import format_metric_scope_reference
+from datus.utils.reference_paths import format_scope_reference
 
 logger = get_logger(__name__)
 
@@ -311,7 +311,12 @@ class ContextSearchTools:
                 success=1,
                 error=None,
                 result=[
-                    {**row, "scope_reference": format_metric_scope_reference(row.get("subject_path"), row.get("name"))}
+                    {
+                        **row,
+                        "scope_reference": format_scope_reference(
+                            row.get("subject_path"), row.get("name"), field="metrics"
+                        ),
+                    }
                     for row in metrics
                 ],
             )

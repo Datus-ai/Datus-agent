@@ -2232,13 +2232,13 @@ class TestConvertToFuncResultBuiltIn:
         output = {
             "response": "Summarized query",
             "sql_summary_file": "knowledge/summaries/query_001.yml",
-            "scope_reference": 'Sales."Quarterly Revenue".total',
+            "scope_reference": '@Sql Sales."Quarterly Revenue".total',
             "tokens_used": 300,
         }
         result = task_tool._convert_to_func_result(output)
         assert result.success == 1
         assert result.result["sql_summary_file"] == "knowledge/summaries/query_001.yml"
-        assert result.result["scope_reference"] == 'Sales."Quarterly Revenue".total'
+        assert result.result["scope_reference"] == '@Sql Sales."Quarterly Revenue".total'
         assert result.result["response"] == "Summarized query"
 
     def test_sql_file_path_takes_priority_over_semantic_models(self, task_tool):

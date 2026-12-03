@@ -282,8 +282,8 @@ class TestBuildSubjectFilter:
     @pytest.mark.parametrize("token", ["@Metrics Sales", "@Metrics S*.revenue", "@Metrics Sales..revenue"])
     def test_invalid_exact_metric_does_not_fall_back_to_a_subtree(self, token):
         tree = _FakeSubjectTree({})
-        with pytest.raises(ValueError, match="Invalid exact metric"):
-            ScopedFilterBuilder.build_subject_filter(token, tree, metrics=True)
+        with pytest.raises(ValueError, match="Invalid exact scope"):
+            ScopedFilterBuilder.build_subject_filter(token, tree, field="metrics")
 
     def test_empty_returns_none(self):
         """Empty paths string returns None."""
