@@ -509,6 +509,7 @@ def test_the_weekday_check_still_searches_and_says_what_it_used(trend_con):
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-05-01", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "flat", "FAIL", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-11'", "2026-02-02", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-17'", "2026-02-02", "weekday_heavy", "PASS", "0.12x"),
         (
             "dayofweek(d) BETWEEN 1 AND 5 OR d IN ('2026-01-11', '2026-01-17')",
@@ -537,6 +538,24 @@ def test_weekday_cycle_measures_the_observed_calendar(days, last_day, shape, sta
     cycle = next(check for check in checks if check["check"] == "weekday cycle")
     assert cycle["status"] == status
     assert detail in cycle["detail"]
+
+
+@pytest.mark.acceptance
+@pytest.mark.parametrize("role", ["fact", "snapshot"])
+def test_weekday_cycle_keeps_the_business_date_after_two_weekly_dates(role):
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE sales AS SELECT date_trunc('week', d)::DATE AS week_start, "
+            "date_trunc('week', d)::DATE + 4 AS week_end, d::DATE AS sales_date, "
+            "CASE WHEN dayofweek(d) IN (0, 6) THEN 5 ELSE 10 END AS sales_amt "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-04-04', INTERVAL 1 DAY) AS dates(d)"
+        )
+        meta = {"roles": {"sales": role}, "weekly_shape": "weekday_heavy"}
+        checks = QualityChecker(connection, meta=meta).run()
+
+    cycle = next(row for row in checks if row["check"] == "weekday cycle")
+    assert cycle["status"] == "PASS"
+    assert "0.50x" in cycle["detail"]
 
 
 @pytest.mark.acceptance

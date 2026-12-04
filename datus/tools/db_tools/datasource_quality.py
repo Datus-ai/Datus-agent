@@ -394,11 +394,13 @@ class QualityChecker:
                 continue
             pref = [c for c in ncs if any(h in c for h in METRIC_PREFER)]
             pool = sorted(pref or ncs, key=lambda c: -(self.one(f"SELECT sum({_q(c)}) FROM {_q(t)}", 0) or 0))
-            weekly_groups.append((t, [expr for expr, _ in dcs[:2]], pool[:4]))
-            if headline is None:
-                trend_date = next((expr for expr, dates in dcs if dates >= 61), None)
-                if trend_date is not None:
+            trend_date = next((expr for expr, dates in dcs if dates >= 61), None)
+            weekly_dates = [expr for expr, _ in dcs if expr != trend_date]
+            if trend_date is not None:
+                weekly_dates.insert(0, trend_date)
+                if headline is None:
                     headline = (t, trend_date, pool[0])
+            weekly_groups.append((t, weekly_dates[:2], pool[:4]))
         return headline, weekly_groups
 
     def _weekly_dev(self, t: str, dc: str, c: str) -> Optional[float]:
@@ -427,7 +429,7 @@ class QualityChecker:
             # A recorded day with all NULLs is unknown. For snapshots and daily measurements,
             # unrecorded days are unknown too.
             denominator = calendar_days.get(weekend, observed) - (observed - measured)
-            averages[weekend] = volume / denominator if measured else None
+            averages[weekend] = (volume or 0) / denominator if denominator else None
         weekend, weekday = averages.get(True), averages.get(False)
         if weekend is None or weekday is None or weekend == weekday == 0:
             return None
