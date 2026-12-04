@@ -98,6 +98,27 @@ def _seed_render_on_disk(project_root: Path, report_slug: str, *, data_ref: str 
 
 
 class TestGenVisualReportInit:
+    @pytest.mark.parametrize("tools", ["semantic_tools.*", "semantic_tools.query_metrics"])
+    def test_saved_attribution_node_rejects_unselected_metrics(self, real_agent_config, mock_llm_create, tools):
+        from datus.agent.node.node_factory import create_interactive_node
+        from datus.storage.metric import MetricRAG
+
+        MetricRAG(real_agent_config).store_batch(
+            [
+                {"name": name, "semantic_model_name": "sales", "subject_path": ["Sales"], "description": name}
+                for name in ("revenue", "order_volume")
+            ]
+        )
+        real_agent_config.agentic_nodes["sales_attribution"] = {
+            "node_class": "gen_visual_report",
+            "tools": tools,
+            "scoped_context": {"metrics": "@Metrics Sales.revenue"},
+        }
+        node = create_interactive_node("sales_attribution", real_agent_config)
+        result = node.semantic_tools.query_metrics(metrics=["order_volume"])
+        assert result.success == 0
+        assert "outside this agent's configured metric scope" in result.error
+
     def test_basic_init(self, real_agent_config, mock_llm_create):
         node = _make_node(real_agent_config)
         assert node.get_node_name() == "gen_visual_report"

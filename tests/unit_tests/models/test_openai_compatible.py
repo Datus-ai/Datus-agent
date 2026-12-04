@@ -453,21 +453,6 @@ class TestGenerate:
         call_kwargs = mock_lit.call_args[1]
         assert "top_p" not in call_kwargs
 
-    def test_top_p_explicit_none_blocks_non_reasoning_default(self):
-        """When neither kwargs (non-None) nor model_config provide a
-        value, the non-reasoning code path defaults to ``top_p=1.0``.
-        An explicit ``None`` in kwargs must short-circuit BEFORE that
-        default kicks in — this is the exact path that broke for
-        Claude finalize."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        # _uses_completion_tokens_parameter is unset → non-reasoning path,
-        # which is where the default ``top_p=1.0`` lives.
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", top_p=None)
-        call_kwargs = mock_lit.call_args[1]
-        assert "top_p" not in call_kwargs
-
     # ------------------------------------------------------------------
     # Provider-gated top_p suppression — Anthropic rejects requests with
     # BOTH ``temperature`` and ``top_p`` set, so the suppression has to

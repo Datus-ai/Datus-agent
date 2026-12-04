@@ -16,6 +16,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.storage.reference_sql.init_utils import gen_reference_sql_id
 from datus.storage.reference_sql.store import ReferenceSqlRAG
 from datus.utils.loggings import get_logger
+from datus.utils.reference_paths import format_scope_reference
 
 logger = get_logger(__name__)
 
@@ -68,7 +69,11 @@ def sync_reference_sql_artifact_to_kb(file_path: str, agent_config: AgentConfig)
         storage.upsert_batch([reference_sql_dict])
 
         logger.info(f"Successfully synced reference SQL {item_id} to Knowledge Base")
-        return {"success": True, "message": f"Synced reference SQL: {reference_sql_dict['name']}"}
+        return {
+            "success": True,
+            "message": f"Synced reference SQL: {reference_sql_dict['name']}",
+            "scope_reference": format_scope_reference(subject_path, reference_sql_dict["name"], field="sqls"),
+        }
 
     except Exception as e:
         logger.error(f"Error syncing reference SQL to DB: {e}", exc_info=True)

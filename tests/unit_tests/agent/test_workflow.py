@@ -186,23 +186,6 @@ class TestWorkflow:
         assert workflow.current_node_index == 0
         assert len(workflow.nodes) == 5
 
-        # workflow.save(self.WORKFLOW_SAVE_PATH)
-
-    # def test_e2e_workflow(self):
-    #    """Test the end-to-end workflow execution."""
-    #    # Initialize with specified parameters
-    #    task = "Calculate the total annual revenue from 1992 to 1997 for each combination of
-    #    customer city and supplier city, where the customer is located in the U.S.
-    #    cities 'UNITED KI1' or 'UNITED KI5', and the supplier is also located in these two cities.
-    #    The results should be sorted in ascending order by year and,
-    #    within each year, in descending order by revenue."
-    #
-    #    # Create workflow using plan.py's method
-    #    workflow = Workflow("nl2sql_workflow", "Test a e2e workflow")
-    #    nodes = _create_default_workflow(task)
-    #    for node in nodes:
-    #        workflow.add_node(node)
-
     def test_workflow_save_load(self, tmp_path, real_agent_config):
         """Test saving and loading a workflow with multiple nodes."""
         # Create a workflow with multiple nodes

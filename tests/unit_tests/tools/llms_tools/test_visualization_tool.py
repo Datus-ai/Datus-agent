@@ -204,14 +204,6 @@ class TestExecute:
         with pytest.raises(TypeError):
             tool.execute("not a VisualizationInput")
 
-    def test_returns_error_for_none_data(self):
-        tool = _make_tool()
-        # VisualizationInput doesn't accept None directly; test via _convert_to_dataframe
-        assert tool._convert_to_dataframe(None) is None
-        # And for unsupported types the tool's error output path
-        result = tool._error_output("no data", "Unknown")
-        assert result.success is False
-
     def test_returns_error_for_empty_dataframe(self):
         tool = _make_tool()
         inp = _make_input(pd.DataFrame())

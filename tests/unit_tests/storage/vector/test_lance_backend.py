@@ -119,13 +119,6 @@ class TestLanceVectorTableWriteOps:
         table.update(eq("id", 1), {"name": "new"})
         raw_table.update.assert_called_once_with(where="id = 1", values={"name": "new"})
 
-    def test_update_with_node(self):
-        """update() compiles Node where and delegates."""
-        raw_table = MagicMock()
-        table = LanceVectorTable(raw_table)
-        table.update(eq("id", 1), {"name": "new"})
-        raw_table.update.assert_called_once_with(where="id = 1", values={"name": "new"})
-
     def test_merge_insert(self):
         """merge_insert() chains the correct builder methods."""
         raw_table = MagicMock()

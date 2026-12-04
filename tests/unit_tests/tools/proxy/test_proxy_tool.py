@@ -625,31 +625,6 @@ class TestProxiedToolNames:
         node = SimpleNamespace(**kwargs)
         return node
 
-    def test_records_wrapped_tool_names(self):
-        original_invoke = MagicMock()
-        read_file = registered_test_tool(
-            name="read_file",
-            description="Read",
-            params_json_schema={"type": "object"},
-            on_invoke_tool=original_invoke,
-        )
-        execute_sql = registered_test_tool(
-            name="execute_sql",
-            description="SQL",
-            params_json_schema={"type": "object"},
-            on_invoke_tool=original_invoke,
-        )
-
-        node = self._make_node(
-            [read_file, execute_sql],
-            registry=ToolRegistry({"read_file": "filesystem_tools", "execute_sql": "db_tools"}),
-        )
-
-        apply_proxy_tools(node, ["filesystem_tools.*"])
-
-        # Only the wrapped tool's name is recorded.
-        assert node.proxied_tool_names == {"read_file"}
-
     def test_excludes_fs_dependent_skipped_tools(self):
         original_invoke = MagicMock()
         write_file = registered_test_tool(

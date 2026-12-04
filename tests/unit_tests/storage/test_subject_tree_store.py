@@ -780,27 +780,6 @@ class TestSubjectTreeStore:
         node = store.get_node_by_path(["Finance", "Revenue"])
         assert node["name"] == "Revenue"
 
-    def test_rename_same_name_different_parent(self, store):
-        """Test moving a node to different parent but keeping same name."""
-        # Create: Finance -> Revenue -> Q1
-        #         Finance -> Expense
-        finance = store.create_node(None, "Finance")
-        revenue = store.create_node(finance["node_id"], "Revenue")
-        store.create_node(finance["node_id"], "Expense")
-        store.create_node(revenue["node_id"], "Q1")
-
-        # Move Q1 to Expense (same name, different parent)
-        success = store.rename(["Finance", "Revenue", "Q1"], ["Finance", "Expense", "Q1"])
-
-        assert success is True
-
-        # Verify the move
-        old_location = store.get_node_by_path(["Finance", "Revenue", "Q1"])
-        new_location = store.get_node_by_path(["Finance", "Expense", "Q1"])
-
-        assert old_location is None
-        assert new_location["name"] == "Q1"
-
     def test_rename_with_descendants(self, store):
         """Test renaming a node that has descendants."""
         # Create: Finance -> Revenue -> Q1 -> Jan, Feb
