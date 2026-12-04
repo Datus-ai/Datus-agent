@@ -188,6 +188,10 @@ class BashTool:
         stdin (it is closed), so interactive prompts / ``read`` return EOF
         immediately rather than hanging.
 
+        Do not rely on ``/tmp`` to preserve files between calls or make them
+        accessible to ``read_file``. Save intermediate files you need again
+        in the current writable working directory.
+
         Use ``python`` for Python checks: it uses the same interpreter as Datus,
         including its installed packages. ``python3`` resolves through PATH and
         may use a different environment.

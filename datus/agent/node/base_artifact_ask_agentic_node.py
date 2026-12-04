@@ -60,6 +60,8 @@ import json
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
+from agents import Tool
+
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
 from datus.configuration.agent_config import AgentConfig
@@ -470,16 +472,10 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             return
         super()._ensure_bash_tool_in_tools()
 
-    def _ensure_skill_tools_in_tools(self) -> None:
-        """Gate :class:`AgenticNode`'s lazy skill-tool re-injection on the whitelist.
-
-        Same prompt-build bypass as bash (see :meth:`_ensure_bash_tool_in_tools`):
-        the skill loader tools are re-added regardless of the prune. Skip
-        unless ``skills`` is whitelisted.
-        """
+    def _lazy_skill_tools(self) -> List[Tool]:
         if not self._group_whitelisted("skills"):
-            return
-        super()._ensure_skill_tools_in_tools()
+            return []
+        return super()._lazy_skill_tools()
 
     def _ensure_web_tools_in_tools(self) -> None:
         """Gate :class:`AgenticNode`'s lazy web-tool re-injection on the whitelist.
@@ -857,7 +853,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         falls back to ``chat_system`` — that fallback is exactly what polluted
         the consultant with the full chat tool/task-routing surface.
         """
-        exposed = self._exposed_tool_names()
+        exposed = self._visible_tool_names()
         context = prepare_template_context(
             node_config=self.node_config,
             has_db_tools=self._tool_group_exposed(self.db_func_tool, exposed),

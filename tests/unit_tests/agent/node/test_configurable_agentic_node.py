@@ -427,6 +427,17 @@ async def test_skill_selection_does_not_implicitly_grant_other_skills_or_file_to
         await node.aclose()
 
 
+@pytest.mark.parametrize("source,expected", [("vscode", False), ("web", True)])
+def test_scoped_file_tool_resolves_search_feedback_at_construction(
+    real_agent_config, mock_llm_create, source, expected
+):
+    config = _configure(real_agent_config)
+    config._client_source = source
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    assert node._make_filesystem_tool().report_search_paths is expected
+    assert node._make_filesystem_tool(report_search_paths=not expected).report_search_paths is not expected
+
+
 @pytest.mark.asyncio
 async def test_selected_skill_reference_can_be_read_with_an_explicit_file_resource(real_agent_config, mock_llm_create):
     skill = Path(real_agent_config.project_root) / ".datus" / "skills" / "selected"

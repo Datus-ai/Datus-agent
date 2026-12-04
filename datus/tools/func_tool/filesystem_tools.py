@@ -153,6 +153,7 @@ class FilesystemFuncTool(BaseTool):
         session_data_dir: Optional[str] = None,
         path_allowlist: Optional[PathAllowlist] = None,
         path_allowlist_provider: Optional[Callable[[], Optional[PathAllowlist]]] = None,
+        report_search_paths: bool = True,
         mutation_callback: Optional[Callable[..., None]] = None,
         mutation_guard: Optional[Callable[[Path], None]] = None,
         **kwargs,
@@ -180,6 +181,7 @@ class FilesystemFuncTool(BaseTool):
                 ``strict`` off.
             path_allowlist_provider: Optional live allowlist for skills loaded after
                 this tool was created. The node's permission hooks use the same roots.
+            report_search_paths: Include resolved search paths and archive hints in tool feedback.
         """
         super().__init__(**kwargs)
         self.root_path = root_path or os.getcwd()
@@ -191,6 +193,7 @@ class FilesystemFuncTool(BaseTool):
         self._session_data_dir = Path(session_data_dir).expanduser().resolve(strict=False) if session_data_dir else None
         self._path_allowlist = path_allowlist
         self._path_allowlist_provider = path_allowlist_provider
+        self._report_search_paths = report_search_paths
         self._mutation_callback = mutation_callback
         self._mutation_guard = mutation_guard
 
@@ -224,6 +227,27 @@ class FilesystemFuncTool(BaseTool):
         return self._strict
 
     @property
+    def workspace_root(self) -> Path:
+        return self._root_resolved
+
+    @property
+    def session_data_dir(self) -> Optional[Path]:
+        return self._session_data_dir
+
+    def set_session_data_dir(self, path: Optional[Path]) -> None:
+        """Replace the archive anchor when the owning node relocates its session."""
+        self._session_data_dir = path
+
+    @property
+    def report_search_paths(self) -> bool:
+        return self._report_search_paths
+
+    @property
+    def configured_path_allowlist(self) -> Optional[PathAllowlist]:
+        """Configured grants accepted by this tool, before runtime skill grants."""
+        return self._path_allowlist
+
+    @property
     def path_allowlist(self) -> Optional[PathAllowlist]:
         """Include skill bundles loaded after this tool was constructed."""
         return self._path_allowlist_provider() if self._path_allowlist_provider else self._path_allowlist
@@ -247,33 +271,22 @@ class FilesystemFuncTool(BaseTool):
             bound_tools.append(trans_to_function_tool(bound_method))
         return bound_tools
 
-    # ``BaseTool`` framework methods that aren't tools themselves — must be
-    # filtered out of the introspection result so the saas tool catalog only
-    # carries actual filesystem operations.
-    _BASE_TOOL_FRAMEWORK_METHODS: frozenset = frozenset({"call_action", "get_actions", "set_tool_context"})
-
     @staticmethod
     def all_tools_name() -> List[str]:
-        """Return every public tool method on this class.
-
-        Mirrors ``DBFuncTool.all_tools_name()`` so ``VALID_TOOL_METHODS``
-        in ``datus.api.services.agent_service`` can derive the
-        ``filesystem_tools`` set by introspection instead of hand-curating
-        it — the latter has drifted from the runtime in the past
-        (``delete_file`` was missing for a while).
-        """
+        """Return public operations with a declared tool contract."""
         from datus.utils.class_utils import get_public_instance_methods
 
         return [
             name
-            for name in get_public_instance_methods(FilesystemFuncTool).keys()
-            if name != "available_tools" and name not in FilesystemFuncTool._BASE_TOOL_FRAMEWORK_METHODS
+            for name, method in get_public_instance_methods(FilesystemFuncTool).items()
+            if hasattr(method, "__datus_tool_contract__")
         ]
 
     # ------------------------------------------------------------------ zones
 
-    def _classify(self, path: str) -> ResolvedPath:
-        resolved = classify_path(
+    def classify_path_policy(self, path: str) -> ResolvedPath:
+        """Classify access without opening the target file."""
+        return classify_path(
             path,
             root_path=self._root_resolved,
             current_node=self._current_node,
@@ -281,6 +294,9 @@ class FilesystemFuncTool(BaseTool):
             session_data_dir=self._session_data_dir,
             allowlist=self.path_allowlist,
         )
+
+    def _classify(self, path: str) -> ResolvedPath:
+        resolved = self.classify_path_policy(path)
         if (
             resolved.zone == PathZone.INTERNAL
             and "semantic_models" in resolved.resolved.parts
@@ -324,6 +340,7 @@ class FilesystemFuncTool(BaseTool):
                 resolved.display,
                 root_path=self._root_resolved,
                 allowlist=self.path_allowlist,
+                session_data_dir=self._session_data_dir if self._report_search_paths else None,
             ),
         )
 
@@ -878,6 +895,12 @@ class FilesystemFuncTool(BaseTool):
                 return remainder, candidate
         return pattern, path
 
+    def _search_path_error(self, message: str, seed: ResolvedPath) -> FuncToolResult:
+        error = f"{message}: {seed.display}"
+        if self._report_search_paths and seed.display != str(seed.resolved):
+            error += f" (resolved: {seed.resolved})"
+        return FuncToolResult(success=0, error=error)
+
     @mcp_tool()
     @tool_contract(access="read", direct_call=True)
     def glob(self, pattern: str, path: str = ".") -> FuncToolResult:
@@ -907,9 +930,9 @@ class FilesystemFuncTool(BaseTool):
 
             target_path = seed.resolved
             if not target_path.exists():
-                return FuncToolResult(success=0, error=f"Directory not found: {seed.display}")
+                return self._search_path_error("Directory not found", seed)
             if not target_path.is_dir():
-                return FuncToolResult(success=0, error=f"Path is not a directory: {seed.display}")
+                return self._search_path_error("Path is not a directory", seed)
 
             report_relative_to: Optional[Path] = None
             if seed.zone in (PathZone.INTERNAL, PathZone.WHITELIST):
@@ -946,6 +969,8 @@ class FilesystemFuncTool(BaseTool):
                 "files": matches,
                 "truncated": truncated,
             }
+            if not matches and self._report_search_paths:
+                result_data["searched_path"] = str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             if truncated:
@@ -986,7 +1011,7 @@ class FilesystemFuncTool(BaseTool):
 
             target_path = seed.resolved
             if not target_path.exists():
-                return FuncToolResult(success=0, error=f"Path not found: {seed.display}")
+                return self._search_path_error("Path not found", seed)
 
             flags = 0 if case_sensitive else re.IGNORECASE
             try:
@@ -1043,13 +1068,15 @@ class FilesystemFuncTool(BaseTool):
                     if len(matches) >= max_matches:
                         break
             else:
-                return FuncToolResult(success=0, error=f"Path is not a file or directory: {seed.display}")
+                return self._search_path_error("Path is not a file or directory", seed)
 
             truncated = len(matches) >= max_matches
             result_data: dict = {
                 "matches": matches,
                 "truncated": truncated,
             }
+            if not matches and self._report_search_paths:
+                result_data["searched_path"] = str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             return FuncToolResult(result=result_data)
