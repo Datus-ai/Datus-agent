@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/datasources/">
       
       
         <link rel="prev" href="../image_tool/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/datasources/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/datasources/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/datasources/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/datasources/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3411,6 +3405,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4170,6 +4170,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5286,6 +5370,24 @@
 <td><code>oracle</code></td>
 <td><code>datus-oracle</code></td>
 <td>schema → table</td>
+</tr>
+<tr>
+<td><a href="databricks/">Databricks SQL</a></td>
+<td><code>databricks</code></td>
+<td><code>datus-databricks</code></td>
+<td>catalog → schema → table</td>
+</tr>
+<tr>
+<td><a href="mssql/">Microsoft SQL Server</a></td>
+<td><code>mssql</code></td>
+<td><code>datus-mssql</code></td>
+<td>database → schema → table</td>
+</tr>
+<tr>
+<td><a href="mongodb/">MongoDB</a></td>
+<td><code>mongodb</code></td>
+<td><code>datus-mongodb[sql]</code></td>
+<td>数据库 → 集合</td>
 </tr>
 <tr>
 <td><a href="hana/">SAP HANA</a></td>
