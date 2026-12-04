@@ -379,9 +379,12 @@ class QualityChecker:
                 if d.upper() not in ("DATE", "TIMESTAMP") or any(a in c for a in AUDIT_COLS):
                     continue  # audit timestamps are not business dates
                 expr = _q(c) if d.upper() == "DATE" else f"CAST({_q(c)} AS DATE)"
-                dates = self.one(f"SELECT count(DISTINCT {expr}) FROM {_q(t)}", 0)
-                if dates:
-                    dcs.append((expr, dates))
+                counts = self.q(
+                    f"SELECT count(DISTINCT {expr}), count(DISTINCT date_trunc('week', {expr})) FROM {_q(t)}"
+                )
+                if counts and counts[0][0]:
+                    dates, weeks = counts[0]
+                    dcs.append((expr, dates, weeks))
             if not dcs:
                 continue
             ncs = [
@@ -394,13 +397,17 @@ class QualityChecker:
                 continue
             pref = [c for c in ncs if any(h in c for h in METRIC_PREFER)]
             pool = sorted(pref or ncs, key=lambda c: -(self.one(f"SELECT sum({_q(c)}) FROM {_q(t)}", 0) or 0))
-            trend_date = next((expr for expr, dates in dcs if dates >= 61), None)
-            weekly_dates = [expr for expr, _ in dcs if expr != trend_date]
-            if trend_date is not None:
-                weekly_dates.insert(0, trend_date)
-                if headline is None:
-                    headline = (t, trend_date, pool[0])
-            weekly_groups.append((t, weekly_dates[:2], pool[:4]))
+            trend_date = next((expr for expr, dates, _ in dcs if dates >= 61), None)
+            # A week label collapses all activity onto one weekday. Prefer dates that
+            # distinguish days within a week, but keep sparse tables eligible on their own.
+            weekly_dates = [expr for expr, dates, weeks in dcs if dates > weeks] or [expr for expr, _, _ in dcs]
+            weekly_dates.sort(key=lambda expr: expr != trend_date)
+            group = (t, weekly_dates[:2], pool[:4])
+            if headline is None and trend_date is not None:
+                headline = (t, trend_date, pool[0])
+                weekly_groups.insert(0, group)
+            else:
+                weekly_groups.append(group)
         return headline, weekly_groups
 
     def _weekly_dev(self, t: str, dc: str, c: str) -> Optional[float]:

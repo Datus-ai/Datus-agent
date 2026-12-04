@@ -508,6 +508,7 @@ def test_the_weekday_check_still_searches_and_says_what_it_used(trend_con):
     [
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-05-01", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) = 1", "2026-02-02", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "flat", "FAIL", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-11'", "2026-02-02", "weekday_heavy", "PASS", "0.00x"),
         ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-17'", "2026-02-02", "weekday_heavy", "PASS", "0.12x"),
@@ -541,21 +542,50 @@ def test_weekday_cycle_measures_the_observed_calendar(days, last_day, shape, sta
 
 
 @pytest.mark.acceptance
-@pytest.mark.parametrize("role", ["fact", "snapshot"])
-def test_weekday_cycle_keeps_the_business_date_after_two_weekly_dates(role):
+@pytest.mark.parametrize(
+    ("role", "shape", "weekend_amount", "days", "ratio"),
+    [
+        ("fact", "weekday_heavy", 5, 90, "0.50x"),
+        ("snapshot", "weekday_heavy", 5, 90, "0.50x"),
+        ("fact", "flat", 10, 90, "1.00x"),
+        ("fact", "flat", 10, 490, "1.00x"),
+        ("fact", "flat", 10, 28, "1.00x"),
+    ],
+)
+def test_weekday_cycle_keeps_the_business_date_after_two_weekly_dates(role, shape, weekend_amount, days, ratio):
     with duckdb.connect(":memory:") as connection:
         connection.execute(
             "CREATE TABLE sales AS SELECT date_trunc('week', d)::DATE AS week_start, "
             "date_trunc('week', d)::DATE + 4 AS week_end, d::DATE AS sales_date, "
-            "CASE WHEN dayofweek(d) IN (0, 6) THEN 5 ELSE 10 END AS sales_amt "
-            "FROM generate_series(DATE '2026-01-05', DATE '2026-04-04', INTERVAL 1 DAY) AS dates(d)"
+            "CASE WHEN dayofweek(d) IN (0, 6) THEN ? ELSE 10 END AS sales_amt "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-01-05' + (? - 1)::INTEGER, INTERVAL 1 DAY) AS dates(d)",
+            [weekend_amount, days],
         )
-        meta = {"roles": {"sales": role}, "weekly_shape": "weekday_heavy"}
+        meta = {"roles": {"sales": role}, "weekly_shape": shape}
         checks = QualityChecker(connection, meta=meta).run()
 
     cycle = next(row for row in checks if row["check"] == "weekday cycle")
     assert cycle["status"] == "PASS"
-    assert "0.50x" in cycle["detail"]
+    assert ratio in cycle["detail"]
+
+
+@pytest.mark.acceptance
+def test_short_summary_cannot_displace_a_measurable_headline_cycle():
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE sales AS SELECT d::DATE AS sold_date, "
+            "CASE WHEN dayofweek(d) IN (0, 6) THEN 5 ELSE 10 END AS sales_amt "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-04-04', INTERVAL 1 DAY) AS dates(d)"
+        )
+        connection.execute(
+            "CREATE TABLE summary_recent AS SELECT sold_date, 100 / sales_amt AS service_qty "
+            "FROM sales WHERE sold_date BETWEEN DATE '2026-03-02' AND DATE '2026-03-15'"
+        )
+        meta = {"roles": {"sales": "fact", "summary_recent": "metric_daily"}, "weekly_shape": "weekday_heavy"}
+        cycle = next(row for row in QualityChecker(connection, meta=meta).run() if row["check"] == "weekday cycle")
+
+    assert cycle["status"] == "PASS"
+    assert "sales.sales_amt: weekend/weekday = 0.50x" in cycle["detail"]
 
 
 @pytest.mark.acceptance
