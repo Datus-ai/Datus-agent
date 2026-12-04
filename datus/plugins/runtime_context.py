@@ -15,10 +15,10 @@ variable.  It contains only the invoked plugin's resolved profile, any
 manifest-declared one-hop delegate profiles, and the exact plugin directories
 selected by the normal managed-store / ``agent.plugin_paths`` precedence.
 
-The Bash command itself is preserved verbatim: :func:`prepare_plugin_invocation`
-locates the single ``datus`` command word and inserts an inline environment
-assignment in front of it, so redirections, ``&&``/``;`` lists, groupings and
-expansions in the model-written command keep working.
+:func:`prepare_plugin_invocation` inserts an inline environment assignment
+before the plugin command word. For a directory command with a ``datus``
+operand, it verifies the command's identity in the executing shell. Both
+operations preserve the original arguments, redirections and shell operators.
 
 The bridge only recognizes ``datus`` when it appears as a real command word.  An
 invocation hidden inside a string a wrapper interprets later (``sh -c "datus
@@ -207,7 +207,7 @@ class PluginRuntimeContext:
 
 @dataclass(frozen=True)
 class PreparedPluginInvocation:
-    """Bash execution overrides for one managed plugin invocation."""
+    """Bash execution overrides for a command handled by the managed plugin bridge."""
 
     command: str
     env: Dict[str, str]
@@ -415,7 +415,7 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
     ``;``/``&&``/``||``/newline lists, ``(...)``/``{...}`` groupings, heredocs
     and expansions all keep their original text.
 
-    Returns ``None`` for commands with no plugin CLI segment.  Commands that
+    Returns ``None`` when the command needs no managed execution overrides. Commands that
     contain a plugin invocation but cannot be bridged safely fail closed rather
     than falling back to a local config file.
     """
@@ -436,6 +436,7 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
             )
 
     plugin_invocations: List[Tuple[int, List[str]]] = []
+    directory_commands: List[int] = []
     for span in scan.spans:
         index = _command_word_index(span.words)
         if index is None:
@@ -450,17 +451,79 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
         if argv and Path(argv[0]).name == "datus":
             plugin_invocations.append((word_offset, argv))
         elif any(Path(token).name == "datus" for token in argv):
+            if argv[0] in ("cd", "ls", "grep"):
+                directory_commands.append(word_offset)
+                continue
+            if argv[0] in ("/bin/ls", "/usr/bin/ls", "/bin/grep", "/usr/bin/grep"):
+                continue
             raise PluginRuntimeContextError(
                 "Managed plugin commands must invoke `datus` directly as the command word, "
                 "not through a wrapper such as `timeout`, `env`, `xargs` or `sh -c`"
             )
 
-    if not plugin_invocations:
-        return None
-    if len(plugin_invocations) != 1:
+    if len(plugin_invocations) > 1:
         raise PluginRuntimeContextError("A managed Bash command may invoke only one plugin CLI")
 
-    insert_at, argv = plugin_invocations[0]
+    # Keep offsets relative to the original command, including its redirections
+    # and quoting. Apply all prefixes from right to left once they are known.
+    prefixes: Dict[int, str] = {}
+    prologue = ""
+    env: Dict[str, str] = {}
+    read_dirs: List[str] = []
+    if directory_commands:
+        guard = f"__datus_directory_cmd_{uuid.uuid4().hex}"
+        prologue = guard + _DIRECTORY_COMMAND_FUNCTION
+        prefixes.update((offset, guard + " ") for offset in directory_commands)
+    if plugin_invocations:
+        offset, argv = plugin_invocations[0]
+        runtime = _runtime_for_plugin_argv(argv, agent_config)
+        if runtime is not None:
+            # Only the plugin receives the runtime context. Sibling commands
+            # must not inherit it from the shell's initial environment.
+            internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
+            while internal_var in command:
+                internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
+            prologue += f'{internal_var}="${{{RUNTIME_CONTEXT_ENV}}}"; unset {RUNTIME_CONTEXT_ENV}; '
+            prefixes[offset] = f'{RUNTIME_CONTEXT_ENV}="${{{internal_var}}}" '
+            env[RUNTIME_CONTEXT_ENV] = runtime.encode()
+            if runtime.plugin_path:
+                read_dirs.append(runtime.plugin_path)
+            for target in runtime.delegates.values():
+                if target.plugin_path and target.plugin_path not in read_dirs:
+                    read_dirs.append(target.plugin_path)
+
+    if not prefixes:
+        return None
+    for offset in sorted(prefixes, reverse=True):
+        command = command[:offset] + prefixes[offset] + command[offset:]
+    return PreparedPluginInvocation(command=prologue + command, env=env, sandbox_read_dirs=read_dirs)
+
+
+# Resolve the original command inside the executing Bash, with that segment's
+# PATH, working directory and functions. Only run the builtin or the checked
+# absolute binary; a second PATH lookup could select a different program.
+_DIRECTORY_COMMAND_FUNCTION = r"""() {
+    local program="$1" path
+    shift
+    case "$program" in
+        cd)
+            if [[ $(builtin type -t cd) == builtin ]]; then
+                builtin cd "$@"
+                return
+            fi ;;
+        ls|grep)
+            path=$(builtin type -p -- "$program")
+            case "$path" in
+                "/bin/$program"|"/usr/bin/$program") builtin command "$path" "$@"; return ;;
+            esac ;;
+    esac
+    builtin printf 'Expected the standard %s for a datus path operand\n' "$program" >&2
+    return 126
+}
+"""
+
+
+def _runtime_for_plugin_argv(argv: List[str], agent_config: Any) -> Optional[PluginRuntimeContext]:
     if len(argv) < 2 or argv[1].startswith("-"):
         return None
     plugin_name = argv[1]
@@ -486,7 +549,7 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
     plugin_path = _resolve_plugin_path(agent_config, plugin_name)
     profile = agent_config.get_plugin_profile(plugin_name, profile_name)
     delegates = _resolve_profile_delegates(agent_config, plugin_name, profile, plugin_path)
-    runtime = PluginRuntimeContext(
+    return PluginRuntimeContext(
         plugin_name=plugin_name,
         profile=profile,
         plugin_path=str(plugin_path) if plugin_path is not None else None,
@@ -496,33 +559,6 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
             if isinstance(getattr(agent_config, "logging", None), LoggingConfig)
             else None
         ),
-    )
-    encoded = runtime.encode()
-
-    # The payload initially enters Bash through its environment.  The prologue
-    # copies it into a randomly-named, non-exported shell variable and unsets
-    # the exported name before any command in the line is spawned.  The inline
-    # assignment then exports it only for the datus command; sibling commands
-    # in the same line do not inherit it.
-    internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
-    while internal_var in command:
-        internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
-    wrapped_command = (
-        f'{internal_var}="${{{RUNTIME_CONTEXT_ENV}}}"; unset {RUNTIME_CONTEXT_ENV}; '
-        + command[:insert_at]
-        + f'{RUNTIME_CONTEXT_ENV}="${{{internal_var}}}" '
-        + command[insert_at:]
-    )
-    read_dirs = [str(plugin_path)] if plugin_path is not None else []
-    read_dirs.extend(
-        target.plugin_path
-        for target in delegates.values()
-        if target.plugin_path is not None and target.plugin_path not in read_dirs
-    )
-    return PreparedPluginInvocation(
-        command=wrapped_command,
-        env={RUNTIME_CONTEXT_ENV: encoded},
-        sandbox_read_dirs=read_dirs,
     )
 
 

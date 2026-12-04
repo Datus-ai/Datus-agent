@@ -11,12 +11,15 @@ These tests pin what that one call must answer, and that a broken or absent bund
 message rather than an exception escaping the tool.
 """
 
+import os
 import sys
+import venv
 
 import pytest
 
 from datus.tools.db_tools import datasource_plan
 from datus.tools.db_tools.datasource_plan import DatasourcePlanError, plan_from_ddl
+from datus.tools.func_tool.bash_tool import BashTool
 
 DDL = """
 CREATE TABLE customers (
@@ -63,6 +66,38 @@ def test_the_plan_needs_no_profile_and_generates_nothing(tmp_path, monkeypatch):
     plan_from_ddl(DDL, rows=20_000, months=6)
 
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.acceptance
+def test_build_command_in_plan_surfaces_the_generator_failure(tmp_path):
+    plan, _ = plan_from_ddl(DDL, rows=2000)
+    commands = [
+        line.strip()
+        for line in plan.splitlines()
+        if line.lstrip().startswith(("python data/gen.py ", "python3 data/gen.py "))
+    ]
+    assert len(commands) == 1, "The plan must give the agent a runnable build command"
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "gen.py").write_text(
+        "import datus, duckdb\nraise ValueError('invalid generation date')\n", encoding="utf-8"
+    )
+
+    # The terminal interpreter has no Datus dependencies. The Bash tool can
+    # still run the generator using the interpreter hosting the agent.
+    terminal = tmp_path / "terminal"
+    venv.EnvBuilder(symlinks=os.name == "posix").create(terminal)
+    terminal_bin = terminal / ("Scripts" if os.name == "nt" else "bin")
+    tool = BashTool(
+        workspace_root=str(tmp_path),
+        allowed_patterns=["*"],
+        extra_env={"PATH": str(terminal_bin) + os.pathsep + os.defpath, "PYTHONPATH": ""},
+    )
+    result = tool.bash(commands[0])
+
+    assert result.success == 0
+    assert result.error == "Command exited with code 1"
+    assert "ValueError: invalid generation date" in result.result
 
 
 @pytest.mark.acceptance

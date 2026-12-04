@@ -6,6 +6,7 @@
 
 import os
 import re
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -515,6 +516,7 @@ def test_prepare_reports_malformed_shell_syntax(monkeypatch, command, message):
         ("echo `datus hello run`", "command substitution"),
         ('datus hello run --token "${x:-$(datus hello token)}"', "command substitution"),
         ("timeout 30 datus hello run", "directly as the command word"),
+        ("./tools/ls packages/datus", "directly as the command word"),
         ("echo a | xargs datus hello run", "directly as the command word"),
         ("datus hello run 'unbalanced", "syntax"),
     ],
@@ -532,6 +534,7 @@ def test_prepare_rejects_unsupported_managed_shell_forms(monkeypatch, command, m
         "ls -la > out.txt && echo ok",
         "echo $(date +%F)",
         "echo hi # datus hello run",
+        "/bin/ls -d packages/datus",
         "datus --help",
         "datus",
     ],
@@ -552,6 +555,42 @@ def test_prepare_rejects_managed_config_override(monkeypatch):
 
 def test_prepare_non_datus_command_is_ignored():
     assert runtime_context.prepare_plugin_invocation("printf hello | grep ell", _Config()) is None
+
+
+@pytest.mark.parametrize(
+    ("program", "args"), [("ls", "-d 'site packages/datus'"), ("grep", "-rl weekday 'site packages/datus'")]
+)
+def test_directory_operands_use_only_the_standard_utility(tmp_path, program, args):
+    directory = tmp_path / "site packages" / "datus"
+    directory.mkdir(parents=True)
+    (directory / "quality.py").write_text("weekday\n")
+    custom = tmp_path / "bin"
+    custom.mkdir()
+    executable = custom / program
+    executable.write_text("#!/bin/sh\nprintf 'custom utility ran\\n'\n")
+    executable.chmod(0o755)
+
+    def run(command, search_path):
+        tool = BashTool(
+            workspace_root=str(tmp_path),
+            allowed_patterns=["*"],
+            extra_env={"PATH": search_path},
+            execution_context_provider=lambda cmd: runtime_context.prepare_plugin_invocation(cmd, _Config()),
+        )
+        return tool.bash(command)
+
+    command = f"{program} {args}"
+    listed = run(command, os.defpath)
+    assert listed.success == 1
+    assert "site packages/datus" in listed.result
+    shadowed = run(command, f"{custom}{os.pathsep}{os.defpath}")
+    assert shadowed.success == 0
+    assert "custom utility ran" not in str(shadowed.result)
+    assert "standard" in str(shadowed.result) + str(shadowed.error)
+    # A segment can change PATH after the process has started.
+    rebound = run(f"PATH={shlex.quote(str(custom))} {command}", os.defpath)
+    assert rebound.success == 0
+    assert "standard" in str(rebound.result) + str(rebound.error)
 
 
 def test_bash_pipeline_scopes_context_to_plugin_segment(monkeypatch, tmp_path):
@@ -634,7 +673,10 @@ def test_bash_command_list_scopes_context_to_plugin_command(monkeypatch, tmp_pat
         execution_context_provider=provider,
     )
     sibling = 'python -c \'import os; print("sibling=" + str(bool(os.environ.get("DATUS_PLUGIN_RUNTIME_CONTEXT"))))\''
-    result = tool.bash(f"datus hello run > plugin.txt && {sibling} && cat plugin.txt")
+    (workspace / "packages" / "datus").mkdir(parents=True)
+    result = tool.bash(
+        f"cd 'packages/datus' && datus hello run > plugin.txt && {sibling} && cd ../.. && grep -r plugin packages/datus"
+    )
 
     assert result.success == 1
     assert "plugin=True" in result.result
