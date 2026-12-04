@@ -56,7 +56,7 @@ Supply credentials for one `auth_mode` per datasource. The example uses a servic
 datus --config conf/agent.yml --datasource analytics
 ```
 
-Press `Tab` on an empty input line to switch from chat to SQL mode. Run `SELECT current_catalog(), current_schema()` to check the namespace, then `/tables` to list visible tables.
+Run `/tables` to list visible tables and verify metadata access. This also works with `DATUS_TUI=0`. To check the current namespace with SQL, run the launch command above with `DATUS_TUI=1` in an interactive terminal. Press `Tab` on an empty chat input line, then run `SELECT current_catalog(), current_schema()` at the `sql>` prompt.
 
 ## Troubleshooting
 
@@ -64,7 +64,7 @@ Press `Tab` on an empty input line to switch from chat to SQL mode. Run `SELECT 
 | --- | --- |
 | Profile validation reports `Unexpected database field` | Move the namespace below the catalog to `schema` and remove `database`. |
 | CLI profile is missing or login has expired | Run `databricks auth profiles` as the OS user running Datus, check the workspace and profile name, and sign in again if needed. |
-| A query times out while the warehouse is starting | Start the warehouse from the workspace or set a larger `timeout_seconds` in the datasource. |
+| The CLI connection test times out while the warehouse is starting | Start the warehouse in the workspace, wait until it is running, then reconnect. The CLI clears the connection if its 30-second startup test expires. The adapter has a separate socket timeout set by `timeout_seconds`. |
 
 ## Reference
 

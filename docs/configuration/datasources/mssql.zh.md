@@ -56,7 +56,9 @@ agent:
 datus --config conf/agent.yml --datasource sales
 ```
 
-在空输入行按 `Tab` 进入 SQL 模式，执行 `SELECT DB_NAME() AS database_name` 核对当前数据库。运行 `/tables` 查看可见表，列表可能包含多个 schema。要验证特定 schema 的读取权限，可对其中一张已知表执行 `SELECT TOP (1) * FROM sales.Orders`，并替换示例表名。
+运行 `/tables` 验证元数据访问权限，设置了 `DATUS_TUI=0` 时也可以使用这条命令。列表可能包含多个 schema 的表。
+
+在交互式 TUI 的空白聊天输入行按 `Tab`，看到 `sql>` 提示符后执行 `SELECT DB_NAME() AS database_name` 核对当前数据库。要验证读权限，可执行 `SELECT TOP (1) * FROM sales.Orders`，将 `sales.Orders` 替换为目标 schema 中的一张已知表。
 
 ## 故障排查
 

@@ -34,20 +34,25 @@ agent:
 | `uri` | string | yes | — | A `mongodb://` or `mongodb+srv://` connection string. |
 | `database` | string | yes | — | Database to read and top-level key in the schema file. |
 | `schema_file` | path | for SQL | — | Local UTF-8 JSON file describing BSON types by database and collection. |
-| `timeout_seconds` | integer | no | `30` | PyMongo server selection timeout in seconds. |
+| `timeout_seconds` | integer | no | `30` | Time limit in seconds for server selection and for each MongoDB operation, including executing a query and reading its results. |
 | `read_only` | boolean | no | `true` | Only `true` is accepted. |
 
 ## Collections and BSON schemas
 
-Collection discovery and native document reads need only `uri` and `database`. SQL translation uses BSON types from `schema_file` to turn a single-collection `SELECT` into an aggregation pipeline. If `sales.orders` stores `order_no` as a BSON 32-bit integer, save this example as `sales-schema.json` and update the absolute path in the profile.
+Collection discovery and native document reads need only `uri` and `database`. SQL translation uses BSON types from `schema_file` to turn a single-collection `SELECT` into an aggregation pipeline.
+
+The example assumes `sales.orders` has an ObjectId `_id` and a 32-bit integer `order_no`. Declare each field you want to query with its actual BSON type. `SELECT DISTINCT *` expands to the fields declared in `properties`. Save the schema as `sales-schema.json` and set `schema_file` to its absolute path.
 
 ```json
 {
   "sales": {
     "orders": {
       "bsonType": "object",
-      "properties": {"order_no": {"bsonType": "int"}},
-      "required": ["order_no"],
+      "properties": {
+        "_id": {"bsonType": "objectId"},
+        "order_no": {"bsonType": "int"}
+      },
+      "required": ["_id", "order_no"],
       "additionalProperties": false
     }
   }
@@ -60,7 +65,7 @@ Collection discovery and native document reads need only `uri` and `database`. S
 datus --config conf/agent.yml --datasource sales
 ```
 
-Run `/tables` to list visible collections. Press `Tab` on an empty input line to enter SQL mode, then check the example collection and field with this query.
+Run `/tables` to list visible collections and verify metadata access. This also works with `DATUS_TUI=0`. In the interactive TUI, press `Tab` on an empty chat input line and run the following query at the `sql>` prompt.
 
 ```sql
 SELECT order_no FROM orders ORDER BY order_no LIMIT 5

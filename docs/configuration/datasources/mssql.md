@@ -56,7 +56,9 @@ Connections use encryption and validate the server certificate by default. The c
 datus --config conf/agent.yml --datasource sales
 ```
 
-Press `Tab` on an empty input line to enter SQL mode. Run `SELECT DB_NAME() AS database_name` to confirm the database. `/tables` lists visible tables and can include multiple schemas. To check read access to a specific schema, run `SELECT TOP (1) * FROM sales.Orders`, substituting a known table in that schema.
+Run `/tables` to verify metadata access, including with `DATUS_TUI=0`. The list can include tables from multiple schemas.
+
+In the interactive TUI, press `Tab` on an empty chat input line. At the `sql>` prompt, run `SELECT DB_NAME() AS database_name` to confirm the database. To check read access, run `SELECT TOP (1) * FROM sales.Orders`, substituting a known table in the target schema.
 
 ## Troubleshooting
 

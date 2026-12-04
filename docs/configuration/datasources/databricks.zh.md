@@ -56,7 +56,7 @@ Unity Catalog 按 `catalog.schema.table` 定位表。用 `schema` 表示 catalog
 datus --config conf/agent.yml --datasource analytics
 ```
 
-在空输入行按 `Tab` 从聊天模式切换到 SQL 模式，执行 `SELECT current_catalog(), current_schema()` 核对命名空间，再用 `/tables` 查看可见表。
+运行 `/tables` 列出可见表，验证元数据访问权限。设置了 `DATUS_TUI=0` 时也可以使用这条命令。要用 SQL 核对当前命名空间，在交互式终端给上述启动命令加上 `DATUS_TUI=1` 前缀。在空白聊天输入行按 `Tab`，看到 `sql>` 提示符后执行 `SELECT current_catalog(), current_schema()`。
 
 ## 故障排查
 
@@ -64,7 +64,7 @@ datus --config conf/agent.yml --datasource analytics
 | --- | --- |
 | 配置校验提示 `Unexpected database field` | 将 catalog 下的命名空间填入 `schema`，删除 `database`。 |
 | 提示找不到 CLI profile 或登录已过期 | 以运行 Datus 的系统用户执行 `databricks auth profiles`，核对工作区和配置名，必要时重新登录。 |
-| 仓库冷启动时查询超时 | 先从工作区启动仓库，或在数据源中显式调大 `timeout_seconds`。 |
+| 仓库冷启动时 CLI 连接测试超时 | 在工作区启动仓库，等仓库运行后再连接。CLI 启动时的连接测试超过 30 秒就会清除当前连接。适配器有单独的套接字超时，由 `timeout_seconds` 控制。 |
 
 ## 参考
 

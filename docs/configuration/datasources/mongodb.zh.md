@@ -34,20 +34,25 @@ agent:
 | `uri` | string | 是 | — | `mongodb://` 或 `mongodb+srv://` 连接串。 |
 | `database` | string | 是 | — | 要读取的数据库，也是 JSON schema 文件的顶层键。 |
 | `schema_file` | path | 执行 SQL 时 | — | 本地 UTF-8 JSON 文件，按数据库和集合描述 BSON 类型。 |
-| `timeout_seconds` | integer | 否 | `30` | PyMongo 选择可用服务器的超时秒数。 |
+| `timeout_seconds` | integer | 否 | `30` | 选择可用服务器和执行单次 MongoDB 操作的超时秒数，查询执行和结果读取也受此限制。 |
 | `read_only` | boolean | 否 | `true` | 只接受 `true`。 |
 
 ## 集合与 BSON schema
 
-集合发现和原生文档读取只需 `uri` 和 `database`。执行 SQL 时，适配器用 `schema_file` 中声明的 BSON 类型将单集合 `SELECT` 翻译为聚合管道。若 `sales.orders` 中的 `order_no` 是 BSON 32 位整数，可将以下内容保存为 `sales-schema.json`，再把配置中的路径改为实际的绝对路径。
+集合发现和原生文档读取只需 `uri` 和 `database`。执行 SQL 时，适配器用 `schema_file` 中声明的 BSON 类型将单集合 `SELECT` 翻译为聚合管道。
+
+示例假设 `sales.orders` 的 `_id` 是 ObjectId，`order_no` 是 32 位整数。请按实际 BSON 类型声明需要查询的每个字段。`SELECT DISTINCT *` 会展开为 `properties` 中声明的字段。将 schema 保存为 `sales-schema.json`，并把 `schema_file` 设为该文件的绝对路径。
 
 ```json
 {
   "sales": {
     "orders": {
       "bsonType": "object",
-      "properties": {"order_no": {"bsonType": "int"}},
-      "required": ["order_no"],
+      "properties": {
+        "_id": {"bsonType": "objectId"},
+        "order_no": {"bsonType": "int"}
+      },
+      "required": ["_id", "order_no"],
       "additionalProperties": false
     }
   }
@@ -60,7 +65,7 @@ agent:
 datus --config conf/agent.yml --datasource sales
 ```
 
-运行 `/tables` 查看可见集合。在空输入行按 `Tab` 进入 SQL 模式，再用以下查询验证示例中的集合和字段。
+运行 `/tables` 列出可见集合，验证元数据访问权限。设置了 `DATUS_TUI=0` 时也可以使用这条命令。在交互式 TUI 的空白聊天输入行按 `Tab`，看到 `sql>` 提示符后执行以下查询。
 
 ```sql
 SELECT order_no FROM orders ORDER BY order_no LIMIT 5
