@@ -55,6 +55,7 @@ from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.query_result_text import omitted_rows_line
 from datus.utils.result_pagination import native_pagination, validate_page
+from datus.utils.sql_utils import table_name_field_order
 
 logger = get_logger(__name__)
 
@@ -1440,7 +1441,7 @@ class SemanticTools:
             # when the request selects a catalog/schema, including ask_metrics
             # turns which do not mount a database tool to switch the shared one.
             if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
-                key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
+                key = (datasource, current.get("catalog", ""), current.get("database", ""), current.get("schema", ""))
                 if key not in self._policy_metadata_managers:
                     config = self.agent_config.datasource_configs[datasource]
                     overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
@@ -1457,30 +1458,37 @@ class SemanticTools:
         if bound is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")
         actual = json.loads(bound.context_json)
+        dialect = connector.dialect
+        namespaces = (field.removesuffix("_name") for field in table_name_field_order(dialect)[:-1])
+        coordinates = {name: current.get(name) for name in namespaces}
+        if dialect == "sqlite":
+            # The selected file stem and SQLite's SQL namespace (main) differ.
+            coordinates.pop("database", None)
+        elif dialect == "oracle":
+            # The bound service is a connection target even for schema-only adapters.
+            profile = self._extract_db_config(datasource) or {}
+            coordinates["database"] = profile.get("service_name") or current.get("database")
+        elif dialect == "hana":
+            coordinates["database"] = current.get("database")  # Connection tenant.
+
         names = None
-        for namespace in ("catalog", "database", "schema"):
-            # SQLite's Agent database label is the file stem; its SQL
-            # namespace is always main (or an explicit ATTACH alias).
-            if connector.dialect == "sqlite" and namespace == "database":
+        for namespace, expected in coordinates.items():
+            value = actual.get(namespace)
+            if not expected or value == expected:
                 continue
-            expected = current.get(namespace)
-            if connector.dialect == "oracle" and namespace == "database":
-                # Match both the adapter and Dosi: service_name wins over
-                # the legacy database alias, including a chat selection
-                # which still carries that alias in its runtime context.
-                profile = self._extract_db_config(datasource) or {}
-                expected = profile.get("service_name") or expected
-            if expected and actual.get(namespace) != expected:
+            if dialect in {"duckdb", "hive", "trino", "mysql", "tidb", "spark"} and isinstance(value, str):
                 from datus.tools.sql_read_context import SqlReadContext
 
                 if names is None:
-                    names = SqlReadContext(connector, datasource)
-                if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
+                    names = SqlReadContext(
+                        connector, datasource, capture_metadata=dialect in {"mysql", "tidb", "spark"}
+                    )
+                if names.canonical_name(value) == names.canonical_name(expected):
                     continue
-                raise DatusException(
-                    ErrorCode.POLICY_DENIED,
-                    message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
-                )
+            raise DatusException(
+                ErrorCode.POLICY_DENIED,
+                message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+            )
         return bound
 
     def _runtime_unavailable_message(self) -> str:
@@ -2163,27 +2171,19 @@ class SemanticTools:
 
         Args:
             metrics: List of metric names to query
-            dimensions: Optional list of dimensions to group by, as `dataset.field`,
-                        from the datasets get_metric lists under `dimension_datasets`
-                        (get_dataset shows their fields). To group by the metric's time axis, use
-                        `metric_time`, with `time_granularity` for its grain.
-            time_start: Optional inclusive start of a half-open time range (ISO date YYYY-MM-DD)
-            time_end: Optional exclusive end of a half-open time range (ISO date YYYY-MM-DD)
-            time_granularity: Optional time granularity for aggregation ('day', 'week', 'month', 'quarter', 'year')
-            where: Optional SQL boolean expression (without the WHERE keyword). Each
-                   top-level AND condition runs where its columns exist: a condition on a
-                   selected metric (`revenue > 1000`) filters the result rows after
-                   aggregation, like HAVING; in a query with a window metric, a condition
-                   on group-by fields only also filters the result, so the kept rows keep
-                   the ranks and partition counts of the whole population; every other
-                   condition filters rows before aggregation.
-            context_filter: Optional SQL boolean expression every part of the query
-                   applies to its input rows before aggregation, where it can read
-                   the columns — the
-                   metrics, the rows a fixed value is computed over, the population
-                   a window ranks. `where="market = 'North'"` shows North's rank
-                   among all markets; `context_filter="market = 'North'"` ranks
-                   North's rows against each other.
+            dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
+                from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
+            time_start: Inclusive start of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_end: Exclusive end of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_granularity: Grain for each selected temporal dimension. A grain requires a temporal dimension in
+                dimensions. When requires_time_axis is true, group by the effective metric time axis at a supported
+                grain.
+            where: SQL boolean expression without WHERE. Each top-level AND condition is placed separately. Ordinary
+                source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
+                results after aggregation. In window queries, conditions on grouping fields alone filter results
+                after the window calculation, preserving ranks and partition counts.
+            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
+                query that can read its columns, including fixed values and window populations.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
