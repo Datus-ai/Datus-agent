@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 import yaml
+from datus_storage_base.conditions import Node, and_, in_
 
 from datus.configuration.agent_config import AgentConfig
 from datus.storage.base import EmbeddingModel
@@ -46,6 +47,15 @@ class ReferenceSqlStorage(BaseSubjectEmbeddingStore):
             unique_columns=["storage_key"],
             **kwargs,
         )
+
+    def resolve_exact_sql_scope(self, item: Node, token: str) -> Node:
+        """Resolve a named SQL in this datasource and pin this read to its unique ID."""
+        where = and_(datasource_condition(self.datasource_id), item)
+        matches = self._search_all(where=where, select_fields=["id"], limit=2)
+        if matches.num_rows > 1:
+            raise ValueError(f"Ambiguous reference SQL scope {token!r}: multiple queries share this subject and name.")
+        # A concurrent insert between resolution and the read must not expand the selection.
+        return and_(where, in_("id", matches.column("id").drop_null().to_pylist()))
 
     def create_indices(self):
         """Create scalar and full-text search indices."""
@@ -467,7 +477,12 @@ class ReferenceSqlRAG:
         from datus.storage.rag_scope import _build_sub_agent_filter
 
         return _build_sub_agent_filter(
-            self.agent_config, self.sub_agent_name, self.reference_sql_storage, "sqls", fail_closed=True
+            self.agent_config,
+            self.sub_agent_name,
+            self.reference_sql_storage,
+            "sqls",
+            fail_closed=True,
+            resolve_exact_sql=self.reference_sql_storage.resolve_exact_sql_scope,
         )
 
     def _sub_agent_conditions(self) -> List:
@@ -534,8 +549,6 @@ class ReferenceSqlRAG:
         self.reference_sql_storage.create_indices()
 
     def get_reference_sql_size(self):
-        from datus_storage_base.conditions import and_
-
         conditions = self._sub_agent_conditions()
         if not conditions:
             return self.reference_sql_storage._count_rows()

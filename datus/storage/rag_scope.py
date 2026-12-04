@@ -11,7 +11,7 @@ based on a sub-agent's scoped context (table filter or subject filter).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from datus_storage_base.conditions import Node
 
@@ -33,6 +33,7 @@ def _build_sub_agent_filter(
     check_scope_attr: str,
     table_column: str = "table_name",
     fail_closed: bool = False,
+    resolve_exact_sql: Optional[Callable[[Node, str], Node]] = None,
 ) -> Optional[Node]:
     """Build scope filter from sub-agent's scoped context.
 
@@ -91,7 +92,12 @@ def _build_sub_agent_filter(
                     "Refusing to return unscoped storage."
                 ),
             )
-        condition = ScopedFilterBuilder.build_subject_filter(scope_value, subject_tree, field=check_scope_attr)
+        condition = ScopedFilterBuilder.build_subject_filter(
+            scope_value,
+            subject_tree,
+            field=check_scope_attr,
+            resolve_exact_sql=resolve_exact_sql,
+        )
         if fail_closed and condition is None:
             raise ValueError(f"Configured {check_scope_attr} scope does not resolve to an existing subject.")
         return condition

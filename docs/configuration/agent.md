@@ -489,7 +489,7 @@ scoped_context:
   sqls: '@Sql finance.revenue.region_rollup'
 ```
 
-For one metric, copy its `scope_reference` from `search_metrics`, including the `@Metrics ` prefix, and quote the YAML value. An unprefixed subject path selects its subtree. Existing unprefixed tokens retain their directory-first lookup and item-name fallback. For one reference SQL query, copy the `@Sql ` scope reference returned by `gen_sql_summary`.
+For one metric, copy its `scope_reference` from `search_metrics`, including the `@Metrics ` prefix, and quote the YAML value. An unprefixed subject path selects its subtree. Existing unprefixed tokens retain their directory-first lookup and item-name fallback. For one reference SQL query, copy the `@Sql ` scope reference returned by `gen_sql_summary`. If multiple queries in the active datasource share its subject and name, scoped reads report an ambiguity. Rename or move the duplicate query to restore access.
 
 When writing YAML manually, set `datasource` explicitly. The unified agent TUI's Custom-tab wizard fills it from the current database automatically.
 

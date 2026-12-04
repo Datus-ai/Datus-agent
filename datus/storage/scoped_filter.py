@@ -54,7 +54,13 @@ class ScopedFilterBuilder:
         return conditions[0] if len(conditions) == 1 else or_(*conditions)
 
     @staticmethod
-    def build_subject_filter(paths_str: str, subject_tree, *, field: str = "sqls") -> Optional[Node]:
+    def build_subject_filter(
+        paths_str: str,
+        subject_tree,
+        *,
+        field: str = "sqls",
+        resolve_exact_sql: Optional[Callable[[Node, str], Node]] = None,
+    ) -> Optional[Node]:
         """Build a filter for metrics/reference_sql from subject paths.
 
         `@Metrics <path>.<name>` and `@Sql <path>.<name>` bind an item to its exact parent.
@@ -94,7 +100,12 @@ class ScopedFilterBuilder:
                 match = matcher or subject_tree.get_matched_children_id
                 parent_ids = match(parts[:-1], False)
                 if parent_ids:
-                    token_conditions.append(and_(_build_id_condition(parent_ids), eq("name", parts[-1])))
+                    item = and_(_build_id_condition(parent_ids), eq("name", parts[-1]))
+                    if field == "sqls":
+                        if resolve_exact_sql is None:
+                            raise ValueError("Exact SQL scope requires a reference SQL store.")
+                        item = resolve_exact_sql(item, token)
+                    token_conditions.append(item)
                 continue
             # Normalize '/' separators to '.' before parsing so paths like
             # "Finance/Revenue" are handled consistently with "Finance.Revenue".
