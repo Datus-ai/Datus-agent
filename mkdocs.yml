@@ -112,6 +112,9 @@ nav:
         - Hologres: configuration/datasources/hologres.md
         - MaxCompute: configuration/datasources/maxcompute.md
         - Oracle: configuration/datasources/oracle.md
+        - Databricks SQL: configuration/datasources/databricks.md
+        - Microsoft SQL Server: configuration/datasources/mssql.md
+        - MongoDB: configuration/datasources/mongodb.md
         - SAP HANA: configuration/datasources/hana.md
         - GaussDB / openGauss: configuration/datasources/gaussdb.zh.md
         - GaussDB(DWS): configuration/datasources/dws.zh.md
