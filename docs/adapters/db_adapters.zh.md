@@ -14,6 +14,8 @@ datus
 
 运行 `/datasource`，选择数据库类型并填写 profile。缺少 adapter 时，Datus 会把 `datus-<type>` 安装到当前解释器，加载 entry point，校验 profile，并在保存前测试连接。
 
+使用 [Databricks SQL](../configuration/datasources/databricks.md)、[SQL Server](../configuration/datasources/mssql.md) 和 [MongoDB](../configuration/datasources/mongodb.md) 时，先按对应指南安装适配器，再启动 Datus，通过 `/datasource` 添加连接。
+
 受控部署可以显式安装，并与其他依赖一起锁定版本：
 
 ```bash
