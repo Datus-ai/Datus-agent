@@ -3744,6 +3744,33 @@ def test_pre_sql_may_update_a_foreign_key_column_that_children_reference(engine_
 
 
 @pytest.mark.acceptance
+@pytest.mark.parametrize("invoice_reference", ["invoices", "INVOICES"])
+def test_detail_keeps_both_foreign_keys_when_one_parent_is_generated_later(engine_module, tmp_path, invoice_reference):
+    ddl = f"""
+    CREATE TABLE orders (order_id VARCHAR PRIMARY KEY, order_date DATE, total_amt DOUBLE);
+    CREATE TABLE invoices (invoice_id VARCHAR PRIMARY KEY, order_id VARCHAR REFERENCES orders(order_id));
+    CREATE TABLE deliveries (delivery_id VARCHAR PRIMARY KEY, order_id VARCHAR REFERENCES orders(order_id),
+                             invoice_id VARCHAR REFERENCES {invoice_reference}(invoice_id));
+    """
+    profile = {
+        "roles": {"orders": "fact", "deliveries": "detail", "invoices": "downstream"},
+        "pre_sql": ["UPDATE deliveries SET invoice_id = (SELECT min(invoice_id) FROM invoices)"],
+    }
+    db = tmp_path / "orders.duckdb"
+    result = engine_module.DDLEngine(ddl, rows=2000, profile=profile).generate(str(db))
+
+    assert result["degraded"] == []
+    with duckdb.connect(str(db)) as connection:
+        parents = connection.execute(
+            "SELECT lower(referenced_table) FROM duckdb_constraints() "
+            "WHERE table_name='deliveries' AND constraint_type='FOREIGN KEY' ORDER BY referenced_table"
+        ).fetchall()
+        assert parents == [("invoices",), ("orders",)]
+        with pytest.raises(duckdb.ConstraintException):
+            connection.execute("INSERT INTO deliveries (delivery_id, invoice_id) VALUES ('new', 'missing')")
+
+
+@pytest.mark.acceptance
 def test_pre_sql_that_orphans_a_child_costs_that_child_its_constraints_not_the_build(engine_module, tmp_path):
     """The other side of running the SQL first: a statement that removes parents no longer fails
     mid-SQL. The child cannot be re-created with its REFERENCES, so it ships constraint-free and
