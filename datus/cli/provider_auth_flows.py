@@ -62,55 +62,52 @@ def configure_claude_subscription(
             provider (``type``, ``base_url``, ``default_model``, ``models``).
 
     Returns:
-        ``{"model": str, "api_key": str, "auth_type": "subscription",
-        "base_url": str, "type": str}`` on success; ``None`` when the user
-        cancels or the token cannot be obtained.
+        Provider settings on success, including an api_key only when the user
+        enters a token explicitly. Returns None on cancellation.
     """
     model_name = _select_model(console, provider_config)
     if not model_name:
         return None
 
-    token = _get_subscription_token(console)
-    if not token:
+    credential = _subscription_credential_for_config(console)
+    if credential is None:
         return None
 
     return {
         "model": model_name,
-        "api_key": token,
+        **credential,
         "auth_type": "subscription",
         "base_url": str(provider_config.get("base_url", "")),
         "type": str(provider_config.get("type", provider)),
     }
 
 
-def _get_subscription_token(console: Console) -> Optional[str]:
-    """Auto-detect the Claude subscription token, else prompt the user.
+def _subscription_credential_for_config(console: Console) -> Optional[Dict[str, str]]:
+    """Return only manually entered credentials for persistence.
 
-    Returns the token string on success, ``None`` if the user provides no
-    input. Auto-detection failures fall through to the manual prompt
-    rather than aborting outright, since ``claude setup-token`` writes
-    credentials to paths that may not exist in all environments.
+    An empty mapping means runtime detection succeeded; None means no usable
+    credential was detected or entered.
     """
     console.print("  [dim]Detecting Claude subscription token...[/dim]")
     try:
         from datus.auth.claude_credential import get_claude_subscription_token
 
-        token, source = get_claude_subscription_token()
-        console.print(f"  ✅ Subscription token detected (from {source})")
-        return token
+        _, source = get_claude_subscription_token()
+        console.print(f"  ✅ Subscription token detected (from {source}); it will be resolved at runtime.")
+        return {}
     except Exception:
         console.print("  [yellow]⚠️  Could not auto-detect subscription token[/yellow]")
-        console.print("  [dim]Run 'claude setup-token' to get your subscription token[/dim]")
+        console.print("  [dim]Run 'claude setup-token' to get a token. Datus does not refresh it.[/dim]")
         token = prompt_input(
             console,
-            "Paste your subscription token (sk-ant-oat01-...)",
+            "Paste the token from claude setup-token",
             is_password=True,
         )
         token = token.strip() if token else ""
         if not token:
             console.print("❌ Token cannot be empty")
             return None
-        return token
+        return {"api_key": token}
 
 
 def configure_codex_oauth(
