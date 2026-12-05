@@ -165,3 +165,18 @@ def test_collect_token_usage_prefers_one_usage_payload_over_top_level_fields():
     )
 
     assert usage == {"input": 10, "output": 5, "total": 15, "input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+
+
+def test_recorded_tokens_normalizes_each_model_span_before_aggregation():
+    observations = [
+        {"type": "AGENT", "usageDetails": {"total": 30}},
+        {"id": "a", "type": "GENERATION", "usageDetails": {"total": 20, "total_tokens": 20}},
+        {"id": "a", "type": "GENERATION", "usageDetails": {"total": 20}},
+        {"type": "GENERATION", "promptTokens": 7, "completionTokens": 3},
+        {"type": "GENERATION", "usageDetails": {"input": 5}},
+    ]
+    summary = summarize_observations(observations)
+    assert summary["recorded_tokens"] == 30
+    assert summary["token_usage_partial"] is True
+    assert summarize_observations([])["recorded_tokens"] is None
+    assert summarize_observations([{"type": "GENERATION", "usageDetails": {"total": 0}}])["recorded_tokens"] == 0

@@ -124,6 +124,10 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
     assert report["executed"] == ([] if skip == "setup" else ["test_product.py::test_product"])
     assert report["exit_code"] == (1 if skip else 0)
     assert report["outcomes"] == {"test_product.py::test_product": "skipped" if skip else "passed"}
+    detail = report["case_details"]["test_product.py::test_product"]
+    assert detail["duration_seconds"] > 0
+    if skip:
+        assert "unavailable" in detail["skip_reason"]
 
 
 def test_nightly_preserves_checkout_packages_after_locked_sync():
