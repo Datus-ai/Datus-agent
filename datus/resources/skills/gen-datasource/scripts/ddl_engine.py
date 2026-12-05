@@ -2068,9 +2068,13 @@ class DDLEngine:
         # their own verification; naming the loop here puts it in front of them at the moment the
         # plan becomes a file. `generate()` repeats it after every build - see `_next_step`.
         print(
-            "then: write gen.py from profile_skeleton (fill calendar), run it once, and go straight to"
-            "\n  import_database_file + check_datasource_quality. The check is the verification step;"
-            "\n  correcting a default is what it is for, and designing one up front is not."
+            "then: write data/gen.py from profile_skeleton (fill calendar). Run it in its own Datus Bash call:"
+            "\n  python data/gen.py data/_build/datasource.duckdb"
+            "\n  In a terminal, use python3 if it has Datus installed."
+            "\n  Use the tool's exit status. On failure, stop before import and fix or report the cause."
+            "\n  An older build may still exist at the output path."
+            "\n  Once this run succeeds, call import_database_file, then check_datasource_quality."
+            "\n  Use the check to correct defaults after the build."
         )
 
     def _preview_ent(self, t, rng):
