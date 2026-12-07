@@ -1249,3 +1249,20 @@ class TestUpdateContext:
 
         parent_update.assert_called_once()
         assert result["message"] == "parent called"
+
+
+def test_configured_project_skill_is_loadable(real_agent_config, mock_llm_create, tmp_path):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    directory = tmp_path / "skills" / "guidance"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: guidance\ndescription: Example\n---\nMetric guidance.")
+    real_agent_config.skills_config = SkillConfig(directories=[str(directory.parent)])
+    real_agent_config.agentic_nodes["reader"] = {"node_class": "ask_metrics", "skills": "guidance"}
+
+    node = create_interactive_node("reader", real_agent_config)
+    node._ensure_lazy_tools_mounted()
+    assert "load_skill" in {tool.name for tool in node.tools}
+    assert '<skill name="guidance">' in node._get_available_skills_context()
+    assert "Metric guidance." in node.skill_func_tool.load_skill("guidance").result

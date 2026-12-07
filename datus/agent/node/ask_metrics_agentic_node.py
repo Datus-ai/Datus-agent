@@ -104,7 +104,6 @@ class AskMetricsAgenticNode(AgenticNode):
         # AskMetrics defaults to metric QA tools; explicitly configured custom
         # agents can still opt into additional function-tool categories.
         self.bash_tool = None
-        self.skill_func_tool = None
         self.ask_user_tool = None
         self.sub_agent_task_tool = None
         self.require_final_result_selection = self._resolve_bool_config("require_final_result_selection", False)
