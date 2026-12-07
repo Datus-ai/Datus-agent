@@ -232,6 +232,7 @@ class DBFuncTool(BulkQueryTools):
         default_database: Optional[str] = None,
         sub_agent_name: Optional[str] = None,
         scoped_tables: Optional[Iterable[str]] = None,
+        additional_scoped_tables: Optional[Iterable[str]] = None,
         connector_cache_size: int = DEFAULT_CONNECTOR_CACHE_SIZE,
         read_only: bool = False,
         filesystem_root: Optional[str] = None,
@@ -251,6 +252,8 @@ class DBFuncTool(BulkQueryTools):
             sub_agent_name: Optional sub-agent name for scoped context
             scoped_tables: Optional explicit table scope patterns. Cannot be combined with
                            ``scoped_context.tables_by_datasource``; conflicting scopes are rejected.
+            additional_scoped_tables: Optional further restriction on table access.
+                                      Tables must also match the original scope.
             connector_cache_size: Max lookup entries (LRU), default 8; DBManager owns connection limits
             filesystem_root: Root that ``load_file_as_table`` resolves relative paths
                        against. Pass the node's own workspace root: a node configured
@@ -358,6 +361,13 @@ class DBFuncTool(BulkQueryTools):
             self._require_scoped_datasource(self._default_datasource)
             self._datasources = [name for name in self._datasources if name in self._tables_by_datasource]
             self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
+        self._additional_scoped_patterns = (
+            self._load_scoped_patterns(additional_scoped_tables) if additional_scoped_tables else []
+        )
+        if additional_scoped_tables and not self._additional_scoped_patterns:
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message="The additional table scope has no valid patterns."
+            )
 
         self._semantic_datasets = None
         if agent_config and isinstance(getattr(agent_config, "project_name", ""), str):
@@ -1357,10 +1367,15 @@ class DBFuncTool(BulkQueryTools):
                 setattr(coordinate, field, self._normalize_identifier_part(parsed[parsed_field]))
         return coordinate
 
+    def _table_scope_groups(self, connector: Optional[BaseSqlConnector]) -> tuple[List[ScopedTablePattern], ...]:
+        return self._patterns_for_connector(connector), getattr(self, "_additional_scoped_patterns", [])
+
     def _table_matches_scope(self, coordinate: TableCoordinate, connector: Optional[BaseSqlConnector] = None) -> bool:
         """Check a table coordinate against the selected connector's table scope."""
-        patterns = self._patterns_for_connector(connector)
-        return not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+        return all(
+            not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+            for patterns in self._table_scope_groups(connector)
+        )
 
     def _filter_table_entries(
         self,
@@ -1371,7 +1386,7 @@ class DBFuncTool(BulkQueryTools):
         connector: BaseSqlConnector,
     ) -> List[Dict[str, Any]]:
         """Keep metadata entries permitted by the routed connector's table scope."""
-        if not self._patterns_for_connector(connector):
+        if not any(self._table_scope_groups(connector)):
             return list(entries)
 
         filtered: List[Dict[str, Any]] = []
@@ -1444,8 +1459,8 @@ class DBFuncTool(BulkQueryTools):
     def _check_sql_table_scope(self, sql: str, connector: Optional[BaseSqlConnector] = None) -> List[str]:
         """Return table names from *sql* that fall outside the scoped context."""
         routed_connector = connector or self._primary_connector
-        patterns = self._patterns_for_connector(routed_connector)
-        if not patterns:
+        scope_groups = self._table_scope_groups(routed_connector)
+        if not any(scope_groups):
             return []
         from datus.utils.sql_utils import extract_table_names_for_scope
 
@@ -1459,23 +1474,24 @@ class DBFuncTool(BulkQueryTools):
         for name in table_names:
             coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
             if native_analysis:
-                candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
                 unresolved = [
                     field
                     for field in self._determine_field_order(routed_connector)
                     if field != "table" and not getattr(coordinate, field)
                 ]
-                if candidates and not any(
-                    all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
-                ):
-                    field = next(
-                        field
-                        for field in unresolved
-                        if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
-                    )
-                    raise ValueError(
-                        f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
-                    )
+                for patterns in scope_groups:
+                    candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
+                    if candidates and not any(
+                        all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
+                    ):
+                        field = next(
+                            field
+                            for field in unresolved
+                            if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
+                        )
+                        raise ValueError(
+                            f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
+                        )
             if not self._table_matches_scope(coordinate, routed_connector):
                 out_of_scope.append(name)
         return out_of_scope

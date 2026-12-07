@@ -1,6 +1,6 @@
 ---
 name: data-migration
-description: "Activate when the gen_job agent detects that the source and target databases differ. Covers cross-database transfer lifecycle - type mapping via adapter Mixin hints, DDL generation, data transfer via transfer_query_result, and lightweight reconciliation."
+description: "Activate when gen_job moves data between configured datasources. Covers type mapping via adapter Mixin hints, DDL generation, transfer_query_result, and lightweight reconciliation."
 tags:
   - data-engineering
   - migration
@@ -16,7 +16,7 @@ allowed_agents:
 
 # Data Migration
 
-Use this skill when the `gen_job` agent is asked to move data between DIFFERENT database engines (any source → any target: e.g., DuckDB ↔ Greenplum, MySQL ↔ StarRocks, Postgres ↔ ClickHouse, Hive → Iceberg). When `source_database == target_database` the job stays inside `gen_job` and should use the `gen-table` path for intra-database ETL; `table-validation` is an automatic validator (`kind: validator`) invoked by `ValidationHook.on_end` for schema-contract checks, not a selectable workflow step.
+Use this skill when `gen_job` moves data between configured datasources. Use `gen-table` for ETL within the same datasource and physical database. `table-validation` is an automatic validator (`kind: validator`) invoked by `ValidationHook.on_end` for schema-contract checks.
 
 This skill covers the full lifecycle: source inspection, target DDL generation (using adapter Mixin hints), data transfer, and post-transfer reconciliation.
 
@@ -39,30 +39,31 @@ Activate when you need to:
 
 ### Phase 1: Inspect Source
 
-- Use `describe_table(database=source)` to get source schema
-- Use `execute_sql(sql="SELECT COUNT(*) AS rows FROM <source_table>", database=source)` to get the row count and `execute_sql(sql="SELECT * FROM <source_table> LIMIT 5", database=source)` to inspect sample data
+- Use `describe_table(table_name=source_table, datasource=source_datasource, database=source_database)` to get the source schema.
+- Use `execute_sql(sql=..., datasource=source_datasource, database=source_database)` for the source row count and a small sample.
 - Identify column types, nullable columns, and primary key candidates
 - Document the source schema for DDL generation
 
 ### Phase 2: Inspect Target
 
-- Check if target schema/database exists using `list_tables(database=target)`
-- If target table already exists, use `describe_table(database=target)` to compare
+- Before any writes, verify that `source_datasource` and `target_datasource` resolve to the intended physical databases. If either datasource argument cannot select the requested physical database, stop and report the mismatch.
+- Check target access and look for the table with `list_tables(datasource=target_datasource, database=target_database)`. An empty table list can be valid.
+- If the target table exists, compare it with `describe_table(table_name=target_table, datasource=target_datasource, database=target_database)`.
 - Determine whether to create new or replace existing
 
 ### Phase 3: Build Target DDL (dialect-neutral)
 
-- Call `get_migration_capabilities(database=target)` to read the target dialect's hard requirements, forbids, type_hints, and a reference example_ddl.
+- Call `get_migration_capabilities(datasource=target_datasource)` to read the target dialect's requirements, type hints, and example DDL.
   - If the result reports `supported == false`, the target adapter has not implemented migration hints. Proceed in pure-LLM mode, relying on your own knowledge of that dialect.
-- For OLAP-like targets (dialect_family indicates OLAP) call `suggest_table_layout(database=target, columns_json=...)` to get distribution / partition / order-by hints.
+- For OLAP-like targets call `suggest_table_layout(datasource=target_datasource, columns_json=...)` to get distribution, partition, and order-by hints.
 - Map source types → target types guided by `type_hints`. When ambiguous, prefer widening over narrowing.
 - Draft the CREATE TABLE DDL.
-- Call `validate_ddl(database=target, ddl=<draft>, target_table=<name>)`. Iterate until `errors == []`.
-- Execute the DDL with `execute_sql(sql, database=target)`.
+- Call `validate_ddl(datasource=target_datasource, database=target_database, ddl=<draft>, target_table=<name>)`. Iterate until `errors == []`.
+- Execute authorized DDL with `execute_sql(sql=..., datasource=target_datasource, database=target_database)`.
 
 ### Phase 4: Transfer Data
 
-- Use `transfer_query_result(source_sql, source_database, target_table, target_database, mode)` to move data
+- Use `transfer_query_result(source_sql=..., source_datasource=..., target_table=..., target_datasource=..., mode=...)` to move data.
 - For fresh migration use `mode='replace'` (creates the target table if missing; otherwise truncates it first)
 - For incremental load use `mode='append'`
 - Verify the transfer result (rows_transferred count)
@@ -94,13 +95,13 @@ Summarize migration results including:
 
 ## Critical rules
 
-- Always specify the `database` parameter explicitly in every tool call
+- Specify `datasource` to select the configured connection. Supply `database` when a physical database is specified and the tool supports that parameter.
 - Source database is read-only: never execute DDL or write operations against it
 - Target database is write-target: all DDL and writes go here
 - Reconciliation is mandatory: never skip the row-count and target sanity checks after data transfer
 - Report reconciliation results even if some checks fail
 - NEVER fall back to a different database if the target is unavailable — STOP and report the error
-- Before starting, verify both source and target show `"available": true` in `list_databases()` output
+- Before starting, verify source and target access using the table inspections above.
 
 ## Execution checklist
 
