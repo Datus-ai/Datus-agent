@@ -174,6 +174,7 @@ class FeedbackAgenticNode(AgenticNode):
     ) -> str:
         """Get the feedback system prompt."""
         template_name = f"{self.configured_node_name}_system"
+        version = self._resolve_system_prompt_version(prompt_version)
 
         try:
             template_vars = {
@@ -192,7 +193,7 @@ class FeedbackAgenticNode(AgenticNode):
             from datus.prompts.prompt_manager import get_prompt_manager
 
             base_prompt = get_prompt_manager(agent_config=self.agent_config).render_template(
-                template_name=template_name, **template_vars
+                template_name=template_name, version=version, **template_vars
             )
             # Feedback has no memory of its own — inject the caller's memory via the
             # standard memory_context template by overriding the node name.
@@ -206,7 +207,7 @@ class FeedbackAgenticNode(AgenticNode):
 
             raise DatusException(
                 code=ErrorCode.COMMON_TEMPLATE_NOT_FOUND,
-                message_args={"template_name": template_name, "version": prompt_version},
+                message_args={"template_name": template_name, "version": version},
             ) from e
         except Exception as e:
             logger.error(f"Template loading error for '{template_name}': {e}")

@@ -315,15 +315,15 @@ class SqlSummaryAgenticNode(AgenticNode):
         Get the system prompt for this SQL summary node using enhanced template context.
 
         Args:
-            prompt_version: Optional prompt version to use (ignored, hardcoded to "1.0")
+            prompt_version: Optional version override for the system template
             template_context: Optional template context variables
 
         Returns:
             System prompt string loaded from the template
         """
 
-        # Hardcoded system_prompt based on node name
         template_name = f"{self.configured_node_name}_system"
+        version = self._resolve_system_prompt_version(prompt_version)
 
         try:
             # Prepare template variables
@@ -339,7 +339,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             from datus.prompts.prompt_manager import get_prompt_manager
 
             base_prompt = get_prompt_manager(agent_config=self.agent_config).render_template(
-                template_name=template_name, **template_vars
+                template_name=template_name, version=version, **template_vars
             )
             return self._finalize_system_prompt(base_prompt)
 
@@ -349,7 +349,7 @@ class SqlSummaryAgenticNode(AgenticNode):
 
             raise DatusException(
                 code=ErrorCode.COMMON_TEMPLATE_NOT_FOUND,
-                message_args={"template_name": template_name, "version": prompt_version},
+                message_args={"template_name": template_name, "version": version},
             ) from e
         except Exception as e:
             # Other template errors - wrap in DatusException

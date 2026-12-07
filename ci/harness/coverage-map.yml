@@ -1905,6 +1905,7 @@ execution:
         - datus/tools/llms_tools/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
         - tests/unit_tests/tools/llms_tools/
     - id: datus-tools-output_tools
       paths: [datus/tools/output_tools/]
@@ -2395,6 +2396,7 @@ execution:
         - tests/unit_tests/api/test_service.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_print_mode.py
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
       rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
         keep their broader owners.
     - id: leaf-agent-node-visual-artifact-dashboard-html-renderer
