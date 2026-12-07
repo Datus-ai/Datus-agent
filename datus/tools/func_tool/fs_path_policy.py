@@ -174,6 +174,7 @@ def strict_mode_rejection_message(
     *,
     root_path: Path,
     allowlist: Optional[PathAllowlist] = None,
+    session_data_dir: Optional[Path] = None,
 ) -> str:
     """Error text for an ``EXTERNAL`` path rejected by strict mode.
 
@@ -201,6 +202,10 @@ def strict_mode_rejection_message(
     hints = [f"allowed roots: {_join_roots(allowed)}"]
     if read_only:
         hints.append(f"read-only roots: {_join_roots(read_only)}")
+    if session_data_dir is not None:
+        archive = Path(session_data_dir).expanduser().resolve(strict=False)
+        if not _is_relative_to(archive, root_resolved) and archive not in allowed and archive not in read_only:
+            hints.append(f"session archive (read-only): {archive}")
     return f"Path outside workspace is not allowed in strict mode: {display} ({'; '.join(hints)})"
 
 

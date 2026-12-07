@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import types
+from unittest.mock import Mock
 
 import duckdb
 import pytest
@@ -13,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from datus.tools.db_tools.config import DuckDBConfig
 from datus.tools.db_tools.duckdb_connector import DuckdbConnector
-from datus.utils.exceptions import DatusException
+from datus.utils.exceptions import DatusException, ErrorCode
 
 
 def _fake_duckdb_engine(monkeypatch):
@@ -35,6 +36,19 @@ def test_connect_and_close(db_path):
 
     connector.close()
     assert connector.connection is None
+
+
+def test_connect_preserves_non_lock_io_error(db_path, monkeypatch):
+    _fake_duckdb_engine(monkeypatch)
+    error = duckdb.IOException(f'IO Error: Could not open file "{db_path}": Permission denied')
+    monkeypatch.setattr(duckdb, "connect", Mock(side_effect=error))
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path))
+
+    with pytest.raises(DatusException) as exc_info:
+        connector.connect()
+
+    assert exc_info.value.code is ErrorCode.DB_CONNECTION_FAILED
+    assert exc_info.value.__cause__ is error
 
 
 def test_database_name_visible_across_threads(tmp_path):

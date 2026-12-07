@@ -1666,11 +1666,23 @@ class AgentConfig:
 
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]] = None, **kwargs: Any) -> None:
         """Pin a request/CLI scoped catalog/database/schema context for adapters."""
-        values: Dict[str, Any] = {}
-        if runtime_db_context:
-            values.update(runtime_db_context)
-        values.update({key: value for key, value in kwargs.items() if value is not None})
+        values = dict(runtime_db_context or {})
+        overrides = {key: value for key, value in kwargs.items() if value is not None}
+        for aliases in _RUNTIME_DB_CONTEXT_ALIASES.values():
+            if any(key in overrides for key in aliases):
+                for key in aliases:
+                    values.pop(key, None)
+        values.update(overrides)
 
+        # Pin the service-derived default before the snapshot turns omitted
+        # coordinates into empty strings. An explicit empty database clears it.
+        if all(values.get(key) is None for key in _RUNTIME_DB_CONTEXT_ALIASES["database"]):
+            cfg = self.services.datasources.get(values.get("datasource") or self.current_datasource)
+            if cfg and not cfg.database and not cfg.is_databricks_warehouse and (cfg.extra or {}).get("service_name"):
+                catalog_keys = _RUNTIME_DB_CONTEXT_ALIASES["catalog"]
+                catalog = _runtime_context_value(values, *catalog_keys)
+                if all(values.get(key) is None for key in catalog_keys) or catalog == cfg.catalog:
+                    values["database"] = cfg.extra["service_name"]
         self._runtime_db_context = DatabaseExecutionContext.from_mapping(values)
 
     def runtime_db_context(self) -> Dict[str, str]:
@@ -1709,7 +1721,7 @@ class AgentConfig:
         if cfg.path_pattern:
             files = get_files_from_glob_pattern(cfg.path_pattern, cfg.type)
             return files[0]["name"] if files else ""
-        return ""
+        return (cfg.extra or {}).get("service_name") or ""
 
     def default_scheduler_service(self) -> Optional[str]:
         defaults = [name for name, cfg in self.scheduler_services.items() if cfg.get("default")]
@@ -2990,7 +3002,9 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
     schema_name = dosi_db_config.pop("schema_name", None)
     if "schema" not in dosi_db_config and schema_name:
         dosi_db_config["schema"] = schema_name
-    if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
+    if dosi_db_config.get("service_name") and (
+        dosi_db_config.get("type") == "oracle" or "database" not in dosi_db_config
+    ):
         dosi_db_config["database"] = dosi_db_config["service_name"]
     if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config) and dosi_db_config.get("database"):
         raise ValueError("Use schema for the Databricks namespace below a catalog")

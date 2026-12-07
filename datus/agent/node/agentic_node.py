@@ -477,7 +477,7 @@ class AgenticNode(Node):
         data_path = Path(data_dir).expanduser().resolve(strict=False) if data_dir else None
         for group in self._iter_tool_groups():
             if isinstance(group, FilesystemFuncTool):
-                group._session_data_dir = data_path
+                group.set_session_data_dir(data_path)
         hooks = getattr(self, "permission_hooks", None)
         policy = getattr(hooks, "fs_policy", None)
         if isinstance(policy, FilesystemPolicy):
@@ -1374,6 +1374,12 @@ class AgenticNode(Node):
             logger.warning(f"Failed to fingerprint the memory_context template: {exc}")
             memory_template_digest = ""
 
+        filesystem_context, skill_announcement = "", ""
+        # Specialized finalizers own their own prompt context.
+        if type(self)._finalize_system_prompt is AgenticNode._finalize_system_prompt:
+            filesystem_context = self._inject_filesystem_runtime_context("")
+            skill_announcement = self._skill_announcement()
+
         return {
             "collaboration_contract_sha256": hashlib.sha256(COLLABORATION_CONTRACT.encode()).hexdigest(),
             "datasource_catalog_sha256": hashlib.sha256(
@@ -1397,7 +1403,9 @@ class AgenticNode(Node):
             "model_name": model_id,
             "language": str(language or "").strip(),
             "database_skill": ",".join(self._get_database_skill_candidates()),
-            "injected_skills_sha256": hashlib.sha256(self._required_skill_context().encode()).hexdigest(),
+            "tool_context_sha256": hashlib.sha256(
+                json.dumps([filesystem_context, skill_announcement]).encode()
+            ).hexdigest(),
         }
 
     def _system_prompt_template_name(self) -> str:
@@ -1447,7 +1455,11 @@ class AgenticNode(Node):
         switch invalidates it via the meta comparison.
         """
         session_id = getattr(self, "session_id", "") or ""
+        # A resumed node still needs to load the required skills and make their references
+        # available, even when the prompt itself is served from the snapshot.
+        required_skills = self._required_skill_context()
         meta = self._system_prompt_snapshot_meta(prompt_version)
+        meta["injected_skills_sha256"] = hashlib.sha256(required_skills.encode()).hexdigest()
         sm = None
         if session_id:
             try:
@@ -1462,6 +1474,7 @@ class AgenticNode(Node):
                 # The replayed prompt advertises skill/bash/memory tools whose
                 # mounting is normally a side effect of the (skipped) build.
                 self._ensure_lazy_tools_mounted()
+                self._filter_permission_denied_tools()
                 self._apply_init_tool_scope()
                 return snapshot["prompt"]
 
@@ -1603,20 +1616,20 @@ class AgenticNode(Node):
 
         # Mount the lazily injected skill/bash/memory tools.
         self._ensure_lazy_tools_mounted()
+        self._filter_permission_denied_tools()
 
         # Inject required-skill specifications deterministically. These are
         # host-mandated (e.g. authoring format specs) and must not depend on
         # the LLM choosing to call ``load_skill``.
         base_prompt = self._inject_required_skills(base_prompt)
+        base_prompt = self._inject_filesystem_runtime_context(base_prompt)
         from datus.prompts.collaboration_contract import COLLABORATION_CONTRACT
 
         base_prompt += "\n\n" + COLLABORATION_CONTRACT
 
-        # Inject available skills XML into system prompt when skill_func_tool is active.
-        if self.skill_func_tool:
-            skills_xml = self._get_available_skills_context()
-            if skills_xml:
-                base_prompt = base_prompt + "\n\n" + skills_xml
+        skills_xml = self._skill_announcement()
+        if skills_xml:
+            base_prompt += "\n\n" + skills_xml
 
         # Inject memory context for eligible nodes.
         base_prompt = self._inject_memory_context(base_prompt, override_node_name=memory_node_name_override)
@@ -1676,11 +1689,7 @@ class AgenticNode(Node):
         return base_prompt
 
     def _inject_datasource_runtime_context(self, base_prompt: str) -> str:
-        """Append datasource/sql-root context for DB-tool-capable nodes.
-
-        This preserves the old scope for datasource catalog and sql-root hints
-        while allowing date context to be injected independently.
-        """
+        """Append the datasource catalog for DB-tool-capable nodes."""
         if getattr(self, "db_func_tool", None) is None:
             return base_prompt
         agent_config = getattr(self, "agent_config", None)
@@ -1700,6 +1709,72 @@ class AgenticNode(Node):
         if section and section.strip():
             base_prompt = base_prompt + "\n\n" + section.strip()
         return base_prompt
+
+    def _inject_filesystem_runtime_context(self, base_prompt: str) -> str:
+        """Describe the work root and grants of the model-facing file tools."""
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+        from datus.tools.func_tool.fs_path_policy import PathZone
+
+        filesystem = getattr(self, "filesystem_func_tool", None)
+        if not isinstance(filesystem, FilesystemFuncTool):
+            return base_prompt
+        names = self._visible_tool_names()
+        readers = [name for name in ("read_file", "glob", "grep", "read_image") if name in names]
+        can_write = bool(names & {"write_file", "edit_file"})
+        if not readers and not can_write:
+            return base_prompt
+
+        agent_config = getattr(self, "agent_config", None)
+        label = "Working directory (`.`, writable)" if can_write else "Working directory (`.`)"
+        header = f"Filesystem context:\n- {label}"
+        relative_paths = "Relative file paths start here."
+        if getattr(agent_config, "_client_source", None) == "vscode":
+            return f"{base_prompt}\n\n{header}. {relative_paths}"
+
+        root = filesystem.workspace_root
+        archive = filesystem.session_data_dir
+        configured = self._configured_filesystem_allowlist()
+        mounted = filesystem.configured_path_allowlist
+        lines = [f"{header}: `{root}`. {relative_paths}"]
+
+        listed = {root}
+        project_root = getattr(agent_config, "project_root", None)
+        if readers and configured and mounted and isinstance(project_root, (str, Path)) and project_root:
+            project = Path(project_root).expanduser().resolve()
+            if (
+                project not in {root, archive}
+                and any(project.is_relative_to(anchor) for anchor in configured.read)
+                and any(project.is_relative_to(anchor) for anchor in mounted.read)
+            ):
+                status = filesystem.classify_path_policy(str(project))
+                if status.zone == PathZone.WHITELIST and status.read_only:
+                    lines.append(
+                        f"- Project resources (read-only): `{project}`. "
+                        "Use this absolute path to find resources in the published or source project."
+                    )
+                    listed.add(project)
+
+        if readers and archive is not None:
+            reader_list = ", ".join(f"`{name}`" for name in readers)
+            lines.append(
+                f"- Current session archive (read-only): `{archive}`. "
+                f"Use {reader_list} to read it. Do not rely on `bash` to access it."
+            )
+            listed.add(archive)
+
+        if configured and mounted:
+            mounted_anchors = set(mounted.anchors())
+            for anchor in dict.fromkeys(configured.anchors()):
+                if anchor in listed or anchor not in mounted_anchors:
+                    continue
+                status = filesystem.classify_path_policy(str(anchor))
+                if status.zone not in (PathZone.INTERNAL, PathZone.WHITELIST):
+                    continue
+                if can_write and not status.read_only:
+                    lines.append(f"- Additional writable root: `{anchor}`")
+                elif readers:
+                    lines.append(f"- Additional read-only root: `{anchor}`")
+        return base_prompt + "\n\n" + "\n".join(lines)
 
     def _inject_plugin_context(self, base_prompt: str) -> str:
         """Append self-describing context contributed by installed plugins.
@@ -3359,30 +3434,18 @@ class AgenticNode(Node):
             logger.error(f"Failed to setup SubAgent task tool: {e}")
             self.sub_agent_task_tool = None
 
+    def _lazy_skill_tools(self) -> List[Tool]:
+        skill_tool = getattr(self, "skill_func_tool", None)
+        return skill_tool.available_tools() if skill_tool else []
+
     def _ensure_skill_tools_in_tools(self) -> None:
-        """
-        Ensure skill function tools are present in self.tools.
-
-        Called lazily (from _get_system_prompt) to avoid the timing issue where
-        subclass setup_tools() resets self.tools = [] after base __init__ runs.
-        Idempotent — safe to call multiple times.
-        """
-        if not self.skill_func_tool:
-            return
-
-        skill_tool_names = {t.name for t in self.skill_func_tool.available_tools()}
-        existing_names = {t.name for t in (self.tools or [])}
-
-        if skill_tool_names.issubset(existing_names):
-            return  # Already added
-
-        if self.tools is None:
-            self.tools = []
-        self.tools.extend(self.skill_func_tool.available_tools())
-        logger.info(
-            f"Skill tools injected into node '{self.get_node_name()}': "
-            f"{[t.name for t in self.skill_func_tool.available_tools()]}"
-        )
+        """Mount the eligible skill tools after subclass tool setup."""
+        existing_names = {tool.name for tool in self.tools or []}
+        missing = [tool for tool in self._lazy_skill_tools() if tool.name not in existing_names]
+        if missing:
+            if self.tools is None:
+                self.tools = []
+            self.tools.extend(missing)
 
     def _setup_bash_tool(self) -> None:
         """Create the node's general-purpose :class:`BashTool` instance.
@@ -3624,6 +3687,12 @@ class AgenticNode(Node):
             patterns=self._available_skill_patterns(),
             node_class=self.get_node_class_name(),
         )
+
+    def _skill_announcement(self) -> str:
+        """Render skill metadata only when the loader is visible."""
+        if "load_skill" in self._visible_tool_names():
+            return self._get_available_skills_context()
+        return ""
 
     def setup_input(self, workflow: "Workflow") -> Dict:
         """
@@ -4524,14 +4593,17 @@ class AgenticNode(Node):
         manager = getattr(self, "skill_manager", None)
         roots = getattr(manager, "loaded_skill_roots", ()) if manager else ()
         if not roots:
-            return allowlist or None
+            return allowlist
         base = allowlist or PathAllowlist()
         return PathAllowlist(read=tuple(dict.fromkeys([*base.read, *sorted(roots)])), write=base.write)
 
+    def _configured_filesystem_allowlist(self) -> Optional["PathAllowlist"]:
+        """Grants supplied by the host, independent of skills loaded at runtime."""
+        return getattr(getattr(self, "agent_config", None), "filesystem_allowlist", None)
+
     def _resolve_filesystem_allowlist(self) -> Optional["PathAllowlist"]:
         """Configured roots plus read-only bundles of skills loaded by this node."""
-        allowlist = getattr(self.agent_config, "filesystem_allowlist", None) if self.agent_config else None
-        return self._with_loaded_skill_roots(allowlist)
+        return self._with_loaded_skill_roots(self._configured_filesystem_allowlist())
 
     def _resolve_config_mutable(self) -> bool:
         """Whether the agent may edit the agent config file (agent.yml).
@@ -4544,7 +4616,7 @@ class AgenticNode(Node):
             return True
         return bool(getattr(self.agent_config, "config_mutable", True))
 
-    def _make_filesystem_tool(self, **kwargs):
+    def _make_filesystem_tool(self, *, tool_cls=None, **kwargs):
         """Construct a ``FilesystemFuncTool`` with this node's identity baked in.
 
         All production call sites go through this helper so ``root_path`` is
@@ -4572,15 +4644,18 @@ class AgenticNode(Node):
             strict = self._resolve_filesystem_strict()
         current_node = kwargs.pop("current_node", None) or self.get_node_name()
         session_data_dir = kwargs.pop("session_data_dir", None) or self._resolve_session_data_dir()
-        path_allowlist = kwargs.pop("path_allowlist", None) or self._resolve_filesystem_allowlist()
-        return FilesystemFuncTool(
+        path_allowlist = kwargs.pop("path_allowlist", None)
+        if path_allowlist is None:
+            path_allowlist = self._configured_filesystem_allowlist()
+        kwargs.setdefault("report_search_paths", getattr(self.agent_config, "_client_source", None) != "vscode")
+        kwargs.setdefault("path_allowlist_provider", lambda: self._with_loaded_skill_roots(path_allowlist))
+        return (tool_cls or FilesystemFuncTool)(
             root_path=root_path,
             current_node=current_node,
             datus_home=datus_home,
             strict=strict,
             session_data_dir=session_data_dir,
             path_allowlist=path_allowlist,
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(path_allowlist),
             **kwargs,
         )
 
@@ -4878,43 +4953,54 @@ class AgenticNode(Node):
             },
         }
 
-    def _filter_permission_denied_tools(self) -> None:
-        """Opt-in visibility enforcement for restricted hosts, including rebuilds.
+    def _visible_tool_names(self) -> set[str]:
+        """Predict model visibility without mounting tools or registering permissions."""
+        mounted = list(getattr(self, "tools", None) or [])
+        names = {tool.name for tool in mounted}
+        mounted.extend(tool for tool in self._lazy_skill_tools() if tool.name not in names)
+        return {tool.name for tool in self._permission_visible_tools(mounted)}
 
-        Invocation hooks remain authoritative. Mutate the list in place because
-        a caller may already have captured it before composing its hooks.
-        """
+    def _permission_visible_tools(self, tools: List[Tool]) -> List[Tool]:
         if getattr(getattr(self, "agent_config", None), "restrict_tool_visibility", False) is not True:
-            return
+            return tools
         manager = getattr(self, "permission_manager", None)
         if manager is None:
-            raise RuntimeError("Restricted tool visibility requires a permission manager")
-        from datus.tools.permission.permission_hooks import PermissionHooks
+            return []
+        from agents import FunctionTool
 
-        self._populate_tool_registry()
+        from datus.tools.permission.permission_hooks import PermissionHooks
+        from datus.tools.registry.contracts import tool_definition
+
+        registry = getattr(self, "tool_registry", {})
+        node_name = self.get_node_name()
         visible = []
-        for tool in self.tools:
-            category = self.tool_registry.get(tool.name, "tools")
+        for tool in tools:
+            category = (
+                tool_definition(tool).category if isinstance(tool, FunctionTool) else registry.get(tool.name, "tools")
+            )
             if PermissionHooks.is_permission_exempt_tool(tool.name, category):
                 visible.append(tool)
-                continue
-            # Like PermissionHooks, resolve load_skill by its target Skill, not
-            # by the dispatcher method name. Visibility follows the same
-            # pattern, scope and model-invocation filters as <available_skills>.
-            # The hook and SkillFuncTool still authorize each requested name.
-            if tool.name == "load_skill":
+            elif tool.name == "load_skill":
+                # The dispatcher is visible when at least one eligible skill can be loaded.
                 skill_manager = getattr(self, "skill_manager", None)
                 if skill_manager is not None:
-                    raw_patterns = self.node_config.get("skills", "")
-                    patterns = skill_manager.parse_skill_patterns(raw_patterns) if raw_patterns else None
                     skills = skill_manager.get_available_skills(
-                        self.get_node_name(), patterns=patterns, node_class=self.get_node_class_name()
+                        node_name, patterns=self._available_skill_patterns(), node_class=self.get_node_class_name()
                     )
-                    if manager.filter_available_skills(skills, self.get_node_name()):
+                    if manager.filter_available_skills(skills, node_name):
                         visible.append(tool)
-                continue
-            visible.extend(manager.filter_available_tools([tool], self.get_node_name(), category))
-        self.tools[:] = visible
+            else:
+                visible.extend(manager.filter_available_tools([tool], node_name, category))
+        return visible
+
+    def _filter_permission_denied_tools(self) -> None:
+        """Enforce the same visibility rules used by the prompt on mounted tools."""
+        if getattr(getattr(self, "agent_config", None), "restrict_tool_visibility", False) is not True:
+            return
+        if getattr(self, "permission_manager", None) is None:
+            raise RuntimeError("Restricted tool visibility requires a permission manager")
+        if self.tools is not None:
+            self.tools[:] = self._permission_visible_tools(self.tools)
 
     def _ensure_tool_transformers(self, *, added_tools: Optional[list] = None) -> None:
         """Wrap ``self.tools`` with plugin-declared argument transformers, once.

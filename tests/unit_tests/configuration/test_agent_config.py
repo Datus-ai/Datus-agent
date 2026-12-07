@@ -314,16 +314,25 @@ class TestDosiDbProfile:
         assert result["schema"] == "sales"
         assert "schema_name" not in result
 
-    @pytest.mark.parametrize("database", [None, "legacy_alias"])
-    def test_oracle_service_name_maps_to_the_engine_connection_database(self, database):
+    @pytest.mark.parametrize(
+        "adapter,database,expected",
+        [
+            ("oracle", None, "FREEPDB1"),
+            ("oracle", "legacy_alias", "FREEPDB1"),
+            ("external_sql", "", "FREEPDB1"),
+            ("external_sql", "explicit_db", "explicit_db"),
+        ],
+    )
+    def test_service_name_maps_to_the_engine_connection_database(self, adapter, database, expected):
         cfg = DbConfig(
-            type="oracle",
+            type=adapter,
             host="localhost",
             database=database,
             extra={"service_name": "FREEPDB1", "schema_name": "SALES"},
         )
         profile = _db_config_to_dosi_profile(cfg)
-        assert profile["database"] == "FREEPDB1"
+        assert profile["service_name"] == "FREEPDB1"
+        assert profile["database"] == expected
         assert profile["schema"] == "SALES"
         assert "schema_name" not in profile
 
@@ -433,6 +442,24 @@ class TestDosiDbProfile:
             "schema": "runtime_schema_name",
             "db_schema": "runtime_schema_name",
         }
+
+    def test_runtime_context_keyword_overrides_replace_inherited_aliases(self, tmp_path):
+        cfg = AgentConfig(
+            nodes={},
+            home=str(tmp_path),
+            skip_init_dirs=True,
+            services={"datasources": {"warehouse": {"type": "external_sql", "service_name": "svc"}}},
+        )
+        cfg.set_runtime_db_context(datasource="warehouse", schema="sales")
+        cfg.set_runtime_db_context(cfg.runtime_db_context(), catalog_name="reporting")
+        snapshot = cfg.runtime_db_context()
+        assert snapshot["database"] == snapshot["database_name"] == "svc"
+
+        cfg.set_runtime_db_context(snapshot, database="", schema_name="orders")
+        updated = cfg.runtime_db_context()
+        assert updated["database"] == updated["database_name"] == ""
+        assert updated["schema"] == updated["db_schema"] == updated["schema_name"] == "orders"
+        assert updated["catalog"] == "reporting"
 
     def test_explicitly_cleared_runtime_fields_remove_profile_defaults(self):
         profile = {"type": "postgresql", "database": "analytics", "schema": "tenant_a"}

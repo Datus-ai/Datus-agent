@@ -10,6 +10,7 @@ import json
 import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from functools import partial
 from typing import Any, Final, Iterable, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -19,7 +20,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.registry.contracts import tool_contract
+from datus.tools.registry.contracts import tool_contract, tool_definition
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
@@ -175,10 +176,13 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             authoring_scope=self.authoring_scope,
             target_state=self.osi_target_state,
             generation_evidence=self.generation_evidence,
+            missing_target_guidance=self._target_selection_guidance,
             chat_identity=lambda: (self.scope, self.session_subdir or self.session_id),
         )
         self.authoring_session.setup(
-            filesystem_factory=self._make_filesystem_tool,
+            filesystem_factory=partial(
+                self._make_filesystem_tool, plan_files=self.authoring_session.semantic_plan_file_tool
+            ),
             runtime_db_context=self._semantic_runtime_db_context,
             filesystem_root=self._resolve_workspace_root(),
         )
@@ -273,6 +277,16 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             semantic_model_file=semantic_model_file, semantic_model_name=semantic_model_name
         )
 
+    def _target_selection_guidance(self, *, for_mutation: bool = False) -> str:
+        from datus.agent.semantic_authoring_session import missing_semantic_target_guidance
+
+        tools = [tool for tool in self.tools if tool_definition(tool).category == "semantic_tools"]
+        if self.permission_manager is not None:
+            tools = self.permission_manager.filter_available_tools(tools, self.get_node_name(), "semantic_tools")
+        return missing_semantic_target_guidance(
+            {tool_definition(tool).tool_id for tool in tools}, for_mutation=for_mutation
+        )
+
     def _build_enhanced_message(
         self,
         user_input: SemanticNodeInput,
@@ -293,6 +307,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 "This run has full scope. Create or update datasets, fields, relationships, model metadata, and "
                 "metrics as required by the request."
             )
+        parts.append(self._target_selection_guidance(for_mutation=True))
         semantic_model_name = str(getattr(user_input, "semantic_model_name", "") or "").strip()
         semantic_model_file = str(getattr(user_input, "semantic_model_file", "") or "").strip()
         if semantic_model_name or semantic_model_file:

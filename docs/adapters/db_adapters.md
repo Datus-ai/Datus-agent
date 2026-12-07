@@ -14,6 +14,8 @@ datus
 
 Run `/datasource`, choose a database type, and complete its profile. If the adapter is missing, Datus installs `datus-<type>` into the active interpreter, loads its entry point, validates the profile, and tests the connection before saving it.
 
+To add [Databricks SQL](../configuration/datasources/databricks.md), [SQL Server](../configuration/datasources/mssql.md), or [MongoDB](../configuration/datasources/mongodb.md), install the adapter as described in its guide, then start Datus and open `/datasource`.
+
 For managed environments, install the package explicitly and pin it with the rest of the deployment dependencies:
 
 ```bash

@@ -29,11 +29,11 @@ CREATE TABLE orders (
 
 
 @pytest.fixture
-def source_db(tmp_path):
+def source_db(tmp_path, request):
     """A small two-table source carrying every constraint kind plus comments."""
     path = tmp_path / "source.duckdb"
     con = duckdb.connect(str(path))
-    con.execute(SOURCE_DDL)
+    con.execute(SOURCE_DDL.replace("REFERENCES products", f"REFERENCES {getattr(request, 'param', 'products')}"))
     con.execute("INSERT INTO products VALUES (1, 'SKU-1', 'Widget', 9.90), (2, 'SKU-2', 'Gadget', 19.90)")
     con.execute("INSERT INTO orders VALUES (10, 1, 9.90), (11, 2, 19.90), (12, 1, 9.90)")
     con.execute("COMMENT ON TABLE orders IS 'Order header'")
@@ -69,6 +69,7 @@ def test_import_copies_rows(source_db, target):
 
 
 @pytest.mark.acceptance
+@pytest.mark.parametrize("source_db", ["products", "PRODUCTS"], indirect=True)
 def test_import_preserves_declared_constraints(source_db, target):
     """The whole point of replaying the DDL: CREATE TABLE AS SELECT would drop all of these."""
     import_duckdb_file(target, source_db)
@@ -81,6 +82,8 @@ def test_import_preserves_declared_constraints(source_db, target):
 
     with pytest.raises(duckdb.ConstraintException):
         target.execute("INSERT INTO products VALUES (1, 'SKU-9', 'Dup', 1.0)")
+    with pytest.raises(duckdb.ConstraintException):
+        target.execute("INSERT INTO orders VALUES (13, 99, 9.90)")
 
 
 @pytest.mark.acceptance

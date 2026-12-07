@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import duckdb
 import pytest
 
 from datus.api.services.dashboard_service import (
@@ -33,6 +34,8 @@ from datus.api.services.dashboard_service import (
     _validate_params,
 )
 from datus.schemas.gen_visual_dashboard_models import TemplateParamDecl
+from datus.tools.db_tools.config import DuckDBConfig
+from datus.tools.db_tools.duckdb_connector import DuckdbConnector
 from datus.utils.exceptions import ErrorCode
 
 
@@ -776,6 +779,45 @@ async def test_run_query_datasource_resolution_failure_returns_datasource_unavai
 
     assert result.success is False
     assert result.errorCode == "DATASOURCE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metric", [False, True], ids=["sql", "metric"])
+async def test_dashboard_returns_datasource_busy_for_duckdb_lock(tmp_path, monkeypatch, metric):
+    from datus.tools import func_tool
+
+    db_path = tmp_path / "warehouse.duckdb"
+    connector = DuckdbConnector(DuckDBConfig(db_path=str(db_path)))
+    driver_error = duckdb.IOException(
+        f'IO Error: Could not set lock on file "{db_path}": Conflicting lock is held in PID 0.'
+    )
+    original_connect = duckdb.connect
+
+    def connect(path, **kwargs):
+        if path == str(db_path):
+            raise driver_error
+        return original_connect(path, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", connect)
+    monkeypatch.setattr(func_tool, "DBFuncTool", lambda **_: connector.connect())
+    service = DashboardService(agent_config=_artifact_config())
+
+    if metric:
+        query = SimpleNamespace(name="sales", datasource="warehouse", parameter_names=set)
+        meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
+        result = await service._run_metric_query(query, meta, {}, tmp_path, None)
+    else:
+        _write_dashboard(tmp_path)
+        result = await service.run_query(
+            project_files_root=tmp_path,
+            dashboard_slug="demo",
+            query_slug="by_region",
+            params={"region": "APAC"},
+        )
+
+    assert result.success is False
+    assert result.errorCode == "DATASOURCE_BUSY"
+    assert str(db_path) not in result.errorMessage
 
 
 @pytest.mark.asyncio

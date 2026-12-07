@@ -335,6 +335,7 @@ flow_groups:
           - docs/configuration/datasources/bigquery.md
           - docs/configuration/datasources/clickhouse.md
           - docs/configuration/datasources/clickzetta.md
+          - docs/configuration/datasources/databricks.md
           - docs/configuration/datasources/doris.md
           - docs/configuration/datasources/duckdb.md
           - docs/configuration/datasources/dws.zh.md
@@ -344,6 +345,8 @@ flow_groups:
           - docs/configuration/datasources/hive.md
           - docs/configuration/datasources/hologres.md
           - docs/configuration/datasources/maxcompute.md
+          - docs/configuration/datasources/mongodb.md
+          - docs/configuration/datasources/mssql.md
           - docs/configuration/datasources/mysql.md
           - docs/configuration/datasources/oracle.md
           - docs/configuration/datasources/postgresql.md
