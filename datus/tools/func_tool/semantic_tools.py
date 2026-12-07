@@ -17,6 +17,7 @@ import json
 import re
 import secrets
 import weakref
+from asyncio import to_thread
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
@@ -42,7 +43,8 @@ from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
 from datus.tools.semantic_tools.dosi.attribution_text import render_attribution
-from datus.tools.semantic_tools.dosi.engine import has_model_files
+from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError
 from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
@@ -1811,6 +1813,14 @@ class SemanticTools:
             return self._metric_list_result(runtime_metrics, total=None, offset=offset, limit=limit)
 
         except Exception as e:
+            if isinstance(e, NoSemanticModelFilesError) and _run_async(
+                to_thread(
+                    confirm_no_model_files,
+                    runtime.config.semantic_models_path,
+                    runtime.config.ontology_dir or str(self.agent_config.path_manager.ontology_dir),
+                )
+            ):
+                return self._metric_list_result([], total=0, offset=offset, limit=limit)
             logger.error(f"Error listing metrics: {e}")
             return FuncToolResult(
                 success=0,

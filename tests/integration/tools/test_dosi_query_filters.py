@@ -9,7 +9,9 @@ versus ``context_filter`` on a window metric, ``where`` on a selected metric
 from __future__ import annotations
 
 import csv
+import errno
 import io
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -92,6 +94,75 @@ def _rows(tool: SemanticTools, result) -> list[dict[str, str]]:
 
 def _by_item(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
     return {(row["product"], row["item"]): row for row in rows}
+
+
+@pytest.mark.parametrize("directory_exists", [True, False], ids=["empty", "missing"])
+def test_list_metrics_refreshes_after_models_become_available(query_tool, directory_exists):
+    model_dir = query_tool.agent_config.path_manager.semantic_model_path("window_filters")
+    model_file = model_dir / "model.yaml"
+    model_file.unlink()
+    if not directory_exists:
+        model_dir.rmdir()
+
+    empty = query_tool.list_metrics()
+    assert empty.success == 1, empty.error
+    assert empty.result == "no metrics"
+
+    missing = query_tool.get_metric("score_total")
+    assert missing.success == 0
+    assert "no OSI model file" in missing.error
+
+    model_dir.mkdir(exist_ok=True)
+    model_file.write_bytes(MODEL_PATH.read_bytes())
+    populated = query_tool.list_metrics()
+    assert populated.success == 1, populated.error
+    assert "- score_total -- Total score" in populated.result.splitlines()
+
+
+def test_list_metrics_reports_an_unreadable_model_directory(query_tool, monkeypatch):
+    model_dir = query_tool.agent_config.path_manager.semantic_model_path("window_filters")
+    scandir = os.scandir
+
+    def deny_model_directory(path):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == model_dir:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_model_directory)
+
+    result = query_tool.list_metrics()
+
+    assert result.success == 0
+    assert "no OSI model file" in result.error
+
+
+def test_list_metrics_keeps_the_discovery_error_for_a_model_in_a_literal_glob_path(query_tool, monkeypatch):
+    config = query_tool.agent_config
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    literal_dir = model_dir.rename(model_dir.with_name("window_filters[literal]"))
+    monkeypatch.setattr(config.path_manager, "semantic_model_path", lambda datasource: literal_dir)
+
+    with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
+        tool = SemanticTools(agent_config=config)
+    result = tool.list_metrics()
+
+    assert result.success == 0
+    assert "no OSI model file" in result.error
+
+
+def test_list_metrics_keeps_the_discovery_error_when_a_cached_runtime_misses_inline_models(query_tool):
+    config = query_tool.agent_config
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    (model_dir / "model.yaml").unlink()
+    ontology_dir = config.path_manager.ontology_dir
+    ontology_dir.mkdir()
+    mapping = FIXTURE_DIR.parents[1] / "ontology_inline" / "mini-flights.mapping.yaml"
+    (ontology_dir / mapping.name).write_bytes(mapping.read_bytes())
+
+    result = query_tool.list_metrics()
+
+    assert result.success == 0
+    assert "no OSI model file" in result.error
 
 
 def test_business_verification_compares_explicit_window_queries_without_changing_scope(query_tool):

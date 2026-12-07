@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import glob
 import json
 import os
@@ -26,7 +27,7 @@ from datus.tools.semantic_tools.dosi.model import (
     legacy_window_findings,
     load_document,
 )
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError, SemanticCoreException
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -90,7 +91,7 @@ def resolve_model_files(config: DosiConfig) -> list[str]:
         )
         if candidates:
             return candidates
-        raise SemanticCoreException(f"no OSI model file (*.yaml/*.yml/*.json) in {models_dir!r}")
+        raise NoSemanticModelFilesError(f"no OSI model file (*.yaml/*.yml/*.json) in {models_dir!r}")
     raise SemanticCoreException(
         "Dosi requires semantic_model_path (an OSI model file) or semantic_models_path (a directory containing one)"
     )
@@ -318,6 +319,43 @@ def plan_ontologies(
         p for p, k in kinds.items() if k != "mapping" and os.path.normpath(os.path.abspath(p)) not in consumed
     )
     return bindings, sorted(unpaired)
+
+
+def _scan_model_candidates(directory: str, *, recursive: bool = False) -> list[str]:
+    """Enumerate literal paths and surface filesystem errors that glob suppresses."""
+
+    def on_error(error: OSError) -> None:
+        if not (isinstance(error, FileNotFoundError) and error.filename == directory):
+            raise error
+
+    candidates = []
+    for root, subdirs, files in os.walk(directory, onerror=on_error, followlinks=recursive):
+        visible_files = [name for name in files if not name.startswith(".")]
+        for pattern in _MODEL_SUFFIXES:
+            candidates.extend(os.path.join(root, name) for name in fnmatch.filter(visible_files, pattern))
+        if not recursive:
+            break
+        subdirs[:] = [name for name in subdirs if not name.startswith(".") and name != _METRIC_FRAGMENT_DIR]
+    return candidates
+
+
+def confirm_no_model_files(models_dir: Optional[str], ontology_dir: str) -> bool:
+    """Allow metric listing to report an empty catalog after a discovery miss."""
+    from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
+
+    if not models_dir:
+        return False
+    try:
+        with semantic_bundle_read_lock(models_dir, ontology_dir):
+            if _scan_model_candidates(models_dir, recursive=True):
+                return False
+            ontology_files = _scan_model_candidates(ontology_dir)
+            if any(not os.path.isfile(path) for path in ontology_files):
+                return False
+            bindings, unpaired = plan_ontologies([], ontology_files, models_dir)
+            return not bindings and not unpaired
+    except OSError:
+        return False
 
 
 def datasource_has_ontology(models_dir: str, ontology_dir: str) -> bool:
