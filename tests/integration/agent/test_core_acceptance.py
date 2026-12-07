@@ -507,8 +507,21 @@ metrics:
             }
         },
     }
+
+    def list_actions(**filters):
+        assert set(filters["metric_uids"]) == {"sales-revenue", "east-revenue"}
+        assert filters["subject"] == "east" and filters["status"] == "executed"
+        return {"items": [{"recordId": "restock-1"}], "nextCursor": None}
+
+    def get_action(**params):
+        assert params["record_id"] == "restock-1" and "east-peak" not in params["metric_uids"]
+        return {"record": {"status": "executed", "subject": "east"}, "contract": {"success_metrics": ["east-revenue"]}}
+
+    config.decision_run_host = SimpleNamespace(list_actions=list_actions, get_action=get_action)
     config.workflow_permission_profile = "auto"
     calls = [
+        ("list_action_records", {"subject": "east"}, "history"),
+        ("get_action_record", {"record_id": "restock-1"}, "review"),
         ("list_metrics", {}, "catalog"),
         ("get_metric", {"metric_uid": "east-revenue"}, "definition"),
         ("query_metrics", {"metric_uids": ["east-revenue"]}, "east_value"),
@@ -535,6 +548,8 @@ metrics:
             for m in server.requests[-1]["messages"]
             if m["role"] == "tool"
         }
+        assert "restock-1" in str(results["history"]["result"])
+        assert "east-revenue" in str(results["review"]["result"])
         assert results["catalog"]["result"]["metrics"] == [
             {**metric, "datasourceId": model["datasourceId"]} for metric, model in zip(metrics, models, strict=True)
         ]
@@ -591,7 +606,7 @@ async def test_decision_authoring_uses_scoped_uids_and_returns_published_card(pr
     contract = {
         "subject": "stores",
         "subject_key": "id",
-        "outcomes": {"OK": {"action": "none", "handler": "none", "approval_required": False}},
+        "outcomes": {"OK": {"action": "none", "requires_action": False, "handler": "none", "approval_required": False}},
         "expects": ["OK.share >= 0.9"],
         "success_metrics": [measure],
         "guardrail_metrics": [],
@@ -753,5 +768,92 @@ async def test_decision_node_loads_its_packaged_language_reference_on_demand(pro
         assert "references/decision-language.md" in results["load"]["result"]
         assert results["read"]["success"] and "decision stock_check for items" in results["read"]["result"]
         assert all(results[key]["success"] == 0 for key in ("early", "write", "outside"))
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_card", [False, True], ids=["natural-language", "action-card"])
+async def test_effect_review_queries_subject_and_control_and_replies_in_chat(product, from_card):
+    from datus.agent.node.node_factory import create_interactive_node
+
+    config, server = product
+    config.workflow_permission_profile = "auto"
+    db_path = Path(config.project_root).parent / "sales.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE daily(store TEXT, period TEXT, returns INTEGER);
+            INSERT INTO daily VALUES ('A','before',12), ('A','after',7), ('B','before',9), ('B','after',8);
+        """)
+    relative = "subject/semantic_models/sales/daily.yml"
+    path = Path(config.project_root) / relative
+    path.parent.mkdir(parents=True)
+    path.write_text("""version: 0.2.0.dev0
+name: quality
+datasets:
+  - name: daily
+    source: daily
+    fields:
+      - {name: store, expression: {dialects: [{dialect: ANSI_SQL, expression: store}]}}
+      - {name: period, expression: {dialects: [{dialect: ANSI_SQL, expression: period}]}}
+      - {name: returns, expression: {dialects: [{dialect: ANSI_SQL, expression: returns}]}}
+metrics:
+  - name: returns_count
+    expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(daily.returns)}]}
+""")
+    metric = {"uid": "returns", "name": "returns_count", "nodeUid": "m", "path": "Quality/Returns"}
+    model = {
+        "uid": "m",
+        "datasourceId": "sales",
+        "path": relative,
+        "contentHash": sha256(path.read_bytes()).hexdigest(),
+    }
+    config.agentic_nodes["decision_analysis"] = {
+        "node_class": "decision_analysis",
+        "decision_context": {
+            "description": "Reduce returns at stores.",
+            "semantic_asset": {"models": [model], "metrics": [metric]},
+        },
+    }
+    record = {
+        "recordId": "action-A",
+        "status": "executed",
+        "subject": {"key": {"store": "A"}},
+        "executedAt": "2026-11-01",
+        "reviewDueAt": "2026-11-15",
+    }
+
+    def history(**params):
+        assert params["metric_uids"] == ["returns"] and params["status"] == "executed"
+        return {"items": [record], "nextCursor": None}
+
+    def detail(**params):
+        assert params == {"metric_uids": ["returns"], "record_id": "action-A"}
+        return {"record": record, "contract": {"comparison_group": "B", "success_metrics": ["returns"]}}
+
+    config.decision_run_host = SimpleNamespace(list_actions=history, get_action=detail)
+    if not from_card:
+        server.enqueue(tool_call("list_action_records", {"subject": "A"}, "lookup"))
+    server.enqueue(
+        tool_call("get_action_record", {"record_id": "action-A"}, "record"),
+        tool_call(
+            "query_metrics", {"metric_uids": ["returns"], "dimensions": ["daily.store", "daily.period"]}, "measure"
+        ),
+        answer("Returns fell from 12 to 7 in A and from 9 to 8 in B. Other changes may contribute."),
+    )
+    node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+    try:
+        await run_chat(config, "Review action-A." if from_card else "Did the change at A reduce returns?", node=node)
+        observed = {m["tool_call_id"]: m["content"] for m in server.requests[-1]["messages"] if m["role"] == "tool"}
+        assert ("lookup" in observed) != from_card
+        assert "reviewDueAt" in observed["record"]
+        data = (
+            json.loads(observed["measure"])
+            if observed["measure"].startswith('{"')
+            else ast.literal_eval(observed["measure"])
+        )
+        assert data["success"], data
+        assert all(str(v) in str(data["result"]) for v in ("before", "after", 12, 7, 9, 8))
+        assert "12 to 7" in node.result.response
     finally:
         await node.aclose()

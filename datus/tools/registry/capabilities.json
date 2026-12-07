@@ -276,6 +276,16 @@
       "companion_of": null,
       "direct_call": false
     },
+    "decision_tools.get_action_record": {
+      "access": "read",
+      "companion_of": null,
+      "direct_call": false
+    },
+    "decision_tools.list_action_records": {
+      "access": "read",
+      "companion_of": null,
+      "direct_call": false
+    },
     "decision_tools.prepare_decision_run": {
       "access": "session",
       "companion_of": null,
