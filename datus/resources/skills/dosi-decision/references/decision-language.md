@@ -42,5 +42,3 @@ Use `=`, `!=`, `and`, `or` and `is null` in conditions. A null comparison falls 
 ## Run expectations and later effects
 
 `LOW.count` counts subjects assigned to LOW. `LOW.share` gives their fraction of the population. `LOW.avg(units)` averages a value over that outcome and `all.rate(units > 0)` measures a fraction over all subjects. A decision's `expect` can check these statistics as of the decision day. A question about improvement *after* taking an action belongs in the effect review, with its success metric, comparison group and observation window.
-
-Language reference for this revision: [Dosi decision language](https://github.com/Datus-ai/dosi-plugins/blob/723b4d157ee4acd9e7ecbc1f0d93854ae88490e6/skills/dosi-decision/references/decision-language.md).
