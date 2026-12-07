@@ -413,7 +413,9 @@ class ConfigurableAgenticNode(AgenticNode):
         available = (
             {
                 item.name
-                for item in self.skill_manager.get_available_skills(self.get_node_name(), node_class="configurable")
+                for item in self.skill_manager.get_available_skills(
+                    self.get_node_name(), node_class=self.get_node_class_name()
+                )
             }
             if self.skill_manager
             else set()

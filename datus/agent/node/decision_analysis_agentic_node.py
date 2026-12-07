@@ -24,7 +24,11 @@ from datus.schemas.agent_spec import AgentSpec
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
 from datus.tools.func_tool.decision_metric_tools import DecisionMetricTools
+from datus.tools.skill_tools.skill_config import SkillConfig
+from datus.tools.skill_tools.skill_manager import SkillManager
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.reference_paths import split_reference_path
+from datus.utils.resource_utils import package_data_path
 
 
 def _effective_assets(context: dict, scope: ScopedContext) -> dict:
@@ -117,6 +121,7 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
             name=name,
             description=description,
             tools=tools,
+            skills=["dosi-decision"],
             scoped_context={
                 "project_files": [*(escape(model["path"]) for model in models), "analysis/**"],
                 "datasource": agent_config.current_datasource
@@ -136,6 +141,19 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
         )
 
         self.agent_config.harden_sql_read_only()
+
+    def _setup_skill_manager(self) -> None:
+        # Loading a skill grants read access to its reference directory. Resolve
+        # the bundled authoring guide independently of project or user overrides.
+        root = package_data_path("resources/skills/dosi-decision")
+        if root is None:
+            raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Packaged dosi-decision skill is unavailable.")
+        self.skill_manager = SkillManager(
+            config=SkillConfig(directories=[str(root)]),
+            permission_manager=self.permission_manager,
+            agent_config=self.agent_config,
+            config_mutable=self._resolve_config_mutable(),
+        )
 
     def get_node_class_name(self) -> str:
         return NodeType.TYPE_DECISION_ANALYSIS

@@ -627,3 +627,52 @@ async def test_decision_authoring_uses_scoped_uids_and_returns_published_card(pr
         assert published == [{**args, "base_version_id": None, "code": code} for code in ("unfinished", args["code"])]
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decision_node_loads_its_packaged_language_reference_on_demand(product):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.utils.resource_utils import package_data_path
+
+    config, server = product
+    config.agentic_nodes["inventory_review"] = {"node_class": "decision_analysis"}
+    root = Path(config.project_root)
+    skill = package_data_path("resources/skills/dosi-decision")
+    reference = skill / "references/decision-language.md"
+    shadow = root / ".datus/skills/dosi-decision"
+    shadow.mkdir(parents=True)
+    (shadow / "SKILL.md").write_text("---\nname: dosi-decision\ndescription: project override\n---\noverride")
+    unrelated = root / "subject/semantic_models/other/inventory.yml"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("unselected-model")
+    server.enqueue(answer("Which outcome should trigger replenishment?"))
+    node = create_interactive_node("inventory_review", config, execution_mode="workflow")
+    try:
+        await run_chat(config, "Help me decide when to replenish inventory.", node=node)
+        first = server.requests[0]
+        assert "load_skill" in {tool["function"]["name"] for tool in first["tools"]}
+        assert "decision stock_check for items" not in first["messages"][0]["content"]
+        assert not node.skill_manager.loaded_skill_roots
+
+        calls = [
+            ("early", "read_file", {"path": str(reference)}),
+            ("load", "load_skill", {"skill_name": "dosi-decision"}),
+            ("read", "read_file", {"path": str(reference)}),
+            ("write", "write_file", {"path": str(reference.parent / "draft.md"), "content": "draft"}),
+            ("outside", "read_file", {"path": str(unrelated)}),
+        ]
+        server.enqueue(*(tool_call(name, args, key) for key, name, args in calls), answer("Definition drafted."))
+        await run_chat(config, "Draft the agreed rule.", node=node)
+        results = {
+            msg["tool_call_id"]: ast.literal_eval(msg["content"])
+            if not msg["content"].startswith('{"')
+            else json.loads(msg["content"])
+            for msg in server.requests[-1]["messages"]
+            if msg["role"] == "tool"
+        }
+        assert results["load"]["success"] and str(skill) in results["load"]["result"]
+        assert "references/decision-language.md" in results["load"]["result"]
+        assert results["read"]["success"] and "decision stock_check for items" in results["read"]["result"]
+        assert all(results[key]["success"] == 0 for key in ("early", "write", "outside"))
+    finally:
+        await node.aclose()
