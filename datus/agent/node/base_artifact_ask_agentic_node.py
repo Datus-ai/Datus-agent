@@ -1199,7 +1199,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
                 "The artifact was grounded in the following subject-library "
                 "assets. Use `get_metric(name)` for executable metric details when "
                 "the name is unambiguous, "
-                "or `get_reference_sql(path, name)` for reference SQL:"
+                "or `get_reference_sql(subject_path, name)` for reference SQL:"
             ),
             "",
         ]
