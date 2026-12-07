@@ -1448,8 +1448,6 @@ execution:
         - tests/integration/tools/db_tools/test_data_file_loader_excel.py
     - id: semantic
       paths:
-        - datus/tools/func_tool/decision_metric_tools.py
-        - datus/agent/node/decision_analysis_agentic_node.py
         - datus/agent/semantic_authoring_session.py
         - datus/agent/semantic_authoring_draft.py
         - datus/api/__init__.py
@@ -1479,8 +1477,6 @@ execution:
         - datus/utils/metric_artifact_models.py
         - datus/utils/query_result_text.py
       targets:
-        - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
-        - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
         - tests/integration/tools/test_dosi_attribution.py
         - tests/integration/tools/test_dosi_catalog_alignment.py
         - tests/integration/tools/test_dosi_metric_requirements.py
@@ -2803,6 +2799,13 @@ execution:
         - tests/unit_tests/utils/test_metric_artifact_models.py
       rationale: Retain report/dashboard finalization, insight snapshots, artifact tools and API query consumers.
   impact_rules:
+    - id: decision-analysis
+      paths:
+        - datus/tools/func_tool/decision_metric_tools.py
+        - datus/agent/node/decision_analysis_agentic_node.py
+      required_targets:
+        - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
+        - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
     - id: sql-policy-host
       paths:
         - datus/plugins/
