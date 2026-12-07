@@ -8,7 +8,9 @@ import json
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +18,7 @@ import yaml
 
 from datus.storage.embedding_models import get_metric_embedding_model
 from datus.storage.metric.store import MetricStorage
+from datus.storage.vector.metric_lookup import create_postgres_metric_indexes
 
 
 @pytest.fixture
@@ -64,6 +67,19 @@ class TestMetricStorageSchema:
     def test_vector_column_name_is_vector(self, metric_storage: MetricStorage):
         """Vector column should be named 'vector'."""
         assert metric_storage.vector_column_name == "vector"
+
+    def test_postgres_lookup_index_names_fit_long_table_prefixes(self):
+        connection = Mock()
+        pool = SimpleNamespace(connection=lambda: nullcontext(connection))
+        prefix = "p" * 50
+        for suffix in ("a", "b"):
+            table = SimpleNamespace(table_name=f"public.{prefix}{suffix}metrics", _pool=pool)
+            create_postgres_metric_indexes(table, 120)
+
+        names = [call.args[0].split('"', 2)[1] for call in connection.execute.call_args_list]
+        # PostgreSQL compares at most the first 63 bytes of these identifiers.
+        assert len({name.encode()[:63] for name in names}) == 4
+        assert all(len(name.encode()) <= 63 for name in names)
 
     def test_schema_has_expected_fields(self, metric_storage: MetricStorage):
         """Schema should contain all expected metric fields."""

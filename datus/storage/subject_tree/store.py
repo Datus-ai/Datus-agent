@@ -900,7 +900,8 @@ class BaseSubjectEmbeddingStore(BaseEmbeddingStore):
             selected_fields: List of fields to return
             name_field: Field name for parent+name matching (e.g., "search_text", "name")
             additional_conditions: Additional filter conditions
-            row_filter: Optional predicate for storage rows before subject path enrichment
+            row_filter: Optional predicate applied after the vector search applies top_n
+                and before subject path enrichment.
 
         Returns:
             List of matching items with subject_path enriched

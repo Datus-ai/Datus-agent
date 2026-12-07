@@ -5,6 +5,7 @@
 """Storage expressions for the normalized metric name and ID."""
 
 import re
+from hashlib import sha256
 from typing import TYPE_CHECKING, Optional, Set
 
 from datus_storage_base.conditions import WhereExpr, build_where
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 # digits survive metric_lookup_key. İ and K are the two non-ASCII exceptions.
 _STRIP_CHARS = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 _KEY_PATTERN = re.compile(r"[0-9a-z_]+")
+_POSTGRES_IDENTIFIER_MAX_BYTES = 63
 
 
 def postgres_vector_table(table: Optional[VectorTable]) -> Optional["PgVectorTable"]:
@@ -44,10 +46,14 @@ def create_postgres_metric_indexes(table: "PgVectorTable", max_query_length: int
     # Use the vector handle's pool and qualified table name so the DDL targets
     # the same physical table that the adapter searches, including any prefix.
     table_name = table.table_name
+    table_token = table_name.rsplit(".", 1)[-1]
     with table._pool.connection() as connection:
         for field in ("name", "id"):
-            table_token = table_name.rsplit(".", 1)[-1]
-            index = f"idx_{table_token}_{field}_lookup_key_btree".replace('"', '""')
+            index = f"idx_{table_token}_{field}_lookup_key_btree"
+            if len(index.encode()) > _POSTGRES_IDENTIFIER_MAX_BYTES:
+                digest = sha256(table_token.encode()).hexdigest()[:16]
+                index = f"idx_{digest}_{field}_lookup_key_btree"
+            index = index.replace('"', '""')
             expression = metric_lookup_expression(field, max_query_length, postgres=True)
             connection.execute(f'CREATE INDEX IF NOT EXISTS "{index}" ON {table_name} (({expression}))')
         connection.commit()
