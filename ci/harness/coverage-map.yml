@@ -755,6 +755,8 @@ flow_groups:
           pr_acceptance:
             status: partial
             nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
+              - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
               - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
               - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
               - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
@@ -2801,9 +2803,13 @@ execution:
   impact_rules:
     - id: decision-analysis
       paths:
+        - datus/resources/skills/dosi-decision/
+        - datus/tools/func_tool/decision_authoring_tools.py
         - datus/tools/func_tool/decision_metric_tools.py
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:
+        - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
+        - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
         - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
         - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
     - id: sql-policy-host

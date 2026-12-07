@@ -266,6 +266,11 @@
       "companion_of": null,
       "direct_call": true
     },
+    "decision_tools.generate_decision": {
+      "access": "write",
+      "companion_of": null,
+      "direct_call": false
+    },
     "filesystem_tools.delete_file": {
       "access": "write",
       "companion_of": null,

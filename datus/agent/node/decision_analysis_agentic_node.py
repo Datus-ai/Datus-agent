@@ -9,6 +9,7 @@ from glob import escape
 from pathlib import PurePosixPath
 from typing import Any
 
+from agents import FunctionTool
 from wcmatch import glob
 
 from datus.agent.agent_registry import ResolvedAgentDefinition
@@ -20,8 +21,14 @@ from datus.configuration.node_type import NodeType
 from datus.plugins.agents import RuntimePreparation
 from datus.schemas.agent_models import ScopedContext
 from datus.schemas.agent_spec import AgentSpec
+from datus.tools.func_tool.base import trans_to_function_tool
+from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
 from datus.tools.func_tool.decision_metric_tools import DecisionMetricTools
+from datus.tools.skill_tools.skill_config import SkillConfig
+from datus.tools.skill_tools.skill_manager import SkillManager
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.reference_paths import split_reference_path
+from datus.utils.resource_utils import package_data_path
 
 
 def _effective_assets(context: dict, scope: ScopedContext) -> dict:
@@ -74,6 +81,17 @@ class DecisionToolSet(ConfigurableToolSet):
             return DecisionMetricTools(self.node.execution_scope, self.node.decision_context["semantic_asset"])
         return super()._create(cls)
 
+    def select(self, selections: list[str]) -> list[FunctionTool]:
+        tools = super().select(selections)
+        publish = getattr(self.node.agent_config, "decision_version_publisher", None)
+        assets = _effective_assets(self.node.decision_context, self.node.execution_scope.effective)
+        if callable(publish) and assets["metrics"]:
+            authoring = DecisionAuthoringTools(publish, assets)
+            tool = trans_to_function_tool(authoring.generate_decision)
+            tool.__datus_tool_local_only__ = True
+            tools.append(tool)
+        return tools
+
 
 class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
     tool_set_class = DecisionToolSet
@@ -103,6 +121,7 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
             name=name,
             description=description,
             tools=tools,
+            skills=["dosi-decision"],
             scoped_context={
                 "project_files": [*(escape(model["path"]) for model in models), "analysis/**"],
                 "datasource": agent_config.current_datasource
@@ -122,6 +141,19 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
         )
 
         self.agent_config.harden_sql_read_only()
+
+    def _setup_skill_manager(self) -> None:
+        # Loading a skill grants read access to its reference directory. Resolve
+        # the bundled authoring guide independently of project or user overrides.
+        root = package_data_path("resources/skills/dosi-decision")
+        if root is None:
+            raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Packaged dosi-decision skill is unavailable.")
+        self.skill_manager = SkillManager(
+            config=SkillConfig(directories=[str(root)]),
+            permission_manager=self.permission_manager,
+            agent_config=self.agent_config,
+            config_mutable=self._resolve_config_mutable(),
+        )
 
     def get_node_class_name(self) -> str:
         return NodeType.TYPE_DECISION_ANALYSIS
