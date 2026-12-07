@@ -8,7 +8,7 @@ import fnmatch
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import pyarrow as pa
 from datus_storage_base.conditions import Node, and_, in_, like
@@ -462,6 +462,31 @@ class SubjectTreeStore:
 
         return components
 
+    def get_full_paths(self, node_ids: Iterable[int]) -> Dict[int, List[str]]:
+        """Resolve paths with indexed point reads or one scoped tree read."""
+        requested = set(node_ids)
+        # A couple of paths need only their ancestors, even in a large tree.
+        if len(requested) <= 2:
+            return {node_id: self.get_full_path(node_id) for node_id in requested}
+
+        nodes = {
+            node.node_id: node
+            for node in self._table.query(
+                SubjectNodeRecord,
+                where={"datasource_id": self.datasource_id},
+                columns=["node_id", "parent_id", "name"],
+            )
+        }
+        paths = {}
+        for node_id in requested:
+            path = []
+            node = nodes.get(node_id)
+            while node is not None:
+                path.append(node.name)
+                node = nodes.get(node.parent_id)
+            paths[node_id] = path[::-1]
+        return paths
+
     # ========== Tree Building ==========
 
     def get_tree_structure(self, root_id: Optional[int] = None) -> Dict[str, Any]:
@@ -863,6 +888,8 @@ class BaseSubjectEmbeddingStore(BaseEmbeddingStore):
         selected_fields: Optional[List[str]] = None,
         name_field: Optional[str] = "name",
         additional_conditions: Optional[List] = None,
+        *,
+        row_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
     ) -> List[Dict[str, Any]]:
         """Generic search with subject filtering supporting both exact path and parent+name patterns.
 
@@ -873,16 +900,34 @@ class BaseSubjectEmbeddingStore(BaseEmbeddingStore):
             selected_fields: List of fields to return
             name_field: Field name for parent+name matching (e.g., "search_text", "name")
             additional_conditions: Additional filter conditions
+            row_filter: Optional predicate for storage rows before subject path enrichment
 
         Returns:
             List of matching items with subject_path enriched
         """
-        # Set up path filters for both exact path and parent+name matching
+        results = []
+        if selected_fields and SUBJECT_ID_COLUMN_NAME not in selected_fields:
+            selected_fields = [SUBJECT_ID_COLUMN_NAME] + selected_fields
+        for where in self._subject_search_conditions(subject_path, name_field, additional_conditions):
+            if query_text:
+                search_result = self.search(
+                    query_txt=query_text, select_fields=selected_fields, top_n=top_n, where=where
+                )
+            else:
+                search_result = self._search_all(where=where, select_fields=selected_fields)
+            results.extend(search_result.to_pylist())
+
+        if row_filter is not None:
+            results = [row for row in results if row_filter(row)]
+        return self._enrich_with_subject_path(results)
+
+    def _subject_search_conditions(
+        self, subject_path: Optional[List[str]], name_field: Optional[str], additional_conditions: Optional[List]
+    ) -> Iterable[Node]:
         path_filter = [(subject_path, "")]
         if subject_path and len(subject_path) > 1:
             path_filter.append((subject_path[:-1], subject_path[-1]))
 
-        results = []
         for path, name in path_filter:
             conditions = [datasource_condition(self.datasource_id)]
             if additional_conditions:
@@ -903,29 +948,7 @@ class BaseSubjectEmbeddingStore(BaseEmbeddingStore):
                 name_condition = like(name_field, name)
                 conditions.append(name_condition)
 
-            # Build where clause
-            where = None if len(conditions) == 0 else and_(*conditions)
-            if selected_fields and SUBJECT_ID_COLUMN_NAME not in selected_fields:
-                selected_fields = [SUBJECT_ID_COLUMN_NAME] + selected_fields
-            # Perform search
-            if query_text:
-                search_result = self.search(
-                    query_txt=query_text,
-                    select_fields=selected_fields,
-                    top_n=top_n,
-                    where=where,
-                )
-            else:
-                search_result = self._search_all(where=where, select_fields=selected_fields)
-
-            # Enrich with subject_path - this adds subject_path field to all results
-            result_list = search_result.to_pylist()
-            result_list = self._enrich_with_subject_path(result_list)
-            if len(result_list) > 0:
-                results.extend(result_list)
-
-        # Ensure all results have subject_path field (it's added during enrichment)
-        return results
+            yield and_(*conditions)
 
     def create_subject_index(self) -> None:
         """Create scalar index on subject_node_id field."""
@@ -978,25 +1001,12 @@ class BaseSubjectEmbeddingStore(BaseEmbeddingStore):
         return tree_to_str(structure)
 
     def _enrich_with_subject_path(self, results: List[Dict]) -> List[Dict]:
-        """Enrich results with subject_path from SubjectTreeStore.
-
-        Args:
-            results: PyArrow table with subject_node_id
-
-        Returns:
-            PyArrow table with subject_path field added
-        """
-        if len(results) == 0:
-            return results
-
-        for result in results:
-            node_id = result.get(SUBJECT_ID_COLUMN_NAME)
-            if node_id:
-                result[SUBJECT_PATH_COLUMN_NAME] = self.subject_tree.get_full_path(node_id)
-            else:
-                result[SUBJECT_PATH_COLUMN_NAME] = []
-            result.pop(SUBJECT_ID_COLUMN_NAME, None)
-
+        """Replace stored subject node IDs with their paths."""
+        node_ids = {row[SUBJECT_ID_COLUMN_NAME] for row in results if row.get(SUBJECT_ID_COLUMN_NAME)}
+        paths = self.subject_tree.get_full_paths(node_ids) if node_ids else {}
+        for row in results:
+            node_id = row.pop(SUBJECT_ID_COLUMN_NAME, None)
+            row[SUBJECT_PATH_COLUMN_NAME] = list(paths.get(node_id, []))
         return results
 
     def rename(self, old_path: List[str], new_path: List[str]) -> bool:

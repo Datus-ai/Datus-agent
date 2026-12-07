@@ -782,18 +782,218 @@ class TestMetricRAGSearch:
         rag._provenance_enabled = False
         return rag
 
-    def test_search_metrics_prefers_exact_name_matches(self):
+    @pytest.mark.parametrize(
+        ("query", "top_n", "expected_names"),
+        [
+            ("order_count", 3, ["Order-Count", "order_count", "order_total"]),
+            ("ORDER_COUNT", 1, ["Order-Count"]),
+            ("Finance.order-count", 2, ["Order-Count", "order_total"]),
+        ],
+    )
+    def test_search_metrics_prefers_exact_name_matches(self, query, top_n, expected_names):
         rag = self._rag()
-        exact_metric = {"id": "metric:order_count", "name": "order_count"}
+        first_exact = {"id": "metric:Finance.order_count", "name": "Order-Count"}
+        second_exact = {"id": "metric:order_count", "name": "order_count"}
         vector_metric = {"id": "metric:order_total", "name": "order_total"}
-        rag.storage.search_all_metrics.return_value = [exact_metric, vector_metric]
-        rag.storage.search_metrics.return_value = [vector_metric, exact_metric]
+        candidates = [vector_metric, first_exact, second_exact]
 
-        result = rag.search_metrics("order_count", top_n=2)
+        def search_all_metrics(*, row_filter=None, **kwargs):
+            return [row for row in candidates if row_filter is None or row_filter(row)]
 
-        assert result == [exact_metric, vector_metric]
+        rag.storage.search_all_metrics.side_effect = search_all_metrics
+        rag.storage.search_metrics.return_value = [vector_metric, first_exact]
+
+        result = rag.search_metrics(query, top_n=top_n)
+
+        assert result == [{row["name"]: row for row in candidates}[name] for name in expected_names]
         rag.storage.search_all_metrics.assert_called_once()
         rag.storage.search_metrics.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("query", "expected_names", "max_tree_reads"),
+        [
+            ("order_count", ["Order-Count", "order_count", "Order.Count"], 1),
+            ("missing_metric", [], 0),
+        ],
+    )
+    def test_identifier_search_batches_subject_paths_for_exact_hits(
+        self, real_agent_config, monkeypatch, query, expected_names, max_tree_reads
+    ):
+        from datus.storage.metric.store import MetricRAG
+
+        rag = MetricRAG(real_agent_config)
+        expected_paths = {
+            "Order-Count": ["Finance", "Revenue", "Orders", "Daily"],
+            "order_count": ["Sales", "Orders", "Retail", "Daily"],
+            "Order.Count": ["Operations", "Orders", "Support", "Daily"],
+        }
+        other_path = ["Operations", "Inventory", "Retail", "Daily"]
+        rag.store_batch(
+            [{**_make_metric(i, path), "name": name} for i, (name, path) in enumerate(expected_paths.items())]
+            + [_make_metric(i, other_path) for i in range(3, 12)]
+        )
+
+        # Leave exact matching and path enrichment on their real storage paths.
+        monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
+        subject_table = rag.storage.subject_tree._table
+        queried = []
+        query_subjects = subject_table.query
+
+        def observe_subject_query(*args, **kwargs):
+            queried.append(kwargs)
+            return query_subjects(*args, **kwargs)
+
+        monkeypatch.setattr(subject_table, "query", observe_subject_query)
+
+        results = rag.search_metrics(query, top_n=3)
+
+        assert len(results) == len(expected_names)
+        assert {row["name"]: row["subject_path"] for row in results} == {
+            name: expected_paths[name] for name in expected_names
+        }
+        assert len(queried) <= max_tree_reads
+
+    @pytest.mark.parametrize(
+        ("query", "expected_names", "expected_candidates"),
+        [
+            ("FINANCE.order-count", ["Order-Count"], 1),
+            ("order/count", ["Order-Count", "order_count"], 2),
+            ("i_revk", ["İ RevK"], 1),
+            ("missing_metric", [], 0),
+        ],
+    )
+    def test_exact_index_limits_candidates_and_preserves_legacy_matches(
+        self, real_agent_config, monkeypatch, query, expected_names, expected_candidates
+    ):
+        from datus_storage_base.conditions import eq
+
+        from datus.storage.metric.store import MetricRAG
+
+        rag = MetricRAG(real_agent_config)
+        rag.store_batch(
+            [
+                {**_make_metric(0), "name": "Order-Count"},
+                {**_make_metric(1), "name": "order_count"},
+                {**_make_metric(2), "name": "İ RevK"},
+                *[_make_metric(i) for i in range(3, 12)],
+            ]
+        )
+        table = rag.storage.table
+        table.update(eq("id", "metric:Order-Count"), {"id": "metric:Finance.order_count"})
+        monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
+        legacy_names = [row["name"] for row in rag.search_metrics(query)]
+        assert sorted(legacy_names) == sorted(expected_names)
+        rag.storage.prepare_exact_lookup()
+        table = rag.storage.table
+        assert [row["name"] for row in rag.search_metrics(query)] == legacy_names
+        real_agent_config.kb_search.metric_exact_index = True
+
+        candidate_counts = []
+        search_all = table.search_all
+
+        def observe_candidate_count(*args, **kwargs):
+            result = search_all(*args, **kwargs)
+            candidate_counts.append(len(result))
+            return result
+
+        monkeypatch.setattr(table, "search_all", observe_candidate_count)
+        results = rag.search_metrics(query)
+        assert [row["name"] for row in results] == legacy_names
+        assert [row["name"] for row in rag.search_metrics(query, top_n=1)] == legacy_names[:1]
+        assert all("name_lookup_key" not in row and "id_lookup_key" not in row for row in results)
+        # A tie may use the original scan to retain its ordering. Hits and
+        # misses must never materialize unrelated rows after backfill.
+        if expected_candidates == 2:
+            assert 2 in candidate_counts
+        else:
+            assert candidate_counts == ([expected_candidates] * 2 if expected_candidates else [])
+
+    def test_exact_index_preserves_rename_and_unbackfilled_rows(
+        self, real_agent_config, monkeypatch, _init_storage_backends
+    ):
+        from datus_storage_base.conditions import eq
+
+        from datus.storage.metric.store import MetricRAG
+
+        real_agent_config.kb_search.metric_exact_index = True
+        rag = MetricRAG(real_agent_config)
+        rag.store_batch([_make_metric(1), _make_metric(2)])
+        rag.storage.prepare_exact_lookup()
+        monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
+        assert rag.storage.rename(["Finance", "Revenue", "test_metric_1"], ["Finance", "Revenue", "Renamed-Orders"])
+
+        materialized_keys = _init_storage_backends.vector_type == "lance"
+        table = rag.storage.table
+        if materialized_keys:
+            table.update(eq("id", "metric:test_metric_2"), {"name_lookup_key": None, "id_lookup_key": None})
+
+        for query, expected in [
+            ("renamed_orders", [("metric:test_metric_1", "Renamed-Orders")]),
+            ("test_metric_1", [("metric:test_metric_1", "Renamed-Orders")]),
+            ("test_metric_2", [("metric:test_metric_2", "test_metric_2")]),
+        ]:
+            assert [(row["id"], row["name"]) for row in rag.search_metrics(query)] == expected
+
+        rag.upsert_batch([{**_make_metric(4), "name": "test-metric-2"}])
+        tie_before_repair = [row["name"] for row in rag.search_metrics("test_metric_2")]
+        assert sorted(tie_before_repair) == ["test-metric-2", "test_metric_2"]
+        rag.storage.prepare_exact_lookup()
+        table = rag.storage.table
+
+        assert [row["name"] for row in rag.search_metrics("test_metric_2")] == tie_before_repair
+        rag.upsert_batch([_make_metric(3)])
+        assert [row["name"] for row in rag.search_metrics("test_metric_3")] == ["test_metric_3"]
+
+        # An older writer can rename a row without refreshing its persisted key.
+        real_agent_config.kb_search.metric_exact_index = False
+        table.update(eq("id", "metric:test_metric_1"), {"name": "Legacy-Rename"})
+        assert [row["name"] for row in rag.search_metrics("legacy_rename")] == ["Legacy-Rename"]
+        rag.storage.prepare_exact_lookup()
+        real_agent_config.kb_search.metric_exact_index = True
+        assert [row["name"] for row in rag.search_metrics("legacy_rename")] == ["Legacy-Rename"]
+        assert rag.search_metrics("renamed_orders") == []
+
+    def test_normal_metric_sync_maintains_exact_indexes(self, real_agent_config, monkeypatch, _init_storage_backends):
+        from datus.storage.metric.store import MetricRAG
+
+        real_agent_config.kb_search.metric_exact_index = True
+        rag = MetricRAG(real_agent_config)
+        metrics = [_make_metric(i) for i in range(3)]
+        rag.upsert_batch(metrics)
+        rag.create_indices()
+
+        monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
+        table = rag.storage.table
+        indexed_reads = []
+        read = table.search_all
+
+        def observe_candidates(*args, **kwargs):
+            result = read(*args, **kwargs)
+            indexed_reads.append(len(result))
+            return result
+
+        monkeypatch.setattr(table, "search_all", observe_candidates)
+        assert [row["name"] for row in rag.search_metrics("test_metric_1")] == ["test_metric_1"]
+        assert indexed_reads == [1]
+
+        rag.upsert_batch([{**metric, "description": "Updated metric description"} for metric in metrics])
+        indexed_reads.clear()
+        assert [row["description"] for row in rag.search_metrics("test_metric_1")] == ["Updated metric description"]
+        assert indexed_reads == [1]
+        rag.create_indices()
+
+        table = rag.storage.table
+        if _init_storage_backends.vector_type == "lance":
+            for name in ("name_lookup_key_idx", "id_lookup_key_idx"):
+                stats = table._table.index_stats(name)
+                assert (stats.num_indexed_rows, stats.num_unindexed_rows) == (3, 0)
+        else:
+            with table._pool.connection() as connection:
+                lookup_indexes = connection.execute(
+                    "SELECT count(*) AS n FROM pg_indexes WHERE tablename = %s AND indexname LIKE %s",
+                    (table.table_name.rsplit(".", 1)[-1], "%_lookup_key_btree"),
+                ).fetchone()
+            assert lookup_indexes["n"] == 2
 
     def test_search_metrics_does_not_scan_for_natural_language_queries(self):
         rag = self._rag()
@@ -803,6 +1003,16 @@ class TestMetricRAGSearch:
         result = rag.search_metrics("show order count by month", top_n=2)
 
         assert result == [vector_metric]
+        rag.storage.search_all_metrics.assert_not_called()
+        rag.storage.search_metrics.assert_called_once()
+
+    def test_search_metrics_uses_vector_search_after_transient_exact_scope_read_failure(self):
+        rag = self._rag()
+        rag._sub_agent_conditions = Mock(side_effect=[RuntimeError("transient scope read failure"), []])
+        metric = {"id": "metric:order_count", "name": "order_count"}
+        rag.storage.search_metrics.return_value = [metric]
+
+        assert rag.search_metrics("order_count") == [metric]
         rag.storage.search_all_metrics.assert_not_called()
         rag.storage.search_metrics.assert_called_once()
 
@@ -945,12 +1155,20 @@ class TestMetricRAGScopeReads:
         }
         return MetricRAG(config, sub_agent_name="metric_reader")
 
-    def test_context_search_denies_unresolved_metric_scope(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_context_search_denies_unresolved_metric_scope(self, real_agent_config, mock_llm_create, indexed):
         from datus.tools.func_tool.context_search import ContextSearchTools
 
         rag = self._scoped_rag(real_agent_config)
+        if indexed:
+            rag.storage.prepare_exact_lookup()
+            real_agent_config.kb_search.metric_exact_index = True
         context = ContextSearchTools(real_agent_config, sub_agent_name="metric_reader")
         assert [row["name"] for row in rag.search_all_metrics()] == ["test_metric_1"]
+        result = context.search_metrics("test_metric_2")
+        assert result.success == 1
+        assert {row["name"] for row in result.result} <= {"test_metric_1"}
+        assert rag.search_metrics("test_metric_1", subject_path=["Private", "Other"]) == []
         tree = rag.storage.subject_tree
         assert tree.rename(["Finance"], ["ArchivedFinance"]) is True
 

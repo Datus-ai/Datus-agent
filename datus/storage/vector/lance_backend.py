@@ -227,6 +227,10 @@ class LanceVectorTable(VectorTable):
         table_path = _local_path(getattr(lance_table, "uri", None))
         self._lock_dir = table_path.parent if table_path is not None else None
 
+    @property
+    def column_names(self) -> List[str]:
+        return self._table.schema.names
+
     # -- Write operations --
 
     def add(self, data: pd.DataFrame) -> None:
@@ -388,6 +392,14 @@ class LanceVectorTable(VectorTable):
             missing = {name: expr for name, expr in expressions.items() if name not in self._table.schema.names}
             if missing:
                 self._table.add_columns(missing)
+
+    def update_column_expressions(self, where: WhereExpr, expressions: Dict[str, str]) -> None:
+        """Update derived values in one scoped table mutation."""
+        compiled = build_where(where)
+        if not compiled:
+            raise ValueError("Updating column expressions requires a scope")
+        with lance_write_lock(self._lock_dir):
+            self._table.update(where=compiled, values_sql=expressions)
 
     # -- Maintenance --
 
