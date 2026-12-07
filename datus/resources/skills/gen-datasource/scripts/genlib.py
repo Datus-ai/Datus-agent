@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import math
 from datetime import date, datetime, timedelta
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 __all__ = [
@@ -356,7 +357,17 @@ class CsvOut:
         return sum(self.counts.values())
 
 
-def build_db(db_path, csv_dir, tables, dws_sql="", comments=(), drop_existing=True, types=None, create_sql=None):
+def build_db(
+    db_path,
+    csv_dir,
+    tables,
+    dws_sql="",
+    comments=(),
+    drop_existing=True,
+    types=None,
+    create_sql=None,
+    foreign_keys=None,
+):
     """CSV -> create DuckDB tables -> run the summary-layer SQL -> write comments.
 
     Returns ({table: rows}, degraded) where `degraded` lists the tables that had to be created
@@ -369,9 +380,9 @@ def build_db(db_path, csv_dir, tables, dws_sql="", comments=(), drop_existing=Tr
     With create_sql={table: "CREATE TABLE ..."} the table is created from the declared statement and
     the rows are INSERTed, so PRIMARY KEY / UNIQUE / FOREIGN KEY survive into the database - an agent
     reads relationships off those keys. DuckDB has no ALTER TABLE ADD CONSTRAINT, so the constraints
-    have to exist at creation time. `tables` must be in dependency order (parents first), which is
-    what the engine's topological order already gives. If a statement or an insert is rejected (a
-    generated value violating UNIQUE, or a parent that had to fall back), that one table falls back
+    have to exist at creation time. `foreign_keys` gives the declared parent tables for constraint
+    replay. Callers that omit it supply `tables` in parent-first order. If a statement or an insert
+    is rejected (a generated value violating UNIQUE, or a parent that had to fall back), that table falls back
     to the constraint-free CREATE TABLE AS SELECT rather than failing the whole build.
 
     The post-processing SQL runs BEFORE the constraints go on. DuckDB executes an UPDATE of an
@@ -404,25 +415,39 @@ def build_db(db_path, csv_dir, tables, dws_sql="", comments=(), drop_existing=Tr
     if dws_sql:
         con.execute(dws_sql)
 
-    for t in tables:
+    constraint_order = tables
+    if foreign_keys:
+        # This graph comes from a schema DuckDB has already created successfully.
+        # A self-reference is satisfied by the table's own CREATE.
+        in_scope = set(tables)
+        constraint_order = TopologicalSorter(
+            {t: (foreign_keys.get(t, set()) & in_scope) - {t} for t in tables}
+        ).static_order()
+    for t in constraint_order:
         stmt = (create_sql or {}).get(t)
         if not stmt:
             continue
         spec = (types or {}).get(t)
         cols = ", ".join(f'"{c}"' for c, _ in spec) if spec else "*"
         stage = f"_stage_{t}"  # a leading underscore: never counted as a deliverable below
+        phase = "stage rows"
         try:
             con.execute(f"DROP TABLE IF EXISTS {stage}")
             con.execute(f"ALTER TABLE {t} RENAME TO {stage}")
+            phase = "create constraints"
             con.execute(stmt)
+            phase = "insert rows"
             con.execute(
                 f"INSERT INTO {t} ({cols}) SELECT {cols} FROM {stage}"
                 if spec
                 else f"INSERT INTO {t} SELECT * FROM {stage}"
             )
+            phase = "drop staging table"
             con.execute(f"DROP TABLE {stage}")
         except Exception as e:  # noqa: BLE001 - fall back, never fail the build
-            degraded.append(f"{t}: {str(e).splitlines()[0][:110]}")
+            parents = ", ".join(sorted((foreign_keys or {}).get(t, ())))
+            references = f" (references {parents})" if parents else ""
+            degraded.append(f"{t}: {phase}{references}: {str(e).splitlines()[0][:110]}")
             con.execute(f"DROP TABLE IF EXISTS {t}")
             con.execute(f"ALTER TABLE {stage} RENAME TO {t}")
     if degraded:

@@ -9,6 +9,3 @@ Datasource context:
 - Available datasources: {% for ds_name, ds_type in available_datasources.items() %}{{ ds_name }} ({{ ds_type }}){% if not loop.last %}, {% endif %}{% endfor %}
 
 {% endif -%}
-{% if workspace_root -%}
-- Current sql files root directory: {{ workspace_root }}
-{% endif -%}

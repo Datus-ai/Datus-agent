@@ -2429,12 +2429,11 @@ def test_restricted_host_hides_denied_tools_and_retains_sql_ask():
     )
     tools = [SimpleNamespace(name=name) for name in ("execute_sql", "write_file", "new_unclassified_tool")]
     captured = tools
-    node = SimpleNamespace(
+    node = _make_node(
         agent_config=SimpleNamespace(restrict_tool_visibility=True),
         permission_manager=PermissionManager(config),
         tool_registry=ToolRegistry({"execute_sql": "db_tools", "write_file": "filesystem_tools"}),
         tools=tools,
-        _populate_tool_registry=lambda: None,
         get_node_name=lambda: "chat",
     )
     AgenticNode._filter_permission_denied_tools(node)
@@ -2475,7 +2474,7 @@ def test_restricted_visibility_preserves_plan_tool_exemptions(scope):
         SimpleNamespace(name="write_semantic_model_plan_file"),
         SimpleNamespace(name="unknown_tool"),
     ]
-    node = SimpleNamespace(
+    node = _make_node(
         agent_config=SimpleNamespace(restrict_tool_visibility=True),
         permission_manager=manager,
         tool_registry=ToolRegistry(
@@ -2487,7 +2486,6 @@ def test_restricted_visibility_preserves_plan_tool_exemptions(scope):
             }
         ),
         tools=tools,
-        _populate_tool_registry=lambda: None,
         get_node_name=lambda: "chat",
     )
     AgenticNode._filter_permission_denied_tools(node)
@@ -2501,14 +2499,14 @@ def test_restricted_visibility_preserves_plan_tool_exemptions(scope):
 
 
 def test_restricted_visibility_requires_permission_enforcement():
-    node = SimpleNamespace(agent_config=SimpleNamespace(restrict_tool_visibility=True), permission_manager=None)
+    node = _make_node(agent_config=SimpleNamespace(restrict_tool_visibility=True), permission_manager=None)
     with pytest.raises(RuntimeError, match="permission manager"):
         AgenticNode._filter_permission_denied_tools(node)
 
 
 def test_ordinary_hosts_keep_existing_tool_visibility():
     tools = [SimpleNamespace(name="write_file")]
-    node = SimpleNamespace(agent_config=SimpleNamespace(), tools=tools)
+    node = _make_node(agent_config=SimpleNamespace(), tools=tools)
     AgenticNode._filter_permission_denied_tools(node)
     assert node.tools == tools
 
@@ -2545,7 +2543,7 @@ def restricted_skill_node(tmp_path):
             config_mutable=False,
         )
         skill_tool = SkillFuncTool(skill_manager, "analyst", node_class=node_class)
-        node = SimpleNamespace(
+        node = _make_node(
             agent_config=SimpleNamespace(restrict_tool_visibility=True),
             permission_manager=manager,
             skill_manager=skill_manager,
@@ -2553,7 +2551,6 @@ def restricted_skill_node(tmp_path):
             node_config={"skills": patterns},
             tool_registry=ToolRegistry({"load_skill": "skills", "write_file": "filesystem_tools"}),
             tools=[*skill_tool.available_tools(), SimpleNamespace(name="write_file")],
-            _populate_tool_registry=lambda: None,
             get_node_name=lambda: "analyst",
             get_node_class_name=lambda: node_class,
         )

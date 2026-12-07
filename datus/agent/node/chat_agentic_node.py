@@ -12,9 +12,9 @@ skills, and permissions. This node is fully independent from GenSQLAgenticNode.
 
 import hashlib
 import json
-from typing import ClassVar, Dict, Literal, Optional, Sequence
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Sequence
 
-from agents import FunctionTool
+from agents import FunctionTool, Tool
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
@@ -454,10 +454,10 @@ class ChatAgenticNode(AgenticNode):
             return ""
         return super()._get_available_skills_context()
 
-    def _ensure_skill_tools_in_tools(self) -> None:
+    def _lazy_skill_tools(self) -> List[Tool]:
         if not self._family_enabled(self._selected_tool_families(), "skills"):
-            return
-        super()._ensure_skill_tools_in_tools()
+            return []
+        return super()._lazy_skill_tools()
 
     def _ensure_memory_tool_in_tools(self) -> None:
         if not self._family_enabled(self._selected_tool_families(), "memory_tools"):
@@ -632,10 +632,6 @@ class ChatAgenticNode(AgenticNode):
 
     # ── System Prompt ───────────────────────────────────────────────────
 
-    def _exposed_tool_names(self) -> set:
-        """Names of the tools currently exposed to the LLM (``self.tools``)."""
-        return {tool.name for tool in (self.tools or [])}
-
     @staticmethod
     def _tool_group_exposed(tool_instance, exposed_names: set) -> bool:
         """True if ``tool_instance`` exists and at least one of its tools is exposed.
@@ -662,7 +658,9 @@ class ChatAgenticNode(AgenticNode):
             for tool in task_tools:
                 tool.description = description
 
-    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
+    def _get_session_system_prompt(
+        self, prompt_version: Optional[str] = None, template_context: Optional[Dict[str, Any]] = None
+    ) -> str:
         context_tools = getattr(self, "context_search_tools", None)
         if context_tools is not None and self._family_enabled(self._selected_tool_families(), "context_search_tools"):
             candidates = self._available_context_search_tools()
@@ -691,8 +689,11 @@ class ChatAgenticNode(AgenticNode):
         # fingerprinting the tool surface that controls template rendering.
         self._ensure_lazy_tools_mounted()
         self._apply_init_tool_scope()
+        return super()._get_session_system_prompt(prompt_version, template_context)
+
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
         meta = super()._system_prompt_snapshot_meta(prompt_version)
-        meta["tool_names_sha256"] = hashlib.sha256(json.dumps(sorted(self._exposed_tool_names())).encode()).hexdigest()
+        meta["tool_names_sha256"] = hashlib.sha256(json.dumps(sorted(self._visible_tool_names())).encode()).hexdigest()
         return meta
 
     def _get_system_prompt(
@@ -708,7 +709,7 @@ class ChatAgenticNode(AgenticNode):
         # db_tools from ``self.tools`` when the subagent whitelist excludes
         # them). Keying the prompt flags off the instance would then advertise
         # tools the model cannot actually call, producing "Tool X not found".
-        exposed = self._exposed_tool_names()
+        exposed = self._visible_tool_names()
         context = prepare_template_context(
             node_config=self.node_config,
             has_db_tools=self._tool_group_exposed(self.db_func_tool, exposed),

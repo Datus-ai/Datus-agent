@@ -49,6 +49,9 @@ SQLite and DuckDB are built into Datus. Every other datasource is provided by an
 | [Hologres](datasources/hologres.md) | `hologres` | `datus-hologres` | database → schema → table |
 | [MaxCompute](datasources/maxcompute.md) | `maxcompute` | `datus-maxcompute` | project → optional schema → table |
 | [Oracle](datasources/oracle.md) | `oracle` | `datus-oracle` | schema → table |
+| [Databricks SQL](datasources/databricks.md) | `databricks` | `datus-databricks` | catalog → schema → table |
+| [Microsoft SQL Server](datasources/mssql.md) | `mssql` | `datus-mssql` | database → schema → table |
+| [MongoDB](datasources/mongodb.md) | `mongodb` | `datus-mongodb[sql]` | database → collection |
 | [SAP HANA](datasources/hana.md) | `hana` | `datus-hana` | schema → table; tenant is the connection target |
 
 Athena and HANA currently require the source-install commands on their pages. Install them before adding the datasource; automatic package installation cannot fetch an unpublished adapter. Aurora reuses the MySQL or PostgreSQL type and package.

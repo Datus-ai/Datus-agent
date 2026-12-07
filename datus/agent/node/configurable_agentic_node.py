@@ -289,14 +289,10 @@ class ConfigurableAgenticNode(AgenticNode):
         return []
 
     def _make_filesystem_tool(self, **kwargs: Any) -> ScopedAgentFilesystem:
-        allowlist = self._resolve_filesystem_allowlist()
-        return ScopedAgentFilesystem(
+        return super()._make_filesystem_tool(
+            tool_cls=ScopedAgentFilesystem,
             execution_scope=self.execution_scope,
-            root_path=self._resolve_workspace_root(),
-            current_node=self.get_node_name(),
             strict=True,
-            path_allowlist=allowlist,
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(allowlist),
             **kwargs,
         )
 
@@ -581,7 +577,8 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _make_semantic_filesystem(self, **kwargs: Any) -> Any:
         session = self._semantic_authoring_session
-        return ScopedSemanticFilesystem(
+        return super()._make_filesystem_tool(
+            tool_cls=ScopedSemanticFilesystem,
             reference_scope=(
                 self.execution_scope
                 if self._semantic_draft is not None and not self._semantic_draft.published
@@ -593,13 +590,10 @@ class ConfigurableAgenticNode(AgenticNode):
                 else self.execution_scope
             ),
             root_path=str(self._authoring_root()),
-            current_node=self.get_node_name(),
             strict=True,
-            session_data_dir=self._resolve_session_data_dir(),
             osi_target_state=session.osi_target_state,
             generation_evidence=session.generation_evidence,
-            path_allowlist=self._resolve_filesystem_allowlist(),
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(self._resolve_filesystem_allowlist()),
+            path_allowlist_provider=self._resolve_filesystem_allowlist,
             **kwargs,
         )
 
