@@ -40,6 +40,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "semantic_authoring"
     INCLUDE_OSI_CORE_SPEC = False

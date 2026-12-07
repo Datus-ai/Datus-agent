@@ -19,9 +19,11 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = True
 
+    DB_READ_ONLY: ClassVar[bool] = True
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = True
+
     NODE_NAME = "analytics_explorer"
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
-    _db_read_only = SUBAGENT_POLICIES[NODE_NAME].db_read_only
 
     def __init__(self, *args, node_name: Optional[str] = None, **kwargs):
         self._analytics_node_name = node_name or self.NODE_NAME
@@ -87,9 +89,11 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
 
 
 class AnalyticsBuilderAgenticNode(AnalyticsExplorerAgenticNode):
+    DB_READ_ONLY: ClassVar[bool] = True
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = False
+
     NODE_NAME = "analytics_builder"
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
-    _db_read_only = SUBAGENT_POLICIES[NODE_NAME].db_read_only
 
     def _selected_tool_families(self) -> set:
         return super()._selected_tool_families() | {"sub_agent_tools"}

@@ -1912,6 +1912,47 @@ _NO_DB_WHITELIST = (
 
 
 class TestToolsWhitelist:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls, kind", [(AskDashboardAgenticNode, "dashboard"), (AskReportAgenticNode, "report")])
+    @pytest.mark.parametrize(
+        "tools, readers",
+        [
+            ("filesystem_tools.*", {"read_file", "read_image", "glob", "grep"}),
+            ("filesystem_tools.write_file", set()),
+        ],
+        ids=["wildcard", "explicit-write"],
+    )
+    async def test_disk_filesystem_never_grants_writes(
+        self, real_agent_config, mock_llm_create, cls, kind, tools, readers
+    ):
+        slug = "readonly_artifact"
+        root = _seed_artifact(real_agent_config.project_root, kind, slug)
+        _register_ask_agent_with_tools(
+            real_agent_config, name=f"ask_{kind}", kind=kind, slug=slug, tools=f"db_tools.*, {tools}"
+        )
+        node = cls(node_id=f"ask_{kind}", description="Read artifact", node_type="chat", agent_config=real_agent_config)
+        try:
+            node._prepare_turn_tools()
+            names = _tool_names(node)
+            assert "execute_sql" in names
+            assert names & {"read_file", "read_image", "glob", "grep"} == readers
+            assert names.isdisjoint({"write_file", "edit_file", "delete_file", "export_query"})
+
+            path = root / "analysis" / "intent.md"
+            original = path.read_text()
+            filesystem = node.filesystem_func_tool
+            for result in (
+                filesystem.write_file("new.md", "new content"),
+                filesystem.edit_file("analysis/intent.md", original, "changed"),
+                filesystem.delete_file("analysis/intent.md"),
+            ):
+                assert result.success == 0
+                assert "read-only" in result.error.lower()
+            assert path.read_text() == original
+            assert not (root / "new.md").exists()
+        finally:
+            await node.aclose()
+
     @pytest.mark.parametrize("make_node", [_make_ask_report_with_tools, _make_ask_dashboard_with_tools])
     @pytest.mark.parametrize(
         "tools,expected",

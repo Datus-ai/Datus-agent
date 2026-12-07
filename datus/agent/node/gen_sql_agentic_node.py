@@ -162,9 +162,12 @@ class GenSQLAgenticNode(AgenticNode):
         """
         # Update database connection if task specifies a different database
         task_database = workflow.task.database_name
-        if task_database and self.db_func_tool and task_database != self.db_func_tool.connector.database_name:
+        db_tool = self.db_func_tool
+        if db_tool is None and self.reference_template_tools is not None:
+            db_tool = self.reference_template_tools.db_func_tool
+        if task_database and db_tool and task_database != db_tool.connector.database_name:
             logger.debug(
-                f"Updating database connection from '{self.db_func_tool.connector.database_name}' "
+                f"Updating database connection from '{db_tool.connector.database_name}' "
                 f"to '{task_database}' based on workflow task"
             )
             self._update_database_connection(task_database)
@@ -209,341 +212,144 @@ class GenSQLAgenticNode(AgenticNode):
 
         return {"success": True, "message": "GenSQL input prepared from workflow"}
 
-    def _update_database_connection(self, database_name: str):
-        """Rebuild the DB tool bound to ``database_name``.
-
-        ``default_database`` makes DBFuncTool clone the datasource config with the target
-        database, so the connector connects to it (works for PG/server DBs).
-
-        Args:
-            database_name: The physical database to bind to.
-        """
-        self.db_func_tool = DBFuncTool(
-            # Same anchor the filesystem tools use, so a path the model got
-            # from glob resolves identically in load_file_as_table.
-            filesystem_root=self._resolve_workspace_root(),
-            agent_config=self.agent_config,
-            default_database=database_name,
-            # The agentic_nodes KEY, never ``system_prompt`` — that names the
-            # prompt template, and the scope lookup silently returns unfiltered
-            # storage when the name misses (``rag_scope.build_scope_filter``).
-            sub_agent_name=self.get_node_name(),
-        )
+    def _update_database_connection(self, database_name: str) -> None:
+        """Bind the requested database before workflow setup updates self.input."""
+        if self.db_func_tool is None and self.reference_template_tools is None:
+            return
+        db_tool = self._make_db_tool(database_name)
+        if self.db_func_tool is not None:
+            self.db_func_tool = db_tool
+        if self.reference_template_tools is not None:
+            self.reference_template_tools.db_func_tool = db_tool
         self._rebuild_tools()
 
     def _input_database(self) -> Optional[str]:
         return getattr(self.input, "database", None) if self.input else None
 
-    def _rebuild_tools(self):
-        """Rebuild the tools list with current tool instances."""
-        self.tools = []
-        if self.db_func_tool:
-            self.tools.extend(self.db_func_tool.available_tools())
-        if self.context_search_tools:
-            self.tools.extend(self.context_search_tools.available_tools())
-        if self.semantic_tools:
-            self.tools.extend(self.semantic_tools.available_tools())
-        if self.reference_template_tools:
-            self.tools.extend(self.reference_template_tools.available_tools())
-        if self.date_parsing_tools:
-            self.tools.extend(self.date_parsing_tools.available_tools())
-        if self.filesystem_func_tool:
-            self.tools.extend(self.filesystem_func_tool.available_tools())
-        if self._platform_doc_tool:
-            self.tools.extend(self._platform_doc_tool.available_tools())
-        if self.ask_user_tool:
-            self.tools.extend(self.ask_user_tool.available_tools())
-        if self.sub_agent_task_tool:
-            self.tools.extend(self.sub_agent_task_tool.available_tools())
-        # Plan-mode tools (confirm_plan + todo_*) must survive every rebuild,
-        # otherwise a mid-session datasource switch (which routes through
-        # ``_update_database_connection`` → ``_rebuild_tools``) silently
-        # strips plan tooling for the rest of the session.
-        self._register_plan_mode_tools()
-        self._tool_transformers_applied = False
+    def _make_db_tool(self, database_name: Optional[str]) -> DBFuncTool:
+        return DBFuncTool(
+            filesystem_root=self._resolve_workspace_root(),
+            agent_config=self.agent_config,
+            default_database=database_name,
+            sub_agent_name=self.get_node_name(),
+        )
 
-    # Default tools when not configured in agent.yml
     DEFAULT_TOOLS = ", ".join(GEN_SQL_DEFAULT_TOOLS)
+    _TOOL_GROUPS = {
+        "db_tools": ("db_func_tool", "_setup_db_tools"),
+        "context_search_tools": ("context_search_tools", "_setup_context_search_tools"),
+        "semantic_tools": ("semantic_tools", "_setup_semantic_tools"),
+        "reference_template_tools": ("reference_template_tools", "_setup_reference_template_tools"),
+        "date_parsing_tools": ("date_parsing_tools", "_setup_date_parsing_tools"),
+        "plan_tools": ("plan_tool", "_setup_plan_tools"),
+        "filesystem_tools": ("filesystem_func_tool", "_setup_filesystem_tools"),
+        "platform_doc_tools": ("_platform_doc_tool", "_setup_platform_doc_tools"),
+    }
 
     def setup_tools(self):
-        """Setup tools based on configuration, falling back to DEFAULT_TOOLS."""
+        """Set up tools for the current configuration and input database."""
         if not self.agent_config:
             return
 
+        for attribute, _ in self._TOOL_GROUPS.values():
+            setattr(self, attribute, None)
         self.tools = []
-        self.db_func_tool = None
-        self.reference_template_tools = None
-        tools_str = self.node_config.get("tools")
-        if not tools_str:
-            tools_str = self.DEFAULT_TOOLS
-
-        tool_patterns = [p.strip() for p in tools_str.split(",") if p.strip()]
-        for pattern in tool_patterns:
-            self._setup_tool_pattern(pattern)
-
-        # Ensure filesystem tools are always available (required for memory and file operations)
-        if not self.filesystem_func_tool:
-            self._setup_filesystem_tools()
-
-        # Rebuild subagent task tool so repeated setup_tools() calls (e.g. via
-        # ChatCommands.update_chat_node_tools after a datasource switch) keep the
-        # "task" tool available for delegation.
         self._setup_sub_agent_task_tool()
-        if self.sub_agent_task_tool:
-            self.tools.extend(self.sub_agent_task_tool.available_tools())
-
         if self.execution_mode == "interactive":
             self._setup_ask_user_tool()
+        self._rebuild_tools(initialize=True)
 
-        # Plan-mode tools (confirm_plan + todo_*) for main agents; no-op for sub-agents.
+    def _rebuild_tools(self, *, initialize: bool = False) -> None:
+        """Apply the same tool patterns at setup and after a database switch."""
+        self.tools = []
+        tools_str = self.node_config.get("tools") or self.DEFAULT_TOOLS
+        patterns = [pattern.strip() for pattern in tools_str.split(",") if pattern.strip()]
+        if not any(pattern.partition(".")[0] == "filesystem_tools" for pattern in patterns):
+            patterns.append("filesystem_tools.*")
+
+        for pattern in patterns:
+            self._setup_tool_pattern(pattern, initialize=initialize)
+
+        if self.sub_agent_task_tool:
+            self._mount_missing_tools(self.sub_agent_task_tool.available_tools())
+        if self.ask_user_tool:
+            self._mount_missing_tools(self.ask_user_tool.available_tools())
         self._register_plan_mode_tools()
         self._tool_transformers_applied = False
 
-        logger.debug(f"Setup {len(self.tools)} tools: {[tool.name for tool in self.tools]}")
-
-    def _setup_platform_doc_tools(self):
-        """Setup tools based on configuration."""
-        try:
-            self._platform_doc_tool = PlatformDocSearchTool(self.agent_config)
-            self.tools.extend(self._platform_doc_tool.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup platform_doc_search tools: {e}")
-
     def _setup_db_tools(self):
-        """Setup database tools."""
-        try:
-            self.db_func_tool = DBFuncTool(
-                # Same anchor the filesystem tools use, so a path the model got
-                # from glob resolves identically in load_file_as_table.
-                filesystem_root=self._resolve_workspace_root(),
-                agent_config=self.agent_config,
-                default_database=self._input_database(),
-                sub_agent_name=self.get_node_name(),
-            )
-            self.tools.extend(self.db_func_tool.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup database tools: {e}")
+        # A template group listed first already built the connection for this
+        # input. Both groups should share it regardless of declaration order.
+        if self.reference_template_tools is not None:
+            self.db_func_tool = self.reference_template_tools.db_func_tool
+        else:
+            self.db_func_tool = self._make_db_tool(self._input_database())
 
     def _setup_context_search_tools(self):
-        """Setup context search tools."""
-        try:
-            self.context_search_tools = ContextSearchTools(self.agent_config, sub_agent_name=self.get_node_name())
-            self.tools.extend(self.context_search_tools.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup context search tools: {e}")
+        self.context_search_tools = ContextSearchTools(self.agent_config, sub_agent_name=self.get_node_name())
 
     def _setup_semantic_tools(self):
-        """Setup semantic tools for metric/dimension exploration."""
-        try:
-            self.semantic_tools = SemanticTools(
-                agent_config=self.agent_config,
-                sub_agent_name=self.get_node_name(),
-                runtime_db_context_provider=self._semantic_runtime_db_context,
-            )
-            self.tools.extend(self.semantic_tools.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup semantic tools: {e}")
+        self.semantic_tools = SemanticTools(
+            agent_config=self.agent_config,
+            sub_agent_name=self.get_node_name(),
+            runtime_db_context_provider=self._semantic_runtime_db_context,
+        )
 
     def _setup_reference_template_tools(self):
-        """Setup reference template tools.
-
-        If db_tools are not configured but reference_template_tools are requested,
-        create an internal-only db_func_tool for execute_reference_template
-        without exposing db_tools (execute_sql, list_tables, etc.) to the LLM.
-        """
-        try:
-            db_tool = self.db_func_tool
-            if not db_tool:
-                db_tool = DBFuncTool(
-                    # Same anchor the filesystem tools use, so a path the model got
-                    # from glob resolves identically in load_file_as_table.
-                    filesystem_root=self._resolve_workspace_root(),
-                    agent_config=self.agent_config,
-                    default_database=self._input_database(),
-                    sub_agent_name=self.get_node_name(),
-                )
-            self.reference_template_tools = ReferenceTemplateTools(
-                self.agent_config,
-                sub_agent_name=self.get_node_name(),
-                db_func_tool=db_tool,
-            )
-            self.tools.extend(self.reference_template_tools.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup reference template tools: {e}")
+        # Reference-only configurations use a DB tool internally without
+        # mounting the database tool group.
+        self.reference_template_tools = ReferenceTemplateTools(
+            self.agent_config,
+            sub_agent_name=self.get_node_name(),
+            db_func_tool=self.db_func_tool or self._make_db_tool(self._input_database()),
+        )
 
     def _setup_date_parsing_tools(self):
-        """Setup date parsing tools."""
-        try:
-            self.date_parsing_tools = DateParsingTools(self.agent_config, self.model)
-            self.tools.extend(self.date_parsing_tools.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup date parsing tools: {e}")
+        self.date_parsing_tools = DateParsingTools(self.agent_config, self.model)
 
     def _setup_plan_tools(self):
-        """Setup plan/todo tools so the agent can track multi-step work.
+        from datus.tools.func_tool.plan_tools import PlanTool
 
-        PlanTool exposes `todo_list`, `todo_read`, `todo_write`, and
-        `todo_update`, backed by the agent's conversation session. Unlike
-        plan_mode — which is a full interactive replan workflow — this just
-        makes the todo surface available as regular function tools, so a
-        long-horizon task (e.g. generating a complex marts table with 30+
-        output columns) can write a plan up front and check off items as it
-        goes, avoiding MaxTurnsExceeded and drift.
-        """
-        try:
-            from datus.tools.func_tool.plan_tools import PlanTool
-
-            session = self._get_or_create_session()
-            # Lazy resolver mirrors AgenticNode._get_plan_mode_tools — even
-            # though we've already called _get_or_create_session here, future
-            # session swaps (rewind / switch) should be picked up too.
-            self.plan_tool = PlanTool(session, session_id=lambda: self.session_id)
-            self.tools.extend(self.plan_tool.available_tools())
-        except Exception as e:
-            logger.error(f"Failed to setup plan tools: {e}")
+        session = self._get_or_create_session()
+        self.plan_tool = PlanTool(session, session_id=lambda: self.session_id)
 
     def _setup_filesystem_tools(self):
-        """Setup filesystem tools (all available tools)."""
+        self.filesystem_func_tool = self._make_filesystem_tool()
+
+    def _setup_platform_doc_tools(self):
+        self._platform_doc_tool = PlatformDocSearchTool(self.agent_config)
+
+    def _setup_tool_pattern(self, pattern: str, *, initialize: bool = True) -> None:
+        """Mount a whole group or a single configured method."""
+        group, _, method_name = pattern.partition(".")
+        if group not in self._TOOL_GROUPS:
+            logger.warning("Unknown tool pattern: %s", pattern)
+            return
+
+        attribute, setup = self._TOOL_GROUPS[group]
         try:
-            self.filesystem_func_tool = self._make_filesystem_tool()
-            self.tools.extend(self.filesystem_func_tool.available_tools())
-            logger.debug(f"Setup filesystem tools with root path: {self.filesystem_func_tool.root_path}")
-        except Exception as e:
-            logger.error(f"Failed to setup filesystem tools: {e}")
-
-    def _setup_tool_pattern(self, pattern: str):
-        """Setup tools based on pattern."""
-        try:
-            # Handle wildcard patterns (e.g., "db_tools.*")
-            if pattern.endswith(".*"):
-                base_type = pattern[:-2]  # Remove ".*"
-                if base_type == "db_tools":
-                    self._setup_db_tools()
-                elif base_type == "context_search_tools":
-                    self._setup_context_search_tools()
-                elif base_type == "semantic_tools":
-                    self._setup_semantic_tools()
-                elif base_type == "reference_template_tools":
-                    self._setup_reference_template_tools()
-                elif base_type == "date_parsing_tools":
-                    self._setup_date_parsing_tools()
-                elif base_type == "plan_tools":
-                    self._setup_plan_tools()
-                elif base_type == "filesystem_tools":
-                    self._setup_filesystem_tools()
-                elif base_type == "platform_doc_tools":
-                    self._setup_platform_doc_tools()
-                else:
-                    logger.warning(f"Unknown tool type: {base_type}")
-
-            # Handle exact type patterns (e.g., "db_tools")
-            elif pattern == "db_tools":
-                self._setup_db_tools()
-            elif pattern == "context_search_tools":
-                self._setup_context_search_tools()
-            elif pattern == "semantic_tools":
-                self._setup_semantic_tools()
-            elif pattern == "reference_template_tools":
-                self._setup_reference_template_tools()
-            elif pattern == "date_parsing_tools":
-                self._setup_date_parsing_tools()
-            elif pattern == "plan_tools":
-                self._setup_plan_tools()
-            elif pattern == "filesystem_tools":
-                self._setup_filesystem_tools()
-            elif pattern == "platform_doc_tools":
-                self._setup_platform_doc_tools()
-
-            # Handle specific method patterns (e.g., "db_tools.list_tables")
-            elif "." in pattern:
-                tool_type, method_name = pattern.split(".", 1)
-                self._setup_specific_tool_method(tool_type, method_name)
-
-            else:
-                logger.warning(f"Unknown tool pattern: {pattern}")
-
-        except Exception as e:
-            logger.error(f"Failed to setup tool pattern '{pattern}': {e}")
-
-    def _setup_specific_tool_method(self, tool_type: str, method_name: str):
-        """Setup a specific tool method."""
-        try:
-            if tool_type == "context_search_tools":
-                if not self.context_search_tools:
-                    # Keyword, and the agentic_nodes KEY — the positional form
-                    # is how this one escaped the sweep, and ``system_prompt``
-                    # names a template, not a scope. It was also a bare
-                    # subscript: a node_config without the key raised KeyError.
-                    self.context_search_tools = ContextSearchTools(
-                        self.agent_config, sub_agent_name=self.get_node_name()
-                    )
-                tool_instance = self.context_search_tools
-            elif tool_type == "semantic_tools":
-                if not self.semantic_tools:
-                    self.semantic_tools = SemanticTools(
-                        agent_config=self.agent_config,
-                        sub_agent_name=self.get_node_name(),
-                        runtime_db_context_provider=self._semantic_runtime_db_context,
-                    )
-                tool_instance = self.semantic_tools
-            elif tool_type == "db_tools":
-                if not self.db_func_tool:
-                    self.db_func_tool = DBFuncTool(
-                        # Same anchor the filesystem tools use, so a path the model got
-                        # from glob resolves identically in load_file_as_table.
-                        filesystem_root=self._resolve_workspace_root(),
-                        agent_config=self.agent_config,
-                        default_database=self._input_database(),
-                        sub_agent_name=self.get_node_name(),
-                    )
-                tool_instance = self.db_func_tool
-            elif tool_type == "date_parsing_tools":
-                if not self.date_parsing_tools:
-                    self.date_parsing_tools = DateParsingTools(self.agent_config, self.model)
-                tool_instance = self.date_parsing_tools
-            elif tool_type == "filesystem_tools":
-                if not self.filesystem_func_tool:
-                    self.filesystem_func_tool = self._make_filesystem_tool()
-                tool_instance = self.filesystem_func_tool
-            elif tool_type == "platform_doc_tools":
-                if not self._platform_doc_tool:
-                    self._platform_doc_tool = PlatformDocSearchTool(self.agent_config)
-                tool_instance = self._platform_doc_tool
-            elif tool_type == "reference_template_tools":
-                if not self.reference_template_tools:
-                    db_tool = self.db_func_tool
-                    if not db_tool:
-                        db_tool = DBFuncTool(
-                            # Same anchor the filesystem tools use, so a path the model got
-                            # from glob resolves identically in load_file_as_table.
-                            filesystem_root=self._resolve_workspace_root(),
-                            agent_config=self.agent_config,
-                            default_database=self._input_database(),
-                            sub_agent_name=self.get_node_name(),
-                        )
-                    self.reference_template_tools = ReferenceTemplateTools(
-                        self.agent_config,
-                        sub_agent_name=self.get_node_name(),
-                        db_func_tool=db_tool,
-                    )
-                tool_instance = self.reference_template_tools
-            else:
-                logger.warning(f"Unknown tool type: {tool_type}")
+            tool_instance = getattr(self, attribute)
+            if tool_instance is None and initialize:
+                getattr(self, setup)()
+                tool_instance = getattr(self, attribute)
+            if tool_instance is None:
                 return
 
-            if hasattr(tool_instance, method_name):
-                method = getattr(tool_instance, method_name)
-                from datus.tools.func_tool import trans_to_function_tool
-
-                if isinstance(tool_instance, DBFuncTool):
-                    self.tools.append(tool_instance.to_function_tool(method))
-                else:
-                    self.tools.append(trans_to_function_tool(method))
-                logger.debug(f"Added specific tool method: {tool_type}.{method_name}")
+            if method_name in ("", "*"):
+                self._mount_missing_tools(tool_instance.available_tools())
             else:
-                logger.warning(f"Method '{method_name}' not found in {tool_type}")
-        except Exception as e:
-            logger.error(f"Failed to setup {tool_type}.{method_name}: {e}")
+                self._setup_specific_tool_method(group, method_name)
+        except Exception as exc:
+            logger.error("Failed to setup tool pattern '%s': %s", pattern, exc)
+
+    def _setup_specific_tool_method(self, tool_type: str, method_name: str) -> None:
+        from datus.tools.func_tool import trans_to_function_tool
+
+        attribute, _ = self._TOOL_GROUPS[tool_type]
+        tool_instance = getattr(self, attribute)
+        method = getattr(tool_instance, method_name)
+        convert = tool_instance.to_function_tool if isinstance(tool_instance, DBFuncTool) else trans_to_function_tool
+        self._mount_missing_tools([convert(method)])
 
     def _get_available_tool_names(self) -> list[str]:
         """Return native tool names plus discoverable MCP tool names."""

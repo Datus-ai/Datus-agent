@@ -150,6 +150,7 @@ class FilesystemFuncTool(BaseTool):
         current_node: Optional[str] = None,
         datus_home: Optional[str] = None,
         strict: bool = False,
+        read_only: bool = False,
         session_data_dir: Optional[str] = None,
         path_allowlist: Optional[PathAllowlist] = None,
         path_allowlist_provider: Optional[Callable[[], Optional[PathAllowlist]]] = None,
@@ -160,6 +161,7 @@ class FilesystemFuncTool(BaseTool):
     ):
         """
         Args:
+            read_only: Expose only file readers and reject direct mutation calls.
             strict: When ``True``, ``EXTERNAL`` paths (anything outside the
                 project root and its whitelist) are rejected at the tool layer
                 with the same "not found" semantics as ``HIDDEN``. This is the
@@ -184,6 +186,7 @@ class FilesystemFuncTool(BaseTool):
             report_search_paths: Include resolved search paths and archive hints in tool feedback.
         """
         super().__init__(**kwargs)
+        self.read_only = read_only
         self.root_path = root_path or os.getcwd()
         self.config = FilesystemConfig(root_path=self.root_path)
         self._current_node = current_node
@@ -256,20 +259,11 @@ class FilesystemFuncTool(BaseTool):
         """Get all available filesystem tools"""
         from datus.tools.func_tool import trans_to_function_tool
 
-        bound_tools = []
-        methods_to_convert = [
-            self.read_file,
-            self.read_image,
-            self.write_file,
-            self.edit_file,
-            self.delete_file,
-            self.glob,
-            self.grep,
-        ]
-
-        for bound_method in methods_to_convert:
-            bound_tools.append(trans_to_function_tool(bound_method))
-        return bound_tools
+        methods_to_convert = [self.read_file, self.read_image]
+        if not self.read_only:
+            methods_to_convert.extend([self.write_file, self.edit_file, self.delete_file])
+        methods_to_convert.extend([self.glob, self.grep])
+        return [trans_to_function_tool(method) for method in methods_to_convert]
 
     @staticmethod
     def all_tools_name() -> List[str]:
@@ -519,6 +513,8 @@ class FilesystemFuncTool(BaseTool):
         """
         del file_type
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             resolved = self._classify(path)
             if resolved.zone == PathZone.HIDDEN:
                 return self._not_found(resolved)
@@ -567,6 +563,8 @@ class FilesystemFuncTool(BaseTool):
                   - 'result' (Optional[str]): Success message on success.
         """
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             resolved = self._classify(path)
             if resolved.zone == PathZone.HIDDEN:
                 return self._not_found(resolved)
@@ -624,6 +622,8 @@ class FilesystemFuncTool(BaseTool):
                   - 'result' (Optional[str]): Success message on success.
         """
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             if not old_string:
                 return FuncToolResult(success=0, error="old_string must not be empty")
 

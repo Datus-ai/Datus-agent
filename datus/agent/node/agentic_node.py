@@ -102,6 +102,8 @@ class AgenticNode(Node):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = False
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
     DEFAULT_SUBAGENTS = "explore"
 
@@ -1677,6 +1679,30 @@ class AgenticNode(Node):
         self._filter_permission_denied_tools()
         self._ensure_tool_transformers()
         self._apply_init_tool_scope()
+        if type(self).DB_READ_ONLY or type(self).FILESYSTEM_READ_ONLY:
+            self._filter_read_only_tools()
+
+    def _filter_read_only_tools(self) -> None:
+        """Enforce the node's write boundaries after all tool mounting."""
+        from agents import FunctionTool
+
+        from datus.tools.registry.contracts import tool_definition
+
+        kept = []
+        for tool in self.tools:
+            if isinstance(tool, FunctionTool):
+                definition = tool_definition(tool)
+                if definition.tool_id == "db_tools.export_query":
+                    if type(self).FILESYSTEM_READ_ONLY:
+                        continue
+                elif definition.category == "db_tools" and type(self).DB_READ_ONLY:
+                    if definition.access == "write" or definition.name == "load_file_as_table":
+                        continue
+                elif definition.category == "filesystem_tools" and type(self).FILESYSTEM_READ_ONLY:
+                    if definition.access == "write":
+                        continue
+            kept.append(tool)
+        self.tools[:] = kept
 
     def _runtime_context_current_date(self) -> str:
         """Current-date reference rendered into the shared runtime-context block.
@@ -3041,7 +3067,7 @@ class AgenticNode(Node):
             logger.error(f"Failed to setup MCP server '{server_name}' from config: {e}")
             return None
 
-    def _setup_permission_manager(self) -> None:
+    def _setup_permission_manager(self, *, require_config: bool = False) -> None:
         """
         Initialize unified permission manager for tools, MCP, and skills.
 
@@ -3056,13 +3082,15 @@ class AgenticNode(Node):
         anything else — no broker prompts, no auto-approval, no drift when the
         user happens to be on ``normal`` or ``auto``.
         """
-        if not self.agent_config or not hasattr(self.agent_config, "permissions_config"):
+        if not self.agent_config:
             return
 
         try:
             from datus.tools.permission.permission_manager import PermissionManager
+            from datus.tools.permission.profiles import get_profile
 
             is_workflow = getattr(self, "execution_mode", None) == "workflow"
+            permissions_config = getattr(self.agent_config, "permissions_config", None)
             # Print mode opts out of the forced-``dangerous`` posture by
             # setting ``agent_config.workflow_permission_profile`` (the
             # configured or ``--permission-mode`` profile), so ``datus -p``
@@ -3072,19 +3100,17 @@ class AgenticNode(Node):
             # against mocked agent_configs in tests.
             workflow_profile = getattr(self.agent_config, "workflow_permission_profile", None)
             if is_workflow and isinstance(workflow_profile, str) and workflow_profile:
-                permissions_config = self.agent_config.permissions_config
                 active_profile = workflow_profile
             elif is_workflow:
-                from datus.tools.permission.profiles import get_profile
-
                 permissions_config = get_profile("dangerous")
                 active_profile = "dangerous"
             else:
-                permissions_config = self.agent_config.permissions_config
                 active_profile = getattr(self.agent_config, "active_profile_name", None) or "normal"
 
             if not permissions_config:
-                return
+                if not require_config:
+                    return
+                permissions_config = get_profile(active_profile)
 
             # Get node-specific permission overrides from node_config
             node_permissions = self.node_config.get("permissions", {})
@@ -4646,6 +4672,7 @@ class AgenticNode(Node):
         if path_allowlist is None:
             path_allowlist = self._configured_filesystem_allowlist()
         kwargs.setdefault("report_search_paths", getattr(self.agent_config, "_client_source", None) != "vscode")
+        kwargs.setdefault("read_only", type(self).FILESYSTEM_READ_ONLY)
         kwargs.setdefault("path_allowlist_provider", lambda: self._with_loaded_skill_roots(path_allowlist))
         return (tool_cls or FilesystemFuncTool)(
             root_path=root_path,

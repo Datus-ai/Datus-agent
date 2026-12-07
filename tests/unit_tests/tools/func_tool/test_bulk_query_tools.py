@@ -638,11 +638,19 @@ def test_diagnostic_directory_swapped_after_resolution_stays_scoped(environment,
     assert not list(outside.iterdir())
 
 
-def test_read_only_agent_can_export_but_cannot_transfer(environment):
-    tool, _, _, _ = environment
+def test_read_only_agent_can_export_but_cannot_transfer(routed_environment):
+    tool, _ = routed_environment
+    assert {"export_query", "import_database_file", "load_file_as_table"} <= {
+        registered.name for registered in tool.available_tools()
+    }
+
     tool.read_only = True
+
+    names = {registered.name for registered in tool.available_tools()}
+    assert {"execute_sql", "export_query"} <= names
+    assert names.isdisjoint({"import_database_file", "load_file_as_table"})
     assert tool.export_query("SELECT 1 AS id").success == 1
-    assert tool.transfer_query_result("SELECT 1 AS id", "source", "orders", "target").success == 0
+    assert tool.transfer_query_result("SELECT 1 AS id", "warehouse", "orders", "other").success == 0
 
 
 @pytest.mark.parametrize("streaming", [False, True])

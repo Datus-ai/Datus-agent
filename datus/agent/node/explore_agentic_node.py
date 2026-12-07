@@ -22,18 +22,11 @@ from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.schemas.explore_agentic_node_models import ExploreNodeInput, ExploreNodeResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool import ContextSearchTools, DBFuncTool, FilesystemFuncTool
-from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
-# Read-only filesystem methods exposed to the explore agent
-READONLY_FILESYSTEM_METHODS = [
-    "read_file",
-    "glob",
-    "grep",
-]
 DB_PROMPT_TOOLS = frozenset(
     {"list_databases", "list_schemas", "list_tables", "search_table", "describe_table", "execute_sql"}
 )
@@ -53,6 +46,8 @@ class ExploreAgenticNode(AgenticNode):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = True
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     # Canonical class identifier. ``get_node_class_name()`` returns this even
     # when a custom alias (e.g. ``my_explorer: { node_class: explore }``) is
@@ -157,7 +152,7 @@ class ExploreAgenticNode(AgenticNode):
                 # ``execute_sql`` is write-capable, so reject non-read SQL at the
                 # tool layer (the permission gate alone would defer writes to the
                 # normal ASK/ALLOW flow rather than hard-deny them).
-                read_only=True,
+                read_only=type(self).DB_READ_ONLY,
             )
             if scoped_tables:
                 # A per-run scoped table allowlist indicates a tightly
@@ -209,10 +204,7 @@ class ExploreAgenticNode(AgenticNode):
         """Setup only read-only filesystem tools (no write/edit/create/move)."""
         try:
             self.filesystem_func_tool = self._make_filesystem_tool()
-            for method_name in READONLY_FILESYSTEM_METHODS:
-                if hasattr(self.filesystem_func_tool, method_name):
-                    method = getattr(self.filesystem_func_tool, method_name)
-                    self.tools.append(trans_to_function_tool(method))
+            self.tools.extend(self.filesystem_func_tool.available_tools())
             logger.debug(f"Setup readonly filesystem tools with root path: {self.filesystem_func_tool.root_path}")
         except Exception as e:
             logger.warning(f"Failed to setup filesystem tools, continuing without: {e}")

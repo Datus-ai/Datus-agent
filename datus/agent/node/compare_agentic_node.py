@@ -33,6 +33,8 @@ class CompareAgenticNode(AgenticNode):
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = False
 
+    DB_READ_ONLY: ClassVar[bool] = True
+
     result_class = CompareResult
 
     def __init__(
@@ -109,6 +111,7 @@ class CompareAgenticNode(AgenticNode):
                 filesystem_root=self._resolve_workspace_root(),
                 agent_config=self.agent_config,
                 sub_agent_name=self.get_node_name(),
+                read_only=type(self).DB_READ_ONLY,
             )
 
             self.tools = self.db_func_tool.available_tools()

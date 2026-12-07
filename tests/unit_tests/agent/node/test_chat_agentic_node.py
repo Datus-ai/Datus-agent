@@ -2601,40 +2601,24 @@ class TestChatAgenticNodeRebuildTools:
 
 
 class TestChatAgenticNodePermissionOverrides:
-    """Verify _get_node_permission_overrides extracts config correctly."""
-
-    def test_returns_empty_dict_when_no_permissions_config(self, real_agent_config, mock_llm_create):
-        """Returns empty dict when chat config has no 'permissions' key."""
+    def test_missing_permissions_config_keeps_skill_checks(self, real_agent_config, mock_llm_create):
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
+        from datus.tools.permission.profiles import get_profile
 
+        del real_agent_config.permissions_config
+        real_agent_config.active_profile_name = "normal"
         node = ChatAgenticNode(
-            node_id="test_perm_empty",
-            description="Test empty permissions",
+            node_id="test_perm_default",
+            description="Test default permissions",
             node_type=NodeType.TYPE_CHAT,
             agent_config=real_agent_config,
         )
 
-        result = node._get_node_permission_overrides()
-        assert result == {}
-
-    def test_returns_empty_dict_when_no_agent_config(self, real_agent_config, mock_llm_create):
-        """Returns empty dict when agent_config is None."""
-        from datus.agent.node.chat_agentic_node import ChatAgenticNode
-
-        node = ChatAgenticNode(
-            node_id="test_perm_no_config",
-            description="Test no config permissions",
-            node_type=NodeType.TYPE_CHAT,
-            agent_config=real_agent_config,
-        )
-
-        original = node.agent_config
-        node.agent_config = None
-
-        result = node._get_node_permission_overrides()
-        assert result == {}
-
-        node.agent_config = original
+        manager = node.permission_manager
+        assert manager.active_profile == "normal"
+        assert manager.global_config == get_profile("normal")
+        assert node.skill_manager.permission_manager is manager
+        assert node.permission_manager.node_overrides == {}
 
 
 class TestChatSystemPromptCurrentDate:
