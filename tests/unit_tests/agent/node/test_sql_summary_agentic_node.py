@@ -699,6 +699,7 @@ class TestSqlSummaryNonInteractiveBridge:
         # for all execution_mode values), so _compose_hooks may return a
         # CompositeHooks bundle. Validate the permission gate directly on the
         # node — that's what keeps /bootstrap parallel pools from deadlocking.
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
         assert isinstance(hooks, AgentHooksBase)
         assert isinstance(node.permission_hooks, PermissionHooks)

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Literal, Optional
 
 from datus.tools.registry.contracts import tool_contract
 
@@ -42,6 +42,12 @@ logger = get_logger(__name__)
 
 class AskMetricsAgenticNode(AgenticNode):
     """Fast metric QA node backed by existing semantic metrics."""
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME = "ask_metrics"
     result_class = AskMetricsNodeResult

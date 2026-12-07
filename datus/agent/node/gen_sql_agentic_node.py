@@ -11,7 +11,7 @@ and flexible configuration through agent.yml.
 """
 
 import json
-from typing import Any, Dict, Literal, Optional, Union
+from typing import Any, ClassVar, Dict, Literal, Optional, Union
 
 import sqlglot
 from datus_db_core import BaseSqlConnector
@@ -52,6 +52,12 @@ class GenSQLAgenticNode(AgenticNode):
     - Configurable tool sets and MCP server integration
     - Session-based conversation management
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = True
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
 
     result_class = GenSQLNodeResult
 
@@ -254,6 +260,7 @@ class GenSQLAgenticNode(AgenticNode):
         # ``_update_database_connection`` → ``_rebuild_tools``) silently
         # strips plan tooling for the rest of the session.
         self._register_plan_mode_tools()
+        self._tool_transformers_applied = False
 
     # Default tools when not configured in agent.yml
     DEFAULT_TOOLS = ", ".join(GEN_SQL_DEFAULT_TOOLS)
@@ -290,6 +297,7 @@ class GenSQLAgenticNode(AgenticNode):
 
         # Plan-mode tools (confirm_plan + todo_*) for main agents; no-op for sub-agents.
         self._register_plan_mode_tools()
+        self._tool_transformers_applied = False
 
         logger.debug(f"Setup {len(self.tools)} tools: {[tool.name for tool in self.tools]}")
 
@@ -617,6 +625,7 @@ class GenSQLAgenticNode(AgenticNode):
             workspace_root=self._resolve_workspace_root(),
         )
         context["has_task_tool"] = bool(self.sub_agent_task_tool)
+        context["native_tools"] = sorted(self._visible_tool_names())
         available_tool_names = self._get_available_tool_names()
         context["available_tool_names"] = available_tool_names
         context["has_describe_table_tool"] = "describe_table" in available_tool_names

@@ -2377,6 +2377,8 @@ execution:
       paths:
         - datus/agent/node/feedback_agentic_node.py
       targets:
+        - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
+        - tests/unit_tests/agent/node/test_agentic_node_tool_lifecycle.py
         - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
         - tests/unit_tests/agent/node/test_feedback_agentic_node.py
         - tests/unit_tests/agent/node/test_node.py

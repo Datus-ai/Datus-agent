@@ -1930,6 +1930,7 @@ class TestToolsWhitelist:
 
         node = make_node(real_agent_config, tools)
         context = node.context_search_tools
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert "search_metrics" not in _tool_names(node)
 
@@ -1943,10 +1944,11 @@ class TestToolsWhitelist:
                 }
             ]
         )
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert node.context_search_tools is context
         assert context.has_metrics is True
-        assert _tool_names(node) == expected
+        assert _tool_names(node) == expected | {"ask_user"}
 
     """An ask_* agent's LLM tool surface is determined SOLELY by ``tools``.
 
@@ -2297,25 +2299,24 @@ class TestChatDecoupling:
         node._get_system_prompt()
         assert "load_skill" in _tool_names(node)
 
-    def test_web_tools_not_reinjected_after_prompt_build(self, real_agent_config):
-        """web_search/web_fetch stay out across a prompt build when ``web_tool``
-        isn't whitelisted — the same lazy-injection / snapshot-replay leak as
-        bash and skills, on the unified web tool group."""
+    def test_web_tools_stay_unmounted_without_whitelist(self, real_agent_config):
+        """Turn preparation honors the web tool group whitelist."""
         node = _make_ask_report_with_tools(
             real_agent_config, "date_parsing_tools.*,filesystem_tools.*", name="ask_noweb", slug="noweb"
         )
-        node._get_system_prompt()  # runs the lazy web-tool re-injection path
+        node._prepare_turn_tools()
+        node._get_system_prompt()
         leaked = {"web_search", "web_fetch"} & _tool_names(node)
-        assert not leaked, f"web tools leaked via prompt-build lazy injection: {sorted(leaked)}"
+        assert not leaked, f"web tools outside the whitelist: {sorted(leaked)}"
         assert node._web_tool is None
         assert node._builtin_web_tools == {"web_search": False, "web_fetch": False}
 
     def test_web_tools_present_when_whitelisted(self, real_agent_config):
-        """Symmetric to bash/skills: ``web_tool.*`` lets the web group mount
-        through the prompt build (the base injector resolves the backends)."""
+        """Turn preparation resolves the backends for an allowed web group."""
         node = _make_ask_report_with_tools(
             real_agent_config, "web_tool.*,filesystem_tools.*", name="ask_web", slug="withweb"
         )
+        node._prepare_turn_tools()
         node._get_system_prompt()
         from datus.tools.func_tool.web_tool import WebTool
 
@@ -2405,6 +2406,7 @@ async def test_empty_artifact_readers_keep_only_the_session_channel(real_agent_c
     for _ in range(2):
         node._rebuild_tools()
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert [tool.name for tool in captured_tools] == ["ask_user"]

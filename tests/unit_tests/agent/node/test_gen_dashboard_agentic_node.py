@@ -457,6 +457,7 @@ class TestGenDashboardPermissionWiring:
             from datus.tools.permission.permission_hooks import CompositeHooks, PermissionHooks
 
             node = GenDashboardAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+            node._prepare_turn_tools()
             hooks = node._compose_hooks()
             # Workflow mode wires permission + compact + token_usage hooks, so the
             # result must be a CompositeHooks bundle, and the permission gate must
@@ -498,6 +499,7 @@ class TestGenDashboardPermissionWiring:
             from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
 
             node = GenDashboardAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+            node._prepare_turn_tools()
             prompt = node._finalize_system_prompt("base prompt")
             assert "<denied_tools>" not in prompt
             assert "bi_tools.delete_chart" not in prompt
@@ -1027,6 +1029,7 @@ class TestGenDashboardSkillContext:
 
             assert node.node_config["skills"] == "superset-dashboard"
 
+            node._prepare_turn_tools()
             prompt = node._finalize_system_prompt("base prompt")
             tool_names = [tool.name for tool in node.tools]
 
@@ -1065,6 +1068,7 @@ class TestGenDashboardSkillContext:
 
             assert node.node_config["skills"] == "grafana-dashboard"
 
+            node._prepare_turn_tools()
             prompt = node._finalize_system_prompt("base prompt")
             assert 'skill name="grafana-dashboard"' in prompt
             # Validator hidden from the main agent.

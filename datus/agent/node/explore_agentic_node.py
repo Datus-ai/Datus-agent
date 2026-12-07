@@ -12,7 +12,7 @@ budget for fast, focused exploration.
 """
 
 import json
-from typing import Dict, Literal, Optional
+from typing import ClassVar, Dict, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -20,6 +20,7 @@ from datus.agent.workflow import Workflow
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.schemas.explore_agentic_node_models import ExploreNodeInput, ExploreNodeResult
+from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool import ContextSearchTools, DBFuncTool, FilesystemFuncTool
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.date_parsing_tools import DateParsingTools
@@ -46,6 +47,12 @@ class ExploreAgenticNode(AgenticNode):
     to support downstream SQL generation. Exposes only read-only tools
     and uses a configurable max_turns budget for exploration.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     # Canonical class identifier. ``get_node_class_name()`` returns this even
     # when a custom alias (e.g. ``my_explorer: { node_class: explore }``) is
@@ -119,6 +126,7 @@ class ExploreAgenticNode(AgenticNode):
         self._setup_context_search_tools()
         self._setup_readonly_filesystem_tools()
         self._setup_date_parsing_tools()
+        self._tool_transformers_applied = False
 
         logger.debug(f"Setup {len(self.tools)} explore tools: {[tool.name for tool in self.tools]}")
 
@@ -129,6 +137,7 @@ class ExploreAgenticNode(AgenticNode):
 
     def _setup_db_tools(self):
         """Setup database tools (all are read-only)."""
+        previous = self.db_func_tool
         self.tools = [tool for tool in self.tools if tool.name not in self._db_tool_names]
         self._db_tool_names.clear()
         self.db_func_tool = None
@@ -166,6 +175,9 @@ class ExploreAgenticNode(AgenticNode):
             self._db_tool_context = requested_context
         except Exception as e:
             logger.warning(f"Failed to setup database tools, continuing without: {e}")
+        finally:
+            if previous is not None and previous is not self.db_func_tool:
+                DATABASE_CLEANUP.submit(previous.close)
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         if self.agent_config and self._db_tool_context_for_input() != self._db_tool_context:

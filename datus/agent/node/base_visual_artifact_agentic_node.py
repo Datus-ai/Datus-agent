@@ -74,6 +74,12 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
     differ between report and dashboard mode.
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
     # ── Artifact-specific class variables (subclass MUST override) ─────────
 
     #: ``"report"`` | ``"dashboard"`` — used for error messages and the

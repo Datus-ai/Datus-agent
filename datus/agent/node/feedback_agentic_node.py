@@ -11,7 +11,7 @@ and archive reusable knowledge, SQL patterns, metrics, and skills
 via existing sub-agents.
 """
 
-from typing import Literal, Optional
+from typing import ClassVar, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -33,6 +33,12 @@ class FeedbackAgenticNode(AgenticNode):
     conversation history. It delegates archival to gen_* sub-agents via
     the task() tool and updates MEMORY.md via filesystem tools.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     # Default subagents feedback delegates archival to. Users can override via
     # agent.yml (agentic_nodes.feedback.subagents = "...") — the base-class
