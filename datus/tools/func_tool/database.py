@@ -1958,12 +1958,14 @@ class DBFuncTool(BulkQueryTools):
                     for row in metadata_rows
                     if row.get("table_name")
                     and self._table_matches_scope(
-                        self._build_table_coordinate(
-                            raw_name=self._qualified_table_name(row),
-                            catalog=catalog,
-                            database=rag_database,
-                            schema=schema_name,
-                            connector=connector,
+                        TableCoordinate(
+                            catalog=self._normalize_identifier_part(row["catalog_name"])
+                            or self._default_field_value("catalog", catalog, connector),
+                            database=self._normalize_identifier_part(row["database_name"])
+                            or self._default_field_value("database", rag_database, connector),
+                            schema=self._normalize_identifier_part(row["schema_name"])
+                            or self._default_field_value("schema", schema_name, connector),
+                            table=self._normalize_identifier_part(row["table_name"]),
                         ),
                         connector,
                     )

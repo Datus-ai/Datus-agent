@@ -1375,6 +1375,30 @@ class TestDBFuncToolIntegration:
             {"table_name": "db1.public.orders", "sample_rows": [{"id": 1, "total": 10}]}
         ]
 
+    def test_search_table_scope_preserves_literal_dots_in_table_names(self, mock_connector):
+        mock_connector.dialect = "sqlite"
+        mock_connector.database_name = "sales"
+        mock_connector.schema_name = ""
+        tool = DBFuncTool(mock_connector, additional_scoped_tables=["sales.*"])
+        tool.has_schema = True
+        tool.schema_rag = Mock()
+        permitted = {"database_name": "sales", "table_name": "orders.2024", "identifier": "sales.orders.2024"}
+        excluded = {"database_name": "archive", "table_name": "sales.orders", "identifier": "archive.sales.orders"}
+        tool.schema_rag.search_similar.return_value = (
+            FakeRecordBatch([permitted, excluded]),
+            FakeRecordBatch(
+                [
+                    {"identifier": permitted["identifier"], "sample_rows": [{"id": 1}]},
+                    {"identifier": excluded["identifier"], "sample_rows": [{"id": 2}]},
+                ]
+            ),
+        )
+
+        result = tool.search_table("orders")
+
+        assert result.success == 1
+        assert result.result["metadata"] == [{"table_name": "sales.orders.2024", "sample_rows": [{"id": 1}]}]
+
     def test_search_table_enriches_semantic_model(self, db_func_tool):
         """When semantic models exist, metadata rows should include enriched context."""
         db_func_tool.has_schema = True
