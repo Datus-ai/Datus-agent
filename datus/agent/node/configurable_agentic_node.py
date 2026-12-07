@@ -20,7 +20,7 @@ from uuid import uuid4
 from agents import FunctionTool
 from agents.tool_context import ToolContext
 
-from datus.agent.agent_registry import resolve_configurable_agent
+from datus.agent.agent_registry import ResolvedAgentDefinition, resolve_configurable_agent
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
 from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers
@@ -154,9 +154,11 @@ class ConfigurableAgenticNode(AgenticNode):
         scope: str | None = None,
         is_subagent: bool = False,
         session_id: str | None = None,
+        *,
+        definition: ResolvedAgentDefinition | None = None,
     ) -> None:
         self.configured_node_name = node_name or node_id
-        self.definition = resolve_configurable_agent(self.configured_node_name, agent_config)
+        self.definition = definition or resolve_configurable_agent(self.configured_node_name, agent_config)
         if self.definition is None:
             raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Configurable agent definition was not found.")
         if tools:
@@ -218,7 +220,7 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _parse_node_config(self, agent_config: AgentConfig | None, node_name: str) -> dict[str, Any]:
         config = super()._parse_node_config(agent_config, node_name)
-        config.update(system_prompt="configurable", tools="", mcp="", skills=",".join(self.spec.skills))
+        config.update(system_prompt=self.get_node_class_name(), tools="", mcp="", skills=",".join(self.spec.skills))
         config["workspace_root"] = str(self.execution_scope.root)
         return config
 
@@ -255,7 +257,7 @@ class ConfigurableAgenticNode(AgenticNode):
         return None
 
     def _system_prompt_template_name(self) -> str:
-        return "configurable_system"
+        return f"{self.get_node_class_name()}_system"
 
     def _get_required_skills(self) -> list[str]:
         return ["dosi-semantic-authoring"] if self._uses_semantic_authoring else []
@@ -291,7 +293,6 @@ class ConfigurableAgenticNode(AgenticNode):
     def _make_filesystem_tool(self, **kwargs: Any) -> ScopedAgentFilesystem:
         return super()._make_filesystem_tool(
             tool_cls=ScopedAgentFilesystem,
-            frozen_model_files=self.definition.decision_context is not None,
             execution_scope=self.execution_scope,
             strict=True,
             **kwargs,
@@ -338,6 +339,11 @@ class ConfigurableAgenticNode(AgenticNode):
         if not path.is_relative_to(root):
             raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Plugin instruction file escaped its package.")
         return path.read_text(encoding="utf-8")
+
+    async def _prepare_runtime_turn(self) -> RuntimePreparation:
+        prepare = getattr(self._runtime, "prepare_turn", None)
+        prepared = await _await_result(prepare(deepcopy(self._turn_context))) if prepare else None
+        return RuntimePreparation.model_validate(prepared or {})
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         if self._runtime_closed:
@@ -386,9 +392,7 @@ class ConfigurableAgenticNode(AgenticNode):
             "input": ctx.user_input.model_dump(mode="json"),
             "scoped_context": self._host.scoped_context,
         }
-        prepare = getattr(self._runtime, "prepare_turn", None)
-        prepared = await _await_result(prepare(deepcopy(self._turn_context))) if prepare else None
-        self._prepared = RuntimePreparation.model_validate(prepared or {})
+        self._prepared = await self._prepare_runtime_turn()
         # Reject non-serializable context before opening a model request.
         json.dumps(self._prepared.context)
         previous_scope = self.execution_scope.effective
@@ -830,12 +834,7 @@ class ConfigurableAgenticNode(AgenticNode):
         return {
             "instructions": "\n\n".join(filter(None, [self.spec.instructions, self._publisher_instructions()])),
             "runtime_instructions": self._prepared.instructions,
-            "runtime_context": json.dumps(
-                self.definition.decision_context
-                if self.definition.decision_context is not None
-                else self._prepared.context,
-                ensure_ascii=False,
-            ),
+            "runtime_context": json.dumps(self._prepared.context, ensure_ascii=False),
             "scoped_context": json.dumps(self._host.scoped_context, ensure_ascii=False),
             "output_format": self.spec.output.format,
             "output_instructions": self.spec.output.instructions,

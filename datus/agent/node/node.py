@@ -92,6 +92,20 @@ class Node(ABC):
                 is_subagent=is_subagent,
                 session_id=session_id,
             )
+        if node_type == NodeType.TYPE_DECISION_ANALYSIS:
+            from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
+
+            return DecisionAnalysisAgenticNode(
+                node_id,
+                description,
+                agent_config=agent_config,
+                input_data=input_data,
+                tools=tools,
+                node_name=node_name,
+                execution_mode=execution_mode,
+                is_subagent=is_subagent,
+                session_id=session_id,
+            )
         if node_type == NodeType.TYPE_CONFIGURABLE:
             from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 

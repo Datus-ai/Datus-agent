@@ -52,6 +52,7 @@ logger = get_logger(__name__)
 
 # Mapping from subagent type string to NodeType constants
 NODE_CLASS_MAP = {
+    "decision_analysis": NodeType.TYPE_DECISION_ANALYSIS,
     "gen_sql": NodeType.TYPE_GEN_SQL,
     "chat": NodeType.TYPE_CHAT,
     "ask_metrics": NodeType.TYPE_ASK_METRICS,

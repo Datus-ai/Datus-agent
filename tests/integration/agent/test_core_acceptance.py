@@ -63,6 +63,7 @@ async def test_chat_stream_reaches_model_and_completes(product):
 async def test_decision_task_reopens_frozen_model_with_selected_connection(product):
     from copy import deepcopy
 
+    from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
 
     config, server = product
@@ -86,9 +87,12 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
     snapshot.parent.mkdir(parents=True)
     content = b"version: 0.1.1\nsemantic_model:\n  - name: order_count\n"
     snapshot.write_bytes(content)
-    for _ in range(2):
+    session_id = None
+    for mode in ("interactive", "workflow"):
         server.enqueue(tool_call("read_file", {"path": relative}), answer("The metric is order_count."))
-        node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+        node = create_interactive_node("decision_analysis", config, execution_mode=mode, session_id=session_id)
+        assert isinstance(node, DecisionAnalysisAgenticNode)
+        session_id = node.session_id
         try:
             node.input = create_node_input("Identify the metric in orders.yml.", node)
             async for _action in node.execute_stream():
@@ -96,7 +100,9 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
             assert node.result.success is True, node.result.error
             request = server.requests[-1]
             assert request["model"] == "decision-alternate"
-            assert "selected_orders" in request["messages"][0]["content"]
+            prompt = request["messages"][0]["content"]
+            assert "You are the Decision Analysis Subagent" in prompt
+            assert "Review branch operations" in prompt and "selected_orders" in prompt
             assert any("order_count" in str(m["content"]) for m in request["messages"] if m["role"] == "tool")
             assert snapshot.read_bytes() == content
         finally:

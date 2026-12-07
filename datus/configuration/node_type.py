@@ -49,6 +49,7 @@ class NodeType:
     TYPE_ANALYTICS_EXPLORER = "analytics_explorer"
     TYPE_ANALYTICS_BUILDER = "analytics_builder"
     TYPE_CHAT = "chat"  # For conversational AI interactions
+    TYPE_DECISION_ANALYSIS = "decision_analysis"
     TYPE_CONFIGURABLE = "configurable"
     TYPE_GEN_SQL = "gen_sql"  # For SQL generation with conversational AI
     TYPE_SEMANTIC = "semantic"  # For semantic model generation
@@ -75,6 +76,7 @@ class NodeType:
         TYPE_ANALYTICS_BUILDER,
         TYPE_CHAT,
         TYPE_CONFIGURABLE,
+        TYPE_DECISION_ANALYSIS,
         TYPE_GEN_SQL,
         TYPE_SEMANTIC,
         TYPE_SQL_SUMMARY,
@@ -105,6 +107,7 @@ class NodeType:
         TYPE_ANALYTICS_EXPLORER: "Read-only analytics with shared context",
         TYPE_ANALYTICS_BUILDER: "Analytics and file-based deliverables",
         TYPE_CHAT: "Conversational AI interactions with tool calling",
+        TYPE_DECISION_ANALYSIS: "Analyze a business decision using the task's selected semantic assets",
         TYPE_CONFIGURABLE: "Configured behavior with explicit tools, skills, MCP and resources",
         TYPE_GEN_SQL: "SQL generation with conversational AI and tool calling",
         TYPE_SEMANTIC: "Semantic model generation with conversational AI",
@@ -152,7 +155,7 @@ class NodeType:
             input_data_cls = CompareInput
         elif node_type in {NodeType.TYPE_CHAT, NodeType.TYPE_ANALYTICS_EXPLORER, NodeType.TYPE_ANALYTICS_BUILDER}:
             input_data_cls = ChatNodeInput
-        elif node_type == NodeType.TYPE_CONFIGURABLE:
+        elif node_type in {NodeType.TYPE_CONFIGURABLE, NodeType.TYPE_DECISION_ANALYSIS}:
             input_data_cls = ConfigurableNodeInput
         elif node_type == NodeType.TYPE_GEN_SQL:
             input_data_cls = GenSQLNodeInput
