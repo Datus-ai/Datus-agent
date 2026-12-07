@@ -6,14 +6,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from datus.storage.metric.store import normalize_metric_name
+from datus.storage.semantic_model.artifact_file import atomic_write_bytes, semantic_artifact_lock
 from datus.tools.func_tool.base import FuncToolResult, tool_schema
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_contract
@@ -33,9 +31,8 @@ class _SnapshotSemanticTools(SemanticTools):
 class DecisionMetricTools:
     permission_category = "semantic_tools"
 
-    def __init__(self, scope: ConfigurableScope):
+    def __init__(self, scope: ConfigurableScope, asset: dict):
         self.scope = scope
-        asset = scope.config.sub_agent_config(scope.name)["decision_context"]["semantic_asset"]
         self.models = {model["uid"]: model for model in asset["models"]}
         self.metrics = {metric["uid"]: metric for metric in asset["metrics"]}
 
@@ -50,8 +47,7 @@ class DecisionMetricTools:
         start = max(0, offset)
         return FuncToolResult(result={"metrics": rows[start : start + max(1, limit)], "total": len(rows)})
 
-    @contextmanager
-    def _selected_model(self, uids: list[str]) -> Iterator[tuple[SemanticTools, list[str]]]:
+    def _selected_model(self, uids: list[str]) -> tuple[SemanticTools, list[str]]:
         if not uids or any(uid not in self.metrics for uid in uids):
             raise ValueError("Choose metric UIDs from list_metrics.")
         selected = [self.metrics[uid] for uid in uids]
@@ -69,25 +65,29 @@ class DecisionMetricTools:
         content = path.read_bytes()
         if sha256(content).hexdigest() != model["contentHash"]:
             raise ValueError("The selected model no longer matches the frozen snapshot.")
-        # The native engine can migrate an older document on open. Give it a
-        # private working copy even for definition reads and compile-only calls.
-        with TemporaryDirectory(prefix="decision-model-", dir=Path(self.scope.config.home).expanduser()) as directory:
-            copy = Path(directory) / path.name
-            copy.write_bytes(content)
-            tools = _SnapshotSemanticTools(
-                self.scope.config,
-                runtime_db_context_provider=lambda: {"datasource": source},
-                semantic_model_path_provider=lambda: str(copy),
-                metric_subject_paths={normalize_metric_name(m["name"]): m["path"].split("/")[:-1] for m in selected},
-                initialize_runtime=False,
-            )
-            yield tools, [metric["name"] for metric in selected]
+        # Dosi may migrate the copy. Publish it once per frozen digest and reuse
+        # the path so subsequent calls share the engine for these coordinates.
+        copy = Path(self.scope.config.home).expanduser() / "decision-models" / model["contentHash"] / "model.yml"
+        if not copy.is_file():
+            with semantic_artifact_lock(copy, load_before_lock=False):
+                if not copy.is_file():
+                    atomic_write_bytes(copy, content, mode=0o600)
+        runtime = self.scope.config.runtime_db_context()
+        context = runtime if runtime.get("datasource") == source else {"datasource": source}
+        tools = _SnapshotSemanticTools(
+            self.scope.config,
+            runtime_db_context_provider=lambda: context,
+            semantic_model_path_provider=lambda: str(copy),
+            metric_subject_paths={normalize_metric_name(m["name"]): m["path"].split("/")[:-1] for m in selected},
+            initialize_runtime=False,
+        )
+        return tools, [metric["name"] for metric in selected]
 
     @tool_contract(access="read", direct_call=True)
     def get_metric(self, metric_uid: str) -> FuncToolResult:
         """Describe a selected metric by UID, including its expression, dimensions and time grain."""
-        with self._selected_model([metric_uid]) as (tools, names):
-            return tools.get_metric(names[0])
+        tools, names = self._selected_model([metric_uid])
+        return tools.get_metric(names[0])
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="read", direct_call=True)
@@ -108,17 +108,17 @@ class DecisionMetricTools:
         """Query selected metric UIDs from one model on its bound datasource. The end date is exclusive.
         Use get_metric for dimension names, grain and parameter bindings. Set dry_run to return the compiled SQL.
         """
-        with self._selected_model(metric_uids) as (tools, names):
-            return tools.query_metrics(
-                metrics=names,
-                dimensions=dimensions,
-                time_start=time_start,
-                time_end=time_end,
-                time_granularity=time_granularity,
-                where=where,
-                context_filter=context_filter,
-                order_by=order_by,
-                limit=limit,
-                params=params,
-                dry_run=dry_run,
-            )
+        tools, names = self._selected_model(metric_uids)
+        return tools.query_metrics(
+            metrics=names,
+            dimensions=dimensions,
+            time_start=time_start,
+            time_end=time_end,
+            time_granularity=time_granularity,
+            where=where,
+            context_filter=context_filter,
+            order_by=order_by,
+            limit=limit,
+            params=params,
+            dry_run=dry_run,
+        )

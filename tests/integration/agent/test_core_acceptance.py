@@ -34,7 +34,7 @@ def product(tmp_path, monkeypatch):
     reset_path_manager()
 
 
-async def run_chat(config, message, *, node=None):
+async def run_chat(config, message, *, node=None, max_turns=12):
     node = node or ChatAgenticNode(
         node_id="core",
         description="Core product acceptance",
@@ -42,7 +42,7 @@ async def run_chat(config, message, *, node=None):
         agent_config=config,
         execution_mode="workflow",
     )
-    node.input = ChatNodeInput(user_message=message, max_turns=12)
+    node.input = ChatNodeInput(user_message=message, max_turns=max_turns)
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
     assert node.result.success, node.result.error
     assert actions[-1].status == ActionStatus.SUCCESS
@@ -65,6 +65,7 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
     from copy import deepcopy
 
     from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
+    from datus.agent.node.node import Node
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
 
     config, server = product
@@ -87,7 +88,7 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
     snapshot.parent.mkdir(parents=True)
     content = b"version: 0.1.1\nsemantic_model:\n  - name: order_count\n"
     snapshot.write_bytes(content)
-    session_id = None
+    saved_node = None
     config.agentic_nodes["decision_analysis"]["decision_context"]["semantic_asset"] = {
         "metrics": [
             {"uid": "selected_orders", "name": "order_count", "nodeUid": "orders", "path": "orders/order_count"}
@@ -101,10 +102,13 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
         ("workflow", "en", set()),
     ):
         config.language = language
-        server.enqueue(tool_call("read_file", {"path": relative}), answer("The metric is order_count."))
-        node = create_interactive_node("decision_analysis", config, execution_mode=mode, session_id=session_id)
+        server.enqueue(tool_call("read_file", {"path": relative}), answer("We agreed on fourteen days."))
+        node = (
+            Node.from_dict(saved_node, config)
+            if saved_node
+            else create_interactive_node("decision_analysis", config, execution_mode=mode)
+        )
         assert isinstance(node, DecisionAnalysisAgenticNode)
-        session_id = node.session_id
         try:
             node.input = create_node_input("Identify the metric in orders.yml.", node)
             async for _action in node.execute_stream():
@@ -122,8 +126,13 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
             assert "Review branch operations" in prompt and "selected_orders" in prompt
             assert any("order_count" in str(m["content"]) for m in request["messages"] if m["role"] == "tool")
             assert snapshot.read_bytes() == content
+            saved_node = node.to_dict()
         finally:
             await node.aclose()
+
+    resumed_messages = server.requests[-2]["messages"]
+    assert any(m["role"] == "assistant" and m.get("content") == "We agreed on fourteen days." for m in resumed_messages)
+    assert any(m["role"] == "tool" and "order_count" in str(m["content"]) for m in resumed_messages)
 
 
 @pytest.mark.asyncio
@@ -454,6 +463,9 @@ async def test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inp
     from copy import deepcopy
 
     from datus.agent.node.node_factory import create_interactive_node
+    from datus.configuration.scoped_context_overrides import effective_subagent
+    from datus.schemas.agent_models import SubAgentConfig
+    from datus.tools.semantic_tools.dosi.engine import _SHARED_HANDLES
 
     config, server = product
     root = Path(config.project_root)
@@ -488,7 +500,12 @@ metrics:
         metrics.append(dict(uid=source + "-revenue", name="revenue", nodeUid=folder, path="Finance/Revenue"))
     config.agentic_nodes["decision_analysis"] = {
         "node_class": "decision_analysis",
-        "decision_context": {"semantic_asset": {"models": models, "metrics": metrics}},
+        "decision_context": {
+            "semantic_asset": {
+                "models": models,
+                "metrics": [*metrics, dict(uid="east-peak", name="peak", nodeUid="other-store", path="Finance/Peak")],
+            }
+        },
     }
     config.workflow_permission_profile = "auto"
     calls = [
@@ -496,7 +513,8 @@ metrics:
         ("get_metric", {"metric_uid": "east-revenue"}, "definition"),
         ("query_metrics", {"metric_uids": ["east-revenue"]}, "east_value"),
         ("query_metrics", {"metric_uids": ["sales-revenue"]}, "sales_value"),
-        ("query_metrics", {"metric_uids": ["peak"]}, "unselected"),
+        ("get_metric", {"metric_uid": "east-peak"}, "hidden_definition"),
+        ("query_metrics", {"metric_uids": ["east-peak"]}, "unselected"),
         ("query_metrics", {"metric_uids": ["east-revenue", "sales-revenue"]}, "mixed"),
         ("execute_sql", {"sql": "SELECT SUM(amount) FROM orders", "datasource": "east"}, "sql_value"),
         ("execute_sql", {"sql": "DELETE FROM orders", "datasource": "east"}, "blocked_write"),
@@ -505,9 +523,11 @@ metrics:
         ("write_file", {"path": relative, "content": "replaced"}, "blocked_snapshot"),
     ]
     server.enqueue(*(tool_call(name, args, call_id) for name, args, call_id in calls), answer("Reviewed."))
-    node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+    caller = SubAgentConfig.model_validate({"scoped_context": {"metrics": "Finance.Revenue"}})
+    with effective_subagent("decision_analysis", caller):
+        node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
     try:
-        await run_chat(config, "Explore the selected metrics.", node=node)
+        await run_chat(config, "Explore the selected metrics.", node=node, max_turns=len(calls) + 1)
         results = {
             m["tool_call_id"]: (
                 json.loads(m["content"]) if m["content"].startswith('{"') else ast.literal_eval(m["content"])
@@ -521,7 +541,13 @@ metrics:
         assert "orders.amount" in str(results["definition"]["result"]), results["definition"]
         for case, total in (("east_value", 72), ("sales_value", 350), ("sql_value", 72)):
             assert results[case]["success"] and str(total) in str(results[case]["result"]), results[case]
-        for case in ("unselected", "mixed", "blocked_write", "blocked_snapshot"):
+        assert "east-peak" not in server.requests[-1]["messages"][0]["content"]
+        # Both the definition read and the query on east share a live model path.
+        handles = [json.loads(key) for key in _SHARED_HANDLES if config.home in key]
+        assert {h["datasource"] for h in handles} == {"sales", "east"}
+        assert len({h["semantic_model_path"] for h in handles}) == 1
+        assert all(Path(h["semantic_model_path"]).is_file() for h in handles)
+        for case in ("hidden_definition", "unselected", "mixed", "blocked_write", "blocked_snapshot"):
             assert results[case]["success"] == 0, results[case]
         assert (root / "analysis/notes.md").read_text() == "reviewed"
         assert (root / relative).read_bytes() == model_bytes

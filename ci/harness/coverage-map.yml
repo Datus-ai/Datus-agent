@@ -755,6 +755,7 @@ flow_groups:
           pr_acceptance:
             status: partial
             nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
               - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
               - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
               - tests/integration/agent/test_core_acceptance.py::test_multiturn_retains_question_and_tool_results
@@ -1447,6 +1448,8 @@ execution:
         - tests/integration/tools/db_tools/test_data_file_loader_excel.py
     - id: semantic
       paths:
+        - datus/tools/func_tool/decision_metric_tools.py
+        - datus/agent/node/decision_analysis_agentic_node.py
         - datus/agent/semantic_authoring_session.py
         - datus/agent/semantic_authoring_draft.py
         - datus/api/__init__.py
@@ -1476,6 +1479,8 @@ execution:
         - datus/utils/metric_artifact_models.py
         - datus/utils/query_result_text.py
       targets:
+        - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
+        - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
         - tests/integration/tools/test_dosi_attribution.py
         - tests/integration/tools/test_dosi_catalog_alignment.py
         - tests/integration/tools/test_dosi_metric_requirements.py

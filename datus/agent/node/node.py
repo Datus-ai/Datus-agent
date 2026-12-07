@@ -512,6 +512,7 @@ class Node(ABC):
         """
         return {
             "id": self.id,
+            **({"session_id": self.session_id} if getattr(self, "session_id", None) else {}),
             "description": self.description,
             "type": self.type,
             "input": (
@@ -579,6 +580,7 @@ class Node(ABC):
         # Create node instance
         node = cls.new_instance(
             node_id=node_dict["id"],
+            session_id=node_dict.get("session_id"),
             description=node_dict["description"],
             node_type=node_dict["type"],
             input_data=input_data,
