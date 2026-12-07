@@ -266,8 +266,18 @@
       "companion_of": null,
       "direct_call": true
     },
+    "decision_tools.execute_decision": {
+      "access": "execute",
+      "companion_of": null,
+      "direct_call": false
+    },
     "decision_tools.generate_decision": {
       "access": "write",
+      "companion_of": null,
+      "direct_call": false
+    },
+    "decision_tools.prepare_decision_run": {
+      "access": "session",
       "companion_of": null,
       "direct_call": false
     },
