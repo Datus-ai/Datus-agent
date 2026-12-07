@@ -234,3 +234,35 @@ def test_artifact_ask_respects_web_and_bash_whitelist(real_agent_config, mock_ll
     assert "bash" not in names
     assert ("web_fetch" in names) == (not hosted)
     assert node._builtin_web_tools == {"web_search": hosted, "web_fetch": hosted}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "restored-plan"])
+async def test_init_scope_keeps_plan_mode_inactive_without_confirmation(
+    real_agent_config, mock_llm_create, tmp_path, resume
+):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.cli.init_context import InitContext
+
+    node = create_interactive_node(None, real_agent_config)
+    plan_path = None
+    if resume:
+        node._get_or_create_session()
+        plan_path = node.activate_plan_mode()
+        session_id = node.session_id
+        await node.aclose()
+        node = create_interactive_node(None, real_agent_config, session_id=session_id)
+    init = InitContext(tmp_path, {}, "Inspect metadata")
+    try:
+        assert node.is_in_plan_mode() is resume
+        assert "confirm_plan" in {tool.name for tool in node.tools}
+        with init.activate(node):
+            node._prepare_turn_tools()
+            assert "confirm_plan" not in {tool.name for tool in node.tools}
+            prompt = node._build_enhanced_message(ChatNodeInput(user_message="Inspect metadata", plan_mode=True))
+            assert node.plan_mode_active is False
+            assert node.plan_file_path == plan_path
+            assert "Plan File Info" not in prompt
+    finally:
+        init.close()
+        await node.aclose()

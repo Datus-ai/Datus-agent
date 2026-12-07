@@ -359,7 +359,7 @@ class ConfigurableAgenticNode(AgenticNode):
             and collect_plugin_agents(self.agent_config, plugin.spec.name).get(plugin.spec.name) != plugin
         ):
             raise ValueError(f"Plugin agent {plugin.spec.name!r} is no longer enabled with this definition")
-        self._sync_plan_mode_state(ctx.user_input)
+        self._sync_plan_mode_state(ctx.user_input, tools_prepared=False)
         self.execution_scope.host_read_roots = ()
         if self.skill_manager is not None:
             self.skill_manager.loaded_skill_roots.clear()
@@ -451,7 +451,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.tools.append(tool)
         plugin = self.definition.plugin
         self.tools.extend(bind_plugin_tools(plugin.tool_definitions if plugin else [], self._prepared.tool_bindings))
-        if self.is_in_plan_mode():
+        if ctx.user_input.plan_mode:
             self._register_plan_mode_tools()
         names = [tool.name for tool in self.tools]
         if len(names) != len(set(names)):
@@ -482,6 +482,7 @@ class ConfigurableAgenticNode(AgenticNode):
             apply_proxy_tools(self, self.proxy_tool_patterns, channel=getattr(self, "_proxy_tool_channel", None))
         self._apply_semantic_plan_review()
         self._ensure_tool_transformers()
+        self._sync_plan_mode_state(ctx.user_input)
 
     def _apply_semantic_plan_review(self) -> None:
         from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review

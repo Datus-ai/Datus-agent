@@ -727,6 +727,10 @@ class AgenticNode(Node):
 
         ``_plan_just_confirmed`` is intentionally NOT restored — it is a
         turn-local one-shot flag and should always start False on resume.
+
+        Construction restores the saved state for the resume UI before tools
+        are assembled. Turn sync checks that the current scope can still
+        confirm the plan before sending it to the model.
         """
         if not type(self).ALLOW_PLAN_MODE or self._is_subagent:
             return
@@ -838,18 +842,15 @@ class AgenticNode(Node):
             return
         self._mount_missing_tools(self._get_plan_mode_tools())
 
-    def _sync_plan_mode_state(self, user_input: Any) -> None:
-        """Reconcile ``self.plan_mode_active`` with the input's ``plan_mode`` flag.
-
-        - ``user_input.plan_mode == True`` → idempotently activate (reuse the
-          existing plan file across turns).
-        - Flag absent / False but currently active → deactivate (user toggled
-          plan mode off mid-session).
-        - Sub-agent invocations never carry the flag, so this is a no-op.
-        """
+    def _sync_plan_mode_state(self, user_input: Any, *, tools_prepared: bool = True) -> None:
+        """Apply the requested mode once the turn can confirm a plan."""
         if not type(self).ALLOW_PLAN_MODE or getattr(self, "_is_subagent", False):
             return
-        if getattr(user_input, "plan_mode", False):
+        plan_requested = getattr(user_input, "plan_mode", False)
+        if plan_requested and not tools_prepared:
+            # A staged node has yet to register and scope its plan tools.
+            return
+        if plan_requested and "confirm_plan" in self._visible_tool_names():
             self.activate_plan_mode()
         elif self.is_in_plan_mode():
             self.deactivate_plan_mode()
@@ -3974,10 +3975,9 @@ class AgenticNode(Node):
                 template_context=template_context,
             )
 
-            # Compose the user prompt, optionally with a per-run override of
-            # ``user_input.user_message`` set during ``_before_stream`` (used
-            # by Compare to inject node-specific text without mutating the
-            # caller's input object).
+            # Compose the user prompt with a per-run override, if supplied.
+            # Compare uses this to render its SQL evidence while preserving
+            # the caller's input for subsequent turns.
             if ctx.user_message_override is not None:
                 original = self.input.user_message
                 self.input.user_message = ctx.user_message_override
