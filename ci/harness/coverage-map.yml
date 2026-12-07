@@ -1630,6 +1630,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/
@@ -1646,6 +1647,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_main.py
         - tests/unit_tests/tools/
@@ -1923,6 +1925,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/test_tool_result_store.py
@@ -2277,6 +2280,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
         - tests/unit_tests/tools/
@@ -2518,6 +2522,7 @@ execution:
         - tests/unit_tests/cli/test_repl.py
         - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/

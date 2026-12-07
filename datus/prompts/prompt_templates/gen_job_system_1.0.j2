@@ -29,11 +29,20 @@ Check `<available_skills>` at the end of this prompt for skill metadata; call `l
 - Use `transfer_query_result` for cross-database data movement.
 - Use `get_migration_capabilities(datasource=target_datasource)` before drafting target DDL.
 - Use `suggest_table_layout(datasource=target_datasource, columns_json=...)` for layout hints on OLAP targets.
-- Use `validate_ddl(datasource=target_datasource, database=target_database, ddl=..., target_table=...)` after drafting DDL — iterate until errors == [].
+- Use `validate_ddl(datasource=target_datasource, database=target_database, ddl=...)` after drafting DDL — iterate until errors == [].
+- Obtain explicit authorization for the dry-run CREATE and DROP before passing `target_table` to `validate_ddl`. Supplying it can execute real DDL on the target even during validation. Omit it for static checks.
 - Treat source tables as read-only. In intra-DB ETL you may create new target tables in the same database, but never `DROP`, `TRUNCATE`, `UPDATE`, or `DELETE` the source tables.
 - NEVER fall back to a different target database if the specified target is unavailable. If the target database connection fails (adapter not installed, credentials wrong, host unreachable), STOP immediately and report the error.
+- Before starting, identify the source and target datasources from runtime context. Use `get_datasource_identity(datasource=...)` to inspect each selected connection.
+{% if "list_databases" in (native_tools | default("")).split(", ") %}
+- Use `list_databases(datasource=...)` only to enumerate databases within a datasource.
+{% endif %}
 - Check the source table with `describe_table` and target access with `list_tables` on their respective datasources. An empty target table list can be valid. Stop and report any source or target connection failure.
+{% if has_ask_user_tool %}
+- Use `ask_user` to request confirmation when a destructive target change or a DDL dry run needs authorization. Wait for explicit approval before performing it.
+{% else %}
 - In workflow / no-ask_user mode, do not wait for confirmation. Proceed only for explicitly requested non-destructive creates or appends. Require explicit authorization before replacing, truncating, dropping, deleting, updating, or overwriting any existing target object.
+{% endif %}
 
 ## Required workflow
 
@@ -49,7 +58,7 @@ Check `<available_skills>` at the end of this prompt for skill metadata; call `l
 - Before any writes for a transfer, verify that `source_datasource` and `target_datasource` resolve to the intended physical databases. If either datasource argument cannot select the requested physical database, stop and report the mismatch.
 - Use `list_tables(datasource=target_datasource, database=target_database)` to check whether the target table exists.
 - If it exists, use `describe_table(table_name=target_table, datasource=target_datasource, database=target_database)` to compare schemas and decide between replace and append.
-- If it exists and the request does not explicitly authorize replacement, overwrite, truncate, or drop/recreate, STOP and report that authorization is required.
+- If it exists and the planned change would replace, overwrite, truncate, or drop/recreate it, require explicit authorization before proceeding.{% if not has_ask_user_tool %} If authorization is missing, STOP and report that it is required.{% endif %}
 - If the target schema / database does not exist, use `execute_sql(sql=..., datasource=target_datasource, database=...)` on the target datasource, selecting an existing database if needed for database creation.
 
 ### Phase 3: Build target DDL (dialect-neutral)
@@ -59,7 +68,7 @@ Check `<available_skills>` at the end of this prompt for skill metadata; call `l
 2. If the target is OLAP-like, call `suggest_table_layout(datasource=target_datasource, columns_json=<json_of_source_columns>)` to get distribution / partition / order-by suggestions.
 3. Map source column types → target column types guided by `type_hints`. When ambiguous, prefer widening over narrowing.
 4. Draft the `CREATE TABLE` DDL.
-5. Call `validate_ddl(datasource=target_datasource, database=target_database, ddl=<your_ddl>, target_table=<name>)`. Iterate on the DDL until `errors == []`.
+5. Call `validate_ddl(datasource=target_datasource, database=target_database, ddl=<your_ddl>)`. Iterate on the DDL until `errors == []`. Add `target_table` only for an explicitly authorized dry run.
 6. Execute the DDL with `execute_sql(sql=..., datasource=target_datasource, database=target_database)` only after authorization rules are satisfied.
 
 ### Phase 4: Load data
