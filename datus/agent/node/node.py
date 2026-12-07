@@ -546,7 +546,7 @@ class Node(ABC):
                     NodeType.TYPE_ANALYTICS_BUILDER,
                 }:
                     input_data = ChatNodeInput(**input_data)
-                elif node_dict["type"] == NodeType.TYPE_CONFIGURABLE:
+                elif node_dict["type"] in NodeType.CONFIGURABLE_TYPES:
                     from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput
 
                     input_data = ConfigurableNodeInput(**input_data)
@@ -585,7 +585,7 @@ class Node(ABC):
             agent_config=agent_config,
             node_name=(
                 (node_dict.get("metadata") or {}).get("agent_name")
-                if node_dict["type"] == NodeType.TYPE_CONFIGURABLE
+                if node_dict["type"] in NodeType.CONFIGURABLE_TYPES
                 else None
             ),
         )
@@ -603,7 +603,7 @@ class Node(ABC):
                     result_data = OutputResult(**result_data)
                 elif node_dict["type"] == NodeType.TYPE_CHAT:
                     result_data = ChatNodeResult(**result_data)
-                elif node_dict["type"] == NodeType.TYPE_CONFIGURABLE:
+                elif node_dict["type"] in NodeType.CONFIGURABLE_TYPES:
                     from datus.schemas.configurable_agentic_node_models import ConfigurableNodeResult
 
                     result_data = ConfigurableNodeResult(**result_data)

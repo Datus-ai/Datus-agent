@@ -66,6 +66,8 @@ class NodeType:
     TYPE_SCHEDULER = "scheduler"  # For job scheduler management and monitoring
     TYPE_FEEDBACK = "feedback"  # For conversation feedback analysis and knowledge archival
 
+    CONFIGURABLE_TYPES = frozenset({TYPE_CONFIGURABLE, TYPE_DECISION_ANALYSIS})
+
     ACTION_TYPES = [
         TYPE_SCHEMA_LINKING,
         TYPE_EXECUTE_SQL,
@@ -155,7 +157,7 @@ class NodeType:
             input_data_cls = CompareInput
         elif node_type in {NodeType.TYPE_CHAT, NodeType.TYPE_ANALYTICS_EXPLORER, NodeType.TYPE_ANALYTICS_BUILDER}:
             input_data_cls = ChatNodeInput
-        elif node_type in {NodeType.TYPE_CONFIGURABLE, NodeType.TYPE_DECISION_ANALYSIS}:
+        elif node_type in NodeType.CONFIGURABLE_TYPES:
             input_data_cls = ConfigurableNodeInput
         elif node_type == NodeType.TYPE_GEN_SQL:
             input_data_cls = GenSQLNodeInput

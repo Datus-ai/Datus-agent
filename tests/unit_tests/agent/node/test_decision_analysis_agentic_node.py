@@ -51,5 +51,12 @@ async def test_decision_task_reads_only_its_snapshot(real_agent_config, mock_llm
             assert (
                 (root / "subject" / "semantic_models" / source / "daily.yml").read_text().startswith("version: 0.1.1")
             )
+        restored = Node.from_dict(node.to_dict(), config)
+        try:
+            assert isinstance(restored, DecisionAnalysisAgenticNode)
+            assert restored.input.user_message == node.input.user_message
+            assert restored.result.response == node.result.response
+        finally:
+            await restored.aclose()
     finally:
         await node.aclose()

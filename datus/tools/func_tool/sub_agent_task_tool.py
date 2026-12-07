@@ -460,7 +460,7 @@ class SubAgentTaskTool:
         (see ``AgenticNode._setup_permission_manager``), and copying an
         interactive parent's profile down would narrow that.
         """
-        if getattr(node, "execution_mode", None) == "workflow" and node.type != NodeType.TYPE_CONFIGURABLE:
+        if getattr(node, "execution_mode", None) == "workflow" and node.type not in NodeType.CONFIGURABLE_TYPES:
             return
 
         parent_manager = getattr(self._parent_node, "permission_manager", None)
@@ -1011,7 +1011,7 @@ class SubAgentTaskTool:
                 # Release in-memory handles WITHOUT deleting the .db file — the parent
                 # LLM may resume this session_id on a later turn.
                 try:
-                    if node.type == NodeType.TYPE_CONFIGURABLE:
+                    if node.type in NodeType.CONFIGURABLE_TYPES:
                         await node.aclose()
                     elif node._session_manager is not None:
                         node._session_manager.close_all_sessions()
@@ -1023,7 +1023,7 @@ class SubAgentTaskTool:
             final_output,
             session_id=node.session_id,
             subagent_type=subagent_type,
-            configurable=node.type == NodeType.TYPE_CONFIGURABLE,
+            configurable=node.type in NodeType.CONFIGURABLE_TYPES,
         )
 
     def _resolve_inherited_memory_node(self, subagent_type: str) -> Optional[str]:
@@ -1068,7 +1068,11 @@ class SubAgentTaskTool:
         )
         from datus.agent.agent_registry import resolve_configurable_agent
 
-        if resolve_configurable_agent(subagent_type, self.agent_config) is not None:
+        child_class = child_dict.get("node_class") or child_dict.get("type")
+        if (
+            child_class == NodeType.TYPE_DECISION_ANALYSIS
+            or resolve_configurable_agent(subagent_type, self.agent_config) is not None
+        ):
             from datus.agent.node.configurable_scope import legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)
