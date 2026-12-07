@@ -291,6 +291,7 @@ class ConfigurableAgenticNode(AgenticNode):
     def _make_filesystem_tool(self, **kwargs: Any) -> ScopedAgentFilesystem:
         return super()._make_filesystem_tool(
             tool_cls=ScopedAgentFilesystem,
+            frozen_model_files=self.definition.decision_context is not None,
             execution_scope=self.execution_scope,
             strict=True,
             **kwargs,
@@ -829,7 +830,12 @@ class ConfigurableAgenticNode(AgenticNode):
         return {
             "instructions": "\n\n".join(filter(None, [self.spec.instructions, self._publisher_instructions()])),
             "runtime_instructions": self._prepared.instructions,
-            "runtime_context": json.dumps(self._prepared.context, ensure_ascii=False),
+            "runtime_context": json.dumps(
+                self.definition.decision_context
+                if self.definition.decision_context is not None
+                else self._prepared.context,
+                ensure_ascii=False,
+            ),
             "scoped_context": json.dumps(self._host.scoped_context, ensure_ascii=False),
             "output_format": self.spec.output.format,
             "output_instructions": self.spec.output.instructions,

@@ -328,7 +328,8 @@ class ConfigurableScope:
 class ScopedAgentFilesystem(FilesystemFuncTool):
     """Keep existing path policy and additionally restrict reads, writes and searches."""
 
-    def __init__(self, *, execution_scope: ConfigurableScope, **kwargs: Any):
+    def __init__(self, *, execution_scope: ConfigurableScope, frozen_model_files: bool = False, **kwargs: Any):
+        self.frozen_model_files = frozen_model_files
         self.execution_scope = execution_scope
         super().__init__(**kwargs)
 
@@ -347,6 +348,9 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
             return resolved
         if not self.execution_scope.allows_file(resolved.resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
+        if self.frozen_model_files:
+            # The normal filesystem reader opens Dosi and can upgrade old YAML in place.
+            return resolved
         return super()._classify(path)
 
     def _walk_files(self, seed, include_pattern: str = ""):

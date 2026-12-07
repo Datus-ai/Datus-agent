@@ -949,3 +949,43 @@ datasets:
         reconcile.assert_not_called()
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decision_task_reads_only_its_snapshot(real_agent_config, mock_llm_create):
+    from datus.agent.agent_registry import list_configurable_agents
+
+    config = real_agent_config
+    root = Path(config.project_root)
+    config.agentic_nodes = {"decision_analysis": {"node_class": "decision_analysis"}}
+    config.session_dir = str(root.parent / "sessions")
+    config.session_dir_scoped = True
+    paths = []
+    for source in ("sales", "operations"):
+        path = root / "subject" / "semantic_models" / source / "daily.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"version: 0.1.1\nsemantic_model:\n  - name: {source}_daily\n")
+        paths.append(path.relative_to(root).as_posix())
+
+    assert "decision_analysis" in list_configurable_agents(config)
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="Reviewed metrics",
+                tool_calls=[MockToolCall("read_file", {"path": path}) for path in paths],
+            )
+        ]
+    )
+    node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+    try:
+        assert not node.execution_scope.allows_file(root.parent / "sessions" / "private.yml")
+        assert not node.execution_scope.allows_file(root / "notes.txt")
+        await _run(node)
+        assert node.result.success is True, node.result.error
+        for source, result in zip(("sales", "operations"), mock_llm_create.tool_results, strict=True):
+            assert f"{source}_daily" in str(result["output"])
+            assert (
+                (root / "subject" / "semantic_models" / source / "daily.yml").read_text().startswith("version: 0.1.1")
+            )
+    finally:
+        await node.aclose()

@@ -755,6 +755,7 @@ flow_groups:
           pr_acceptance:
             status: partial
             nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
               - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
               - tests/integration/agent/test_core_acceptance.py::test_multiturn_retains_question_and_tool_results
               - tests/integration/agent/test_core_acceptance.py::test_tool_error_can_be_corrected

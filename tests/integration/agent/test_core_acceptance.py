@@ -60,6 +60,50 @@ async def test_chat_stream_reaches_model_and_completes(product):
 
 
 @pytest.mark.asyncio
+async def test_decision_task_reopens_frozen_model_with_selected_connection(product):
+    from copy import deepcopy
+
+    from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+    config, server = product
+    config.models["alternate"] = deepcopy(config.active_model())
+    config.models["alternate"].model = "decision-alternate"
+    config.target = "alternate"
+    config.agentic_nodes = {
+        "decision_analysis": {
+            "node_class": "decision_analysis",
+            "decision_context": {
+                "description": "Review branch operations",
+                "semantic_asset": {"metrics": [{"uid": "selected_orders"}]},
+            },
+        }
+    }
+    root = Path(config.project_root)
+    config.session_dir = str(root.parent / "sessions")
+    config.session_dir_scoped = True
+    relative = "subject/semantic_models/retail/orders.yml"
+    snapshot = root / relative
+    snapshot.parent.mkdir(parents=True)
+    content = b"version: 0.1.1\nsemantic_model:\n  - name: order_count\n"
+    snapshot.write_bytes(content)
+    for _ in range(2):
+        server.enqueue(tool_call("read_file", {"path": relative}), answer("The metric is order_count."))
+        node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+        try:
+            node.input = create_node_input("Identify the metric in orders.yml.", node)
+            async for _action in node.execute_stream():
+                pass
+            assert node.result.success is True, node.result.error
+            request = server.requests[-1]
+            assert request["model"] == "decision-alternate"
+            assert "selected_orders" in request["messages"][0]["content"]
+            assert any("order_count" in str(m["content"]) for m in request["messages"] if m["role"] == "tool")
+            assert snapshot.read_bytes() == content
+        finally:
+            await node.aclose()
+
+
+@pytest.mark.asyncio
 async def test_sql_result_reaches_followup_request(product):
     config, server = product
     server.enqueue(
