@@ -1882,6 +1882,42 @@ class TestStatusBarReflectsAgent:
             manager.close_all_sessions()
 
     @pytest.mark.asyncio
+    async def test_tui_status_refreshes_expired_usage_with_unchanged_wal_stats(self, tmp_path, monkeypatch):
+        from datus.cli import status_bar
+        from datus.models.session_manager import SessionManager
+
+        cli = _make_cli(None)
+        manager = SessionManager(session_dir=str(tmp_path))
+        session_id = "chat_session_usage_expiry"
+        session = manager.get_session(session_id)
+        cli.chat_commands.current_node = SimpleNamespace(session_id=session_id, session_manager=manager)
+        now = 100.0
+        monkeypatch.setattr(status_bar, "time", SimpleNamespace(monotonic=lambda: now))
+
+        def displayed_usage():
+            return dict(cli._status_tokens_for_tui())["class:status-bar.tokens"]
+
+        try:
+            manager.upsert_running_turn_usage(session_id, 1, {"input_tokens": 4096}, 64000)
+            assert await cli._status_bar_provider.refresh_session_totals() is True
+            assert displayed_usage() == "↑4.0K ↓0K"
+            revision = manager.get_usage_revision(session_id)
+            # WAL frames can change file stats before the commit becomes visible.
+            manager.upsert_running_turn_usage(session_id, 1, {"input_tokens": 8192}, 64000)
+            monkeypatch.setattr(manager, "get_usage_revision", lambda session_id: revision)
+
+            now += 4.5
+            assert await cli._status_bar_provider.refresh_session_totals() is False
+            assert displayed_usage() == "↑4.0K ↓0K"
+
+            now += 0.5
+            assert await cli._status_bar_provider.refresh_session_totals() is True
+            assert displayed_usage() == "↑8.0K ↓0K"
+        finally:
+            session.close()
+            manager.close_all_sessions()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("warm_cache", [False, True])
     async def test_tui_status_keeps_cached_usage_during_sqlite_lock(self, tmp_path, warm_cache):
         from datus.models.session_manager import SessionManager

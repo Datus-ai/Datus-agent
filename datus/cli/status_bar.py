@@ -31,6 +31,8 @@ logger = get_logger(__name__)
 # periodic invalidate runs at the same cadence so one full cycle (on → off →
 # on) takes ~1s on the terminal.
 _RUNNING_BLINK_HALF_PERIOD = 0.5
+# A WAL commit can become visible after the last file stat change.
+_SESSION_USAGE_MAX_AGE_SECONDS = 5.0
 _SessionTotals = tuple[int, int, int, int]
 _EMPTY_SESSION_TOTALS: _SessionTotals = (0, 0, 0, 0)
 
@@ -156,6 +158,7 @@ class _CachedSessionUsage:
     session_id: str
     revision: SessionUsageRevision
     totals: _SessionTotals
+    read_at: float
 
     def matches(self, node: object, session_id: str | None) -> bool:
         return self.node is node and self.session_id == session_id
@@ -379,13 +382,14 @@ class StatusBarProvider:
         if manager is None:
             return None
         revision = manager.get_usage_revision(session_id)
-        if cached is not None and cached.revision == revision:
+        now = time.monotonic()
+        if cached is not None and cached.revision == revision and now - cached.read_at < _SESSION_USAGE_MAX_AGE_SECONDS:
             return None
         usage = manager.get_detailed_usage(session_id, wait_for_lock=False)
         # The history and running usage queries can straddle a commit.
         if manager.get_usage_revision(session_id) != revision:
             return None
-        return _CachedSessionUsage(node, session_id, revision, self._usage_totals(usage))
+        return _CachedSessionUsage(node, session_id, revision, self._usage_totals(usage), now)
 
     @staticmethod
     def _usage_totals(usage: object) -> _SessionTotals:
