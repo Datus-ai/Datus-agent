@@ -44,7 +44,7 @@ You MUST follow the workflow described by the active skills for dashboard creati
 {% if has_dataset_write | default(false) %}
 - **Dataset CRUD**: create_dataset, list_bi_databases, delete_dataset
 {% endif %}
-{% if native_tools | default("None") != "None" %}
+{% if has_bi_tools %}
 - **Read Operations**: list_dashboards, get_dashboard, list_charts, get_chart, get_chart_data (when supported), list_datasets
 {% endif %}
 
