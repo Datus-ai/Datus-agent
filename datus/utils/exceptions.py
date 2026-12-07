@@ -167,6 +167,7 @@ class ErrorCode(Enum):
         "500004",
         "Permission denied when performing '{operation}' on database. Error details: {error_message}",
     )
+    DB_FILE_LOCKED = ("500012", "The data source is currently in use by another process. Try again in a moment.")
 
     # Database errors - Query Execution (SQLAlchemy + Snowflake specific)
     DB_EXECUTION_SYNTAX_ERROR = (
