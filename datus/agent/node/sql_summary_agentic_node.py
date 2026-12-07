@@ -12,6 +12,7 @@ the Knowledge Base by a finalizer that runs on the success path of both
 interactive and workflow executions.
 """
 
+import json
 import os
 import re
 from pathlib import Path
@@ -292,27 +293,9 @@ class SqlSummaryAgenticNode(AgenticNode):
         context["has_ask_user_tool"] = self.ask_user_tool is not None
         context.update(build_datasource_prompt_context(self.agent_config))
 
-        # Handle subject_tree context based on whether predefined or query from storage
+        context["has_subject_tree"] = bool(self.subject_tree)
         if self.subject_tree:
-            # Predefined mode: use provided subject_tree
-            context["has_subject_tree"] = True
             context["subject_tree"] = self.subject_tree
-        else:
-            # Learning mode: query existing subject_trees from vector store
-            context["has_subject_tree"] = False
-            existing_trees = self._get_existing_subject_trees()
-            context["existing_subject_trees"] = existing_trees
-            if existing_trees:
-                logger.info(f"Found {len(existing_trees)} existing reference SQL subject_trees for context")
-
-        # Query similar reference SQLs for classification reference
-        # Use first 200 chars of SQL as query text
-        query_text = user_input.sql_query[:200] if user_input.sql_query else ""
-
-        similar_items = self._get_similar_sqls(query_text, top_n=5)
-        context["similar_items"] = similar_items
-        if similar_items:
-            logger.info(f"Found {len(similar_items)} similar reference SQLs for context")
 
         logger.debug(f"Prepared template context: {context}")
         return context
@@ -377,7 +360,7 @@ class SqlSummaryAgenticNode(AgenticNode):
         return self._prepare_template_context(ctx.user_input)
 
     def _build_enhanced_message(self, user_input, extra_enhanced_parts=None) -> str:
-        """Splice sql_query / comment into the enhanced section."""
+        """Add the SQL and its classification evidence to the current turn."""
         extra_parts: List[str] = list(extra_enhanced_parts or [])
         sql_query = getattr(user_input, "sql_query", "")
         comment = getattr(user_input, "comment", "")
@@ -385,6 +368,14 @@ class SqlSummaryAgenticNode(AgenticNode):
             extra_parts.append(f"SQL Query:\n```sql\n{sql_query}\n```")
         if comment:
             extra_parts.append(f"Comment: {comment}")
+        if not self.subject_tree:
+            existing_trees = self._get_existing_subject_trees()
+            if existing_trees:
+                extra_parts.append(f"Existing subject categories:\n{json.dumps(existing_trees, ensure_ascii=False)}")
+        if sql_query:
+            similar_items = self._get_similar_sqls(sql_query[:200], top_n=5)
+            if similar_items:
+                extra_parts.append(f"Similar reference SQL examples:\n{json.dumps(similar_items, ensure_ascii=False)}")
         return super()._build_enhanced_message(user_input, extra_enhanced_parts=extra_parts)
 
     def _build_success_result(self, ctx: StreamRunContext) -> SqlSummaryNodeResult:
