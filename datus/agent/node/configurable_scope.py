@@ -348,9 +348,11 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
             return resolved
         if not self.execution_scope.allows_file(resolved.resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
-        if self.frozen_model_files:
-            # The normal filesystem reader opens Dosi and can upgrade old YAML in place.
-            return resolved
+        if self.frozen_model_files and resolved.resolved.is_relative_to(
+            self.execution_scope.root / "subject/semantic_models"
+        ):
+            # Read the original bytes without opening Dosi, which may upgrade old YAML.
+            return replace(resolved, read_only=True)
         return super()._classify(path)
 
     def _walk_files(self, seed, include_pattern: str = ""):

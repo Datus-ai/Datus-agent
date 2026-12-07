@@ -140,6 +140,7 @@ class ConfigurableAgenticNode(AgenticNode):
     """One standard AgenticNode loop, with optional per-instance business state."""
 
     result_class = ConfigurableNodeResult
+    tool_set_class = ConfigurableToolSet
 
     def __init__(
         self,
@@ -195,7 +196,7 @@ class ConfigurableAgenticNode(AgenticNode):
             is_subagent=is_subagent,
             session_id=session_id,
         )
-        self._tool_set = ConfigurableToolSet(self)
+        self._tool_set = self.tool_set_class(self)
         self._host = AgentRuntimeHost(
             self._call_host_tool,
             lambda: self.execution_scope.effective.model_dump(mode="json", exclude_none=True),
@@ -502,7 +503,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.context_search_tools = None
             self.semantic_tools = None
             self.filesystem_func_tool = None
-            self._tool_set = ConfigurableToolSet(self)
+            self._tool_set = self.tool_set_class(self)
             self._native_tools = self._tool_set.select(self.spec.tools)
             self._native_scope_identity = identity
 
@@ -705,7 +706,7 @@ class ConfigurableAgenticNode(AgenticNode):
         new_session._existing_models_checked = True
         native_ids = {tool_definition(tool).tool_id for tool in self._native_tools}
         contributed = [tool for tool in self.tools if tool_definition(tool).tool_id not in native_ids]
-        self._tool_set = ConfigurableToolSet(self)
+        self._tool_set = self.tool_set_class(self)
         self._native_tools = self._tool_set.select(self.spec.tools)
         self.tools = [*self._native_tools, *contributed]
         self.permission_hooks = None

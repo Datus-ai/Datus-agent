@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,7 +76,6 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
             "node_class": "decision_analysis",
             "decision_context": {
                 "description": "Review branch operations",
-                "semantic_asset": {"metrics": [{"uid": "selected_orders"}]},
             },
         }
     }
@@ -88,7 +88,19 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
     content = b"version: 0.1.1\nsemantic_model:\n  - name: order_count\n"
     snapshot.write_bytes(content)
     session_id = None
-    for mode in ("interactive", "workflow"):
+    config.agentic_nodes["decision_analysis"]["decision_context"]["semantic_asset"] = {
+        "metrics": [
+            {"uid": "selected_orders", "name": "order_count", "nodeUid": "orders", "path": "orders/order_count"}
+        ],
+        "models": [
+            {"uid": "orders", "path": relative, "contentHash": sha256(content).hexdigest(), "datasourceId": "sales"}
+        ],
+    }
+    for mode, language, channel_tools in (
+        ("interactive", "zh", {"ask_user", "write_file", "edit_file"}),
+        ("workflow", "en", set()),
+    ):
+        config.language = language
         server.enqueue(tool_call("read_file", {"path": relative}), answer("The metric is order_count."))
         node = create_interactive_node("decision_analysis", config, execution_mode=mode, session_id=session_id)
         assert isinstance(node, DecisionAnalysisAgenticNode)
@@ -102,6 +114,11 @@ async def test_decision_task_reopens_frozen_model_with_selected_connection(produ
             assert request["model"] == "decision-alternate"
             prompt = request["messages"][0]["content"]
             assert "You are the Decision Analysis Subagent" in prompt
+            assert f"({language})" in prompt.split("# Response Language", 1)[1]
+            assert "Current date:" in prompt
+            offered = {tool["function"]["name"] for tool in request["tools"]}
+            assert {"list_metrics", "get_metric", "query_metrics", "execute_sql", "read_file"} <= offered
+            assert channel_tools <= offered
             assert "Review branch operations" in prompt and "selected_orders" in prompt
             assert any("order_count" in str(m["content"]) for m in request["messages"] if m["role"] == "tool")
             assert snapshot.read_bytes() == content
@@ -430,3 +447,85 @@ async def test_table_node_creates_a_queryable_data_product(product):
     report = node.result.validation_report
     assert report and not report["warnings"], report
     assert any(c["name"] == "total_column" and c["passed"] for c in report["checks"]), report
+
+
+@pytest.mark.asyncio
+async def test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs(product):
+    from copy import deepcopy
+
+    from datus.agent.node.node_factory import create_interactive_node
+
+    config, server = product
+    root = Path(config.project_root)
+    second_db = root.parent / "east.sqlite"
+    with sqlite3.connect(second_db) as db:
+        db.executescript("CREATE TABLE orders(amount INTEGER); INSERT INTO orders VALUES(72);")
+    east = deepcopy(config.services.datasources["sales"])
+    east.uri = str(second_db)
+    config.services.datasources["east"] = east
+
+    model_bytes = b"""version: 0.2.0.dev0
+name: orders
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        expression: {dialects: [{dialect: ANSI_SQL, expression: amount}]}
+metrics:
+  - name: revenue
+    expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount)}]}
+  - name: peak
+    expression: {dialects: [{dialect: ANSI_SQL, expression: MAX(orders.amount)}]}
+"""
+    models, metrics = [], []
+    for source, folder in (("sales", "main-store"), ("east", "other-store")):
+        relative = f"subject/semantic_models/{folder}/orders.yml"
+        path = root / relative
+        path.parent.mkdir(parents=True)
+        path.write_bytes(model_bytes)
+        models.append(dict(uid=folder, path=relative, datasourceId=source, contentHash=sha256(model_bytes).hexdigest()))
+        metrics.append(dict(uid=source + "-revenue", name="revenue", nodeUid=folder, path="Finance/Revenue"))
+    config.agentic_nodes["decision_analysis"] = {
+        "node_class": "decision_analysis",
+        "decision_context": {"semantic_asset": {"models": models, "metrics": metrics}},
+    }
+    config.workflow_permission_profile = "auto"
+    calls = [
+        ("list_metrics", {}, "catalog"),
+        ("get_metric", {"metric_uid": "east-revenue"}, "definition"),
+        ("query_metrics", {"metric_uids": ["east-revenue"]}, "east_value"),
+        ("query_metrics", {"metric_uids": ["sales-revenue"]}, "sales_value"),
+        ("query_metrics", {"metric_uids": ["peak"]}, "unselected"),
+        ("query_metrics", {"metric_uids": ["east-revenue", "sales-revenue"]}, "mixed"),
+        ("execute_sql", {"sql": "SELECT SUM(amount) FROM orders", "datasource": "east"}, "sql_value"),
+        ("execute_sql", {"sql": "DELETE FROM orders", "datasource": "east"}, "blocked_write"),
+        ("write_file", {"path": "analysis/notes.md", "content": "checked"}, "notes"),
+        ("edit_file", {"path": "analysis/notes.md", "old_string": "checked", "new_string": "reviewed"}, "edit"),
+        ("write_file", {"path": relative, "content": "replaced"}, "blocked_snapshot"),
+    ]
+    server.enqueue(*(tool_call(name, args, call_id) for name, args, call_id in calls), answer("Reviewed."))
+    node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+    try:
+        await run_chat(config, "Explore the selected metrics.", node=node)
+        results = {
+            m["tool_call_id"]: (
+                json.loads(m["content"]) if m["content"].startswith('{"') else ast.literal_eval(m["content"])
+            )
+            for m in server.requests[-1]["messages"]
+            if m["role"] == "tool"
+        }
+        assert results["catalog"]["result"]["metrics"] == [
+            {**metric, "datasourceId": model["datasourceId"]} for metric, model in zip(metrics, models, strict=True)
+        ]
+        assert "orders.amount" in str(results["definition"]["result"]), results["definition"]
+        for case, total in (("east_value", 72), ("sales_value", 350), ("sql_value", 72)):
+            assert results[case]["success"] and str(total) in str(results[case]["result"]), results[case]
+        for case in ("unselected", "mixed", "blocked_write", "blocked_snapshot"):
+            assert results[case]["success"] == 0, results[case]
+        assert (root / "analysis/notes.md").read_text() == "reviewed"
+        assert (root / relative).read_bytes() == model_bytes
+        with sqlite3.connect(second_db) as db:
+            assert db.execute("SELECT amount FROM orders").fetchall() == [(72,)]
+    finally:
+        await node.aclose()

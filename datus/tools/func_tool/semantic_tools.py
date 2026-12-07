@@ -20,6 +20,7 @@ import weakref
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
@@ -753,7 +754,6 @@ class SemanticTools:
         # The semantic runtime remains the source of executable metric definitions.
         # list_metrics reads the KB only for navigation paths shared with
         # ContextSearchTools.list_subject_tree; ContextSearchTools owns RAG discovery.
-        self.metric_rag = MetricRAG(agent_config, sub_agent_name)
         self._metric_scope_key = None
         # The token budget of an executed result's preview, and of a dry run's data.
         self._compressor: Optional[DataCompressor] = None
@@ -770,6 +770,10 @@ class SemanticTools:
             _ = self.runtime
 
     MODEL_FREE_READS_VERSION = 1
+
+    @cached_property
+    def metric_rag(self) -> MetricRAG:
+        return MetricRAG(self.agent_config, self.sub_agent_name)
 
     def _has_metric_scope(self) -> bool:
         if not getattr(self, "_enforce_metric_scope", False) or not self.sub_agent_name:
