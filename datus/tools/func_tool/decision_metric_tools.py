@@ -25,13 +25,6 @@ if TYPE_CHECKING:
 class _SnapshotSemanticTools(SemanticTools):
     """One query uses one frozen model, without a project KB or a persistent results cache."""
 
-    def __init__(self, *args: Any, subject_paths: dict[str, list[str]], **kwargs: Any):
-        self.subject_paths = subject_paths
-        super().__init__(*args, **kwargs)
-
-    def _metric_subject_paths(self, path: list[str] | None) -> dict[str, list[str]]:
-        return {name: parts for name, parts in self.subject_paths.items() if not path or parts[: len(path)] == path}
-
     def _cache_query_metrics_result(self, *args: Any, **kwargs: Any) -> None:
         # Results are returned directly. No result ID can outlive this request.
         return None
@@ -78,14 +71,14 @@ class DecisionMetricTools:
             raise ValueError("The selected model no longer matches the frozen snapshot.")
         # The native engine can migrate an older document on open. Give it a
         # private working copy even for definition reads and compile-only calls.
-        with TemporaryDirectory(prefix="datus-decision-model-") as directory:
+        with TemporaryDirectory(prefix="decision-model-", dir=Path(self.scope.config.home).expanduser()) as directory:
             copy = Path(directory) / path.name
             copy.write_bytes(content)
             tools = _SnapshotSemanticTools(
                 self.scope.config,
                 runtime_db_context_provider=lambda: {"datasource": source},
                 semantic_model_path_provider=lambda: str(copy),
-                subject_paths={normalize_metric_name(m["name"]): m["path"].split("/")[:-1] for m in selected},
+                metric_subject_paths={normalize_metric_name(m["name"]): m["path"].split("/")[:-1] for m in selected},
                 initialize_runtime=False,
             )
             yield tools, [metric["name"] for metric in selected]

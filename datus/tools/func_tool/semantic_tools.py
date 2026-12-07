@@ -20,7 +20,6 @@ import weakref
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
-from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
@@ -708,6 +707,7 @@ class SemanticTools:
         policy_context_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
         initialize_runtime: bool = True,
         enforce_metric_scope: bool = False,
+        metric_subject_paths: Optional[Dict[str, List[str]]] = None,
     ):
         """
         Initialize semantic function tool.
@@ -736,6 +736,8 @@ class SemanticTools:
                 retain this default; chat can defer initialization until its first metric call.
             enforce_metric_scope: Restrict executable metric names to the configured
                 metric subject scope, independently of native database policies.
+            metric_subject_paths: Optional caller-owned navigation paths for frozen model reads.
+                A configured metric-scope policy always uses its own KB filters.
         """
         self.agent_config = agent_config
         self.sub_agent_name = sub_agent_name
@@ -754,6 +756,10 @@ class SemanticTools:
         # The semantic runtime remains the source of executable metric definitions.
         # list_metrics reads the KB only for navigation paths shared with
         # ContextSearchTools.list_subject_tree; ContextSearchTools owns RAG discovery.
+        self._frozen_metric_paths = metric_subject_paths
+        self.metric_rag = (
+            MetricRAG(agent_config, sub_agent_name) if metric_subject_paths is None or enforce_metric_scope else None
+        )
         self._metric_scope_key = None
         # The token budget of an executed result's preview, and of a dry run's data.
         self._compressor: Optional[DataCompressor] = None
@@ -770,10 +776,6 @@ class SemanticTools:
             _ = self.runtime
 
     MODEL_FREE_READS_VERSION = 1
-
-    @cached_property
-    def metric_rag(self) -> MetricRAG:
-        return MetricRAG(self.agent_config, self.sub_agent_name)
 
     def _has_metric_scope(self) -> bool:
         if not getattr(self, "_enforce_metric_scope", False) or not self.sub_agent_name:
@@ -1823,6 +1825,12 @@ class SemanticTools:
 
     def _metric_subject_paths(self, path: Optional[List[str]]) -> Dict[str, List[str]]:
         """Return datasource-scoped KB subject paths keyed by normalized metric name."""
+        if self._frozen_metric_paths is not None and not self._enforce_metric_scope:
+            return {
+                name: parts
+                for name, parts in self._frozen_metric_paths.items()
+                if not path or parts[: len(path)] == path
+            }
         rows = self.metric_rag.search_all_metrics(select_fields=["name"])
         paths: Dict[str, List[str]] = {}
         for row in rows:
