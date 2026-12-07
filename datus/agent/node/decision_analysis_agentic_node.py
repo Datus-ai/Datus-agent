@@ -92,7 +92,7 @@ class DecisionToolSet(ConfigurableToolSet):
             tool.__datus_tool_local_only__ = True
             tools.append(tool)
         host = getattr(self.node.agent_config, "decision_run_host", None)
-        if host is not None and self.node.execution_mode == "interactive" and assets["metrics"]:
+        if host is not None and assets["metrics"]:
             runs = DecisionRunTools(
                 host,
                 lambda: self.node.interaction_broker,
@@ -104,7 +104,10 @@ class DecisionToolSet(ConfigurableToolSet):
                     ]
                 ],
             )
-            for method in (runs.prepare_decision_run, runs.execute_decision):
+            methods = [runs.list_action_records, runs.get_action_record]
+            if self.node.execution_mode == "interactive":
+                methods.extend([runs.prepare_decision_run, runs.execute_decision])
+            for method in methods:
                 tool = trans_to_function_tool(method)
                 tool.__datus_tool_local_only__ = True
                 tools.append(tool)

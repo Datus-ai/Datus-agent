@@ -27,6 +27,7 @@ class DecisionBindings(_Fields):
 
 class DecisionAction(_Fields):
     action: Text = Field(description="Action or explicit no-follow-up outcome.")
+    requires_action: bool = Field(description="False for outcomes that require no human follow-up.")
     handler: Text
     approval_required: bool
 

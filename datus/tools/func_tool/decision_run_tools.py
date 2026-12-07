@@ -19,6 +19,8 @@ Scalar = str | int | float | bool
 
 
 class DecisionRunHost(Protocol):
+    def list_actions(self, *, metric_uids: list[str], **filters) -> dict: ...
+    def get_action(self, *, metric_uids: list[str], record_id: str) -> dict: ...
     def prepare(
         self, *, session_id: str, metric_uids: list[str], version_id: str, as_of: str, params: dict, scope: dict
     ) -> dict: ...
@@ -113,6 +115,42 @@ class DecisionRunTools:
             result = await asyncio.to_thread(
                 self.host.execute, session_id=self.session(), metric_uids=self.metrics(), run_id=run_id
             )
+            return FuncToolResult(result=result)
+        except ValueError as exc:
+            return FuncToolResult(success=0, error=str(exc))
+
+    @tool_contract(access="read", direct_call=False)
+    async def list_action_records(
+        self,
+        subject: str = "",
+        action: str = "",
+        executed_from: date | None = None,
+        executed_to: date | None = None,
+        cursor: str | None = None,
+    ) -> FuncToolResult:
+        """Find executed actions in this task for review. Filter by subject, action or inclusive UTC execution dates.
+        Follow nextCursor to see additional matches. Ask which action to review if several match.
+        """
+        try:
+            page = await asyncio.to_thread(
+                self.host.list_actions,
+                metric_uids=self.metrics(),
+                status="executed",
+                subject=subject,
+                action=action,
+                executed_from=executed_from,
+                executed_to=executed_to,
+                cursor=cursor,
+            )
+            return FuncToolResult(result=page)
+        except ValueError as exc:
+            return FuncToolResult(success=0, error=str(exc))
+
+    @tool_contract(access="read", direct_call=False)
+    async def get_action_record(self, record_id: str) -> FuncToolResult:
+        """Read an action and its original review contract, execution date and observation window by record ID."""
+        try:
+            result = await asyncio.to_thread(self.host.get_action, metric_uids=self.metrics(), record_id=record_id)
             return FuncToolResult(result=result)
         except ValueError as exc:
             return FuncToolResult(success=0, error=str(exc))

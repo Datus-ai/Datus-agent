@@ -756,6 +756,7 @@ flow_groups:
             status: partial
             nodeids:
               - tests/integration/agent/test_core_acceptance.py::test_formal_decision_waits_for_the_bound_user_interaction
+              - tests/integration/agent/test_core_acceptance.py::test_effect_review_queries_subject_and_control_and_replies_in_chat
               - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
               - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
               - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
@@ -2811,6 +2812,7 @@ execution:
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:
         - tests/integration/agent/test_core_acceptance.py::test_formal_decision_waits_for_the_bound_user_interaction
+        - tests/integration/agent/test_core_acceptance.py::test_effect_review_queries_subject_and_control_and_replies_in_chat
         - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
         - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
         - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
