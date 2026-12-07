@@ -1364,24 +1364,25 @@ class TestDBFuncToolIntegration:
         }
         assert "_distance" not in metadata[0]
 
-    def test_search_table_with_additional_scope_only_returns_permitted_samples(self, mock_connector):
+    @pytest.mark.parametrize(
+        "excluded_schema, excluded_table", [("private", "users"), ("public", "[orders]"), ("public", " orders")]
+    )
+    def test_search_table_with_additional_scope_only_returns_permitted_samples(
+        self, mock_connector, excluded_schema, excluded_table
+    ):
         tool = DBFuncTool(mock_connector, additional_scoped_tables=["db1.public.orders"])
         tool.has_schema = True
         tool.schema_rag = Mock()
         metadata = self._build_metadata_batch().to_pylist()
-        metadata.append(
-            {**metadata[0], "table_name": "users", "schema_name": "private", "identifier": "db1.private.users"}
-        )
+        excluded = {
+            **metadata[0],
+            "table_name": excluded_table,
+            "schema_name": excluded_schema,
+            "identifier": f"db1.{excluded_schema}.{excluded_table}",
+        }
+        metadata.append(excluded)
         samples = self._build_sample_batch().to_pylist()
-        samples.append(
-            {
-                **samples[0],
-                "schema_name": "private",
-                "table_name": "users",
-                "identifier": "db1.private.users",
-                "sample_rows": [{"id": 2}],
-            }
-        )
+        samples.append({**excluded, "sample_rows": [{"id": 2}]})
         tool.schema_rag.search_similar.return_value = FakeRecordBatch(metadata), FakeRecordBatch(samples)
 
         result = tool.search_table("tables")

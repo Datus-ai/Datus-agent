@@ -538,14 +538,8 @@ class DBFuncTool(BulkQueryTools):
 
     @staticmethod
     def _qualified_table_name(row: Dict[str, Any]) -> str:
-        parts = [
-            str(row.get("catalog_name") or "").strip(),
-            str(row.get("database_name") or "").strip(),
-            str(row.get("schema_name") or "").strip(),
-            str(row.get("table_name") or "").strip(),
-        ]
-        qualified_name = ".".join(part for part in parts if part)
-        return qualified_name or str(row.get("identifier") or row.get("table_name") or "").strip()
+        qualified_name = ".".join(part for part in metadata_table_key(row)[:-1] if part)
+        return qualified_name or str(row.get("identifier") or "")
 
     @staticmethod
     def _format_sample_rows(value: Any) -> list[Any]:
@@ -1953,13 +1947,11 @@ class DBFuncTool(BulkQueryTools):
                     if row.get("table_name")
                     and self._table_matches_scope(
                         TableCoordinate(
-                            catalog=self._normalize_identifier_part(row["catalog_name"])
-                            or self._default_field_value("catalog", catalog, connector),
-                            database=self._normalize_identifier_part(row["database_name"])
+                            catalog=row["catalog_name"] or self._default_field_value("catalog", catalog, connector),
+                            database=row["database_name"]
                             or self._default_field_value("database", rag_database, connector),
-                            schema=self._normalize_identifier_part(row["schema_name"])
-                            or self._default_field_value("schema", schema_name, connector),
-                            table=self._normalize_identifier_part(row["table_name"]),
+                            schema=row["schema_name"] or self._default_field_value("schema", schema_name, connector),
+                            table=row["table_name"],
                         ),
                         connector,
                     )

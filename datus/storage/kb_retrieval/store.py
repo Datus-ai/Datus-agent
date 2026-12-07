@@ -110,13 +110,7 @@ def _semantic_rows_text(rows: Any) -> str:
 
 
 def _qualified_name(row: Dict[str, Any]) -> str:
-    parts = [
-        str(row.get("catalog_name") or "").strip(),
-        str(row.get("database_name") or "").strip(),
-        str(row.get("schema_name") or "").strip(),
-        str(row.get("table_name") or "").strip(),
-    ]
-    return ".".join(part for part in parts if part)
+    return ".".join(part for part in metadata_table_key(row)[:-1] if part)
 
 
 def _build_where_clause(
@@ -594,10 +588,8 @@ class MetadataFtsRAG:
             )
             for schema in schemas
         ]
-        docs = [self._document_row(row) for row in fact_rows]
         self.facts_store.upsert_batch(fact_rows)
-        docs = [self._document_row(row) for row in fact_rows]
-        self.document_store.upsert_batch(docs)
+        self.document_store.upsert_batch([self._document_row(row) for row in fact_rows])
 
     def after_init(self, build_mode: str = "overwrite") -> None:
         if build_mode == "incremental":
@@ -856,7 +848,7 @@ class MetadataFtsRAG:
     def refresh_profiles(self, profiles: List[Dict[str, Any]]) -> int:
         updated_docs: List[Dict[str, Any]] = []
         for profile in profiles:
-            table_name = str(profile.get("table_name") or "").strip()
+            table_name = str(profile.get("table_name") or "")
             if not table_name:
                 continue
             rows = self.facts_store._search_all(
@@ -878,7 +870,7 @@ class MetadataFtsRAG:
         updated_docs: List[Dict[str, Any]] = []
         seen_fact_ids: set[str] = set()
         for table_ref in table_refs:
-            table_name = str(table_ref.get("table_name") or "").strip()
+            table_name = str(table_ref.get("table_name") or "")
             if not table_name:
                 continue
             rows = self.facts_store._search_all(
@@ -938,7 +930,7 @@ class MetadataFtsRAG:
     def _facts_for_metadata(
         self, metadata: List[Dict[str, Any]], fields: List[str]
     ) -> Dict[tuple[str, ...], Dict[str, Any]]:
-        identifiers = {str(row["identifier"]).strip() for row in metadata if row.get("identifier")}
+        identifiers = {str(row["identifier"]) for row in metadata if row.get("identifier")}
         if not identifiers:
             return {}
         return {
@@ -987,12 +979,8 @@ class MetadataFtsRAG:
         self, schema: Dict[str, Any], sample_rows: str = "", *, fact_id: Optional[str] = None
     ) -> Dict[str, Any]:
         row = {
-            "identifier": str(schema.get("identifier") or "").strip(),
-            "catalog_name": str(schema.get("catalog_name") or "").strip(),
-            "database_name": str(schema.get("database_name") or "").strip(),
-            "schema_name": str(schema.get("schema_name") or "").strip(),
-            "table_name": str(schema.get("table_name") or "").strip(),
-            "table_type": str(schema.get("table_type") or "table").strip() or "table",
+            "identifier": str(schema.get("identifier") or ""),
+            **dict(zip(METADATA_TABLE_FIELDS, metadata_table_key(schema))),
             "definition": str(schema.get("definition") or ""),
             "sample_rows": sample_rows,
         }

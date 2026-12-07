@@ -279,7 +279,7 @@ METADATA_TABLE_FIELDS = ("catalog_name", "database_name", "schema_name", "table_
 
 def metadata_table_key(row: dict) -> tuple[str, ...]:
     """Identify an indexed table without splitting names on punctuation."""
-    return tuple(str(row.get(field) or "").strip() for field in METADATA_TABLE_FIELDS[:-1]) + (
+    return tuple(str(row.get(field) or "") for field in METADATA_TABLE_FIELDS[:-1]) + (
         str(row.get("table_type") or "").strip() or "table",
     )
 

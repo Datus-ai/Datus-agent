@@ -925,7 +925,9 @@ class TestMetadataFtsRAG:
             )
         ]
 
-        rag.store_batch(schemas, values)
+        with patch.object(rag, "_get_profile_for_fact", wraps=rag._get_profile_for_fact) as get_profile:
+            rag.store_batch(schemas, values)
+        get_profile.assert_called_once()
         rag.after_init()
 
         assert rag.get_schema_size() == 1
@@ -971,6 +973,24 @@ class TestMetadataFtsRAG:
             (sample,) = samples.to_pylist()
             assert sample["schema_name"] == schema
             assert expected in sample["sample_rows"]
+
+    def test_fts_preserves_literal_whitespace_in_table_names(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        table_names = ["orders", " orders", "orders "]
+        schemas = [self._make_schema_row(name, definition="literalspace") for name in table_names]
+        values = [self._make_value_row(name, sample_rows=[{"marker": i}]) for i, name in enumerate(table_names)]
+        rag.store_batch(schemas, values)
+        rag.after_init()
+
+        hits = rag.search_table("literalspace", database_name="db")
+        samples = rag.sample_rows_for_search_results(hits, require_verified_samples=True)
+        assert {row["table_name"] for row in hits.to_pylist()} == set(table_names)
+        assert {row["table_name"]: row["sample_rows"].split()[-1] for row in samples.to_pylist()} == {
+            name: str(i) for i, name in enumerate(table_names)
+        }
 
     def test_incremental_fts_bootstrap_keeps_colliding_table_coordinates(self, real_agent_config):
         from datus.storage.kb_retrieval import MetadataFtsRAG
