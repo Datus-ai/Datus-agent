@@ -65,7 +65,7 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.result_pagination import SnapshotStore, list_page, native_pagination, validate_page
-from datus.utils.sql_utils import parse_dialect, parse_table_name_parts
+from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key, parse_dialect, parse_table_name_parts
 
 logger = get_logger(__name__)
 
@@ -232,6 +232,7 @@ class DBFuncTool(BulkQueryTools):
         default_database: Optional[str] = None,
         sub_agent_name: Optional[str] = None,
         scoped_tables: Optional[Iterable[str]] = None,
+        additional_scoped_tables: Optional[Iterable[str]] = None,
         connector_cache_size: int = DEFAULT_CONNECTOR_CACHE_SIZE,
         read_only: bool = False,
         filesystem_root: Optional[str] = None,
@@ -251,6 +252,8 @@ class DBFuncTool(BulkQueryTools):
             sub_agent_name: Optional sub-agent name for scoped context
             scoped_tables: Optional explicit table scope patterns. Cannot be combined with
                            ``scoped_context.tables_by_datasource``; conflicting scopes are rejected.
+            additional_scoped_tables: Optional further restriction on table access.
+                                      Tables must also match the original scope.
             connector_cache_size: Max lookup entries (LRU), default 8; DBManager owns connection limits
             filesystem_root: Root that ``load_file_as_table`` resolves relative paths
                        against. Pass the node's own workspace root: a node configured
@@ -358,6 +361,13 @@ class DBFuncTool(BulkQueryTools):
             self._require_scoped_datasource(self._default_datasource)
             self._datasources = [name for name in self._datasources if name in self._tables_by_datasource]
             self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
+        self._additional_scoped_patterns = (
+            self._load_scoped_patterns(additional_scoped_tables) if additional_scoped_tables else []
+        )
+        if additional_scoped_tables and not self._additional_scoped_patterns:
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message="The additional table scope has no valid patterns."
+            )
 
         self._semantic_datasets = None
         if agent_config and isinstance(getattr(agent_config, "project_name", ""), str):
@@ -505,14 +515,7 @@ class DBFuncTool(BulkQueryTools):
     def _metadata_search_rows(metadata: Any) -> List[Dict[str, Any]]:
         rows = metadata.to_pylist()
         result: List[Dict[str, Any]] = []
-        metadata_fields = [
-            "catalog_name",
-            "database_name",
-            "schema_name",
-            "table_name",
-            "table_type",
-            "identifier",
-        ]
+        metadata_fields = [*METADATA_TABLE_FIELDS, "identifier"]
         for row in rows:
             payload: Dict[str, Any] = {}
             payload_json = row.get("payload_json")
@@ -535,14 +538,8 @@ class DBFuncTool(BulkQueryTools):
 
     @staticmethod
     def _qualified_table_name(row: Dict[str, Any]) -> str:
-        parts = [
-            str(row.get("catalog_name") or "").strip(),
-            str(row.get("database_name") or "").strip(),
-            str(row.get("schema_name") or "").strip(),
-            str(row.get("table_name") or "").strip(),
-        ]
-        qualified_name = ".".join(part for part in parts if part)
-        return qualified_name or str(row.get("identifier") or row.get("table_name") or "").strip()
+        qualified_name = ".".join(part for part in metadata_table_key(row)[:-1] if part)
+        return qualified_name or str(row.get("identifier") or "")
 
     @staticmethod
     def _format_sample_rows(value: Any) -> list[Any]:
@@ -573,39 +570,36 @@ class DBFuncTool(BulkQueryTools):
         return [text]
 
     @classmethod
-    def _sample_rows_by_identifier(cls, sample_values: Any) -> Dict[str, list[Any]]:
+    def _sample_rows_by_table(cls, sample_values: Any) -> Dict[tuple[str, ...], list[Any]]:
         if sample_values is None:
             return {}
         if getattr(sample_values, "num_rows", None) == 0:
             return {}
-        selected_fields = ["identifier", "sample_rows"]
-        available_fields = getattr(sample_values, "column_names", None)
-        if available_fields is not None:
-            selected_fields = [field for field in selected_fields if field in available_fields]
-        if not selected_fields:
+        selected_fields = [*METADATA_TABLE_FIELDS, "sample_rows"]
+        columns = getattr(sample_values, "column_names", None)
+        if columns is not None and not set(selected_fields).issubset(columns):
             return {}
         rows = sample_values.select(selected_fields).to_pylist()
-        result: Dict[str, list[Any]] = {}
+        result: Dict[tuple[str, ...], list[Any]] = {}
         for row in rows:
-            identifier = str(row.get("identifier") or "").strip()
-            if not identifier:
+            if not row.get("table_name"):
                 continue
             sample_rows = cls._format_sample_rows(row.get("sample_rows"))
             if sample_rows:
-                result[identifier] = sample_rows
+                result[metadata_table_key(row)] = sample_rows
         return result
 
     @classmethod
     def _search_table_result_row(
         cls,
         metadata_row: Dict[str, Any],
-        sample_rows_by_identifier: Dict[str, list[Any]],
+        sample_rows_by_table: Dict[tuple[str, ...], list[Any]],
     ) -> Dict[str, Any]:
         result: Dict[str, Any] = {"table_name": cls._qualified_table_name(metadata_row)}
         description = str(metadata_row.get("description") or "").strip()
         if description:
             result["description"] = description
-        sample_rows = sample_rows_by_identifier.get(str(metadata_row.get("identifier") or "").strip())
+        sample_rows = sample_rows_by_table.get(metadata_table_key(metadata_row))
         if sample_rows:
             result["sample_rows"] = sample_rows
         return result
@@ -1357,10 +1351,15 @@ class DBFuncTool(BulkQueryTools):
                 setattr(coordinate, field, self._normalize_identifier_part(parsed[parsed_field]))
         return coordinate
 
+    def _table_scope_groups(self, connector: Optional[BaseSqlConnector]) -> tuple[List[ScopedTablePattern], ...]:
+        return self._patterns_for_connector(connector), getattr(self, "_additional_scoped_patterns", [])
+
     def _table_matches_scope(self, coordinate: TableCoordinate, connector: Optional[BaseSqlConnector] = None) -> bool:
         """Check a table coordinate against the selected connector's table scope."""
-        patterns = self._patterns_for_connector(connector)
-        return not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+        return all(
+            not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+            for patterns in self._table_scope_groups(connector)
+        )
 
     def _filter_table_entries(
         self,
@@ -1371,7 +1370,7 @@ class DBFuncTool(BulkQueryTools):
         connector: BaseSqlConnector,
     ) -> List[Dict[str, Any]]:
         """Keep metadata entries permitted by the routed connector's table scope."""
-        if not self._patterns_for_connector(connector):
+        if not any(self._table_scope_groups(connector)):
             return list(entries)
 
         filtered: List[Dict[str, Any]] = []
@@ -1444,8 +1443,8 @@ class DBFuncTool(BulkQueryTools):
     def _check_sql_table_scope(self, sql: str, connector: Optional[BaseSqlConnector] = None) -> List[str]:
         """Return table names from *sql* that fall outside the scoped context."""
         routed_connector = connector or self._primary_connector
-        patterns = self._patterns_for_connector(routed_connector)
-        if not patterns:
+        scope_groups = self._table_scope_groups(routed_connector)
+        if not any(scope_groups):
             return []
         from datus.utils.sql_utils import extract_table_names_for_scope
 
@@ -1459,23 +1458,24 @@ class DBFuncTool(BulkQueryTools):
         for name in table_names:
             coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
             if native_analysis:
-                candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
                 unresolved = [
                     field
                     for field in self._determine_field_order(routed_connector)
                     if field != "table" and not getattr(coordinate, field)
                 ]
-                if candidates and not any(
-                    all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
-                ):
-                    field = next(
-                        field
-                        for field in unresolved
-                        if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
-                    )
-                    raise ValueError(
-                        f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
-                    )
+                for patterns in scope_groups:
+                    candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
+                    if candidates and not any(
+                        all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
+                    ):
+                        field = next(
+                            field
+                            for field in unresolved
+                            if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
+                        )
+                        raise ValueError(
+                            f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
+                        )
             if not self._table_matches_scope(coordinate, routed_connector):
                 out_of_scope.append(name)
         return out_of_scope
@@ -1920,7 +1920,11 @@ class DBFuncTool(BulkQueryTools):
                 )
                 sample_rows_for_search_results = getattr(self.schema_rag, "sample_rows_for_search_results", None)
                 sample_values = (
-                    sample_rows_for_search_results(metadata) if callable(sample_rows_for_search_results) else None
+                    sample_rows_for_search_results(
+                        metadata, require_verified_samples=bool(self._additional_scoped_patterns)
+                    )
+                    if callable(sample_rows_for_search_results)
+                    else None
                 )
             else:
                 metadata, sample_values = self.schema_rag.search_similar(
@@ -1935,6 +1939,23 @@ class DBFuncTool(BulkQueryTools):
             metadata_rows: List[Dict[str, Any]] = []
             if metadata is not None and getattr(metadata, "num_rows", 1) != 0:
                 metadata_rows = self._metadata_search_rows(metadata)
+            if metadata_rows and self._additional_scoped_patterns:
+                connector = self._get_connector(datasource, database)
+                metadata_rows = [
+                    row
+                    for row in metadata_rows
+                    if row.get("table_name")
+                    and self._table_matches_scope(
+                        TableCoordinate(
+                            catalog=row["catalog_name"] or self._default_field_value("catalog", catalog, connector),
+                            database=row["database_name"]
+                            or self._default_field_value("database", rag_database, connector),
+                            schema=row["schema_name"] or self._default_field_value("schema", schema_name, connector),
+                            table=row["table_name"],
+                        ),
+                        connector,
+                    )
+                ]
             if not metadata_rows:
                 return FuncToolResult(success=1, result=result_dict)
 
@@ -1943,9 +1964,9 @@ class DBFuncTool(BulkQueryTools):
                 if description:
                     metadata_row["description"] = description
 
-            sample_rows_by_identifier = self._sample_rows_by_identifier(sample_values)
+            sample_rows_by_table = self._sample_rows_by_table(sample_values)
             result_dict["metadata"] = [
-                self._search_table_result_row(metadata_row, sample_rows_by_identifier) for metadata_row in metadata_rows
+                self._search_table_result_row(metadata_row, sample_rows_by_table) for metadata_row in metadata_rows
             ]
             return FuncToolResult(result=result_dict)
         except Exception as e:
@@ -2753,7 +2774,11 @@ class DBFuncTool(BulkQueryTools):
         # as a whole - one replaces tables, the other enumerates and reports on all of them - so
         # there is no meaningful way to honour the scope, and silently ignoring it would let a
         # scoped agent reach past its boundary. Refuse instead.
-        if self._scoped_patterns or getattr(self, "_tables_by_datasource", None) is not None:
+        if (
+            self._scoped_patterns
+            or self._additional_scoped_patterns
+            or getattr(self, "_tables_by_datasource", None) is not None
+        ):
             return None, FuncToolResult(
                 success=0,
                 error=(

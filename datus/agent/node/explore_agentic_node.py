@@ -11,6 +11,7 @@ SQL generation. It exposes only read-only tools and runs with a configurable max
 budget for fast, focused exploration.
 """
 
+import json
 from typing import ClassVar, Dict, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -33,6 +34,9 @@ READONLY_FILESYSTEM_METHODS = [
     "glob",
     "grep",
 ]
+DB_PROMPT_TOOLS = frozenset(
+    {"list_databases", "list_schemas", "list_tables", "search_table", "describe_table", "execute_sql"}
+)
 
 
 class ExploreAgenticNode(AgenticNode):
@@ -85,6 +89,9 @@ class ExploreAgenticNode(AgenticNode):
 
         # Initialize tool attributes before parent constructor
         self.db_func_tool: Optional[DBFuncTool] = None
+        self._db_tool_names: set[str] = set()
+        self._db_tool_context: Optional[tuple[Optional[str], tuple[str, ...]]] = None
+        self._initial_database: Optional[str] = None
         self.context_search_tools: Optional[ContextSearchTools] = None
         self.date_parsing_tools: Optional[DateParsingTools] = None
         self.filesystem_func_tool: Optional[FilesystemFuncTool] = None
@@ -101,7 +108,7 @@ class ExploreAgenticNode(AgenticNode):
             session_id=session_id,
         )
 
-        # Factory-created nodes receive their table scope during turn preparation.
+        # Bind late table scopes before streaming. Unscoped runs keep the setup-time database.
         self.setup_tools()
         logger.debug(f"ExploreAgenticNode tools: {len(self.tools)} tools - {[tool.name for tool in self.tools]}")
 
@@ -113,8 +120,9 @@ class ExploreAgenticNode(AgenticNode):
         if not self.agent_config:
             return
 
+        self._initial_database = getattr(self.input, "database", None)
         self.tools = []
-        self._setup_db_tools(self.input)
+        self._setup_db_tools()
         self._setup_context_search_tools()
         self._setup_readonly_filesystem_tools()
         self._setup_date_parsing_tools()
@@ -122,61 +130,69 @@ class ExploreAgenticNode(AgenticNode):
 
         logger.debug(f"Setup {len(self.tools)} explore tools: {[tool.name for tool in self.tools]}")
 
-    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        if ctx is None or not isinstance(ctx.user_input, ExploreNodeInput) or not self.agent_config:
-            return
-        user_input = ctx.user_input
-        if self.db_func_tool is not None and tuple(user_input.scoped_tables or ()) == self._db_tool_scope:
-            return
-        self.tools[:] = [tool for tool in self.tools if tool.name not in self._db_tool_names]
-        previous = self.db_func_tool
-        self._setup_db_tools(user_input)
-        self._tool_transformers_applied = False
-        if self.proxy_tool_patterns:
-            from datus.tools.proxy.proxy_tool import apply_proxy_tools
+    def _db_tool_context_for_input(self) -> tuple[Optional[str], tuple[str, ...]]:
+        scoped_tables = self.input.scoped_tables if isinstance(self.input, ExploreNodeInput) else None
+        database = self.input.database if scoped_tables else self._initial_database
+        return database, tuple(scoped_tables or ())
 
-            apply_proxy_tools(
-                self, self.proxy_tool_patterns, channel=self._proxy_tool_channel, only_tool_names=self._db_tool_names
-            )
-        if previous is not None:
-            DATABASE_CLEANUP.submit(previous.close)
-        self._apply_turn_db_context()
-
-    def _setup_db_tools(self, user_input: Optional[ExploreNodeInput]) -> None:
+    def _setup_db_tools(self):
         """Setup database tools (all are read-only)."""
-        self._db_tool_scope = tuple(user_input.scoped_tables or ()) if isinstance(user_input, ExploreNodeInput) else ()
-        self._db_tool_names = set()
+        previous = self.db_func_tool
+        self.tools = [tool for tool in self.tools if tool.name not in self._db_tool_names]
+        self._db_tool_names.clear()
         self.db_func_tool = None
+        self._db_tool_context = None
+        requested_context = self._db_tool_context_for_input()
+        database, scoped_tables = requested_context
         try:
-            db_tool = DBFuncTool(
+            db_func_tool = DBFuncTool(
                 # Same anchor the filesystem tools use, so a path the model got
                 # from glob resolves identically in load_file_as_table.
                 filesystem_root=self._resolve_workspace_root(),
                 agent_config=self.agent_config,
-                default_database=getattr(user_input, "database", None),
+                default_database=database,
                 sub_agent_name=self.get_node_name(),
-                scoped_tables=self._db_tool_scope or None,
+                additional_scoped_tables=scoped_tables or None,
                 # Explore profiles the datasource and must stay read-only;
                 # ``execute_sql`` is write-capable, so reject non-read SQL at the
                 # tool layer (the permission gate alone would defer writes to the
                 # normal ASK/ALLOW flow rather than hard-deny them).
                 read_only=True,
             )
-            if self._db_tool_scope:
+            if scoped_tables:
                 # A per-run scoped table allowlist indicates a tightly
                 # bounded profiling task. Keep the DB tool surface narrow so
                 # the model cannot drift into broader schema exploration.
                 tools = [
-                    db_tool.to_function_tool(db_tool.describe_table),
-                    db_tool.to_function_tool(db_tool.execute_sql),
+                    db_func_tool.to_function_tool(db_func_tool.describe_table),
+                    db_func_tool.to_function_tool(db_func_tool.execute_sql),
                 ]
             else:
-                tools = db_tool.available_tools()
-            self.db_func_tool = db_tool
-            self._db_tool_names = {tool.name for tool in tools}
+                tools = db_func_tool.available_tools()
+            self.db_func_tool = db_func_tool
             self.tools.extend(tools)
+            self._db_tool_names.update(tool.name for tool in tools)
+            self._db_tool_context = requested_context
         except Exception as e:
             logger.warning(f"Failed to setup database tools, continuing without: {e}")
+        finally:
+            if previous is not None and previous is not self.db_func_tool:
+                DATABASE_CLEANUP.submit(previous.close)
+
+    async def _before_stream(self, ctx: StreamRunContext) -> None:
+        if self.agent_config and self._db_tool_context_for_input() != self._db_tool_context:
+            self._setup_db_tools()
+            self._tool_transformers_applied = False
+            self._populate_tool_registry()
+            if self.proxy_tool_patterns:
+                from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+                apply_proxy_tools(
+                    self,
+                    self.proxy_tool_patterns,
+                    channel=getattr(self, "_proxy_tool_channel", None),
+                    only_tool_names=self._db_tool_names,
+                )
 
     def _setup_context_search_tools(self):
         """Setup context search tools."""
@@ -209,6 +225,15 @@ class ExploreAgenticNode(AgenticNode):
         except Exception as e:
             logger.warning(f"Failed to setup date parsing tools, continuing without: {e}")
 
+    def _database_prompt_tools(self) -> list[str]:
+        return sorted(self._visible_tool_names() & DB_PROMPT_TOOLS)
+
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        _, scoped_tables = self._db_tool_context_for_input()
+        meta["explore_db_context"] = json.dumps([scoped_tables, self._database_prompt_tools()])
+        return meta
+
     def _get_system_prompt(self, prompt_version: Optional[str] = None) -> str:
         """Get the system prompt for the explore node."""
         from datus.prompts.prompt_manager import get_prompt_manager
@@ -224,17 +249,14 @@ class ExploreAgenticNode(AgenticNode):
 
         context = {
             "has_db_tools": bool(self.db_func_tool),
+            "database_tool_names": self._database_prompt_tools(),
             "has_context_search_tools": bool(context_search_tool_names),
             "available_context_search_tools": context_search_tool_names,
             "has_filesystem_tools": bool(self.filesystem_func_tool),
             "has_date_parsing_tools": bool(self.date_parsing_tools),
             **build_datasource_prompt_context(self.agent_config),
             "workspace_root": self._resolve_workspace_root(),
-            "scoped_tables": (
-                self.input.scoped_tables
-                if isinstance(self.input, ExploreNodeInput) and self.input.scoped_tables
-                else []
-            ),
+            "scoped_tables": self._db_tool_context_for_input()[1],
         }
 
         try:

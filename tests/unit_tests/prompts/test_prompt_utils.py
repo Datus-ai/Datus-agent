@@ -28,8 +28,7 @@ class TestGetComparePrompt:
 
         with patch("datus.prompts.compare_sql_with_mcp.get_prompt_manager") as mock_gpm:
             mock_pm = mock_gpm.return_value
-            mock_pm.get_raw_template.return_value = "system content"
-            mock_pm.render_template.return_value = "user content"
+            mock_pm.render_template.side_effect = ["system content", "user content"]
             result = get_compare_prompt(sql_task, sql_query="SELECT 1", expectation="result > 0")
 
         assert len(result) == 2
@@ -57,8 +56,7 @@ class TestCompareSqlPrompt:
 
         with patch("datus.prompts.compare_sql.get_prompt_manager") as mock_gpm:
             mock_pm = mock_gpm.return_value
-            mock_pm.get_raw_template.return_value = "system"
-            mock_pm.render_template.return_value = "user"
+            mock_pm.render_template.side_effect = ["system", "user"]
             result = compare_sql_prompt(sql_task, sql_query="SELECT COUNT(*) FROM students")
 
         assert len(result) == 2

@@ -24,7 +24,7 @@ def get_compare_prompt(
     """Generate comparison prompt for MCP streaming."""
 
     pm = get_prompt_manager(agent_config=agent_config)
-    system_content = pm.get_raw_template("compare_sql_system_mcp", version=prompt_version)
+    system_content = pm.render_template("compare_sql_system_mcp", version=prompt_version, can_execute_sql=True)
     user_content = pm.render_template(
         "compare_sql_user",
         database_type=sql_task.database_type,

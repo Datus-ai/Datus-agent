@@ -292,6 +292,7 @@ class TestCompareProductFlowAcceptance:
         assert len(execute_sql_results) == 1
         assert execute_sql_results[0]["executed"] is True
         assert "row_count" in str(execute_sql_results[0]["output"])
+        assert "Use `execute_sql` to verify behavioral differences" in mock_llm_create.call_history[0]["instruction"]
         assert actions[-1].status == ActionStatus.SUCCESS
         assert actions[-1].output["success"] is True
         assert "aggregate query" in actions[-1].output["suggest"]
