@@ -329,6 +329,8 @@ NORMAL = PermissionConfig(
 # posture, so forcing them to switch to ``dangerous`` just to remove one
 # chart is hostile. ASK still gates each call via the broker.
 _AUTO_EXTRA_RULES = [
+    # Save a validated task-local definition. Formal runs have a separate confirmation boundary.
+    _rule("decision_tools", "generate_decision", PermissionLevel.ALLOW),
     *[
         _rule("ontology_tools", name, PermissionLevel.ALLOW)
         for name in (

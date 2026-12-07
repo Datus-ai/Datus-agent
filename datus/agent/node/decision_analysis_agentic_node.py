@@ -9,6 +9,7 @@ from glob import escape
 from pathlib import PurePosixPath
 from typing import Any
 
+from agents import FunctionTool
 from wcmatch import glob
 
 from datus.agent.agent_registry import ResolvedAgentDefinition
@@ -20,6 +21,8 @@ from datus.configuration.node_type import NodeType
 from datus.plugins.agents import RuntimePreparation
 from datus.schemas.agent_models import ScopedContext
 from datus.schemas.agent_spec import AgentSpec
+from datus.tools.func_tool.base import trans_to_function_tool
+from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
 from datus.tools.func_tool.decision_metric_tools import DecisionMetricTools
 from datus.utils.reference_paths import split_reference_path
 
@@ -73,6 +76,17 @@ class DecisionToolSet(ConfigurableToolSet):
         if cls.permission_category == "semantic_tools":
             return DecisionMetricTools(self.node.execution_scope, self.node.decision_context["semantic_asset"])
         return super()._create(cls)
+
+    def select(self, selections: list[str]) -> list[FunctionTool]:
+        tools = super().select(selections)
+        publish = getattr(self.node.agent_config, "decision_version_publisher", None)
+        assets = _effective_assets(self.node.decision_context, self.node.execution_scope.effective)
+        if callable(publish) and assets["metrics"]:
+            authoring = DecisionAuthoringTools(publish, assets)
+            tool = trans_to_function_tool(authoring.generate_decision)
+            tool.__datus_tool_local_only__ = True
+            tools.append(tool)
+        return tools
 
 
 class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):

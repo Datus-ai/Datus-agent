@@ -555,3 +555,75 @@ metrics:
             assert db.execute("SELECT amount FROM orders").fetchall() == [(72,)]
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decision_authoring_uses_scoped_uids_and_returns_published_card(product):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.permission.profiles import get_profile
+
+    config, server = product
+    path = "subject/semantic_models/sales/orders.yml"
+    asset = {
+        "models": [{"uid": "m", "datasourceId": "sales", "path": path}],
+        "metrics": [
+            {"uid": "count", "name": "orders", "nodeUid": "m", "path": "Selected/orders"},
+            {"uid": "hidden", "name": "other", "nodeUid": "m", "path": "Other/private"},
+        ],
+    }
+    config.agentic_nodes["decision_analysis"] = {
+        "node_class": "decision_analysis",
+        "decision_context": {"semantic_asset": asset},
+        "scoped_context": {"metrics": "Selected.orders"},
+    }
+    published = []
+
+    def publish(**draft):
+        published.append(draft)
+        if draft["code"] == "unfinished":
+            return {"diagnostics": [{"code": "parse", "message": "Expected decision."}]}
+        return {"versionId": "v00000001", "labels": draft["labels"]}
+
+    config.decision_version_publisher = publish
+    config.permissions_config = get_profile("auto")
+    config.workflow_permission_profile = "auto"
+    measure = {"metric_uid": "count", "direction": "increase"}
+    contract = {
+        "subject": "stores",
+        "subject_key": "id",
+        "outcomes": {"OK": {"action": "none", "handler": "none", "approval_required": False}},
+        "expects": ["OK.share >= 0.9"],
+        "success_metrics": [measure],
+        "guardrail_metrics": [],
+        "baseline": "previous week",
+        "comparison_group": "other stores",
+        "observation_days": 14,
+        "population": "all stores",
+        "as_of": "2026-12-01",
+        "thresholds": {},
+        "owner_source": "manager",
+    }
+    args = {
+        "code": "decision check for stores\n  OK\n  expect OK.share >= 0.9",
+        "contract": contract,
+        "bindings": {"metric_uids": ["count"], "model_uid": "m"},
+        "labels": {"OK": "正常"},
+        "locale": "zh-CN",
+    }
+    calls = [
+        ("hidden", {**args, "bindings": {"model_uid": "m", "metric_uids": ["hidden"]}}),
+        ("review", {**args, "contract": {**contract, "guardrail_metrics": [{**measure, "metric_uid": "hidden"}]}}),
+        ("invalid", {**args, "code": "unfinished"}),
+        ("saved", args),
+    ]
+    server.enqueue(*(tool_call("generate_decision", value, key) for key, value in calls), answer("Version saved."))
+    node = create_interactive_node("decision_analysis", config, execution_mode="workflow")
+    try:
+        await run_chat(config, "Save the agreed decision.", node=node)
+        results = {m["tool_call_id"]: m["content"] for m in server.requests[-1]["messages"] if m["role"] == "tool"}
+        assert "metric_scope" in results["hidden"] and "metric_scope" in results["review"]
+        assert "Expected decision." in results["invalid"]
+        assert "v00000001" in results["saved"]
+        assert published == [{**args, "base_version_id": None, "code": code} for code in ("unfinished", args["code"])]
+    finally:
+        await node.aclose()
