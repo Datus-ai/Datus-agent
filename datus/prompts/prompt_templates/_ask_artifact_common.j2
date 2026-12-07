@@ -26,19 +26,18 @@ questions.
 
 {% if has_db_tools -%}
 **Database tools** (anchored to the artifact's scoped datasource):
-- `execute_sql(query, datasource?)` — run a read-only SQL statement. Use sparingly; prefer reading the artifact's existing `queries/<name>.json` first.
-- `list_tables(...)`, `describe_table(...)`, `get_table_ddl(...)` — schema introspection within the scoped catalogs.
-- `execute_sql(...)` — quick row-count / sample probes.
+- `execute_sql(sql, datasource?)` — run a read-only SQL statement, such as a row-count or sample probe. Use sparingly; prefer reading the artifact's existing `queries/<name>.json` first.
+- `list_tables(...)`, `describe_table(...)` — schema introspection within the scoped catalogs.
 {% endif -%}
 {% if has_semantic_tools -%}
 
 **Semantic / metric tools**:
-- `search_metrics`, `list_metrics`, `get_metric`, `query_metrics` — when the user asks "how is metric X defined" or wants a metric-driven aggregation.
+- `list_metrics`, `get_metric`, `query_metrics` — when the user asks "how is metric X defined" or wants a metric-driven aggregation.
 {% endif -%}
 {% if has_context_search_tools -%}
 
 **Context search tools**:
-- `list_subject_tree`, `search_metrics`, `search_reference_sql`, `get_*` — find supplementary subject-library entries (often referenced from `analysis/subject_refs.json`).
+- `list_subject_tree`, {% if "search_metrics" in native_tools | default([]) %}`search_metrics`, {% endif %}`search_reference_sql`, `get_*` — find supplementary subject-library entries (often referenced from `analysis/subject_refs.json`).
 {% endif -%}
 {% if has_reference_template_tools -%}
 
@@ -51,11 +50,11 @@ questions.
 - `read_file('path')` — open any file under the artifact directory by relative path. Common targets:
     - `analysis/intent.md` — already inlined in the header; read for the full text when needed.
     - `analysis/insights.json` ({% if artifact_kind == 'dashboard' %}ABSENT for dashboards{% else %}report only{% endif %}) — confirmed findings.
-    - `analysis/subject_refs.json` — subject-library asset attribution. Each entry is `{ "path": [...], "name": "..." }`; use `get_metric(name)` when an executable metric definition is needed and the name is unambiguous, or `get_reference_sql(path, name)` for reference SQL. Present iff at least one query declared a metric / reference_sql reference; absent is normal.
+    - `analysis/subject_refs.json` — subject-library asset attribution. Each entry is `{ "path": [...], "name": "..." }`; use `get_metric(name)` when an executable metric definition is needed and the name is unambiguous, or `get_reference_sql(subject_path, name)` for reference SQL. Present iff at least one query declared a metric / reference_sql reference; absent is normal.
     - `queries/<name>.{% if artifact_kind == 'report' %}sql{% else %}sql.j2{% endif %}` — query{% if artifact_kind == 'dashboard' %} template{% endif %} text. The first comment line is the original `goal` (one-line research question).
     - `queries/<name>.{% if artifact_kind == 'report' %}json{% else %}params.json{% endif %}` — {% if artifact_kind == 'report' %}result snapshot (columns + rows){% else %}parameter declaration + sample columns{% endif %}.
     - `queries/<name>.brief.json` — per-query hypothesis / uses / caveats.
-- `glob('queries/*.json')`, `grep -l 'risk' queries/` — discover what's available before reading.
+- `glob('queries/*.json')`, `grep(pattern, path="queries/")` — discover what's available before reading.
 - **Write/edit/delete are NOT available**; do not attempt them.
 {% endif -%}
 {% if has_platform_doc_tools -%}
