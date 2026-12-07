@@ -129,12 +129,14 @@ class TestChatMetricTools:
         context = node.context_search_tools
         channel = ToolResultChannel()
         apply_proxy_tools(node, ["filesystem_tools.*"], channel=channel)
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert "search_metrics" not in {tool.name for tool in node.tools}
         preserved_names = node.proxied_tool_names | {"execute_sql", "query_metrics"}
         existing_tools = {tool.name: tool for tool in node.tools if tool.name in preserved_names}
 
         assert tree.rename(["ArchivedFinance"], ["Finance"]) is True
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert node.context_search_tools is context
         assert "search_metrics" in {tool.name for tool in node.tools}
@@ -413,6 +415,7 @@ class TestChatMetricTools:
     def test_session_snapshot_tracks_tools_and_replays_when_unchanged(self, real_agent_config, mock_llm_create):
         session_id = "chat_session_metric_tools_snapshot"
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, session_id=session_id)
+        node._prepare_turn_tools()
         prompt = node._get_session_system_prompt()
         meta = node._system_prompt_snapshot_meta(None)
         assert "## Explaining a Change" in prompt
@@ -425,11 +428,18 @@ class TestChatMetricTools:
         resumed._system_prompt_snapshot_meta(None)
         assert resumed.tools is before
         assert tuple(resumed.tools) == before_tools
-        assert resumed._get_session_system_prompt() == prompt
+        resumed._prepare_turn_tools()
+        prepared = tuple(resumed.tools)
+        with patch.object(resumed, "_get_system_prompt", wraps=resumed._get_system_prompt) as render:
+            assert resumed._get_session_system_prompt() == prompt
+        render.assert_not_called()
+        assert tuple(resumed.tools) == prepared
+        assert [tool.name for tool in resumed.tools] == [tool.name for tool in node.tools]
         assert resumed._system_prompt_snapshot_meta(None) == meta
 
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
+        node._prepare_turn_tools()
         restricted = node._get_session_system_prompt()
         assert "## Explaining a Change" not in restricted
         assert "## Metric Queries" not in restricted
@@ -437,10 +447,58 @@ class TestChatMetricTools:
 
         node.node_config["tools"] = "semantic_tools.attribute_metrics,semantic_tools.attribute_dimensions"
         node._rebuild_tools()
+        node._prepare_turn_tools()
         metric_only = node._get_session_system_prompt()
         assert "## Explaining a Change" in metric_only
         assert "generate and execute read-only SQL here" not in metric_only
         assert node._get_session_system_prompt() == metric_only
+
+    @pytest.mark.asyncio
+    async def test_live_context_search_grant_and_prompt_track_mounted_tools(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        from datus.agent.node.node_factory import create_node_input
+        from datus.prompts.prompt_manager import PromptManager
+        from datus.storage.metric.store import MetricRAG
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
+
+        MetricRAG(real_agent_config).store_batch(
+            [{"name": "net", "semantic_model_name": "ledger", "subject_path": ["Finance"], "description": "Net amount"}]
+        )
+        real_agent_config.restrict_tool_visibility = True
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
+        render = PromptManager.render_template
+        tool_contexts = []
+
+        def capture(manager, template_name, **kwargs):
+            if template_name == "chat_system":
+                tool_contexts.append((kwargs["tool_names"], kwargs["native_tools"], kwargs["has_task_tool"]))
+            return render(manager, template_name=template_name, **kwargs)
+
+        monkeypatch.setattr(PromptManager, "render_template", capture)
+        denied = PermissionConfig(
+            rules=[
+                PermissionRule(tool="context_search_tools", pattern="search_metrics", permission="deny"),
+                PermissionRule(tool="sub_agent_tools", pattern="task", permission="deny"),
+            ]
+        )
+        try:
+            turn_tools = []
+            for permissions in (None, denied, None):
+                node.permission_manager.switch_profile("dangerous", user_overrides=permissions)
+                node.input = create_node_input("Find the net amount metric", node)
+                mock_llm_create.reset(responses=[build_simple_response("Reviewed metric access.")])
+                actions = [action async for action in node.execute_stream()]
+                assert actions[-1].status == ActionStatus.SUCCESS
+                turn_tools.append((mock_llm_create.call_history[-1]["tools"], [tool.name for tool in node.tools]))
+            assert ["search_metrics" in sent for sent, _ in turn_tools] == [True, False, True]
+            for (sent, mounted), (names, native_tools, has_task) in zip(turn_tools, tool_contexts, strict=True):
+                assert names == sorted(sent) == sorted(mounted)
+                assert native_tools == names
+                assert has_task == ("task" in sent)
+            assert [has_task for _, _, has_task in tool_contexts[:2]] == [True, False]
+        finally:
+            await node.aclose()
 
     @pytest.mark.asyncio
     async def test_chat_defers_native_initialization_but_authoring_retains_it(

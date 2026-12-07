@@ -285,6 +285,7 @@ async def test_malformed_native_arguments_return_retryable_tool_error(real_agent
         tool = next(item for item in node.tools if item.name == "execute_sql")
         arguments = '{"sql":"SELECT 1"'
         context = ToolContext(context=None, tool_name=tool.name, tool_call_id="repaired", tool_arguments=arguments)
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
 
         await hooks.on_tool_start(context, None, tool)

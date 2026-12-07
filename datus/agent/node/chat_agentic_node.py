@@ -10,9 +10,7 @@ chat interactions with markdown output, database/filesystem tool support,
 skills, and permissions. This node is fully independent from GenSQLAgenticNode.
 """
 
-import hashlib
-import json
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Sequence
+from typing import ClassVar, Dict, List, Literal, Optional, Sequence
 
 from agents import FunctionTool, Tool
 
@@ -50,6 +48,12 @@ class ChatAgenticNode(AgenticNode):
     - Plan mode (state and tooling provided by ``AgenticNode`` base class)
     - Session-based conversation management with MCP server integration
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = True
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
 
     DEFAULT_SUBAGENTS = "*"
     result_class = ChatNodeResult
@@ -249,7 +253,7 @@ class ChatAgenticNode(AgenticNode):
             self._setup_filesystem_tools()
         if self._family_enabled(selected, "lineage_tools"):
             self._setup_lineage_tools()
-        if self._family_enabled(selected, "memory_tools"):
+        if type(self).ALLOW_MEMORY_TOOLS and self._family_enabled(selected, "memory_tools"):
             self._setup_memory_tools()
         # self.bash_tool was created in AgenticNode.__init__, so leaving it in
         # place is what mounts it — dropping the reference is the only way to
@@ -428,16 +432,6 @@ class ChatAgenticNode(AgenticNode):
         except Exception as e:
             logger.error(f"Failed to setup skill tools: {e}")
 
-    # ── Lazy re-injection gates ────────────────────────────────────────
-    #
-    # `AgenticNode._ensure_lazy_tools_mounted` re-adds bash, skills, memory and
-    # web on every prompt build and on a snapshot-cache hit — AFTER setup_tools
-    # already decided what this node may have. Without these gates the exclusion
-    # holds only until the first prompt is built, and memory is the worst case:
-    # the base *re-creates* the instance when it finds None, so clearing it in
-    # setup_tools is not enough on its own. The ask_* subclass hit the same
-    # bypass and gates it the same way.
-
     def _ensure_bash_tool_in_tools(self) -> None:
         if not self._family_enabled(self._selected_tool_families(), "bash_tools"):
             return
@@ -465,19 +459,7 @@ class ChatAgenticNode(AgenticNode):
         super()._ensure_memory_tool_in_tools()
 
     def _ensure_web_tools_in_tools(self) -> None:
-        selected = self._selected_tool_families()
-        if not self._family_enabled(selected, "web_tool"):
-            # Scrub rather than just skip: the base resolves provider-native
-            # builtins too, and a stale local web tool left in the list would
-            # still be offered to the model.
-            from datus.tools.func_tool.web_tool import WebTool
-
-            web_names = set(WebTool.all_tools_name())
-            self.tools = [t for t in (self.tools or []) if getattr(t, "name", None) not in web_names]
-            self._builtin_web_tools = {"web_search": False, "web_fetch": False}
-            self._web_tool = None
-            return
-        super()._ensure_web_tools_in_tools()
+        super()._ensure_web_tools_in_tools(enabled=self._family_enabled(self._selected_tool_families(), "web_tool"))
 
     def install_host_tools(self, tools: Sequence[FunctionTool]) -> None:
         """Attach tools from the current trusted API host to this node only."""
@@ -658,43 +640,35 @@ class ChatAgenticNode(AgenticNode):
             for tool in task_tools:
                 tool.description = description
 
-    def _get_session_system_prompt(
-        self, prompt_version: Optional[str] = None, template_context: Optional[Dict[str, Any]] = None
-    ) -> str:
-        context_tools = getattr(self, "context_search_tools", None)
-        if context_tools is not None and self._family_enabled(self._selected_tool_families(), "context_search_tools"):
-            candidates = self._available_context_search_tools()
-            available = {tool.name for tool in candidates}
-            previous = getattr(self, "_context_search_tool_names", set())
-            if available != previous:
-                removed = previous - available
-                self.tools = [tool for tool in self.tools if tool.name not in removed]
-                mounted = {tool.name for tool in self.tools}
-                added = [tool for tool in candidates if tool.name not in previous and tool.name not in mounted]
-                self.tools.extend(added)
-                self._context_search_tool_names = available
-                self._tool_transformers_applied = False
-                self._populate_tool_registry()
-                patterns = getattr(self, "proxy_tool_patterns", None)
-                if patterns:
-                    from datus.tools.proxy.proxy_tool import apply_proxy_tools
+    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
+        super()._refresh_turn_tools(ctx)
+        candidates = (
+            self._available_context_search_tools()
+            if self._family_enabled(self._selected_tool_families(), "context_search_tools")
+            else []
+        )
+        available = {tool.name for tool in candidates}
+        removed = getattr(self, "_context_search_tool_names", set()) - available
+        mounted = self._visible_tool_names()
+        # Permission filtering can remove a tool without changing discovery.
+        # Compare against the actual list so restoring a grant remounts it.
+        added = [tool for tool in candidates if tool.name not in mounted]
+        self._context_search_tool_names = available
+        if not removed and not added:
+            return
+        self.tools[:] = [tool for tool in self.tools if tool.name not in removed]
+        self._mount_missing_tools(added)
+        self._populate_tool_registry()
+        patterns = getattr(self, "proxy_tool_patterns", None)
+        if patterns and added:
+            from datus.tools.proxy.proxy_tool import apply_proxy_tools
 
-                    apply_proxy_tools(
-                        self,
-                        patterns,
-                        channel=getattr(self, "_proxy_tool_channel", None),
-                        only_tool_names={tool.name for tool in added},
-                    )
-        # Stabilize lazy mounting and invocation-local restrictions before
-        # fingerprinting the tool surface that controls template rendering.
-        self._ensure_lazy_tools_mounted()
-        self._apply_init_tool_scope()
-        return super()._get_session_system_prompt(prompt_version, template_context)
-
-    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
-        meta = super()._system_prompt_snapshot_meta(prompt_version)
-        meta["tool_names_sha256"] = hashlib.sha256(json.dumps(sorted(self._visible_tool_names())).encode()).hexdigest()
-        return meta
+            apply_proxy_tools(
+                self,
+                patterns,
+                channel=getattr(self, "_proxy_tool_channel", None),
+                only_tool_names={tool.name for tool in added},
+            )
 
     def _get_system_prompt(
         self,
@@ -726,9 +700,10 @@ class ChatAgenticNode(AgenticNode):
             agent_config=self.agent_config,
             workspace_root=self._resolve_workspace_root(),
         )
-        context["has_task_tool"] = bool(self.sub_agent_task_tool)
+        context["has_task_tool"] = "task" in exposed
         context["has_ask_user_tool"] = "ask_user" in exposed
         context["tool_names"] = sorted(exposed)
+        context["native_tools"] = context["tool_names"]
         context["has_export_query"] = "export_query" in exposed
         # Web tools (web_search / web_fetch) are NOT advertised in the system
         # prompt: their own tool-schema descriptions document usage, and prompt

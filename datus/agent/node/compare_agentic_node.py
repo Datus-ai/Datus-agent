@@ -1,6 +1,6 @@
 """CompareAgenticNode shim for backwards compatibility."""
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional
 
 import json_repair
 
@@ -25,6 +25,12 @@ class CompareAgenticNode(AgenticNode):
     workflow. It prepares comparison prompts, manages tool execution, and
     produces structured comparison results.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     result_class = CompareResult
 

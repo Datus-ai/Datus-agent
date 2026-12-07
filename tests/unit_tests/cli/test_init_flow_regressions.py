@@ -209,6 +209,8 @@ def test_setup_error_restores_tools_and_current_session(real_agent_config, mock_
 
 
 def test_refresh_reapplies_limits_and_cleanup_restores_surface(real_agent_config, mock_llm_create, tmp_path):
+    from datus.schemas.chat_agentic_node_models import ChatNodeInput
+
     chat = chat_for(real_agent_config, tmp_path)
     node = chat.get_or_create_node()
     original_tools, servers, web = node.tools, node.mcp_servers, getattr(node, "_builtin_web_tools", None)
@@ -217,10 +219,14 @@ def test_refresh_reapplies_limits_and_cleanup_restores_surface(real_agent_config
         with run.activate(node):
             for _ in range(2):
                 node.setup_tools()
+                node._prepare_turn_tools()
                 node._get_session_system_prompt()
                 assert not {"execute_sql", "bash", "task", "confirm_plan"} & {t.name for t in node.tools}
                 assert {"todo_list", "todo_read", "todo_write", "todo_update"} <= {t.name for t in node.tools}
                 assert node.mcp_servers == {} and getattr(node, "_builtin_web_tools", None) is None
+                prompt = node._build_enhanced_message(ChatNodeInput(user_message="Inspect metadata", plan_mode=True))
+                assert "## Plan File Info" not in prompt
+                assert not node.workflow_prompt_sent
             raise RuntimeError("after refresh")
     assert (
         node.tools is original_tools
@@ -292,7 +298,7 @@ async def test_plugin_refresh_keeps_metadata_guard_callable(real_agent_config, m
         node.tools = [trans_to_function_tool(describe_table)]
         for table in ["orders", "customers"]:
             node._tool_transformers_applied = False
-            node._apply_init_tool_scope()
+            node._prepare_turn_tools()
             tool = next(t for t in node.tools if t.name == "describe_table")
             result = await asyncio.wait_for(tool.on_invoke_tool(None, json.dumps({"table_name": table})), timeout=1)
             assert result["success"] == 1

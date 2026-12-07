@@ -5,7 +5,7 @@
 Hosts supply independent context, artifact output and session roots.
 """
 
-from typing import Optional
+from typing import ClassVar, Optional
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.tools.registry.contracts import tool_definition
@@ -13,6 +13,12 @@ from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, builtin_tool
 
 
 class AnalyticsExplorerAgenticNode(ChatAgenticNode):
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
+
     NODE_NAME = "analytics_explorer"
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
     _db_read_only = SUBAGENT_POLICIES[NODE_NAME].db_read_only
@@ -27,6 +33,9 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
         return self._analytics_node_name
 
     def setup_tools(self):
+        # Custom instance names use the type's builtin template by default.
+        if not self.node_config.get("system_prompt"):
+            self.node_config["system_prompt"] = self.NODE_NAME
         # Hosts may narrow the builtin policy (for example on publications).
         # Missing configuration gets defaults; explicit empty scope stays empty.
         self.node_config.setdefault("tools", ",".join(builtin_tools(self.NODE_NAME)))
@@ -75,12 +84,6 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
             or definition.category == "skills"
             or (definition.tool_id == "sub_agent_tools.task" and self.NODE_NAME == "analytics_builder")
         ]
-
-    def _get_system_prompt(self, *args, **kwargs):
-        # Custom instance names must use the type's builtin template.
-        if not self.node_config.get("system_prompt"):
-            self.node_config["system_prompt"] = self.NODE_NAME
-        return super()._get_system_prompt(*args, **kwargs)
 
 
 class AnalyticsBuilderAgenticNode(AnalyticsExplorerAgenticNode):

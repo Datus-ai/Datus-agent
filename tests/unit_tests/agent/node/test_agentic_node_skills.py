@@ -187,6 +187,7 @@ class TestFinalizeSystemPrompt:
         node.skill_func_tool = SkillFuncTool(manager=skill_manager, node_name="test_node")
 
         base_prompt = "This is the base system prompt."
+        node._prepare_turn_tools()
         result = node._finalize_system_prompt(base_prompt)
 
         # Should append skills XML
@@ -217,6 +218,7 @@ class TestFinalizeSystemPrompt:
         monkeypatch.setattr(node, "_inject_response_language", lambda p: p)
 
         base_prompt = "This is the base system prompt."
+        node._prepare_turn_tools()
         result = node._finalize_system_prompt(base_prompt)
 
         assert result.startswith(base_prompt)
@@ -225,24 +227,19 @@ class TestFinalizeSystemPrompt:
         assert "(none)" in result
         assert "subagent" in result.lower()
 
-    def test_calls_ensure_skill_tools(self, mock_agent_config, skill_manager):
-        """Verify _ensure_skill_tools_in_tools() is called."""
-        mock_agent_config.agentic_nodes = {"test_node": {"skills": "sql-*"}}
-
-        node = MinimalAgenticNode(
-            node_id="test4",
-            description="Test node",
-            node_type="chat",
-            agent_config=mock_agent_config,
-        )
+    def test_finalize_preserves_prepared_tool_list(self, mock_agent_config, skill_manager):
+        node = create_test_node("finalize_tools", mock_agent_config)
         node.skill_manager = skill_manager
         node.skill_func_tool = SkillFuncTool(manager=skill_manager, node_name="test_node")
-        node.tools = []
+        node._prepare_turn_tools()
+        tools = node.tools
+        before = tuple(tools)
 
-        # Patch _ensure_skill_tools_in_tools to verify it's called
-        with patch.object(node, "_ensure_skill_tools_in_tools", wraps=node._ensure_skill_tools_in_tools) as mock_ensure:
-            node._finalize_system_prompt("Base prompt")
-            mock_ensure.assert_called_once()
+        node._finalize_system_prompt("Base prompt")
+
+        assert "load_skill" in {tool.name for tool in before}
+        assert node.tools is tools
+        assert tuple(node.tools) == before
 
 
 class TestEnsureSkillToolsInTools:
@@ -748,17 +745,9 @@ class TestSkillIntegrationEdgeCases:
         assert "report-generator" in xml
         assert "data-profiler" not in xml
 
-    def test_finalize_prompt_with_existing_tools(self, mock_agent_config, skill_manager):
-        """Test that finalize_system_prompt preserves existing tools."""
+    def test_prepare_turn_preserves_existing_tools_when_mounting_skills(self, mock_agent_config, skill_manager):
+        """Add the skill loader while retaining already mounted tools."""
         mock_agent_config.agentic_nodes = {"test_node": {"skills": "sql-*"}}
-        # BashTool is fail-closed when no permission manager exists; wire a
-        # permissive config so the lazy injector includes ``bash``.
-        mock_agent_config.permissions_config = PermissionConfig(default_permission=PermissionLevel.ALLOW)
-        mock_agent_config.active_profile_name = "normal"
-        # Local web_search is mounted only when a Tavily key resolves; pin one so
-        # the count is deterministic without depending on the CI env (no keys).
-        mock_agent_config.tavily_api_key = "test-key"
-
         node = MinimalAgenticNode(
             node_id="test24",
             description="Test node",
@@ -775,23 +764,10 @@ class TestSkillIntegrationEdgeCases:
         existing_tool2.name = "tool2"
         node.tools = [existing_tool1, existing_tool2]
 
-        base_prompt = "Base prompt"
-        node._finalize_system_prompt(base_prompt)
+        node._prepare_turn_tools()
 
-        # Should have all tools: 2 existing + 1 skill tool + 1 bash tool +
-        # 2 memory tools (this node is a main agent, so add_memory/edit_memory
-        # are lazy-injected alongside skills and bash) + 2 web tools
-        # (web_search/web_fetch, mounted unconditionally for the local backend).
-        assert len(node.tools) == 8
-        tool_names = [t.name for t in node.tools]
-        assert "tool1" in tool_names
-        assert "tool2" in tool_names
-        assert "load_skill" in tool_names
-        assert "bash" in tool_names
-        assert "add_memory" in tool_names
-        assert "edit_memory" in tool_names
-        assert "web_search" in tool_names
-        assert "web_fetch" in tool_names
+        assert node.tools[:2] == [existing_tool1, existing_tool2]
+        assert [tool.name for tool in node.tools] == ["tool1", "tool2", "load_skill"]
 
     def test_setup_exception_handling(self, mock_agent_config):
         """Test that setup exceptions are handled gracefully."""
@@ -994,6 +970,10 @@ class TestSkillAllowedAgentsConsistency:
         assert "grafana-dashboard" in dashboard_names
 
 
+class BashEnabledNode(MinimalAgenticNode):
+    ALLOW_BASH_TOOL = True
+
+
 class TestBashToolToggle:
     """``agent.bash.enabled`` controls whether ``BashTool`` is instantiated."""
 
@@ -1013,7 +993,7 @@ class TestBashToolToggle:
         # Mock(spec=AgentConfig) makes ``bash_tool_enabled`` resolve to a
         # truthy Mock — equivalent to the production default of ``True``.
         self._wire_permissions(mock_agent_config)
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_toggle_default",
             description="Test node",
             node_type="chat",
@@ -1031,7 +1011,7 @@ class TestBashToolToggle:
         self._wire_permissions(mock_agent_config)
         mock_agent_config.bash_tool_enabled = False
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_toggle_off",
             description="Test node",
             node_type="chat",
@@ -1060,7 +1040,7 @@ class TestBashToolToggle:
         # so ``node.permission_manager`` stays ``None``.
         mock_agent_config.permissions_config = None
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_toggle_no_perm",
             description="Test node",
             node_type="chat",
@@ -1084,7 +1064,7 @@ class TestBashToolToggle:
         self._wire_permissions(mock_agent_config)
         mock_agent_config.bash_allowed_patterns = ["datus*"]
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_patterns_passthrough",
             description="Test node",
             node_type="chat",
@@ -1106,7 +1086,7 @@ class TestBashToolToggle:
         # Mock(spec=AgentConfig) resolves the attribute to a truthy Mock —
         # exactly the non-list shape the fallback must absorb.
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_patterns_fallback",
             description="Test node",
             node_type="chat",
@@ -1123,7 +1103,7 @@ class TestBashToolToggle:
         self._wire_permissions(mock_agent_config)
         mock_agent_config.config_mutable = False
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_managed_plugin_context",
             description="Test node",
             node_type="chat",
@@ -1139,7 +1119,7 @@ class TestBashToolToggle:
         self._wire_permissions(mock_agent_config)
         mock_agent_config.config_mutable = True
 
-        node = MinimalAgenticNode(
+        node = BashEnabledNode(
             node_id="bash_local_plugin_context",
             description="Test node",
             node_type="chat",

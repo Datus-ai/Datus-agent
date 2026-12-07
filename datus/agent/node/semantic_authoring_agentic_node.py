@@ -5,7 +5,7 @@
 """Shared runtime for semantic authoring agentic nodes."""
 
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
+from typing import Any, AsyncGenerator, ClassVar, Dict, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -34,6 +34,12 @@ class SemanticAuthoringAgenticNode(AgenticNode):
     - Dosi runtime integration
     - Session-based conversation management
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME = "semantic_authoring"
     INCLUDE_OSI_CORE_SPEC = False
@@ -135,9 +141,6 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         self.osi_target_state.reset()
         if self.osi_target_tools is not None:
             self.osi_target_tools.invalidate_inventory()
-
-    def _ensure_bash_tool_in_tools(self) -> None:
-        """Keep semantic authoring on its narrow filesystem surface."""
 
     def _make_filesystem_tool(self, **kwargs):
         """Build restricted model-file access with request-local authoring state."""

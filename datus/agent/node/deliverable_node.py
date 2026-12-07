@@ -104,6 +104,12 @@ class DeliverableAgenticNode(AgenticNode):
     loop) is provided by this class.
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
     # ── subclass-provided class constants ─────────────────────────────
 
     #: Name used by ``get_node_name()`` and by the skill system's

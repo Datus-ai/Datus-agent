@@ -15,7 +15,7 @@ interactive and workflow executions.
 import os
 import re
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import ClassVar, List, Literal, Optional
 
 import yaml
 
@@ -44,6 +44,12 @@ class SqlSummaryAgenticNode(AgenticNode):
       syncs it to the Knowledge Base (node fails when the sync fails)
     - Session-based conversation management
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     result_class = SqlSummaryNodeResult
 

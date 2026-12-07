@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from agents import FunctionTool
@@ -139,6 +139,12 @@ class AgentRuntimeHost:
 class ConfigurableAgenticNode(AgenticNode):
     """One standard AgenticNode loop, with optional per-instance business state."""
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
+
     result_class = ConfigurableNodeResult
 
     def __init__(
@@ -252,6 +258,10 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _ensure_lazy_tools_mounted(self) -> None:
         # Every model-visible capability is assembled once in prepare_turn.
+        return None
+
+    def _prepare_turn_tools(self, ctx: StreamRunContext | None = None) -> None:
+        # The staged runtime owns tool assembly and semantic draft transitions.
         return None
 
     def _system_prompt_template_name(self) -> str:
@@ -471,6 +481,7 @@ class ConfigurableAgenticNode(AgenticNode):
 
             apply_proxy_tools(self, self.proxy_tool_patterns, channel=getattr(self, "_proxy_tool_channel", None))
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
 
     def _apply_semantic_plan_review(self) -> None:
         from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
@@ -523,6 +534,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.permission_hooks.sql_file_allowed = self.execution_scope.allows_file
 
     async def _authorize_host_tool(self, identity: str, arguments: dict[str, Any]) -> tuple[FunctionTool, ToolContext]:
+        self._filter_permission_denied_tools()
         self._ensure_tool_transformers()
         tool = next((item for item in self.tools if tool_definition(item).tool_id == identity), None)
         if tool is None or identity not in {tool_definition(item).tool_id for item in self._native_tools}:
@@ -643,7 +655,7 @@ class ConfigurableAgenticNode(AgenticNode):
         from datus.prompts.prompt_manager import get_prompt_manager
         from datus.utils.node_utils import build_datasource_prompt_context
 
-        self._ensure_interaction_channel()
+        self._ensure_tool_transformers()
         context = build_datasource_prompt_context(self.agent_config)
         context.update(
             native_tools=", ".join(tool.name for tool in self.tools),
@@ -707,6 +719,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self._tool_transformers_applied = False
         self._filter_permission_denied_tools()
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
         return receipt
 
     def _tool_ids_allowed_by_profile(self, selected: list[str]) -> set[str]:

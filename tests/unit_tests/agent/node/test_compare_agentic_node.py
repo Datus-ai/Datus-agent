@@ -145,6 +145,36 @@ class TestCompareAgenticNodeExecution:
         assert "explanation" in output
         assert "suggest" in output
 
+    @pytest.mark.parametrize("resume", [False, True], ids=["reused-node", "resumed-node"])
+    @pytest.mark.asyncio
+    async def test_compare_cold_and_cached_turn_use_the_same_tools(self, real_agent_config, mock_llm_create, resume):
+        from unittest.mock import patch
+
+        response = build_simple_response(json.dumps({"explanation": "The query matches.", "suggest": ""}))
+        mock_llm_create.reset(responses=[response, response])
+        node = _create_compare_node(real_agent_config)
+        node.input = _create_compare_input()
+        first_actions = [action async for action in node.execute_stream()]
+        assert first_actions[-1].status == ActionStatus.SUCCESS
+        first = mock_llm_create.call_history[-1]
+
+        if resume:
+            session_id = node.session_id
+            await node.aclose()
+            node = _create_compare_node(real_agent_config, session_id=session_id)
+        try:
+            node.input = _create_compare_input()
+            with patch.object(node, "_get_system_prompt", wraps=node._get_system_prompt) as render:
+                second_actions = [action async for action in node.execute_stream()]
+            assert second_actions[-1].status == ActionStatus.SUCCESS
+            render.assert_not_called()
+            second = mock_llm_create.call_history[-1]
+            assert first["instruction"] == second["instruction"]
+            assert first["tools"] == second["tools"]
+            assert {"describe_table", "ask_user"} <= set(second["tools"])
+        finally:
+            await node.aclose()
+
     @pytest.mark.asyncio
     async def test_compare_with_tool_calls(self, real_agent_config, mock_llm_create):
         """LLM calls read_query tool to verify, then responds with comparison."""

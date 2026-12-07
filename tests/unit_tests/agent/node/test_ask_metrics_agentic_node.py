@@ -36,6 +36,7 @@ def test_real_query_node_keeps_the_interaction_channel_on_rebuild(
     )
     for _ in range(2):
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert sum(tool.name == "ask_user" for tool in captured_tools) == int(mode == "interactive")
@@ -58,6 +59,7 @@ def test_custom_delegation_preserves_parent_execution_and_profile(real_agent_con
     node = tool._create_node("custom_reader")
     assert node.execution_mode == mode
     assert node.permission_manager.active_profile == ("auto" if mode == "interactive" else "dangerous")
+    node._prepare_turn_tools()
     node._compose_hooks()
     assert sum(t.name == "ask_user" for t in node.tools) == int(mode == "interactive")
 
@@ -85,6 +87,7 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
     question = None
     await asyncio.sleep(0)
     try:
+        node._prepare_turn_tools()
         node._compose_hooks()
         question = asyncio.create_task(
             node.ask_user_tool.ask_user([{"question": "Continue reading?", "options": ["Proceed", "Cancel"]}])

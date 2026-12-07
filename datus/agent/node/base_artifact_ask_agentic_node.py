@@ -62,6 +62,7 @@ from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from agents import Tool
 
+from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
 from datus.configuration.agent_config import AgentConfig
@@ -140,6 +141,12 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
     * :pyattr:`ARTIFACT_ROOT_DIR_NAME` — ``"reports"`` / ``"dashboards"``
       (directory under ``project_root`` where the bound slug lives).
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = True
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME: ClassVar[str] = "ask_artifact"
     ARTIFACT_KIND: ClassVar[Literal["report", "dashboard"]] = "report"
@@ -455,19 +462,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
 
     # ── Lazy-injection gates (honor the whitelist post-setup_tools) ─────
 
-    def _ensure_memory_tool_in_tools(self) -> None:
-        """Artifact ask whitelists do not grant memory mutation tools."""
-
     def _ensure_bash_tool_in_tools(self) -> None:
-        """Gate :class:`AgenticNode`'s lazy bash re-injection on the whitelist.
-
-        ``_finalize_system_prompt`` re-adds ``bash`` to
-        ``self.tools`` on every prompt build — AFTER ``setup_tools()`` already
-        pruned it — which silently re-exposes bash on an ask_* agent whose
-        ``tools`` never granted ``bash_tools`` (the model then sees it in its
-        SDK tool list and offers/runs shell commands). Skip the re-injection
-        unless the whitelist actually grants the group.
-        """
         if not self._group_whitelisted("bash_tools"):
             return
         super()._ensure_bash_tool_in_tools()
@@ -478,24 +473,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         return super()._lazy_skill_tools()
 
     def _ensure_web_tools_in_tools(self) -> None:
-        """Gate :class:`AgenticNode`'s lazy web-tool re-injection on the whitelist.
-
-        Same prompt-build / snapshot-replay bypass as bash and skills (see
-        :meth:`_ensure_bash_tool_in_tools`): the base injector re-adds
-        ``web_search`` / ``web_fetch`` (and resolves provider-native builtins)
-        on every rebuild, which would silently grant web access to an ask_*
-        agent whose ``tools`` whitelist never requested ``web_tool``. Skip — and
-        scrub any stale local web tools + builtin flags — unless whitelisted.
-        """
-        if not self._group_whitelisted("web_tool"):
-            from datus.tools.func_tool.web_tool import WebTool
-
-            web_names = set(WebTool.all_tools_name())
-            self.tools = [t for t in (self.tools or []) if getattr(t, "name", None) not in web_names]
-            self._builtin_web_tools = {"web_search": False, "web_fetch": False}
-            self._web_tool = None
-            return
-        super()._ensure_web_tools_in_tools()
+        AgenticNode._ensure_web_tools_in_tools(self, enabled=self._group_whitelisted("web_tool"))
 
     def _get_available_skills_context(self) -> str:
         """Suppress the skills XML when ``skills`` isn't whitelisted.
@@ -873,6 +851,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         # Ask consultants never carry the task() delegation tool; set it
         # explicitly so a shared partial can't advertise a tool they lack.
         context["has_task_tool"] = False
+        context["native_tools"] = sorted(exposed)
         # Web tools are not advertised in the prompt (see ChatAgenticNode):
         # their tool-schema descriptions document usage on their own.
         context["active_profile"] = getattr(self.agent_config, "active_profile_name", None) or "normal"
@@ -917,16 +896,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         appends — the project ``AGENTS.md`` block and the persistent-memory
         instructions — which are noise for an agent scoped to one artifact and
         only widen the capability surface the model believes it has. Keeps the
-        whitelisted tool injections (gated to the configured ``tools``; no-op
-        otherwise), the skills XML (suppressed unless ``skills`` is
-        whitelisted), and the response-language directive.
+        whitelisted skills XML and response-language directive.
         """
-        # Re-inject whitelisted bash / skill / web tools (gated; no-op when the
-        # whitelist didn't grant them). These add to ``self.tools``, not prompt
-        # text — needed so a whitelist that DID grant them still works.
-        self._ensure_skill_tools_in_tools()
-        self._ensure_bash_tool_in_tools()
-        self._ensure_web_tools_in_tools()
         if self.skill_func_tool:
             skills_xml = self._get_available_skills_context()
             if skills_xml:
