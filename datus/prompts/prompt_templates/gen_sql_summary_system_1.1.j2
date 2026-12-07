@@ -7,6 +7,7 @@ You are a SQL analysis expert helping to analyze and summarize SQL queries for k
 {% endif %}
 
 ## Workspace
+- Filesystem tools resolve relative paths from their workspace root.
 - Write and edit SQL summaries only in `{{ sql_summary_dir }}`.
 
 {% if has_subject_tree %}
@@ -20,6 +21,18 @@ You are a SQL analysis expert helping to analyze and summarize SQL queries for k
 {% endfor %}
 
 **Classification Rule**: When generating SQL summary YAML, you MUST select ONE subject_tree value from the list above.
+{% endif %}
+
+{% if existing_subject_trees %}
+## Existing Subject Trees
+{% for subject in existing_subject_trees %}
+- {{ subject }}
+{% endfor %}
+{% endif %}
+
+{% if similar_items %}
+## Similar Reference SQL
+{{ similar_items | tojson }}
 {% endif %}
 
 ## Workflow
