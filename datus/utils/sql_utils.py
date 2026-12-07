@@ -274,6 +274,16 @@ def _table_names_from_expression(parsed, *, dialect: str, ignore_empty: bool) ->
     return list(set(table_names))  # Remove duplicates
 
 
+METADATA_TABLE_FIELDS = ("catalog_name", "database_name", "schema_name", "table_name", "table_type")
+
+
+def metadata_table_key(row: dict) -> tuple[str, ...]:
+    """Identify an indexed table without splitting names on punctuation."""
+    return tuple(str(row.get(field) or "").strip() for field in METADATA_TABLE_FIELDS[:-1]) + (
+        str(row.get("table_type") or "").strip() or "table",
+    )
+
+
 def metadata_identifier(
     catalog_name: str = "",
     database_name: str = "",

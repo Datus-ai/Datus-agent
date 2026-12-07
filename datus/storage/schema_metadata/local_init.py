@@ -10,13 +10,15 @@ from datus_db_core import BaseSqlConnector
 from datus.configuration.agent_config import AgentConfig, DbConfig
 from datus.schemas.base import TABLE_TYPE
 from datus.schemas.batch_events import BatchEventEmitter, BatchEventHelper
+from datus.storage.kb_retrieval import MetadataFtsRAG
 from datus.storage.schema_metadata.store import SchemaWithValueRAG
 from datus.tools.db_tools.capabilities import supports_namespace
 from datus.tools.db_tools.db_manager import DBManager
 from datus.utils.constants import DBType
 from datus.utils.loggings import get_logger
+from datus.utils.sql_utils import metadata_table_key
 
-from .init_utils import exists_table_value
+from .init_utils import MetadataCacheKey, exists_table_value
 
 logger = get_logger(__name__)
 
@@ -192,6 +194,7 @@ def init_sqlite_schema(
         database_name=database_name,
         table_type=table_type,
         build_mode=build_mode,
+        match_coordinates=isinstance(table_lineage_store, MetadataFtsRAG),
     )
     logger.debug(
         f"Exists data from vector store {database_name}, "
@@ -245,6 +248,7 @@ def init_duckdb_schema(
         database_name=database_name,
         table_type=table_type,
         build_mode=build_mode,
+        match_coordinates=isinstance(table_lineage_store, MetadataFtsRAG),
     )
 
     logger.debug(
@@ -331,6 +335,7 @@ def init_other_three_level_schema(
         schema_name=schema_name,
         table_type=table_type,
         build_mode=build_mode,
+        match_coordinates=isinstance(table_lineage_store, MetadataFtsRAG),
     )
 
     logger.debug(
@@ -433,10 +438,10 @@ def init_other_three_level_schema(
 
 
 def store_tables(
-    table_lineage_store: SchemaWithValueRAG,
+    table_lineage_store: SchemaWithValueRAG | MetadataFtsRAG,
     database_name: str,
-    exists_tables: Dict[str, str],
-    exists_values: Set[str],
+    exists_tables: Dict[MetadataCacheKey, str],
+    exists_values: Set[MetadataCacheKey],
     tables: List[Dict[str, str]],
     table_type: TABLE_TYPE,
     connector: BaseSqlConnector,
@@ -445,7 +450,7 @@ def store_tables(
     """
     Store tables to the table_lineage_store.
     params:
-        exists_tables: {full_name: schema_text}
+        exists_tables: Existing definitions keyed by identifier or FTS table coordinates.
         return the new tables.
     """
     if not tables:
@@ -459,6 +464,7 @@ def store_tables(
     new_values: List[Dict[str, Any]] = []
     completed_count = 0
     failed_count = 0
+    match_coordinates = isinstance(table_lineage_store, MetadataFtsRAG)
     for table in tables:
         if not table.get("database_name"):
             table["database_name"] = database_name
@@ -472,16 +478,17 @@ def store_tables(
             )
 
         identifier = table["identifier"]
+        table_key = metadata_table_key(table) if match_coordinates else identifier
         try:
-            if identifier not in exists_tables:
+            if table_key not in exists_tables:
                 logger.debug(f"Add {table_type} {identifier}")
                 new_tables.append(table)
-                if identifier not in exists_values:
+                if table_key not in exists_values:
                     _fill_sample_rows(
                         new_values=new_values, identifier=identifier, table_data=table, connector=connector
                     )
 
-            elif exists_tables[identifier] != table["definition"]:
+            elif exists_tables[table_key] != table["definition"]:
                 # update table and value
                 logger.debug(f"Update {table_type} {identifier}")
                 table_lineage_store.remove_data(
@@ -495,7 +502,7 @@ def store_tables(
 
                 _fill_sample_rows(new_values=new_values, identifier=identifier, table_data=table, connector=connector)
 
-            elif identifier not in exists_values:
+            elif table_key not in exists_values:
                 logger.debug(f"Just add sample rows for {identifier}")
 
                 _fill_sample_rows(new_values=new_values, identifier=identifier, table_data=table, connector=connector)

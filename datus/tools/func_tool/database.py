@@ -65,7 +65,7 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.result_pagination import SnapshotStore, list_page, native_pagination, validate_page
-from datus.utils.sql_utils import parse_dialect, parse_table_name_parts
+from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key, parse_dialect, parse_table_name_parts
 
 logger = get_logger(__name__)
 
@@ -515,14 +515,7 @@ class DBFuncTool(BulkQueryTools):
     def _metadata_search_rows(metadata: Any) -> List[Dict[str, Any]]:
         rows = metadata.to_pylist()
         result: List[Dict[str, Any]] = []
-        metadata_fields = [
-            "catalog_name",
-            "database_name",
-            "schema_name",
-            "table_name",
-            "table_type",
-            "identifier",
-        ]
+        metadata_fields = [*METADATA_TABLE_FIELDS, "identifier"]
         for row in rows:
             payload: Dict[str, Any] = {}
             payload_json = row.get("payload_json")
@@ -583,39 +576,36 @@ class DBFuncTool(BulkQueryTools):
         return [text]
 
     @classmethod
-    def _sample_rows_by_identifier(cls, sample_values: Any) -> Dict[str, list[Any]]:
+    def _sample_rows_by_table(cls, sample_values: Any) -> Dict[tuple[str, ...], list[Any]]:
         if sample_values is None:
             return {}
         if getattr(sample_values, "num_rows", None) == 0:
             return {}
-        selected_fields = ["identifier", "sample_rows"]
-        available_fields = getattr(sample_values, "column_names", None)
-        if available_fields is not None:
-            selected_fields = [field for field in selected_fields if field in available_fields]
-        if not selected_fields:
+        selected_fields = [*METADATA_TABLE_FIELDS, "sample_rows"]
+        columns = getattr(sample_values, "column_names", None)
+        if columns is not None and not set(selected_fields).issubset(columns):
             return {}
         rows = sample_values.select(selected_fields).to_pylist()
-        result: Dict[str, list[Any]] = {}
+        result: Dict[tuple[str, ...], list[Any]] = {}
         for row in rows:
-            identifier = str(row.get("identifier") or "").strip()
-            if not identifier:
+            if not row.get("table_name"):
                 continue
             sample_rows = cls._format_sample_rows(row.get("sample_rows"))
             if sample_rows:
-                result[identifier] = sample_rows
+                result[metadata_table_key(row)] = sample_rows
         return result
 
     @classmethod
     def _search_table_result_row(
         cls,
         metadata_row: Dict[str, Any],
-        sample_rows_by_identifier: Dict[str, list[Any]],
+        sample_rows_by_table: Dict[tuple[str, ...], list[Any]],
     ) -> Dict[str, Any]:
         result: Dict[str, Any] = {"table_name": cls._qualified_table_name(metadata_row)}
         description = str(metadata_row.get("description") or "").strip()
         if description:
             result["description"] = description
-        sample_rows = sample_rows_by_identifier.get(str(metadata_row.get("identifier") or "").strip())
+        sample_rows = sample_rows_by_table.get(metadata_table_key(metadata_row))
         if sample_rows:
             result["sample_rows"] = sample_rows
         return result
@@ -1936,7 +1926,11 @@ class DBFuncTool(BulkQueryTools):
                 )
                 sample_rows_for_search_results = getattr(self.schema_rag, "sample_rows_for_search_results", None)
                 sample_values = (
-                    sample_rows_for_search_results(metadata) if callable(sample_rows_for_search_results) else None
+                    sample_rows_for_search_results(
+                        metadata, require_verified_samples=bool(self._additional_scoped_patterns)
+                    )
+                    if callable(sample_rows_for_search_results)
+                    else None
                 )
             else:
                 metadata, sample_values = self.schema_rag.search_similar(
@@ -1978,9 +1972,9 @@ class DBFuncTool(BulkQueryTools):
                 if description:
                     metadata_row["description"] = description
 
-            sample_rows_by_identifier = self._sample_rows_by_identifier(sample_values)
+            sample_rows_by_table = self._sample_rows_by_table(sample_values)
             result_dict["metadata"] = [
-                self._search_table_result_row(metadata_row, sample_rows_by_identifier) for metadata_row in metadata_rows
+                self._search_table_result_row(metadata_row, sample_rows_by_table) for metadata_row in metadata_rows
             ]
             return FuncToolResult(result=result_dict)
         except Exception as e:
@@ -2788,7 +2782,11 @@ class DBFuncTool(BulkQueryTools):
         # as a whole - one replaces tables, the other enumerates and reports on all of them - so
         # there is no meaningful way to honour the scope, and silently ignoring it would let a
         # scoped agent reach past its boundary. Refuse instead.
-        if self._scoped_patterns or getattr(self, "_tables_by_datasource", None) is not None:
+        if (
+            self._scoped_patterns
+            or self._additional_scoped_patterns
+            or getattr(self, "_tables_by_datasource", None) is not None
+        ):
             return None, FuncToolResult(
                 success=0,
                 error=(

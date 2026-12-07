@@ -942,6 +942,81 @@ class TestMetadataFtsRAG:
         assert table_schemas[0].definition == "CREATE TABLE order_facts (order_id INT, gross_revenue DECIMAL)"
         assert sample_values.num_rows == 1
 
+    def test_fts_preserves_coordinates_when_table_identifiers_collide(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        rag.store_batch(
+            [
+                self._make_schema_row(
+                    "period", schema_name="public.orders", definition="CREATE TABLE otherfixture (id INT)"
+                ),
+                self._make_schema_row("orders.period", definition="CREATE TABLE allowedfixture (id INT)"),
+            ],
+            [
+                self._make_value_row("orders.period", sample_rows=[{"origin": "allowed-fixture"}]),
+                self._make_value_row("period", schema_name="public.orders", sample_rows=[{"origin": "other-fixture"}]),
+            ],
+        )
+        rag.after_init()
+
+        assert rag.get_schema_size() == 2
+        for schema, query, expected in [
+            ("public", "allowedfixture", "allowed-fixture"),
+            ("public.orders", "otherfixture", "other-fixture"),
+        ]:
+            hits, samples = rag.search_similar(query, database_name="db", schema_name=schema)
+            assert [row["schema_name"] for row in hits.to_pylist()] == [schema]
+            (sample,) = samples.to_pylist()
+            assert sample["schema_name"] == schema
+            assert expected in sample["sample_rows"]
+
+    def test_incremental_fts_bootstrap_keeps_colliding_table_coordinates(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+        from datus.storage.schema_metadata.init_utils import exists_table_value
+        from datus.storage.schema_metadata.local_init import store_tables
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        existing = self._make_schema_row("orders.period", definition="CREATE TABLE fixture (id INT)")
+        new = self._make_schema_row("period", schema_name="public.orders", definition=existing["definition"])
+        rag.store_batch([existing], [self._make_value_row("orders.period", sample_rows=[{"id": 1}])])
+        rag.after_init()
+
+        schemas, samples = exists_table_value(rag, database_name="db", build_mode="incremental", match_coordinates=True)
+        connector = MagicMock()
+        connector.get_sample_rows.return_value = [
+            self._make_value_row("period", schema_name="public.orders", sample_rows=[{"id": 2}])
+        ]
+        store_tables(rag, "db", schemas, samples, [new], "table", connector)
+        rag.after_init(build_mode="incremental")
+
+        assert rag.get_schema_size() == 2
+        hits = rag.search_table("fixture", database_name="db", schema_name="public.orders")
+        (sample,) = rag.sample_rows_for_search_results(hits, require_verified_samples=True).to_pylist()
+        assert sample["schema_name"] == "public.orders"
+        assert sample["sample_rows"].split() == ["id", "2"]
+
+    def test_scoped_fts_omits_samples_from_legacy_facts(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        schema = self._make_schema_row("orders.period", definition="CREATE TABLE legacyfixture (id INT)")
+        old_fact = rag._fact_row(schema, "id\n1", fact_id=rag._legacy_fact_id(schema))
+        rag.facts_store.upsert_batch([old_fact])
+        rag.document_store.upsert_batch([rag._document_row(old_fact)])
+        rag.after_init()
+
+        hits = rag.search_table("legacyfixture", database_name="db")
+        assert [row["table_name"] for row in hits.to_pylist()] == ["orders.period"]
+        assert rag.sample_rows_for_search_results(hits).num_rows == 1
+        assert rag.sample_rows_for_search_results(hits, require_verified_samples=True).num_rows == 0
+
+        rag.store_batch([schema], [self._make_value_row("orders.period", sample_rows=[{"id": 2}])])
+        assert rag.get_schema_size() == 1
+
     def test_incremental_fts_optimizes_only_changed_fragments(self, real_agent_config):
         from datus.storage.kb_retrieval import MetadataFtsRAG
 
@@ -1030,8 +1105,8 @@ class TestMetadataFtsRAG:
         monkeypatch.setattr(rag.facts_store, "_search_all", _counting_search_all)
         metadata = pa.Table.from_pylist(
             [
-                {"identifier": "db.public.orders", "_score": 2.0},
-                {"identifier": "db.public.customers", "_score": 1.5},
+                {**self._make_schema_row("orders", definition=""), "_score": 2.0},
+                {**self._make_schema_row("customers", definition=""), "_score": 1.5},
             ]
         )
 

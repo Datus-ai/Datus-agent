@@ -1292,6 +1292,10 @@ class TestDBFuncToolIntegration:
             [
                 {
                     "identifier": "db1.public.orders",
+                    "catalog_name": "",
+                    "database_name": "db1",
+                    "schema_name": "public",
+                    "table_name": "orders",
                     "table_type": "table",
                     "sample_rows": [{"id": 1, "total": 10}],
                     "_distance": 0.07,
@@ -1304,6 +1308,10 @@ class TestDBFuncToolIntegration:
             [
                 {
                     "identifier": "db1.public.orders",
+                    "catalog_name": "",
+                    "database_name": "db1",
+                    "schema_name": "public",
+                    "table_name": "orders",
                     "table_type": "table",
                     "sample_rows": "id,total\n1,10\n",
                 }
@@ -1365,7 +1373,15 @@ class TestDBFuncToolIntegration:
             {**metadata[0], "table_name": "users", "schema_name": "private", "identifier": "db1.private.users"}
         )
         samples = self._build_sample_batch().to_pylist()
-        samples.append({"identifier": "db1.private.users", "sample_rows": [{"id": 2}]})
+        samples.append(
+            {
+                **samples[0],
+                "schema_name": "private",
+                "table_name": "users",
+                "identifier": "db1.private.users",
+                "sample_rows": [{"id": 2}],
+            }
+        )
         tool.schema_rag.search_similar.return_value = FakeRecordBatch(metadata), FakeRecordBatch(samples)
 
         result = tool.search_table("tables")
@@ -1375,29 +1391,39 @@ class TestDBFuncToolIntegration:
             {"table_name": "db1.public.orders", "sample_rows": [{"id": 1, "total": 10}]}
         ]
 
-    def test_search_table_scope_preserves_literal_dots_in_table_names(self, mock_connector):
-        mock_connector.dialect = "sqlite"
-        mock_connector.database_name = "sales"
+    @pytest.mark.parametrize("include_permitted_sample", [True, False])
+    def test_search_table_scope_preserves_literal_dots_in_table_names(self, mock_connector, include_permitted_sample):
         mock_connector.schema_name = ""
-        tool = DBFuncTool(mock_connector, additional_scoped_tables=["sales.*"])
+        tool = DBFuncTool(mock_connector, additional_scoped_tables=["db1.public.*"])
         tool.has_schema = True
         tool.schema_rag = Mock()
-        permitted = {"database_name": "sales", "table_name": "orders.2024", "identifier": "sales.orders.2024"}
-        excluded = {"database_name": "archive", "table_name": "sales.orders", "identifier": "archive.sales.orders"}
+        identifier = "db1.public.orders.period"
+        permitted = {
+            "database_name": "db1",
+            "schema_name": "public",
+            "table_name": "orders.period",
+            "identifier": identifier,
+        }
+        excluded = {
+            "database_name": "db1",
+            "schema_name": "public.orders",
+            "table_name": "period",
+            "identifier": identifier,
+        }
+        samples = [{**permitted, "sample_rows": [{"id": 1}]}] if include_permitted_sample else []
+        samples.append({**excluded, "sample_rows": [{"id": 2}]})
         tool.schema_rag.search_similar.return_value = (
             FakeRecordBatch([permitted, excluded]),
-            FakeRecordBatch(
-                [
-                    {"identifier": permitted["identifier"], "sample_rows": [{"id": 1}]},
-                    {"identifier": excluded["identifier"], "sample_rows": [{"id": 2}]},
-                ]
-            ),
+            FakeRecordBatch(samples),
         )
 
         result = tool.search_table("orders")
 
         assert result.success == 1
-        assert result.result["metadata"] == [{"table_name": "sales.orders.2024", "sample_rows": [{"id": 1}]}]
+        expected = {"table_name": identifier}
+        if include_permitted_sample:
+            expected["sample_rows"] = [{"id": 1}]
+        assert result.result["metadata"] == [expected]
 
     def test_search_table_enriches_semantic_model(self, db_func_tool):
         """When semantic models exist, metadata rows should include enriched context."""
