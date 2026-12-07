@@ -563,7 +563,7 @@ class DatusCLI:
         segments.
         """
         try:
-            state = self._status_bar_provider.current_state()
+            state = self._status_bar_provider.current_state(use_cached_usage=True)
             return state.to_formatted_tokens()
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(f"status bar render failed: {e}")
@@ -796,6 +796,7 @@ class DatusCLI:
         mode_lexers = {InputMode.SQL: sql_lexer, InputMode.BASH: bash_lexer}
         self.tui_app = DatusApp(
             status_tokens_fn=self._status_tokens_for_tui,
+            refresh_status_usage=lambda: self._status_bar_provider.refresh_session_totals(),
             dispatch_fn=self._dispatch_command_text,
             completer=completer,
             history=self.history,

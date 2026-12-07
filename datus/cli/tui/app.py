@@ -34,7 +34,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Iterator, List, Optional, Tuple
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.run_in_terminal import in_terminal
@@ -189,6 +189,7 @@ class DatusApp:
         *,
         status_tokens_fn: Callable[[], List[Tuple[str, str]]],
         dispatch_fn: Callable[[str], Optional[str]],
+        refresh_status_usage: Optional[Callable[[], Awaitable[bool]]] = None,
         completer: Optional[Completer] = None,
         history: Optional[History] = None,
         lexer: Optional[Lexer] = None,
@@ -207,6 +208,7 @@ class DatusApp:
         pending_input_provider: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._status_tokens_fn = status_tokens_fn
+        self._refresh_status_usage = refresh_status_usage
         self._dispatch_fn = dispatch_fn
         # Returns the active :class:`PendingInputQueue` (or ``None``) for
         # the running chat session. Consulted by the Enter handler when
@@ -2128,14 +2130,18 @@ class DatusApp:
 
         async def _main() -> None:
             self._loop = asyncio.get_running_loop()
-            blink_task = asyncio.create_task(self._blink_invalidate_loop())
-            autoscroll_task = asyncio.create_task(self._selection_autoscroll_loop())
+            tasks = [
+                asyncio.create_task(self._blink_invalidate_loop()),
+                asyncio.create_task(self._selection_autoscroll_loop()),
+            ]
+            if self._refresh_status_usage is not None:
+                tasks.append(asyncio.create_task(self._status_usage_refresh_loop(self._refresh_status_usage)))
             try:
                 await self._app.run_async()
             finally:
-                for task in (blink_task, autoscroll_task):
+                for task in tasks:
                     task.cancel()
-                for task in (blink_task, autoscroll_task):
+                for task in tasks:
                     try:
                         await task
                     except asyncio.CancelledError:
@@ -2160,6 +2166,7 @@ class DatusApp:
     # one full glyph cycle takes ~1s. Only fires while the agent is running,
     # so idle REPLs do not redraw the layout.
     _BLINK_INTERVAL_SECONDS = 0.5
+    _STATUS_USAGE_REFRESH_SECONDS = 0.5
 
     # Polling cadence for the drag-past-the-edge auto-scroll. Matches
     # the ``SelectionAutoscroll.interval_seconds`` default so a fast
@@ -2218,6 +2225,13 @@ class DatusApp:
                     logger.debug("autoscroll invalidate raised: %s", exc)
         except asyncio.CancelledError:
             raise
+
+    async def _status_usage_refresh_loop(self, refresh: Callable[[], Awaitable[bool]]) -> None:
+        """Repaint after a status usage change, independently of streaming redraws."""
+        while True:
+            if await refresh():
+                self._app.invalidate()
+            await asyncio.sleep(self._STATUS_USAGE_REFRESH_SECONDS)
 
     async def _blink_invalidate_loop(self) -> None:
         """Keep the status-bar ``running`` dot pulsing by periodic re-renders.

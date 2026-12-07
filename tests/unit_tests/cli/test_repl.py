@@ -19,12 +19,16 @@ threading side effects.
 """
 
 import asyncio
+import gc
 import io
+import sqlite3
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from agents import Usage
 from rich.console import Console
 
 from datus.cli.execution_state import ExecutionInterrupted, InterruptController
@@ -1803,6 +1807,116 @@ class TestStatusBarReflectsAgent:
         text = self._render_status_bar(cli)
         assert "PLAN" in text
         assert "gen_sql" in text
+
+    @pytest.mark.asyncio
+    async def test_tui_status_uses_refreshed_wal_usage_without_reading_on_redraw(self, tmp_path, monkeypatch):
+        from datus.models.session_manager import SessionManager
+
+        cli = _make_cli(None)
+        manager = SessionManager(session_dir=str(tmp_path))
+        session_id = "chat_session_usage"
+        session = manager.get_session(session_id)
+        node = SimpleNamespace(session_id=session_id, session_manager=manager)
+        cli.chat_commands.current_node = node
+        manager.upsert_running_turn_usage(
+            session_id, 1, {"input_tokens": 4096, "output_tokens": 1024, "cached_tokens": 2048}, 64000
+        )
+        connect = sqlite3.connect
+        connection_threads = []
+
+        def track_connection(*args, **kwargs):
+            connection_threads.append(threading.get_ident())
+            return connect(*args, **kwargs)
+
+        def displayed_usage():
+            return dict(cli._status_tokens_for_tui())["class:status-bar.tokens"]
+
+        monkeypatch.setattr(sqlite3, "connect", track_connection)
+        try:
+            initial = displayed_usage()
+            assert connection_threads == []
+            assert initial == "↑0K ↓0K"
+            assert await cli._status_bar_provider.refresh_session_totals() is True
+            assert displayed_usage() == "↑4.0K(2.0K) ↓1.0K"
+            assert connection_threads
+            assert all(thread != threading.get_ident() for thread in connection_threads)
+            connection_threads.clear()
+
+            for _ in range(30):
+                assert displayed_usage() == "↑4.0K(2.0K) ↓1.0K"
+            assert await cli._status_bar_provider.refresh_session_totals() is False
+            assert connection_threads == []
+
+            db_path = tmp_path / f"{session_id}.db"
+            main_db_mtime = db_path.stat().st_mtime_ns
+            final_usage = {"input_tokens": 8192, "output_tokens": 1024, "total_tokens": 9216}
+            manager.upsert_running_turn_usage(session_id, 1, final_usage, 64000)
+            assert db_path.stat().st_mtime_ns == main_db_mtime
+            assert await cli._status_bar_provider.refresh_session_totals() is True
+            assert displayed_usage() == "↑8.0K ↓1.0K"
+
+            manager.upsert_running_turn_usage(session_id, 1, final_usage, 65536)
+            result = SimpleNamespace(context_wrapper=SimpleNamespace(usage=Usage(requests=1, **final_usage)))
+            read_running_usage = manager._read_running_turn_usage
+
+            def finish_turn_before_reading_snapshot(*args, **kwargs):
+                asyncio.run(session.store_run_usage(result))
+                manager.clear_running_turn_usage(session_id)
+                return read_running_usage(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(manager, "_read_running_turn_usage", finish_turn_before_reading_snapshot)
+                changed = await cli._status_bar_provider.refresh_session_totals()
+                assert displayed_usage() == "↑8.0K ↓1.0K"
+                assert changed is False
+
+            connection_threads.clear()
+            assert await cli._status_bar_provider.refresh_session_totals() is False
+            assert displayed_usage() == "↑8.0K ↓1.0K"
+            assert connection_threads
+
+            node.session_id = "chat_session_other"
+            assert displayed_usage() == "↑0K ↓0K"
+        finally:
+            session.close()
+            manager.close_all_sessions()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("warm_cache", [False, True])
+    async def test_tui_status_keeps_cached_usage_during_sqlite_lock(self, tmp_path, warm_cache):
+        from datus.models.session_manager import SessionManager
+
+        cli = _make_cli(None)
+        manager = SessionManager(session_dir=str(tmp_path))
+        session_id = "chat_session_locked"
+        session = manager.get_session(session_id)
+        manager.upsert_running_turn_usage(session_id, 1, {"input_tokens": 4096}, 64000)
+        session.close()
+        manager.close_all_sessions()
+        gc.collect()
+        cli.chat_commands.current_node = SimpleNamespace(session_id=session_id, session_manager=manager)
+
+        def displayed_usage():
+            return dict(cli._status_tokens_for_tui())["class:status-bar.tokens"]
+
+        if warm_cache:
+            await cli._status_bar_provider.refresh_session_totals()
+        before = "↑4.0K ↓0K" if warm_cache else "↑0K ↓0K"
+        assert displayed_usage() == before
+
+        db_path = tmp_path / f"{session_id}.db"
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+            writer.execute("UPDATE running_turn_usage SET cumulative_json = ?", ('{"input_tokens": 8192}',))
+            writer.commit()
+            with closing(sqlite3.connect(db_path, timeout=0)) as reader:
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    reader.execute("SELECT * FROM running_turn_usage")
+            assert await cli._status_bar_provider.refresh_session_totals() is False
+            assert displayed_usage() == before
+
+        assert await cli._status_bar_provider.refresh_session_totals() is True
+        assert displayed_usage() == "↑8.0K ↓0K"
 
 
 # ---------------------------------------------------------------------------

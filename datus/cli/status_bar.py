@@ -12,9 +12,10 @@ usage. All token counters are expressed in KiB units where 1K = 1024 tokens.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, Any, List, Tuple
 
 from datus.cli._render_utils import format_io_tokens
 from datus.cli._render_utils import humanize_tokens as _humanize_tokens
@@ -22,6 +23,7 @@ from datus.utils.loggings import get_logger
 
 if TYPE_CHECKING:
     from datus.cli.repl import DatusCLI
+    from datus.models.session_manager import SessionUsageRevision
 
 logger = get_logger(__name__)
 
@@ -29,6 +31,8 @@ logger = get_logger(__name__)
 # periodic invalidate runs at the same cadence so one full cycle (on → off →
 # on) takes ~1s on the terminal.
 _RUNNING_BLINK_HALF_PERIOD = 0.5
+_SessionTotals = tuple[int, int, int, int]
+_EMPTY_SESSION_TOTALS: _SessionTotals = (0, 0, 0, 0)
 
 
 def _running_blink_symbol(now: float | None = None) -> str:
@@ -146,14 +150,26 @@ class StatusBarState:
         return tokens
 
 
+@dataclass(frozen=True)
+class _CachedSessionUsage:
+    node: object
+    session_id: str
+    revision: SessionUsageRevision
+    totals: _SessionTotals
+
+    def matches(self, node: object, session_id: str | None) -> bool:
+        return self.node is node and self.session_id == session_id
+
+
 class StatusBarProvider:
     """Collects status bar data from the live CLI state with defensive fallbacks."""
 
     def __init__(self, cli: "DatusCLI"):
         self._cli = cli
+        self._cached_usage: _CachedSessionUsage | None = None
 
-    def current_state(self) -> StatusBarState:
-        input_tokens, output_tokens, cached, total = self._resolve_session_totals()
+    def current_state(self, *, use_cached_usage: bool = False) -> StatusBarState:
+        input_tokens, output_tokens, cached, total = self._resolve_session_totals(use_cached_usage=use_cached_usage)
         tui_app = getattr(self._cli, "tui_app", None)
         agent_running = False
         if tui_app is not None:
@@ -321,37 +337,65 @@ class StatusBarProvider:
             return f"{db_type}: {db_name}"
         return str(db_name)
 
-    def _resolve_session_totals(self) -> Tuple[int, int, int, int]:
-        """Return ``(input_tokens, output_tokens, cached_tokens, total_tokens)``.
-
-        ``cached_tokens`` is the cached portion of the input; ``total_tokens``
-        is kept for the cumulative segment / API parity.
-        """
+    def _resolve_session_totals(self, *, use_cached_usage: bool = False) -> _SessionTotals:
         node = self._current_node()
-        if node is None:
-            return 0, 0, 0, 0
         session_id = getattr(node, "session_id", None)
         if not session_id:
-            return 0, 0, 0, 0
+            return _EMPTY_SESSION_TOTALS
+        if use_cached_usage:
+            cached = self._cached_usage
+            return cached.totals if cached is not None and cached.matches(node, session_id) else _EMPTY_SESSION_TOTALS
         try:
             session_manager = node.session_manager
-        except Exception as e:
-            logger.debug(f"status_bar: session_manager unavailable: {e}")
-            return 0, 0, 0, 0
-        if session_manager is None:
-            return 0, 0, 0, 0
-        try:
-            usage = session_manager.get_detailed_usage(session_id)
-            total = usage.get("total", {}) if isinstance(usage, dict) else {}
-            return (
-                int(total.get("input_tokens", 0) or 0),
-                int(total.get("output_tokens", 0) or 0),
-                int(total.get("cached_tokens", 0) or 0),
-                int(total.get("total_tokens", 0) or 0),
-            )
+            if session_manager is not None:
+                return self._usage_totals(session_manager.get_detailed_usage(session_id))
         except Exception as e:
             logger.debug(f"status_bar: get_detailed_usage failed: {e}")
-            return 0, 0, 0, 0
+        return _EMPTY_SESSION_TOTALS
+
+    async def refresh_session_totals(self) -> bool:
+        """Refresh the active TUI snapshot off the event loop. Return whether to repaint."""
+        node = self._current_node()
+        session_id = getattr(node, "session_id", None)
+        cached = self._cached_usage
+        session_changed = cached is not None and not cached.matches(node, session_id)
+        if session_changed:
+            self._cached_usage = cached = None
+        if not session_id:
+            return session_changed
+        try:
+            updated = await asyncio.to_thread(self._load_usage, node, session_id, cached)
+        except Exception as e:
+            logger.debug(f"status_bar: usage refresh failed: {e}")
+            return session_changed
+        active_node = self._current_node()
+        if updated is None or not updated.matches(active_node, getattr(active_node, "session_id", None)):
+            return session_changed
+        self._cached_usage = updated
+        return cached is None or cached.totals != updated.totals
+
+    def _load_usage(self, node: Any, session_id: str, cached: _CachedSessionUsage | None) -> _CachedSessionUsage | None:
+        manager = node.session_manager
+        if manager is None:
+            return None
+        revision = manager.get_usage_revision(session_id)
+        if cached is not None and cached.revision == revision:
+            return None
+        usage = manager.get_detailed_usage(session_id, wait_for_lock=False)
+        # The history and running usage queries can straddle a commit.
+        if manager.get_usage_revision(session_id) != revision:
+            return None
+        return _CachedSessionUsage(node, session_id, revision, self._usage_totals(usage))
+
+    @staticmethod
+    def _usage_totals(usage: object) -> _SessionTotals:
+        total = usage.get("total", {}) if isinstance(usage, dict) else {}
+        return (
+            int(total.get("input_tokens", 0) or 0),
+            int(total.get("output_tokens", 0) or 0),
+            int(total.get("cached_tokens", 0) or 0),
+            int(total.get("total_tokens", 0) or 0),
+        )
 
     def _resolve_context_used(self) -> int:
         node = self._current_node()
