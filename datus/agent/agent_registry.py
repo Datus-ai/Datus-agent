@@ -32,6 +32,7 @@ _BUILTIN_DISPATCH_NAMES = SYS_SUB_AGENTS | {
     "ask_dashboard",
     "ask_report",
     "chat",
+    "decision_analysis",
     "explore",
 }
 

@@ -686,6 +686,7 @@ class TestResolveNodeType:
     def test_node_class_map_coverage(self):
         """NODE_CLASS_MAP contains exactly the expected key→NodeType mappings."""
         expected_map = {
+            "decision_analysis": NodeType.TYPE_DECISION_ANALYSIS,
             "gen_sql": NodeType.TYPE_GEN_SQL,
             "chat": NodeType.TYPE_CHAT,
             "ask_metrics": NodeType.TYPE_ASK_METRICS,
