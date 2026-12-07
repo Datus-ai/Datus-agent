@@ -1951,6 +1951,23 @@ class DBFuncTool(BulkQueryTools):
             metadata_rows: List[Dict[str, Any]] = []
             if metadata is not None and getattr(metadata, "num_rows", 1) != 0:
                 metadata_rows = self._metadata_search_rows(metadata)
+            if metadata_rows and self._additional_scoped_patterns:
+                connector = self._get_connector(datasource, database)
+                metadata_rows = [
+                    row
+                    for row in metadata_rows
+                    if row.get("table_name")
+                    and self._table_matches_scope(
+                        self._build_table_coordinate(
+                            raw_name=self._qualified_table_name(row),
+                            catalog=catalog,
+                            database=rag_database,
+                            schema=schema_name,
+                            connector=connector,
+                        ),
+                        connector,
+                    )
+                ]
             if not metadata_rows:
                 return FuncToolResult(success=1, result=result_dict)
 

@@ -525,6 +525,43 @@ class TestExploreProductFlowAcceptance:
         assert only_configured["error"] == "Query references tables outside scoped context: schools"
         assert actions[-1].status == ActionStatus.SUCCESS
 
+    @pytest.mark.asyncio
+    async def test_factory_explore_recovers_same_scope_after_connection_failure(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+        from datus.tools.func_tool import DBFuncTool
+
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        node.input = create_node_input("Inspect SAT scores.", node, scoped_tables=["satscores"])
+        mock_llm_create.reset(
+            responses=[
+                build_simple_response("Database unavailable."),
+                build_tool_then_response(
+                    tool_calls=[MockToolCall(name="describe_table", arguments={"table_name": "satscores"})],
+                    content="Profiled SAT scores.",
+                ),
+            ]
+        )
+
+        def connection_unavailable(*args, **kwargs):
+            raise OSError("database file is busy")
+
+        history = ActionHistoryManager()
+        with monkeypatch.context() as patch:
+            patch.setattr(DBFuncTool, "_resolve_connector", connection_unavailable)
+            first_turn = [action async for action in node.execute_stream(history)]
+
+        assert first_turn[-1].status == ActionStatus.SUCCESS
+        assert {"list_tables", "describe_table", "execute_sql"}.isdisjoint(mock_llm_create.call_history[0]["tools"])
+
+        second_turn = [action async for action in node.execute_stream(history)]
+
+        assert second_turn[-1].status == ActionStatus.SUCCESS
+        assert mock_llm_create.tool_results[0]["output"]["success"] == 1
+        assert "AvgScrRead" in str(mock_llm_create.tool_results[0]["output"])
+        assert "list_tables" not in mock_llm_create.call_history[1]["tools"]
+
 
 class TestExploreNodeTypeRegistration:
     """Tests for ExploreAgenticNode type registration."""

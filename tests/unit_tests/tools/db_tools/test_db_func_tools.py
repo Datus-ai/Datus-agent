@@ -1356,6 +1356,25 @@ class TestDBFuncToolIntegration:
         }
         assert "_distance" not in metadata[0]
 
+    def test_search_table_with_additional_scope_only_returns_permitted_samples(self, mock_connector):
+        tool = DBFuncTool(mock_connector, additional_scoped_tables=["db1.public.orders"])
+        tool.has_schema = True
+        tool.schema_rag = Mock()
+        metadata = self._build_metadata_batch().to_pylist()
+        metadata.append(
+            {**metadata[0], "table_name": "users", "schema_name": "private", "identifier": "db1.private.users"}
+        )
+        samples = self._build_sample_batch().to_pylist()
+        samples.append({"identifier": "db1.private.users", "sample_rows": [{"id": 2}]})
+        tool.schema_rag.search_similar.return_value = FakeRecordBatch(metadata), FakeRecordBatch(samples)
+
+        result = tool.search_table("tables")
+
+        assert result.success == 1
+        assert result.result["metadata"] == [
+            {"table_name": "db1.public.orders", "sample_rows": [{"id": 1, "total": 10}]}
+        ]
+
     def test_search_table_enriches_semantic_model(self, db_func_tool):
         """When semantic models exist, metadata rows should include enriched context."""
         db_func_tool.has_schema = True

@@ -83,7 +83,7 @@ class ExploreAgenticNode(AgenticNode):
         # Initialize tool attributes before parent constructor
         self.db_func_tool: Optional[DBFuncTool] = None
         self._db_tool_names: set[str] = set()
-        self._db_tool_context: tuple[Optional[str], tuple[str, ...]] = (None, ())
+        self._db_tool_context: Optional[tuple[Optional[str], tuple[str, ...]]] = None
         self._initial_database: Optional[str] = None
         self.context_search_tools: Optional[ContextSearchTools] = None
         self.date_parsing_tools: Optional[DateParsingTools] = None
@@ -101,7 +101,7 @@ class ExploreAgenticNode(AgenticNode):
             session_id=session_id,
         )
 
-        # Inputs attached after construction are bound before the stream begins.
+        # Bind late table scopes before streaming. Unscoped runs keep the setup-time database.
         self.setup_tools()
         logger.debug(f"ExploreAgenticNode tools: {len(self.tools)} tools - {[tool.name for tool in self.tools]}")
 
@@ -132,8 +132,9 @@ class ExploreAgenticNode(AgenticNode):
         self.tools = [tool for tool in self.tools if tool.name not in self._db_tool_names]
         self._db_tool_names.clear()
         self.db_func_tool = None
-        self._db_tool_context = self._db_tool_context_for_input()
-        database, scoped_tables = self._db_tool_context
+        self._db_tool_context = None
+        requested_context = self._db_tool_context_for_input()
+        database, scoped_tables = requested_context
         try:
             db_func_tool = DBFuncTool(
                 # Same anchor the filesystem tools use, so a path the model got
@@ -162,6 +163,7 @@ class ExploreAgenticNode(AgenticNode):
             self.db_func_tool = db_func_tool
             self.tools.extend(tools)
             self._db_tool_names.update(tool.name for tool in tools)
+            self._db_tool_context = requested_context
         except Exception as e:
             logger.warning(f"Failed to setup database tools, continuing without: {e}")
 
