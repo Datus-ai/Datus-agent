@@ -283,6 +283,23 @@ class TestCompareStaticMethods:
         assert result["explanation"] == "Good"
         assert result["suggest"] == "None needed"
 
+    @pytest.mark.parametrize("invalid", [None, ["Mismatch"]])
+    def test_invalid_comparison_field_uses_fallback(self, invalid):
+        from datus.agent.node.compare_agentic_node import CompareAgenticNode
+
+        payload = {"explanation": invalid, "suggest": "Add a filter"}
+        for raw_output in (payload, json.dumps(payload)):
+            parsed = CompareAgenticNode._parse_comparison_output(raw_output)
+            assert parsed["suggest"] == "Please verify the response format manually."
+
+    @pytest.mark.parametrize("field", ["explanation", "suggest"])
+    def test_present_empty_string_preserves_missing_field_default(self, field):
+        from datus.agent.node.compare_agentic_node import CompareAgenticNode
+
+        payload = {field: ""}
+        for raw_output in (payload, json.dumps(payload)):
+            assert CompareAgenticNode._parse_comparison_output(raw_output) == payload
+
     def test_parse_comparison_output_none(self, real_agent_config, mock_llm_create):
         """_parse_comparison_output returns empty dict for None."""
         from datus.agent.node.compare_agentic_node import CompareAgenticNode
@@ -290,14 +307,15 @@ class TestCompareStaticMethods:
         result = CompareAgenticNode._parse_comparison_output(None)
         assert result == {}
 
-    def test_parse_comparison_output_json_string(self, real_agent_config, mock_llm_create):
-        """_parse_comparison_output parses valid JSON string with output key."""
+    @pytest.mark.parametrize("fenced", [False, True])
+    def test_parse_comparison_output_json_string(self, fenced):
         from datus.agent.node.compare_agentic_node import CompareAgenticNode
 
-        # llm_result2json expects an "output" or "sql" key to succeed
-        json_str = json.dumps({"explanation": "Match", "suggest": "OK", "output": "done"})
-        result = CompareAgenticNode._parse_comparison_output(json_str)
-        assert result["explanation"] == "Match"
+        expected = {"explanation": "Unfiltered sales total 350 instead of 150.", "suggest": "Filter by East region."}
+        payload = json.dumps(expected)
+        if fenced:
+            payload = f"```json\n{payload}\n```"
+        assert CompareAgenticNode._parse_comparison_output(payload) == expected
 
     def test_prepare_prompt_components(self, real_agent_config, mock_llm_create):
         """_prepare_prompt_components returns system instruction, user prompt, and messages."""

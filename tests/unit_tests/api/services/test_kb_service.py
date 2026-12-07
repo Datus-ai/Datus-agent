@@ -136,6 +136,7 @@ class TestKbServiceBuildArgs:
             schema_linking_type="table",
             catalog="main",
             database_name="test_db",
+            schema_name="finance",
         )
         args = KbService._build_args(request, "/project")
         assert args.success_story == "/project/data/stories"
@@ -144,6 +145,7 @@ class TestKbServiceBuildArgs:
         assert args.schema_linking_type == "table"
         assert args.catalog == "main"
         assert args.database_name == "test_db"
+        assert args.schema_name == "finance"
 
     def test_build_args_with_empty_paths(self):
         """_build_args handles None/empty paths gracefully."""

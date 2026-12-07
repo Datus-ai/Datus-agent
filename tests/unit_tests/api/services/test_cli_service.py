@@ -160,6 +160,43 @@ class TestCLIServiceExecuteSQL:
         assert result.data.sql_query == "SELECT COUNT(*) FROM schools"
 
     @pytest.mark.asyncio
+    async def test_schema_root_editor_uses_the_requested_catalog_and_schema(self, cli_svc, monkeypatch, tmp_path):
+        import sqlite3
+
+        from datus.configuration.agent_config import DbConfig
+        from datus.schemas.database_context import DatabaseExecutionContext
+        from datus.tools.db_tools.config import SQLiteConfig
+        from datus.tools.db_tools.sqlite_connector import SQLiteConnector
+
+        path = tmp_path / "selected.sqlite"
+        with contextlib.closing(sqlite3.connect(path)) as setup:
+            setup.execute("CREATE TABLE scope_marker AS SELECT 17 AS value")
+            setup.commit()
+        cli_svc._db_tool()
+        config = cli_svc.agent_config
+        source = config.current_datasource
+        monkeypatch.setitem(
+            config.services.datasources, source, DbConfig(type="databricks", catalog="main", schema="analytics")
+        )
+        monkeypatch.setattr(cli_svc.current_db_connector, "get_effective_capabilities", lambda: {"catalog", "schema"})
+        with (
+            contextlib.closing(SQLiteConnector(SQLiteConfig(db_path=str(path)))) as selected,
+            patch.object(cli_svc.db_manager, "acquire_conn", return_value=contextlib.nullcontext(selected)) as acquire,
+        ):
+            request = ExecuteSQLInput(
+                sql_query="SELECT value FROM scope_marker", result_format="csv", catalog_name="other", schema_name=""
+            )
+            result = await cli_svc.execute_sql(request)
+        assert result.success and result.data.sql_return.strip().splitlines() == ["value", "17"]
+        acquire.assert_called_once_with(source, context=DatabaseExecutionContext(source, "other", "", ""))
+
+        monkeypatch.setattr(cli_svc.current_db_connector, "dialect", "databricks")
+        for coordinates in ({"database_name": "other"}, {"database_name": "other", "catalog_name": "main"}):
+            rejected = await cli_svc.execute_sql(ExecuteSQLInput(sql_query="SELECT 1", **coordinates))
+            assert rejected.success is False
+            assert "Select a schema" in rejected.errorMessage
+
+    @pytest.mark.asyncio
     async def test_execute_sql_with_the_current_datasource_named_explicitly(self, cli_svc, real_agent_config):
         """Naming the current datasource is the same as omitting it."""
         request = ExecuteSQLInput(

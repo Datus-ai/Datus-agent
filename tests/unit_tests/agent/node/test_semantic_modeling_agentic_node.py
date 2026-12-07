@@ -112,7 +112,11 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
             "SELECT region, SUM(amount) AS revenue FROM orders GROUP BY region;"
         )
     )
-    assert node.input.user_message in node._build_enhanced_message(node.input)
+    message = node._build_enhanced_message(node.input)
+    assert node.input.user_message in message
+    assert "If this turn requires a mutation" in message
+    assert message.index("list_existing_osi_semantic_models") < message.index("bind_osi_semantic_model_target")
+    assert "planning selects the target" in message
     tool_names = {tool.name for tool in node.tools}
 
     assert node.get_node_name() == "semantic_modeling"
@@ -188,6 +192,37 @@ def test_plan_file_tool_available_with_default_and_wildcard_configs(real_agent_c
     assert node.tool_registry.get("write_semantic_model_plan_file") == "semantic_tools"
 
 
+@pytest.mark.parametrize(
+    ("denied", "expected"),
+    [
+        ("list_existing_osi_semantic_models", "Model discovery is unavailable"),
+        ("bind_osi_semantic_model_target", "plan_osi_semantic_model_target"),
+        ("plan_osi_semantic_model_target", "bind_osi_semantic_model_target"),
+    ],
+)
+def test_unselected_plan_guidance_uses_visible_tools(real_agent_config, mock_llm_create, denied, expected):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.tools.permission.permission_config import PermissionConfig
+
+    real_agent_config.permissions_config = PermissionConfig.from_dict(
+        {
+            "default_permission": "allow",
+            "rules": [{"tool": "semantic_tools", "pattern": denied, "permission": "deny"}],
+        }
+    )
+    real_agent_config.restrict_tool_visibility = True
+    real_agent_config.workflow_permission_profile = "normal"
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    message = node._build_enhanced_message(SemanticNodeInput(user_message="Update sales"))
+    assert expected in message
+    assert denied not in message
+    node._filter_permission_denied_tools()
+    failed = node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {})
+    assert failed.success == 0
+    assert expected in failed.error
+    assert denied not in failed.error
+
+
 def test_plan_file_uses_project_root_for_vscode_source(real_agent_config, mock_llm_create, tmp_path, monkeypatch):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from tests.unit_tests.semantic_plan_support import select_plan_model
@@ -213,6 +248,79 @@ def test_plan_file_uses_project_root_for_vscode_source(real_agent_config, mock_l
     assert result.success == 1
     assert (Path(real_agent_config.project_root) / result.result["path"]).is_file()
     assert not (daemon_cwd / result.result["path"]).exists()
+
+
+@pytest.mark.parametrize("override_workspace", [False, True])
+def test_returned_plan_path_is_readable_only_for_selected_chat_target(
+    real_agent_config, mock_llm_create, tmp_path, override_workspace
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    root = Path(real_agent_config.project_root)
+    workspace = root
+    if override_workspace:
+        workspace = tmp_path / "authoring"
+        workspace.mkdir()
+        real_agent_config.agentic_nodes["semantic_modeling"]["workspace_root"] = str(workspace)
+    (workspace / "reference.txt").write_text("workspace reference")
+
+    def select(chat, model, owner="owner"):
+        node = SemanticModelingAgenticNode(
+            agent_config=real_agent_config, execution_mode="workflow", session_id=chat, scope=owner
+        )
+        assert node.list_existing_osi_semantic_models().success == 1
+        assert node.plan_osi_semantic_model_target(semantic_model_name=model, fact_tables=["orders"]).success == 1
+        return node
+
+    author = select("first", "sales")
+    saved = author.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {"summary": "Review sales"})
+    assert saved.success == 1, saved.error
+    path = saved.result["path"]
+    assert not Path(path).is_absolute()
+    for reader in (author, select("first", "sales")):
+        fs = reader.filesystem_func_tool
+        assert fs.read_file("reference.txt").result == "workspace reference"
+        read = fs.read_file(path)
+        assert read.success == 1, read.error
+        assert json.loads(read.result)["plan"]["summary"] == "Review sales"
+        assert fs.read_file(path, limit=1).result == "1: {"
+        assert not fs.edit_file(path, "Review sales", "Changed").success
+
+    plan = root / path
+    for reader in (select("second", "sales"), select("first", "other"), select("first", "sales", "another-owner")):
+        assert not reader.filesystem_func_tool.read_file(path).success
+        assert not reader.filesystem_func_tool.read_file(str(plan)).success
+    secret = root / ".datus/private.txt"
+    secret.write_text("private")
+    assert not fs.read_file(str(secret)).success
+    assert json.loads(plan.read_text())["plan"]["summary"] == "Review sales"
+    plan.unlink()
+    plan.symlink_to(workspace / "reference.txt")
+    assert not fs.read_file(path).success
+
+
+def test_search_from_containing_workspace_excludes_other_chat_plans(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    root = Path(real_agent_config.project_root)
+    real_agent_config.agentic_nodes["semantic_modeling"]["workspace_root"] = str(root.parent)
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow", session_id="current")
+    select_plan_model(node.osi_target_state, root / "subject/semantic_models/sales.yaml", "sales")
+    own = node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {"summary": "Review local"})
+    foreign = plan_writer(root, chat_id="foreign").write_semantic_model_plan_file(
+        "sales", {"summary": "Review foreign"}
+    )
+    assert own.success == foreign.success == 1
+    fs = node.filesystem_func_tool
+    listed = fs.glob("**/semantic-model-plan.json")
+    matches = fs.grep("Review (local|foreign)", include="semantic-model-plan.json")
+    assert listed.success == matches.success == 1
+    own_path = str(Path(root.name) / own.result["path"])
+    assert listed.result["files"] == [own_path]
+    assert [match["file"] for match in matches.result["matches"]] == [own_path]
+    assert "Review local" in matches.result["matches"][0]["content"]
+    assert "Review foreign" not in matches.result["matches"][0]["content"]
 
 
 def test_semantic_modeling_db_tools_reject_writes_even_with_mutable_datasource(
@@ -261,6 +369,13 @@ def test_resumed_session_rebuilds_legacy_key_policy_and_caches_current_skill(
         assert node.session_manager.load_system_prompt_snapshot(node.session_id)["prompt"] == prompt
         assert node._get_session_system_prompt(template_context=context) == prompt
         build_prompt.assert_called_once()
+        node.execution_mode = "interactive"
+        interactive_prompt = node._get_session_system_prompt(
+            template_context=node._prepare_template_context(node.input)
+        )
+        assert "reply in natural Markdown" in interactive_prompt
+        assert "reply in natural Markdown" not in prompt
+        assert build_prompt.call_count == 2
 
 
 def test_datasets_only_scope_hides_metric_mutations_and_updates_prompt(real_agent_config, mock_llm_create):
@@ -464,6 +579,12 @@ def test_unified_dosi_plans_new_model_once_for_dataset_and_metric_changes(
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+
+    missing = node.filesystem_func_tool.edit_file("sales.yml", "before", "after")
+    assert not missing.success
+    assert "Call list_existing_osi_semantic_models, then select a target with" in missing.error
+    assert "plan_osi_semantic_model_target" in missing.error
+    assert "bind_osi_semantic_model_target" in missing.error
 
     assert node.list_existing_osi_semantic_models().success == 1
     planned = node.plan_osi_semantic_model_target(
@@ -742,20 +863,19 @@ async def test_unsupported_outcome_still_fails_after_one_retry(real_agent_config
     assert "must return a supported status" in actions[-1].output["error"]
 
 
-def test_unified_result_can_skip_when_no_semantic_change_is_needed(real_agent_config, mock_llm_create):
+@pytest.mark.asyncio
+async def test_unified_result_can_skip_when_no_semantic_change_is_needed(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
-    from datus.agent.node.stream_run_context import StreamRunContext
 
+    payload = {"status": "skipped", "skip_reason": "no_semantic_change", "output": "No semantic change is required."}
+    mock_llm_create.reset(responses=[build_simple_response(json.dumps(payload))])
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
     node.input = SemanticNodeInput(user_message="Explain the existing metric")
-    ctx = StreamRunContext(user_input=node.input, action_history_manager=ActionHistoryManager())
-    ctx.response_content = {
-        "status": "skipped",
-        "skip_reason": "no_semantic_change",
-        "output": "No semantic change is required.",
-    }
-
-    result = node._build_success_result(ctx)
+    with patch.object(semantic_authoring, "inspect_osi_semantic_model_inventory") as inventory:
+        async for _ in node.execute_stream(ActionHistoryManager()):
+            pass
+    inventory.assert_not_called()
+    result = node.result
 
     assert result.status == "skipped"
     assert result.skip_reason == "no_semantic_change"
@@ -1031,3 +1151,248 @@ def test_finalizer_enforces_kb_name_uniqueness_before_uid_or_kb_writes(real_agen
         assert all(identities.values())
         kb_rows = node.generation_tools.metric_rag.list_artifact_rows(str(target))
         assert {row["name"]: row["uid"] for row in kb_rows} == identities
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"status":"generated","output":"example"}',
+        '```json\n{"status":"generated","output":"example"}\n```',
+        'Here is an example: {"status":"generated","output":"example"}',
+        '{"status":"generated","output":"example","other":true}',
+    ],
+)
+@pytest.mark.asyncio
+async def test_interactive_followup_preserves_reply_without_delivery(real_agent_config, mock_llm_create, reply):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Why were the original repair metrics removed?")
+    mock_llm_create.reset(responses=[build_simple_response(reply)])
+    node._finalize_selected_osi_artifact = MagicMock()
+
+    actions = [action async for action in node.execute_stream(ActionHistoryManager())]
+
+    assert _stream_call_count(mock_llm_create) == 1
+    assert not any(action.role == "tool" for action in actions)
+    assert actions[-1].output["response"] == reply
+    assert actions[-1].output["success"] is True
+    assert actions[-1].output["status"] is None
+    assert actions[-1].output["semantic_models"] == []
+    node._finalize_selected_osi_artifact.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change,first,recovery,expected",
+    [
+        (False, "Already uses closed orders.", None, "conversation"),
+        (False, "", "Already uses closed orders.", "conversation"),
+        (False, "   ", "Already uses closed orders.", "conversation"),
+        (False, "", "   ", "empty"),
+        (False, '{"status":"generated","output":"example"}', None, "conversation"),
+        (True, '{"status":"generated","output":"Updated denominator."}', None, "generated"),
+        (True, "Edited the denominator.", '{"status":"generated","output":"Updated denominator."}', "generated"),
+        (True, "Edited the denominator.", "", "failed"),
+        (
+            True,
+            "The old denominator was unable to account for returns.",
+            '{"status":"generated","output":"Updated denominator."}',
+            "generated",
+        ),
+        (True, '{"status":"generated","output":""}', "", "failed"),
+        (True, '{"status":"generated","output":"   "}', "", "failed"),
+        (True, '{"status":"skipped","skip_reason":"no_semantic_change","output":"Skipped."}', None, "failed"),
+        (True, '{"status":"blocked","blocker_code":"semantic_model_required","output":"Blocked."}', None, "failed"),
+        (True, "", None, "cancel"),
+    ],
+)
+async def test_conditional_edit_delivers_or_rolls_back(
+    real_agent_config, mock_llm_create, change, first, recovery, expected
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.tools.permission.profiles import get_profile
+    from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
+
+    real_agent_config.permissions_config = get_profile("dangerous")
+    real_agent_config.active_profile_name = "dangerous"
+
+    model_dir = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model = model_dir / "orders.yaml"
+    denominator = "opened" if change else "closed"
+    original = f"version: 0.2.0.dev0\nname: orders\ndescription: {denominator} orders\ndatasets:\n  - name: orders\n    source: orders\n    fields: []\n"
+    model.write_text(original)
+    tools = [
+        MockToolCall("list_existing_osi_semantic_models", {}),
+        MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
+    ]
+    if change:
+        tools.append(
+            MockToolCall(
+                "edit_file", {"path": str(model), "old_string": "opened orders", "new_string": "closed orders"}
+            )
+        )
+    replies = [MockLLMResponse(content=first, tool_calls=tools)]
+    if recovery is not None:
+        replies.append(build_simple_response(recovery))
+    mock_llm_create.reset(responses=replies)
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Use closed orders for the denominator if needed.")
+    node._finalize_selected_osi_artifact = MagicMock(return_value=str(model))
+    stream = node.execute_stream()
+    edits_before_cancellation = []
+    async for action in stream:
+        if expected == "cancel" and action.action_type == "edit_file" and action.action_id.startswith("complete_"):
+            edits_before_cancellation.append(model.read_text())
+            await stream.aclose()
+            break
+    assert all(entry["output"]["success"] == 1 for entry in mock_llm_create.tool_results)
+    assert _stream_call_count(mock_llm_create) == (2 if recovery is not None else 1)
+    assert model.read_text() == (
+        original.replace("opened orders", "closed orders") if expected == "generated" else original
+    )
+    assert edits_before_cancellation == (
+        [original.replace("opened orders", "closed orders")] if expected == "cancel" else []
+    )
+    assert node._finalize_selected_osi_artifact.call_count == int(expected == "generated")
+    progress = json.loads(first)["output"] if first.startswith("{") else first
+    if recovery == "":
+        progress = "No final response was received."
+    failure = f"Semantic model changes were not published. {progress}"
+    expected_result = {
+        "cancel": None,
+        "empty": (False, None, "", "semantic_modeling must return a supported status."),
+        "failed": (False, None, failure, failure),
+        "generated": (True, "generated", "Updated denominator.", None),
+        "conversation": (True, None, recovery or first, None),
+    }[expected]
+    result = node.result
+    actual = (result.success, result.status, result.response, result.error) if result is not None else None
+    assert actual == expected_result
+
+
+@pytest.mark.asyncio
+async def test_nov17_followup_reads_original_metrics_without_redelivering(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
+
+    names = [f"repair_{i}" for i in range(19)] + [f"service_{i}" for i in range(23)]
+    model = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(
+        yaml.safe_dump(
+            {
+                "version": "0.2.0.dev0",
+                "name": "orders",
+                "datasets": [
+                    {
+                        "name": "schools",
+                        "source": "main.schools",
+                        "primary_key": ["CDSCode"],
+                        "fields": [
+                            {
+                                "name": "CDSCode",
+                                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "CDSCode"}]},
+                            }
+                        ],
+                    }
+                ],
+                "metrics": [
+                    {
+                        "name": name,
+                        "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(schools.CDSCode)"}]},
+                        "custom_extensions": [
+                            {"vendor_name": "DATUS", "data": json.dumps({"v": "1.4", "dataset": "schools"})}
+                        ],
+                    }
+                    for name in names
+                ],
+            }
+        )
+    )
+    original = model.read_bytes()
+    node = SemanticModelingAgenticNode(real_agent_config)
+    session = node._get_or_create_session()
+    await session.add_items(
+        [
+            {"role": "user", "content": "Add 23 service-order metrics."},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": '{"status":"generated","output":"Added and validated 23 service metrics."}',
+                    }
+                ],
+            },
+        ]
+    )
+    node.input = SemanticNodeInput(user_message="Why did you delete the original repair metrics?")
+    reply = "All 19 original repair metrics are still in the file. I queried 4 of them."
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content=reply,
+                tool_calls=[
+                    MockToolCall("read_file", {"path": str(model)}),
+                    MockToolCall("query_metrics", {"metrics": names[:4]}),
+                ],
+            )
+        ]
+    )
+    node._finalize_selected_osi_artifact = MagicMock()
+    actions = [action async for action in node.execute_stream()]
+
+    assert [entry["tool"] for entry in mock_llm_create.tool_results] == ["read_file", "query_metrics"]
+    for entry in mock_llm_create.tool_results:
+        assert entry["output"]["success"] == 1, entry["output"]
+    assert _stream_call_count(mock_llm_create) == 1
+    assert model.read_bytes() == original
+    assert actions[-1].output["success"] and actions[-1].output["status"] is None
+    assert actions[-1].output["response"] == reply
+    node._finalize_selected_osi_artifact.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["tool", "retry_notification"])
+@pytest.mark.parametrize("split_json", [False, True], ids=["example", "split-json-string"])
+async def test_multipart_terminal_reply_preserves_provider_text(
+    real_agent_config, mock_llm_create, monkeypatch, boundary, split_json
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    if split_json:
+        first, second = '{"status":"skipped","skip_reason":"no_semantic_change","output":"Already ', 'present."}'
+        expected = ("skipped", "Already present.")
+    else:
+        first, second = (
+            "For example, a completed delivery looks like this.\n",
+            '{"status":"generated","output":"Updated orders"}',
+        )
+        expected = (None, first + second)
+
+    async def stream(**kwargs):
+        for role, kind, content in [
+            (ActionRole.ASSISTANT, "response", "Checking the current model."),
+            (ActionRole.TOOL if boundary == "tool" else ActionRole.ASSISTANT, boundary, ""),
+            (ActionRole.ASSISTANT, "response", first),
+            (ActionRole.ASSISTANT, "response", second),
+        ]:
+            yield ActionHistory.create_action(
+                role=role,
+                action_type=kind,
+                messages=content,
+                input_data={},
+                output_data={"raw_output": content, "is_thinking": False},
+                status=ActionStatus.SUCCESS,
+            )
+
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Show me an example of the delivery format.")
+    actions = [action async for action in node.execute_stream()]
+    result = actions[-1].output
+    assert result["success"] is True
+    assert (result["status"], result["response"]) == expected

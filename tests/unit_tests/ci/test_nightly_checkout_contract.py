@@ -240,9 +240,12 @@ def test_nightly_feishu_notification_drains_response_and_has_timeout():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     notification = workflow.split("- name: Send Feishu notification", maxsplit=1)[1]
 
-    assert "await new Promise((resolve) =>" in notification
-    assert "res.resume();" in notification
+    assert "await new Promise((resolve, reject)" in notification
+    assert "res.on('data'," in notification
     assert "res.on('end'" in notification
+    assert "JSON.parse(body)" in notification
+    assert "res.statusCode !== 200 || code !== 0" in notification
+    assert notification.count("https.request(") == 1
     assert "req.setTimeout(10_000" in notification
 
 
@@ -396,9 +399,26 @@ def test_nightly_runs_postgresql_storage_adapter_tests_from_checkout():
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
 
     assert 'STORAGE_ADAPTERS_ROOT="$(default_repo_root' in script
-    assert 'run_logged "PostgreSQL Storage Adapter Tests"' in script
+    assert 'run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env' in script
     assert 'uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests"' in script
     assert '"PostgreSQL Storage Adapter Tests"' in script.split("DOCKER_GROUPS=(", maxsplit=1)[1]
+
+
+@pytest.mark.parametrize(("run_id", "expected"), [("ci-run", "true"), ("", "false")])
+def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expected):
+    wrapper = _bash_function_source("run_postgresql_storage_tests")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            wrapper + "\n" + """run_postgresql_storage_tests bash -c 'echo "$TESTCONTAINERS_RYUK_DISABLED"; exit 7'""",
+        ],
+        env={**os.environ, "DATUS_TEST_RUN_ID": run_id, "TESTCONTAINERS_RYUK_DISABLED": "false"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 7
+    assert result.stdout.strip() == expected
 
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
@@ -748,3 +768,66 @@ printf 'status=%s test_exit_code=%s\n' "$status" "$test_exit_code"
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "binding,expected,port",
+    [("127.0.0.1:38301", 0, "38301"), ("127.0.0.1:0", 1, ""), ("0.0.0.0:38301", 1, ""), ("", 1, "")],
+)
+def test_trino_uses_only_its_compose_published_port(binding, expected, port):
+    harness = """
+set -eu
+TRINO_COMPOSE=trino.yml
+AIRFLOW_COMPOSE=airflow.yml
+TRINO_HOST_PORT=0
+log() { :; }
+compose_project_name() { echo current-project; }
+manifest_record_compose_project() { :; }
+docker_compose() {
+  [ "$*" = "-p current-project -f trino.yml port trino 8080" ]
+  [ "$TRINO_HOST_PORT" = "127.0.0.1:0" ]
+  printf '%s' "$BINDING"
+}
+""" + "\n".join(_bash_function_source(name) for name in ("compose_cmd", "resolve_trino_published_port"))
+    result = subprocess.run(
+        ["bash", "-c", harness + '\nresolve_trino_published_port\nprintf "%s" "$TRINO_PORT"'],
+        env={"PATH": os.defpath, "BINDING": binding},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == expected, result.stderr
+    assert result.stdout == port
+
+
+def test_trino_uses_auto_allocation_when_preferred_loopback_port_is_occupied():
+    import socket
+
+    harness = """
+set -eu
+test_exit_code=0
+NIGHTLY_FORCE_ADAPTER_ENV=1
+should_run_group() { return 0; }
+utc_now() { echo now; }
+log() { :; }
+compose_project_name() { echo current; }
+compose_host_port_specs() { :; }
+manifest_record_compose_project() { :; }
+manifest_record_suite() { :; }
+compose_down() { :; }
+check_compose_host_ports_available() { :; }
+compose_up() { printf 'selected:%s' "$TRINO_HOST_PORT"; return 1; }
+finish_compose_suite() { :; }
+LOG_FILE=/dev/null
+"""
+    harness += _bash_function_source("can_bind_host_port") + _bash_function_source("run_compose_suite")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = subprocess.run(
+            ["bash", "-c", harness + '\nrun_compose_suite "Trino Adapter Tests" trino.yml trino:300 -- true'],
+            env={"PATH": os.defpath, "TRINO_HOST_PORT": str(listener.getsockname()[1])},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    assert "selected:0" in result.stdout

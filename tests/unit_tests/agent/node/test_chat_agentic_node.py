@@ -411,18 +411,22 @@ class TestChatMetricTools:
         assert float(parsed.csv.splitlines()[1]) == 240.0
 
     def test_session_snapshot_tracks_tools_and_replays_when_unchanged(self, real_agent_config, mock_llm_create):
-        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        node.session_id = "chat_session_metric_tools_snapshot"
+        session_id = "chat_session_metric_tools_snapshot"
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, session_id=session_id)
         prompt = node._get_session_system_prompt()
         meta = node._system_prompt_snapshot_meta(None)
         assert "## Explaining a Change" in prompt
         assert node._get_session_system_prompt() == prompt
         assert node._system_prompt_snapshot_meta(None) == meta
 
-        resumed = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        resumed.session_id = node.session_id
-        assert resumed._system_prompt_snapshot_meta(None) == meta
+        resumed = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, session_id=session_id)
+        before = resumed.tools
+        before_tools = tuple(before)
+        resumed._system_prompt_snapshot_meta(None)
+        assert resumed.tools is before
+        assert tuple(resumed.tools) == before_tools
         assert resumed._get_session_system_prompt() == prompt
+        assert resumed._system_prompt_snapshot_meta(None) == meta
 
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
@@ -2732,7 +2736,7 @@ class TestChatAgenticNodeHonoursConfiguredTools:
     """
 
     @staticmethod
-    def _node(real_agent_config, tools=None):
+    def _node(real_agent_config, tools=None, *, session_id=None):
         """Build a chat node with `tools` set to *tools*, or removed entirely.
 
         The shared fixture's `chat` entry declares a narrow `tools` list, so a
@@ -2755,6 +2759,7 @@ class TestChatAgenticNodeHonoursConfiguredTools:
             description="Test configured tools",
             node_type=NodeType.TYPE_CHAT,
             agent_config=real_agent_config,
+            session_id=session_id,
         )
 
     @staticmethod

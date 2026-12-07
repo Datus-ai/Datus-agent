@@ -15,8 +15,8 @@ Covers:
   permission profile.
 - ``_inject_runtime_context``: renders date-only shared runtime context
   WITHOUT requiring a DB tool.
-- ``_inject_datasource_runtime_context``: renders datasource catalog +
-  workspace root only for DB-tool-capable nodes and WITHOUT the current
+- ``_inject_datasource_runtime_context``: renders the datasource catalog
+  only for DB-tool-capable nodes and WITHOUT the current
   datasource selection.
 - Template hygiene: the active node templates no longer inline the per-turn
   volatile variables.
@@ -42,6 +42,8 @@ from datus.models.session_manager import SessionManager
 from datus.tools.db_tools import ConnectorRegistry
 from datus.tools.db_tools.config import DuckDBConfig, SQLiteConfig
 from datus.tools.func_tool.database import DBFuncTool
+from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.tools.func_tool.fs_path_policy import PathAllowlist
 from datus.tools.skill_tools.skill_config import SkillConfig
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.constants import DBType
@@ -88,6 +90,7 @@ class _SnapshotNode(AgenticNode):
         self.db_func_tool = db_func_tool
         self.build_count = 0
         self.lazy_mount_count = 0
+        self.tools = []
         # Lazy-tool wiring runs on the cache-hit path too; give the ensure
         # methods the attributes they gate on (all "nothing to mount" here).
         self.skill_func_tool = None
@@ -129,7 +132,60 @@ class _CatalogSnapshotNode(_SnapshotNode):
         return self._inject_datasource_runtime_context(super()._get_system_prompt(prompt_version, template_context))
 
 
+class _FinalizedSnapshotNode(_SnapshotNode):
+    def _get_system_prompt(self, prompt_version=None, template_context=None):
+        base = super()._get_system_prompt(prompt_version, template_context)
+        return self._finalize_system_prompt(base)
+
+
 class TestGetSessionSystemPrompt:
+    def test_filesystem_context_rebuilds_after_root_grant_and_client_changes(
+        self, session_manager, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        project = tmp_path / "published" / "project"
+        root = tmp_path / "work"
+        second_root = tmp_path / "work-next"
+        archive = tmp_path / "sessions" / "current" / "data"
+        config = _agent_config()
+        config.project_root = str(project)
+        config._client_source = "web"
+        node = _FinalizedSnapshotNode(session_manager, config)
+        grants = PathAllowlist.from_dict({"allow_read": [str(project.parent)]})
+        config.filesystem_allowlist = grants
+
+        def mount(work_root, allowlist):
+            files = FilesystemFuncTool(
+                root_path=str(work_root), session_data_dir=str(archive), path_allowlist=allowlist, strict=True
+            )
+            node.filesystem_func_tool = files
+            node.tools = [tool for tool in files.available_tools() if tool.name == "grep"]
+
+        mount(root, grants)
+        before = node._get_session_system_prompt()
+        assert f"Project resources (read-only): `{project}`" in before
+        assert f"Current session archive (read-only): `{archive}`" in before
+        assert "Use `grep` to read" in before
+        assert "writable" not in before
+        assert node._get_session_system_prompt() == before
+
+        mount(second_root, grants)
+        switched = node._get_session_system_prompt()
+        assert f"`{second_root}`" in switched
+        assert f"`{root}`" not in switched
+
+        mount(second_root, PathAllowlist())
+        revoked = node._get_session_system_prompt()
+        assert str(project.parent) not in revoked
+        assert str(archive) in revoked
+
+        config._client_source = "vscode"
+        vscode = node._get_session_system_prompt()
+        assert "Working directory (`.`)" in vscode
+        assert str(tmp_path) not in vscode
+        assert node._get_session_system_prompt() == vscode
+        assert node.build_count == 4
+
     def test_first_turn_builds_and_persists(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())
         prompt = node._get_session_system_prompt(prompt_version="1.2")
@@ -148,11 +204,14 @@ class TestGetSessionSystemPrompt:
         # The expensive builder ran exactly once across both turns.
         assert node.build_count == 1
 
-    @pytest.mark.parametrize("missing_key", ["memory_byte_limits", "memory_template_sha256"])
-    def test_snapshot_without_memory_identity_rebuilds_once(self, session_manager, missing_key):
+    @pytest.mark.parametrize("missing_key", ["memory_byte_limits", "memory_template_sha256", "tool_context_sha256"])
+    def test_snapshot_without_current_identity_rebuilds_once(self, session_manager, missing_key):
         node = _SnapshotNode(session_manager, _agent_config())
-        legacy_meta = node._system_prompt_snapshot_meta("1.2")
-        legacy_meta.pop(missing_key, None)
+        node._get_session_system_prompt("1.2")
+        legacy_meta = session_manager.load_system_prompt_snapshot(node.session_id)
+        legacy_meta.pop("prompt")
+        legacy_meta.pop(missing_key)
+        node = _SnapshotNode(session_manager, _agent_config())
         session_manager.save_system_prompt_snapshot(node.session_id, "Legacy prompt", legacy_meta)
 
         assert node._get_session_system_prompt("1.2") == "SYS#1"
@@ -376,7 +435,7 @@ class _DialectSnapshotNode(_SnapshotNode):
 @pytest.fixture
 def snapshot_skills(tmp_path):
     skills_dir = tmp_path / "snapshot_skills"
-    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql", "db-mssql-sql"):
+    for name in ("snapshot-guide", "db-sqlite-sql", "db-duckdb-sql", "db-mssql-sql", "db-postgresql-sql"):
         skill_dir = skills_dir / name
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(
@@ -401,6 +460,150 @@ def snapshot_db_tools(tmp_path):
 
 
 class TestBoundDatabaseSkillSnapshot:
+    def test_skill_announcement_rebuilds_when_loader_is_denied(self, session_manager, snapshot_skills):
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
+        from datus.tools.permission.permission_manager import PermissionManager
+        from datus.tools.registry.tool_registry import ToolRegistry
+        from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
+
+        config = _agent_config()
+        config.restrict_tool_visibility = True
+
+        def make_node(permission):
+            manager = PermissionManager(
+                PermissionConfig(rules=[PermissionRule(tool="skills", pattern="snapshot-guide", permission=permission)])
+            )
+            node = _FinalizedSnapshotNode(session_manager, config, node_config={"skills": "snapshot-guide"})
+            node.permission_manager = manager
+            node.tool_registry = ToolRegistry()
+            node.skill_manager = SkillManager(config=snapshot_skills.config, permission_manager=manager)
+            node.skill_func_tool = SkillFuncTool(manager=node.skill_manager, node_name="chat")
+            node.tools = []
+            return node
+
+        allowed = make_node("allow")
+        mounted = allowed.tools
+        original = tuple(mounted)
+        allowed._system_prompt_snapshot_meta(None)
+        assert allowed.tools is mounted
+        assert tuple(allowed.tools) == original
+        assert allowed.tool_registry.to_dict() == {}
+        no_manager = make_node("allow")
+        no_manager.permission_manager = None
+        assert no_manager._visible_tool_names() == set()
+        no_manager._system_prompt_snapshot_meta(None)
+        assert '<skill name="snapshot-guide">' in allowed._get_session_system_prompt()
+        denied = make_node("deny")
+        assert "<available_skills>" not in denied._get_session_system_prompt()
+        assert all(tool.name != "load_skill" for tool in denied.tools)
+
+    def test_first_prompt_keeps_loaded_dialect_bundle_out_of_filesystem_context(
+        self, session_manager, snapshot_skills, snapshot_db_tools, tmp_path
+    ):
+        from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
+
+        config = _agent_config()
+        config.filesystem_strict = True
+        unwanted = tmp_path / "external"
+        config.filesystem_allowlist = PathAllowlist(write=(unwanted,))
+        node = _FinalizedSnapshotNode(session_manager, config, db_func_tool=snapshot_db_tools["sqlite_a"])
+        node.skill_manager = snapshot_skills
+        node.skill_func_tool = SkillFuncTool(manager=node.skill_manager, node_name="chat")
+        node.filesystem_func_tool = node._make_filesystem_tool(
+            root_path=str(tmp_path / "workspace"), path_allowlist=PathAllowlist()
+        )
+        node.tools = [tool for tool in node.filesystem_func_tool.available_tools() if tool.name == "read_file"]
+        bundle = snapshot_skills.get_skill("db-sqlite-sql").location.resolve()
+        reference = bundle / "reference.md"
+        reference.write_text("Dialect reference")
+
+        prompt = node._get_session_system_prompt()
+        assert '<required_skill name="db-sqlite-sql">' in prompt
+        filesystem_context = prompt.split("Filesystem context:", 1)[1].split("\n\n", 1)[0]
+        assert str(bundle) not in filesystem_context
+        assert str(unwanted) not in filesystem_context
+        result = node.filesystem_func_tool.read_file(str(reference))
+        assert result.success == 1, result.error
+        assert "Dialect reference" in str(result.result)
+        assert node.filesystem_func_tool.write_file(str(unwanted / "blocked.txt"), "blocked").success == 0
+
+    def test_legacy_tool_uses_bound_connector_alias(self, session_manager, snapshot_skills):
+        from unittest.mock import MagicMock
+
+        tool = MagicMock()
+        tool.connector.get_type.return_value = "sqlserver"
+        node = _DialectSnapshotNode(session_manager, _agent_config(), snapshot_skills, db_func_tool=tool)
+        assert node._get_database_skill_candidates() == ["db-mssql-sql"]
+        assert "Instructions for db-mssql-sql" in node._get_session_system_prompt("1.2")
+
+    def test_scoped_dialects_and_reference_access_on_snapshot_replay(
+        self, session_manager, snapshot_skills, snapshot_db_tools, tmp_path, monkeypatch
+    ):
+        from unittest.mock import Mock, patch
+
+        from datus.configuration.agent_config import DbConfig
+        from datus.schemas.agent_models import SubAgentConfig
+        from datus.tools.db_tools.db_manager import DBManager
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+
+        configs = {
+            name: DbConfig(type=dialect)
+            for name, dialect in (
+                ("other", "mssql"),
+                ("sales", "postgres"),
+                ("local_files", "duckdb"),
+                ("main", "sqlite"),
+                ("archive", "postgresql"),
+            )
+        }
+        cfg = _agent_config(current_datasource="other", services=SimpleNamespace(datasources=configs))
+        cfg.current_db_configs = lambda: {**configs, "sales": {"type": "postgres"}}
+        cfg.sub_agent_config = lambda _: SubAgentConfig(
+            scoped_context={
+                "datasource": "main",
+                "tables_by_datasource": {k: "orders" for k in configs if k != "other"},
+            }
+        )
+        connector = snapshot_db_tools["sqlite_a"].connector
+        manager = Mock(spec=DBManager)
+        manager.get_conn.return_value = connector
+        with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+            tool = DBFuncTool(manager, agent_config=cfg, sub_agent_name="chat")
+        manager.reset_mock()
+        monkeypatch.setattr(connector, "connect", Mock(side_effect=AssertionError("unexpected connect")))
+        node = _DialectSnapshotNode(session_manager, cfg, snapshot_skills, db_func_tool=tool)
+        names = ["db-sqlite-sql", "db-duckdb-sql", "db-postgresql-sql"]
+        assert node._get_database_skill_candidates() == names
+        prompt = node._get_session_system_prompt("1.2")
+        assert re.findall(r'<required_skill name="([^"]+)">', prompt) == ["snapshot-guide", *names]
+        snapshot = session_manager.load_system_prompt_snapshot(node.session_id)
+        assert snapshot["database_skill"] == ",".join(names)
+        assert snapshot["injected_skills_sha256"] == hashlib.sha256(prompt.split("\n\n", 1)[1].encode()).hexdigest()
+
+        fresh_manager = SkillManager(config=snapshot_skills.config)
+        resumed = _DialectSnapshotNode(session_manager, cfg, fresh_manager, db_func_tool=tool)
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        filesystem = FilesystemFuncTool(
+            root_path=str(workspace), strict=True, path_allowlist_provider=resumed._with_loaded_skill_roots
+        )
+        outside = tmp_path / "outside.md"
+        outside.write_text("private")
+        assert resumed._get_session_system_prompt("1.2") == prompt
+        assert resumed.build_count == 0
+        for name in names:
+            references = fresh_manager.get_skill(name).location / "references"
+            references.mkdir()
+            reference = references / "syntax.md"
+            reference.write_text(name)
+            escape = references / "escape.md"
+            escape.symlink_to(outside)
+            assert filesystem.read_file(str(reference)).result == name
+            assert not filesystem.write_file(str(reference), "changed").success
+            assert not filesystem.read_file(str(escape)).success
+        assert manager.mock_calls == []
+        connector.connect.assert_not_called()
+
     def test_same_named_skill_update_rebuilds_with_current_body(
         self, session_manager, snapshot_skills, snapshot_db_tools
     ):
@@ -496,8 +699,13 @@ class TestBoundDatabaseSkillSnapshot:
         node = _DialectSnapshotNode(
             session_manager, _agent_config(), snapshot_skills, db_func_tool=snapshot_db_tools["sqlite_a"]
         )
-        legacy_meta = node._system_prompt_snapshot_meta("1.2")
-        legacy_meta.pop("database_skill", None)
+        node._get_session_system_prompt("1.2")
+        legacy_meta = session_manager.load_system_prompt_snapshot(node.session_id)
+        legacy_meta.pop("prompt")
+        legacy_meta.pop("database_skill")
+        node = _DialectSnapshotNode(
+            session_manager, _agent_config(), snapshot_skills, db_func_tool=snapshot_db_tools["sqlite_a"]
+        )
         session_manager.save_system_prompt_snapshot(node.session_id, "Legacy prompt", legacy_meta)
 
         prompt = node._get_session_system_prompt("1.2")
@@ -506,6 +714,32 @@ class TestBoundDatabaseSkillSnapshot:
         assert '<required_skill name="db-sqlite-sql">' in prompt
         assert node._get_session_system_prompt("1.2") == prompt
         assert node.build_count == 1
+
+    def test_explicit_required_secondary_skill_preserves_fail_fast_and_bypasses_patterns(
+        self, session_manager, snapshot_skills
+    ):
+        from datus.utils.exceptions import DatusException
+
+        class _RequiredSecondaryNode(_DialectSnapshotNode):
+            REQUIRED_SKILLS = "db-postgresql-sql"
+
+        class _MissingRequiredSecondaryNode(_DialectSnapshotNode):
+            REQUIRED_SKILLS = "db-oracle-sql"
+
+        installed_tool = SimpleNamespace(bound_db_type="sqlite", accessible_db_types=("sqlite", "postgresql"))
+        node = _RequiredSecondaryNode(session_manager, _agent_config(), snapshot_skills, db_func_tool=installed_tool)
+        node.node_config["skills"] = "db-sqlite-*"
+        prompt = node._required_skill_context()
+        assert '<required_skill name="db-postgresql-sql">' in prompt
+        assert '<required_skill name="db-sqlite-sql">' in prompt
+
+        missing_tool = SimpleNamespace(bound_db_type="sqlite", accessible_db_types=("sqlite", "oracle"))
+        missing_node = _MissingRequiredSecondaryNode(
+            session_manager, _agent_config(), snapshot_skills, db_func_tool=missing_tool
+        )
+        missing_node.node_config["skills"] = "db-sqlite-*"
+        with pytest.raises(DatusException, match="db-oracle-sql"):
+            missing_node._required_skill_context()
 
 
 class TestSnapshotMeta:
@@ -528,7 +762,6 @@ class TestSnapshotMeta:
         assert meta["node_name"] == "chat"
         assert meta["model_name"] == "openai:gpt-4.1"
         assert meta["execution_context"] == '{"datasource":"main"}'
-        assert meta["injected_skills_sha256"] == hashlib.sha256(b"").hexdigest()
 
     def test_the_template_is_part_of_the_identity(self, session_manager):
         """``node_name`` does not imply it any more.
@@ -909,15 +1142,23 @@ class TestDatasourceReminder:
         turn = create_node_input("Show sales", node, datasource="sales", db_schema="primary_only")
         node.tools = []
         assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
+        snapshot_skills.permission_manager = PermissionManager(
+            PermissionConfig(
+                rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.ALLOW)]
+            )
+        )
         node.tools = SkillFuncTool(snapshot_skills, node.get_node_name()).available_tools()
+        prompt = node._get_session_system_prompt("1.2")
+        assert "Instructions for db-mssql-sql" in prompt
         reminder = node._build_datasource_reminder(turn)
         assert "Current datasource: sales (dialect: mssql, database: AdventureWorks2022)" in reminder
         assert "primary_only" not in reminder
         assert "Pass datasource='sales' to database tools" in reminder
-        assert "Load db-mssql-sql" in reminder
+        assert "Load db-mssql-sql" not in reminder
         assert "Instructions for db-sqlite-sql" in node._get_session_system_prompt("1.2")
 
         node.node_config["skills"] = "db-sqlite-*"
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
         assert "Load db-mssql-sql" not in node._build_datasource_reminder(turn)
         node.node_config.pop("skills")
         snapshot_skills.permission_manager = PermissionManager(
@@ -925,9 +1166,25 @@ class TestDatasourceReminder:
                 rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.DENY)]
             )
         )
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
         restricted = node._build_datasource_reminder(turn)
         assert "Current datasource: sales (dialect: mssql" in restricted
         assert "Load db-mssql-sql" not in restricted
+
+        snapshot_skills.permission_manager = PermissionManager(
+            PermissionConfig(
+                rules=[PermissionRule(tool="skills", pattern="db-mssql-sql", permission=PermissionLevel.ASK)]
+            )
+        )
+        assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
+        assert "Load db-mssql-sql" in node._build_datasource_reminder(turn)
+
+        # Even when the primary identity is unavailable, sales is still subject to ASK.
+        cfg.current_db_configs = lambda: {"sales": services.datasources["sales"]}
+        with patch.object(local.connector, "get_type", return_value=""):
+            assert node._get_database_skill_candidates() == ["db-mssql-sql"]
+            assert "Instructions for db-mssql-sql" not in node._get_session_system_prompt("1.2")
+            assert "Load db-mssql-sql" in node._build_datasource_reminder(turn)
 
         node.db_func_tool = local
         assert "Current datasource: local (dialect: sqlite" in node._build_datasource_reminder(turn)
@@ -975,6 +1232,33 @@ class TestDatasourceReminder:
 
 
 class TestInjectRuntimeContext:
+    def test_filesystem_roots_follow_policy_and_mounted_methods(self, session_manager, tmp_path):
+        root = tmp_path / "work"
+        hidden = root / ".datus" / "memory"
+        project = tmp_path / "publisher"
+        config = _agent_config()
+        config.project_root = project
+        node = _SnapshotNode(session_manager, config)
+        node.filesystem_func_tool = FilesystemFuncTool(
+            root_path=str(root),
+            path_allowlist=PathAllowlist.from_dict(
+                {"allow_read": [str(root), str(hidden), str(project)], "allow_write": [str(project)]}
+            ),
+        )
+        config.filesystem_allowlist = node.filesystem_func_tool.path_allowlist
+        node.tools = [
+            tool for tool in node.filesystem_func_tool.available_tools() if tool.name in {"read_file", "write_file"}
+        ]
+
+        prompt = node._inject_filesystem_runtime_context("BASE")
+        assert f"Working directory (`.`, writable): `{root}`" in prompt
+        assert f"Additional writable root: `{project}`" in prompt
+        assert prompt.count(str(project)) == 1
+        assert str(hidden) not in prompt
+
+        node.tools.clear()
+        assert node._inject_filesystem_runtime_context("BASE") == "BASE"
+
     def test_appends_date_without_db_tool(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config(), db_func_tool=None)
         out = node._inject_runtime_context("BASE")
@@ -1018,7 +1302,7 @@ class TestInjectRuntimeContext:
         node = _SnapshotNode(session_manager, cfg, db_func_tool=None)
         assert node._inject_datasource_runtime_context("BASE") == "BASE"
 
-    def test_appends_datasource_catalog_and_workspace_for_db_tool(self, session_manager):
+    def test_appends_datasource_catalog_for_db_tool(self, session_manager):
         services = SimpleNamespace(
             datasources={"main": SimpleNamespace(type="snowflake"), "dev": SimpleNamespace(type="duckdb")}
         )
@@ -1031,7 +1315,7 @@ class TestInjectRuntimeContext:
         assert "Available datasources:" in out
         assert "main (snowflake)" in out
         assert "dev (duckdb)" in out
-        assert "/tmp/ws" in out
+        assert "/tmp/ws" not in out
 
     def test_datasource_runtime_context_render_failure_returns_base_prompt(self, session_manager, monkeypatch):
         from datus.agent.node import agentic_node as agentic_node_module
@@ -1123,7 +1407,6 @@ class TestTemplateHygiene:
         source = (TEMPLATE_DIR / "datasource_runtime_context_1.0.j2").read_text(encoding="utf-8")
         assert "{{ current_date }}" not in source
         assert "available_datasources" in source
-        assert "workspace_root" in source
         assert "Current datasource: {{ datasource }}" not in source
 
 

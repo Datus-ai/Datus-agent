@@ -16,8 +16,10 @@ Prerequisites:
 
 import json
 import os
+import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -25,6 +27,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration.api.test_api_chat import parse_sse_body
 from tests.nightly_requirements import import_required
 from tests.web_e2e_support import local_chatbot_dist
 
@@ -199,3 +202,42 @@ class TestWebE2E:
         expect(chat_input.first).to_be_editable()
         chat_input.first.fill("Web UI smoke test")
         expect(chat_input.first).to_have_value("Web UI smoke test")
+
+    @pytest.mark.product_e2e
+    def test_chat_answers_with_executed_sql(self, web_page, web_server):
+        """Submit from the browser and compare both the tool result and the displayed answer with SQLite."""
+        database = PROJECT_ROOT / "tests" / "data" / "SSB.db"
+        with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as oracle:
+            count = oracle.execute("SELECT COUNT(*) FROM customer WHERE c_region = 'EUROPE'").fetchone()[0]
+        assert count > 0
+
+        page = web_page
+        root = page.locator("#chatbot-root")
+        prompt = root.locator("textarea, input[type='text']").first
+        prompt.fill(
+            "Use execute_sql on the customer table to count customers whose c_region is EUROPE. "
+            "Finish with a sentence in the form 'Europe has N customers', replacing N with the exact count."
+        )
+        with page.expect_response(
+            lambda response: (
+                response.url.split("?")[0] == f"{web_server}/api/v1/chat/stream" and response.request.method == "POST"
+            )
+        ) as stream:
+            prompt.press("Enter")
+        response = stream.value
+        assert response.ok, f"Chat stream returned HTTP {response.status}"
+        assert "text/event-stream" in response.headers.get("content-type", "")
+        events = parse_sse_body(response.text())
+        assert not [event["data"] for event in events if event["event"] == "error"]
+        assert any(event["event"] == "end" for event in events), "Chat stream ended without completing the turn"
+        sql_results = [
+            content["payload"]["result"]["result"]
+            for event in events
+            if event["event"] == "message"
+            for content in event["data"]["payload"]["content"]
+            if content["type"] == "call-tool-result"
+            and content["payload"]["toolName"] == "execute_sql"
+            and content["payload"]["result"]["success"] == 1
+        ]
+        assert any(re.search(rf"\b{count}\b", json.dumps(result)) for result in sql_results), sql_results
+        expect(root).to_contain_text(re.compile(rf"Europe has\s+{count}\s+customers", re.I), timeout=15_000)

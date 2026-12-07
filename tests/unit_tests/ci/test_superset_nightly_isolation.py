@@ -8,11 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from ci.bi_gate import NODEIDS
+from ci.bi_gate import NODEIDS as BI_GATE_NODEIDS
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "ci/run-nightly-tests.sh"
-GROUPS = ["Superset Product Tests - " + suffix for suffix in ("Chart Lifecycle", "Bootstrap", "Dashboard")]
+GROUPS = ["Superset Product Tests - " + suffix for suffix in ("Chart Lifecycle", "Bootstrap", "Shortcut", "Dashboard")]
+
+NODEIDS = [
+    *BI_GATE_NODEIDS[:2],
+    "tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair",
+    *BI_GATE_NODEIDS[2:],
+]
 
 
 def source(name):
@@ -97,22 +103,24 @@ def test_full_superset_cases_have_fresh_compose_and_independent_execution_eviden
     assert [event["group"] for event in executed] == GROUPS
     assert [[arg for arg in event["args"] if arg.startswith("tests/")] for event in executed] == [[n] for n in NODEIDS]
     for field in ("home", "workspace", "report"):
-        assert len({event[field] for event in executed}) == 3
-    assert len({arg for event in executed for arg in event["args"] if arg.startswith("--basetemp=")}) == 3
-    assert [event["trace"] for event in executed] == ["1"] * 3
+        assert len({event[field] for event in executed}) == len(GROUPS)
+    assert len({arg for event in executed for arg in event["args"] if arg.startswith("--basetemp=")}) == len(GROUPS)
+    assert [event["trace"] for event in executed] == ["1"] * len(GROUPS)
     for event in executed:
         assert "--fail-on-skip" in event["args"]
         assert "--reruns" not in event["args"]
         assert json.loads(Path(event["report"]).read_text())["nodeids"] == [NODEIDS[GROUPS.index(event["group"])]]
     projects = [event[1] for event in events if isinstance(event, list) and event[0] == "up"]
-    assert len(set(projects)) == 3
+    assert len(set(projects)) == len(GROUPS)
     assert [event for event in events if isinstance(event, list) and event[0] in ("down", "up")] == [
         [action, project] for project in projects for action in ("down", "up", "down")
     ]
     assert [event for event in events if isinstance(event, list) and event[0].startswith("health:")] == [
         [action, project] for project in projects for action in ("health:postgres", "health:superset")
     ]
-    assert [event for event in events if isinstance(event, list) and event[0] == "http"] == [["http", "Superset"]] * 3
+    assert [event for event in events if isinstance(event, list) and event[0] == "http"] == [
+        ["http", "Superset"]
+    ] * len(GROUPS)
 
 
 @pytest.mark.parametrize("failure,expected,groups", [("service", 5, GROUPS[1:]), ("pytest", 7, GROUPS)])
@@ -121,7 +129,7 @@ def test_failed_superset_case_cleans_its_project_and_does_not_suppress_other_cas
     assert result.returncode == expected, result.stdout + result.stderr
     assert [event["group"] for event in events if isinstance(event, dict)] == groups
     projects = [event[1] for event in events if isinstance(event, list) and event[0] == "up"]
-    assert len(set(projects)) == 3
+    assert len(set(projects)) == len(GROUPS)
     assert [event for event in events if isinstance(event, list) and event[0] in ("down", "up")] == [
         [action, project] for project in projects for action in ("down", "up", "down")
     ]
@@ -179,5 +187,5 @@ def test_cleanup_recognizes_each_superset_child_and_removes_only_its_project(tmp
     assert result.returncode == 0, result.stderr
     assert [line for line in result.stdout.splitlines() if "|" in line] == [
         f"owned-superset-{suffix}|{compose}|down|-v|--remove-orphans"
-        for suffix in ("chart-lifecycle", "bootstrap", "dashboard")
+        for suffix in ("chart-lifecycle", "bootstrap", "shortcut", "dashboard")
     ]

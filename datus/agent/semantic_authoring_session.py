@@ -58,9 +58,11 @@ def requests_semantic_authoring(selections: list[str]) -> bool:
     return any(name.rsplit(".", 1)[-1] in AUTHORING_TOOL_NAMES for name in selections)
 
 
-def missing_semantic_target_guidance(available_tools: set[str]) -> str:
+def missing_semantic_target_guidance(available_tools: set[str], *, for_mutation: bool = False) -> str:
     """Describe the available steps for selecting the turn's semantic model."""
     message = "No semantic model is selected for this turn."
+    if for_mutation:
+        message = "If this turn requires a mutation, select its target first."
     discovery = "list_existing_osi_semantic_models"
     if f"semantic_tools.{discovery}" not in available_tools:
         return f"{message} Model discovery is unavailable for this agent."
@@ -71,6 +73,14 @@ def missing_semantic_target_guidance(available_tools: set[str]) -> str:
     ]
     if not targets:
         return f"{message} No target-selection tool is available for this agent."
+    if for_mutation:
+        steps = {
+            "bind_osi_semantic_model_target": "bind a valid existing target with bind_osi_semantic_model_target",
+            "plan_osi_semantic_model_target": (
+                "plan a new or repairable target with plan_osi_semantic_model_target (planning selects the target)"
+            ),
+        }
+        return f"{message} Call {discovery}, then {' or '.join(steps[name] for name in targets)}."
     return f"{message} Call {discovery}, then select a target with {' or '.join(targets)}."
 
 
@@ -92,6 +102,7 @@ class SemanticAuthoringSession:
         target_state: OsiSemanticModelTargetState | None = None,
         generation_evidence: GenerationEvidence | None = None,
         path_allowed: Callable[[Path], bool] | None = None,
+        missing_target_guidance: Callable[[], str] | None = None,
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
     ) -> None:
         if authoring_scope not in {"datasets", "full"}:
@@ -102,6 +113,7 @@ class SemanticAuthoringSession:
         self.osi_target_state = target_state or OsiSemanticModelTargetState()
         self.generation_evidence = generation_evidence or GenerationEvidence()
         self.path_allowed = path_allowed
+        self._missing_target_guidance = missing_target_guidance
         self.osi_target_tools = OsiSemanticModelTargetTools(
             agent_config,
             target_state=self.osi_target_state,
@@ -121,6 +133,7 @@ class SemanticAuthoringSession:
             path_allowed=path_allowed,
             target_state=self.osi_target_state if chat_identity is not None else None,
             chat_identity=chat_identity,
+            missing_target_guidance=missing_target_guidance,
         )
         self._runtime_db_context: Callable[[], dict[str, Any]] = lambda: {}
         self._reconciled_sha256 = ""
@@ -240,6 +253,8 @@ class SemanticAuthoringSession:
     def mutation_guard(self, path: Path) -> None:
         if self._reconciled_sha256:
             raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
+        if self.osi_target_state.selected is None and self._missing_target_guidance is not None:
+            raise ValueError(self._missing_target_guidance())
         self.osi_target_state.require_selected_path(path)
 
     def record_mutation(self, path: str | Path | None = None) -> None:
@@ -392,6 +407,22 @@ class SemanticAuthoringSession:
             or state.artifact_snapshot_path
         )
 
+    def has_pending_kb_reconcile(self) -> bool:
+        """Metric touches can need KB cleanup even when the YAML already matches."""
+        return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
+
+    def has_net_changes(self) -> bool:
+        state = self.osi_target_state
+        if not state.artifact_snapshot_path:
+            # A metric touch may request KB reconciliation without any file write.
+            return False
+        path = Path(state.artifact_snapshot_path)
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            return state.artifact_snapshot_existed
+        return not state.artifact_snapshot_existed or content != state.artifact_snapshot_content
+
     @staticmethod
     def _metric_definitions(content: bytes) -> list[Any]:
         if not content:
@@ -434,6 +465,8 @@ class SemanticAuthoringSession:
         if state.last_error_code:
             raise RuntimeError("The semantic-model target remains unresolved after a failed selection.")
         if selected is None:
+            if self._missing_target_guidance is not None:
+                raise RuntimeError(self._missing_target_guidance())
             raise RuntimeError("semantic_modeling must plan or bind one exact semantic-model target before completion.")
 
         semantic_model_file = str(selected.get("semantic_model_file") or "").strip()

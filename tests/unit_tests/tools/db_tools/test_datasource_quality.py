@@ -251,6 +251,31 @@ class TestQualityToolGate:
         assert "cannot be called directly" in result.error
         assert "OUTSIDE_UPLOADS_SECRET" not in str(result)
 
+    @pytest.mark.parametrize(
+        "fixed,result_policy,allowed",
+        [("demo", False, True), ("protected", False, False), (None, False, False), ("demo", True, False)],
+    )
+    def test_quality_respects_bound_datasource(self, tool, tmp_path, datasource_policy, fixed, result_policy, allowed):
+        from types import SimpleNamespace
+
+        from datus.tools.func_tool.database import DBFuncTool
+
+        if result_policy:
+            datasource_policy["mask"] = lambda _: SimpleNamespace(
+                after_read_result=lambda rows, **kwargs: SimpleNamespace(allowed=True, result=[])
+            )
+        tool = DBFuncTool(tool.connector, default_datasource=fixed)
+        tool.agent_config = SimpleNamespace(policy_context={"tenant": "west"})
+        cfg = self._write(
+            tmp_path, "check.json", [{"name": "rows", "expect": "nonzero", "sql": "SELECT count(*) FROM keepme"}]
+        )
+        result = tool.check_datasource_quality(config_path=cfg, datasource="other")
+        assert result.success == int(allowed), result.error
+        if allowed:
+            assert next(check for check in result.result["checks"] if check["check"] == "rows")["status"] == "PASS"
+        else:
+            assert "without SQL read policies" in result.error
+
     @pytest.mark.parametrize("context", [{"user_id": "restricted"}, {}])
     def test_bound_read_policy_blocks_raw_quality_queries(self, tool, monkeypatch, context):
         """Both request scope and configured read policies must prevent raw DuckDB reads."""
@@ -264,7 +289,7 @@ class TestQualityToolGate:
         ):
             result = tool.check_datasource_quality()
         assert result.success == 0
-        assert "bound SQL read policy" in result.error
+        assert "without SQL read policies" in result.error
         run.assert_not_called()
 
     @pytest.mark.acceptance
@@ -304,6 +329,7 @@ class TestQualityToolGate:
         result = tool.check_datasource_quality(config_path=cfg)
 
         assert result.success == 1
+        assert result.result["datasource"] == "default"
         assert result.result["summary"]["total"] > 0
         assert any(c["check"] == "rows exist" and c["status"] == "PASS" for c in result.result["checks"])
 
@@ -383,7 +409,7 @@ class TestQualityToolMalformedConfig:
         connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb")))
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE keepme (id BIGINT)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     @pytest.mark.acceptance
     def test_non_string_sql_is_a_named_configuration_error(self, tool, tmp_path):
@@ -465,6 +491,123 @@ def test_the_weekday_check_still_searches_and_says_what_it_used(trend_con):
     weekday = next(r["detail"] for r in results if r["check"] == "weekday cycle")
     assert weekday.startswith("observing "), weekday
 
+    # No weekend measurements for the headline metric; the second metric has real zeros.
+    trend_con.execute(
+        "UPDATE ods_sales SET gmv_amt = CASE WHEN dayofweek(stat_dt) BETWEEN 1 AND 5 THEN 100 END, "
+        "discount_amt = CASE WHEN dayofweek(stat_dt) BETWEEN 1 AND 5 THEN 1 ELSE 0 END"
+    )
+    checks = QualityChecker(trend_con, meta={"weekly_shape": "weekday_heavy"}).run()
+    cycle = next(check for check in checks if check["check"] == "weekday cycle")
+    assert cycle["status"] == "PASS"
+    assert "discount_amt" in cycle["detail"] and "0.00x" in cycle["detail"]
+
+
+@pytest.mark.acceptance
+@pytest.mark.parametrize(
+    ("days", "last_day", "shape", "status", "detail"),
+    [
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-05-01", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) = 1", "2026-02-02", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5", "2026-02-01", "flat", "FAIL", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-11'", "2026-02-02", "weekday_heavy", "PASS", "0.00x"),
+        ("dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2026-01-17'", "2026-02-02", "weekday_heavy", "PASS", "0.12x"),
+        (
+            "dayofweek(d) BETWEEN 1 AND 5 OR d IN ('2026-01-11', '2026-01-17')",
+            "2026-02-02",
+            "weekday_heavy",
+            "PASS",
+            "0.14x",
+        ),
+        ("dayofweek(d) IN (0, 6)", "2026-02-01", "weekend_heavy", "PASS", "zero weekday"),
+        ("true", "2026-01-07", "weekday_heavy", "FAIL", "insufficient"),
+        ("true", "2026-02-01", "flat", "PASS", "1.00x"),
+    ],
+)
+def test_weekday_cycle_measures_the_observed_calendar(days, last_day, shape, status, detail):
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            # Jan 11, when present, is explicitly unmeasured. The sparse cases average over
+            # eight weekend days if it is absent, seven if it contains a NULL.
+            "CREATE TABLE receipts AS SELECT d::DATE AS received_date, "
+            "CASE WHEN d <> DATE '2026-01-11' THEN 10 END AS received_qty "
+            f"FROM generate_series(DATE '2026-01-05', ?::DATE, INTERVAL 1 DAY) AS series(d) WHERE {days}",
+            [last_day],
+        )
+        checks = QualityChecker(connection, meta={"roles": {"receipts": "fact"}, "weekly_shape": shape}).run()
+
+    cycle = next(check for check in checks if check["check"] == "weekday cycle")
+    assert cycle["status"] == status
+    assert detail in cycle["detail"]
+
+
+@pytest.mark.acceptance
+@pytest.mark.parametrize(
+    ("role", "shape", "weekend_amount", "days", "ratio"),
+    [
+        ("fact", "weekday_heavy", 5, 90, "0.50x"),
+        ("snapshot", "weekday_heavy", 5, 90, "0.50x"),
+        ("fact", "flat", 10, 90, "1.00x"),
+        ("fact", "flat", 10, 490, "1.00x"),
+        ("fact", "flat", 10, 28, "1.00x"),
+    ],
+)
+def test_weekday_cycle_keeps_the_business_date_after_two_weekly_dates(role, shape, weekend_amount, days, ratio):
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE sales AS SELECT date_trunc('week', d)::DATE AS week_start, "
+            "date_trunc('week', d)::DATE + 4 AS week_end, d::DATE AS sales_date, "
+            "CASE WHEN dayofweek(d) IN (0, 6) THEN ? ELSE 10 END AS sales_amt "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-01-05' + (? - 1)::INTEGER, INTERVAL 1 DAY) AS dates(d)",
+            [weekend_amount, days],
+        )
+        meta = {"roles": {"sales": role}, "weekly_shape": shape}
+        checks = QualityChecker(connection, meta=meta).run()
+
+    cycle = next(row for row in checks if row["check"] == "weekday cycle")
+    assert cycle["status"] == "PASS"
+    assert ratio in cycle["detail"]
+
+
+@pytest.mark.acceptance
+def test_short_summary_cannot_displace_a_measurable_headline_cycle():
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE sales AS SELECT d::DATE AS sold_date, "
+            "CASE WHEN dayofweek(d) IN (0, 6) THEN 5 ELSE 10 END AS sales_amt "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-04-04', INTERVAL 1 DAY) AS dates(d)"
+        )
+        connection.execute(
+            "CREATE TABLE summary_recent AS SELECT sold_date, 100 / sales_amt AS service_qty "
+            "FROM sales WHERE sold_date BETWEEN DATE '2026-03-02' AND DATE '2026-03-15'"
+        )
+        meta = {"roles": {"sales": "fact", "summary_recent": "metric_daily"}, "weekly_shape": "weekday_heavy"}
+        cycle = next(row for row in QualityChecker(connection, meta=meta).run() if row["check"] == "weekday cycle")
+
+    assert cycle["status"] == "PASS"
+    assert "sales.sales_amt: weekend/weekday = 0.50x" in cycle["detail"]
+
+
+@pytest.mark.acceptance
+def test_short_transaction_series_remains_visible_alongside_a_long_snapshot():
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE receipts AS SELECT d::DATE AS received_date, 10 AS received_qty "
+            "FROM generate_series(DATE '2026-01-05', DATE '2026-01-30', INTERVAL 1 DAY) AS dates(d) "
+            "WHERE dayofweek(d) BETWEEN 1 AND 5"
+        )
+        connection.execute(
+            "CREATE TABLE balances AS SELECT d::DATE AS balance_date, 100 AS balance_amt "
+            "FROM generate_series(DATE '2025-11-01', DATE '2026-01-30', INTERVAL 1 DAY) AS dates(d) "
+            "WHERE dayofweek(d) BETWEEN 1 AND 5 OR d = DATE '2025-11-01'"
+        )
+        meta = {"roles": {"receipts": "fact", "balances": "snapshot"}, "weekly_shape": "weekday_heavy"}
+        checks = {row["check"]: row for row in QualityChecker(connection, meta=meta).run()}
+
+    assert checks["weekday cycle"]["status"] == "PASS"
+    assert "receipts.received_qty: weekend/weekday = 0.00x" in checks["weekday cycle"]["detail"]
+    assert "balances.balance_amt" in checks["time trend"]["detail"]
+
 
 # ---------------------------------------------------------------------------
 # A check that verified nothing is not a pass
@@ -541,7 +684,7 @@ class TestGeneratorMetaDiscovery:
                 "INSERT INTO orders SELECT i, DATE '2024-01-01' + INTERVAL (i % 600) DAY, 10.0 + i "
                 "FROM range(1, 2000) t(i)"
             )
-        return DBFuncTool(connector), tmp_path
+        return DBFuncTool(connector, default_datasource="demo"), tmp_path
 
     def _write_meta(self, root, where):
         target = root / where
@@ -783,7 +926,7 @@ class TestVerdictCarriesItsNextStep:
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE dim_thing (thing_id BIGINT, thing_name VARCHAR)")
             con.execute("INSERT INTO dim_thing SELECT i, 'Thing ' || i FROM range(1, 30) t(i)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     def _next(self, tool, assertions, tmp_path):
         cfg = tmp_path / "checks.json"
@@ -865,7 +1008,7 @@ class TestAssertionsThatDisappear:
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE dim_thing (thing_id BIGINT, thing_name VARCHAR)")
             con.execute("INSERT INTO dim_thing SELECT i, 'Thing ' || i FROM range(1, 30) t(i)")
-        return DBFuncTool(connector)
+        return DBFuncTool(connector, default_datasource="demo")
 
     ZERO = "SELECT count(*) FROM dim_thing WHERE 1 = 0"
 

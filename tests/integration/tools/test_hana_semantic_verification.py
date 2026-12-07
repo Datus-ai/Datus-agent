@@ -45,7 +45,10 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
     testing = pytest.importorskip("datus_hana.testing")
     if driver := os.environ.get("HANA_TEST_ODBC_DRIVER"):
         monkeypatch.setenv("DOSI_HANA_ODBC_DRIVER", driver)
-    datasource = testing.config_from_env().model_dump(by_alias=True)
+    # config_from_env sets a short connection deadline for readiness probes.
+    # Dosi also uses this field as its query budget. Load the production
+    # datasource default when exercising a cold native metrics query.
+    datasource = testing.config_from_env().model_dump(by_alias=True, exclude={"timeout_seconds"})
     datasource.update(type="hana", default=True)
     config = AgentConfig(
         nodes={"semantic": NodeConfig(model="mock", input=None)},

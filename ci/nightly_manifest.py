@@ -132,33 +132,34 @@ def env_value(name: str) -> str:
 
 
 def nightly_case_scope() -> list[dict[str, str]]:
-    """Declare the DeepSeek-only CI policy and service/protocol exclusions.
-
-    Provider exclusions are intentional and independent of credentials or weekly
-    opt-ins. Local HTTP adapter tests and all provider unit tests remain enabled.
-    """
+    """Separate legacy provider suites from the daily credentialed product cases."""
     excluded = [
+        "tests/integration/cli/test_interactive_init.py::TestInitKimiConnectivity",
+        "tests/regression/test_regression_llm.py",
         "tests/integration/models/test_claude_model.py",
         "tests/integration/models/test_claude_subscription.py",
         "tests/integration/models/test_codex_model.py",
         "tests/integration/models/test_openrouter_model.py",
         "tests/integration/models/test_other_models.py",
         "tests/integration/models/test_qwen_model.py",
-        "tests/integration/models/test_qwen_capacity_live.py",
         "tests/integration/models/test_custom_model_preflight.py::test_self_hosted_model_reads_code_from_image",
-        "tests/integration/cli/test_init_live.py::test_qwen_scoped_init_supplements_existing_documents",
-        "tests/integration/cli/test_init_live.py::test_qwen_init_large_catalog_in_one_loop",
     ]
     cases = [
         {
             "nodeid": nodeid,
             "status": "not_applicable",
             "frequency": "nightly",
-            "reason": "CI real-provider tests are restricted to DeepSeek; other providers are deliberately excluded.",
+            "reason": "Nightly live inference is scoped to DeepSeek.",
         }
         for nodeid in excluded
     ]
     for nodeid, target in (
+        (
+            "tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction",
+            "deepseek",
+        ),
+        ("tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents", "deepseek"),
+        ("tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop", "deepseek"),
         (
             "tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification",
             "hana-express",
@@ -171,19 +172,10 @@ def nightly_case_scope() -> list[dict[str, str]]:
                 "nodeid": nodeid,
                 "status": "required",
                 "frequency": "nightly",
-                "reason": "A dedicated service group provisions the required real Docker test dependency.",
+                "reason": "A dedicated nightly group supplies the service or credentialed environment.",
                 "target": target,
             }
         )
-    cases.append(
-        {
-            "nodeid": "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics",
-            "status": "not_applicable",
-            "frequency": "nightly",
-            "reason": "The provisioned compose target is Apache Hive; Inceptor system views require an Inceptor target.",
-            "target": "apache-hive",
-        }
-    )
     return cases
 
 

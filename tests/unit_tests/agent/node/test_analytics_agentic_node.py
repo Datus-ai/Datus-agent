@@ -38,6 +38,8 @@ def test_analytics_scope_and_read_only_sql(real_agent_config, mock_llm_create, k
     prompt = node._get_system_prompt()
     assert "Analytics Role" in prompt
     assert "read-only" in prompt.lower()
+    assert f"Working directory (`.`): `{real_agent_config.project_root}`" in prompt
+    assert "Project resources (read-only):" not in prompt
 
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
@@ -211,14 +213,14 @@ def test_context_appearing_between_turns_keeps_exact_host_selection(real_agent_c
     assert "search_reference_sql" not in {tool.name for tool in node.tools}
     _seed_reference_sql(real_agent_config)
     for _ in range(2):
-        node._system_prompt_snapshot_meta(None)
+        node._get_session_system_prompt()
         names = {tool.name for tool in node.tools}
         assert "search_reference_sql" in names
         assert not names & {"get_reference_sql", "list_subject_tree", "search_metrics", "search_semantic_objects"}
         node._rebuild_tools()
     # A restored node must preserve the same exact selection as a live one.
     restored = create_interactive_node("limited_analyst", real_agent_config, execution_mode="workflow")
-    restored._system_prompt_snapshot_meta(None)
+    restored._get_session_system_prompt()
     assert "search_reference_sql" in {tool.name for tool in restored.tools}
     assert "get_reference_sql" not in {tool.name for tool in restored.tools}
 

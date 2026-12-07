@@ -188,6 +188,16 @@ class TestDbConfigFilterKwargs:
         cfg = DbConfig.filter_kwargs(DbConfig, kwargs)
         assert cfg.extra == {"custom_option": "value123"}
 
+    @pytest.mark.parametrize("overrides", [{}, {"aurora": True, "timeout": 5}])
+    def test_explicit_extra_mapping_reaches_runtime_profile(self, monkeypatch, overrides):
+        monkeypatch.setenv("TEST_AWS_REGION", "us-east-1")
+        extra = {"aws": {"region": "${TEST_AWS_REGION}"}, "timeout": 2, "ssl_verify_cert": False}
+        db = DbConfig.filter_kwargs(DbConfig, {"type": "postgresql", "extra": extra, **overrides})
+        expected = {**extra, "aws": {"region": "us-east-1"}, **overrides}
+        assert db.extra == expected
+        assert all(_db_config_to_dosi_profile(db)[key] == value for key, value in expected.items())
+        assert extra["aws"]["region"] == "${TEST_AWS_REGION}"
+
     def test_snowflake_auth_fields_are_first_class(self):
         kwargs = {
             "type": "snowflake",
@@ -246,7 +256,7 @@ class TestDbConfigFilterKwargs:
 
 
 class TestDosiDbProfile:
-    def test_databricks_uses_the_runtime_database_as_unity_catalog_schema(self):
+    def test_databricks_uses_the_native_schema_in_the_dosi_profile(self):
         db = DbConfig.filter_kwargs(
             DbConfig,
             {
@@ -255,7 +265,6 @@ class TestDosiDbProfile:
                 "warehouse_id": "wh",
                 "catalog": "main",
                 "schema": "analytics",
-                "database": "sales",
                 "auth_mode": "oauth_m2m",
                 "client_id": "test-id",
                 "client_secret": "test-secret",
@@ -267,19 +276,17 @@ class TestDosiDbProfile:
             "host": "workspace",
             "warehouse_id": "wh",
             "catalog": "main",
-            "schema": "sales",
+            "schema": "analytics",
             "auth_mode": "oauth_m2m",
             "client_id": "test-id",
             "client_secret": "test-secret",
         }
-        selected = _apply_runtime_db_context_to_dosi_profile(
-            original, {"catalog_name": "other", "database_name": "orders", "schema_name": ""}
-        )
+        for selection in ({"catalog": "other"}, {"catalog_name": "other", "schema_name": ""}):
+            cleared = _apply_runtime_db_context_to_dosi_profile(original, selection)
+            assert cleared["catalog"] == "other"
+            assert "schema" not in cleared and "database" not in cleared
+        selected = _apply_runtime_db_context_to_dosi_profile(original, {"catalog": "other", "schema": "orders"})
         assert selected == {**original, "catalog": "other", "schema": "orders"}
-        pinned = _apply_runtime_db_context_to_dosi_profile(original, {"database": "sales", "schema": "orders"})
-        assert pinned == {**original, "schema": "orders"}
-        pinned = _apply_runtime_db_context_to_dosi_profile(original, {"database": "orders", "schema": "sales"})
-        assert pinned == {**original, "schema": "orders"}
 
     @pytest.mark.parametrize("adapter,dialect", [("greenplum", "postgres"), ("spark", "hive")])
     def test_compatible_wire_profiles_use_the_engine_dialect(self, adapter, dialect):
@@ -307,16 +314,25 @@ class TestDosiDbProfile:
         assert result["schema"] == "sales"
         assert "schema_name" not in result
 
-    @pytest.mark.parametrize("database", [None, "legacy_alias"])
-    def test_oracle_service_name_maps_to_the_engine_connection_database(self, database):
+    @pytest.mark.parametrize(
+        "adapter,database,expected",
+        [
+            ("oracle", None, "FREEPDB1"),
+            ("oracle", "legacy_alias", "FREEPDB1"),
+            ("external_sql", "", "FREEPDB1"),
+            ("external_sql", "explicit_db", "explicit_db"),
+        ],
+    )
+    def test_service_name_maps_to_the_engine_connection_database(self, adapter, database, expected):
         cfg = DbConfig(
-            type="oracle",
+            type=adapter,
             host="localhost",
             database=database,
             extra={"service_name": "FREEPDB1", "schema_name": "SALES"},
         )
         profile = _db_config_to_dosi_profile(cfg)
-        assert profile["database"] == "FREEPDB1"
+        assert profile["service_name"] == "FREEPDB1"
+        assert profile["database"] == expected
         assert profile["schema"] == "SALES"
         assert "schema_name" not in profile
 
@@ -426,6 +442,24 @@ class TestDosiDbProfile:
             "schema": "runtime_schema_name",
             "db_schema": "runtime_schema_name",
         }
+
+    def test_runtime_context_keyword_overrides_replace_inherited_aliases(self, tmp_path):
+        cfg = AgentConfig(
+            nodes={},
+            home=str(tmp_path),
+            skip_init_dirs=True,
+            services={"datasources": {"warehouse": {"type": "external_sql", "service_name": "svc"}}},
+        )
+        cfg.set_runtime_db_context(datasource="warehouse", schema="sales")
+        cfg.set_runtime_db_context(cfg.runtime_db_context(), catalog_name="reporting")
+        snapshot = cfg.runtime_db_context()
+        assert snapshot["database"] == snapshot["database_name"] == "svc"
+
+        cfg.set_runtime_db_context(snapshot, database="", schema_name="orders")
+        updated = cfg.runtime_db_context()
+        assert updated["database"] == updated["database_name"] == ""
+        assert updated["schema"] == updated["db_schema"] == updated["schema_name"] == "orders"
+        assert updated["catalog"] == "reporting"
 
     def test_explicitly_cleared_runtime_fields_remove_profile_defaults(self):
         profile = {"type": "postgresql", "database": "analytics", "schema": "tenant_a"}
@@ -3257,8 +3291,9 @@ class TestCompactConfigMidTurnKeys:
     [
         ("postgresql", {"catalog_name": "cat_b"}, ("cat_b", "", "")),
         ("postgresql", {"database_name": "next_db"}, ("cat_a", "next_db", "")),
-        ("databricks", {"schema_name": "orders"}, ("cat_a", "orders", "")),
-        ("databricks", {"database": "analytics"}, ("cat_a", "analytics", "")),
+        ("databricks", {"schema_name": ""}, ("cat_a", "", "")),
+        ("databricks", {"schema_name": "orders"}, ("cat_a", "", "orders")),
+        ("databricks", {"catalog_name": "cat_b"}, ("cat_b", "", "")),
     ],
 )
 def test_cli_parent_changes_do_not_splice_configured_children(tmp_path, adapter, overrides, expected):
@@ -3272,7 +3307,7 @@ def test_cli_parent_changes_do_not_splice_configured_children(tmp_path, adapter,
                     "type": adapter,
                     **({"http_path": "/sql/1.0/warehouses/wh"} if adapter == "databricks" else {}),
                     "catalog": "cat_a",
-                    "database": "analytics",
+                    "database": "" if adapter == "databricks" else "analytics",
                     "schema": "tenant_a",
                     "default": True,
                 },

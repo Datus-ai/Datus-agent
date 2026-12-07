@@ -263,10 +263,17 @@ IOException: Could not set lock on file "...": Conflicting lock is held in pytho
    `{delays: 0.25, sensor_readings: 4}` and these `dim_rows`?" is a 0.3-second call; two measured
    runs spent a third of a 60,000-token design turn answering it by hand. A sparse child - a delay
    on a quarter of the flights - is `per_parent: 0.25`, not a row budget plus a DELETE.
-1. Generate to a build path inside the workspace: `python3 data/gen.py data/_build/datasource.duckdb`
-   (`gen.py` takes the output path as its first argument and creates the parent itself, so the
-   command stays a single invocation with no shell chaining)
-2. Load it into the datasource with the built-in tool, which runs through the
+1. Run the generator as a standalone command. In Datus Bash, prefer
+   `python data/gen.py data/_build/datasource.duckdb` to use the agent's Python environment.
+   In a terminal where `python3` has Datus installed, use:
+   ```bash
+   python3 data/gen.py data/_build/datasource.duckdb
+   ```
+   The generator creates the parent directory. A trailing `| tail` or `echo $?` can hide
+   Python's exit status. Inspect the returned output or archived log
+   separately. On failure, stop before import. Fix the cause and rerun, or report a missing
+   input to its owner. An existing build file may be left over from an earlier run.
+2. Once this build exits successfully, load it with the built-in tool, which runs through the
    connection that already holds the lock and replays the source DDL so primary
    keys, unique and foreign keys survive:
    ```
@@ -319,8 +326,8 @@ OUT.parent.mkdir(parents=True, exist_ok=True)             # never chain `mkdir &
 eng.generate(str(OUT))                                    # absolute; never depends on cwd
 ```
 
-`python3 data/gen.py report` prints the inference without generating - that is the cheap first
-call. Any other argument is the output path.
+Run `python data/gen.py report` in Datus Bash, or `python3 data/gen.py report` in the
+activated terminal environment, to preview the inference. Any other argument is the output path.
 
 `README.md` carries **only what the database cannot say about itself**, and it has a hard budget:
 **150 lines.** Do not emit a separate `DATA_DICT.md`.

@@ -10,23 +10,28 @@ deterministic test queries the fixture database; the second test also uses a
 real LLM to answer a question.
 
 The committed OSI model defines metrics over the ``frpm`` table of
-california_schools.sqlite. Only this function-scoped fixture points Dosi at
-the committed model directory, so other nightly suites can use their own
-workspace models.
+california_schools.sqlite. Each test copies the database and semantic model
+into a temporary project with its own knowledge base.
 """
 
 import csv
 import io
+import os
+import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
+from datus.configuration.agent_config_loader import load_agent_config
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
 from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import parse_query_result_text
+from tests.conftest import TEST_CONF_DIR, isolate_bird_sqlite_databases
+from tests.helpers.reported_numbers import reported_numbers
 
 logger = get_logger(__name__)
 
@@ -35,17 +40,23 @@ FIXTURE_SEMANTIC_MODELS_DIR = Path(__file__).parents[2] / "data" / "semantic_mod
 
 
 @pytest.fixture
-def ask_metrics_agent_config(nightly_agent_config, monkeypatch):
-    """Point the function-scoped Dosi config at the queryable FRPM model."""
-    assert (FIXTURE_SEMANTIC_MODELS_DIR / "frpm.yml").is_file(), (
-        f"Missing committed fixture semantic model: {FIXTURE_SEMANTIC_MODELS_DIR / 'frpm.yml'}"
+def ask_metrics_agent_config(tmp_path, monkeypatch):
+    """Keep the subject tree, Dosi catalog and SQLite database in the same isolated project."""
+    acceptance_config = Path(os.getenv("DATUS_ACCEPTANCE_CONFIG", str(TEST_CONF_DIR / "agent.yml"))).resolve()
+    monkeypatch.chdir(tmp_path)
+    config = load_agent_config(
+        config=str(acceptance_config),
+        datasource="bird_school",
+        project_root=str(tmp_path),
+        home=str(tmp_path / "home"),
+        reload=True,
+        force=True,
+        yes=True,
     )
-    monkeypatch.setattr(
-        nightly_agent_config.path_manager,
-        "semantic_model_path",
-        lambda datasource: FIXTURE_SEMANTIC_MODELS_DIR,
-    )
-    return nightly_agent_config
+    isolate_bird_sqlite_databases(config, tmp_path, ("california_schools",))
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    shutil.copy2(FIXTURE_SEMANTIC_MODELS_DIR / "frpm.yml", model_dir / "frpm.yml")
+    return config
 
 
 def _build_node(agent_config) -> AskMetricsAgenticNode:
@@ -79,7 +90,7 @@ class TestAskMetricsAgentic:
         metric_names = {
             line[2:].split(" -- ", 1)[0] for line in str(result.result or "").splitlines() if line.startswith("- ")
         }
-        assert "school_count" in metric_names, f"Fixture metrics not loaded, got: {sorted(metric_names)}"
+        assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
 
         queried = node.semantic_tools.query_metrics(metrics=["school_count", "total_enrollment_k12"])
         assert queried.success == 1, f"query_metrics failed: {queried.error}"
@@ -98,7 +109,7 @@ class TestAskMetricsAgentic:
         node.input = AskMetricsNodeInput(
             user_message=(
                 "Using the available metrics, how many distinct schools are in the FRPM dataset, "
-                "and what is the total K-12 enrollment? List the metrics first, then query them."
+                "and what is the total K-12 enrollment? List the metrics first, then query them. Give exact counts."
             ),
         )
 
@@ -114,32 +125,17 @@ class TestAskMetricsAgentic:
         assert actions[0].role == ActionRole.USER
         assert actions[0].status == ActionStatus.PROCESSING
 
-        # The agent must have actually used the metric tools (not answered from
-        # thin air): at least one successful query_metrics / list_metrics call.
-        metric_tool_calls = [
-            a
-            for a in actions
-            if a.role == ActionRole.TOOL
-            and a.action_type in ("query_metrics", "list_metrics")
-            and a.status == ActionStatus.SUCCESS
-        ]
-        assert metric_tool_calls, (
-            f"ask_metrics should call list_metrics/query_metrics, got tool actions: "
-            f"{[a.action_type for a in actions if a.role == ActionRole.TOOL]}"
-        )
+        successful_tools = {
+            a.action_type for a in actions if a.role == ActionRole.TOOL and a.status == ActionStatus.SUCCESS
+        }
+        assert {"list_metrics", "query_metrics"} <= successful_tools, successful_tools
+        assert node.result.success is True, node.result.error
 
-        # Terminal action is a successful completion.
-        assert actions[-1].status == ActionStatus.SUCCESS, (
-            f"Last action should be SUCCESS, got {actions[-1].status}: {actions[-1].output}"
-        )
-
-        # The final answer should carry a real number from the query (the metric
-        # values are in the millions / thousands), not just an acknowledgement.
-        final_text = ""
-        for action in reversed(actions):
-            if action.role == ActionRole.ASSISTANT and action.output:
-                final_text = str(action.output)
-                break
-        assert any(ch.isdigit() for ch in final_text), (
-            f"Answer should contain a numeric metric value, got: {final_text[:500]}"
-        )
+        source = ask_metrics_agent_config.current_db_config().uri.removeprefix("sqlite:///")
+        with sqlite3.connect(source) as db:
+            schools, enrollment = db.execute(
+                'SELECT COUNT(DISTINCT CDSCode), SUM("Enrollment (K-12)") FROM frpm'
+            ).fetchone()
+        answer = node.result.markdown_report
+        for number in (schools, enrollment):
+            assert number in reported_numbers(answer), answer

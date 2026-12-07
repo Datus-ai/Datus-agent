@@ -623,3 +623,39 @@ async def test_estimated_pressure_reaches_existing_context_preparation():
     assert await compactor.rewrite_sdk_input(raw) == raw
     prepared = node.compact_mid_turn.await_args.kwargs
     assert prepared["base_tokens"] > node.model.request_capacity().input_limit()
+
+
+@pytest.mark.asyncio
+async def test_over_budget_fallback_reports_failed_compaction():
+    from datus.configuration.agent_config import ModelConfig
+    from datus.models.openai_model import OpenAIModel
+    from datus.models.request_capacity import ContextCapacityError
+
+    node = _FakeNode()
+    node.model = OpenAIModel(
+        ModelConfig(
+            type="openai",
+            model="gpt-4o",
+            api_key="test",
+            context_length=4096,
+            max_tokens=512,
+            tokenizer_ref="tiktoken:cl100k_base",
+        )
+    )
+    node.compact_mid_turn.return_value = {
+        "mode": "noop",
+        "success": True,
+        "major_error": "raw provider detail",
+        "major_error_reason": "MODEL_TIMEOUT",
+    }
+    compactor = MidTurnCompactor(node)
+    oversized = [_user("catalog record " * 4000)]
+    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED") as raised:
+        await compactor.rewrite_sdk_input(oversized)
+    assert any("MODEL_TIMEOUT" in note for note in raised.value.__notes__)
+    assert all("raw provider detail" not in note for note in raised.value.__notes__)
+
+    node.compact_mid_turn.return_value = {"mode": "noop", "success": True}
+    with pytest.raises(ContextCapacityError) as unrelated:
+        await compactor.rewrite_sdk_input(oversized)
+    assert not getattr(unrelated.value, "__notes__", [])

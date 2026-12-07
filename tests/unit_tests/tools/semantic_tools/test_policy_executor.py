@@ -115,13 +115,14 @@ def install_policy(monkeypatch, *, kind="metric", deny=None):
     calls = []
 
     class Policy:
-        runtime_names = ()
+        runtime_names = ("sql-policy",)
+        has_bound_read_provider = False
 
         def __init__(self, config):
             """Accept the production policy constructor contract without external plugins."""
             pass
 
-        def validate_context(self, context):
+        def validate_context(self, context, *, datasource):
             """Record validation and optionally reject the supplied execution context."""
             calls.append(("validate", context))
             return SimpleNamespace(allowed=deny != "context")
@@ -329,3 +330,14 @@ async def test_policy_reads_use_runtime_connection_scope(execution, tmp_path, mo
     assert connectors and set(connectors) == {("warehouse", "local")}
     sql_calls = [kwargs for stage, kwargs in calls if stage == "sql"]
     assert sql_calls and all(kwargs["datasource"] == "warehouse" for kwargs in sql_calls)
+
+
+@pytest.mark.asyncio
+async def test_unmatched_attribution_uses_original_engine(execution, datasource_policy, monkeypatch):
+    _, executor, _ = execution
+    monkeypatch.setattr(executor, "_scoped_engine", lambda *args: pytest.fail("unexpected private model"))
+    monkeypatch.setattr(executor.runtime, "artifact_metric_binding", lambda _: pytest.fail("unexpected dataset lookup"))
+    result = await executor.attribute_metrics(native_request(), policy_context={})
+    assert (result["tree"]["baseline"], result["tree"]["current"]) == (110, 208)
+    with pytest.raises(DatusException, match="does not allow metric reads"):
+        await executor.attribute_metrics(native_request(), policy_context={"row_filter": {"access_mode": "denied"}})

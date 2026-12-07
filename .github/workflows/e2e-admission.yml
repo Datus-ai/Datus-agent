@@ -1,0 +1,54 @@
+name: Incremental E2E
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    name: E2E admission
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify commit exemption scope
+        run: python3 ci/test_nightly_exempt.py
+      - name: Read the capability registry
+        run: python -m pip install PyYAML==6.0.3
+      - name: Verify the selector
+        run: python -m unittest discover -s ci -p test_e2e_admission.py
+      - name: Select added E2E cases
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python ci/e2e_admission.py --base "$BASE_SHA" --head "$HEAD_SHA" --out "$RUNNER_TEMP/e2e-plan.json"
+      - name: Report admission scope
+        if: steps.select.outcome == 'success'
+        run: |
+          {
+            echo '### Incremental E2E selection'
+            echo 'run = execute here; nightly = registered for the dependency-backed suite (not executed here).'
+            echo 'See the Select added E2E cases log for exact pytest IDs.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: astral-sh/setup-uv@v5
+        if: steps.select.outputs.run == 'true'
+      - name: Prepare the local Agent test environment
+        if: steps.select.outputs.run == 'true'
+        run: |
+          uv sync --locked --group ci
+          cp conf/agent.yml.example conf/agent.yml
+          .venv/bin/python ci/prepare_ci_bird.py "$RUNNER_TEMP/datus-e2e/dev_databases"
+          echo "DATUS_TEST_BIRD_ROOT=$RUNNER_TEMP/datus-e2e/dev_databases" >> "$GITHUB_ENV"
+      - name: Execute the selected cases
+        if: steps.select.outputs.run == 'true'
+        env:
+          PYTHONPATH: .
+        run: .venv/bin/python ci/e2e_admission.py --execute "$RUNNER_TEMP/e2e-plan.json"

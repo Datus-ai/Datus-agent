@@ -257,9 +257,9 @@ def create_parser() -> argparse.ArgumentParser:
         type=str,
         help="Path to semantic model YAML file",
     )
-    bootstrap_parser.add_argument("--catalog", type=str, help="Catalog of the success story")
+    bootstrap_parser.add_argument("--catalog", type=str, help="Catalog for metadata collection or the success story")
     bootstrap_parser.add_argument(
-        "--schema_name", type=str, help="Schema name to use for semantic validation/execution"
+        "--schema_name", type=str, help="Schema for metadata collection and semantic validation/execution"
     )
     bootstrap_parser.add_argument("--subject_path", type=str, help="Subject path of the success story")
     bootstrap_parser.add_argument(

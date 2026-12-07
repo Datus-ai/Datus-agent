@@ -1062,8 +1062,17 @@ async def test_time_granularity_without_time_dimension_is_structured(make_runtim
 
 
 @pytest.mark.asyncio
-async def test_dry_run_returns_sql_contract(make_runtime):
-    runtime = make_runtime(db_config={"type": "postgresql"})
+@pytest.mark.parametrize(
+    "config,target",
+    [
+        ({"db_config": {"type": "postgresql"}}, "postgres"),
+        ({"db_config": {"type": "external_sql"}}, "external_sql"),
+        ({"dialect": "External_SQL"}, "external_sql"),
+    ],
+)
+async def test_dry_run_returns_sql_contract(make_runtime, fake_binding, config, target):
+    fake_binding.DIALECTS.append("external_sql")
+    runtime = make_runtime(**config)
     result = await runtime.query_metrics(metrics=["revenue"], dry_run=True)
     assert result.columns == ["sql"]
     assert result.data == [{"sql": "SELECT 1 AS compiled"}]
@@ -1072,8 +1081,7 @@ async def test_dry_run_returns_sql_contract(make_runtime):
     assert result.metadata["outputs"] == [{"name": "revenue", "type": "metric"}]
     engine = FakeEngine.instances[-1]
     (call,) = engine.compile_calls
-    # postgresql (Datus vocabulary) normalized to postgres (engine dialect)
-    assert call["dialect"] == "postgres"
+    assert call["dialect"] == target
     assert call["pretty"] is True
     assert not engine.execute_calls
 

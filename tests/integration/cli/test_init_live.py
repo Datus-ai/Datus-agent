@@ -1,9 +1,9 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Opt-in real-Qwen /init tests on empty synthetic SQLite projects.
+"""Opt-in real-DeepSeek /init tests on empty synthetic SQLite projects.
 
-Run with DATUS_RUN_LIVE_INIT=1 and DASHSCOPE_API_KEY (or QWEN_API_KEY).
+Run with DATUS_RUN_LIVE_INIT=1 and DEEPSEEK_API_KEY and CI_DEEPSEEK_MODEL_NAME.
 No LLM, tool, node, storage or database implementation is mocked. This tests
 the current scope, a continuous chat session, live metadata and supplemental business
 knowledge across separate calls. DATUS_RUN_LIVE_INIT_SCALE=1 additionally enables a 20,000-table
@@ -47,7 +47,7 @@ METRIC_PATTERN = r"\bsum(?:\s*\(\s*(?:[a-z_]+\.)?amount\s*\)|\s+of\s+(?:[a-z_]+\
 def write_live_report(path: Path, report: dict):
     """Redact provider credentials on every write, including follow-up runs."""
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    for name in ("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
+    for name in ("DASHSCOPE_API_KEY", "QWEN_API_KEY", "DEEPSEEK_API_KEY"):
         if os.environ.get(name):
             rendered = rendered.replace(json.dumps(os.environ[name], ensure_ascii=False)[1:-1], "[REDACTED]")
     path.write_text(rendered)
@@ -156,8 +156,8 @@ def observe_catalog_io(monkeypatch):
 @pytest.mark.product_e2e
 @pytest.mark.timeout(900)
 @pytest.mark.skipif(os.environ.get("DATUS_RUN_LIVE_INIT") != "1", reason="Explicit live init opt-in required")
-def test_qwen_scoped_init_supplements_existing_documents(tmp_path, monkeypatch, request):
-    run = _run_qwen_init(tmp_path, monkeypatch, request)
+def test_scoped_init_supplements_existing_documents(tmp_path, monkeypatch, request):
+    run = _run_deepseek_init(tmp_path, monkeypatch, request)
     crm = (run.workspace / "knowledge/crm.md").read_text()
     before = len(run.nodes)
     before_checks = len(run.metadata_checks)
@@ -193,13 +193,13 @@ def test_qwen_scoped_init_supplements_existing_documents(tmp_path, monkeypatch, 
 @pytest.mark.product_e2e
 @pytest.mark.timeout(1200)
 @pytest.mark.skipif(os.environ.get("DATUS_RUN_LIVE_INIT_SCALE") != "1", reason="Explicit live scale opt-in required")
-def test_qwen_init_large_catalog_in_one_loop(tmp_path, monkeypatch, request):
-    run = _run_qwen_init(tmp_path, monkeypatch, request, scale=True)
+def test_init_large_catalog_in_one_loop(tmp_path, monkeypatch, request):
+    run = _run_deepseek_init(tmp_path, monkeypatch, request, scale=True)
     checked = {c["table"].split(".")[-1] for c in run.metadata_checks if c["success"]}
     assert set(run.report["requested_tables"]) <= checked, "The requested per-table structure checks must actually run"
     archives = run.report["archives"]
     assert any(a["sections"].get("items") == 20000 for a in archives), "Preserve the full table catalog"
-    assert any(a["tokens"] > 262144 for a in archives), "The raw catalog must exceed the configured window"
+    assert any(a["tokens"] > 65536 for a in archives), "The raw catalog must exceed the configured window"
     model_calls = run.report["model_calls"]
     checked_calls = [c for c in model_calls if "capacity_input_tokens" in c]
     assert checked_calls, "Capture actual request capacity evidence"
@@ -207,10 +207,10 @@ def test_qwen_init_large_catalog_in_one_loop(tmp_path, monkeypatch, request):
     assert not any(c.get("error_type") for c in model_calls), "No provider or local model-call errors"
 
 
-def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
-    key_name = next((name for name in ("DASHSCOPE_API_KEY", "QWEN_API_KEY") if os.environ.get(name)), None)
-    if key_name is None:
-        pytest.skip("Set DASHSCOPE_API_KEY or QWEN_API_KEY")
+def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
+    key_name = "DEEPSEEK_API_KEY"
+    if not os.environ.get(key_name):
+        pytest.fail("Set DEEPSEEK_API_KEY")
     # Tests are isolated from the user's workspace and external tracing.
     monkeypatch.chdir(tmp_path)
     for name in ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_HOST", "LANGFUSE_BASE_URL"):
@@ -271,7 +271,7 @@ def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
         )
     )
     (workspace / "AGENTS.md").write_text("# User instructions\nKeep this user-owned instruction verbatim.\n")
-    model = os.environ.get("DATUS_LIVE_INIT_MODEL", "qwen3.5-27b")
+    model = os.environ["CI_DEEPSEEK_MODEL_NAME"]
     config = AgentConfig(
         nodes={},
         home=str(tmp_path / "home"),
@@ -280,13 +280,13 @@ def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
         target="live",
         models={
             "live": {
-                "type": "qwen",
+                "type": "deepseek",
                 "model": model,
                 "api_key": "${" + key_name + "}",
-                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "context_length": 262144,
+                "base_url": "https://api.deepseek.com",
+                "context_length": 65536,
                 "max_tokens": 8192,
-                "tokenizer_ref": "Qwen/Qwen3.5-27B",
+                "tokenizer_ref": "tiktoken:cl100k_base",
                 "enable_thinking": False,
                 "max_retry": 1,
                 "temperature": 0,
@@ -309,7 +309,6 @@ def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
                 "system_prompt": "chat",
                 "workspace_root": str(workspace),
                 "tools": "db_tools.*,filesystem_tools.*,skills.*",
-                "max_turns": 20 if scale else 15,
             }
         },
         observability={"tracing": {"enabled": False}},
@@ -376,7 +375,8 @@ def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
             "Do not paginate the unrelated tables. Initialize all of " + ", ".join(order_tables) + " in sales "
             "and customers in crm. Check the structure of every named table and document relevant differences. "
             if scale
-            else "Only orders in sales and customers in crm. "
+            else "Only orders in sales and customers in crm. Write the sales guidance to knowledge/sales.md, "
+            "write customer guidance to knowledge/crm.md, and link both documents from AGENTS.md. "
         )
         + "Read README.md and metrics.sql. "
         "Document useful order and customer guidance, including order_revenue and its booked filter. "
@@ -401,8 +401,8 @@ def _run_qwen_init(tmp_path, monkeypatch, request, *, scale=False):
                 )
     report = {
         "model": model,
-        "context_length": 262144,
-        "max_turns": config.agentic_nodes["chat"]["max_turns"],
+        "context_length": 65536,
+        "max_turns": nodes[0].max_turns if nodes else None,
         "dataset": f"constructed empty SQLite; {catalog_size} tables, {len(core_tables)} selected",
         "fixture_seconds": round(started - fixture_started, 2),
         "database_bytes": database.stat().st_size,

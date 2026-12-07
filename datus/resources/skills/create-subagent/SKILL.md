@@ -55,7 +55,7 @@ Require the file to exist and be writable. If the active path is ambiguous, no c
 
 ## Step 3 — Prepare the entries
 
-Represent each node under `agent.agentic_nodes.<name>`. For example:
+Represent each node under `agent.agentic_nodes.<name>`. This example assumes discovery returned the metric path `Finance.Sales` and reference SQL path `Finance.Reporting`. Use the paths returned for the active datasource.
 
 ```yaml
 agent:
@@ -68,8 +68,8 @@ agent:
       scoped_context:
         datasource: warehouse
         tables: analytics.orders
-        metrics: revenue,order_count
-        sqls: revenue_by_month
+        metrics: Finance.Sales.revenue,Finance.Sales.order_count
+        sqls: Finance.Reporting.revenue_by_month
     superset_revenue_overview_attribution:
       system_prompt: superset_revenue_overview_attribution
       node_class: gen_visual_report
@@ -78,8 +78,8 @@ agent:
       scoped_context:
         datasource: warehouse
         tables: analytics.orders
-        metrics: revenue,order_count
-        sqls: revenue_by_month
+        metrics: Finance.Sales.revenue,Finance.Sales.order_count
+        sqls: Finance.Reporting.revenue_by_month
 ```
 
 Set `system_prompt` to the node name. When no custom prompt file exists, `gen_sql` and `gen_visual_report` fall back to their builtin templates.

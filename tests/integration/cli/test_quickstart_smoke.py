@@ -2,38 +2,119 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""
-Nightly smoke test for the documented quickstart chat path.
+"""Documented CLI onboarding with the bundled DuckDB demo and chat-node checks on SQLite."""
 
-Exercises the core promise of docs/getting_started/Quickstart.md and
-docs/cli/chat_command.md: a fresh user asks a natural-language data question
-through the chat/agent path and gets a successful answer backed by SQL, on a
-local SQLite datasource.
-
-Covers the coverage-map flow ``onboarding.quickstart`` (GitHub issue #921).
-
-The chat path is exercised via ChatAgenticNode (the node behind the CLI ``/``
-chat command), mirroring the real-LLM invocation pattern used in
-tests/integration/agent/test_chat_agentic.py and
-tests/integration/agent/test_sql_summary_agentic.py. Tests reuse the
-``nightly_agent_config`` fixture (datasource ``bird_school``) from
-tests/integration/conftest.py.
-"""
-
+import json
 import os
+import re
+import shutil
+from pathlib import Path
 
+import duckdb
 import pytest
+import yaml
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
 from datus.utils.loggings import get_logger
+from tests.conftest import TEST_CONF_DIR
 
 logger = get_logger(__name__)
 
 # Database (read) tools the quickstart chat path must expose so a fresh user's
 # natural-language question can be answered with SQL against a local datasource.
 EXPECTED_DB_TOOLS = ("execute_sql", "list_tables", "describe_table")
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(900)
+def test_quickstart_initializes_project_and_answers_after_reopen(managed_plugin_runtime, tmp_path, monkeypatch):
+    """Use the public REPL to select the demo database and model, run /init, then reopen for a real SQL question."""
+    assert os.environ.get("DEEPSEEK_API_KEY"), "Quickstart needs a live DeepSeek account"
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = managed_plugin_runtime.home / ".datus"
+    samples = home / "sample"
+    samples.mkdir(parents=True)
+    demo = samples / "duckdb-demo.duckdb"
+    shutil.copyfile(Path(__file__).resolve().parents[3] / "datus/sample_data/duckdb-demo.duckdb", demo)
+    with duckdb.connect(str(demo), read_only=True) as oracle:
+        count = oracle.execute("SELECT COUNT(*) FROM gold_vs_bitcoin WHERE bitcoin > gold").fetchone()[0]
+    assert count > 0
+    # Seed the installed demo datasource; project selection and documentation must be created by the CLI.
+    base = yaml.safe_load((TEST_CONF_DIR / "agent.yml").read_text())["agent"]
+    agent = {
+        "home": str(home),
+        "project_root": str(workspace),
+        "project_name": "nightly_quickstart",
+        "models": {"deepseek": base["models"]["deepseek"]},
+        "providers": {"deepseek": {"api_key": "${DEEPSEEK_API_KEY}"}},
+        "services": {
+            "datasources": {
+                "scratch": {"type": "sqlite", "uri": str(tmp_path / "scratch.db"), "default": True},
+                "demo": {"type": "duckdb", "uri": str(demo)},
+            }
+        },
+        "observability": base.get("observability", {}),
+    }
+    conf = home / "conf"
+    conf.mkdir()
+    (conf / "agent.yml").write_text(yaml.safe_dump({"agent": agent}, sort_keys=False))
+    model = os.environ["CI_DEEPSEEK_MODEL_NAME"]
+    monkeypatch.setenv("DATUS_TUI", "0")
+    run = managed_plugin_runtime.run(
+        "--permission-mode",
+        "dangerous",
+        cwd=workspace,
+        timeout=560,
+        stdin=(
+            f"/datasource demo\n/model deepseek/{model}\n"
+            "/init Document only the gold_vs_bitcoin table and its time, gold, and bitcoin fields. "
+            "Use the live schema and write the project map and a domain knowledge document.\n"
+        ),
+    )
+    project = yaml.safe_load((workspace / ".datus/config.yml").read_text())
+    assert project["default_datasource"] == "demo"
+    assert project["target"] == {"provider": "deepseek", "model": model}
+    assert "Init execution: returned" in run.stdout
+    project_map = (workspace / "AGENTS.md").read_text()
+    domain_docs = [path for path in (workspace / "knowledge").glob("*.md") if path.name != "pending-questions.md"]
+    assert any(
+        path.relative_to(workspace).as_posix() in project_map and "gold_vs_bitcoin" in path.read_text().lower()
+        for path in domain_docs
+    ), "The generated map must point to a document grounded in the selected table"
+
+    # No datasource, model or config flags on restart: resolve all three from the user's saved project.
+    answer = managed_plugin_runtime.run(
+        "--print",
+        "Use execute_sql to count the gold_vs_bitcoin rows where bitcoin is greater than gold. Report the exact count.",
+        cwd=workspace,
+        timeout=260,
+    )
+    messages = [json.loads(line) for line in answer.stdout.splitlines() if line.strip()]
+    results = [
+        item["payload"]["result"]
+        for message in messages
+        for item in message["content"]
+        if item["type"] == "call-tool-result" and item["payload"]["toolName"] == "execute_sql"
+    ]
+    result_objects = [json.loads(result) if isinstance(result, str) else result for result in results]
+    expected = re.compile(rf"\b{count}\b")
+    assert any(
+        result.get("success") == 1 and expected.search(str(result.get("result"))) for result in result_objects
+    ), result_objects
+    answers = [
+        item["payload"]["content"]
+        for message in messages
+        if message["role"] == "assistant" and message.get("depth", 0) == 0
+        for item in message["content"]
+        if item["type"] == "markdown"
+    ]
+    assert answers and expected.search(answers[-1]), (
+        "The final CLI response must contain the independently computed count"
+    )
 
 
 @pytest.mark.nightly

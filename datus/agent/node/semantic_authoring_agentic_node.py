@@ -119,7 +119,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
                     yield action
             finally:
                 result = getattr(self, "result", None)
-                if result is not None and not getattr(result, "success", False):
+                if not (result is not None and getattr(result, "success", False)):
                     workspace = getattr(self, "semantic_model_workspace", None)
                     try:
                         if workspace is not None and workspace.rollback_failed_authoring():
@@ -145,40 +145,21 @@ class SemanticAuthoringAgenticNode(AgenticNode):
 
         filesystem_tool_cls = kwargs.pop("filesystem_tool_cls", SemanticModelFilesystemTools)
 
-        root_path = kwargs.pop("root_path", None) or self._resolve_workspace_root()
-        datus_home = kwargs.pop("datus_home", None)
-        if datus_home is None and self.agent_config is not None:
-            path_manager = getattr(self.agent_config, "path_manager", None)
-            if path_manager is not None:
-                try:
-                    datus_home = str(path_manager.datus_home)
-                except Exception:
-                    datus_home = None
-        strict = kwargs.pop("strict", None)
-        if strict is None:
-            strict = self._resolve_filesystem_strict()
         current_node = kwargs.pop("current_node", None) or self.get_node_name()
         inherited_memory_node = kwargs.pop("inherited_memory_node", None)
         if inherited_memory_node is None:
             inherited_memory_node = get_inherited_memory(current_node)
-        session_data_dir = kwargs.pop("session_data_dir", None) or self._resolve_session_data_dir()
         mutation_callback = kwargs.pop(
             "mutation_callback",
             self.generation_evidence.record_artifact_mutation,
         )
-        path_allowlist = kwargs.pop("path_allowlist", None) or self._resolve_filesystem_allowlist()
-        return filesystem_tool_cls(
-            root_path=root_path,
+        return super()._make_filesystem_tool(
+            tool_cls=filesystem_tool_cls,
             current_node=current_node,
-            datus_home=datus_home,
-            strict=strict,
             inherited_memory_node=inherited_memory_node,
-            session_data_dir=session_data_dir,
             mutation_callback=mutation_callback,
             osi_target_state=self.osi_target_state,
             generation_evidence=self.generation_evidence,
-            path_allowlist=path_allowlist,
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(path_allowlist),
             **kwargs,
         )
 
@@ -292,6 +273,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         meta["semantic_target_scope"] = "agent_bound_v4"
         meta["semantic_evidence_policy"] = "direct_sql_and_business_checks_v2"
         meta["metric_identity_policy"] = "cuid2_v1"
+        meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
         meta.update(authoring_prompt_snapshot_meta(self.agent_config, self.NODE_NAME))
         return meta
 

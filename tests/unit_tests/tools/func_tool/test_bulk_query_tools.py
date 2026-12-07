@@ -1369,3 +1369,12 @@ async def test_timed_out_workers_keep_slots_until_the_driver_exits(environment, 
         release.set()
         await asyncio.sleep(0.15)
     assert not list(root.glob("timeout_*.csv"))
+
+
+def test_export_requires_confirmed_policy_datasource(environment, datasource_policy):
+    tool, _, _, root = environment
+    tool._default_datasource = ""
+    tool.agent_config.policy_context = {"tenant": "west"}
+    result = tool.export_query("SELECT 1", "unknown.csv")
+    assert not result.success and "confirm the datasource" in result.error
+    assert not (root / "unknown.csv").exists()

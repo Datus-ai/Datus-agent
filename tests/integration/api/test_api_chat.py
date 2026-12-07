@@ -19,8 +19,11 @@ so that total LLM round-trips stay minimal.
 
 import argparse
 import asyncio
+import csv
 import json
+import secrets
 import shutil
+import sqlite3
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -127,6 +130,7 @@ async def chat_http_client(
         debug=False,
     )
     app = create_app(agent_args)
+    app.state.api_token = secrets.token_urlsafe(32)
 
     mod = _svc_mod()
     saved = mod.service
@@ -157,7 +161,12 @@ async def chat_http_client(
         )
         await cache.get_or_create("default", _factory)
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", timeout=120.0) as c:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            headers={"X-Datus-API-Token": app.state.api_token},
+            timeout=120.0,
+        ) as c:
             yield c
     finally:
         mod.service = saved
@@ -233,12 +242,11 @@ class TestAPIChatN9:
         events = parse_sse_body(resp.text)
         assert len(events) >= 3
 
-        session_ev = find_event(events, "session")
-        assert session_ev is not None
+        [session_ev] = find_events(events, "session")
         sid = session_ev["data"]["session_id"]
 
-        end_ev = find_event(events, "end")
-        assert end_ev is not None
+        [end_ev] = find_events(events, "end")
+        assert end_ev["data"]["session_id"] == sid
         assert end_ev["data"]["action_count"] > 0
 
         # session list
@@ -290,14 +298,18 @@ class TestAPIChatN9:
         r1 = await chat_client.post("/api/v1/chat/stream", json={"message": "What columns does the frpm table have?"})
         events1 = parse_sse_body(r1.text)
         sid = find_event(events1, "session")["data"]["session_id"]
-        assert find_event(events1, "end") is not None
+        [end] = find_events(events1, "end")
+        assert end["data"]["session_id"] == sid
+        assert end["data"]["action_count"] > 0
 
         r2 = await chat_client.post(
             "/api/v1/chat/stream",
             json={"message": "Which of those columns stores the county name?", "session_id": sid},
         )
         events2 = parse_sse_body(r2.text)
-        assert find_event(events2, "end") is not None
+        [end] = find_events(events2, "end")
+        assert end["data"]["session_id"] == sid
+        assert end["data"]["action_count"] > 0
         assert "county" in json.dumps([e.get("data", {}) for e in events2]).lower()
 
         # history has both turns
@@ -316,9 +328,10 @@ class TestAPIChatN9:
         )
         assert resp.status_code == 200
         events = parse_sse_body(resp.text)
-        session_ev = find_event(events, "session")
-        assert session_ev is not None
-        assert find_event(events, "end") is not None
+        [session_ev] = find_events(events, "session")
+        [end] = find_events(events, "end")
+        assert end["data"]["session_id"] == session_ev["data"]["session_id"]
+        assert end["data"]["action_count"] > 0
         await chat_client.delete(f"/api/v1/chat/sessions/{session_ev['data']['session_id']}")
 
     # ------ Stop mid-stream ------
@@ -359,7 +372,7 @@ class TestAPIChatN9:
 
     @pytest.mark.asyncio
     async def test_source_proxy_tool_result(self, chat_client, chat_datus_service, tmp_path):
-        """source='web' proxies fs tools; execute via FilesystemFuncTool, submit result via REST."""
+        """source='vscode' proxies fs tools; execute via FilesystemFuncTool, submit result via REST."""
         from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
 
         fs_tool = FilesystemFuncTool(root_path=str(tmp_path))
@@ -377,19 +390,17 @@ class TestAPIChatN9:
             if task.node is None:
                 pytest.fail(f"Node not created in time for session {session_id}; status={task.status}")
 
-            # Poll task events for call-tool events and respond until task completes
+            # Respond as proxied tool calls arrive on the SSE stream
             responded_ids = set()
-            deadline = asyncio.get_event_loop().time() + 120
-            while asyncio.get_event_loop().time() < deadline and task.status == "running":
-                await asyncio.sleep(1)
-                for ev in task.events:
+            async with asyncio.timeout(120):
+                async for ev in chat_datus_service.task_manager.consume_events(task, start_from=0):
                     if ev.event != "message" or not hasattr(ev.data, "payload"):
                         continue
                     p = ev.data.payload
                     if not p or not p.content:
                         continue
                     for c in p.content:
-                        if c.type != "call-tool" or not c.payload:
+                        if c.type != "call-tool" or not c.payload.get("proxied"):
                             continue
                         call_tool_id = c.payload.get("callToolId")
                         if not call_tool_id or call_tool_id in responded_ids:
@@ -441,12 +452,10 @@ class TestAPIChatN9:
             session_id,
         )
         try:
-            # Poll for user-interaction event
+            # Read the SSE stream until the user prompt arrives
             interaction_key = None
-            deadline = asyncio.get_event_loop().time() + 90
-            while asyncio.get_event_loop().time() < deadline:
-                await asyncio.sleep(1)
-                for ev in task.events:
+            async with asyncio.timeout(90):
+                async for ev in chat_datus_service.task_manager.consume_events(task, start_from=0):
                     if ev.event != "message" or not hasattr(ev.data, "payload"):
                         continue
                     p = ev.data.payload
@@ -458,8 +467,6 @@ class TestAPIChatN9:
                             break
                     if interaction_key:
                         break
-                if interaction_key or task.status != "running":
-                    break
 
             if interaction_key is None:
                 pytest.fail(f"LLM did not call ask_user (status={task.status}, events={len(task.events)})")
@@ -475,10 +482,7 @@ class TestAPIChatN9:
             assert body["data"]["submitted"] is True
 
             # Wait for completion
-            for _ in range(120):
-                await asyncio.sleep(1)
-                if task.status != "running":
-                    break
+            await asyncio.wait_for(asyncio.shield(task.asyncio_task), timeout=120)
             assert task.status == "completed", f"ask_user task should complete after submitted input, got {task.status}"
 
             # Response should mention Los Angeles
@@ -530,3 +534,74 @@ class TestAPIChatN9:
             )
         ).json()
         assert body["success"] is False
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(300)
+def test_successful_chat_can_be_archived(tmp_path):
+    """Archive the executed query from a live chat, then read back its CSV row."""
+    from tests.integration.api.test_api import live_workflow_server
+
+    question = (
+        "Using SQL, return one row with a single column total: the sum of order amounts in the East region. "
+        "Execute the final East-only aggregate with execute_sql, then return that SQL and its exact total."
+    )
+    with live_workflow_server(tmp_path) as (client, database):
+        stream = client.post("/api/v1/chat/stream", json={"message": question, "subagent_id": "gen_sql"})
+        stream.raise_for_status()
+        events = parse_sse_body(stream.text)
+        assert not find_events(events, "error"), events
+        [session] = find_events(events, "session")
+        sid = session["data"]["session_id"]
+        [end] = find_events(events, "end")
+        assert end["data"]["session_id"] == sid
+        assert end["data"]["action_count"] > 0
+        contents = [
+            item
+            for event in find_events(events, "message")
+            if event["data"]["payload"]["role"] == "assistant"
+            for item in event["data"]["payload"]["content"]
+        ]
+        queries = {
+            item["payload"]["callToolId"]: item["payload"]["toolParams"]["sql"]
+            for item in contents
+            if item["type"] == "call-tool" and item["payload"]["toolName"] == "execute_sql"
+        }
+        with sqlite3.connect(database) as db:
+            db.execute("PRAGMA query_only=ON")
+            oracle = db.execute("SELECT SUM(amount) FROM orders WHERE region='East'").fetchall()
+            # Archive the SQL attached to a successful tool result shown to the client.
+            verified = [
+                queries[item["payload"]["callToolId"]]
+                for item in contents
+                if item["type"] == "call-tool-result"
+                and item["payload"]["toolName"] == "execute_sql"
+                and item["payload"]["result"]["success"] == 1
+                and str(oracle[0][0]) in json.dumps(item["payload"]["result"]["result"])
+            ]
+            # An exploratory GROUP BY can contain the same number alongside other regions.
+            verified = [query for query in verified if db.execute(query).fetchall() == oracle]
+            assert verified, contents
+            sql = verified[-1]
+            assert db.execute(sql).fetchall() == oracle
+
+        response = client.post(
+            "/api/v1/success-stories",
+            json={
+                "session_id": sid,
+                "subagent_id": "gen_sql",
+                "user_message": question,
+                "sql": sql,
+            },
+        )
+        response.raise_for_status()
+        archived = response.json()
+        assert archived["success"] is True, archived
+        csv_path = tmp_path / ".datus" / "benchmark" / "gen_sql" / "success_story.csv"
+        assert Path(archived["data"]["csv_path"]).resolve() == csv_path.resolve()
+        with csv_path.open(encoding="utf-8", newline="") as saved:
+            (row,) = csv.DictReader(saved)
+        assert row["session_id"] == sid and row["subagent_name"] == "gen_sql"
+        assert row["user_message"] == question and row["sql"] == sql
+        assert row["timestamp"] == archived["data"]["timestamp"]

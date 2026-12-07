@@ -14,6 +14,7 @@ from datus.configuration.logging_config import LoggingConfig
 from datus.configuration.project_config import PluginActivation
 from datus.observability.config import ObservabilityConfig
 from datus.schemas.base import BaseInput
+from datus.schemas.database_context import DatabaseExecutionContext
 from datus.storage.embedding_models import init_embedding_models
 from datus.storage.storage_cfg import check_storage_config, save_storage_config
 from datus.utils.config_utils import coerce_bool
@@ -325,6 +326,17 @@ class DbConfig:
     def is_databricks_warehouse(self) -> bool:
         return _is_databricks_warehouse(self.type, self.extra or {})
 
+    def schema_execution_context(
+        self, datasource: str, catalog: Optional[str], schema: Optional[str]
+    ) -> DatabaseExecutionContext:
+        """Resolve a schema-root selection. Changing its catalog drops the configured schema."""
+        target = self.catalog if catalog is None else catalog
+        if schema is None:
+            schema = self.schema if target == self.catalog else ""
+        return DatabaseExecutionContext(
+            datasource=datasource, catalog=target or "", database=self.database or "", schema=schema or ""
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
         return {key: value for key, value in asdict(self).items() if key != "datasource_id"}
@@ -343,7 +355,9 @@ class DbConfig:
                 if v is not None and v != "" and k not in internal_fields:
                     extra_params[k] = _resolve_nested_value(v)
                 continue
-            if not v:
+            if k == "extra" and isinstance(v, dict):
+                params[k] = _resolve_nested_value(v)
+            elif not v:
                 params[k] = v
             else:
                 params[k] = resolve_env(str(v))
@@ -354,6 +368,14 @@ class DbConfig:
             params["extra"] = {**existing_extra, **extra_params}
 
         db_config = cls(**params)
+        if db_config.is_databricks_warehouse and db_config.extra:
+            schema_alias = db_config.extra.pop("schema_name", "")
+            extra_schema = db_config.extra.pop("schema", "")
+            extra_catalog = db_config.extra.pop("catalog", "")
+            if "schema" not in params:
+                db_config.schema = extra_schema or schema_alias
+            if "catalog" not in params:
+                db_config.catalog = extra_catalog
         if db_config.type in (DBType.SQLITE, DBType.DUCKDB):
             db_config.database = file_stem_from_uri(db_config.uri)
         return db_config
@@ -1644,13 +1666,23 @@ class AgentConfig:
 
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]] = None, **kwargs: Any) -> None:
         """Pin a request/CLI scoped catalog/database/schema context for adapters."""
-        values: Dict[str, Any] = {}
-        if runtime_db_context:
-            values.update(runtime_db_context)
-        values.update({key: value for key, value in kwargs.items() if value is not None})
+        values = dict(runtime_db_context or {})
+        overrides = {key: value for key, value in kwargs.items() if value is not None}
+        for aliases in _RUNTIME_DB_CONTEXT_ALIASES.values():
+            if any(key in overrides for key in aliases):
+                for key in aliases:
+                    values.pop(key, None)
+        values.update(overrides)
 
-        from datus.schemas.database_context import DatabaseExecutionContext
-
+        # Pin the service-derived default before the snapshot turns omitted
+        # coordinates into empty strings. An explicit empty database clears it.
+        if all(values.get(key) is None for key in _RUNTIME_DB_CONTEXT_ALIASES["database"]):
+            cfg = self.services.datasources.get(values.get("datasource") or self.current_datasource)
+            if cfg and not cfg.database and not cfg.is_databricks_warehouse and (cfg.extra or {}).get("service_name"):
+                catalog_keys = _RUNTIME_DB_CONTEXT_ALIASES["catalog"]
+                catalog = _runtime_context_value(values, *catalog_keys)
+                if all(values.get(key) is None for key in catalog_keys) or catalog == cfg.catalog:
+                    values["database"] = cfg.extra["service_name"]
         self._runtime_db_context = DatabaseExecutionContext.from_mapping(values)
 
     def runtime_db_context(self) -> Dict[str, str]:
@@ -1686,12 +1718,10 @@ class AgentConfig:
             return cfg.database or physical
         if cfg.database:
             return cfg.database
-        if cfg.is_databricks_warehouse:
-            return cfg.schema or (cfg.extra or {}).get("schema_name", "")
         if cfg.path_pattern:
             files = get_files_from_glob_pattern(cfg.path_pattern, cfg.type)
             return files[0]["name"] if files else ""
-        return ""
+        return (cfg.extra or {}).get("service_name") or ""
 
     def default_scheduler_service(self) -> Optional[str]:
         defaults = [name for name, cfg in self.scheduler_services.items() if cfg.get("default")]
@@ -2258,17 +2288,18 @@ class AgentConfig:
             "database": kwargs.get("database") or kwargs.get("database_name"),
             "schema": kwargs.get("schema") or kwargs.get("db_schema") or kwargs.get("schema_name"),
         }
-        if any(value for key, value in runtime_db_context.items() if key != "datasource"):
+        clear_schema = (
+            kwargs.get("schema_name") == ""
+            and self.current_datasource
+            and self.current_db_config().is_databricks_warehouse
+        )
+        if clear_schema or any(value for key, value in runtime_db_context.items() if key != "datasource"):
             # CLI args are a partial override (argparse uses empty values for
             # absent flags), whereas set_runtime_db_context pins a complete
             # resolved snapshot. Fill omitted levels before pinning so they
             # cannot be mistaken for explicit API clears downstream.
             configured = self.current_db_config() if self.current_datasource else None
             coordinates = ("catalog", "database", "schema")
-            if configured and configured.is_databricks_warehouse:
-                supplied_schema = runtime_db_context.pop("schema")
-                runtime_db_context["database"] = runtime_db_context["database"] or supplied_schema
-                coordinates = ("catalog", "database")
             inherit_defaults = True
             for coordinate in coordinates:
                 default = (
@@ -2276,7 +2307,8 @@ class AgentConfig:
                     if coordinate == "database" and configured is not None
                     else getattr(configured, coordinate, "") or ""
                 )
-                runtime_db_context[coordinate] = runtime_db_context[coordinate] or (default if inherit_defaults else "")
+                inherit_value = inherit_defaults and not (clear_schema and coordinate == "schema")
+                runtime_db_context[coordinate] = runtime_db_context[coordinate] or (default if inherit_value else "")
                 inherit_defaults = inherit_defaults and runtime_db_context[coordinate] == default
             self.set_runtime_db_context(runtime_db_context)
         if kwargs.get("benchmark", ""):
@@ -2970,13 +3002,12 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
     schema_name = dosi_db_config.pop("schema_name", None)
     if "schema" not in dosi_db_config and schema_name:
         dosi_db_config["schema"] = schema_name
-    if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
+    if dosi_db_config.get("service_name") and (
+        dosi_db_config.get("type") == "oracle" or "database" not in dosi_db_config
+    ):
         dosi_db_config["database"] = dosi_db_config["service_name"]
-    if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config):
-        # Datus calls the Unity Catalog schema its database. Dosi's legacy
-        # database key is a catalog, so only forward unambiguous coordinates.
-        if database := dosi_db_config.pop("database", None):
-            dosi_db_config["schema"] = database
+    if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config) and dosi_db_config.get("database"):
+        raise ValueError("Use schema for the Databricks namespace below a catalog")
     return dosi_db_config
 
 
@@ -3011,12 +3042,12 @@ def _apply_runtime_db_context_to_dosi_profile(
             result.pop(canonical_key, None)
 
     if _is_databricks_warehouse(result.get("type", ""), result):
-        if database := result.pop("database", None):
-            runtime_schema = _runtime_context_value(runtime_db_context, *_RUNTIME_DB_CONTEXT_ALIASES["schema"])
-            # Older callers may send both spellings with the configured default in one.
-            result["schema"] = (
-                runtime_schema if runtime_schema and database == (db_config or {}).get("schema") else database
-            )
+        if result.get("database"):
+            raise ValueError("Use schema for the Databricks namespace below a catalog")
+        if result.get("catalog") != (db_config or {}).get("catalog") and not any(
+            (runtime_db_context or {}).get(k) is not None for k in _RUNTIME_DB_CONTEXT_ALIASES["schema"]
+        ):
+            result.pop("schema", None)
     return result or db_config
 
 

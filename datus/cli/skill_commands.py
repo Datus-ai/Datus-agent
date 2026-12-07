@@ -32,7 +32,6 @@ Application never blocks.
 from __future__ import annotations
 
 import shlex
-import shutil
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
@@ -267,14 +266,10 @@ class SkillCommands:
         if skill is None:
             print_warning(self.console, f"Skill '{name}' not found locally.")
             return
-        skill_path = skill.location
-        removed = manager.registry.remove_skill(name)
+        removed = manager.registry.remove_skill(name, delete_local_files=True)
         if not removed:
             print_error(self.console, f"Failed to remove skill '{name}'", prefix=False)
             return
-        if skill_path and skill_path.exists():
-            shutil.rmtree(str(skill_path), ignore_errors=True)
-            print_info(self.console, f"Deleted files at {skill_path}")
         print_success(self.console, f"Removed skill '{name}'", symbol=True)
 
     def _do_update_one(self, name: str) -> None:

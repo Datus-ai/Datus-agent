@@ -56,16 +56,30 @@ class PolicyMetricExecutor:
             if any(item.get("type") not in {"row_filter", "metric_row_filter"} for item in profile.get("policies", [])):
                 raise _denied("analysis_runtime_unavailable")
 
-    async def _scope(self, metric: str, where: str | None, context: dict[str, Any]) -> tuple[str | None, PolicyRuntime]:
+    async def _scope(
+        self, metric: str, where: str | None, context: dict[str, Any]
+    ) -> tuple[str | None, PolicyRuntime | None]:
         """Validate current context and resolve the policy-constrained metric filter."""
         policy = PolicyRuntime(self.config)
-        if not policy.validate_context(context).allowed:
+        datasource = self.runtime.datasource or self.config.current_datasource
+        if not policy.validate_context(context, datasource=datasource).allowed:
             raise _denied("Current context does not allow metric reads")
+        if datasource and (
+            not policy.runtime_names
+            or (
+                policy.runtime_names == ("sql-policy",)
+                and policy.has_bound_read_provider
+                and not policy.requires_bound_read(context, datasource=datasource)
+            )
+        ):
+            return where, None
         binding = await asyncio.to_thread(self.runtime.artifact_metric_binding, metric)
         datasets = binding["datasets"]
         if not datasets or any(not isinstance(item, str) for item in datasets):
             raise _denied("Metric datasets are unavailable")
-        decision = policy.before_metric_read(datasets=set(datasets), where=where, policy_context=context)
+        decision = policy.before_metric_read(
+            datasets=set(datasets), where=where, policy_context=context, datasource=datasource
+        )
         if not decision.allowed:
             raise _denied("Metric read denied")
         return decision.where, policy
@@ -114,7 +128,6 @@ class PolicyMetricExecutor:
     async def _attribute_native(self, method: str, request: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         """Scope the request and the model, then run one Dosi attribution tool."""
         where, policy = await self._scope(str(request.get("metric") or ""), request.get("where_sql"), context)
-        self.validate_attribution_support(self.config, policy)
         handle = await asyncio.to_thread(self.runtime._handle_for_metric, request["metric"])
         scoped = {key: value for key, value in request.items() if key != "where_sql"}
         if where:
@@ -132,7 +145,6 @@ class PolicyMetricExecutor:
             stacklevel=2,
         )
         where, policy = await self._scope(request.metric, request.where_sql, policy_context)
-        self.validate_attribution_support(self.config, policy)
         handle = await asyncio.to_thread(self.runtime._handle_for_metric, request.metric)
         result = await asyncio.to_thread(
             self._scoped_call,
@@ -145,10 +157,14 @@ class PolicyMetricExecutor:
         return AttributionResult.model_validate({**result, "implementation": "dosi"})
 
     def _scoped_call(
-        self, handle: Any, policy: PolicyRuntime, context: dict[str, Any], method: str, request: dict[str, Any]
+        self, handle: Any, policy: PolicyRuntime | None, context: dict[str, Any], method: str, request: dict[str, Any]
     ) -> dict[str, Any]:
-        """Run ``Engine.<method>`` on a private model whose datasets read through the row policies."""
-        engine = self._scoped_engine(handle, policy, context)
+        """Use the original engine for passthrough or a private model for scoped attribution."""
+        if policy is None:
+            engine = handle.get()
+        else:
+            self.validate_attribution_support(self.config, policy)
+            engine = self._scoped_engine(handle, policy, context)
         return getattr(engine, method)(
             request,
             connection=handle.profile_name,

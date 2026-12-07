@@ -33,6 +33,7 @@ async def init_local_schema_async(
     init_database_name: str = "",
     pool_size: int = 4,
     emit: Optional[BatchEventEmitter] = None,
+    init_schema_name: Optional[str] = None,
 ):
     """Async version: Initialize local schema from the configured database.
 
@@ -52,6 +53,7 @@ async def init_local_schema_async(
         table_type: Which object types to initialise
         init_catalog_name: Optional catalog filter
         init_database_name: Optional database filter
+        init_schema_name: Optional native schema filter
         pool_size: Reserved for future multi-threading support
         emit: Optional callback to stream BatchEvent progress events
     """
@@ -73,6 +75,7 @@ async def init_local_schema_async(
         init_database_name,
         pool_size,
         emit,
+        init_schema_name=init_schema_name,
     )
 
 
@@ -86,6 +89,7 @@ def init_local_schema(
     init_database_name: str = "",
     pool_size: int = 4,  # TODO: support multi-threading
     emit: Optional[BatchEventEmitter] = None,
+    init_schema_name: Optional[str] = None,
 ):
     """Initialize local schema from the configured database.
 
@@ -97,6 +101,7 @@ def init_local_schema(
         table_type: Which object types to initialise
         init_catalog_name: Optional catalog filter
         init_database_name: Optional database filter
+        init_schema_name: Optional native schema filter
         pool_size: Reserved for future multi-threading support
         emit: Optional callback to stream BatchEvent progress events
     """
@@ -146,7 +151,7 @@ def init_local_schema(
                 db_config,
                 db_manager,
                 database_name=database,
-                schema_name="",
+                schema_name=init_schema_name or "",
                 table_type=table_type,
                 build_mode=build_mode,
                 event_helper=event_helper,
@@ -159,6 +164,7 @@ def init_local_schema(
                 db_manager,
                 catalog_name=init_catalog_name,
                 database_name=database or init_database_name,
+                schema_name=init_schema_name,
                 table_type=table_type,
                 build_mode=build_mode,
                 event_helper=event_helper,
@@ -231,9 +237,8 @@ def init_duckdb_schema(
     build_mode: str = "overwrite",
     event_helper: Optional[BatchEventHelper] = None,
 ):
-    # means schema_name here
     database_name = database_name or getattr(db_config, "database", "")
-    schema_name = schema_name or getattr(db_config, "schema", "")
+    table_schema = schema_name or getattr(db_config, "schema", "")
 
     all_schema_tables, all_value_tables = exists_table_value(
         table_lineage_store,
@@ -248,7 +253,7 @@ def init_duckdb_schema(
     sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
     if table_type == "table" or table_type == "full":
         # Get all tables with DDL
-        tables = sql_connector.get_tables_with_ddl(schema_name=schema_name)
+        tables = sql_connector.get_tables_with_ddl(schema_name=table_schema)
         for table in tables:
             if not table.get("database_name"):
                 table["database_name"] = database_name
@@ -266,7 +271,8 @@ def init_duckdb_schema(
         )
 
     if (table_type == "view" or table_type == "full") and hasattr(sql_connector, "get_views_with_ddl"):
-        views = sql_connector.get_views_with_ddl(schema_name=database_name)
+        # Preserve the existing view scope when no schema filter was requested.
+        views = sql_connector.get_views_with_ddl(schema_name=schema_name or database_name)
         store_tables(
             table_lineage_store,
             database_name,
@@ -289,13 +295,19 @@ def init_other_three_level_schema(
     table_type: TABLE_TYPE = "table",
     build_mode: str = "overwrite",
     event_helper: Optional[BatchEventHelper] = None,
+    schema_name: Optional[str] = None,
 ):
     db_type = db_config.type
     database_name = database_name or getattr(db_config, "database", "")
-    schema_name = getattr(db_config, "schema", "")
-    catalog_name = catalog_name or getattr(db_config, "catalog", "")
-
-    sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
+    configured_catalog = getattr(db_config, "catalog", "")
+    catalog_name = catalog_name or configured_catalog
+    if db_type == "databricks":
+        scope = db_config.schema_execution_context(agent_config.current_datasource, catalog_name, schema_name)
+        schema_name = scope.schema
+        sql_connector = db_manager.get_conn(scope.datasource, context=scope)
+    else:
+        schema_name = schema_name or getattr(db_config, "schema", "")
+        sql_connector = db_manager.get_conn(agent_config.current_datasource, database_name)
 
     if not database_name and hasattr(sql_connector, "database_name"):
         database_name = getattr(sql_connector, "database_name", "")

@@ -66,8 +66,8 @@ def test_partition_touched_metrics_uses_final_yaml_presence_and_canonical_names(
 @pytest.mark.parametrize(
     ("mode", "remediation"),
     [
-        ("planned", "Plan the target again before writing."),
-        ("bound", "Inspect the live inventory and bind it again before writing."),
+        ("planned", "Start a fresh turn, list existing models and plan"),
+        ("bound", "Start a fresh turn, list existing models and bind"),
     ],
 )
 def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_path, mode, remediation):

@@ -1160,7 +1160,7 @@ def test_save_keeps_query_source_authoritative_until_finalize(report_tools, proj
 @pytest.mark.parametrize("selection", ["single", "default", "explicit"])
 @pytest.mark.parametrize("stable_id", ["", "stable-warehouse"])
 def test_single_connector_save_resolves_configured_identity(report_tools, selection, stable_id):
-    """Default saves use a configured source while explicit overrides remain authoritative."""
+    """A saved query uses the fixed connector identity even when the caller supplies an override."""
     import json
 
     from datus.configuration.agent_config import DbConfig, ServicesConfig
@@ -1181,7 +1181,7 @@ def test_single_connector_save_resolves_configured_identity(report_tools, select
     )
     assert result.success == 1, result.error
     payload = json.loads((report_tools.queries_dir / "configured.json").read_text())
-    expected = "stable-secondary" if source else stable_id or "warehouse"
+    expected = stable_id or "warehouse"
     assert payload["datasource_id"] == expected
     assert payload["execution_context"]["datasource_id"] == expected
     assert "datasource" not in payload
