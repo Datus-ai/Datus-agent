@@ -24,6 +24,7 @@ from datus.schemas.agent_spec import AgentSpec
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
 from datus.tools.func_tool.decision_metric_tools import DecisionMetricTools
+from datus.tools.func_tool.decision_run_tools import DecisionRunTools
 from datus.tools.skill_tools.skill_config import SkillConfig
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -90,6 +91,23 @@ class DecisionToolSet(ConfigurableToolSet):
             tool = trans_to_function_tool(authoring.generate_decision)
             tool.__datus_tool_local_only__ = True
             tools.append(tool)
+        host = getattr(self.node.agent_config, "decision_run_host", None)
+        if host is not None and self.node.execution_mode == "interactive" and assets["metrics"]:
+            runs = DecisionRunTools(
+                host,
+                lambda: self.node.interaction_broker,
+                lambda: self.node.session_id,
+                lambda: [
+                    row["uid"]
+                    for row in _effective_assets(self.node.decision_context, self.node.execution_scope.effective)[
+                        "metrics"
+                    ]
+                ],
+            )
+            for method in (runs.prepare_decision_run, runs.execute_decision):
+                tool = trans_to_function_tool(method)
+                tool.__datus_tool_local_only__ = True
+                tools.append(tool)
         return tools
 
 

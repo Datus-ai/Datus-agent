@@ -630,6 +630,85 @@ async def test_decision_authoring_uses_scoped_uids_and_returns_published_card(pr
 
 
 @pytest.mark.asyncio
+async def test_formal_decision_waits_for_the_bound_user_interaction(product):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.permission.profiles import get_profile
+
+    config, server = product
+    config.permissions_config = get_profile("auto")
+    config.agentic_nodes["decision_analysis"] = {
+        "node_class": "decision_analysis",
+        "decision_context": {
+            "semantic_asset": {
+                "models": [{"uid": "m", "datasourceId": "sales", "path": "subject/semantic_models/sales/orders.yml"}],
+                "metrics": [{"uid": "count", "name": "orders", "nodeUid": "m", "path": "Selected/orders"}],
+            }
+        },
+    }
+    answers = []
+
+    def prepare(**inputs):
+        assert inputs["metric_uids"] == ["count"]
+        return {
+            "runId": "run1",
+            "locale": "en",
+            "interactionId": "host-interaction",
+            "inputDigest": "hash",
+            "confirmationSummary": {
+                "decision": "stock",
+                "versionId": inputs["version_id"],
+                "asOf": inputs["as_of"],
+                "scope": inputs["scope"],
+                "params": inputs["params"],
+                "definition": "decision stock for items",
+            },
+        }
+
+    def record_answer(**values):
+        answers.append(values)
+        return {"runId": "run1", "status": "confirmed" if values["confirmed"] else "cancelled"}
+
+    def execute(**values):
+        assert values == {"run_id": "run1", "session_id": node.session_id, "metric_uids": ["count"]}
+        assert answers == [
+            {
+                "run_id": "run1",
+                "session_id": node.session_id,
+                "input_digest": "hash",
+                "interaction_id": "host-interaction",
+                "confirmed": True,
+            }
+        ]
+        return {"runId": "run1", "status": "succeeded", "subjectCount": 3}
+
+    config.decision_run_host = SimpleNamespace(prepare=prepare, answer=record_answer, execute=execute)
+    server.enqueue(
+        tool_call(
+            "prepare_decision_run",
+            {"version_id": "v00000001", "as_of": "2026-12-01", "population": "all", "params": {"floor": 5}},
+        ),
+        tool_call("execute_decision", {"run_id": "run1"}),
+        answer("Three subjects evaluated."),
+    )
+    node = create_interactive_node("decision_analysis", config, execution_mode="interactive")
+    node.input = ChatNodeInput(user_message="Run the decision.")
+    try:
+        interactions = []
+        async with asyncio.timeout(20):
+            async for action in node.execute_stream_with_interactions(ActionHistoryManager()):
+                if action.action_id == "host-interaction" and action.status == ActionStatus.PROCESSING:
+                    interactions.append((action.messages, list(answers)))
+                    await node.interaction_broker.submit(action.action_id, [["confirm"]])
+        [(prompt, answers_before_confirm)] = interactions
+        assert answers_before_confirm == []
+        assert "v00000001" in prompt and '"floor": 5' in prompt
+        assert node.result.success and len(answers) == 1
+        assert "subjectCount" in str(server.requests[-1]["messages"])
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
 async def test_decision_node_loads_its_packaged_language_reference_on_demand(product):
     from datus.agent.node.node_factory import create_interactive_node
     from datus.utils.resource_utils import package_data_path

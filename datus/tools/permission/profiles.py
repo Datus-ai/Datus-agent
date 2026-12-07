@@ -331,6 +331,8 @@ NORMAL = PermissionConfig(
 _AUTO_EXTRA_RULES = [
     # Save a validated task-local definition. Formal runs have a separate confirmation boundary.
     _rule("decision_tools", "generate_decision", PermissionLevel.ALLOW),
+    # The host accepts only the immutable run approved through its own user interaction.
+    _rule("decision_tools", "execute_decision", PermissionLevel.ALLOW),
     *[
         _rule("ontology_tools", name, PermissionLevel.ALLOW)
         for name in (

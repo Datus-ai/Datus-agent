@@ -288,7 +288,7 @@ class InteractionBroker:
         logger.debug(f"InteractionBroker: send queued action_type={action_type}")
 
     async def request(
-        self, events: List["InteractionEvent"], *, timeout_seconds: float | None = None
+        self, events: List["InteractionEvent"], *, timeout_seconds: float | None = None, action_id: str | None = None
     ) -> List[List[str]]:
         """Request user input. Blocks until user responds.
 
@@ -313,7 +313,7 @@ class InteractionBroker:
         if not events:
             raise InteractionCancelled("No questions to ask (empty events)")
 
-        action_id = str(uuid.uuid4())
+        action_id = action_id or str(uuid.uuid4())
         loop = asyncio.get_running_loop()
         future = loop.create_future()
 
@@ -330,6 +330,8 @@ class InteractionBroker:
         )
 
         with self._lock:
+            if action_id in self._pending:
+                raise ValueError("Interaction ID already pending")
             self._pending[action_id] = pending
 
         if len(events) == 1:
