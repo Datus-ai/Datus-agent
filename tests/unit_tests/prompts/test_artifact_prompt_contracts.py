@@ -19,6 +19,7 @@ from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInpu
 from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
 from datus.storage.metric.store import MetricRAG
 from datus.tools.func_tool._visual_artifact_cards import scan_render_cards
+from datus.tools.func_tool.context_search import ContextSearchTools
 
 
 @pytest.fixture(params=[AskDashboardAgenticNode, AskReportAgenticNode], ids=["dashboard", "report"])
@@ -44,13 +45,25 @@ def ask_node_factory(request, real_agent_config, mock_llm_create):
             }
         ]
     )
+    ContextSearchTools(real_agent_config).reference_sql_store.store_batch(
+        [
+            {
+                "id": "school_counts",
+                "name": "school_counts",
+                "subject_path": ["Schools"],
+                "sql": "SELECT COUNT(*) FROM schools",
+                "summary": "Count schools",
+                "search_text": "Count schools",
+            }
+        ]
+    )
 
-    def make_node(context_tools: str):
+    def make_node(context_tools: str, semantic_tools: str = "semantic_tools.*"):
         real_agent_config.agentic_nodes[name] = {
             "type": name,
             "system_prompt": name,
             "artifact_slug": slug,
-            "tools": f"db_tools.*,filesystem_tools.*,semantic_tools.*,{context_tools}",
+            "tools": f"db_tools.*,filesystem_tools.*,{semantic_tools},{context_tools}",
         }
         return node_cls(
             node_id=name, description=name, node_type="chat", agent_config=real_agent_config, node_name=name
@@ -66,9 +79,15 @@ def test_ask_artifact_prompt_uses_tool_signatures(ask_node_factory):
 
     # These signatures are instructions the model uses to call the tools.
     assert "get_table_ddl" not in prompt
+    assert "`get_metric(name)`" in prompt
     assert re.findall(r"`execute_sql\(([^)]*)\)`", prompt) == ["sql, datasource?"]
     assert re.findall(r"`get_reference_sql\(([^)]*)\)`", prompt) == ["subject_path, name"] * 2
     assert '`grep(pattern, path="queries/")`' in prompt
+    is_report = node.ARTIFACT_KIND == "report"
+    assert ("treat it as a request to run the equivalent SQL" in prompt) is (not is_report)
+    assert ("queries/<name>.json" in prompt) is is_report
+    assert ("**`jsx-path` explains" in prompt) is is_report
+    assert ("answer from the JSX" in prompt) is is_report
 
 
 @pytest.mark.parametrize(
@@ -76,13 +95,18 @@ def test_ask_artifact_prompt_uses_tool_signatures(ask_node_factory):
     [
         ("context_search_tools.list_subject_tree", False),
         ("context_search_tools.search_metrics", True),
+        ("context_search_tools.search_reference_sql", False),
     ],
 )
-def test_ask_artifact_prompt_tracks_mounted_metric_search(ask_node_factory, context_tools, exposed):
-    node = ask_node_factory(context_tools)
+def test_ask_artifact_prompt_tracks_mounted_subject_tools(ask_node_factory, context_tools, exposed):
+    node = ask_node_factory(context_tools, "semantic_tools.list_metrics")
     node._prepare_turn_tools()
     assert ("search_metrics" in {tool.name for tool in node.tools}) is exposed
-    assert ("search_metrics" in node._get_session_system_prompt()) is exposed
+    prompt = node._get_session_system_prompt()
+    assert ("search_metrics" in prompt) is exposed
+    assert "`list_metrics`" in prompt
+    assert "get_metric" not in prompt
+    assert "get_reference_sql" not in prompt
 
 
 @pytest.fixture(
