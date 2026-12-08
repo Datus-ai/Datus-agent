@@ -49,6 +49,9 @@ SQLite 和 DuckDB 内置在 Datus 中。其他 datasource 均由可独立安装�
 | [Hologres](datasources/hologres.md) | `hologres` | `datus-hologres` | database → schema → table |
 | [MaxCompute](datasources/maxcompute.md) | `maxcompute` | `datus-maxcompute` | project → 可选 schema → table |
 | [Oracle](datasources/oracle.md) | `oracle` | `datus-oracle` | schema → table |
+| [Databricks SQL](datasources/databricks.md) | `databricks` | `datus-databricks` | catalog → schema → table |
+| [Microsoft SQL Server](datasources/mssql.md) | `mssql` | `datus-mssql` | database → schema → table |
+| [MongoDB](datasources/mongodb.md) | `mongodb` | `datus-mongodb[sql]` | 数据库 → 集合 |
 | [SAP HANA](datasources/hana.md) | `hana` | `datus-hana` | schema → table；tenant 是连接目标 |
 | [GaussDB / openGauss](datasources/gaussdb.md) | `gaussdb` | `datus-gaussdb` | database → schema → table |
 | [GaussDB(DWS)](datasources/dws.md) | `dws` | `datus-dws` | database → schema → table |

@@ -11,3 +11,7 @@ class SemanticCoreException(Exception):
     def __init__(self, message: str, *, execution_info: list[dict] | None = None) -> None:
         super().__init__(message)
         self.execution_info = execution_info
+
+
+class NoSemanticModelFilesError(SemanticCoreException):
+    """Default directory discovery returned no model candidates."""

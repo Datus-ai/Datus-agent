@@ -98,6 +98,60 @@ def _seed_render_on_disk(project_root: Path, report_slug: str, *, data_ref: str 
 
 
 class TestGenVisualReportInit:
+    @pytest.mark.parametrize("kind", ["gen_visual_report", "gen_visual_dashboard"])
+    @pytest.mark.parametrize("isolated_output", [False, True])
+    def test_strict_filesystem_reads_project_and_current_archive(
+        self, real_agent_config, mock_llm_create, tmp_path, kind, isolated_output
+    ):
+        from datus.agent.node.node_factory import create_interactive_node
+
+        project = Path(real_agent_config.project_root)
+        (project / "source.txt").write_text("Published resources")
+        workspace = tmp_path / "output"
+        workspace.mkdir()
+        if isolated_output:
+            real_agent_config.artifact_output_root = str(workspace)
+        else:
+            real_agent_config.agentic_nodes[kind]["workspace_root"] = str(workspace)
+        external = tmp_path / "external"
+        external.mkdir()
+        real_agent_config.filesystem_strict = True
+        real_agent_config.filesystem_allowlist = {"allow_read": [str(project)], "allow_write": [str(external)]}
+        node = create_interactive_node(kind, real_agent_config)
+        old_archive = Path(node.session_manager.session_dir) / node.session_id / "data"
+        old_archive.mkdir(parents=True)
+        (old_archive / "old.txt").write_text("Original archive")
+        node.relocate_session(scope="tenant", session_subdir="parent")
+        session_root = Path(node.session_manager.session_dir)
+        archive = session_root / node.session_id / "data"
+        other = session_root / "other-session" / "data"
+        for directory in (archive, other):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "result.txt").write_text("Archived result")
+
+        files = node.filesystem_func_tool
+        project_result = files.grep("Published resources", str(project))
+        assert project_result.success == 1, project_result.error
+        assert project_result.result["matches"][0]["content"] == "Published resources"
+        archive_result = files.glob("*.txt", str(archive))
+        assert archive_result.success == 1, archive_result.error
+        assert archive_result.result["files"] == [str(archive / "result.txt")]
+        assert "Read-only path" in files.write_file(str(archive / "new.txt"), "blocked").error
+        for forbidden in (other / "result.txt", old_archive / "old.txt"):
+            result = files.read_file(str(forbidden))
+            assert result.success == 0
+            assert "strict mode" in result.error
+        assert files.write_file(str(external / "blocked.txt"), "blocked").success == 0
+        non_strict_files = node._make_filesystem_tool(strict=False)
+        assert non_strict_files.write_file(str(external / "blocked.txt"), "blocked").success == 0
+        assert not (external / "blocked.txt").exists()
+
+        prompt = node._get_session_system_prompt()
+        assert f"Current session archive (read-only): `{archive}`" in prompt
+        assert f"Project resources (read-only): `{project}`" in prompt
+        assert str(old_archive) not in prompt
+        assert str(external) not in prompt
+
     def test_basic_init(self, real_agent_config, mock_llm_create):
         node = _make_node(real_agent_config)
         assert node.get_node_name() == "gen_visual_report"
@@ -192,6 +246,21 @@ class TestGenVisualReportInit:
         after = {t.name: t.on_invoke_tool for t in node.tools if t.name in {"write_file", "edit_file"}}
         for name, original in before.items():
             assert after[name] is original, f"{name} was proxied despite gen_visual_report fs-dependent exclusion"
+
+    def test_vscode_server_filesystem_omits_resolved_search_paths(self, real_agent_config, mock_llm_create, tmp_path):
+        from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+        real_agent_config._client_source = "vscode"
+        real_agent_config.artifact_output_root = str(tmp_path / "output")
+        Path(real_agent_config.artifact_output_root).mkdir()
+        node = _make_node(real_agent_config)
+        apply_proxy_tools(node, ["filesystem_tools.*"])
+        assert not node.proxied_tool_names & {"glob", "grep"}
+        files = node.filesystem_func_tool
+
+        assert files.glob("*.txt").result == {"files": [], "truncated": False}
+        assert files.grep("missing").result == {"matches": [], "truncated": False}
+        assert files.grep("text", "missing.txt").error == "Path not found: missing.txt"
 
 
 # --------------------------------------------------------------------------- #

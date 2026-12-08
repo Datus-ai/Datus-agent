@@ -335,6 +335,7 @@ flow_groups:
           - docs/configuration/datasources/bigquery.md
           - docs/configuration/datasources/clickhouse.md
           - docs/configuration/datasources/clickzetta.md
+          - docs/configuration/datasources/databricks.md
           - docs/configuration/datasources/doris.md
           - docs/configuration/datasources/duckdb.md
           - docs/configuration/datasources/dws.zh.md
@@ -344,6 +345,8 @@ flow_groups:
           - docs/configuration/datasources/hive.md
           - docs/configuration/datasources/hologres.md
           - docs/configuration/datasources/maxcompute.md
+          - docs/configuration/datasources/mongodb.md
+          - docs/configuration/datasources/mssql.md
           - docs/configuration/datasources/mysql.md
           - docs/configuration/datasources/oracle.md
           - docs/configuration/datasources/postgresql.md
@@ -1627,6 +1630,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/
@@ -1643,6 +1647,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/test_main.py
         - tests/unit_tests/tools/
@@ -1806,6 +1811,7 @@ execution:
       targets:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
     - id: datus-storage-rdb
@@ -1862,6 +1868,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
@@ -1898,6 +1905,7 @@ execution:
         - datus/tools/llms_tools/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
         - tests/unit_tests/tools/llms_tools/
     - id: datus-tools-output_tools
       paths: [datus/tools/output_tools/]
@@ -1920,6 +1928,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/test_tool_result_store.py
@@ -2274,6 +2283,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
         - tests/unit_tests/tools/
@@ -2374,6 +2384,8 @@ execution:
       paths:
         - datus/agent/node/feedback_agentic_node.py
       targets:
+        - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
+        - tests/unit_tests/agent/node/test_agentic_node_tool_lifecycle.py
         - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
         - tests/unit_tests/agent/node/test_feedback_agentic_node.py
         - tests/unit_tests/agent/node/test_node.py
@@ -2384,6 +2396,7 @@ execution:
         - tests/unit_tests/api/test_service.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_print_mode.py
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
       rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
         keep their broader owners.
     - id: leaf-agent-node-visual-artifact-dashboard-html-renderer
@@ -2513,6 +2526,7 @@ execution:
         - tests/unit_tests/cli/test_repl.py
         - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/

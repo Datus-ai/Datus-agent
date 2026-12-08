@@ -114,7 +114,7 @@ class TestExploreAgenticNodeTools:
         assert "execute_sql" in tool_names
 
     def test_explore_db_tools_use_input_database(self, real_agent_config, mock_llm_create):
-        """Rebuilt DB tools should route to the physical database on node input."""
+        """The initial DB tools use the physical database supplied when constructing the node."""
         from datus.agent.node.explore_agentic_node import ExploreAgenticNode
         from datus.schemas.explore_agentic_node_models import ExploreNodeInput
 
@@ -124,13 +124,38 @@ class TestExploreAgenticNodeTools:
             node_type=NodeType.TYPE_EXPLORE,
             agent_config=real_agent_config,
             node_name="explore",
+            input_data=ExploreNodeInput(user_message="Explore schools", database="california_schools"),
         )
-        node.input = ExploreNodeInput(user_message="Explore schools", database="california_schools")
-
-        node._setup_db_tools()
 
         assert node.db_func_tool._default_database == "california_schools"
         assert node.db_func_tool.read_only is True
+
+    @pytest.mark.asyncio
+    async def test_factory_explore_applies_turn_table_scope(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+        from datus.tools.registry.contracts import tool_definition
+
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        assert "list_tables" in {tool.name for tool in node.tools}
+        node.input = create_node_input("Inspect SAT scores", node, scoped_tables=["satscores"])
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(
+                    tool_calls=[MockToolCall(name="describe_table", arguments={"table_name": "satscores"})],
+                    content="Inspected SAT scores.",
+                )
+            ]
+        )
+        try:
+            actions = [action async for action in node.execute_stream()]
+            assert actions[-1].status == ActionStatus.SUCCESS
+            db_names = {tool.name for tool in node.tools if tool_definition(tool).category == "db_tools"}
+            assert db_names == {"describe_table", "execute_sql"}
+            assert "list_tables" not in mock_llm_create.call_history[-1]["tools"]
+            assert node.db_func_tool.describe_table("satscores").success == 1
+            assert node.db_func_tool.describe_table("schools").success == 0
+        finally:
+            await node.aclose()
 
     def test_explore_has_readonly_filesystem_tools(self, real_agent_config, mock_llm_create):
         """Node should have read-only filesystem tools."""
@@ -385,7 +410,10 @@ class TestExploreProductFlowAcceptance:
     """Deterministic coverage for read-only data exploration."""
 
     @pytest.mark.asyncio
-    async def test_explore_lists_describes_and_samples_real_database(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("database", ["california_schools", "unmatched_selector"])
+    async def test_explore_lists_describes_and_samples_real_database(
+        self, real_agent_config, mock_llm_create, database
+    ):
         """Explore should traverse the real read-only DB tools without write access."""
         from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 
@@ -414,7 +442,7 @@ class TestExploreProductFlowAcceptance:
         )
         node.input = ExploreNodeInput(
             user_message="Explore SAT score fields and provide a small sample.",
-            database="california_schools",
+            database=database,
         )
 
         ahm = ActionHistoryManager()
@@ -428,6 +456,138 @@ class TestExploreProductFlowAcceptance:
         assert actions[-1].status == ActionStatus.SUCCESS
         assert node.result.success is True
         assert "satscores" in node.result.response
+
+    @pytest.mark.asyncio
+    async def test_factory_explore_applies_table_scope_to_prompt_and_calls(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        node.input = create_node_input(
+            "Profile only the SAT scores table.",
+            node,
+            database="california_schools",
+            scoped_tables=["satscores"],
+        )
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(
+                    tool_calls=[
+                        MockToolCall(name="describe_table", arguments={"table_name": "satscores"}),
+                        MockToolCall(name="describe_table", arguments={"table_name": "schools"}),
+                        MockToolCall(name="execute_sql", arguments={"sql": "SELECT COUNT(*) FROM schools"}),
+                    ],
+                    content="Profiled SAT scores.",
+                )
+            ]
+        )
+
+        ahm = ActionHistoryManager()
+        actions = [action async for action in node.execute_stream(ahm)]
+
+        request = mock_llm_create.call_history[0]
+        assert {"describe_table", "execute_sql"} <= set(request["tools"])
+        assert "list_tables" not in request["tools"]
+        assert "Scoped tables: satscores" in request["instruction"]
+        assert "AvgScrRead" in str(mock_llm_create.tool_results[0]["output"])
+        assert "outside the scoped context" in str(mock_llm_create.tool_results[1]["output"])
+        assert "Query references tables outside scoped context: schools" in str(
+            mock_llm_create.tool_results[2]["output"]
+        )
+        assert actions[-1].status == ActionStatus.SUCCESS
+
+        node.input = create_node_input(
+            "Now profile schools.",
+            node,
+            database="california_schools",
+            scoped_tables=["schools"],
+        )
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(
+                    tool_calls=[MockToolCall(name="describe_table", arguments={"table_name": "schools"})],
+                    content="Profiled schools.",
+                )
+            ]
+        )
+        actions = [action async for action in node.execute_stream(ahm)]
+
+        assert "Scoped tables: schools" in mock_llm_create.call_history[0]["instruction"]
+        assert mock_llm_create.tool_results[0]["output"]["success"] == 1
+        assert actions[-1].status == ActionStatus.SUCCESS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("grouped", [False, True], ids=["flat_scope", "datasource_scope"])
+    async def test_factory_explore_keeps_configured_scope_when_narrowing(
+        self, real_agent_config, mock_llm_create, grouped
+    ):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+        configured = "satscores,schools"
+        scope = (
+            {"tables_by_datasource": {real_agent_config.current_datasource: configured}}
+            if grouped
+            else {"tables": configured}
+        )
+        real_agent_config.agentic_nodes["explore"] = {"scoped_context": scope}
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        node.input = create_node_input("Profile these tables.", node, scoped_tables=["satscores", "frpm"])
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(
+                    tool_calls=[
+                        MockToolCall(name="describe_table", arguments={"table_name": "satscores"}),
+                        MockToolCall(name="describe_table", arguments={"table_name": "frpm"}),
+                        MockToolCall(name="execute_sql", arguments={"sql": "SELECT COUNT(*) FROM schools"}),
+                    ],
+                    content="Profiled the permitted SAT scores table.",
+                )
+            ]
+        )
+
+        actions = [action async for action in node.execute_stream(ActionHistoryManager())]
+
+        common, only_requested, only_configured = [result["output"] for result in mock_llm_create.tool_results]
+        assert common["success"] == 1
+        assert only_requested["error"] == "Table 'frpm' is outside the scoped context."
+        assert only_configured["error"] == "Query references tables outside scoped context: schools"
+        assert actions[-1].status == ActionStatus.SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_factory_explore_recovers_same_scope_after_connection_failure(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+        from datus.tools.func_tool import DBFuncTool
+
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        node.input = create_node_input("Inspect SAT scores.", node, scoped_tables=["satscores"])
+        mock_llm_create.reset(
+            responses=[
+                build_simple_response("Database unavailable."),
+                build_tool_then_response(
+                    tool_calls=[MockToolCall(name="describe_table", arguments={"table_name": "satscores"})],
+                    content="Profiled SAT scores.",
+                ),
+            ]
+        )
+
+        def connection_unavailable(*args, **kwargs):
+            raise OSError("database file is busy")
+
+        history = ActionHistoryManager()
+        with monkeypatch.context() as patch:
+            patch.setattr(DBFuncTool, "_resolve_connector", connection_unavailable)
+            first_turn = [action async for action in node.execute_stream(history)]
+
+        assert first_turn[-1].status == ActionStatus.SUCCESS
+        assert {"list_tables", "describe_table", "execute_sql"}.isdisjoint(mock_llm_create.call_history[0]["tools"])
+
+        second_turn = [action async for action in node.execute_stream(history)]
+
+        assert second_turn[-1].status == ActionStatus.SUCCESS
+        assert mock_llm_create.tool_results[0]["output"]["success"] == 1
+        assert "AvgScrRead" in str(mock_llm_create.tool_results[0]["output"])
+        assert "list_tables" not in mock_llm_create.call_history[1]["tools"]
 
 
 class TestExploreNodeTypeRegistration:

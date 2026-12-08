@@ -179,6 +179,7 @@ async def test_sdk_scope_rejection_keeps_authorized_host_read(real_agent_config,
                 ("read_file", json.dumps({"path": str(ref)})),
             ]
         )
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
         check_permission = AsyncMock(wraps=node.permission_hooks.on_tool_start)
         monkeypatch.setattr(node.permission_hooks, "on_tool_start", check_permission)

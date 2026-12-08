@@ -74,6 +74,12 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
     differ between report and dashboard mode.
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
     # ── Artifact-specific class variables (subclass MUST override) ─────────
 
     #: ``"report"`` | ``"dashboard"`` — used for error messages and the
@@ -211,39 +217,35 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
             return str(artifact_output_root(self.agent_config))
         return super()._resolve_workspace_root()
 
-    def _make_filesystem_tool(self, **kwargs):  # type: ignore[override]
-        """Swap in the artifact-specific filesystem tool class.
+    def _make_filesystem_tool(self, **kwargs):
+        """Use the artifact filesystem and keep configured external grants read-only."""
+        from functools import partial
 
-        Identical resolution rules to :meth:`AgenticNode._make_filesystem_tool`,
-        but constructs ``self.FILESYSTEM_TOOL_CLS`` so write-protection
-        for the artifact directory is in effect.
-        """
+        from datus.tools.func_tool.fs_path_policy import PathAllowlist
+
+        allowlist = kwargs.pop("path_allowlist", None)
+        if allowlist is None:
+            allowlist = self._configured_filesystem_allowlist()
+        read_only = PathAllowlist(read=allowlist.read if allowlist else ())
+
         if getattr(self.agent_config, "artifact_output_root", None):
-            from functools import partial
-
             from datus.utils.artifact_output import artifact_mutation_guard
 
             kwargs["mutation_guard"] = partial(artifact_mutation_guard, self.agent_config)
-        root_path = kwargs.pop("root_path", None) or self._resolve_workspace_root()
-        datus_home = kwargs.pop("datus_home", None)
-        if datus_home is None and self.agent_config is not None:
-            path_manager = getattr(self.agent_config, "path_manager", None)
-            if path_manager is not None:
-                try:
-                    datus_home = str(path_manager.datus_home)
-                except Exception:
-                    datus_home = None
-        strict = kwargs.pop("strict", None)
-        if strict is None:
-            strict = self._resolve_filesystem_strict()
-        current_node = kwargs.pop("current_node", None) or self.get_node_name()
-        return self.FILESYSTEM_TOOL_CLS(
-            root_path=root_path,
-            current_node=current_node,
-            datus_home=datus_home,
-            strict=strict,
-            **kwargs,
-        )
+        else:
+            root_path = kwargs.get("root_path") or self._resolve_workspace_root()
+            root = Path(root_path).expanduser().resolve()
+            guard = kwargs.get("mutation_guard")
+
+            def guard_workspace(path: Path) -> None:
+                if not path.is_relative_to(root):
+                    raise ValueError("Artifact writes must stay inside the working directory")
+                if guard is not None:
+                    guard(path)
+
+            kwargs.update(root_path=root_path, mutation_guard=guard_workspace)
+
+        return super()._make_filesystem_tool(tool_cls=self.FILESYSTEM_TOOL_CLS, path_allowlist=read_only, **kwargs)
 
     def _setup_tool_pattern(self, pattern: str) -> None:
         try:
@@ -389,6 +391,8 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
         prompt_version: Optional[str] = None,
     ) -> str:
         context: Dict[str, Any] = {
+            "tool_names": sorted(self._visible_tool_names()),
+            "studio_pinned": bool(self.artifact_tools and self.artifact_tools.target.requested_slug),
             "has_semantic_tools": bool(self.semantic_tools),
             "has_db_tools": bool(self.db_func_tool),
             "has_context_search_tools": bool(self.context_search_tools),

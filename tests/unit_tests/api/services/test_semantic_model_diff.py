@@ -7,7 +7,102 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
+from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+MODEL_PATH = "subject/semantic_models/ds/model.yml"
+
+
+@pytest.mark.parametrize(
+    "tool,status,arguments,output,expected",
+    [
+        ("edit_file", ActionStatus.SUCCESS, json.dumps({"path": MODEL_PATH}), {}, {MODEL_PATH}),
+        ("delete_file", ActionStatus.SUCCESS, {"path": MODEL_PATH}, {}, {MODEL_PATH}),
+        (
+            "write_file",
+            ActionStatus.SUCCESS,
+            {"path": " ./subject/semantic_models/ds/nested/../model.yml "},
+            {},
+            {MODEL_PATH},
+        ),
+        ("write_file", ActionStatus.SUCCESS, {"path": "model.yml"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/../notes.yml"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {"path": "subject/semantic_models/ds/notes.md"}, {}, set()),
+        ("write_file", ActionStatus.SUCCESS, {}, {}, set()),
+        ("write_file", ActionStatus.FAILED, {"path": MODEL_PATH}, {}, set()),
+        ("read_file", ActionStatus.SUCCESS, {"path": MODEL_PATH}, {}, set()),
+        ("query_metrics", ActionStatus.SUCCESS, {}, {"semantic_model_file": MODEL_PATH}, set()),
+        (
+            "upsert_osi_metrics",
+            ActionStatus.SUCCESS,
+            {},
+            {"success": 1, "result": {"semantic_model_file": MODEL_PATH, "updated": ["revenue"]}},
+            {MODEL_PATH},
+        ),
+        (
+            "upsert_osi_metrics",
+            ActionStatus.SUCCESS,
+            {"path": MODEL_PATH},
+            {"success": 1, "result": {"semantic_model_file": MODEL_PATH, "unchanged": ["revenue"]}},
+            set(),
+        ),
+    ],
+)
+def test_semantic_diff_paths_from_successful_writes(tmp_path, tool, status, arguments, output, expected):
+    action = ActionHistory(
+        action_id="complete_call",
+        role=ActionRole.TOOL,
+        action_type=tool,
+        input={"function_name": tool, "arguments": arguments},
+        output=output,
+        status=status,
+    )
+    assert semantic_model_paths(action, tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "provenance,status,retained,expected",
+    [
+        ("semantic_modeling", ActionStatus.SUCCESS, False, {MODEL_PATH}),
+        ("configurable", ActionStatus.SUCCESS, False, {MODEL_PATH}),
+        ("configurable", ActionStatus.FAILED, True, {MODEL_PATH}),
+        ("configurable", ActionStatus.FAILED, False, set()),
+        ("chat", ActionStatus.SUCCESS, False, set()),
+    ],
+)
+def test_semantic_diff_paths_from_host_completion(tmp_path, provenance, status, retained, expected):
+    action = ActionHistory(
+        action_id="subagent-complete",
+        role=ActionRole.ASSISTANT,
+        action_type="semantic_modeling_response",
+        input={"_node_class": provenance},
+        output={"semantic_models": [MODEL_PATH], "recovery": {"files_retained": retained}},
+        status=status,
+    )
+    assert semantic_model_paths(action, tmp_path) == expected
+
+
+def test_normalizes_absolute_path_aliases_for_the_same_project(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    action = ActionHistory(
+        action_id="subagent-complete",
+        role=ActionRole.ASSISTANT,
+        action_type="semantic_modeling_response",
+        input={"_node_class": "semantic_modeling"},
+        output={
+            "semantic_models": [
+                MODEL_PATH,
+                str(alias / MODEL_PATH),
+                str(project / MODEL_PATH),
+                str(tmp_path / "another-project" / MODEL_PATH),
+            ]
+        },
+        status=ActionStatus.SUCCESS,
+    )
+    assert semantic_model_paths(action, project) == {MODEL_PATH}
 
 
 @pytest.mark.asyncio

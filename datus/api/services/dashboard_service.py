@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from datus.api.models.base_models import Result
+from datus.api.models.config_models import ErrorCode as ApiErrorCode
 from datus.api.models.dashboard_models import (
     ArtifactFile,
     DashboardDetail,
@@ -47,7 +48,7 @@ from datus.tools.func_tool.dashboard_artifact_tools import render_dashboard_temp
 from datus.tools.func_tool.report_artifact_tools import _normalize_value
 from datus.utils.artifact_files import iter_artifact_files
 from datus.utils.artifact_output import artifact_output_root
-from datus.utils.exceptions import ErrorCode
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
@@ -435,6 +436,9 @@ class DashboardService:
             payload, _ = await asyncio.to_thread(execute)
             return Result(success=True, data=SqlQueryResultEnvelope(**payload.model_dump()))
         except Exception as exc:
+            if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
+                logger.exception("Datasource is locked for metric query", query_name=query.name)
+                return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
             if getattr(exc, "code", None) in {ErrorCode.POLICY_DENIED, ErrorCode.POLICY_DENIED.code}:
                 code = "POLICY_DENIED"
             elif "METRIC_MODEL_SNAPSHOT_MISSING" in str(exc):
@@ -574,6 +578,8 @@ class DashboardService:
             )
         except Exception as exc:
             logger.exception("Failed to resolve datasource for %s/%s: %s", dashboard_slug, query_slug, exc)
+            if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
+                return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
             return Result(
                 success=False,
                 errorCode="DATASOURCE_UNAVAILABLE",

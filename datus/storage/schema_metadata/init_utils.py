@@ -5,60 +5,52 @@
 from typing import Dict, Set
 
 from datus.schemas.base import TABLE_TYPE
+from datus.storage.kb_retrieval import MetadataFtsRAG
 from datus.storage.schema_metadata.store import SchemaWithValueRAG
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
+from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key
 
 logger = get_logger(__name__)
 
+MetadataCacheKey = str | tuple[str, ...]
+
 
 def exists_table_value(
-    storage: SchemaWithValueRAG,
+    storage: SchemaWithValueRAG | MetadataFtsRAG,
     database_name: str = "",
     catalog_name: str = "",
     schema_name: str = "",
     table_type: TABLE_TYPE = "table",
     build_mode: str = "overwrite",
-) -> tuple[Dict[str, str], Set[str]]:
-    """
-    Get the existing tables and values from the storage.
-    Return:
-        all_schema_tables: Dict[str,  str]] identifier -> definition
-        all_value_tables: Set[str]
-    """
-    all_schema_tables: Dict[str, str] = {}
-    all_value_tables: Set[str] = set()
+    *,
+    match_coordinates: bool = False,
+) -> tuple[Dict[MetadataCacheKey, str], Set[MetadataCacheKey]]:
+    """Load existing schema definitions and keys that have a sample."""
+    all_schema_tables: Dict[MetadataCacheKey, str] = {}
+    all_value_tables: Set[MetadataCacheKey] = set()
     if build_mode == "overwrite":
         return all_schema_tables, all_value_tables
+
+    key_fields = list(METADATA_TABLE_FIELDS) if match_coordinates else ["identifier"]
+
+    def key(row: dict) -> MetadataCacheKey:
+        return metadata_table_key(row) if match_coordinates else row["identifier"]
 
     try:
         schemas = storage.search_all_schemas(
             catalog_name=catalog_name, database_name=database_name, schema_name=schema_name, table_type=table_type
         )
-        if schemas.num_rows > 0:
-            identifier_idx = schemas.schema.get_field_index("identifier")
-            definition_idx = schemas.schema.get_field_index("definition")
-
-            batch_size = 500
-            for i in range(0, schemas.num_rows, batch_size):
-                batch = schemas.slice(i, min(batch_size, schemas.num_rows - i))
-                identifiers = batch.column(identifier_idx).to_pylist()
-                definitions = batch.column(definition_idx).to_pylist()
-
-                all_schema_tables.update(zip(identifiers, definitions))
+        if schemas.num_rows:
+            for batch in schemas.select([*key_fields, "definition"]).to_batches(max_chunksize=500):
+                all_schema_tables.update((key(row), row["definition"]) for row in batch.to_pylist())
 
         values = storage.search_all_value(
             catalog_name=catalog_name, database_name=database_name, schema_name=schema_name, table_type=table_type
         )
-        if values.num_rows > 0:
-            identifier_idx = values.schema.get_field_index("identifier")
-
-            batch_size = 500
-            for i in range(0, values.num_rows, batch_size):
-                batch = values.slice(i, min(batch_size, values.num_rows - i))
-                identifiers = batch.column(identifier_idx).to_pylist()
-
-                all_value_tables.update(identifiers)
+        if values.num_rows:
+            for batch in values.select(key_fields).to_batches(max_chunksize=500):
+                all_value_tables.update(key(row) for row in batch.to_pylist())
 
     except Exception as e:
         raise DatusException(

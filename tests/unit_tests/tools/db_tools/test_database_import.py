@@ -29,11 +29,11 @@ CREATE TABLE orders (
 
 
 @pytest.fixture
-def source_db(tmp_path):
+def source_db(tmp_path, request):
     """A small two-table source carrying every constraint kind plus comments."""
     path = tmp_path / "source.duckdb"
     con = duckdb.connect(str(path))
-    con.execute(SOURCE_DDL)
+    con.execute(SOURCE_DDL.replace("REFERENCES products", f"REFERENCES {getattr(request, 'param', 'products')}"))
     con.execute("INSERT INTO products VALUES (1, 'SKU-1', 'Widget', 9.90), (2, 'SKU-2', 'Gadget', 19.90)")
     con.execute("INSERT INTO orders VALUES (10, 1, 9.90), (11, 2, 19.90), (12, 1, 9.90)")
     con.execute("COMMENT ON TABLE orders IS 'Order header'")
@@ -69,6 +69,7 @@ def test_import_copies_rows(source_db, target):
 
 
 @pytest.mark.acceptance
+@pytest.mark.parametrize("source_db", ["products", "PRODUCTS"], indirect=True)
 def test_import_preserves_declared_constraints(source_db, target):
     """The whole point of replaying the DDL: CREATE TABLE AS SELECT would drop all of these."""
     import_duckdb_file(target, source_db)
@@ -81,6 +82,8 @@ def test_import_preserves_declared_constraints(source_db, target):
 
     with pytest.raises(duckdb.ConstraintException):
         target.execute("INSERT INTO products VALUES (1, 'SKU-9', 'Dup', 1.0)")
+    with pytest.raises(duckdb.ConstraintException):
+        target.execute("INSERT INTO orders VALUES (13, 99, 9.90)")
 
 
 @pytest.mark.acceptance
@@ -267,6 +270,18 @@ class TestImportTool:
         assert "degraded" not in result.result
         with tool.connector.exclusive_connection() as con:
             assert con.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
+
+    def test_whole_datasource_operations_refuse_additional_scope(self, tool, build_db):
+        from datus.tools.func_tool.database import DBFuncTool
+
+        scoped = DBFuncTool(tool.connector, additional_scoped_tables=["orders"])
+        result = scoped.import_database_file(path=build_db)
+        assert result.success == 0
+        assert "operates on the whole datasource" in result.error
+
+        result = scoped.check_datasource_quality()
+        assert result.success == 0
+        assert "operates on the whole datasource" in result.error
 
     @pytest.mark.acceptance
     def test_import_preserves_keys_through_the_tool(self, tool, build_db):

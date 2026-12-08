@@ -2172,6 +2172,7 @@ class TestNativeLoopHooks:
         try:
             user_input = create_node_input("Search the docs.", node)
             await node._before_stream(SimpleNamespace(user_input=user_input))
+            node._prepare_turn_tools()
             async for _ in model._generate_with_mcp_stream(
                 prompt="q",
                 mcp_servers={},

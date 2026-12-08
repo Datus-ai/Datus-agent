@@ -42,7 +42,7 @@ from datus.api.services.action_sse_converter import (
 )
 from datus.api.services.background_drain import track_background_task
 from datus.api.services.chat_extensions import ChatNodeFactory, ChatToolBinder
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
 from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
@@ -924,13 +924,14 @@ class ChatTaskManager:
         # before this method's ``finally`` runs — so keep a copy to bill from.
         last_usage = None
         semantic_snapshot = None
+        semantic_paths: set[str] = set()
         semantic_diff_task: Optional[asyncio.Task[None]] = None
 
         async def publish_semantic_diff() -> None:
             """Compare settled YAML snapshots and append a live-only SSE message."""
             nonlocal event_id
             try:
-                changes = await asyncio.to_thread(semantic_snapshot.changes)
+                changes = await asyncio.to_thread(semantic_snapshot.changes, semantic_paths)
                 if not changes:
                     return
                 # Buffered for SSE resume only. Never add this to the node's action
@@ -963,7 +964,7 @@ class ChatTaskManager:
         async def emit_semantic_diff(*, finish_on_cancel: bool = False) -> None:
             """Reuse one publisher and drain it despite cancellation during terminal cleanup."""
             nonlocal semantic_diff_task
-            if semantic_snapshot is None:
+            if semantic_snapshot is None or not semantic_paths:
                 return
             if semantic_diff_task is None:
                 semantic_diff_task = asyncio.create_task(publish_semantic_diff())
@@ -1214,6 +1215,8 @@ class ChatTaskManager:
                 deferred_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 async for action in node.execute_stream_with_interactions(action_history):
                     action_count += 1
+                    if semantic_snapshot is not None:
+                        semantic_paths.update(semantic_model_paths(action, semantic_snapshot.project_root))
                     if _is_turn_error_action(action):
                         turn_error = _turn_error_message(action)
                     running = getattr(node, "running_turn_usage", None)

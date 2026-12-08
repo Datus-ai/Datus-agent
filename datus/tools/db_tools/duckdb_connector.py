@@ -199,9 +199,17 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             if self.connection is not None:
                 self.connection.close()
                 self.connection = None
+            detail = str(e)
+            # DuckDB reports file lock conflicts as a generic IOException.
+            if (
+                isinstance(e, duckdb.IOException)
+                and detail.startswith("IO Error: Could not set lock on file ")
+                and "Conflicting lock is held" in detail
+            ):
+                raise DatusException(ErrorCode.DB_FILE_LOCKED) from e
             raise DatusException(
                 ErrorCode.DB_CONNECTION_FAILED,
-                message_args={"error_message": str(e)},
+                message_args={"error_message": detail},
             ) from e
 
     @contextmanager

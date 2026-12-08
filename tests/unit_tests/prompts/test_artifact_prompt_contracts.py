@@ -1,0 +1,188 @@
+# Copyright 2025-present DatusAI, Inc.
+# Licensed under the Apache License, Version 2.0.
+# See http://www.apache.org/licenses/LICENSE-2.0 for details.
+
+"""Check rendered artifact instructions against mounted tools and render validation."""
+
+import json
+import re
+from importlib.resources import files
+from pathlib import Path
+
+import pytest
+
+from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
+from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
+from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
+from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
+from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInput
+from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
+from datus.storage.metric.store import MetricRAG
+from datus.tools.func_tool._visual_artifact_cards import scan_render_cards
+from datus.tools.func_tool.context_search import ContextSearchTools
+
+
+@pytest.fixture(params=[AskDashboardAgenticNode, AskReportAgenticNode], ids=["dashboard", "report"])
+def ask_node_factory(request, real_agent_config, mock_llm_create):
+    node_cls = request.param
+    kind = node_cls.ARTIFACT_KIND
+    name = f"ask_{kind}"
+    slug = "school_counts"
+    root = Path(real_agent_config.project_root) / f"{kind}s" / slug
+    analysis = root / "analysis"
+    analysis.mkdir(parents=True)
+    (root / "manifest.json").write_text(json.dumps({"slug": slug, "name": "School counts", "kind": kind}))
+    (analysis / "subject_refs.json").write_text(
+        json.dumps({"reference_sql": [{"path": ["Schools"], "name": "school_counts"}]})
+    )
+    MetricRAG(real_agent_config).store_batch(
+        [
+            {
+                "name": "school_count",
+                "semantic_model_name": "schools",
+                "subject_path": ["Schools"],
+                "description": "Number of schools",
+            }
+        ]
+    )
+    ContextSearchTools(real_agent_config).reference_sql_store.store_batch(
+        [
+            {
+                "id": "school_counts",
+                "name": "school_counts",
+                "subject_path": ["Schools"],
+                "sql": "SELECT COUNT(*) FROM schools",
+                "summary": "Count schools",
+                "search_text": "Count schools",
+            }
+        ]
+    )
+
+    def make_node(context_tools: str, semantic_tools: str = "semantic_tools.*"):
+        real_agent_config.agentic_nodes[name] = {
+            "type": name,
+            "system_prompt": name,
+            "artifact_slug": slug,
+            "tools": f"db_tools.*,filesystem_tools.*,{semantic_tools},{context_tools}",
+        }
+        return node_cls(
+            node_id=name, description=name, node_type="chat", agent_config=real_agent_config, node_name=name
+        )
+
+    return make_node
+
+
+def test_ask_artifact_prompt_uses_tool_signatures(ask_node_factory):
+    node = ask_node_factory("context_search_tools.*")
+    node._prepare_turn_tools()
+    prompt = node._get_session_system_prompt()
+
+    # These signatures are instructions the model uses to call the tools.
+    assert "get_table_ddl" not in prompt
+    assert "`get_metric(name)`" in prompt
+    assert re.findall(r"`execute_sql\(([^)]*)\)`", prompt) == ["sql, datasource?"]
+    assert re.findall(r"`get_reference_sql\(([^)]*)\)`", prompt) == ["subject_path, name"] * 2
+    assert '`grep(pattern, path="queries/")`' in prompt
+    is_report = node.ARTIFACT_KIND == "report"
+    assert ("treat it as a request to run the equivalent SQL" in prompt) is (not is_report)
+    assert ("queries/<name>.json" in prompt) is is_report
+    assert ("**`jsx-path` explains" in prompt) is is_report
+    assert ("answer from the JSX" in prompt) is is_report
+
+
+@pytest.mark.parametrize(
+    ("context_tools", "exposed"),
+    [
+        ("context_search_tools.list_subject_tree", False),
+        ("context_search_tools.search_metrics", True),
+        ("context_search_tools.search_reference_sql", False),
+    ],
+)
+def test_ask_artifact_prompt_tracks_mounted_subject_tools(ask_node_factory, context_tools, exposed):
+    node = ask_node_factory(context_tools, "semantic_tools.list_metrics")
+    node._prepare_turn_tools()
+    assert ("search_metrics" in {tool.name for tool in node.tools}) is exposed
+    prompt = node._get_session_system_prompt()
+    assert ("search_metrics" in prompt) is exposed
+    assert "`list_metrics`" in prompt
+    assert "get_metric" not in prompt
+    assert "get_reference_sql" not in prompt
+
+
+@pytest.fixture(
+    params=[
+        (GenVisualDashboardAgenticNode, GenVisualDashboardNodeInput, "_template"),
+        (GenVisualReportAgenticNode, GenVisualReportNodeInput, ""),
+    ],
+    ids=["dashboard", "report"],
+)
+def visual_node_factory(request, real_agent_config, mock_llm_create):
+    node_cls, input_cls, save_suffix = request.param
+    kind = node_cls.ARTIFACT_KIND
+    name = f"gen_visual_{kind}"
+
+    def make_node(requested_slug: str | None, tool_config: str):
+        real_agent_config.agentic_nodes[name]["tools"] = f"db_tools.*,{tool_config}"
+        node = node_cls(node_id=name, description=name, node_type=name, agent_config=real_agent_config, node_name=name)
+        node._prepare_artifacts(input_cls(user_message="Show school counts", **{f"{kind}_slug": requested_slug}))
+        node._prepare_turn_tools()
+        return node
+
+    return make_node, f"{kind}_slug", ("validate_render", f"save_query{save_suffix}", f"save_metric_query{save_suffix}")
+
+
+@pytest.mark.parametrize("requested_slug", [None, "school_counts"], ids=["free-form", "studio-pinned"])
+def test_visual_artifact_prompt_slug_matches_mounted_schema(visual_node_factory, requested_slug):
+    make_node, slug_field, tool_names = visual_node_factory
+    node = make_node(requested_slug, "semantic_tools.*")
+    schemas = {tool.name: tool.params_json_schema for tool in node.tools if tool.name in tool_names}
+    prompt = node._get_session_system_prompt()
+    expects_slug = requested_slug is None
+
+    for name in tool_names:
+        schema = schemas[name]
+        assert (slug_field in schema["properties"]) is expects_slug, name
+        assert (slug_field in schema.get("required", [])) is expects_slug, name
+        calls = re.findall(rf"`{name}\(([^)]*)\)`", prompt)
+        assert len(calls) >= 1, name
+        assert [bool(re.search(rf"\b{slug_field}\b", call)) for call in calls] == [expects_slug] * len(calls), name
+
+
+@pytest.mark.parametrize(
+    ("tool_config", "exposed"),
+    [
+        ("semantic_tools.*,context_search_tools.list_subject_tree", False),
+        ("context_search_tools.search_metrics", True),
+    ],
+)
+def test_visual_artifact_prompt_tracks_mounted_metric_search(visual_node_factory, tool_config, exposed):
+    make_node, _, _ = visual_node_factory
+    node = make_node(None, tool_config)
+    assert ("search_metrics" in {tool.name for tool in node.tools}) is exposed
+    prompt = node._get_session_system_prompt()
+    assert ("search_metrics" in prompt) is exposed
+    assert ("`search_metrics` — find metrics by keyword." in prompt) is exposed
+    assert ("`search_metrics(query_text, subject_path)`" in prompt) is exposed
+
+
+def test_visual_artifact_chart_card_examples_pass_render_validation():
+    template = files("datus.prompts").joinpath("prompt_templates", "_visual_artifact_common.j2").read_text()
+    examples = [
+        snippet
+        for snippet in re.findall(r"^```jsx\n(.*?)^```", template, re.MULTILINE | re.DOTALL)
+        if re.search(r"<ChartCard\b", snippet)
+    ]
+    known_queries = {"revenue_by_month", "monthly_contribution", "monthly_supply_cost", "monthly_margin"}
+    assert len(examples) >= 1
+
+    # Each snippet is a standalone example and can reuse ids from another snippet.
+    for index, source in enumerate(examples, start=1):
+        rel = f"chart-card-example-{index}.jsx"
+        result = scan_render_cards(
+            {rel: {"rel": rel, "source": source}},
+            query_exists=known_queries.__contains__,
+            missing_query_hint="an unknown example query",
+            require_static_sources=True,
+        )
+        assert result.issues == [], rel
+        assert list(result.kinds.values()).count("chart") >= 1, rel

@@ -432,6 +432,7 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
                 session_data_dir=self._session_data_dir,
                 strict=True,
                 path_allowlist_provider=reference_allowlist,
+                report_search_paths=self.report_search_paths,
             )
 
     def _classify(self, path: str):

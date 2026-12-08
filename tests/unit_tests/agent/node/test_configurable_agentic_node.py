@@ -285,6 +285,7 @@ async def test_malformed_native_arguments_return_retryable_tool_error(real_agent
         tool = next(item for item in node.tools if item.name == "execute_sql")
         arguments = '{"sql":"SELECT 1"'
         context = ToolContext(context=None, tool_name=tool.name, tool_call_id="repaired", tool_arguments=arguments)
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
 
         await hooks.on_tool_start(context, None, tool)
@@ -425,6 +426,17 @@ async def test_skill_selection_does_not_implicitly_grant_other_skills_or_file_to
         assert "selected research rules" in mock_llm_create.tool_results[1]["output"]["result"]
     finally:
         await node.aclose()
+
+
+@pytest.mark.parametrize("source,expected", [("vscode", False), ("web", True)])
+def test_scoped_file_tool_resolves_search_feedback_at_construction(
+    real_agent_config, mock_llm_create, source, expected
+):
+    config = _configure(real_agent_config)
+    config._client_source = source
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    assert node._make_filesystem_tool().report_search_paths is expected
+    assert node._make_filesystem_tool(report_search_paths=not expected).report_search_paths is not expected
 
 
 @pytest.mark.asyncio

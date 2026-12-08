@@ -22,7 +22,7 @@ def compare_sql_prompt(
     agent_config: Optional[Any] = None,
 ) -> List[Dict[str, str]]:
     pm = get_prompt_manager(agent_config=agent_config)
-    system_content = pm.get_raw_template("compare_sql_system_mcp", version=prompt_version)
+    system_content = pm.render_template("compare_sql_system_mcp", version=prompt_version, can_execute_sql=False)
     user_content = pm.render_template(
         "compare_sql_user",
         database_type=sql_task.database_type,
