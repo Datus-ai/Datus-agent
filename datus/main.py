@@ -6,9 +6,10 @@ import argparse
 import os
 import sys
 from datetime import datetime
+from importlib import import_module as _import_module
 
+from datus.benchmark_args import setup_base_parser_args
 from datus.configuration.logging_config import add_logging_arguments
-from datus.multi_round_benchmark import multi_benchmark, setup_base_parser_args
 from datus.utils.async_utils import setup_windows_policy
 
 # Add path fixing to ensure proper imports
@@ -17,14 +18,31 @@ if __package__ is None:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datus import __version__
-from datus.agent.agent import Agent
-from datus.configuration.agent_config_loader import load_agent_config
-from datus.schemas.node_models import SqlTask
 from datus.utils.exceptions import setup_exception_handler
 from datus.utils.loggings import configure_entrypoint_logging, get_logger
 from datus.utils.multiprocessing_utils import configure_multiprocessing_start_method
 
 logger = get_logger(__name__)
+
+_LAZY_RUNTIME_EXPORTS = {
+    "Agent": "datus.agent.agent",
+    "SqlTask": "datus.schemas.node_models",
+    "load_agent_config": "datus.configuration.agent_config_loader",
+    "multi_benchmark": "datus.multi_round_benchmark",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_RUNTIME_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_RUNTIME_EXPORTS})
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -532,12 +550,13 @@ def main():
     configure_entrypoint_logging(args)
     setup_exception_handler()
 
+    runtime = sys.modules[__name__]
     if args.action == "multi-round-benchmark":
-        multi_benchmark(args)
+        runtime.multi_benchmark(args)
         return 0
 
     # Load agent configuration
-    agent_config = load_agent_config(**vars(args))
+    agent_config = runtime.load_agent_config(**vars(args))
     if args.action == "platform-doc":
         # platform-doc is datasource-independent; handled before Agent init
         from datus.agent.agent import bootstrap_platform_doc
@@ -546,7 +565,7 @@ def main():
         return 0
 
     # Initialize agent with both args and config
-    agent = Agent(args, agent_config)
+    agent = runtime.Agent(args, agent_config)
     result = None
     # Execute different functions based on action
     if args.action == "check-db":
@@ -561,7 +580,7 @@ def main():
             task_id = args.task_id or datetime.now().strftime("%Y-%m-%d_%H:%M:%S.%f")
             subject_path = [c.strip() for c in args.subject_path.split("/") if c.strip()] if args.subject_path else None
             result = agent.run(
-                SqlTask(
+                runtime.SqlTask(
                     id=task_id,
                     datasource=agent_config.current_datasource,
                     database_type=db_type,
@@ -591,6 +610,9 @@ def main():
         rich_print(result)
 
     return 0
+
+
+__all__ = [name for name in globals() if not name.startswith("_")] + list(_LAZY_RUNTIME_EXPORTS)
 
 
 if __name__ == "__main__":

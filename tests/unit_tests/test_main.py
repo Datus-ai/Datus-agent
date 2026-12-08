@@ -15,6 +15,26 @@ import pytest
 
 from datus.main import create_parser, main
 
+
+def test_runtime_exports_keep_their_original_import_paths():
+    star_imports = {}
+    exec("from datus.main import *", star_imports)
+
+    from datus.agent.agent import Agent
+    from datus.configuration.agent_config_loader import load_agent_config
+    from datus.main import Agent as ExportedAgent
+    from datus.main import SqlTask as ExportedSqlTask
+    from datus.main import load_agent_config as exported_load_agent_config
+    from datus.schemas.node_models import SqlTask
+
+    assert ExportedAgent is Agent
+    assert ExportedSqlTask is SqlTask
+    assert exported_load_agent_config is load_agent_config
+    assert star_imports["Agent"] is Agent
+    assert star_imports["SqlTask"] is SqlTask
+    assert star_imports["load_agent_config"] is load_agent_config
+
+
 # ---------------------------------------------------------------------------
 # create_parser
 # ---------------------------------------------------------------------------
