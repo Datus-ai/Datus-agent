@@ -538,6 +538,7 @@ def parse_command_string(s: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
         name = transport_seg[1][1] if len(transport_seg) > 1 else None
         url = transport_seg[2][1] if len(transport_seg) > 2 else None
 
+        positional_url_index = None
         # if url missing in transport_seg, try explicit --url or any http(s) token
         if not url:
             for i, t in enumerate(tokens):
@@ -545,19 +546,20 @@ def parse_command_string(s: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
                     url = tokens[i + 1]
                     break
             if not url:
-                for t in tokens:
-                    if t.startswith("http://") or t.startswith("https://"):
+                for i, t in enumerate(tokens):
+                    if t.startswith(("http://", "https://")):
                         url = t
+                        positional_url_index = i
                         break
 
         # parse header (only for sse/http)
         header: Dict[str, str] = {}
         for i, t in enumerate(tokens):
             if t == "--header":
-                # Header values may contain environment references with their own braces.
+                # A positional server URL can follow the header. Keep its token out of the header value.
                 j = i + 1
                 parts = []
-                while j < n and not tokens[j].startswith("--"):
+                while j < n and j != positional_url_index and not tokens[j].startswith("--"):
                     parts.append(tokens[j])
                     j += 1
                 if parts:
