@@ -22,6 +22,8 @@ Claude Desktop, Claude Code, and other MCP-compatible clients.
 pip install datus-agent
 ```
 
+Standalone HTTP and SSE servers bind to loopback and require a bearer token on every request, including SSE messages and health checks. Set a secret in the server and client environments before starting them. For a local session you can generate one with `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"`. The client sends `Authorization: Bearer <token>`. Use HTTPS when exposing the service beyond loopback. Network SQL runs under the read-only policy. Local stdio follows the configured database policy. Applications that mount an ASGI app directly supply their own authentication.
+
 - Start the MCP server:
 
 ```bash
@@ -114,7 +116,7 @@ Start the Datus MCP server, then add it to Claude Code:
 datus-mcp --dynamic --transport sse --port 8000
 
 # Add to Claude Code
-claude mcp add --transport sse datus http://127.0.0.1:8000/sse/<your datasource>
+claude mcp add --scope project --transport sse datus "http://127.0.0.1:8000/sse/<your datasource>" --header 'Authorization: Bearer ${DATUS_MCP_TOKEN}'
 ```
 
 ### Claude Desktop
@@ -137,7 +139,9 @@ cat > ~/Library/Application\ Support/Claude/claude_desktop_config.json << EOF
         "mcp-remote@latest",
         "http://127.0.0.1:8000/sse/<your datasource>",
         "--transport",
-        "sse-only"
+        "sse-only",
+        "--header",
+        "Authorization: Bearer \${DATUS_MCP_TOKEN}"
       ],
       "env": {
         "PATH": "$NODE_BIN_DIR:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
@@ -159,7 +163,9 @@ Or manually add the following to your `claude_desktop_config.json`:
         "mcp-remote@latest",
         "http://127.0.0.1:8000/sse/<your datasource>",
         "--transport",
-        "sse-only"
+        "sse-only",
+        "--header",
+        "Authorization: Bearer ${DATUS_MCP_TOKEN}"
       ]
     }
   }
@@ -222,7 +228,8 @@ For MCP clients that support HTTP/SSE transport:
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/sse/<your datasource>",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
 }
@@ -234,7 +241,8 @@ For MCP clients that support HTTP/SSE transport:
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/mcp/<your datasource>",
-      "transport": "http"
+      "transport": "http",
+      "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
 }
@@ -246,7 +254,7 @@ For MCP clients that support HTTP/SSE transport:
 
 ```bash
 # Streamable HTTP (default, bidirectional)
-datus-mcp --datasource <your datasource> --transport http --host 0.0.0.0 --port 8000
+datus-mcp --datasource <your datasource> --transport http --host 127.0.0.1 --port 8000
 
 # SSE mode (for web clients)
 datus-mcp --datasource <your datasource> --transport sse --port 8000
@@ -263,10 +271,10 @@ Run a single server that supports all configured datasources via URL path:
 
 ```bash
 # Start dynamic server with sse mode
-datus-mcp --dynamic --host 0.0.0.0 --port 8000 --transport sse
+datus-mcp --dynamic --host 127.0.0.1 --port 8000 --transport sse
 
 # Start dynamic server with streamable HTTP mode
-datus-mcp --dynamic --host 0.0.0.0 --port 8000 --transport http
+datus-mcp --dynamic --host 127.0.0.1 --port 8000 --transport http
 ```
 
 Connect to specific datasource:
@@ -321,7 +329,7 @@ Dynamic Mode Options:
 
 Common Options:
   --config, -c         Path to agent configuration file
-  --host               Host to bind for HTTP transports (default: 0.0.0.0)
+  --host               Host to bind for HTTP transports (default: 127.0.0.1)
   --port, -p           Port to bind for HTTP transports (default: 8000)
   --debug              Enable debug logging
 ```

@@ -29,7 +29,7 @@ This makes Datus-CLI extensible: you can plug in SQLite, Snowflake, Filesystem, 
 
 # SSE server with authentication header
 /mcp add --transport sse api-server https://api.example.com/mcp/sse \
-  --header "Authorization: Bearer token" --timeout 30.0
+  --header 'Authorization: Bearer ${MCP_TOKEN}' --timeout 30.0
 
 # HTTP stream server
 /mcp add --transport http analytics https://localhost:9000/mcp
@@ -118,7 +118,7 @@ Allows you to explicitly include or exclude specific tools exposed by a server.
 
 - All MCP server definitions are stored in a single JSON file: `~/.datus/conf/.mcp.json`
 - Each entry includes command, args, optional env, and headers
-- Environment variables can be expanded with `${VAR}` or `${VAR:-default}` inside command, args, env, url, or headers
+- Environment variables can be expanded with `${VAR}` or `${VAR:-default}` inside command, args, env, or url
 
 **Example configuration:**
 
@@ -177,7 +177,7 @@ MCP configurations support environment variable expansion:
 ### Security Considerations
 
 - Environment variables containing secrets are handled securely
-- Authentication headers are stored encrypted
+- Local HTTP/SSE credentials and custom header values must be environment references such as `${MCP_AUTH}`, `Bearer ${MCP_TOKEN}`, or `Basic ${MCP_CREDENTIAL}`. Datus expands them when opening the connection. To migrate an existing literal header, put its complete value in the environment, then replace the value in `.mcp.json` with `${MCP_AUTH}` before saving other changes. Rotate any credentials previously exposed through backups or shared files.
 - Local stdio servers run with user permissions
 - Remote connections use secure protocols (HTTPS/WSS)
 

@@ -15,6 +15,7 @@ Supported Transport Modes:
     - stdio: Standard input/output (for Claude Desktop and CLI tools)
 
 Usage:
+    # HTTP/SSE: set DATUS_MCP_TOKEN and send Authorization: Bearer <token> on every request.
     # === Dynamic Mode (Multi-datasource Server) ===
     # Run dynamic server with HTTP streamable (default)
     python -m datus.mcp_server --dynamic
@@ -75,6 +76,8 @@ Usage:
 import argparse
 import asyncio
 import logging
+import os
+import secrets
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -85,6 +88,9 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Union
 from weakref import WeakValueDictionary
 
 from mcp.server.fastmcp import FastMCP
+from starlette.datastructures import Headers
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
@@ -115,6 +121,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
+
 # Suppress verbose logging for MCP server
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -131,6 +138,28 @@ assert SemanticTools  # Ensure imported and decorator ran
 assert DateParsingTools  # Ensure imported and decorator ran
 assert PlatformDocSearchTool  # Ensure imported and decorator ran
 assert FilesystemFuncTool  # Ensure imported and decorator ran
+
+
+class _StandaloneMCPAuth:
+    """Authenticate the entire standalone HTTP/SSE app, including follow-up requests."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+        token = os.environ.get("DATUS_MCP_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("Set DATUS_MCP_TOKEN before starting datus-mcp over HTTP or SSE.")
+        self.token = token.encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            values = Headers(scope=scope).getlist("authorization")
+            scheme, _, credential = values[0].partition(" ") if len(values) == 1 else ("", "", "")
+            if scheme.lower() != "bearer" or not secrets.compare_digest(credential.encode(), self.token):
+                await PlainTextResponse("Unauthorized", status_code=401, headers={"WWW-Authenticate": "Bearer"})(
+                    scope, receive, send
+                )
+                return
+        await self.app(scope, receive, send)
 
 
 # ============================================================================
@@ -627,6 +656,7 @@ class ToolContextManager:
             config_kwargs["config"] = self.config_path
 
         agent_config = load_agent_config(**config_kwargs)
+        agent_config.harden_sql_read_only()
 
         # Initialize all tools from global registry
         tools = {}
@@ -734,7 +764,7 @@ class LightweightDynamicMCPServer:
                 "Datus is a data engineering agent that provides tools for querying databases, "
                 "searching metrics, reference SQL, semantic models, and business knowledge. "
                 "Use search_table or list_tables to discover tables, describe_table for schema details, "
-                "and execute_sql to run SQL (read-only SELECT for inspection; writes/DDL only when required)."
+                "and execute_sql for read-only SQL inspection."
             ),
             stateless_http=True,
         )
@@ -1259,7 +1289,7 @@ class DatusMCPServer:
                 "Datus is a data engineering agent that provides tools for querying databases, "
                 "searching metrics, reference SQL, semantic models, and business knowledge. "
                 "Use search_table or list_tables to discover tables, describe_table for schema details, "
-                "and execute_sql to run SQL (read-only SELECT for inspection; writes/DDL only when required)."
+                "and execute_sql for read-only SQL inspection."
             ),
             stateless_http=stateless_http,  # Enable stateless mode for dynamic routing
         )
@@ -1391,9 +1421,9 @@ class DatusMCPServer:
         logger.info(f"Starting Datus MCP Server (datasource={self.datasource}, transport={transport})")
 
         if transport == "http":
-            self._run_http_server(self.mcp.streamable_http_app(), host, port, "/mcp")
+            self._run_http_server(self.get_streamable_http_app(), host, port, "/mcp")
         elif transport == "sse":
-            self._run_http_server(self.mcp.sse_app(), host, port, "/sse")
+            self._run_http_server(self.get_sse_app(), host, port, "/sse")
         elif transport == "stdio":
             self.mcp.run(transport="stdio")
 
@@ -1409,7 +1439,7 @@ class DatusMCPServer:
         print(f"{'=' * 60}\n")
 
         config = uvicorn.Config(
-            app,
+            _StandaloneMCPAuth(app),
             host=host,
             port=port,
             log_level=logging.getLevelName(logging.getLogger().level).lower(),
@@ -1434,6 +1464,7 @@ class DatusMCPServer:
         Returns:
             ASGI application instance for SSE transport
         """
+        self.agent_config.harden_sql_read_only()
         return self.mcp.sse_app()
 
     def get_streamable_http_app(self):
@@ -1452,6 +1483,7 @@ class DatusMCPServer:
         Returns:
             ASGI application instance for streamable HTTP transport
         """
+        self.agent_config.harden_sql_read_only()
         return self.mcp.streamable_http_app()
 
 
@@ -1489,6 +1521,8 @@ def create_dynamic_app(
     """
     Create a Starlette application with dynamic datasource/subagent routing.
 
+    The embedding host authenticates requests to this ASGI app.
+
     This function creates an ASGI app that:
     1. Loads all available datasources from configuration at startup
     2. Routes requests to /mcp/{datasource} (HTTP) or /sse/{datasource} (SSE)
@@ -1519,7 +1553,7 @@ def create_dynamic_app(
 
 def run_dynamic_server(
     config_path: Optional[str] = None,
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8000,
     debug: bool = False,
     max_cache_size: Optional[int] = 64,
@@ -1530,7 +1564,7 @@ def run_dynamic_server(
 
     Args:
         config_path: Optional path to agent configuration file
-        host: Host to bind (default: 0.0.0.0)
+        host: Host to bind (default: 127.0.0.1)
         port: Port to bind (default: 8000)
         debug: Enable debug mode
         max_cache_size: Maximum ToolContext cache size (LRU). Default 64, 0 for unlimited.
@@ -1556,7 +1590,7 @@ def run_dynamic_server(
     print(f"{'=' * 60}\n")
 
     config = uvicorn.Config(
-        app,
+        _StandaloneMCPAuth(app),
         host=host,
         port=port,
         log_level=logging.getLevelName(logging.getLogger().level).lower(),
@@ -1574,6 +1608,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+    # HTTP/SSE: set DATUS_MCP_TOKEN and send Authorization: Bearer <token> on every request.
     # === Dynamic Mode (Multi-datasource Server) ===
     # Run dynamic server with HTTP streamable (default)
     python -m datus.mcp_server --dynamic
@@ -1663,8 +1698,8 @@ HTTP Client Usage:
     )
     parser.add_argument(
         "--host",
-        default="0.0.0.0",
-        help="Host to bind for HTTP transports (default: 0.0.0.0)",
+        default="127.0.0.1",
+        help="Host to bind for HTTP transports (default: 127.0.0.1)",
     )
     parser.add_argument(
         "--port",

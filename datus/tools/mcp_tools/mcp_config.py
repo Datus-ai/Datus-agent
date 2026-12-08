@@ -167,7 +167,10 @@ class MCPServerConfig(BaseModel):
         # Handle env variables expansion
         expanded_config = {}
         for key, value in config.items():
-            if isinstance(value, str):
+            if key == "headers":
+                # Keep references in the model. The transport expands them when connecting.
+                expanded_config[key] = value
+            elif isinstance(value, str):
                 expanded_config[key] = expand_env_vars(value)
             elif isinstance(value, dict):
                 # Recursively expand env variables in nested dicts

@@ -22,6 +22,8 @@ Claude Desktop、Claude Code 及其他 MCP 兼容客户端集成。
 pip install datus-agent
 ```
 
+独立 HTTP 和 SSE 服务默认监听回环地址，所有请求（包括 SSE 消息和健康检查）都需要令牌。启动前在服务端和客户端环境配置同一密钥。本地会话可用 `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"` 生成。客户端发送 `Authorization: Bearer <token>`。对外提供服务时请使用 HTTPS。网络模式下 SQL 执行受只读策略约束，本地 stdio 遵循已有数据库策略。直接挂载 ASGI 应用的宿主自行提供认证。
+
 - 启动 MCP 服务：
 
 ```bash
@@ -98,7 +100,7 @@ manager 应从空缓存启动，所有查询通过此服务器执行，并在初
 datus-mcp --dynamic --transport sse --port 8000
 
 # 添加到 Claude Code
-claude mcp add --transport sse datus http://127.0.0.1:8000/sse/<your datasource>
+claude mcp add --scope project --transport sse datus "http://127.0.0.1:8000/sse/<your datasource>" --header 'Authorization: Bearer ${DATUS_MCP_TOKEN}'
 ```
 
 ### Claude Desktop
@@ -121,7 +123,9 @@ cat > ~/Library/Application\ Support/Claude/claude_desktop_config.json << EOF
         "mcp-remote@latest",
         "http://127.0.0.1:8000/sse/<your datasource>",
         "--transport",
-        "sse-only"
+        "sse-only",
+        "--header",
+        "Authorization: Bearer \${DATUS_MCP_TOKEN}"
       ],
       "env": {
         "PATH": "$NODE_BIN_DIR:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
@@ -143,7 +147,9 @@ EOF
         "mcp-remote@latest",
         "http://127.0.0.1:8000/sse/<your datasource>",
         "--transport",
-        "sse-only"
+        "sse-only",
+        "--header",
+        "Authorization: Bearer ${DATUS_MCP_TOKEN}"
       ]
     }
   }
@@ -206,7 +212,8 @@ EOF
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/sse/<your datasource>",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
 }
@@ -218,7 +225,8 @@ EOF
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/mcp/<your datasource>",
-      "transport": "http"
+      "transport": "http",
+      "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
 }
@@ -230,7 +238,7 @@ EOF
 
 ```bash
 # Streamable HTTP（默认，双向通信）
-datus-mcp --datasource <your datasource> --transport http --host 0.0.0.0 --port 8000
+datus-mcp --datasource <your datasource> --transport http --host 127.0.0.1 --port 8000
 
 # SSE 模式（适用于 Web 客户端）
 datus-mcp --datasource <your datasource> --transport sse --port 8000
@@ -247,10 +255,10 @@ datus-mcp --datasource <your datasource> --transport sse --port 8000
 
 ```bash
 # 以 SSE 模式启动动态服务
-datus-mcp --dynamic --host 0.0.0.0 --port 8000 --transport sse
+datus-mcp --dynamic --host 127.0.0.1 --port 8000 --transport sse
 
 # 以 HTTP Stream 模式启动动态服务
-datus-mcp --dynamic --host 0.0.0.0 --port 8000 --transport http
+datus-mcp --dynamic --host 127.0.0.1 --port 8000 --transport http
 ```
 
 连接指定数据源：
@@ -305,7 +313,7 @@ datus-mcp --help
 
 通用选项：
   --config, -c         Agent 配置文件路径
-  --host               HTTP 传输绑定地址（默认：0.0.0.0）
+  --host               HTTP 传输绑定地址（默认：127.0.0.1）
   --port, -p           HTTP 传输绑定端口（默认：8000）
   --debug              启用调试日志
 ```

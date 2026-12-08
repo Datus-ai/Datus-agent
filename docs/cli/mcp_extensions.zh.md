@@ -29,7 +29,7 @@ MCP（Model Context Protocol）是 Datus-CLI 连接外部工具服务器的方�
 
 # 携带认证头的 SSE 服务器
 /mcp add --transport sse api-server https://api.example.com/mcp/sse \
-  --header "Authorization: Bearer token" --timeout 30.0
+  --header 'Authorization: Bearer ${MCP_TOKEN}' --timeout 30.0
 
 # HTTP 流式服务器
 /mcp add --transport http analytics https://localhost:9000/mcp
@@ -118,7 +118,7 @@ MCP（Model Context Protocol）是 Datus-CLI 连接外部工具服务器的方�
 
 - 所有 MCP 服务器定义存放在单一 JSON 文件：`~/.datus/conf/.mcp.json`
 - 每条记录包含命令、参数、可选的环境变量与 Header
-- 可以在 command、args、env、url、headers 中使用 `${VAR}` 或 `${VAR:-default}` 展开环境变量
+- 可以在 command、args、env、url 中使用 `${VAR}` 或 `${VAR:-default}` 展开环境变量
 
 **配置示例：**
 
@@ -177,7 +177,7 @@ MCP 配置支持环境变量展开：
 ### 安全性考量
 
 - 含密钥的环境变量会安全处理
-- 认证 Header 会加密存储
+- 本地 HTTP/SSE 凭据及自定义 Header 值必须引用环境变量，例如 `${MCP_AUTH}`、`Bearer ${MCP_TOKEN}` 或 `Basic ${MCP_CREDENTIAL}`。Datus 建立连接时才展开引用。如旧配置含明文值，请先将完整值放入环境变量，并在 `.mcp.json` 中替换为 `${MCP_AUTH}`，然后再保存其他配置变更。如凭据曾通过备份或共享文件暴露，请轮换凭据。
 - 本地 stdio 服务器以用户权限运行
 - 远程连接采用安全协议（HTTPS/WSS）
 

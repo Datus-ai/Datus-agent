@@ -12,6 +12,7 @@ and status monitoring.
 
 import asyncio
 import json
+import re
 import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -24,6 +25,7 @@ from agents.mcp import MCPServerStdioParams, ToolFilter
 from agents.mcp import create_static_tool_filter as sdk_static_tool_filter
 from agents.mcp.server import MCPServerSse, MCPServerSseParams, MCPServerStreamableHttp, MCPServerStreamableHttpParams
 
+from datus.storage.semantic_model.artifact_file import atomic_write_text
 from datus.tools.mcp_tools.mcp_config import (
     AnyMCPServerConfig,
     MCPConfig,
@@ -35,10 +37,32 @@ from datus.tools.mcp_tools.mcp_config import (
 from datus.tools.mcp_tools.mcp_server import SilentMCPServerStdio
 from datus.utils.loggings import get_logger
 
-logger = get_logger(__name__)
-
 if TYPE_CHECKING:
     from datus.utils.path_manager import DatusPathManager
+
+
+logger = get_logger(__name__)
+
+_HEADER_REFERENCE = re.compile(r"(?:Bearer |Basic )?\$\{[A-Za-z_][A-Za-z_0-9]*\}", re.ASCII | re.IGNORECASE)
+
+
+# These protocol constants are safe in hand-written and generated configs.
+_PUBLIC_HEADER_VALUES = {
+    "accept": {"application/json", "text/event-stream", "application/json, text/event-stream"},
+    "content-type": {"application/json"},
+}
+_HEADER_MIGRATION = (
+    "Local MCP credential and custom headers must use environment references such as ${MCP_AUTH} or Bearer ${MCP_TOKEN}. "
+    "Replace literal header values and inline defaults in .mcp.json before saving."
+)
+
+
+def _has_unsafe_header_values(config: MCPConfig) -> bool:
+    return any(
+        not _HEADER_REFERENCE.fullmatch(value) and value not in _PUBLIC_HEADER_VALUES.get(name.lower(), ())
+        for server in config.servers.values()
+        for name, value in (getattr(server, "headers", None) or {}).items()
+    )
 
 
 def create_static_tool_filter(
@@ -156,6 +180,8 @@ class MCPManager:
 
                 if "mcpServers" in data:
                     self.config = MCPConfig.from_config_format(data)
+                    if _has_unsafe_header_values(self.config):
+                        logger.warning(_HEADER_MIGRATION)
                     logger.info(f"Loaded MCP config from {self.config_path}")
                 else:
                     # Invalid format, use defaults
@@ -173,24 +199,21 @@ class MCPManager:
             logger.error(f"Error loading config: {e}")
             return False
 
+    def _persist_config(self, config: MCPConfig) -> None:
+        if self.externally_managed:
+            raise ValueError(self._EXTERNALLY_MANAGED_MSG)
+        if _has_unsafe_header_values(config):
+            raise ValueError(_HEADER_MIGRATION)
+        content = json.dumps(config.to_config_format(), indent=2, ensure_ascii=False)
+        atomic_write_text(self.config_path, content, mode=0o600)
+        self.config = config
+
     def save_config(self) -> bool:
-        """
-        Save config to file.
-
-        Returns:
-            True if saved successfully, False otherwise
-        """
+        """Save the current configuration atomically."""
         try:
-            # Ensure config directory exists
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                config_data = self.config.to_config_format()
-                json.dump(config_data, f, indent=2, ensure_ascii=False)
-
-            logger.info(f"Saved MCP config to {self.config_path}")
+            self._persist_config(self.config)
             return True
-        except Exception as e:
+        except (OSError, ValueError) as e:
             logger.error(f"Error saving config: {e}")
             return False
 
@@ -228,13 +251,11 @@ class MCPManager:
                 if config.name in self.config.servers:
                     return False, f"Server '{config.name}' already exists"
 
-                self.config.add_server(config)
-
-                if self.save_config():
-                    logger.info(f"Added MCP server: {config.name} ({config.type})")
-                    return True, f"Successfully added server '{config.name}'"
-                else:
-                    return False, "Failed to save config"
+                updated = self.config.model_copy(deep=True)
+                updated.add_server(config)
+                self._persist_config(updated)
+                logger.info(f"Added MCP server: {config.name} ({config.type})")
+                return True, f"Successfully added server '{config.name}'"
 
         except Exception as e:
             logger.error(f"Error adding server {config.name}: {e}")
@@ -259,13 +280,11 @@ class MCPManager:
                 if name not in self.config.servers:
                     return False, f"Server '{name}' not found"
 
-                self.config.remove_server(name)
-
-                if self.save_config():
-                    logger.info(f"Removed MCP server: {name}")
-                    return True, f"Successfully removed server '{name}'"
-                else:
-                    return False, "Failed to save config"
+                updated = self.config.model_copy(deep=True)
+                updated.remove_server(name)
+                self._persist_config(updated)
+                logger.info(f"Removed MCP server: {name}")
+                return True, f"Successfully removed server '{name}'"
 
         except Exception as e:
             logger.error(f"Error removing server {name}: {e}")
@@ -408,14 +427,11 @@ class MCPManager:
                 if not config:
                     return False, f"Server '{server_name}' not found"
 
-                # Update the tool filter
-                config.tool_filter = tool_filter
-
-                if self.save_config():
-                    logger.info(f"Updated tool filter for server: {server_name}")
-                    return True, f"Successfully updated tool filter for server '{server_name}'"
-                else:
-                    return False, "Failed to save config"
+                updated = self.config.model_copy(deep=True)
+                updated.servers[server_name].tool_filter = tool_filter
+                self._persist_config(updated)
+                logger.info(f"Updated tool filter for server: {server_name}")
+                return True, f"Successfully updated tool filter for server '{server_name}'"
 
         except Exception as e:
             logger.error(f"Error setting tool filter for server {server_name}: {e}")
