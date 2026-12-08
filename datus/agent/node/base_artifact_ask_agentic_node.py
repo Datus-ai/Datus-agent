@@ -154,7 +154,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
     # Artifact ask agents are read-only consultants — they may explore the
     # datasource but must never mutate it. ``execute_sql`` is write-capable, so
     # construct its DBFuncTool in read-only mode to hard-reject non-read SQL.
-    _db_read_only: bool = True
+    DB_READ_ONLY: ClassVar[bool] = True
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     # Tool groups selectable via the subagent's ``tools`` whitelist, mapped to
     # the node attribute that holds the built tool instance. An ask_* agent's

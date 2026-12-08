@@ -1698,6 +1698,7 @@ class DBFuncTool(BulkQueryTools):
     def available_tools(self) -> List[Tool]:
         bound_tools = []
         methods_to_convert: List[Callable] = [self.list_tables, self.describe_table]
+        allow_writes = self._allows_database_writes()
 
         if self.has_schema:
             methods_to_convert.append(self.search_table)
@@ -1710,7 +1711,9 @@ class DBFuncTool(BulkQueryTools):
         # Only mount the uploads loader where there is a catalog to load into.
         # Without the datasource every call would fail with "not configured", so
         # on a CLI install this would be a tool that exists only to error.
-        if LOCAL_FILES_DATASOURCE in self._datasources:
+        # The callable can register tables. Read-only callers can still use its
+        # inspect_only branch directly.
+        if allow_writes and LOCAL_FILES_DATASOURCE in self._datasources:
             methods_to_convert.append(self.load_file_as_table)
 
         # Both of these speak DuckDB directly (ATTACH, duckdb_tables(), CHECKPOINT), so they are
@@ -1719,7 +1722,8 @@ class DBFuncTool(BulkQueryTools):
         # deployment. A call routed at a non-DuckDB datasource is refused by _duckdb_connection.
         if "duckdb" in self._configured_tool_dialects():
             methods_to_convert.append(self.plan_datasource)
-            methods_to_convert.append(self.import_database_file)
+            if allow_writes:
+                methods_to_convert.append(self.import_database_file)
             methods_to_convert.append(self.check_datasource_quality)
 
         if self._configured_supports("database"):
@@ -1731,6 +1735,11 @@ class DBFuncTool(BulkQueryTools):
         for bound_method in methods_to_convert:
             bound_tools.append(self.to_function_tool(bound_method))
         return bound_tools
+
+    def _allows_database_writes(self) -> bool:
+        # The catalog builder interprets property references in available_tools
+        # as tool registrations. Query the policy through a private helper.
+        return not self.read_only
 
     @staticmethod
     def _identity_host_is_valid(value: str) -> bool:

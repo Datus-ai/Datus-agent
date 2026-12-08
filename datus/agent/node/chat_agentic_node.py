@@ -27,7 +27,6 @@ from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 from datus.tools.func_tool.lineage_tools import LineageTools
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.tools.permission.permission_manager import PermissionManager
 from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -87,11 +86,6 @@ class ChatAgenticNode(AgenticNode):
             "web_tool",
         }
     )
-
-    # Subclasses whose contract is read-only (e.g. artifact ask agents) set this
-    # to True so the unified write-capable ``execute_sql`` tool hard-rejects any
-    # non-read statement at the tool layer. Defaults to False (full SQL access).
-    _db_read_only: bool = False
 
     def __init__(
         self,
@@ -234,7 +228,7 @@ class ChatAgenticNode(AgenticNode):
                 agent_config=self.agent_config,
                 sub_agent_name=node_name,
                 default_database=getattr(self, "active_database", "") or None,
-                read_only=self._db_read_only,
+                read_only=type(self).DB_READ_ONLY,
                 # Same anchor the filesystem tools use, so a path the model got back
                 # from glob resolves identically inside load_file_as_table.
                 filesystem_root=self._resolve_workspace_root(),
@@ -394,26 +388,18 @@ class ChatAgenticNode(AgenticNode):
         except Exception as e:
             logger.error(f"Failed to setup platform_doc_search tools: {e}")
 
+    def _setup_permission_manager(self) -> None:
+        # Chat always wires skill permission checks, even with a minimal config.
+        super()._setup_permission_manager(require_config=True)
+
     def _setup_skill_tools(self):
         """Setup skill discovery and loading tools with permission control."""
         try:
-            from datus.tools.permission.permission_config import PermissionConfig
-
-            base_config = self.agent_config.permissions_config
-            if base_config is not None:
-                base_config = base_config.model_copy(deep=True)
-            else:
-                base_config = PermissionConfig()
-
-            self.permission_manager = PermissionManager(
-                global_config=base_config,
-                node_overrides=self._get_node_permission_overrides(),
-                active_profile=getattr(self.agent_config, "active_profile_name", None) or "normal",
-                plugin_bash_rules=getattr(self.agent_config, "plugin_bash_rules", None),
-                project_bash_allows=getattr(self.agent_config, "project_bash_allow", None),
-                project_sql_allows=getattr(self.agent_config, "project_sql_allow", None),
-            )
-            self.permission_manager.set_permission_callback(self._handle_permission_ask)
+            if self.permission_manager is None:
+                self._setup_permission_manager()
+            if self.permission_manager is None:
+                return
+            self.permission_manager.set_permission_callback(self._permission_callback or self._handle_permission_ask)
 
             skills_config = getattr(self.agent_config, "skills_config", None) if self.agent_config else None
             self.skill_manager = SkillManager(
@@ -563,7 +549,7 @@ class ChatAgenticNode(AgenticNode):
             agent_config=self.agent_config,
             sub_agent_name=self.get_node_name(),
             default_database=database_name,
-            read_only=self._db_read_only,
+            read_only=type(self).DB_READ_ONLY,
             filesystem_root=self._resolve_workspace_root(),
         )
         self._rebuild_tools()
@@ -597,20 +583,6 @@ class ChatAgenticNode(AgenticNode):
         except Exception as e:
             logger.error(f"Permission prompt failed: {e}")
             return False
-
-    def _get_node_permission_overrides(self) -> dict:
-        """Get node-specific permission overrides from agent config."""
-        if not self.agent_config:
-            return {}
-
-        # ask_* subclasses inherit Skill setup but authorize their own node,
-        # including aliases, rather than borrowing the main chat node's grants.
-        node_name = self.get_node_name()
-        node_config = self.agent_config.agentic_nodes.get(node_name, {})
-        if isinstance(node_config, dict) and "permissions" in node_config:
-            return {node_name: node_config["permissions"]}
-
-        return {}
 
     # ── System Prompt ───────────────────────────────────────────────────
 

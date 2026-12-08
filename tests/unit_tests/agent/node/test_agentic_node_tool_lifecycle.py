@@ -5,6 +5,7 @@ import importlib
 import inspect
 import pkgutil
 from functools import partial
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,8 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.schemas.action_history import ActionHistoryManager
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput
+from datus.tools.func_tool.database import DBFuncTool
+from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
 from datus.tools.func_tool.web_tool import WebTool
 
 # Order: bash, web, writable memory, ask_user, plan mode.
@@ -144,13 +147,19 @@ def test_all_concrete_agentic_nodes_have_policy_coverage():
 
 
 @pytest.mark.parametrize("constructor, expected", _NODE_POLICY_CASES)
-@pytest.mark.parametrize("mode", ["interactive", "workflow"])
+@pytest.mark.parametrize(
+    "mode, workflow_profile",
+    [("interactive", None), ("workflow", None), ("workflow", "auto")],
+    ids=["interactive", "workflow-default", "workflow-explicit"],
+)
 @pytest.mark.parametrize("is_subagent", [False, True], ids=["top-level", "subagent"])
 @pytest.mark.asyncio
 async def test_node_capability_policy(
-    constructor, expected, mode, is_subagent, real_agent_config, mock_llm_create, monkeypatch
+    constructor, expected, mode, workflow_profile, is_subagent, real_agent_config, mock_llm_create, monkeypatch
 ):
     config = real_agent_config
+    config.active_profile_name = "normal"
+    config.workflow_permission_profile = workflow_profile
     config.bash_tool_enabled = True
     config.agentic_nodes.pop("chat", None)
     config.agentic_nodes["lifecycle_configurable"] = {
@@ -181,6 +190,12 @@ async def test_node_capability_policy(
 
     bash, web, memory, ask_user, plan = expected
     try:
+        manager = node.permission_manager
+        fallback_profile = "normal" if isinstance(node, ConfigurableAgenticNode) else "dangerous"
+        expected_profile = "normal" if mode == "interactive" else workflow_profile or fallback_profile
+        assert manager.active_profile == expected_profile
+        if not isinstance(node, ConfigurableAgenticNode):
+            node.setup_tools()
         assert tuple(getattr(type(node), flag) for flag in _FLAG_NAMES) == expected
         assert (node.bash_tool is not None) == bash
         if isinstance(node, ConfigurableAgenticNode):
@@ -199,6 +214,7 @@ async def test_node_capability_policy(
         node._prepare_turn_tools()
         assert tuple(node.tools) == original
         names = {tool.name for tool in original}
+        assert node.permission_manager is manager
         assert len(names) == len(original)
         assert ("bash" in names) == bash
         assert node._builtin_web_tools == {"web_search": web, "web_fetch": web}
@@ -215,6 +231,55 @@ async def test_node_capability_policy(
         assert node.is_in_plan_mode() is plan_available
         assert (node.plan_file_path is not None) == plan_available
         assert ("Plan File Info" in enhanced) == plan_available
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "constructor, artifact_root",
+    [
+        pytest.param(_named(ExploreAgenticNode, "explore"), None, id="explore"),
+        pytest.param(_named(AnalyticsExplorerAgenticNode, "analytics_explorer"), None, id="analytics-explorer"),
+        pytest.param(_named(AskDashboardAgenticNode, "ask_dashboard", "chat"), "dashboards", id="ask-dashboard"),
+        pytest.param(_named(AskReportAgenticNode, "ask_report", "chat"), "reports", id="ask-report"),
+    ],
+)
+async def test_read_only_workspace_prunes_tools_at_turn_boundary(
+    constructor, artifact_root, real_agent_config, mock_llm_create, tmp_path
+):
+    if artifact_root:
+        (Path(real_agent_config.project_root) / artifact_root / "schools").mkdir(parents=True)
+        real_agent_config.agentic_nodes[constructor.keywords["node_id"]] = {
+            "artifact_slug": "schools",
+            "tools": "filesystem_tools.*",
+        }
+
+    node = constructor(agent_config=real_agent_config)
+    db = DBFuncTool(agent_config=real_agent_config)
+    try:
+        writable = FilesystemFuncTool(root_path=str(tmp_path))
+        write_tools = {"write_file", "edit_file", "delete_file"}
+        # Simulate tools added after setup by a host or a refreshed tool group.
+        node.tools.extend(tool for tool in writable.available_tools() if tool.name in write_tools)
+        node._mount_missing_tools([db.to_function_tool(db.export_query), db.to_function_tool(db.import_database_file)])
+        node._prepare_turn_tools()
+
+        names = {tool.name for tool in node.tools}
+        assert "read_file" in names
+        assert names.isdisjoint(write_tools | {"export_query", "import_database_file"})
+    finally:
+        db.close()
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_compare_keeps_sql_read_only_and_allows_export(real_agent_config, mock_llm_create):
+    node = CompareAgenticNode(agent_config=real_agent_config)
+    try:
+        node._prepare_turn_tools()
+        assert node.db_func_tool.read_only is True
+        assert {"execute_sql", "export_query"} <= {tool.name for tool in node.tools}
     finally:
         await node.aclose()
 
