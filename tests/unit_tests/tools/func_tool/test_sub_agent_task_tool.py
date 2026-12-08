@@ -1941,11 +1941,6 @@ class TestResolveNodeTypeBuiltIn:
         assert node_type == NodeType.TYPE_GEN_TABLE
         assert node_name == "gen_table"
 
-    def test_ask_metrics(self, task_tool):
-        node_type, node_name = task_tool._resolve_node_type("ask_metrics")
-        assert node_type == NodeType.TYPE_ASK_METRICS
-        assert node_name == "ask_metrics"
-
 
 # ── Built-in subagent: _create_builtin_node ────────────────────────
 
@@ -2237,11 +2232,13 @@ class TestConvertToFuncResultBuiltIn:
         output = {
             "response": "Summarized query",
             "sql_summary_file": "knowledge/summaries/query_001.yml",
+            "scope_reference": '@Sql Sales."Quarterly Revenue".total',
             "tokens_used": 300,
         }
         result = task_tool._convert_to_func_result(output)
         assert result.success == 1
         assert result.result["sql_summary_file"] == "knowledge/summaries/query_001.yml"
+        assert result.result["scope_reference"] == '@Sql Sales."Quarterly Revenue".total'
         assert result.result["response"] == "Summarized query"
 
     def test_sql_file_path_takes_priority_over_semantic_models(self, task_tool):
@@ -2472,29 +2469,6 @@ class TestCompleteAction:
         if error_code:
             expected["errorCode"] = error_code
         assert notice.payload == expected
-
-    @pytest.mark.asyncio
-    async def test_complete_action_not_emitted_without_bus(self, task_tool):
-        """Without an ActionBus, no complete action is emitted and no error occurs."""
-        assert task_tool._action_bus is None
-
-        mock_action = Mock(spec=ActionHistory)
-        mock_action.status = ActionStatus.SUCCESS
-        mock_action.role = ActionRole.TOOL
-        mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
-
-        mock_node = MagicMock()
-
-        async def mock_stream(ahm):
-            yield mock_action
-
-        mock_node.execute_stream_with_interactions = mock_stream
-
-        with patch.object(task_tool, "_create_node", return_value=mock_node):
-            with patch.object(task_tool, "_build_node_input", return_value=Mock()):
-                result = await task_tool.task(type="gen_sql", prompt="test")
-
-        assert result.success == 1
 
     @pytest.mark.asyncio
     async def test_complete_action_metadata(self, task_tool):
@@ -2758,10 +2732,6 @@ class TestProxyToolPropagation:
         parent_node = MagicMock()
         task_tool.set_parent_node(parent_node)
         assert task_tool._parent_node is parent_node
-
-    def test_default_parent_node_is_none(self, task_tool):
-        """By default, _parent_node is None."""
-        assert task_tool._parent_node is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

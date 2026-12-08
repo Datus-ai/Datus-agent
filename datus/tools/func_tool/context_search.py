@@ -16,6 +16,7 @@ from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
+from datus.utils.reference_paths import format_scope_reference
 
 logger = get_logger(__name__)
 
@@ -294,7 +295,8 @@ class ContextSearchTools:
             top_n: Maximum number of results to return (default 5)
 
         Returns:
-            FuncToolResult with list of matching metrics containing name, description, constraint, and sql_query
+            Matching metrics with their stored name, subject_path and scope_reference. Copy scope_reference
+            into scoped_context.metrics for a selected metric. A null reference cannot be used for exact scope.
         """
         # Normalize null values from LLM
         subject_path = normalize_null(subject_path)
@@ -305,7 +307,19 @@ class ContextSearchTools:
                 top_n=top_n,
             )
             logger.debug(f"result of search_metrics: {metrics}")
-            return FuncToolResult(success=1, error=None, result=metrics)
+            return FuncToolResult(
+                success=1,
+                error=None,
+                result=[
+                    {
+                        **row,
+                        "scope_reference": format_scope_reference(
+                            row.get("subject_path"), row.get("name"), field="metrics"
+                        ),
+                    }
+                    for row in metrics
+                ],
+            )
         except Exception as e:
             logger.error(f"Failed to search metrics for '{query_text}': {e}")
             return FuncToolResult(success=0, error=str(e))

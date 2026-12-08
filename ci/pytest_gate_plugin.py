@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -11,8 +12,50 @@ _collected: set[str] = set()
 _executed: set[str] = set()
 _outcomes: dict[str, str] = {}
 _excluded: dict[str, str] = {}
+_case_details: dict[str, dict] = {}
+_session_started = None
 _config = None
 _last_checkpoint = 0.0
+
+
+def _report_reason(report):
+    crash = getattr(report.longrepr, "reprcrash", None)
+    if crash:
+        message = crash.message
+    elif isinstance(report.longrepr, tuple):
+        message = report.longrepr[-1]
+    else:
+        message = str(report.longrepr)
+    lines = str(message).strip().splitlines()
+    if not lines:
+        return None
+    # Summary files and artifacts do not receive the runner's stdout masking.
+    reason = lines[0]
+    spans = []
+    for name, value in os.environ.items():
+        if not value or not re.search(r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|WEBHOOK_URL)(?:_|$)", name):
+            continue
+        start = reason.find(value)
+        while start >= 0:
+            spans.append((start, start + len(value)))
+            start = reason.find(value, start + 1)
+    if spans:
+        parts = []
+        end = 0
+        for start, stop in sorted(spans):
+            if start >= end:
+                parts.extend((reason[end:start], "[REDACTED]"))
+            end = max(end, stop)
+        reason = "".join(parts) + reason[end:]
+    reason = re.sub(r"(?i)(\bBearer\s+)\S+", r"\1[REDACTED]", reason)
+    reason = re.sub(
+        r"""(?i)((?:password|passwd|token|api[_-]?key|secret)['"]?\s*[:=]\s*)"""
+        r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&'"]+)""",
+        r"\1[REDACTED]",
+        reason,
+    )
+    reason = re.sub(r"(://[^/\s:@]+:)[^@/\s]+@", r"\1[REDACTED]@", reason)
+    return f"{report.when}: {reason[:500]}"
 
 
 def _write_report(config, *, completed=False, exit_code=pytest.ExitCode.INTERRUPTED, force=False):
@@ -36,6 +79,9 @@ def _write_report(config, *, completed=False, exit_code=pytest.ExitCode.INTERRUP
         "completed": completed,
         **identity,
     }
+    if _session_started is not None:
+        report["case_details"] = _case_details
+        report["duration_seconds"] = round(now - _session_started, 6)
     path = Path(target)
     # Tests can remove their workspace while running. Recreate the original
     # report directory, never a directory relative to the test's current cwd.
@@ -54,7 +100,7 @@ def pytest_addoption(parser):
 
 
 def pytest_sessionstart(session):
-    global _config, _last_checkpoint
+    global _config, _last_checkpoint, _session_started
     _config = session.config
     target = _config.getoption("--gate-report")
     if target:
@@ -65,6 +111,8 @@ def pytest_sessionstart(session):
     _executed.clear()
     _outcomes.clear()
     _excluded.clear()
+    _case_details.clear()
+    _session_started = time.monotonic() if target and os.getenv("DATUS_NIGHTLY_SUITE_NAME") else None
     _last_checkpoint = 0.0
 
 
@@ -123,6 +171,16 @@ def pytest_runtest_logreport(report):
     # pytest-rerunfailures changes a failed report's outcome to "rerun".
     # Treat it as the original failure, even if a diagnostic retry later passes.
     failed = report.failed or report.outcome == "rerun"
+    if _session_started is not None:
+        detail = _case_details.setdefault(report.nodeid, {})
+        duration = getattr(report, "duration", None)
+        if duration is not None:
+            # Include setup, call, teardown and diagnostic retries.
+            detail["duration_seconds"] = detail.get("duration_seconds", 0.0) + duration
+        if (failed or report.skipped) and report.longrepr:
+            reason = _report_reason(report)
+            if reason:
+                detail.setdefault("failure_reason" if failed else "skip_reason", reason)
     if failed:
         _outcomes[report.nodeid] = "failed"
     elif report.when == "call" or report.skipped:

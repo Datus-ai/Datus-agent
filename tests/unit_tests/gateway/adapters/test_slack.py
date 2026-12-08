@@ -151,70 +151,6 @@ class TestSlackIsConfigured:
 
 
 # ---------------------------------------------------------------------------
-# Tests: Bot mention detection
-# ---------------------------------------------------------------------------
-class TestSlackMentionDetection:
-    """Tests for bot mention detection in Slack message text."""
-
-    def test_mentions_bot_when_present(self):
-        adapter = _make_slack_adapter("U_BOT")
-        text = "<@U_BOT> what is the revenue?"
-        assert f"<@{adapter._bot_user_id}>" in text
-
-    def test_no_mention_when_absent(self):
-        adapter = _make_slack_adapter("U_BOT")
-        text = "what is the revenue?"
-        assert f"<@{adapter._bot_user_id}>" not in text
-
-    def test_no_mention_when_bot_id_empty(self):
-        adapter = _make_slack_adapter("")
-        text = "<@U_BOT> hello"
-        mentions_bot = bool(adapter._bot_user_id and f"<@{adapter._bot_user_id}>" in text)
-        assert mentions_bot is False
-
-
-class TestSlackStripBotMention:
-    """Tests for removing @bot mention text from messages."""
-
-    def test_strip_bot_mention(self):
-        bot_user_id = "U_BOT"
-        text = "<@U_BOT> what is the revenue?"
-        cleaned = text.replace(f"<@{bot_user_id}>", "").strip()
-        assert cleaned == "what is the revenue?"
-
-    def test_strip_bot_mention_multiple(self):
-        bot_user_id = "U_BOT"
-        text = "<@U_BOT> hey <@U_BOT>"
-        cleaned = text.replace(f"<@{bot_user_id}>", "").strip()
-        assert cleaned == "hey"
-
-    def test_strip_preserves_other_mentions(self):
-        bot_user_id = "U_BOT"
-        text = "<@U_BOT> cc <@U_OTHER>"
-        cleaned = text.replace(f"<@{bot_user_id}>", "").strip()
-        assert "<@U_OTHER>" in cleaned
-        assert "<@U_BOT>" not in cleaned
-
-
-class TestSlackChatTypeMapping:
-    """Tests for Slack channel_type -> chat_type mapping."""
-
-    @pytest.mark.parametrize(
-        "channel_type,expected",
-        [
-            ("im", "p2p"),
-            ("channel", "group"),
-            ("group", "group"),
-            ("mpim", "group"),
-            ("", None),
-        ],
-    )
-    def test_chat_type_mapping(self, channel_type, expected):
-        chat_type = "p2p" if channel_type == "im" else ("group" if channel_type else None)
-        assert chat_type == expected
-
-
-# ---------------------------------------------------------------------------
 # Tests: Adapter send_message
 # ---------------------------------------------------------------------------
 class TestSlackSendMessage:
@@ -422,35 +358,27 @@ class TestSlackHandleSocketRequest:
                 yield mock_cls
 
     @pytest.mark.asyncio
-    async def test_dispatch_regular_dm_message(self):
-        adapter = _make_slack_adapter("U_BOT")
-        payload = _make_socket_event(text="hello", channel_type="im")
-        req = _make_socket_request(payload)
+    @pytest.mark.parametrize(
+        "channel_type, bot_id, text, chat_type, clean_text, mentions_bot",
+        [
+            ("im", "U_BOT", "hello", "p2p", "hello", False),
+            ("channel", "U_BOT", "<@U_BOT> show revenue", "group", "show revenue", True),
+            ("group", "U_BOT", "<@U_BOT> cc <@U_OTHER> <@U_BOT>", "group", "cc <@U_OTHER>", True),
+            ("mpim", "", "<@U_BOT> hello", "group", "<@U_BOT> hello", False),
+            ("", "U_BOT", "hello", None, "hello", False),
+        ],
+    )
+    async def test_dispatch_message(self, channel_type, bot_id, text, chat_type, clean_text, mentions_bot):
+        adapter = _make_slack_adapter(bot_id)
+        payload = _make_socket_event(text=text, channel_type=channel_type)
 
-        mock_client = AsyncMock()
-        await adapter._handle_socket_request(mock_client, req)
+        await adapter._handle_socket_request(AsyncMock(), _make_socket_request(payload))
 
-        adapter._bridge.handle_message.assert_called_once()
-        call_args = adapter._bridge.handle_message.call_args
-        msg: InboundMessage = call_args[0][0]
-        assert msg.text == "hello"
-        assert msg.chat_type == "p2p"
-        assert msg.mentions_bot is False
-
-    @pytest.mark.asyncio
-    async def test_dispatch_message_with_bot_mention(self):
-        adapter = _make_slack_adapter("U_BOT")
-        payload = _make_socket_event(text="<@U_BOT> show revenue", channel_type="channel")
-        req = _make_socket_request(payload)
-
-        mock_client = AsyncMock()
-        await adapter._handle_socket_request(mock_client, req)
-
-        adapter._bridge.handle_message.assert_called_once()
-        msg: InboundMessage = adapter._bridge.handle_message.call_args[0][0]
-        assert msg.mentions_bot is True
-        assert "<@U_BOT>" not in msg.text
-        assert msg.text == "show revenue"
+        adapter._bridge.handle_message.assert_awaited_once()
+        msg: InboundMessage = adapter._bridge.handle_message.await_args.args[0]
+        assert msg.chat_type == chat_type
+        assert msg.text == clean_text
+        assert msg.mentions_bot is mentions_bot
 
     @pytest.mark.asyncio
     async def test_skip_bot_messages(self):

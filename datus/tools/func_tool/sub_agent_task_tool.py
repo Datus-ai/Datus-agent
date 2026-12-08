@@ -182,7 +182,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "A NEW session prompt MUST contain a complete SQL query, optionally with business context. "
         "For follow-up edits, resume the original session and entry using its prior SQL; "
         "the prompt may contain only the requested change and scope reminders. "
-        "Returns JSON with {response, sql_summary_file, tokens_used}."
+        "Returns JSON with {response, sql_summary_file, scope_reference, tokens_used}."
     ),
     "gen_skill": (
         "Create, edit, optimize, or review Datus skills using shared authoring standards. "
@@ -1492,6 +1492,7 @@ class SubAgentTaskTool:
                 {
                     "response": response,
                     "sql_summary_file": sql_summary_file,
+                    "scope_reference": output.get("scope_reference"),
                     "tokens_used": tokens,
                 }
             )

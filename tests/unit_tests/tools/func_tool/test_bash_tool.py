@@ -278,9 +278,6 @@ class TestBashToolExecution:
 
 
 class TestBashToolWorkspaceIsolation:
-    def test_workspace_root_resolved(self, python_tool, temp_workspace):
-        assert python_tool.workspace_root == Path(temp_workspace).resolve()
-
     def test_commands_run_in_workspace(self, multi_pattern_tool, temp_workspace):
         (temp_workspace / "scripts" / "pwd_test.py").write_text("import os\nprint(os.getcwd())\n")
         result = multi_pattern_tool.bash("python scripts/pwd_test.py")

@@ -55,7 +55,8 @@ _DASHBOARD_BOOTSTRAP_PROMPT = (
     "If outputs are unspecified, default to reference SQL and metrics. "
     "Complete required metric authoring before visual generation. Do not use the legacy bootstrap picker, "
     "or legacy BI streams. Let the skill decide whether its optional final subagent step is "
-    "available."
+    "available. For explicitly requested subagents, include the pair in the Generation Manifest, then "
+    "verify both saved nodes in the active configuration or report which prerequisite blocked persistence."
     "{user_context}"
 )
 

@@ -163,14 +163,6 @@ def test_nested_context(logger):
 class TestIsSourceEnvironment:
     """Tests for _is_source_environment (lines 41-42)."""
 
-    def test_returns_bool(self):
-        from datus.utils.loggings import _is_source_environment
-
-        result = _is_source_environment()
-        assert isinstance(result, bool)
-        # Running from the source repo means this must be True (same as test_returns_true_in_repo)
-        assert result is True
-
     def test_returns_true_in_repo(self):
         """Running from the source repo should return True."""
         from datus.utils.loggings import _is_source_environment

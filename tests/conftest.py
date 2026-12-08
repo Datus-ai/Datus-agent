@@ -55,35 +55,6 @@ def mock_model():
     return model
 
 
-# @pytest.fixture
-# def sample_workflow():
-#     """Create a sample workflow for testing."""
-#     from datus.agent.workflow import Node, Workflow
-
-#     workflow = Workflow("Test Workflow", "A workflow for testing")
-
-#     # Add some tasks to the workflow
-#     task1 = Node(
-#         "task1",
-#         "Parse the query",
-#         "query_processing",
-#         "Select all employees who earn more than $50,000",
-#     )
-#     task2 = Node("task2", "Generate SQL", "sql_generation", "Parsed query data")
-#     task3 = Node(
-#         "task3",
-#         "Execute SQL",
-#         "sql_execution",
-#         "SELECT * FROM employees WHERE salary > 50000;",
-#     )
-
-#     workflow.add_task(task1)
-#     workflow.add_task(task2)
-#     workflow.add_task(task3)
-
-#     return workflow
-
-
 @pytest.fixture
 def sample_database_schema():
     """Create a sample database schema for testing."""

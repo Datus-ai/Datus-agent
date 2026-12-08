@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -153,13 +154,25 @@ def test_unusable_index_requires_overwrite(tmp_path, status):
     assert restored["success"] == 1 and "Zirconium" in json.dumps(restored["result"]["metadata"])
 
 
-if __name__ == "__main__":
+def search_in_fresh_project(config_file, query):
     from datus.configuration.agent_config_loader import load_agent_config
+    from datus.tools.db_tools.db_manager import DBManager
     from datus.tools.func_tool.database import DBFuncTool
 
-    config = load_agent_config(config=sys.argv[1], datasource="sales")
-    tool = DBFuncTool(agent_config=config)
+    config = load_agent_config(config=config_file, datasource="sales")
+    with (
+        closing(DBManager(config.datasource_configs)) as manager,
+        closing(DBFuncTool(manager, agent_config=config)) as tool,
+    ):
+        return tool.search_table(query).model_dump_json()
+
+
+if __name__ == "__main__":
+    from datus.storage.registry import clear_storage_registry
+
     try:
-        Path(sys.argv[3]).write_text(tool.search_table(sys.argv[2]).model_dump_json())
+        payload = search_in_fresh_project(sys.argv[1], sys.argv[2])
     finally:
-        tool.close()
+        # This worker owns its stores. Release cached native handles while Python is still running.
+        clear_storage_registry()
+    Path(sys.argv[3]).write_text(payload)

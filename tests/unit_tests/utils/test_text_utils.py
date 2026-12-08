@@ -134,10 +134,6 @@ class TestLitellmPlaceholderStreamFilter:
         chunks = list(LITELLM_EMPTY_PLACEHOLDER)
         assert self._drive(f, chunks) == ""
 
-    def test_exact_placeholder_single_chunk_dropped(self):
-        f = LitellmPlaceholderStreamFilter()
-        assert self._drive(f, [LITELLM_EMPTY_PLACEHOLDER]) == ""
-
     def test_placeholder_chunked_typical_split_dropped(self):
         f = LitellmPlaceholderStreamFilter()
         chunks = ["[System", ": Empty ", "message content ", "sanitised to satisfy ", "protocol]"]

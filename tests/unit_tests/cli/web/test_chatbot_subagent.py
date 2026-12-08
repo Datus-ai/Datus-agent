@@ -67,23 +67,6 @@ class TestSubagentCLIParam:
 
 
 @pytest.mark.ci
-class TestSubagentParsing:
-    """Tests for subagent arg parsing from argv."""
-
-    def test_parse_subagent_from_argv(self):
-        """--subagent should be parsed from ArgumentParser."""
-        parser = ArgumentParser()
-        args = parser.parser.parse_args(["--subagent", "baisheng"])
-        assert args.subagent == "baisheng"
-
-    def test_parse_no_subagent(self):
-        """Without --subagent, subagent should be empty string."""
-        parser = ArgumentParser()
-        args = parser.parser.parse_args([])
-        assert args.subagent == ""
-
-
-@pytest.mark.ci
 class TestCreateWebApp:
     """Tests for create_web_app function."""
 
