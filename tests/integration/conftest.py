@@ -433,6 +433,28 @@ def nightly_agent_config(tmp_path) -> AgentConfig:
 
 
 @pytest.fixture
+def bird_school_semantic_project(tmp_path, monkeypatch):
+    """Keep the subject tree, Dosi catalog and SQLite database in the same isolated project."""
+    from tests.conftest import isolate_bird_sqlite_databases
+
+    acceptance_config = Path(os.getenv("DATUS_ACCEPTANCE_CONFIG", str(CONF_DIR / "agent.yml"))).resolve()
+    monkeypatch.chdir(tmp_path)
+    config = load_agent_config(
+        config=str(acceptance_config),
+        datasource="bird_school",
+        project_root=str(tmp_path),
+        home=str(tmp_path / "home"),
+        reload=True,
+        force=True,
+        yes=True,
+    )
+    isolate_bird_sqlite_databases(config, tmp_path, ("california_schools",))
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    shutil.copy2(TESTS_ROOT / "data" / "semantic_models" / "bird_school" / "frpm.yml", model_dir / "frpm.yml")
+    return config
+
+
+@pytest.fixture
 def cleanup_sub_agent_data(nightly_agent_config):
     """Clean up sub-agent artifacts before and after each test, even on failure.
 

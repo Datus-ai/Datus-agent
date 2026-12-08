@@ -406,9 +406,11 @@ Dosi 是内置语义引擎，无需配置引擎选择。旧的 `agent.services.s
 scoped_context:
   datasource: finance
   tables: mart.finance_daily, mart.finance_budget
-  metrics: finance.revenue.daily_revenue
-  sqls: finance.revenue.region_rollup
+  metrics: '@Metrics finance.revenue.daily_revenue'
+  sqls: '@Sql finance.revenue.region_rollup'
 ```
+
+指定单个指标时，从 `search_metrics` 复制带 `@Metrics ` 前缀的 `scope_reference`，并给整个 YAML 值加引号。无前缀的主题路径选择整棵子树。已有的无前缀配置继续按目录优先、指标名称回退的顺序解析。指定单条参考 SQL 时，复制 `gen_sql_summary` 返回的带 `@Sql ` 前缀的引用。如果当前数据源下同一主题中有多条同名查询，读取该范围时会报错。重命名重复的查询或将其移至其他主题后即可恢复访问。
 
 手工写 YAML 时请显式填写 `datasource`。统一 agent TUI 的 Custom Tab 向导会自动从当前数据库填充该值。
 
@@ -435,8 +437,8 @@ agent:
       scoped_context:
         datasource: finance
         tables: mart.finance_daily
-        metrics: finance.revenue.daily_revenue
-        sqls: finance.revenue.region_rollup
+        metrics: '@Metrics finance.revenue.daily_revenue'
+        sqls: '@Sql finance.revenue.region_rollup'
 
     sales_dashboard:
       node_class: gen_dashboard

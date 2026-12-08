@@ -21,7 +21,7 @@ class TestSyncReferenceSqlArtifactToKb:
                     "name": "test_reference_sql",
                     "summary": "Test reference sql",
                     "search_text": "test reference sql val",
-                    "subject_tree": "Sales/Revenue",
+                    "subject_tree": "Sales/Quarterly Revenue",
                     "comment": "Helpful sql",
                     "tags": "test",
                 }
@@ -40,6 +40,7 @@ class TestSyncReferenceSqlArtifactToKb:
 
         assert result["success"] is True
         assert "Synced reference SQL" in result["message"]
+        assert result["scope_reference"] == '@Sql Sales."Quarterly Revenue".test_reference_sql'
         mock_rag.upsert_batch.assert_called_once()
         stored = mock_rag.upsert_batch.call_args.args[0][0]
         assert stored == {
@@ -50,7 +51,7 @@ class TestSyncReferenceSqlArtifactToKb:
             "summary": "Test reference sql",
             "search_text": "test reference sql val",
             "filepath": str(yaml_file),
-            "subject_path": ["Sales", "Revenue"],
+            "subject_path": ["Sales", "Quarterly Revenue"],
             "tags": "test",
         }
 

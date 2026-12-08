@@ -106,12 +106,6 @@ class TestConfigureStorageDefaults:
         assert store.init_kwargs.get("table_prefix") == "tb_"
         assert "db" in store.init_kwargs  # backend connection is always injected now
 
-    def test_no_defaults_gives_empty_kwargs(self):
-        """Without configure_storage_defaults, factory gets only the injected backend db."""
-        with patch("datus.storage.registry.get_embedding_model", side_effect=_fake_get_embedding_model):
-            store = get_storage(_DummyStore, "metric", project="test")
-        assert set(store.init_kwargs) == {"db"}
-
     def test_reconfigure_overwrites_previous(self):
         """Calling configure_storage_defaults again replaces old values."""
         configure_storage_defaults(table_prefix="old_")

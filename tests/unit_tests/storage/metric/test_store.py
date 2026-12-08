@@ -1159,6 +1159,23 @@ class TestMetricRAGArtifactDelete:
 
 
 class TestMetricRAGScopeReads:
+    def test_exact_selection_survives_a_new_subject_with_the_same_name(self, real_agent_config, mock_llm_create):
+        from datus.storage.metric.store import MetricRAG
+        from datus.tools.func_tool.context_search import ContextSearchTools
+
+        writer = MetricRAG(real_agent_config)
+        writer.store_batch([{**_make_metric(1, ["Sales"]), "name": "revenue"}])
+        row = ContextSearchTools(real_agent_config).search_metrics("revenue").result[0]
+        real_agent_config.agentic_nodes["reader"] = {"scoped_context": {"metrics": row["scope_reference"]}}
+        reader = MetricRAG(real_agent_config, sub_agent_name="reader")
+        assert [item["name"] for item in reader.search_all_metrics()] == ["revenue"]
+
+        writer.store_batch([{**_make_metric(2, ["Sales", "revenue"]), "name": "refund_count"}])
+        assert [item["name"] for item in reader.search_all_metrics()] == ["revenue"]
+        real_agent_config.agentic_nodes["directory"] = {"scoped_context": {"metrics": "Sales.revenue"}}
+        directory = MetricRAG(real_agent_config, sub_agent_name="directory")
+        assert [item["name"] for item in directory.search_all_metrics()] == ["refund_count"]
+
     @staticmethod
     def _scoped_rag(config):
         from datus.storage.metric.store import MetricRAG

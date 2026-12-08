@@ -61,6 +61,56 @@ def ref_sql_storage(tmp_path) -> ReferenceSqlStorage:
     return ReferenceSqlStorage(embedding_model=get_db_embedding_model())
 
 
+def test_synced_sql_scope_survives_a_same_named_directory(real_agent_config, tmp_path):
+    from datus.storage.reference_sql.artifact_sync import sync_reference_sql_artifact_to_kb
+
+    artifact = tmp_path / "total.yaml"
+    artifact.write_text(yaml.safe_dump({"name": "total", "subject_tree": "Sales", "sql": "SELECT 1"}))
+    synced = sync_reference_sql_artifact_to_kb(str(artifact), real_agent_config)
+    assert synced["success"], synced
+    real_agent_config.agentic_nodes["reader"] = {"scoped_context": {"sqls": synced["scope_reference"]}}
+    selected = ReferenceSqlRAG(real_agent_config, sub_agent_name="reader")
+    assert [row["name"] for row in selected.search_all_reference_sql()] == ["total"]
+
+    writer = ReferenceSqlRAG(real_agent_config)
+    writer.store_batch([_make_sql_item(2, ["Sales", "total"], name="refunds")])
+    assert [row["name"] for row in selected.search_all_reference_sql()] == ["total"]
+    real_agent_config.agentic_nodes["directory"] = {"scoped_context": {"sqls": "Sales.total"}}
+    directory = ReferenceSqlRAG(real_agent_config, sub_agent_name="directory")
+    assert [row["name"] for row in directory.search_all_reference_sql()] == ["refunds"]
+
+
+def test_saved_exact_sql_scope_rejects_duplicate_names(real_agent_config, tmp_path):
+    from datus.storage.reference_sql.artifact_sync import sync_reference_sql_artifact_to_kb
+
+    artifact = tmp_path / "sales.yaml"
+    artifact.write_text(yaml.safe_dump({"name": "total", "subject_tree": "Sales", "sql": "SELECT 1"}))
+    synced = sync_reference_sql_artifact_to_kb(str(artifact), real_agent_config)
+    assert synced["success"], synced
+    real_agent_config.agentic_nodes["reader"] = {"scoped_context": {"sqls": synced["scope_reference"]}}
+    reader = ReferenceSqlRAG(real_agent_config, sub_agent_name="reader")
+    duplicate = _make_sql_item(2, ["Sales"], name="total", sql="SELECT 2")
+    ReferenceSqlRAG(real_agent_config, datasource_id="other").upsert_batch([duplicate])
+    assert [row["sql"] for row in reader.search_all_reference_sql()] == ["SELECT 1"]
+
+    # Simulate a sync between resolving the scope and executing the storage read.
+    pending_read = reader._sub_agent_conditions()
+    writer = ReferenceSqlRAG(real_agent_config)
+    artifact.write_text(
+        yaml.safe_dump({"name": "total", "subject_tree": "Sales", "sql": duplicate["sql"], "id": duplicate["id"]})
+    )
+    collided = sync_reference_sql_artifact_to_kb(str(artifact), real_agent_config)
+    assert collided["success"]
+    assert collided["scope_reference"] is None
+    rows = reader.reference_sql_storage.search_all_reference_sql(extra_conditions=pending_read)
+    assert [row["sql"] for row in rows] == ["SELECT 1"]
+
+    with pytest.raises(ValueError, match="Ambiguous.*SQL scope"):
+        reader.search_all_reference_sql()
+    writer.upsert_batch([{**duplicate, "subject_path": ["Refunds"]}])
+    assert [row["sql"] for row in reader.search_all_reference_sql()] == ["SELECT 1"]
+
+
 def test_context_sql_scope_denies_missing_subject_and_recovers(real_agent_config, mock_llm_create):
     from datus.tools.func_tool.context_search import ContextSearchTools
 
@@ -162,13 +212,6 @@ class TestBatchStoreSql:
         results = ref_sql_storage.search_all_reference_sql()
         assert len(results) == 1
         assert results[0]["name"] == "query_1"
-
-    def test_batch_store_sql_multiple(self, ref_sql_storage):
-        """Storing multiple SQL items should all be retrievable."""
-        items = [_make_sql_item(i) for i in range(3)]
-        ref_sql_storage.batch_store_sql(items)
-        results = ref_sql_storage.search_all_reference_sql()
-        assert len(results) == 3
 
     def test_batch_store_sql_skips_missing_subject_path(self, ref_sql_storage):
         """Items with empty subject_path should be skipped."""

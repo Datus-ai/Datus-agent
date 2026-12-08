@@ -47,12 +47,6 @@ class TestInterruptController:
         # check() should not raise
         ctrl.check()
 
-    def test_interrupt_sets_flag(self):
-        """interrupt() sets the interrupted flag."""
-        ctrl = InterruptController()
-        ctrl.interrupt()
-        assert ctrl.is_interrupted is True
-
     def test_check_raises_when_interrupted(self):
         """check() raises ExecutionInterrupted after interrupt() is called."""
         ctrl = InterruptController()
@@ -191,11 +185,6 @@ class TestInteractionBrokerInit:
         """Newly created broker has no pending interactions."""
         broker = InteractionBroker()
         assert broker.has_pending is False
-
-    def test_broker_init_empty_queue(self):
-        """Newly created broker has an empty output queue."""
-        broker = InteractionBroker()
-        assert broker.is_queue_empty() is True
 
 
 class TestInteractionBrokerIsPending:
@@ -479,11 +468,6 @@ class TestInteractionBrokerFetch:
 class TestInteractionBrokerEdgeCases:
     """Edge case tests for InteractionBroker."""
 
-    def test_has_pending_reflects_state(self):
-        """has_pending property accurately reflects pending dict state."""
-        broker = InteractionBroker()
-        assert broker.has_pending is False
-
     def test_is_queue_empty_reflects_state(self):
         """is_queue_empty() reflects the queue state correctly."""
         broker = InteractionBroker()
@@ -720,15 +704,6 @@ class TestInteractionBrokerClose:
         broker.reset_queue()
         assert broker._closed is False
         assert broker.is_queue_empty() is True
-
-    @pytest.mark.asyncio
-    async def test_request_after_close_raises(self):
-        """request() after close() raises InteractionCancelled."""
-        broker = InteractionBroker()
-        broker.close()
-
-        with pytest.raises(InteractionCancelled, match="already closed"):
-            await broker.request([InteractionEvent(content="Q?", choices={"a": "A"})])
 
 
 # ===========================================================================

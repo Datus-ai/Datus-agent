@@ -16,7 +16,7 @@ from typing import Callable, List, Optional
 from datus_storage_base.conditions import Node, and_, eq, like, or_
 
 from datus.utils.loggings import get_logger
-from datus.utils.reference_paths import split_reference_path
+from datus.utils.reference_paths import EXACT_SCOPE_PREFIX, split_reference_path, split_scope_reference
 from datus.utils.sql_utils import parse_table_name_parts
 
 logger = get_logger(__name__)
@@ -54,10 +54,17 @@ class ScopedFilterBuilder:
         return conditions[0] if len(conditions) == 1 else or_(*conditions)
 
     @staticmethod
-    def build_subject_filter(paths_str: str, subject_tree) -> Optional[Node]:
+    def build_subject_filter(
+        paths_str: str,
+        subject_tree,
+        *,
+        field: str = "sqls",
+        resolve_exact_sql: Optional[Callable[[Node, str], Node]] = None,
+    ) -> Optional[Node]:
         """Build a filter for metrics/reference_sql from subject paths.
 
-        Mirrors the two-pass logic in
+        `@Metrics <path>.<name>` and `@Sql <path>.<name>` bind an item to its exact parent.
+        Unprefixed tokens retain the two-pass logic in
         ``BaseSubjectEmbeddingStore.search_with_subject_filter``:
 
         1. Try all parts as a full subject path (``descendant=True``).
@@ -86,6 +93,20 @@ class ScopedFilterBuilder:
         matcher = subject_tree.snapshot_matcher() if callable(snapshot_factory) else None
         token_conditions: List[Node] = []
         for token in tokens:
+            if token.startswith(EXACT_SCOPE_PREFIX[field]):
+                parts = split_scope_reference(token, field=field)
+                if not parts:
+                    raise ValueError(f"Invalid exact scope reference for {field}.")
+                match = matcher or subject_tree.get_matched_children_id
+                parent_ids = match(parts[:-1], False)
+                if parent_ids:
+                    item = and_(_build_id_condition(parent_ids), eq("name", parts[-1]))
+                    if field == "sqls":
+                        if resolve_exact_sql is None:
+                            raise ValueError("Exact SQL scope requires a reference SQL store.")
+                        item = resolve_exact_sql(item, token)
+                    token_conditions.append(item)
+                continue
             # Normalize '/' separators to '.' before parsing so paths like
             # "Finance/Revenue" are handled consistently with "Finance.Revenue".
             normalized_token = token.replace("/", ".")

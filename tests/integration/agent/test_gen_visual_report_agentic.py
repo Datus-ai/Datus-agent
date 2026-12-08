@@ -47,17 +47,6 @@ def _make_node(agent_config, execution_mode="workflow"):
     )
 
 
-@pytest.fixture
-def report_project_config(nightly_agent_config, tmp_path):
-    """nightly_agent_config with project_root redirected to a tmp workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir(parents=True, exist_ok=True)
-    # ``project_root`` is a read-only property over ``_project_root``; repointing
-    # the backing field redirects all report artifacts into the tmp workspace.
-    nightly_agent_config._project_root = workspace
-    return nightly_agent_config
-
-
 @pytest.mark.nightly
 class TestGenVisualReportAgenticInit:
     """Deterministic node-construction coverage (no LLM)."""
@@ -87,9 +76,9 @@ class TestGenVisualReportAgenticRealLLM:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(300)
-    async def test_execute_stream_builds_report(self, report_project_config):
+    async def test_execute_stream_builds_report(self, bird_school_semantic_project):
         """LLM authors + validates a report bundle; last action SUCCESS."""
-        node = _make_node(report_project_config, execution_mode="workflow")
+        node = _make_node(bird_school_semantic_project, execution_mode="workflow")
         node.input = GenVisualReportNodeInput(
             user_message=(
                 "Build a small visual report titled 'Schools by County'. Write one query "

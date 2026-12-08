@@ -199,16 +199,6 @@ class StaticModeTestBase:
             for expected in STATIC_EXPECTED_TOOLS:
                 assert expected in tool_names, f"Missing expected tool: {expected}"
 
-    async def test_list_tables(self):
-        """Verify list_tables returns the SSB benchmark tables."""
-        async with self._session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "lineorder" in tables_text
-            assert "customer" in tables_text
-
     async def test_catalog_pagination_preserves_legacy_calls_and_continuation(self):
         """Exercise optional pagination through the actual MCP client/server stack."""
         async with self._session() as session:
@@ -216,6 +206,8 @@ class StaticModeTestBase:
             assert legacy["success"] == 1, legacy
             assert isinstance(legacy["result"], list)
             assert len(legacy["result"]) > 2
+            table_names = {table["qualified_name"].split(".")[-1].lower() for table in legacy["result"]}
+            assert {"lineorder", "customer"} <= table_names
             first = parse_tool_result(await session.call_tool("list_tables", {"page_size": 2}))
             assert first["success"] == 1, first
             page = first["result"]
@@ -271,6 +263,7 @@ class StaticModeTestBase:
             result = await session.call_tool("list_subject_tree", {})
             data = parse_tool_result(result)
             assert data["success"] == 1, f"list_subject_tree failed: {data.get('error')}"
+            assert isinstance(data["result"], dict)
 
 
 # =============================================================================
@@ -309,25 +302,6 @@ class DynamicModeTestBase:
             for expected in DYNAMIC_EXPECTED_TOOLS:
                 assert expected in tool_names, f"Missing expected tool: {expected}"
 
-    async def test_list_tables_ssb(self):
-        """Verify list_tables on ssb_sqlite returns SSB tables."""
-        async with self._ssb_session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables ssb failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "lineorder" in tables_text
-            assert "customer" in tables_text
-
-    async def test_list_tables_duckdb(self):
-        """Verify list_tables on duckdb returns demo tables."""
-        async with self._duckdb_session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables duckdb failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "mf_demo" in tables_text
-
     async def test_describe_table_ssb(self):
         """Verify describe_table on ssb_sqlite returns column info."""
         async with self._ssb_session() as session:
@@ -364,11 +338,14 @@ class DynamicModeTestBase:
             duck_result = await duck_session.call_tool("list_tables", {})
             duck_data = parse_tool_result(duck_result)
 
+        assert ssb_data["success"] == 1, ssb_data.get("error")
+        assert duck_data["success"] == 1, duck_data.get("error")
         ssb_text = str(ssb_data["result"]).lower()
         duck_text = str(duck_data["result"]).lower()
 
         # SSB has lineorder, duckdb does not
         assert "lineorder" in ssb_text
+        assert "customer" in ssb_text
         assert "lineorder" not in duck_text
 
         # DuckDB has mf_demo tables, SSB does not
@@ -553,15 +530,6 @@ class TestMCPClient:
         await stop_uvicorn(uvi_server, task)
         server.close()
 
-    async def test_context_tool_list_subject_tree(self):
-        """N10-05: list_subject_tree via MCP client returns valid response."""
-        async with mcp_http_session(self.url) as session:
-            result = await session.call_tool("list_subject_tree", {})
-            data = parse_tool_result(result)
-
-            assert data["success"] == 1, f"list_subject_tree should succeed, got error: {data.get('error')}"
-            assert isinstance(data["result"], dict)
-
     async def test_error_handling_invalid_sql(self):
         """N10-07a: execute_sql with invalid SQL returns proper error via MCP."""
         async with mcp_http_session(self.url) as session:
@@ -635,17 +603,7 @@ class TestMCPToolRegistration:
     async def test_list_tools(self, server):
         """Test that tools are registered with FastMCP."""
         tools = await server.mcp.list_tools()
-        tool_names = [t.name for t in tools]
-        assert "list_tables" in tool_names
-        assert "describe_table" in tool_names
-        assert "execute_sql" in tool_names
-
-    @pytest.mark.asyncio
-    async def test_list_subject_tree_tool(self, server):
-        """Test list_subject_tree tool is registered."""
-        tools = await server.mcp.list_tools()
-        tool_names = [t.name for t in tools]
-        assert "list_subject_tree" in tool_names
+        assert STATIC_EXPECTED_TOOLS <= {tool.name for tool in tools}
 
 
 @pytest.mark.nightly

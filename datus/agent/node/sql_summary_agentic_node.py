@@ -411,12 +411,13 @@ class SqlSummaryAgenticNode(AgenticNode):
         # to the Knowledge Base. The raised exception propagates to
         # ``execute_stream``'s error handler, which triggers the rollback in
         # ``_build_error_result``.
-        self._finalize_sql_summary_artifact(sql_summary_file)
+        scope_reference = self._finalize_sql_summary_artifact(sql_summary_file)
 
         return SqlSummaryNodeResult(
             success=True,
             response=response_content,
             sql_summary_file=sql_summary_file,
+            scope_reference=scope_reference,
             tokens_used=int(tokens_used),
         )
 
@@ -539,7 +540,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             logger.error(f"Unexpected error extracting sql_summary_file: {e}", exc_info=True)
             return None, None
 
-    def _finalize_sql_summary_artifact(self, sql_summary_file: Optional[str]) -> None:
+    def _finalize_sql_summary_artifact(self, sql_summary_file: Optional[str]) -> Optional[str]:
         """
         Validate the generated YAML artifact and sync it to the Knowledge Base.
 
@@ -595,6 +596,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             _fail(f"Knowledge Base sync failed: {result.get('error', 'Unknown error')}")
 
         logger.info(f"Finalized SQL summary artifact {full_path}: {result.get('message')}")
+        return result.get("scope_reference")
 
     def _rollback_sql_summary_mutations(self) -> None:
         """Undo this request's file mutations: delete files it created and

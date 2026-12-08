@@ -303,6 +303,7 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
                 agent_config=self.agent_config,
                 sub_agent_name=self.get_node_name(),
                 runtime_db_context_provider=self._semantic_runtime_db_context,
+                enforce_metric_scope=True,
             )
             self.tools.extend(self.semantic_tools.available_tools())
         except Exception as exc:
@@ -330,6 +331,7 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
                         agent_config=self.agent_config,
                         sub_agent_name=self.get_node_name(),
                         runtime_db_context_provider=self._semantic_runtime_db_context,
+                        enforce_metric_scope=True,
                     )
                 tool_instance = self.semantic_tools
             elif tool_type == "db_tools":

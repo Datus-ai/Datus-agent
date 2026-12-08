@@ -36,5 +36,8 @@ class SqlSummaryNodeResult(BaseResult):
 
     response: str = Field(..., description="AI assistant's response")
     sql_summary_file: Optional[str] = Field(default=None, description="Path to generated SQL summary YAML file")
+    scope_reference: Optional[str] = Field(
+        default=None, description="Stored reference SQL path for scoped_context.sqls"
+    )
     tokens_used: int = Field(default=0, description="Total tokens used in generation")
     error: Optional[str] = Field(default=None, description="Error message if generation failed")
