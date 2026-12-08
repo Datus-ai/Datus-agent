@@ -15,7 +15,7 @@ import yaml
 from datus.agent.node import semantic_authoring
 from datus.schemas.action_history import ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
-from tests.unit_tests.mock_llm_model import build_simple_response
+from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall, build_simple_response
 from tests.unit_tests.semantic_plan_support import plan_writer
 
 
@@ -478,7 +478,8 @@ metrics:
     assert edit_result.success == 1
 
     ctx = StreamRunContext(user_input=node.input, action_history_manager=ActionHistoryManager())
-    ctx.response_content = {"status": "generated", "output": "Updated relationships"}
+    submitted = node.authoring_session.submit_semantic_delivery("generated", "Updated relationships")
+    assert submitted.success == 1, submitted.error
     with pytest.raises(RuntimeError, match="Datasets-only semantic_modeling cannot"):
         node._build_success_result(ctx)
 
@@ -656,25 +657,38 @@ def test_factory_creates_unified_semantic_modeling_node(real_agent_config, mock_
     assert isinstance(node_input, SemanticNodeInput)
 
 
-def test_generated_result_uses_selected_artifact_finalizer(real_agent_config, mock_llm_create):
+@pytest.mark.parametrize(
+    ("execution_mode", "bind_target"), [("workflow", False), ("workflow", True), ("interactive", True)]
+)
+def test_generated_delivery_requires_modified_target(real_agent_config, mock_llm_create, execution_mode, bind_target):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.agent.node.stream_run_context import StreamRunContext
 
-    node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode=execution_mode)
     node.input = SemanticNodeInput(user_message="Update the orders dataset")
-    node._finalize_selected_osi_artifact = MagicMock(return_value="subject/semantic_models/warehouse/orders.yml")
+    node._finalize_selected_osi_artifact = MagicMock()
+    if bind_target:
+        target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("name: orders\ndatasets: []\n")
+        node.osi_target_state.select(
+            {
+                "semantic_model_name": "orders",
+                "semantic_model_file": target.name,
+                "absolute_path": str(target),
+                "artifact_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            },
+            mode="bound",
+        )
     ctx = StreamRunContext(user_input=node.input, action_history_manager=ActionHistoryManager())
-    ctx.response_content = {
-        "status": "generated",
-        "output": "Updated orders",
-    }
+    ctx.response_content = "Unrelated trailing prose"
+    submitted = node.authoring_session.submit_semantic_delivery("generated", "Updated orders")
+    assert submitted.success == 1, submitted.error
 
-    result = node._build_success_result(ctx)
+    with pytest.raises(RuntimeError, match="requires a changed semantic target or pending KB reconciliation"):
+        node._build_success_result(ctx)
 
-    node._finalize_selected_osi_artifact.assert_called_once_with()
-    assert result.status == "generated"
-    assert result.semantic_models == ["subject/semantic_models/warehouse/orders.yml"]
-    assert result.business_validation == []
+    node._finalize_selected_osi_artifact.assert_not_called()
     assert not (Path(real_agent_config.project_root) / ".datus/semantic-model-plans").exists()
 
 
@@ -714,7 +728,15 @@ async def test_retries_unsupported_outcome_once_before_finalizing(real_agent_con
     mock_llm_create.reset(
         responses=[
             build_simple_response("The semantic model is complete and validated."),
-            build_simple_response(json.dumps({"status": "generated", "output": "Updated orders"})),
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall(
+                        "submit_semantic_delivery",
+                        {"status": "skipped", "output": "Already current.", "skip_reason": "no_semantic_change"},
+                    )
+                ],
+            ),
         ]
     )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
@@ -724,11 +746,11 @@ async def test_retries_unsupported_outcome_once_before_finalizing(real_agent_con
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
 
     assert _stream_call_count(mock_llm_create) == 2
-    assert "You may use the available tools" in mock_llm_create.call_history[-1]["prompt"]
+    assert "Confirm the outcome of this turn" in mock_llm_create.call_history[-1]["prompt"]
     assert mock_llm_create.call_history[-1]["tools"]
     assert actions[-1].output["success"] is True
-    assert actions[-1].output["status"] == "generated"
-    node._finalize_selected_osi_artifact.assert_called_once_with()
+    assert actions[-1].output["status"] == "skipped"
+    node._finalize_selected_osi_artifact.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -736,15 +758,32 @@ async def test_retries_compile_diagnostic_reported_as_a_blocker(real_agent_confi
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     diagnostic = "The average_order_value expression does not match its derive formula."
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "version: 0.2.0.dev0\nname: orders\ndescription: Before repair\n"
+        "datasets:\n  - name: orders\n    source: orders\n    fields: []\n"
+    )
     mock_llm_create.reset(
         responses=[
             build_simple_response(
                 json.dumps({"status": "blocked", "blocker_code": "derive_expression_mismatch", "output": diagnostic})
             ),
-            build_simple_response(json.dumps({"status": "generated", "output": "Repaired average_order_value"})),
+            MockLLMResponse(
+                content=json.dumps({"status": "generated", "output": "Repaired average_order_value"}),
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
+                    MockToolCall(
+                        "edit_file",
+                        {"path": str(target), "old_string": "Before repair", "new_string": "After repair"},
+                    ),
+                ],
+            ),
         ]
     )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    node.tools = [tool for tool in node.tools if tool.name != "submit_semantic_delivery"]
     node.input = SemanticNodeInput(user_message="Update the average order value metric")
     node._finalize_selected_osi_artifact = MagicMock(return_value="subject/semantic_models/warehouse/orders.yml")
 
@@ -775,6 +814,7 @@ async def test_exhausted_blocker_retry_preserves_authoring_diagnostic(
         ]
     )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    node.tools = [tool for tool in node.tools if tool.name != "submit_semantic_delivery"]
     node.input = SemanticNodeInput(user_message="Update the average order value metric")
     node._finalize_selected_osi_artifact = MagicMock()
 
@@ -790,7 +830,6 @@ async def test_exhausted_blocker_retry_preserves_authoring_diagnostic(
 @pytest.mark.parametrize(
     ("payload", "expected_status", "expected_success"),
     [
-        ({"status": "generated", "output": "Updated orders"}, "generated", True),
         (
             {"status": "skipped", "skip_reason": "no_semantic_change", "output": "No change required"},
             "skipped",
@@ -826,7 +865,11 @@ async def test_supported_outcome_does_not_retry(
 ):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
-    mock_llm_create.reset(responses=[build_simple_response(json.dumps(payload))])
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(content="Trailing prose", tool_calls=[MockToolCall("submit_semantic_delivery", payload)])
+        ]
+    )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
     node.input = SemanticNodeInput(user_message="Update the orders dataset")
     node._finalize_selected_osi_artifact = MagicMock(return_value="subject/semantic_models/warehouse/orders.yml")
@@ -837,10 +880,27 @@ async def test_supported_outcome_does_not_retry(
     assert actions[-1].output["status"] == expected_status
     assert actions[-1].output["success"] is expected_success
     assert actions[-1].output["blocker_code"] == payload.get("blocker_code")
-    if expected_status == "generated":
-        node._finalize_selected_osi_artifact.assert_called_once_with()
-    else:
-        node._finalize_selected_osi_artifact.assert_not_called()
+    node._finalize_selected_osi_artifact.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", ["semantic_tools.*", "*"])
+async def test_builtin_delivery_stays_local_when_other_tools_are_proxied(real_agent_config, pattern):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.tools.proxy.proxy_tool import apply_proxy_tools
+    from datus.tools.proxy.tool_result_channel import ToolResultChannel
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    try:
+        apply_proxy_tools(node, [pattern], channel=ToolResultChannel())
+        assert "list_existing_osi_semantic_models" in node.proxied_tool_names
+        assert "submit_semantic_delivery" not in node.proxied_tool_names
+        submit = next(tool for tool in node.tools if tool.name == "submit_semantic_delivery")
+        payload = {"status": "skipped", "skip_reason": "no_semantic_change", "output": "Already current."}
+        assert (await submit.on_invoke_tool(None, json.dumps(payload)))["success"] == 1
+        assert node.authoring_session.delivery_submission["output"] == payload["output"]
+    finally:
+        await node.aclose()
 
 
 @pytest.mark.asyncio
@@ -849,8 +909,11 @@ async def test_unsupported_outcome_still_fails_after_one_retry(real_agent_config
 
     mock_llm_create.reset(
         responses=[
-            build_simple_response("The semantic model is complete."),
-            build_simple_response("The semantic model remains complete."),
+            MockLLMResponse(
+                content="The semantic model is complete.",
+                tool_calls=[MockToolCall("submit_semantic_delivery", {"status": "generated", "output": " "})],
+            ),
+            build_simple_response('{"status":"generated","output":"The model is complete."}'),
         ]
     )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
@@ -859,8 +922,9 @@ async def test_unsupported_outcome_still_fails_after_one_retry(real_agent_config
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
 
     assert _stream_call_count(mock_llm_create) == 2
+    assert mock_llm_create.tool_results[0]["output"]["success"] == 0
     assert actions[-1].output["success"] is False
-    assert "must return a supported status" in actions[-1].output["error"]
+    assert "No valid semantic delivery" in actions[-1].output["error"]
 
 
 @pytest.mark.asyncio
@@ -868,8 +932,9 @@ async def test_unified_result_can_skip_when_no_semantic_change_is_needed(real_ag
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     payload = {"status": "skipped", "skip_reason": "no_semantic_change", "output": "No semantic change is required."}
-    mock_llm_create.reset(responses=[build_simple_response(json.dumps(payload))])
+    mock_llm_create.reset(responses=[build_simple_response(f"```json\n{json.dumps(payload)}\n```")])
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+    node.tools = [tool for tool in node.tools if tool.name != "submit_semantic_delivery"]
     node.input = SemanticNodeInput(user_message="Explain the existing metric")
     with patch.object(semantic_authoring, "inspect_osi_semantic_model_inventory") as inventory:
         async for _ in node.execute_stream(ActionHistoryManager()):
@@ -1059,6 +1124,7 @@ def test_finalizer_fills_legacy_uids_and_reconciles_existing_kb_identities(
     )
     rows[0]["uid"] = "previous-kb-identity"
     node.generation_tools.metric_rag.upsert_batch(rows)
+    node.osi_target_state.record_metric_touch(target, None, ["retained"])
     node.generation_evidence.record_semantic_artifact_validation("uid_model", target, validation_scope="all")
 
     def validate_current(**kwargs):
@@ -1073,7 +1139,8 @@ def test_finalizer_fills_legacy_uids_and_reconciles_existing_kb_identities(
     ctx = StreamRunContext(
         user_input=SemanticNodeInput(user_message="Update the model"), action_history_manager=ActionHistoryManager()
     )
-    ctx.response_content = {"status": "generated", "output": "Ready"}
+    submitted = node.authoring_session.submit_semantic_delivery("generated", "Ready")
+    assert submitted.success == 1, submitted.error
     result = node._build_success_result(ctx)
     assert result.success is True
     assert result.status == "generated"
@@ -1082,14 +1149,15 @@ def test_finalizer_fills_legacy_uids_and_reconciles_existing_kb_identities(
     assert identities["retained"] == retained_uid
     assert len(identities["legacy"]) == 24
     assert (target.read_bytes() == original_content) is legacy_has_uid
-    assert node.osi_target_state.touched_metric_names == ["legacy", "retained"]
+    assert set(node.osi_target_state.touched_metric_names) == {"legacy", "retained"}
     kb_rows = node.generation_tools.metric_rag.list_artifact_rows(str(target))
     assert {row["name"]: row["uid"] for row in kb_rows} == identities
     node.semantic_tools.validate_semantic.assert_called_once()
     assert node.generation_evidence.compiled_validation_passed(str(target), list(identities))
     assert node.osi_target_state.artifact_snapshot_path == ""
     content = target.read_bytes()
-    assert node._build_success_result(ctx).success is True
+    assert node.authoring_session.delivery_state()["delivery_stale"] is not legacy_has_uid
+    assert node._finalize_selected_osi_artifact() == str(target)
     assert target.read_bytes() == content
     node.semantic_tools.validate_semantic.assert_called_once()
 
@@ -1154,28 +1222,36 @@ def test_finalizer_enforces_kb_name_uniqueness_before_uid_or_kb_writes(real_agen
 
 
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "recovery"),
     [
-        '{"status":"generated","output":"example"}',
-        '```json\n{"status":"generated","output":"example"}\n```',
-        'Here is an example: {"status":"generated","output":"example"}',
-        '{"status":"generated","output":"example","other":true}',
+        ('{"status":"generated","output":"example"}', None),
+        ('```json\n{"status":"generated","output":"example"}\n```', None),
+        ('Here is an example: {"status":"generated","output":"example"}', None),
+        ('{"status":"generated","output":"example","other":true}', None),
+        ("", "The removal avoided a duplicate metric."),
+        ("   ", "The removal avoided a duplicate metric."),
     ],
 )
 @pytest.mark.asyncio
-async def test_interactive_followup_preserves_reply_without_delivery(real_agent_config, mock_llm_create, reply):
+async def test_interactive_followup_preserves_reply_without_delivery(
+    real_agent_config, mock_llm_create, reply, recovery
+):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     node = SemanticModelingAgenticNode(real_agent_config)
     node.input = SemanticNodeInput(user_message="Why were the original repair metrics removed?")
-    mock_llm_create.reset(responses=[build_simple_response(reply)])
+    responses = [build_simple_response(reply)]
+    if recovery is not None:
+        responses.append(build_simple_response(recovery))
+    mock_llm_create.reset(responses=responses)
     node._finalize_selected_osi_artifact = MagicMock()
 
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
 
-    assert _stream_call_count(mock_llm_create) == 1
+    assert "submit_semantic_delivery" in mock_llm_create.call_history[0]["tools"]
+    assert _stream_call_count(mock_llm_create) == (2 if recovery is not None else 1)
     assert not any(action.role == "tool" for action in actions)
-    assert actions[-1].output["response"] == reply
+    assert actions[-1].output["response"] == (recovery or reply)
     assert actions[-1].output["success"] is True
     assert actions[-1].output["status"] is None
     assert actions[-1].output["semantic_models"] == []
@@ -1238,6 +1314,7 @@ async def test_conditional_edit_delivers_or_rolls_back(
         replies.append(build_simple_response(recovery))
     mock_llm_create.reset(responses=replies)
     node = SemanticModelingAgenticNode(real_agent_config)
+    node.tools = [tool for tool in node.tools if tool.name != "submit_semantic_delivery"]
     node.input = SemanticNodeInput(user_message="Use closed orders for the denominator if needed.")
     node._finalize_selected_osi_artifact = MagicMock(return_value=str(model))
     stream = node.execute_stream()
@@ -1391,6 +1468,7 @@ async def test_multipart_terminal_reply_preserves_provider_text(
 
     monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
     node = SemanticModelingAgenticNode(real_agent_config)
+    node.tools = [tool for tool in node.tools if tool.name != "submit_semantic_delivery"]
     node.input = SemanticNodeInput(user_message="Show me an example of the delivery format.")
     actions = [action async for action in node.execute_stream()]
     result = actions[-1].output

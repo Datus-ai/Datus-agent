@@ -168,6 +168,8 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
     ),
     "semantic_modeling": (
         "Create or update Dosi semantic datasets, metrics, or both in one coherent run. "
+        "Delegate one independent semantic model per task call. Preserve the requested dataset and metric scope "
+        "for that model in each call. "
         "Use for explicitly requested definition changes or an authoring phase authorized by the enclosing workflow; "
         "ordinary data questions do not require creating new definitions. "
         "Prefer this owner when a request may need metric prerequisites or spans both artifact kinds. "

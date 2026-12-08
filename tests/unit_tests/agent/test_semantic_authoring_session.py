@@ -5,7 +5,9 @@
 """Run a dependency-free plugin against the actual host, Dosi, SQLite and KB."""
 
 import csv
+import hashlib
 import io
+import json
 from json import JSONDecodeError
 from pathlib import Path
 from unittest.mock import Mock
@@ -19,6 +21,7 @@ from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgen
 from datus.agent.semantic_authoring_session import SemanticAuthoringSession
 from datus.storage.metric.store import MetricRAG
 from datus.tools.permission.profiles import get_profile
+from datus.tools.registry.capabilities import TOOL_CAPABILITIES
 from datus.tools.semantic_tools.metric_identity import metric_uid
 from datus.utils.exceptions import DatusException
 from datus.utils.query_result_text import parse_query_result_text
@@ -51,6 +54,7 @@ class Runtime:
         return {"context": {"selected": path}}
 
     async def finalize(self, result, context):
+        delivery = (await self.host.semantic_authoring.state())["delivery"]
         if self.config.get("premature_complete"):
             await self.host.semantic_authoring.complete()
         await self.host.semantic_authoring.prepare()
@@ -62,7 +66,8 @@ class Runtime:
             }]})
         if not self.config.get("omit_complete"):
             snapshot = await self.host.semantic_authoring.complete()
-        return {"semantic_models": [snapshot["semantic_model_file"]], "status": "generated", "snapshot": snapshot}
+        return {"semantic_models": [snapshot["semantic_model_file"]], "status": "generated", "snapshot": snapshot,
+                "observed_delivery": delivery}
 
 
 def create_runtime(config, host):
@@ -70,7 +75,7 @@ def create_runtime(config, host):
 """
 
 
-def _plugin_node(config, plugin_env, *, files=None, profile="dangerous", **runtime_config):
+def _plugin_node(config, plugin_env, *, files=None, profile="dangerous", formal_delivery=False, **runtime_config):
     plugin_env(
         "semantic-private",
         """manifest_version: 1
@@ -102,6 +107,8 @@ agents:
             else [f"subject/semantic_models/{config.current_datasource}/**"],
         },
     }
+    if formal_delivery:
+        config.agentic_nodes["semantic_modeling"]["tools"].append("semantic_tools.submit_semantic_delivery")
     return create_interactive_node("semantic_modeling", config, execution_mode="workflow")
 
 
@@ -111,16 +118,31 @@ async def _run(node):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("formal_delivery", [False, True], ids=["legacy", "confirmed-delivery"])
 async def test_private_runtime_authors_and_queries_using_only_injected_host(
-    real_agent_config, mock_llm_create, plugin_env
+    real_agent_config, mock_llm_create, plugin_env, formal_delivery
 ):
     description = "School metadata " * 1000
-    node = _plugin_node(real_agent_config, plugin_env, description=description)
-    mock_llm_create.reset(responses=[MockLLMResponse(content="Authored school count")])
+    node = _plugin_node(real_agent_config, plugin_env, formal_delivery=formal_delivery, description=description)
+    delivery = {
+        "status": "generated",
+        "output": "Authored school count",
+        "knowledge_sources": ["schools"],
+        "decisions": ["Count rows"],
+    }
+    responses = [MockLLMResponse(content="Authored school count")]
+    if formal_delivery:
+        responses.append(MockLLMResponse(content="", tool_calls=[MockToolCall("submit_semantic_delivery", delivery)]))
+    mock_llm_create.reset(responses=responses)
     try:
         actions = await _run(node)
         assert node.result.success is True, node.result.error
         result = actions[-1].output
+        assert len(mock_llm_create.call_history) == (2 if formal_delivery else 1)
+        assert result["observed_delivery"] == (
+            {**delivery, "blocker_code": None, "skip_reason": None} if formal_delivery else None
+        )
+        assert ("Confirm the outcome of this turn" in mock_llm_create.call_history[-1]["prompt"]) is formal_delivery
         path = Path(real_agent_config.project_root) / result["semantic_models"][0]
         document = yaml.safe_load(path.read_text())
         assert result["snapshot"]["document"] == document
@@ -364,8 +386,18 @@ def test_finalization_explains_the_stage_of_an_invalid_json_error(monkeypatch, t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent", ["builtin", "configurable", "plugin"])
-@pytest.mark.parametrize("generated", [True, False], ids=["generated", "plain"])
+@pytest.mark.parametrize(
+    ("agent", "generated"),
+    [
+        ("builtin", True),
+        ("builtin", False),
+        ("configurable-formal", True),
+        ("configurable", True),
+        ("configurable", False),
+        ("plugin", True),
+        ("plugin", False),
+    ],
+)
 async def test_deleting_an_absent_metric_reconciles_only_on_delivery(
     real_agent_config, mock_llm_create, plugin_env, agent, generated
 ):
@@ -399,6 +431,7 @@ metrics: []
     )
     assert [r["name"] for r in metric_store.list_artifact_rows(str(model))] == ["missing_metric"]
     relative = model.relative_to(real_agent_config.project_root).as_posix()
+    formal = agent in {"builtin", "configurable-formal"}
     if agent == "builtin":
         node = SemanticModelingAgenticNode(real_agent_config)
     else:
@@ -407,6 +440,8 @@ metrics: []
             "tools": ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "delete_osi_metrics"],
             "scoped_context": {"datasource": real_agent_config.current_datasource, "project_files": [relative]},
         }
+        if formal:
+            spec["tools"].append("submit_semantic_delivery")
         if agent == "plugin":
             plugin_env(
                 "cleaner",
@@ -452,22 +487,131 @@ def create_runtime(config, host):
         MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}),
         MockToolCall("delete_osi_metrics", {"path": relative, "metric_names": ["missing_metric"]}),
     ]
-    mock_llm_create.reset(responses=[MockLLMResponse(content=reply, tool_calls=calls)])
+    if formal and generated:
+        calls.insert(2, MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Before cleanup"}))
+    responses = [MockLLMResponse(content=reply, tool_calls=calls)]
+    if formal:
+        confirmation = (
+            [MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Removed the stale metric."})]
+            if generated
+            else []
+        )
+        responses.append(MockLLMResponse(content=reply, tool_calls=confirmation))
+    mock_llm_create.reset(responses=responses)
     node.input = create_node_input("Check the missing metric.", node)
     try:
         actions = [action async for action in node.execute_stream()]
         result = actions[-1].output
         assert result["success"] is True, result
-        assert mock_llm_create.tool_results[-1]["output"]["result"]["already_absent"] == ["missing_metric"]
+        assert len(mock_llm_create.call_history) == (2 if formal else 1)
+        assert ("Confirm the outcome of this turn" in mock_llm_create.call_history[-1]["prompt"]) is formal
+        submissions = [
+            entry["output"] for entry in mock_llm_create.tool_results if entry["tool"] == "submit_semantic_delivery"
+        ]
+        assert [submission["success"] for submission in submissions] == ([1, 1] if formal and generated else [])
+        deletion = next(entry for entry in mock_llm_create.tool_results if entry["tool"] == "delete_osi_metrics")
+        assert deletion["output"]["result"]["already_absent"] == ["missing_metric"]
         assert model.read_bytes() == original
         assert [r["name"] for r in metric_store.list_artifact_rows(str(model))] == (
             [] if generated else ["missing_metric"]
         )
         assert result.get("draft_state") == (
-            {"selected": True, "changed": True, "net_changed": False, "pending_kb_reconcile": True}
+            {
+                "selected": True,
+                "changed": True,
+                "net_changed": False,
+                "pending_kb_reconcile": True,
+                "delivery": None,
+                "delivery_stale": False,
+            }
             if agent == "plugin"
             else None
         )
-        assert result["response"] == ("Removed the stale metric." if generated and agent == "builtin" else reply)
+        assert result["response"] == ("Removed the stale metric." if generated and formal else reply)
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        ({"status": "generated", "output": "  "}, "non-empty output"),
+        ({"status": "blocked", "output": "Missing target"}, "blocker_code"),
+        ({"status": "skipped", "output": "Nothing changed"}, "skip_reason"),
+        ({"status": "generated", "output": "Ready", "skip_reason": "no_semantic_change"}, "skip_reason"),
+        (
+            {"status": "skipped", "output": "Nothing changed", "blocker_code": "semantic_model_required"},
+            "blocker_code",
+        ),
+        (
+            {
+                "status": "blocked",
+                "output": "Missing target",
+                "blocker_code": "semantic_model_required",
+                "skip_reason": "no_semantic_change",
+            },
+            "skip_reason",
+        ),
+    ],
+)
+async def test_delivery_tool_validates_outcome_before_recording(real_agent_config, arguments, error):
+    session = SemanticAuthoringSession(real_agent_config)
+    tool = next(tool for tool in session.available_tools() if tool.name == "submit_semantic_delivery")
+    assert tool.params_json_schema["properties"]["output"]["minLength"] == 1
+    assert tool.params_json_schema["properties"]["status"]["enum"] == ["generated", "skipped", "blocked"]
+    capability = TOOL_CAPABILITIES["semantic_tools.submit_semantic_delivery"]
+    assert (capability.access, capability.direct_call) == ("write", False)
+
+    result = await tool.on_invoke_tool(None, json.dumps(arguments))
+    assert result["success"] == 0
+    assert error in result["error"]
+    assert session.delivery_state() == {"delivery": None, "delivery_stale": False}
+
+
+@pytest.mark.parametrize("changed_side", ["semantic", "plugin_revision", "plugin_change_flag"])
+def test_delivery_tracks_both_draft_revisions(real_agent_config, tmp_path, changed_side):
+    plugin = {"draft_id": "ontology-v1", "has_changes": False}
+    session = SemanticAuthoringSession(real_agent_config, plugin_draft_state=lambda: plugin)
+    path = tmp_path / "schools.yml"
+    baseline = b"name: schools\n"
+    path.write_bytes(baseline)
+    session.osi_target_state.select(
+        {
+            "absolute_path": str(path),
+            "semantic_model_file": path.name,
+            "semantic_model_name": "schools",
+            "artifact_sha256": hashlib.sha256(baseline).hexdigest(),
+        },
+        mode="bound",
+    )
+    result = session.submit_semantic_delivery("generated", "Ready", knowledge_sources=["schema"])
+    assert result.success == 1, result.error
+    delivery = session.delivery_state()
+    assert delivery["delivery"]["knowledge_sources"] == ["schema"]
+    assert delivery["delivery_stale"] is False
+    delivery["delivery"]["knowledge_sources"].append("caller mutation")
+    assert session.delivery_submission["knowledge_sources"] == ["schema"]
+
+    if changed_side == "semantic":
+        session.osi_target_state.record_artifact_snapshot(path, baseline)
+        path.write_bytes(b"name: schools\ndescription: Edited\n")
+        session.osi_target_state.record_selected_write()
+    elif changed_side == "plugin_revision":
+        plugin.update(draft_id="ontology-v2", has_changes=True)
+    else:
+        plugin.update(has_changes=True)
+
+    assert session.delivery_state() == {"delivery": None, "delivery_stale": True}
+    for status, arguments in [
+        ("skipped", {"skip_reason": "no_semantic_change"}),
+        ("blocked", {"blocker_code": "semantic_model_required"}),
+    ]:
+        rejected = session.submit_semantic_delivery(status, "Draft pending", **arguments)
+        assert rejected.success == 0
+        assert "current draft has changes" in rejected.error
+
+    assert session.submit_semantic_delivery("generated", "Updated draft").success == 1
+    assert session.delivery_submission["output"] == "Updated draft"
+    session.begin_turn()
+    assert session.delivery_state() == {"delivery": None, "delivery_stale": False}

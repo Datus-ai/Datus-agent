@@ -19,7 +19,13 @@ class SemanticAuthoringHost:
         self._invoke = invoke
 
     async def state(self) -> dict[str, Any]:
-        """Report selection and mutation state even before a target is bound."""
+        """Report selection, mutation state and the current formal delivery, if any.
+
+        Read delivery before preparing or publishing, since those operations can
+        change the draft revision. An optional synchronous runtime draft_state()
+        returns a draft_id (str or None) and has_changes (bool) without mutating
+        either draft. The ID must identify the current plugin draft revision.
+        """
         return await self._invoke("state")
 
     async def snapshot(self) -> dict[str, Any]:
