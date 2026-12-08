@@ -29,6 +29,7 @@ from datus.api.auth.access import configured_token
 from datus.api.service import create_app
 from datus.configuration.logging_config import resolve_logging_arguments
 from datus.utils.loggings import configure_entrypoint_logging, get_logger
+from datus.utils.web_urls import local_web_url
 
 logger = get_logger(__name__)
 
@@ -206,10 +207,7 @@ def run_web_interface(args: argparse.Namespace) -> None:
 
     host = getattr(args, "host", "localhost")
     port = getattr(args, "port", 8501)
-    browser_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    if ":" in browser_host:
-        browser_host = f"[{browser_host}]"
-    url = f"http://{browser_host}:{port}"
+    url = local_web_url(host, port)
 
     if getattr(args, "subagent", ""):
         url += f"/?subagent={args.subagent}"
