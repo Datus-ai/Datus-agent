@@ -137,7 +137,8 @@ class MemoryFuncTool(BaseTool):
 
         Use this to update or prune existing memory. ``old_string`` must match
         exactly once in the current file; pass an empty ``new_string`` to delete
-        the matched text.
+        the matched text. When deleting complete lines, the final line can be
+        copied with its displayed newline even if the file ends without one.
 
         Args:
             old_string: Exact existing text to find. Must match exactly once.
@@ -158,7 +159,19 @@ class MemoryFuncTool(BaseTool):
                 existing = read_memory_raw(self._root_path, self._memory_node, strict=True)
                 if not existing.strip():
                     return FuncToolResult(success=0, error="Memory is empty; nothing to edit.")
-                new_content, error = apply_single_replacement(existing, old_string, new_string)
+                match_content = existing
+                if not new_string and old_string.endswith("\n") and not existing.endswith("\n"):
+                    # The prompt displays the final line with a newline; add_memory stores it without one.
+                    entry = old_string[:-1]
+                    if existing == entry or existing.endswith("\n" + entry):
+                        # The displayed EOF adds one match. Any on-disk match, even an
+                        # overlapping multiline one, makes the requested deletion ambiguous.
+                        if old_string in existing:
+                            return FuncToolResult(
+                                success=0, error="old_string must match exactly once. Provide more surrounding context."
+                            )
+                        match_content += "\n"
+                new_content, error = apply_single_replacement(match_content, old_string, new_string)
                 if error is not None:
                     return FuncToolResult(success=0, error=error)
                 current = len(existing.encode("utf-8"))

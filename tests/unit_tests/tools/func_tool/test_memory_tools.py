@@ -149,6 +149,32 @@ class TestEditMemory:
         assert r.success == 1
         assert read_memory_raw(str(tmp_path), "chat") == "keep this"
 
+    def test_forget_final_entry_copied_with_display_newline(self, tool, tmp_path):
+        tool.add_memory("Fiscal calendar code: orchid")
+        result = tool.edit_memory("Fiscal calendar code: orchid\n", "")
+        assert result.success == 1 and result.result["used_bytes"] == 0
+        assert read_memory_raw(str(tmp_path), "chat") == ""
+
+    def test_forget_duplicate_last_line_remains_ambiguous(self, tool, tmp_path):
+        tool.add_memory("same fact")
+        tool.add_memory("same fact")
+        result = tool.edit_memory("same fact\n", "")
+        assert result.success == 0 and "exactly once" in result.error
+        assert read_memory_raw(str(tmp_path), "chat") == "same fact\nsame fact"
+
+    def test_forget_overlapping_displayed_multiline_matches_remains_ambiguous(self, tool, tmp_path):
+        content = "fact\nfact\nfact"
+        tool.add_memory(content)
+        result = tool.edit_memory("fact\nfact\n", "")
+        assert result.success == 0 and "exactly once" in result.error
+        assert read_memory_raw(str(tmp_path), "chat") == content
+
+    def test_forget_unique_final_block_preserves_prefix(self, tool, tmp_path):
+        tool.add_memory("keep this fact\nfirst\nlast")
+        result = tool.edit_memory("first\nlast\n", "")
+        assert result.success == 1
+        assert read_memory_raw(str(tmp_path), "chat") == "keep this fact\n"
+
     def test_empty_old_string_rejected(self, tool):
         tool.add_memory("anything")
         r = tool.edit_memory("", "x")
