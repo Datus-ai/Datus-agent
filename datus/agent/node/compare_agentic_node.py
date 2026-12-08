@@ -1,19 +1,20 @@
 """CompareAgenticNode shim for backwards compatibility."""
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional
 
 import json_repair
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.agent_config import AgentConfig
-from datus.prompts.prompt_manager import get_prompt_manager
+from datus.prompts.prompt_manager import PromptManager, get_prompt_manager
 from datus.schemas.compare_node_models import CompareInput, CompareResult
 from datus.tools.func_tool import DBFuncTool
 from datus.utils.json_utils import strip_json_str
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+COMPARE_SYSTEM_TEMPLATE = "compare_sql_system_mcp"
 
 
 class CompareAgenticNode(AgenticNode):
@@ -25,6 +26,14 @@ class CompareAgenticNode(AgenticNode):
     workflow. It prepares comparison prompts, manages tool execution, and
     produces structured comparison results.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
+    DB_READ_ONLY: ClassVar[bool] = True
 
     result_class = CompareResult
 
@@ -102,6 +111,7 @@ class CompareAgenticNode(AgenticNode):
                 filesystem_root=self._resolve_workspace_root(),
                 agent_config=self.agent_config,
                 sub_agent_name=self.get_node_name(),
+                read_only=type(self).DB_READ_ONLY,
             )
 
             self.tools = self.db_func_tool.available_tools()
@@ -116,23 +126,31 @@ class CompareAgenticNode(AgenticNode):
 
     @staticmethod
     def _prepare_prompt_components(
-        input_data: CompareInput, agent_config: Optional[Any] = None
+        input_data: CompareInput, agent_config: Optional[Any] = None, *, can_execute_sql: bool = False
     ) -> tuple[str, str, List[Dict[str, str]]]:
         """
         Render the system instruction, user prompt, and message list for comparison.
         """
-        prompt_version = input_data.prompt_version
-
         pm = get_prompt_manager(agent_config=agent_config)
-        system_instruction = pm.get_raw_template("compare_sql_system_mcp", version=prompt_version)
+        system_instruction = pm.render_template(
+            COMPARE_SYSTEM_TEMPLATE, version=input_data.prompt_version, can_execute_sql=can_execute_sql
+        )
+        user_prompt = CompareAgenticNode._render_compare_user_prompt(pm, input_data)
+        messages = [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": user_prompt},
+        ]
+        return system_instruction, user_prompt, messages
 
+    @staticmethod
+    def _render_compare_user_prompt(pm: PromptManager, input_data: CompareInput) -> str:
         sql_context = input_data.sql_context
         sql_query = getattr(sql_context, "sql_query", "")
         sql_explanation = getattr(sql_context, "explanation", "")
         sql_result = getattr(sql_context, "sql_return", "")
         sql_error = getattr(sql_context, "sql_error", "")
 
-        user_prompt = pm.render_template(
+        return pm.render_template(
             "compare_sql_user",
             database_type=input_data.sql_task.database_type,
             database_name=input_data.sql_task.database_name,
@@ -143,15 +161,8 @@ class CompareAgenticNode(AgenticNode):
             sql_result=sql_result,
             sql_error=sql_error,
             expectation=input_data.expectation,
-            version=prompt_version,
+            version=input_data.prompt_version,
         )
-
-        messages = [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_prompt},
-        ]
-
-        return system_instruction, user_prompt, messages
 
     @staticmethod
     def _parse_comparison_output(raw_output: Any) -> Dict[str, str]:
@@ -184,28 +195,9 @@ class CompareAgenticNode(AgenticNode):
 
     # ── template hooks ──────────────────────────────────────────────────
 
-    async def _before_stream(self, ctx: StreamRunContext) -> None:
-        """Pre-render Compare's hand-written system + user prompts.
-
-        ``_prepare_prompt_components`` returns both prompts together (they share
-        Jinja context), so we cache the system instruction on ``self`` for the
-        ``_get_system_prompt`` override and stash the rendered user prompt in
-        ``ctx.extras`` for ``_build_template_context`` to surface as
-        ``user_message_override``.
-        """
-        system_instruction, raw_user_prompt, _ = self._prepare_prompt_components(
-            ctx.user_input, agent_config=self.agent_config
-        )
-        self._cached_system_instruction = system_instruction
-        ctx.extras["compare_user_prompt"] = raw_user_prompt
-
     def _build_template_context(self, ctx: StreamRunContext) -> Optional[dict]:
-        """Forward the rendered user prompt as ``user_message_override``.
-
-        Returns ``None`` because Compare uses a pre-rendered system instruction,
-        not template-driven rendering.
-        """
-        ctx.user_message_override = ctx.extras.pop("compare_user_prompt", "")
+        pm = get_prompt_manager(agent_config=self.agent_config)
+        ctx.user_message_override = self._render_compare_user_prompt(pm, ctx.user_input)
         return None
 
     def _get_system_prompt(
@@ -213,9 +205,21 @@ class CompareAgenticNode(AgenticNode):
         prompt_version: Optional[str] = None,
         template_context: Optional[dict] = None,
     ) -> str:
-        # Compare bypasses the standard ``{node_name}_system`` resolution and
-        # uses ``compare_sql_system_mcp`` rendered in ``_before_stream``.
-        return getattr(self, "_cached_system_instruction", "")
+        return get_prompt_manager(agent_config=self.agent_config).render_template(
+            COMPARE_SYSTEM_TEMPLATE,
+            version=prompt_version,
+            can_execute_sql="execute_sql" in self._visible_tool_names(),
+        )
+
+    def _system_prompt_template_name(self) -> str:
+        return COMPARE_SYSTEM_TEMPLATE
+
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        # Older snapshots may pair pre-filter instructions with post-filter metadata.
+        meta["compare_prompt_revision"] = "2"
+        meta["compare_can_execute_sql"] = str("execute_sql" in self._visible_tool_names())
+        return meta
 
     def _build_success_result(self, ctx: StreamRunContext) -> CompareResult:
         response_content = ctx.response_content

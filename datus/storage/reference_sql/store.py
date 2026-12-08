@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 import yaml
-from datus_storage_base.conditions import Node, and_, in_
+from datus_storage_base.conditions import Node, and_, eq, in_
 
 from datus.configuration.agent_config import AgentConfig
 from datus.storage.base import EmbeddingModel
@@ -48,14 +48,25 @@ class ReferenceSqlStorage(BaseSubjectEmbeddingStore):
             **kwargs,
         )
 
+    def _exact_sql_ids(self, item: Node) -> List[str]:
+        where = and_(datasource_condition(self.datasource_id), item)
+        matches = self._search_all(where=where, select_fields=["id"], limit=2)
+        return matches.column("id").to_pylist()
+
+    def is_unique_scope_target(self, subject_path: List[str], name: str, item_id: str) -> bool:
+        parents = self.subject_tree.get_matched_children_id(subject_path, False)
+        if not parents:
+            return False
+        return self._exact_sql_ids(and_(in_("subject_node_id", parents), eq("name", name))) == [item_id]
+
     def resolve_exact_sql_scope(self, item: Node, token: str) -> Node:
         """Resolve a named SQL in this datasource and pin this read to its unique ID."""
         where = and_(datasource_condition(self.datasource_id), item)
-        matches = self._search_all(where=where, select_fields=["id"], limit=2)
-        if matches.num_rows > 1:
+        ids = self._exact_sql_ids(item)
+        if len(ids) > 1:
             raise ValueError(f"Ambiguous reference SQL scope {token!r}: multiple queries share this subject and name.")
         # A concurrent insert between resolution and the read must not expand the selection.
-        return and_(where, in_("id", matches.column("id").drop_null().to_pylist()))
+        return and_(where, in_("id", [sql_id for sql_id in ids if sql_id is not None]))
 
     def create_indices(self):
         """Create scalar and full-text search indices."""

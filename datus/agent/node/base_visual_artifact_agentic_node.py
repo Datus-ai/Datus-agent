@@ -74,6 +74,12 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
     differ between report and dashboard mode.
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
     # ── Artifact-specific class variables (subclass MUST override) ─────────
 
     #: ``"report"`` | ``"dashboard"`` — used for error messages and the
@@ -387,6 +393,8 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
         prompt_version: Optional[str] = None,
     ) -> str:
         context: Dict[str, Any] = {
+            "tool_names": sorted(self._visible_tool_names()),
+            "studio_pinned": bool(self.artifact_tools and self.artifact_tools.target.requested_slug),
             "has_semantic_tools": bool(self.semantic_tools),
             "has_db_tools": bool(self.db_func_tool),
             "has_context_search_tools": bool(self.context_search_tools),

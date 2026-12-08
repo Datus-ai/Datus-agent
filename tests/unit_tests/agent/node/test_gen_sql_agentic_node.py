@@ -1645,6 +1645,45 @@ class TestSetupInputGenSQL:
 
 
 class TestRebuildTools:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_subagent", [False, True], ids=["top-level", "delegated"])
+    async def test_database_switch_preserves_tool_selection(self, real_agent_config, mock_llm_create, is_subagent):
+        from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
+
+        real_agent_config.agentic_nodes["gen_sql"]["tools"] = (
+            "reference_template_tools.search_reference_template, db_tools.describe_table, "
+            "filesystem_tools.read_file, plan_tools.*"
+        )
+        node = GenSQLAgenticNode(
+            node_id="switch_database",
+            description="Inspect the database",
+            node_type=NodeType.TYPE_GEN_SQL,
+            input_data=GenSQLNodeInput(user_message="Describe schools", database=""),
+            agent_config=real_agent_config,
+            node_name="gen_sql",
+            is_subagent=is_subagent,
+        )
+        try:
+            before = {tool.name for tool in node.tools}
+            original_db = node.db_func_tool
+            node._update_database_connection("california_schools")
+            assert node.db_func_tool is not original_db
+            assert node.db_func_tool._default_database == "california_schools"
+            assert node.reference_template_tools.db_func_tool is node.db_func_tool
+            assert {tool.name for tool in node.tools} == before
+            assert {"describe_table", "read_file", "search_reference_template", "todo_write"} <= before
+            assert before.isdisjoint({"list_tables", "execute_sql", "write_file", "edit_file", "delete_file"})
+            assert ("confirm_plan" in before) is (not is_subagent)
+
+            # Keep SQL execution available so the script-writing section is
+            # gated specifically by the filesystem method grant.
+            node.node_config["tools"] += ", db_tools.execute_sql"
+            node.setup_tools()
+            assert {"execute_sql", "read_file"} <= {tool.name for tool in node.tools}
+            assert "`write_file`" not in node._get_system_prompt(prompt_version="1.2")
+        finally:
+            await node.aclose()
+
     # Plan-mode tools are re-registered on every ``_rebuild_tools`` call so
     # they survive a datasource switch (``_update_database_connection``).
     # Filter them out when comparing user-supplied tool counts.
@@ -1661,6 +1700,7 @@ class TestRebuildTools:
     def test_rebuild_tools_with_all_tools(self, real_agent_config, mock_llm_create):
         node = _make_node(real_agent_config, mock_llm_create)
 
+        node.node_config["tools"] = "db_tools.*, context_search_tools.*, date_parsing_tools.*"
         mock_db = MagicMock()
         mock_db.available_tools.return_value = [MagicMock(name="list_tables")]
         mock_ctx = MagicMock()
@@ -1778,36 +1818,42 @@ def _make_node_extra2(real_agent_config, mock_llm_create, node_name="gen_sql"):
 class TestSetupToolPatternGenSQL:
     def test_wildcard_db_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.db_func_tool = None
         with patch.object(node, "_setup_db_tools") as mock_setup:
             node._setup_tool_pattern("db_tools.*")
         mock_setup.assert_called_once()
 
     def test_wildcard_context_search_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.context_search_tools = None
         with patch.object(node, "_setup_context_search_tools") as mock_setup:
             node._setup_tool_pattern("context_search_tools.*")
         mock_setup.assert_called_once()
 
     def test_wildcard_semantic_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.semantic_tools = None
         with patch.object(node, "_setup_semantic_tools") as mock_setup:
             node._setup_tool_pattern("semantic_tools.*")
         mock_setup.assert_called_once()
 
     def test_wildcard_date_parsing_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.date_parsing_tools = None
         with patch.object(node, "_setup_date_parsing_tools") as mock_setup:
             node._setup_tool_pattern("date_parsing_tools.*")
         mock_setup.assert_called_once()
 
     def test_wildcard_filesystem_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.filesystem_func_tool = None
         with patch.object(node, "_setup_filesystem_tools") as mock_setup:
             node._setup_tool_pattern("filesystem_tools.*")
         mock_setup.assert_called_once()
 
     def test_wildcard_platform_doc_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node._platform_doc_tool = None
         with patch.object(node, "_setup_platform_doc_tools") as mock_setup:
             node._setup_tool_pattern("platform_doc_tools.*")
         mock_setup.assert_called_once()
@@ -1816,22 +1862,25 @@ class TestSetupToolPatternGenSQL:
         node = _make_node_extra2(real_agent_config, mock_llm_create)
         with patch("datus.agent.node.gen_sql_agentic_node.logger.warning") as mock_warning:
             node._setup_tool_pattern("unknown_tool_type.*")
-        mock_warning.assert_called_once_with("Unknown tool type: unknown_tool_type")
+        mock_warning.assert_called_once_with("Unknown tool pattern: %s", "unknown_tool_type.*")
 
     def test_exact_db_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.db_func_tool = None
         with patch.object(node, "_setup_db_tools") as mock_setup:
             node._setup_tool_pattern("db_tools")
         mock_setup.assert_called_once()
 
     def test_exact_context_search_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.context_search_tools = None
         with patch.object(node, "_setup_context_search_tools") as mock_setup:
             node._setup_tool_pattern("context_search_tools")
         mock_setup.assert_called_once()
 
     def test_exact_semantic_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.semantic_tools = None
         with patch.object(node, "_setup_semantic_tools") as mock_setup:
             node._setup_tool_pattern("semantic_tools")
         mock_setup.assert_called_once()
@@ -1843,18 +1892,21 @@ class TestSetupToolPatternGenSQL:
 
     def test_exact_date_parsing_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.date_parsing_tools = None
         with patch.object(node, "_setup_date_parsing_tools") as mock_setup:
             node._setup_tool_pattern("date_parsing_tools")
         mock_setup.assert_called_once()
 
     def test_exact_filesystem_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.filesystem_func_tool = None
         with patch.object(node, "_setup_filesystem_tools") as mock_setup:
             node._setup_tool_pattern("filesystem_tools")
         mock_setup.assert_called_once()
 
     def test_exact_platform_doc_tools(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node._platform_doc_tool = None
         with patch.object(node, "_setup_platform_doc_tools") as mock_setup:
             node._setup_tool_pattern("platform_doc_tools")
         mock_setup.assert_called_once()
@@ -1869,10 +1921,11 @@ class TestSetupToolPatternGenSQL:
         node = _make_node_extra2(real_agent_config, mock_llm_create)
         with patch("datus.agent.node.gen_sql_agentic_node.logger.warning") as mock_warning:
             node._setup_tool_pattern("some_random_pattern")
-        mock_warning.assert_called_once_with("Unknown tool pattern: some_random_pattern")
+        mock_warning.assert_called_once_with("Unknown tool pattern: %s", "some_random_pattern")
 
     def test_exception_in_setup_is_caught(self, real_agent_config, mock_llm_create):
         node = _make_node_extra2(real_agent_config, mock_llm_create)
+        node.db_func_tool = None
         with (
             patch.object(node, "_setup_db_tools", side_effect=RuntimeError("db error")),
             patch("datus.agent.node.gen_sql_agentic_node.logger.error") as mock_error,

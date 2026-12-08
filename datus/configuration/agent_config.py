@@ -278,6 +278,7 @@ class KbSearchConfig:
     """Knowledge-base retrieval mode shared by bootstrap and runtime search."""
 
     mode: str = "vector"
+    metric_exact_index: bool = False
 
     @classmethod
     def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "KbSearchConfig":
@@ -293,7 +294,7 @@ class KbSearchConfig:
                     "your_value": mode,
                 },
             )
-        return cls(mode=mode)
+        return cls(mode=mode, metric_exact_index=str(raw.get("metric_exact_index")).strip().lower() == "true")
 
 
 def _is_databricks_warehouse(dialect: str, options: Mapping[str, Any]) -> bool:
@@ -2272,7 +2273,9 @@ class AgentConfig:
         if kwargs.get("schema_linking_rate", ""):
             self.schema_linking_rate = kwargs["schema_linking_rate"]
         if kwargs.get("kb_search_mode", ""):
-            self.kb_search = KbSearchConfig.from_dict({"mode": kwargs["kb_search_mode"]})
+            self.kb_search = KbSearchConfig.from_dict(
+                {"mode": kwargs["kb_search_mode"], "metric_exact_index": self.kb_search.metric_exact_index}
+            )
             self.kb_search_mode = self.kb_search.mode
         if kwargs.get("plan", ""):
             self.workflow_plan = kwargs["plan"]

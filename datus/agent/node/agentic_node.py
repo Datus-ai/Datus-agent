@@ -21,7 +21,20 @@ from collections.abc import Sequence
 from contextlib import aclosing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Dict, List, Literal, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    ClassVar,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from agents import Tool
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -83,6 +96,14 @@ class AgenticNode(Node):
     Base agentic node that provides session-based, streaming interactions
     with tool integration and automatic context management.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = False
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
     DEFAULT_SUBAGENTS = "explore"
 
@@ -218,8 +239,8 @@ class AgenticNode(Node):
 
         self.tool_registry = ToolRegistry()
 
-        # Plugin-declared tool argument transformers are applied lazily on the
-        # first ``_compose_hooks`` call, after ``setup_tools`` and any
+        # Plugin-declared tool argument transformers are applied during
+        # turn preparation, after ``setup_tools`` and any
         # ``apply_proxy_tools`` rewrites — see ``_ensure_tool_transformers``.
         self._tool_transformers_applied = False
 
@@ -241,11 +262,10 @@ class AgenticNode(Node):
         # Setup skill func tools for non-chat nodes when explicitly configured
         self._setup_skill_func_tools()
 
-        # General-purpose BashTool — available to every agentic node. The
-        # actual injection into ``self.tools`` happens lazily via
-        # ``_ensure_bash_tool_in_tools`` because subclass ``setup_tools``
-        # tends to reset ``self.tools`` after base ``__init__``.
+        # Node policy controls construction; turn preparation can remount it
+        # after a subclass rebuilds the tool list.
         self._setup_bash_tool()
+        self._builtin_web_tools = {"web_search": False, "web_fetch": False}
 
         # Resolve model lazily so ``/model`` can flip the active target at
         # runtime without rebuilding every node. The node-specific override
@@ -709,7 +729,13 @@ class AgenticNode(Node):
 
         ``_plan_just_confirmed`` is intentionally NOT restored — it is a
         turn-local one-shot flag and should always start False on resume.
+
+        Construction restores the saved state for the resume UI before tools
+        are assembled. Turn sync checks that the current scope can still
+        confirm the plan before sending it to the model.
         """
+        if not type(self).ALLOW_PLAN_MODE or self._is_subagent:
+            return
         loaded = self._load_plan_mode_state()
         if loaded is None:
             return
@@ -804,39 +830,29 @@ class AgenticNode(Node):
         # Keep both instances on the node so ``_iter_tool_groups`` registers
         # their ``permission_category`` — locals would silently fall back to
         # the ``tools`` catch-all at hook time.
-        self.plan_tool = PlanTool(self._session, session_id=lambda: self.session_id)
-        self.confirm_plan_tool = ConfirmPlanTool(self)
+        if getattr(self, "plan_tool", None) is None:
+            self.plan_tool = PlanTool(self._session, session_id=lambda: self.session_id)
+        if getattr(self, "confirm_plan_tool", None) is None:
+            self.confirm_plan_tool = ConfirmPlanTool(self)
         tools: List[Tool] = list(self.plan_tool.available_tools())
         tools.extend(self.confirm_plan_tool.available_tools())
         return tools
 
     def _register_plan_mode_tools(self) -> None:
-        """Append plan-mode tools to ``self.tools`` at node setup time.
-
-        Subclasses call this at the end of any code path that (re)builds
-        ``self.tools`` from scratch — e.g. inside ``_rebuild_tools()`` /
-        ``setup_tools()`` and after datasource swaps. The call is a no-op
-        for sub-agents (``_is_subagent=True``).
-        """
-        if getattr(self, "_is_subagent", False):
+        """Mount missing plan tools for top-level nodes that support plan mode."""
+        if not type(self).ALLOW_PLAN_MODE or getattr(self, "_is_subagent", False):
             return
-        plan_tools = self._get_plan_mode_tools()
-        if not plan_tools:
+        self._mount_missing_tools(self._get_plan_mode_tools())
+
+    def _sync_plan_mode_state(self, user_input: Any, *, tools_prepared: bool = True) -> None:
+        """Apply the requested mode once the turn can confirm a plan."""
+        if not type(self).ALLOW_PLAN_MODE or getattr(self, "_is_subagent", False):
             return
-        if self.tools is None:
-            self.tools = []
-        self.tools.extend(plan_tools)
-
-    def _sync_plan_mode_state(self, user_input: Any) -> None:
-        """Reconcile ``self.plan_mode_active`` with the input's ``plan_mode`` flag.
-
-        - ``user_input.plan_mode == True`` → idempotently activate (reuse the
-          existing plan file across turns).
-        - Flag absent / False but currently active → deactivate (user toggled
-          plan mode off mid-session).
-        - Sub-agent invocations never carry the flag, so this is a no-op.
-        """
-        if getattr(user_input, "plan_mode", False):
+        plan_requested = getattr(user_input, "plan_mode", False)
+        if plan_requested and not tools_prepared:
+            # A staged node has yet to register and scope its plan tools.
+            return
+        if plan_requested and "confirm_plan" in self._visible_tool_names():
             self.activate_plan_mode()
         elif self.is_in_plan_mode():
             self.deactivate_plan_mode()
@@ -1207,11 +1223,18 @@ class AgenticNode(Node):
         if extra_enhanced_parts:
             enhanced_parts.extend(p for p in extra_enhanced_parts if p)
 
-        if self.is_in_plan_mode():
+        # The workflow requires confirm_plan. Invocation-local scopes such as
+        # /init may keep the todo tools while removing the confirmation tool.
+        if (
+            type(self).ALLOW_PLAN_MODE
+            and not getattr(self, "_is_subagent", False)
+            and self.is_in_plan_mode()
+            and "confirm_plan" in self._visible_tool_names()
+        ):
             plan_prompt = self.build_plan_mode_enhanced_prompt()
             if plan_prompt:
                 enhanced_parts.append(plan_prompt)
-        elif getattr(self, "_plan_just_confirmed", False) and self.plan_file_path:
+        elif type(self).ALLOW_PLAN_MODE and getattr(self, "_plan_just_confirmed", False) and self.plan_file_path:
             # One-shot reminder on the turn immediately following a successful
             # ``confirm_plan``. Tells the LLM the plan is approved and it
             # should execute the steps instead of asking for further input.
@@ -1404,7 +1427,7 @@ class AgenticNode(Node):
             "language": str(language or "").strip(),
             "database_skill": ",".join(self._get_database_skill_candidates()),
             "tool_context_sha256": hashlib.sha256(
-                json.dumps([filesystem_context, skill_announcement]).encode()
+                json.dumps([filesystem_context, skill_announcement, sorted(self._visible_tool_names())]).encode()
             ).hexdigest(),
         }
 
@@ -1471,11 +1494,6 @@ class AgenticNode(Node):
         if sm is not None:
             snapshot = sm.load_system_prompt_snapshot(session_id)
             if snapshot is not None and all(snapshot.get(k) == v for k, v in meta.items()):
-                # The replayed prompt advertises skill/bash/memory tools whose
-                # mounting is normally a side effect of the (skipped) build.
-                self._ensure_lazy_tools_mounted()
-                self._filter_permission_denied_tools()
-                self._apply_init_tool_scope()
                 return snapshot["prompt"]
 
         # Cache miss / stale meta: rebuild. Preserve the call shape — several
@@ -1487,7 +1505,6 @@ class AgenticNode(Node):
 
         if sm is not None:
             sm.save_system_prompt_snapshot(session_id, prompt, meta)
-        self._apply_init_tool_scope()
         return prompt
 
     def _get_system_prompt(
@@ -1585,7 +1602,7 @@ class AgenticNode(Node):
 
     def _finalize_system_prompt(self, base_prompt: str, memory_node_name_override: Optional[str] = None) -> str:
         """
-        Finalize system prompt by injecting skill context, memory context, and ensuring skill tools.
+        Finalize the system prompt by injecting skill and memory context.
 
         All subclasses should call this at the end of their _get_system_prompt() override
         to ensure skills and memory are properly injected regardless of how the template is rendered.
@@ -1614,10 +1631,6 @@ class AgenticNode(Node):
         if agents_md:
             base_prompt = base_prompt + "\n\n" + agents_md
 
-        # Mount the lazily injected skill/bash/memory tools.
-        self._ensure_lazy_tools_mounted()
-        self._filter_permission_denied_tools()
-
         # Inject required-skill specifications deterministically. These are
         # host-mandated (e.g. authoring format specs) and must not depend on
         # the LLM choosing to call ``load_skill``.
@@ -1641,20 +1654,55 @@ class AgenticNode(Node):
         return base_prompt
 
     def _ensure_lazy_tools_mounted(self) -> None:
-        """Mount the lazily injected skill/bash/memory tools into ``self.tools``.
-
-        Normally a side effect of :meth:`_finalize_system_prompt` during the
-        prompt build. A snapshot cache hit skips that build entirely, so the
-        hit path calls this directly — the replayed prompt advertises these
-        capabilities and a fresh node instance (API per-request, ``/resume``)
-        must actually have them mounted. All three are idempotent; subclass
-        gating overrides (e.g. artifact-ask nodes) are honored via virtual
-        dispatch.
-        """
+        """Idempotently mount cross-cutting tools allowed by the node's policy."""
         self._ensure_skill_tools_in_tools()
         self._ensure_bash_tool_in_tools()
         self._ensure_memory_tool_in_tools()
         self._ensure_web_tools_in_tools()
+        self._ensure_interaction_channel()
+        self._register_plan_mode_tools()
+
+    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
+        """Refresh subclass tools whose availability depends on the current turn."""
+
+    def _prepare_turn_tools(self, ctx: Optional[StreamRunContext] = None) -> None:
+        """Converge the model-visible tool list before rendering any prompts."""
+        self._refresh_turn_tools(ctx)
+        self._ensure_lazy_tools_mounted()
+        if getattr(self, "_init_context", None) is not None:
+            # The init context can add unwrapped tools to an already transformed
+            # list. Apply plugin policy to the originals before restoring the guard.
+            self.tools = [getattr(tool, "_init_original_tool", tool) for tool in self.tools or []]
+            self._tool_transformers_applied = False
+            if self.db_func_tool is not None and "get_table_ddl" not in self._visible_tool_names():
+                self._mount_missing_tools([self.db_func_tool.to_function_tool(self.db_func_tool.get_table_ddl)])
+        self._filter_permission_denied_tools()
+        self._ensure_tool_transformers()
+        self._apply_init_tool_scope()
+        if type(self).DB_READ_ONLY or type(self).FILESYSTEM_READ_ONLY:
+            self._filter_read_only_tools()
+
+    def _filter_read_only_tools(self) -> None:
+        """Enforce the node's write boundaries after all tool mounting."""
+        from agents import FunctionTool
+
+        from datus.tools.registry.contracts import tool_definition
+
+        kept = []
+        for tool in self.tools:
+            if isinstance(tool, FunctionTool):
+                definition = tool_definition(tool)
+                if definition.tool_id == "db_tools.export_query":
+                    if type(self).FILESYSTEM_READ_ONLY:
+                        continue
+                elif definition.category == "db_tools" and type(self).DB_READ_ONLY:
+                    if definition.access == "write" or definition.name == "load_file_as_table":
+                        continue
+                elif definition.category == "filesystem_tools" and type(self).FILESYSTEM_READ_ONLY:
+                    if definition.access == "write":
+                        continue
+            kept.append(tool)
+        self.tools[:] = kept
 
     def _runtime_context_current_date(self) -> str:
         """Current-date reference rendered into the shared runtime-context block.
@@ -1876,6 +1924,9 @@ class AgenticNode(Node):
             else:
                 # Main agent: own writable memory (built-in → shared 'chat').
                 node_name = resolve_memory_node(self.get_node_name())
+
+        if not read_only and not {"add_memory", "edit_memory"} <= self._visible_tool_names():
+            return base_prompt
 
         try:
             workspace_root = self._resolve_workspace_root()
@@ -2842,17 +2893,9 @@ class AgenticNode(Node):
         return store.recovery_references(items) if isinstance(store, ToolResultStore) else []
 
     def _apply_init_tool_scope(self) -> None:
-        """Reapply invocation-local restrictions after prompt/tool refreshes."""
+        """Apply invocation-local restrictions outside the plugin wrappers."""
         init_context = getattr(self, "_init_context", None)
         if init_context is not None:
-            if not getattr(self, "_tool_transformers_applied", False):
-                # A refresh may append tools to an already restricted list.
-                # Apply plugin wrappers before reapplying the init wrapper.
-                self.tools = [getattr(tool, "_init_original_tool", tool) for tool in self.tools or []]
-            names = {tool.name for tool in self.tools or []}
-            if self.db_func_tool is not None and "get_table_ddl" not in names:
-                self.tools.append(self.db_func_tool.to_function_tool(self.db_func_tool.get_table_ddl))
-            self._ensure_tool_transformers()
             self.tools = init_context.wrap_tools(self.tools)
             self.mcp_servers = {}
             self._builtin_web_tools = None
@@ -3024,7 +3067,7 @@ class AgenticNode(Node):
             logger.error(f"Failed to setup MCP server '{server_name}' from config: {e}")
             return None
 
-    def _setup_permission_manager(self) -> None:
+    def _setup_permission_manager(self, *, require_config: bool = False) -> None:
         """
         Initialize unified permission manager for tools, MCP, and skills.
 
@@ -3039,13 +3082,15 @@ class AgenticNode(Node):
         anything else — no broker prompts, no auto-approval, no drift when the
         user happens to be on ``normal`` or ``auto``.
         """
-        if not self.agent_config or not hasattr(self.agent_config, "permissions_config"):
+        if not self.agent_config:
             return
 
         try:
             from datus.tools.permission.permission_manager import PermissionManager
+            from datus.tools.permission.profiles import get_profile
 
             is_workflow = getattr(self, "execution_mode", None) == "workflow"
+            permissions_config = getattr(self.agent_config, "permissions_config", None)
             # Print mode opts out of the forced-``dangerous`` posture by
             # setting ``agent_config.workflow_permission_profile`` (the
             # configured or ``--permission-mode`` profile), so ``datus -p``
@@ -3055,19 +3100,17 @@ class AgenticNode(Node):
             # against mocked agent_configs in tests.
             workflow_profile = getattr(self.agent_config, "workflow_permission_profile", None)
             if is_workflow and isinstance(workflow_profile, str) and workflow_profile:
-                permissions_config = self.agent_config.permissions_config
                 active_profile = workflow_profile
             elif is_workflow:
-                from datus.tools.permission.profiles import get_profile
-
                 permissions_config = get_profile("dangerous")
                 active_profile = "dangerous"
             else:
-                permissions_config = self.agent_config.permissions_config
                 active_profile = getattr(self.agent_config, "active_profile_name", None) or "normal"
 
             if not permissions_config:
-                return
+                if not require_config:
+                    return
+                permissions_config = get_profile(active_profile)
 
             # Get node-specific permission overrides from node_config
             node_permissions = self.node_config.get("permissions", {})
@@ -3365,8 +3408,7 @@ class AgenticNode(Node):
             # retain it while the parent collector is listening.
             broker = self.interaction_broker
             self.ask_user_tool = AskUserTool(broker=broker)
-            if self.tools is not None:
-                self.tools.extend(self.ask_user_tool.available_tools())
+            self._mount_missing_tools(self.ask_user_tool.available_tools())
             logger.debug("Setup ask_user tool")
         except Exception as e:
             logger.error(f"Failed to setup ask_user tool: {e}")
@@ -3440,17 +3482,21 @@ class AgenticNode(Node):
 
     def _ensure_skill_tools_in_tools(self) -> None:
         """Mount the eligible skill tools after subclass tool setup."""
-        existing_names = {tool.name for tool in self.tools or []}
-        missing = [tool for tool in self._lazy_skill_tools() if tool.name not in existing_names]
+        self._mount_missing_tools(self._lazy_skill_tools())
+
+    def _mount_missing_tools(self, tools: List[Tool]) -> None:
+        existing_names = self._visible_tool_names()
+        missing = [tool for tool in tools if tool.name not in existing_names]
         if missing:
             if self.tools is None:
                 self.tools = []
             self.tools.extend(missing)
+            self._tool_transformers_applied = False
 
     def _setup_bash_tool(self) -> None:
         """Create the node's general-purpose :class:`BashTool` instance.
 
-        Available to every agentic node when ``agent.bash.enabled`` is
+        Available to opted-in agentic nodes when ``agent.bash.enabled`` is
         ``True`` (the default). ``allowed_patterns`` comes from
         ``agent_config.bash_allowed_patterns``: the default ``["*"]`` exposes
         ``bash`` for any shell command with per-call gating left to the
@@ -3462,6 +3508,9 @@ class AgenticNode(Node):
         :meth:`_ensure_bash_tool_in_tools` so subclass ``setup_tools()``
         resets don't drop it.
         """
+        if not type(self).ALLOW_BASH_TOOL:
+            self.bash_tool = None
+            return
         if not getattr(self.agent_config, "bash_tool_enabled", True):
             logger.debug("Bash tool disabled via agent.bash.enabled=false")
             self.bash_tool = None
@@ -3548,26 +3597,11 @@ class AgenticNode(Node):
         late ``setup_tools()`` reset in subclasses doesn't strip the tool.
         Idempotent.
         """
-        if not self.bash_tool:
+        if not type(self).ALLOW_BASH_TOOL or not self.bash_tool:
             return
+        self._mount_missing_tools(self.bash_tool.available_tools())
 
-        bash_tool_names = {t.name for t in self.bash_tool.available_tools()}
-        if not bash_tool_names:
-            return
-
-        existing_names = {t.name for t in (self.tools or [])}
-        if bash_tool_names.issubset(existing_names):
-            return
-
-        if self.tools is None:
-            self.tools = []
-        self.tools.extend(self.bash_tool.available_tools())
-        logger.info(
-            f"Bash tool injected into node '{self.get_node_name()}': "
-            f"{[t.name for t in self.bash_tool.available_tools()]}"
-        )
-
-    def _ensure_web_tools_in_tools(self) -> None:
+    def _ensure_web_tools_in_tools(self, *, enabled: bool = True) -> None:
         """Mount the unified ``web_tool`` group per the active provider.
 
         Mirrors :meth:`_ensure_skill_tools_in_tools`. The active model decides
@@ -3578,25 +3612,40 @@ class AgenticNode(Node):
         """
         from datus.tools.func_tool.web_tool import WebTool
 
+        web_names = set(WebTool.all_tools_name())
+        if not enabled or not type(self).ALLOW_WEB_TOOLS:
+            self._builtin_web_tools = {"web_search": False, "web_fetch": False}
+            self._web_tool = None
+            if self.tools is not None:
+                self.tools[:] = [tool for tool in self.tools if tool.name not in web_names]
+            return
+
         try:
             model = self.model
         except Exception:
             model = None
         search_builtin = bool(getattr(model, "supports_builtin_web_search", lambda: False)()) if model else False
         fetch_builtin = bool(getattr(model, "supports_builtin_web_fetch", lambda: False)()) if model else False
-        self._builtin_web_tools = {"web_search": search_builtin, "web_fetch": fetch_builtin}
+        builtin_web_tools = {"web_search": search_builtin, "web_fetch": fetch_builtin}
 
-        self._web_tool = WebTool(
+        web_tool = WebTool(
             self.agent_config,
             sub_agent_name=getattr(self, "sub_agent_name", None),
             expose_local_search=not search_builtin,
             expose_local_fetch=not fetch_builtin,
         )
-        desired = self._web_tool.available_tools()
-        web_names = set(WebTool.all_tools_name())
+        desired = web_tool.available_tools()
+        if (
+            getattr(self, "_web_tool", None) is not None
+            and self._builtin_web_tools == builtin_web_tools
+            and self._visible_tool_names() & web_names == {tool.name for tool in desired}
+        ):
+            return
 
         # Drop previously-mounted web tools so a provider switch can't leave a
         # stale local backend behind, then mount the current desired set.
+        self._web_tool = web_tool
+        self._builtin_web_tools = builtin_web_tools
         existing = [t for t in (getattr(self, "tools", None) or []) if getattr(t, "name", None) not in web_names]
         existing.extend(desired)
         self.tools = existing
@@ -3615,18 +3664,8 @@ class AgenticNode(Node):
             )
 
     def _ensure_memory_tool_in_tools(self) -> None:
-        """Ensure ``add_memory`` / ``edit_memory`` are in ``self.tools`` for a main agent.
-
-        Mirrors :meth:`_ensure_skill_tools_in_tools`: a single lazy chokepoint so
-        every main-agent node gets the memory tools without each ``setup_tools``
-        having to wire them. Sub-agents are skipped entirely — they never write
-        memory, only see the parent's memory inlined read-only. Idempotent; the
-        memory owner defaults to ``resolve_memory_node(get_node_name())`` (built-in
-        main agents share ``chat``; custom agents use their own name), but a node
-        that already built its own ``memory_func_tool`` (e.g. feedback, bound to
-        its caller) keeps it.
-        """
-        if self._is_subagent:
+        """Mount writable memory for opted-in top-level nodes."""
+        if not type(self).ALLOW_MEMORY_TOOLS or self._is_subagent:
             return
 
         if self.memory_func_tool is None:
@@ -3638,15 +3677,7 @@ class AgenticNode(Node):
                 logger.error(f"Failed to build memory tool for node '{self.get_node_name()}': {e}")
                 return
 
-        memory_tool_names = {t.name for t in self.memory_func_tool.available_tools()}
-        existing_names = {t.name for t in (self.tools or [])}
-        if memory_tool_names.issubset(existing_names):
-            return
-
-        if self.tools is None:
-            self.tools = []
-        self.tools.extend(self.memory_func_tool.available_tools())
-        logger.debug(f"Memory tools injected into node '{self.get_node_name()}': {sorted(memory_tool_names)}")
+        self._mount_missing_tools(self.memory_func_tool.available_tools())
 
     def set_permission_callback(self, callback: Callable[[str, str, Dict[str, Any]], Awaitable[bool]]) -> None:
         """
@@ -3952,6 +3983,7 @@ class AgenticNode(Node):
 
         try:
             await self._before_stream(ctx)
+            self._prepare_turn_tools(ctx)
 
             # Session injection is independent of ``execution_mode``: workflow
             # callers (print mode ``--resume``, API chat with ``interactive=False``,
@@ -3969,10 +4001,9 @@ class AgenticNode(Node):
                 template_context=template_context,
             )
 
-            # Compose the user prompt, optionally with a per-run override of
-            # ``user_input.user_message`` set during ``_before_stream`` (used
-            # by Compare to inject node-specific text without mutating the
-            # caller's input object).
+            # Compose the user prompt with a per-run override, if supplied.
+            # Compare uses this to render its SQL evidence while preserving
+            # the caller's input for subsequent turns.
             if ctx.user_message_override is not None:
                 original = self.input.user_message
                 self.input.user_message = ctx.user_message_override
@@ -4137,13 +4168,6 @@ class AgenticNode(Node):
             else None
         )
         effective_max_turns = explicit_turns if explicit_turns is not None else self.max_turns
-        # Wrap tools with plugin transformers BEFORE the stream call below
-        # captures ``self.tools``: call arguments evaluate left to right, so
-        # deferring to ``hooks=self._compose_run_hooks(ctx)`` would be one
-        # argument too late and the first run would execute unwrapped tools.
-        self._apply_init_tool_scope()
-        self._ensure_interaction_channel()
-        self._ensure_tool_transformers()
         self._current_action_history = ctx.action_history_manager
         # Per-run mid-turn compactor. Created before ``_compose_run_hooks`` so
         # the same instance is both composed into the hooks (its ``on_start``
@@ -4648,6 +4672,7 @@ class AgenticNode(Node):
         if path_allowlist is None:
             path_allowlist = self._configured_filesystem_allowlist()
         kwargs.setdefault("report_search_paths", getattr(self.agent_config, "_client_source", None) != "vscode")
+        kwargs.setdefault("read_only", type(self).FILESYSTEM_READ_ONLY)
         kwargs.setdefault("path_allowlist_provider", lambda: self._with_loaded_skill_roots(path_allowlist))
         return (tool_cls or FilesystemFuncTool)(
             root_path=root_path,
@@ -4954,11 +4979,8 @@ class AgenticNode(Node):
         }
 
     def _visible_tool_names(self) -> set[str]:
-        """Predict model visibility without mounting tools or registering permissions."""
-        mounted = list(getattr(self, "tools", None) or [])
-        names = {tool.name for tool in mounted}
-        mounted.extend(tool for tool in self._lazy_skill_tools() if tool.name not in names)
-        return {tool.name for tool in self._permission_visible_tools(mounted)}
+        """Return the names of the currently mounted model-visible tools."""
+        return {tool.name for tool in getattr(self, "tools", None) or []}
 
     def _permission_visible_tools(self, tools: List[Tool]) -> List[Tool]:
         if getattr(getattr(self, "agent_config", None), "restrict_tool_visibility", False) is not True:
@@ -5002,14 +5024,13 @@ class AgenticNode(Node):
         if self.tools is not None:
             self.tools[:] = self._permission_visible_tools(self.tools)
 
-    def _ensure_tool_transformers(self, *, added_tools: Optional[list] = None) -> None:
+    def _ensure_tool_transformers(self) -> None:
         """Wrap ``self.tools`` with plugin-declared argument transformers, once.
 
-        Invoked lazily from :meth:`_compose_hooks` so wrapping happens after
+        Invoked during turn preparation so wrapping happens after
         ``setup_tools`` and any ``apply_proxy_tools`` rewrite (proxied tools
         are skipped — they execute client-side). Idempotent via a flag so a
-        node reused across turns never double-wraps. ``added_tools`` limits a
-        late-mount pass to tools not yet wrapped by init scoping.
+        node reused across turns never double-wraps.
 
         Gated by ``agent.plugins_enabled`` like every other plugin surface.
         Collection failures are swallowed inside the registry (a broken plugin
@@ -5019,16 +5040,14 @@ class AgenticNode(Node):
         """
         from datus.tools.registry.contracts import validate_registered_tools
 
-        validate_registered_tools(self.tools if added_tools is None else added_tools)
-        if getattr(getattr(self, "agent_config", None), "restrict_tool_visibility", False) is True:
-            self._filter_permission_denied_tools()
+        validate_registered_tools(self.tools)
         # Defensive getattr: test doubles that bypass ``AgenticNode.__init__``
         # may carry neither the flag nor an agent_config (same rationale as the
         # ``interaction_broker`` getattr in ``_stream_once``).
-        if added_tools is None and getattr(self, "_tool_transformers_applied", False):
+        if getattr(self, "_tool_transformers_applied", False):
             return
         if not getattr(getattr(self, "agent_config", None), "plugins_enabled", True):
-            self._tool_transformers_applied = added_tools is None or getattr(self, "_tool_transformers_applied", False)
+            self._tool_transformers_applied = True
             return
         from datus.plugins.registry import collect_plugin_tool_transformers
 
@@ -5036,12 +5055,12 @@ class AgenticNode(Node):
         active_names = agent_config.active_plugin_names() if hasattr(agent_config, "active_plugin_names") else None
         transformers_by_pattern = collect_plugin_tool_transformers(active_names)
         if not transformers_by_pattern:
-            self._tool_transformers_applied = added_tools is None or getattr(self, "_tool_transformers_applied", False)
+            self._tool_transformers_applied = True
             return
         try:
             from datus.tools.middleware import apply_tool_transformers
 
-            wrapped = apply_tool_transformers(self, transformers_by_pattern, tools=added_tools)
+            wrapped = apply_tool_transformers(self, transformers_by_pattern)
             logger.debug(
                 "Applied plugin tool transformers on node '%s': %d tool(s) wrapped",
                 self.get_node_name(),
@@ -5051,7 +5070,7 @@ class AgenticNode(Node):
             # attempt would turn the fail-closed raise below into fail-open
             # on the next turn (the early return above would skip wrapping
             # entirely and matched tools would run unenforced).
-            self._tool_transformers_applied = added_tools is None or getattr(self, "_tool_transformers_applied", False)
+            self._tool_transformers_applied = True
         except Exception as e:
             # Fail closed: a declared transformer that cannot be applied means
             # policy enforcement would silently vanish for matched tools.
@@ -5148,24 +5167,14 @@ class AgenticNode(Node):
         Keep the list identity because callers may already have captured it.
         Workflow nodes deliberately have no human interaction channel.
         """
-        if getattr(self, "execution_mode", None) != "interactive":
+        if not type(self).ALLOW_ASK_USER_TOOL or getattr(self, "execution_mode", None) != "interactive":
             return
-        if any(getattr(tool, "name", None) == "ask_user" for tool in self.tools or []):
+        if "ask_user" in self._visible_tool_names():
             return
-        previous_count = len(self.tools or [])
         if getattr(self, "ask_user_tool", None) is None:
             self._setup_ask_user_tool()
-        elif self.tools is not None:
-            self.tools.extend(self.ask_user_tool.available_tools())
-        if getattr(self, "_tool_transformers_applied", False) and len(self.tools or []) > previous_count:
-            added = self.tools[previous_count:]
-            try:
-                self._ensure_tool_transformers(added_tools=added)
-            except BaseException:
-                # Retry the mount next turn; an unwrapped channel must not survive a failed policy pass.
-                del self.tools[previous_count:]
-                raise
-            self.tools[previous_count:] = added
+        else:
+            self._mount_missing_tools(self.ask_user_tool.available_tools())
 
     def _compose_hooks(self, extra: Any = None) -> Any:
         """Combine permission hooks with an optional per-node hook.
@@ -5188,9 +5197,7 @@ class AgenticNode(Node):
         publishes a ``token_usage`` action mid-turn (see
         ``datus/agent/node/token_usage_hook.py``).
         """
-        self._ensure_interaction_channel()
         self._ensure_permission_hooks()
-        self._ensure_tool_transformers()
         context_rewriter = getattr(self, "_active_context_rewriter", None)
         token_usage_hook = self._get_or_create_token_usage_hook()
 

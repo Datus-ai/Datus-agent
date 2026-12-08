@@ -31,12 +31,10 @@ def _write_chat_memory(real_agent_config, content: str) -> Path:
     return memory_file
 
 
-def _new_gen_sql_node(real_agent_config):
+def _new_gen_sql_node(real_agent_config, *, is_subagent=True):
     from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
     from datus.configuration.node_type import NodeType
 
-    # ``is_subagent=True`` so the node follows the sub-agent path (read-only
-    # inherited memory, no write tools) — the scenario this file exercises.
     return GenSQLAgenticNode(
         node_id="test_gen_sql_inherit",
         description="Test inherited memory for gen_sql",
@@ -44,7 +42,7 @@ def _new_gen_sql_node(real_agent_config):
         agent_config=real_agent_config,
         node_name="gen_sql",
         execution_mode="workflow",
-        is_subagent=True,
+        is_subagent=is_subagent,
     )
 
 
@@ -126,7 +124,8 @@ class TestInheritedMemoryInjection:
         # A hand-edited CRLF file is sized as the memory tools see it (LF), so
         # the 25 KB boundary case is still inlined in full.
         _write_chat_memory(real_agent_config, head + "\r\n" + tail)
-        node = _new_gen_sql_node(real_agent_config)
+        node = _new_gen_sql_node(real_agent_config, is_subagent=False)
+        node._prepare_turn_tools()
 
         with inherited_memory("gen_sql", "chat"):
             prompt = node._inject_memory_context("BASE PROMPT", override_node_name="chat")
@@ -158,7 +157,8 @@ class TestInheritedMemoryInjection:
         content = "\n".join(lines)
         assert len(content.encode("utf-8")) > MEMORY_CONTEXT_BYTE_LIMIT
         path = _write_chat_memory(real_agent_config, content)
-        node = _new_gen_sql_node(real_agent_config)
+        node = _new_gen_sql_node(real_agent_config, is_subagent=override_owner is None)
+        node._prepare_turn_tools()
 
         with inherited_memory("gen_sql", "chat"):
             prompt = node._inject_memory_context("BASE PROMPT", override_node_name=override_owner)
@@ -174,19 +174,16 @@ class TestInheritedMemoryInjection:
         assert path.read_bytes() == content.encode("utf-8")
 
     def test_explicit_override_node_name_takes_precedence(self, real_agent_config, mock_llm_create):
-        """``override_node_name`` (feedback path) wins over inherited contextvar.
+        from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
 
-        Feedback intentionally writes the caller's memory, so it must keep the
-        writable branch even when inherited_memory happens to be active.
-        """
         _write_chat_memory(real_agent_config, "## Profile\n- shared fact\n")
-        node = _new_gen_sql_node(real_agent_config)
+        node = FeedbackAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+        node._prepare_turn_tools()
 
-        with inherited_memory("gen_sql", "chat"):
+        with inherited_memory("feedback", "other_agent"):
             prompt = node._inject_memory_context("BASE PROMPT", override_node_name="chat")
 
-        # Writable branch path (Save instructions present, no read-only header).
-        assert "## Memory" in prompt
+        assert "- shared fact" in prompt
         assert "**Save**" in prompt
         assert "read-only inheritance" not in prompt
 

@@ -271,6 +271,18 @@ class TestImportTool:
         with tool.connector.exclusive_connection() as con:
             assert con.execute("SELECT count(*) FROM orders").fetchone()[0] == 1
 
+    def test_whole_datasource_operations_refuse_additional_scope(self, tool, build_db):
+        from datus.tools.func_tool.database import DBFuncTool
+
+        scoped = DBFuncTool(tool.connector, additional_scoped_tables=["orders"])
+        result = scoped.import_database_file(path=build_db)
+        assert result.success == 0
+        assert "operates on the whole datasource" in result.error
+
+        result = scoped.check_datasource_quality()
+        assert result.success == 0
+        assert "operates on the whole datasource" in result.error
+
     @pytest.mark.acceptance
     def test_import_preserves_keys_through_the_tool(self, tool, build_db):
         tool.import_database_file(path=build_db)

@@ -96,7 +96,12 @@ def test_saved_exact_sql_scope_rejects_duplicate_names(real_agent_config, tmp_pa
     # Simulate a sync between resolving the scope and executing the storage read.
     pending_read = reader._sub_agent_conditions()
     writer = ReferenceSqlRAG(real_agent_config)
-    writer.upsert_batch([duplicate])
+    artifact.write_text(
+        yaml.safe_dump({"name": "total", "subject_tree": "Sales", "sql": duplicate["sql"], "id": duplicate["id"]})
+    )
+    collided = sync_reference_sql_artifact_to_kb(str(artifact), real_agent_config)
+    assert collided["success"]
+    assert collided["scope_reference"] is None
     rows = reader.reference_sql_storage.search_all_reference_sql(extra_conditions=pending_read)
     assert [row["sql"] for row in rows] == ["SELECT 1"]
 
@@ -398,6 +403,19 @@ class TestSearchAllReferenceSql:
         ref_sql_storage.batch_store_sql(items)
         results = ref_sql_storage.search_all_reference_sql()
         assert len(results) == 3
+
+    def test_search_all_with_subject_filter(self, ref_sql_storage):
+        """With subject_path filter, returns only matching entries."""
+        items = [
+            _make_sql_item(1, subject_path=["Finance", "Revenue"]),
+            _make_sql_item(2, subject_path=["Operations", "Logistics"]),
+        ]
+        ref_sql_storage.batch_store_sql(items)
+
+        results = ref_sql_storage.search_all_reference_sql(subject_path=["Finance", "Revenue"])
+        assert len(results) == 1
+        assert results[0]["name"] == "query_1"
+        assert results[0]["subject_path"] == ["Finance", "Revenue"]
 
     def test_search_all_with_select_fields(self, ref_sql_storage):
         """select_fields should limit returned fields."""

@@ -447,6 +447,42 @@ class TestSqlSummaryAgenticNodeExecution:
         # The enhanced message should contain the SQL query
         assert "SELECT s.County, AVG(sc.AvgScrRead)" in prompt
 
+    @pytest.mark.asyncio
+    async def test_sql_summary_refreshes_classification_evidence_in_same_session(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        node = _create_node(real_agent_config)
+        node.model = mock_llm_create
+        monkeypatch.setattr(node, "_get_existing_subject_trees", lambda: ["Education/Performance/Reading"])
+        examples = {
+            "SELECT AVG(AvgScrRead) FROM satscores": [
+                {"name": "Average Reading Score", "subject_tree": "Education/Performance/Reading"}
+            ],
+            "SELECT COUNT(*) FROM schools": [
+                {"name": "Number of Schools", "subject_tree": "Education/Enrollment/Schools"}
+            ],
+        }
+        monkeypatch.setattr(node, "_get_similar_sqls", lambda sql, top_n: examples[sql])
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(tool_calls=[_write_file_call()], content=FINAL_RESPONSE),
+                build_tool_then_response(tool_calls=[_write_file_call()], content=FINAL_RESPONSE),
+            ]
+        )
+
+        with _patch_reference_sql_sync(return_value=SYNC_OK):
+            for sql in examples:
+                node.input = SqlSummaryNodeInput(user_message="Summarize this query", sql_query=sql)
+                actions = await _run_stream(node)
+                assert actions[-1].status == ActionStatus.SUCCESS
+
+        first, second = mock_llm_create.call_history
+        assert "Education/Performance/Reading" in first["prompt"]
+        assert "Average Reading Score" in first["prompt"]
+        assert "Number of Schools" in second["prompt"]
+        assert "Average Reading Score" not in second["prompt"]
+        assert first["instruction"] == second["instruction"]
+
 
 # ===========================================================================
 # Test Extract Methods
@@ -634,6 +670,21 @@ class TestSqlSummaryFilesystemRootPath:
         assert isinstance(node.filesystem_func_tool, FilesystemFuncTool)
         assert node.filesystem_func_tool.root_path == expected
 
+    def test_prompt_allows_summary_path_with_custom_workspace_root(self, real_agent_config, mock_llm_create):
+        from pathlib import Path
+
+        real_agent_config.agentic_nodes["gen_sql_summary"] = {
+            "workspace_root": str(Path(real_agent_config.project_root).parent)
+        }
+        node = _create_node(real_agent_config)
+        node.input = SqlSummaryNodeInput(user_message="Summarize SQL", sql_query="SELECT 1")
+        prompt = node._get_session_system_prompt(template_context=node._prepare_template_context(node.input))
+
+        assert "Use the absolute SQL summary directory" in prompt
+        absolute_path = Path(node.sql_summary_dir) / "query_001.yaml"
+        assert str(absolute_path.parent) in prompt
+        assert node.filesystem_func_tool.write_file(str(absolute_path), "name: Query\n").success == 1
+
 
 class TestSqlSummaryNonInteractiveBridge:
     """Workflow mode → ``PermissionHooks.non_interactive=True``.
@@ -649,6 +700,7 @@ class TestSqlSummaryNonInteractiveBridge:
         # for all execution_mode values), so _compose_hooks may return a
         # CompositeHooks bundle. Validate the permission gate directly on the
         # node — that's what keeps /bootstrap parallel pools from deadlocking.
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
         assert isinstance(hooks, AgentHooksBase)
         assert isinstance(node.permission_hooks, PermissionHooks)

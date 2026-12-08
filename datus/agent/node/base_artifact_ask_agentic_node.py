@@ -62,6 +62,7 @@ from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
 from agents import Tool
 
+from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
 from datus.configuration.agent_config import AgentConfig
@@ -141,13 +142,20 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
       (directory under ``project_root`` where the bound slug lives).
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = True
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+
     NODE_NAME: ClassVar[str] = "ask_artifact"
     ARTIFACT_KIND: ClassVar[Literal["report", "dashboard"]] = "report"
     ARTIFACT_ROOT_DIR_NAME: ClassVar[str] = "reports"
     # Artifact ask agents are read-only consultants — they may explore the
     # datasource but must never mutate it. ``execute_sql`` is write-capable, so
     # construct its DBFuncTool in read-only mode to hard-reject non-read SQL.
-    _db_read_only: bool = True
+    DB_READ_ONLY: ClassVar[bool] = True
+    FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     # Tool groups selectable via the subagent's ``tools`` whitelist, mapped to
     # the node attribute that holds the built tool instance. An ask_* agent's
@@ -413,23 +421,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             )
 
     def _db_tools_exposed(self) -> bool:
-        """True if any db_tools tool survived the whitelist prune.
-
-        Gates the prompt's db-tool guidance (rule 1's live-data path, the
-        dashboard ad-hoc-SQL rule, the schema-snapshot ``describe_table``
-        hints). When the subagent whitelist excludes db_tools we must not
-        instruct the model to call tools it no longer has, or it will attempt
-        them and hit "Tool ... not found". The ``db_func_tool`` instance often
-        still exists (reference-template execution needs it), so check the
-        exposed ``self.tools`` rather than the instance.
-        """
-        if not self.db_func_tool:
-            return False
-        exposed = {tool.name for tool in self.tools}
-        try:
-            return any(tool.name in exposed for tool in self.db_func_tool.available_tools())
-        except Exception:
-            return False
+        """Retain the group flag for custom ask templates."""
+        return self._tool_group_exposed(self.db_func_tool, self._visible_tool_names())
 
     def _db_tool_exposed(self, tool_name: str) -> bool:
         """True if a specific db_tools tool survived the whitelist prune.
@@ -455,19 +448,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
 
     # ── Lazy-injection gates (honor the whitelist post-setup_tools) ─────
 
-    def _ensure_memory_tool_in_tools(self) -> None:
-        """Artifact ask whitelists do not grant memory mutation tools."""
-
     def _ensure_bash_tool_in_tools(self) -> None:
-        """Gate :class:`AgenticNode`'s lazy bash re-injection on the whitelist.
-
-        ``_finalize_system_prompt`` re-adds ``bash`` to
-        ``self.tools`` on every prompt build — AFTER ``setup_tools()`` already
-        pruned it — which silently re-exposes bash on an ask_* agent whose
-        ``tools`` never granted ``bash_tools`` (the model then sees it in its
-        SDK tool list and offers/runs shell commands). Skip the re-injection
-        unless the whitelist actually grants the group.
-        """
         if not self._group_whitelisted("bash_tools"):
             return
         super()._ensure_bash_tool_in_tools()
@@ -478,24 +459,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         return super()._lazy_skill_tools()
 
     def _ensure_web_tools_in_tools(self) -> None:
-        """Gate :class:`AgenticNode`'s lazy web-tool re-injection on the whitelist.
-
-        Same prompt-build / snapshot-replay bypass as bash and skills (see
-        :meth:`_ensure_bash_tool_in_tools`): the base injector re-adds
-        ``web_search`` / ``web_fetch`` (and resolves provider-native builtins)
-        on every rebuild, which would silently grant web access to an ask_*
-        agent whose ``tools`` whitelist never requested ``web_tool``. Skip — and
-        scrub any stale local web tools + builtin flags — unless whitelisted.
-        """
-        if not self._group_whitelisted("web_tool"):
-            from datus.tools.func_tool.web_tool import WebTool
-
-            web_names = set(WebTool.all_tools_name())
-            self.tools = [t for t in (self.tools or []) if getattr(t, "name", None) not in web_names]
-            self._builtin_web_tools = {"web_search": False, "web_fetch": False}
-            self._web_tool = None
-            return
-        super()._ensure_web_tools_in_tools()
+        AgenticNode._ensure_web_tools_in_tools(self, enabled=self._group_whitelisted("web_tool"))
 
     def _get_available_skills_context(self) -> str:
         """Suppress the skills XML when ``skills`` isn't whitelisted.
@@ -856,7 +820,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         exposed = self._visible_tool_names()
         context = prepare_template_context(
             node_config=self.node_config,
-            has_db_tools=self._tool_group_exposed(self.db_func_tool, exposed),
+            has_db_tools=self._db_tools_exposed(),
             has_filesystem_tools=self._tool_group_exposed(self.filesystem_func_tool, exposed),
             has_mf_tools=False,
             has_context_search_tools=self._tool_group_exposed(self.context_search_tools, exposed),
@@ -872,7 +836,19 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         )
         # Ask consultants never carry the task() delegation tool; set it
         # explicitly so a shared partial can't advertise a tool they lack.
-        context["has_task_tool"] = False
+        context.update(
+            has_task_tool=False,
+            native_tools=sorted(exposed),
+            can_execute_sql=self._db_tool_exposed("execute_sql"),
+            can_describe_table=self._db_tool_exposed("describe_table"),
+            can_list_tables=self._db_tool_exposed("list_tables"),
+            can_read_file="read_file" in exposed,
+            can_glob="glob" in exposed,
+            can_grep="grep" in exposed,
+            can_read_render=self._render_narrative_readable(),
+            has_insights=self._artifact_has_insights(),
+            has_precomputed_rows=self.ARTIFACT_KIND == "report",
+        )
         # Web tools are not advertised in the prompt (see ChatAgenticNode):
         # their tool-schema descriptions document usage on their own.
         context["active_profile"] = getattr(self.agent_config, "active_profile_name", None) or "normal"
@@ -917,16 +893,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         appends — the project ``AGENTS.md`` block and the persistent-memory
         instructions — which are noise for an agent scoped to one artifact and
         only widen the capability surface the model believes it has. Keeps the
-        whitelisted tool injections (gated to the configured ``tools``; no-op
-        otherwise), the skills XML (suppressed unless ``skills`` is
-        whitelisted), and the response-language directive.
+        whitelisted skills XML and response-language directive.
         """
-        # Re-inject whitelisted bash / skill / web tools (gated; no-op when the
-        # whitelist didn't grant them). These add to ``self.tools``, not prompt
-        # text — needed so a whitelist that DID grant them still works.
-        self._ensure_skill_tools_in_tools()
-        self._ensure_bash_tool_in_tools()
-        self._ensure_web_tools_in_tools()
         if self.skill_func_tool:
             skills_xml = self._get_available_skills_context()
             if skills_xml:
@@ -1221,17 +1189,13 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         if not body_lines:
             return ""
 
-        header = [
-            "### Subject Library Scope (`analysis/subject_refs.json`)",
-            "",
-            (
-                "The artifact was grounded in the following subject-library "
-                "assets. Use `get_metric(name)` for executable metric details when "
-                "the name is unambiguous, "
-                "or `get_reference_sql(path, name)` for reference SQL:"
-            ),
-            "",
-        ]
+        exposed = self._visible_tool_names()
+        intro = "The artifact was grounded in the following subject-library assets."
+        if "get_metric" in exposed:
+            intro += " Use `get_metric(name)` for executable metric details when the name is unambiguous."
+        if "get_reference_sql" in exposed:
+            intro += " Use `get_reference_sql(subject_path, name)` for reference SQL."
+        header = ["### Subject Library Scope (`analysis/subject_refs.json`)", "", intro, ""]
         return "\n".join(header + body_lines)
 
     def _render_table_schemas_section(self) -> str:
@@ -1266,7 +1230,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         if not isinstance(tables, list) or not tables:
             return ""
 
-        db_exposed = self._db_tools_exposed()
+        db_exposed = self._db_tool_exposed("describe_table")
         if db_exposed:
             intro = (
                 "Columns of every table in `manifest.key_tables` at the time "
@@ -1449,14 +1413,13 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             sql_suffix = ".sql.j2"
             sql_word = "SQL template"
 
-        intro = (
-            f"Each entry below summarizes one `queries/<slug>` triple "
-            f"(brief + {data_label} + {sql_word}). When a query's full rows "
-            f"or SQL body would blow the inline budget, only a small sample "
-            f"is shown and the full payload remains read-only behind "
-            f"`read_file('queries/<slug>{data_suffix}')` / "
-            f"`read_file('queries/<slug>{sql_suffix}')`."
-        )
+        can_read_file = "read_file" in self._visible_tool_names()
+        intro = f"Each entry below summarizes one `queries/<slug>` triple (brief + {data_label} + {sql_word})."
+        if can_read_file:
+            intro += (
+                f" For detail omitted from the catalog, use `read_file('queries/<slug>{data_suffix}')` / "
+                f"`read_file('queries/<slug>{sql_suffix}')`."
+            )
 
         header: List[str] = ["### Query Catalog", "", intro, ""]
 
@@ -1471,11 +1434,15 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         degraded = False
         for slug in slugs:
             brief, data, sql = self._load_query_bundle(slug)
-            entry_lines = self._render_query_catalog_entry(slug, brief, data, sql, degraded=degraded)
+            entry_lines = self._render_query_catalog_entry(
+                slug, brief, data, sql, degraded=degraded, can_read_file=can_read_file
+            )
             entry_bytes = sum(len(line.encode("utf-8")) + 1 for line in entry_lines)
             if not degraded and running_bytes + entry_bytes > INLINE_CATALOG_BYTES_CAP:
                 degraded = True
-                entry_lines = self._render_query_catalog_entry(slug, brief, data, sql, degraded=True)
+                entry_lines = self._render_query_catalog_entry(
+                    slug, brief, data, sql, degraded=True, can_read_file=can_read_file
+                )
                 entry_bytes = sum(len(line.encode("utf-8")) + 1 for line in entry_lines)
             body.extend(entry_lines)
             body.append("")
@@ -1491,6 +1458,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         sql: Optional[str],
         *,
         degraded: bool,
+        can_read_file: bool,
     ) -> List[str]:
         """Render one catalog entry. Caller stitches entries together.
 
@@ -1569,9 +1537,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
                         lines.append(f"    - {_compact_row(row)}")
                 else:
                     show = min(2, len(rows))
-                    lines.append(
-                        f"- **sample** (first {show} of {row_count}; full data via `read_file('queries/{slug}.json')`):"
-                    )
+                    read_hint = f"; full data via `read_file('queries/{slug}.json')`" if can_read_file else ""
+                    lines.append(f"- **sample** (first {show} of {row_count}{read_hint}):")
                     for row in rows[:show]:
                         lines.append(f"    - {_compact_row(row)}")
         elif self.ARTIFACT_KIND == "dashboard" and isinstance(data, dict):
@@ -1592,7 +1559,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
                     lines.append(f"  {line}")
                 remaining = len(sql_lines) - max_lines
                 full_sql_suffix = ".sql" if self.ARTIFACT_KIND == "report" else ".sql.j2"
-                lines.append(f"  -- ... ({remaining} more lines; read queries/{slug}{full_sql_suffix} for full body)")
+                read_hint = f"; read queries/{slug}{full_sql_suffix} for full body" if can_read_file else ""
+                lines.append(f"  -- ... ({remaining} more lines{read_hint})")
             else:
                 for line in sql_lines:
                     lines.append(f"  {line}")
@@ -1638,7 +1606,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         """
         if self.ARTIFACT_KIND != "report":
             return False
-        return "read_file" in {tool.name for tool in self.tools}
+        return "read_file" in self._visible_tool_names()
 
     def _render_filesystem_layout_section(self) -> str:
         """Tell the LLM what's already inlined vs what still needs read_file.
@@ -1669,16 +1637,18 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             if self._render_narrative_readable()
             else ""
         )
+        read_hint = ""
+        if "read_file" in self._visible_tool_names():
+            read_hint = (
+                " **Do NOT `read_file` / `glob` them defensively.** Read on demand only when the catalog above "
+                "flags a query's data as sampled or its SQL as truncated" + narrative_clause + "."
+            )
         lines: List[str] = [
             "### Artifact Filesystem Layout",
             "",
             (
-                f"Filesystem tool anchored at the artifact root (relative paths "
-                f"resolve under `{layout_root_label}/`). **The following are "
-                f"already loaded into this prompt: {loaded_list}.** "
-                f"**Do NOT `read_file` / `glob` them defensively.** Read on "
-                f"demand only when the catalog above flags a query's data as "
-                f"sampled or its SQL as truncated" + narrative_clause + "."
+                f"Relative artifact paths resolve under `{layout_root_label}/`. **The following are "
+                f"already loaded into this prompt: {loaded_list}.**{read_hint}"
             ),
             "",
             "```",
@@ -1695,7 +1665,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             lines.append("│   ├── insights.json            # inlined above")
         schema_line = (
             "│   ├── key_tables_schema.json   # inlined above (if present); snapshot only — describe_table() for live"
-            if self._db_tools_exposed()
+            if self._db_tool_exposed("describe_table")
             else "│   ├── key_tables_schema.json   # inlined above (if present); snapshot only — no live schema tools enabled"
         )
         lines.extend(
@@ -1748,26 +1718,31 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         # flag independently rather than from the coarse db-exposed check.
         describe_exposed = self._db_tool_exposed("describe_table")
         execute_sql_exposed = self._db_tool_exposed("execute_sql")
-        db_exposed = describe_exposed or execute_sql_exposed
-        live_tool_names = [
-            f"`{name}`"
-            for name, exposed in (("describe_table", describe_exposed), ("execute_sql", execute_sql_exposed))
+        live_checks = [
+            guidance
+            for guidance, exposed in (
+                ("use `describe_table` for fresh schema", describe_exposed),
+                ("use `execute_sql` for live row counts or today's data", execute_sql_exposed),
+                ("use `list_tables` for the current list of tables", self._db_tool_exposed("list_tables")),
+            )
             if exposed
         ]
         live_data_clause = (
-            f"(call {' / '.join(live_tool_names)} for those)"
-            if live_tool_names
-            else "(live database tools are not enabled for this agent, so answer "
-            "from the snapshot and say plainly when something cannot be verified live)"
+            "As needed for LIVE / CURRENT questions, " + " and ".join(live_checks) + "."
+            if live_checks
+            else "Since live database tools are not enabled for this agent, flag what cannot be verified live."
+        )
+        catalog_clause = (
+            "snapshots (which may be sampled or absent) / SQL."
+            if self.ARTIFACT_KIND == "report"
+            else "query templates / parameter declarations. Dashboard queries have no precomputed result rows."
         )
         lines: List[str] = ["### Behavioral Rules (load-bearing)", ""]
-        if not db_exposed:
+        if not live_checks:
             # The artifact context is dense with SQL bodies + table schemas,
             # which tempts the model to claim live DB/SQL capability it does
-            # not have and then fail at call time ("Tool ... not found"). The
-            # has_db_tools template flag already suppresses the tool catalogue,
-            # but a positive boundary statement is what actually stops the
-            # model from offering to run queries. State it up front.
+            # not have and then fail at call time ("Tool ... not found").
+            # State the live access boundary up front.
             lines.append(
                 "**This agent has NO live database access.** You cannot query "
                 "the database or introspect schema live (no SQL execution or "
@@ -1777,22 +1752,21 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
                 "require a live query you can't run."
             )
             lines.append("")
-        lines.append(
+        context_rule = (
             "1. **Answer from the inlined context first**. The header above "
             "already contains the manifest, the original intent, the "
             "subject library scope, the table schemas snapshot, "
             + ("confirmed insights, " if has_insights else "")
             + "and a query catalog with hypothesis / caveats / columns / "
-            "sample rows / SQL for every saved query. **Do NOT issue "
-            "`glob` or `read_file` to pre-fetch anything already inlined "
-            "above.** Re-read or re-fetch only when (a) the catalog "
-            "explicitly flagged a query's data as sampled or its SQL as "
-            "truncated, (b) the user asks about LIVE / CURRENT state "
-            "the snapshot can't answer — fresh schema after a DDL "
-            "change, live row counts, today's data " + live_data_clause + ", or (c) the "
-            "inlined summary genuinely doesn't address the question. "
-            "When you do, briefly say which file or tool and why."
+            + catalog_clause
+            + " **Do NOT issue `glob` or `read_file` to pre-fetch anything already inlined above.**"
         )
+        if "read_file" in self._visible_tool_names():
+            context_rule += (
+                " Read on demand only when the catalog flags sampled data or truncated SQL, "
+                "or when the inlined context genuinely doesn't address the question."
+            )
+        lines.append(f"{context_rule} {live_data_clause} When using a tool, briefly say which file or tool and why.")
         lines.append(
             "2. **Do NOT regenerate the artifact**. You are read-only. If "
             "the user asks to add a chart, edit a panel, or rewrite the "
@@ -1801,8 +1775,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         )
         lines.append(
             "3. **Cite by slug**. Refer to queries as ``queries/<name>`` "
-            "and (report only) insights as ``insight:<id>`` so the UI "
-            "can highlight / jump to them."
+            + ("and confirmed insights as ``insight:<id>`` " if has_insights else "")
+            + "so the UI can highlight / jump to them."
         )
         lines.append(
             "4. **Stay anchored to the original intent**. Flag when the "
@@ -1816,12 +1790,10 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             "user explicitly asks, but call it out in your answer."
         )
         if self.ARTIFACT_KIND == "dashboard":
-            # This rule is specifically about running ad-hoc SQL, so gate it on
-            # ``execute_sql`` alone — a whitelist that keeps only ``describe_table``
-            # leaves ``db_exposed`` True but must NOT advertise SQL execution.
+            # Schema introspection cannot execute a dashboard query.
             if execute_sql_exposed:
                 lines.append(
-                    "6. **Dashboard queries have no precomputed data**. The "
+                    "6. **Dashboard queries have no precomputed result rows**. The "
                     "`queries/<slug>.sql.j2` files (inlined above) are "
                     "templates; to answer quantitative questions, run an "
                     "equivalent ad-hoc SQL via `execute_sql` within the "
@@ -1831,13 +1803,11 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
                 )
             else:
                 lines.append(
-                    "6. **Dashboard queries have no precomputed data**. The "
-                    "`queries/<slug>.sql.j2` files (inlined above) are "
-                    "templates and live SQL execution is not enabled for this "
-                    "agent; answer quantitative questions from the inlined "
-                    "sample data and use the params declaration to explain "
-                    "what user-controllable filters exist, flagging anything "
-                    "that would need a live query."
+                    "6. **Dashboard queries have no precomputed result rows**. "
+                    "Since live SQL execution is not enabled for this agent, use the "
+                    "inlined `queries/<slug>.sql.j2` templates and parameter declarations "
+                    "to explain definitions, composition, and user-controllable filters. "
+                    "Say what you can infer from them and flag anything that would need a live query."
                 )
         elif has_insights:
             lines.append(

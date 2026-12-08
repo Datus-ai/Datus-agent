@@ -213,6 +213,7 @@ def test_context_appearing_between_turns_keeps_exact_host_selection(real_agent_c
     assert "search_reference_sql" not in {tool.name for tool in node.tools}
     _seed_reference_sql(real_agent_config)
     for _ in range(2):
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         names = {tool.name for tool in node.tools}
         assert "search_reference_sql" in names
@@ -220,6 +221,7 @@ def test_context_appearing_between_turns_keeps_exact_host_selection(real_agent_c
         node._rebuild_tools()
     # A restored node must preserve the same exact selection as a live one.
     restored = create_interactive_node("limited_analyst", real_agent_config, execution_mode="workflow")
+    restored._prepare_turn_tools()
     restored._get_session_system_prompt()
     assert "search_reference_sql" in {tool.name for tool in restored.tools}
     assert "get_reference_sql" not in {tool.name for tool in restored.tools}

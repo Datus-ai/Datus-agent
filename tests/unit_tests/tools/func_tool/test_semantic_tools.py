@@ -2,16 +2,19 @@
 Test cases for SemanticTools utility functions and query_metrics compression.
 """
 
+import errno
 import hashlib
 import json
+import os
 from enum import Enum
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
-from datus.configuration.agent_config import DbConfig
+from datus.configuration.agent_config import AgentConfig, DbConfig
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.semantic_tools import SemanticTools, _run_async, render_metric_list
@@ -19,6 +22,7 @@ from datus.tools.semantic_tools.models import (
     QueryResult,
 )
 from datus.utils.query_result_text import QueryResultText, parse_query_result_text
+from tests.conftest import TEST_DATA_DIR
 
 
 def _text(result):
@@ -1451,6 +1455,89 @@ class TestRuntimeDbContext:
 
 
 class TestListMetrics:
+    @pytest.fixture
+    def model_catalog(self, tmp_path):
+        """Use the native catalog and a local model without a warehouse or knowledge base."""
+        database = tmp_path / "catalog.sqlite"
+        database.touch()
+        config = AgentConfig(
+            nodes={},
+            home=str(tmp_path / "home"),
+            project_root=str(tmp_path / "project"),
+            project_name="list_metrics_tests",
+            skip_init_dirs=True,
+            services={"datasources": {"window_filters": {"type": "sqlite", "uri": str(database), "default": True}}},
+        )
+        config.current_datasource = "window_filters"
+        model_file = config.path_manager.semantic_model_path(config.current_datasource) / "model.yaml"
+        model = TEST_DATA_DIR / "semantic_models" / "window_filters" / "model.yaml"
+        model_file.write_bytes(model.read_bytes())
+        with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
+            yield SemanticTools(agent_config=config), model_file
+
+    @pytest.mark.parametrize("directory_exists", [True, False], ids=["empty", "missing"])
+    def test_refreshes_after_models_become_available(self, model_catalog, directory_exists):
+        tool, model_file = model_catalog
+        model_dir = model_file.parent
+        content = model_file.read_bytes()
+        model_file.unlink()
+        if not directory_exists:
+            model_dir.rmdir()
+
+        empty = tool.list_metrics()
+        assert empty.success == 1, empty.error
+        assert empty.result == "no metrics"
+
+        missing = tool.get_metric("score_total")
+        assert missing.success == 0
+        assert "no OSI model file" in missing.error
+
+        model_dir.mkdir(exist_ok=True)
+        model_file.write_bytes(content)
+        populated = tool.list_metrics()
+        assert populated.success == 1, populated.error
+        assert "- score_total -- Total score" in populated.result.splitlines()
+
+    def test_reports_an_unreadable_model_directory(self, model_catalog, monkeypatch):
+        tool, model_file = model_catalog
+        scandir = os.scandir
+
+        def deny_model_directory(path):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == model_file.parent:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", deny_model_directory)
+
+        result = tool.list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
+    def test_keeps_the_discovery_error_for_a_model_in_a_literal_glob_path(self, model_catalog, monkeypatch):
+        tool, model_file = model_catalog
+        config = tool.agent_config
+        literal_dir = model_file.parent.rename(model_file.parent.with_name("window_filters[literal]"))
+        monkeypatch.setattr(config.path_manager, "semantic_model_path", lambda datasource: literal_dir)
+
+        result = SemanticTools(agent_config=config).list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
+    def test_keeps_the_discovery_error_when_a_cached_runtime_misses_inline_models(self, model_catalog):
+        tool, model_file = model_catalog
+        model_file.unlink()
+        ontology_dir = tool.agent_config.path_manager.ontology_dir
+        ontology_dir.mkdir()
+        mapping = TEST_DATA_DIR / "ontology_inline" / "mini-flights.mapping.yaml"
+        (ontology_dir / mapping.name).write_bytes(mapping.read_bytes())
+
+        result = tool.list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
     def test_success_from_runtime(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Commerce", "Orders"]}]

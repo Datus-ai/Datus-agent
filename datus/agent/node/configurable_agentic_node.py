@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from agents import FunctionTool
@@ -139,6 +139,12 @@ class AgentRuntimeHost:
 class ConfigurableAgenticNode(AgenticNode):
     """One standard AgenticNode loop, with optional per-instance business state."""
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
+
     result_class = ConfigurableNodeResult
 
     def __init__(
@@ -254,6 +260,10 @@ class ConfigurableAgenticNode(AgenticNode):
         # Every model-visible capability is assembled once in prepare_turn.
         return None
 
+    def _prepare_turn_tools(self, ctx: StreamRunContext | None = None) -> None:
+        # The staged runtime owns tool assembly and semantic draft transitions.
+        return None
+
     def _system_prompt_template_name(self) -> str:
         return "configurable_system"
 
@@ -349,7 +359,7 @@ class ConfigurableAgenticNode(AgenticNode):
             and collect_plugin_agents(self.agent_config, plugin.spec.name).get(plugin.spec.name) != plugin
         ):
             raise ValueError(f"Plugin agent {plugin.spec.name!r} is no longer enabled with this definition")
-        self._sync_plan_mode_state(ctx.user_input)
+        self._sync_plan_mode_state(ctx.user_input, tools_prepared=False)
         self.execution_scope.host_read_roots = ()
         if self.skill_manager is not None:
             self.skill_manager.loaded_skill_roots.clear()
@@ -441,7 +451,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.tools.append(tool)
         plugin = self.definition.plugin
         self.tools.extend(bind_plugin_tools(plugin.tool_definitions if plugin else [], self._prepared.tool_bindings))
-        if self.is_in_plan_mode():
+        if ctx.user_input.plan_mode:
             self._register_plan_mode_tools()
         names = [tool.name for tool in self.tools]
         if len(names) != len(set(names)):
@@ -471,6 +481,8 @@ class ConfigurableAgenticNode(AgenticNode):
 
             apply_proxy_tools(self, self.proxy_tool_patterns, channel=getattr(self, "_proxy_tool_channel", None))
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
+        self._sync_plan_mode_state(ctx.user_input)
 
     def _apply_semantic_plan_review(self) -> None:
         from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
@@ -523,6 +535,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.permission_hooks.sql_file_allowed = self.execution_scope.allows_file
 
     async def _authorize_host_tool(self, identity: str, arguments: dict[str, Any]) -> tuple[FunctionTool, ToolContext]:
+        self._filter_permission_denied_tools()
         self._ensure_tool_transformers()
         tool = next((item for item in self.tools if tool_definition(item).tool_id == identity), None)
         if tool is None or identity not in {tool_definition(item).tool_id for item in self._native_tools}:
@@ -643,7 +656,7 @@ class ConfigurableAgenticNode(AgenticNode):
         from datus.prompts.prompt_manager import get_prompt_manager
         from datus.utils.node_utils import build_datasource_prompt_context
 
-        self._ensure_interaction_channel()
+        self._ensure_tool_transformers()
         context = build_datasource_prompt_context(self.agent_config)
         context.update(
             native_tools=", ".join(tool.name for tool in self.tools),
@@ -707,6 +720,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self._tool_transformers_applied = False
         self._filter_permission_denied_tools()
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
         return receipt
 
     def _tool_ids_allowed_by_profile(self, selected: list[str]) -> set[str]:

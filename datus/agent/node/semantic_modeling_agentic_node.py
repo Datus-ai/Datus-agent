@@ -320,6 +320,11 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             parts.append("\n".join(hints))
         return AgenticNode._build_enhanced_message(self, user_input, parts)
 
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        meta["authoring_scope"] = self.authoring_scope
+        return meta
+
     def _prepare_template_context(self, user_input: SemanticNodeInput) -> dict:
         context = super()._prepare_template_context(user_input)
         context["allow_conversational_response"] = self.execution_mode != "workflow"

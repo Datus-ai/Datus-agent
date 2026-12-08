@@ -57,7 +57,13 @@ The metric subject tree has {{ subject_tree_count }} entries. The first {{ subje
 {{ subject_tree_prompt }}
 ```
 {% else %}
-No subject tree entries were available at startup.{% if "list_metrics" in tools %} Use `list_metrics`{% if "search_metrics" in tools %} or `search_metrics`{% endif %} to find metrics.{% endif %}
+No subject tree entries were available at startup.
+{% if "search_metrics" in tools %}
+Use `search_metrics` to find metrics.
+{% endif %}
+{% if "list_metrics" in tools %}
+Use `list_metrics` to browse the metric catalog.
+{% endif %}
 
 {% endif %}
 

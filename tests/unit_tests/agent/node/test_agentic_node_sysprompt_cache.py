@@ -91,8 +91,6 @@ class _SnapshotNode(AgenticNode):
         self.build_count = 0
         self.lazy_mount_count = 0
         self.tools = []
-        # Lazy-tool wiring runs on the cache-hit path too; give the ensure
-        # methods the attributes they gate on (all "nothing to mount" here).
         self.skill_func_tool = None
         self.bash_tool = None
         self.memory_func_tool = None
@@ -376,18 +374,18 @@ class TestGetSessionSystemPrompt:
         assert next_turn._get_session_system_prompt(prompt_version="1.2") == original_prompt
         assert next_turn.build_count == 0
 
-    def test_cache_hit_mounts_lazy_tools(self, session_manager):
-        """A replayed prompt advertises skill/bash/memory tools — the hit path
-        must run the (skipped) build's tool-mounting side effect."""
-        node1 = _SnapshotNode(session_manager, _agent_config())
-        node1._get_session_system_prompt(prompt_version="1.2")
+    def test_snapshot_hit_keeps_the_prepared_tool_list(self, session_manager):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node._prepare_turn_tools()
+        original = node._get_session_system_prompt(prompt_version="1.2")
 
-        # Fresh instance resuming the session: pure cache hit, no build.
-        node2 = _SnapshotNode(session_manager, _agent_config())
-        node2.session_id = node1.session_id
-        node2._get_session_system_prompt(prompt_version="1.2")
-        assert node2.build_count == 0
-        assert node2.lazy_mount_count == 1
+        resumed = _SnapshotNode(session_manager, _agent_config())
+        resumed._prepare_turn_tools()
+        tools = resumed.tools
+        assert resumed._get_session_system_prompt(prompt_version="1.2") == original
+        assert resumed.build_count == 0
+        assert resumed.lazy_mount_count == 1
+        assert resumed.tools is tools
 
     def test_language_switch_rebuilds(self, session_manager):
         """``language`` is a per-request Chat API field: a user switching the UI
@@ -492,8 +490,10 @@ class TestBoundDatabaseSkillSnapshot:
         no_manager.permission_manager = None
         assert no_manager._visible_tool_names() == set()
         no_manager._system_prompt_snapshot_meta(None)
+        allowed._prepare_turn_tools()
         assert '<skill name="snapshot-guide">' in allowed._get_session_system_prompt()
         denied = make_node("deny")
+        denied._prepare_turn_tools()
         assert "<available_skills>" not in denied._get_session_system_prompt()
         assert all(tool.name != "load_skill" for tool in denied.tools)
 
