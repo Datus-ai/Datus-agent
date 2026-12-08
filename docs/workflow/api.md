@@ -10,7 +10,8 @@ The Datus Agent Workflow API Service is a RESTful API that exposes the power of 
 
 ```bash
 # Start the API service
-python -m datus.api.main --host 0.0.0.0 --port 8000
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python -m datus.api.main --port 8000
 
 # Start with multiple workers
 python -m datus.api.main --workers 4 --port 8000
@@ -29,6 +30,7 @@ The API uses OAuth2 client credentials authentication:
 
 ```bash
 curl -X POST "http://localhost:8000/auth/token" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "client_id=your_client_id&client_secret=your_client_secret&grant_type=client_credentials"
 ```
@@ -37,6 +39,7 @@ curl -X POST "http://localhost:8000/auth/token" \
 
 ```bash
 curl -X POST "http://localhost:8000/workflows/run" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Authorization: Bearer your_jwt_token" \
   -H "Content-Type: application/json" \
   -d '{"workflow": "fixed", "datasource": "your_db", "task": "Show me users"}'
@@ -68,6 +71,7 @@ Obtain JWT access token.
 **Request:**
 ```http
 POST /auth/token
+X-Datus-API-Token: <token>
 Content-Type: application/x-www-form-urlencoded
 
 client_id=your_client_id&client_secret=your_client_secret&grant_type=client_credentials
@@ -109,6 +113,7 @@ Execute a workflow to convert natural language to SQL.
 
 **Request Headers:**
 ```yaml
+X-Datus-API-Token: <token>
 Authorization: Bearer your_jwt_token
 Content-Type: application/json
 ```
@@ -157,6 +162,7 @@ Content-Type: application/json
 
 **Request Headers:**
 ```yaml
+X-Datus-API-Token: <token>
 Authorization: Bearer your_jwt_token
 Content-Type: application/json
 Accept: text/event-stream

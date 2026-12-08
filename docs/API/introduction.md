@@ -14,11 +14,11 @@ The HTTP service shares the same configuration, knowledge base, and agent capabi
 
 ## Authentication model
 
-The open-source build ships a header-based identification scheme. There is no token; the caller identifies itself
-by sending a `X-Datus-User-Id` header whose value matches `^[A-Za-z0-9_-]+$`. When omitted, requests run under a
-default unscoped session; when present, the user id is used to isolate chat sessions and tool state per user.
+Set `DATUS_API_TOKEN` before starting the server. Send the token in the `X-Datus-API-Token` header on API calls.
+The optional `X-Datus-User-Id` header scopes the authorized caller's sessions and tool state. Its value must match `^[A-Za-z0-9_-]+$`.
 
 ```
+X-Datus-API-Token: <token>
 X-Datus-User-Id: alice
 ```
 

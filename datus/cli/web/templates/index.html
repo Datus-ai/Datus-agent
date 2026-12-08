@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="https://docs.datus.ai/assets/logo-light.png" />
-    <title>Datus Chatbot</title>
+    <title>{{ title }}</title>
 
     <!-- Load the global React runtime before the chatbot bundle. -->
     <script src="{{ react_js }}"></script>
@@ -26,6 +26,19 @@
           'Helvetica Neue', Arial, sans-serif;
       }
 
+      #login {
+        margin: 12vh auto;
+        max-width: 22rem;
+        display: grid;
+        gap: 0.75rem;
+        padding: 1.5rem;
+      }
+
+      #login input, #login button {
+        font: inherit;
+        padding: 0.5rem;
+      }
+
       #chatbot-root {
         width: 100%;
         height: 100%;
@@ -34,13 +47,61 @@
   </head>
 
   <body>
+    <form id="login" method="post">
+      <label for="api-token">Datus API token</label>
+      <input id="api-token" type="password" autocomplete="current-password" required />
+      <button type="submit">{{ open_label }}</button>
+      <span id="login-status" role="status"></span>
+    </form>
     <div id="chatbot-root"></div>
 
     <script>
-      DatusChatbot.initChatbot({
-        el: '#chatbot-root',
-        requestOrigin: {{ request_origin_json }} || window.location.origin,
-        userName: {{ user_name_json }} || 'User',
+      document.getElementById('login').addEventListener('submit', async function (event) {
+        event.preventDefault();
+        const token = document.getElementById('api-token').value;
+        const headers = {'X-Datus-API-Token': token};
+        const requestOrigin = new URL('.', window.location.href).href.replace(/\/$/, '');
+        const status = document.getElementById('login-status');
+        try {
+          const slug = new URLSearchParams(window.location.search).get('dashboard');
+          if (slug) {
+            const detail = await fetch(requestOrigin + '/api/v1/dashboard/detail?' + new URLSearchParams({slug}), {
+              headers, redirect: 'error',
+            });
+            if (!detail.ok) {
+              status.textContent = detail.status === 401 ? 'Invalid API token.' : 'Unable to open dashboard.';
+              return;
+            }
+            const result = await detail.json();
+            if (!result.success) {
+              status.textContent = result.errorMessage || 'Dashboard unavailable in this project.';
+              return;
+            }
+            DatusArtifact.initDashboard({
+              rootId: 'chatbot-root',
+              detail: result.data,
+              queryEndpoint: requestOrigin + '/api/v1/dashboard/query',
+              queryHeaders: headers,
+            });
+            this.remove();
+            return;
+          }
+          const response = await fetch(requestOrigin + '/api/v1/auth', {method: 'HEAD', headers, redirect: 'error'});
+          if (!response.ok) {
+            status.textContent = response.status === 401 ? 'Invalid API token.' : 'Access denied.';
+            return;
+          }
+        } catch {
+          status.textContent = 'Unable to reach the Datus API.';
+          return;
+        }
+        this.remove();
+        DatusChatbot.initChatbot({
+          el: '#chatbot-root',
+          requestOrigin,
+          headers,
+          userName: {{ user_name_json }} || 'User',
+        });
       });
     </script>
   </body>
