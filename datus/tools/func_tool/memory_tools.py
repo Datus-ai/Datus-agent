@@ -162,9 +162,14 @@ class MemoryFuncTool(BaseTool):
                 match_content = existing
                 if not new_string and old_string.endswith("\n") and not existing.endswith("\n"):
                     # The prompt displays the final line with a newline; add_memory stores it without one.
-                    # Count matches against both terminated lines and the final line before deleting.
                     entry = old_string[:-1]
                     if existing == entry or existing.endswith("\n" + entry):
+                        # The displayed EOF adds one match. Any on-disk match, even an
+                        # overlapping multiline one, makes the requested deletion ambiguous.
+                        if old_string in existing:
+                            return FuncToolResult(
+                                success=0, error="old_string must match exactly once. Provide more surrounding context."
+                            )
                         match_content += "\n"
                 new_content, error = apply_single_replacement(match_content, old_string, new_string)
                 if error is not None:
