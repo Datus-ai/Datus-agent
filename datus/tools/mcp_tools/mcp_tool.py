@@ -413,9 +413,8 @@ def _parse_header_from_parts(parts: List[str]) -> Dict[str, str]:
 
     # fallback: token-level parse like `Token: 1234a, header2: 1`
     tokens = parts[:]
-    if tokens and tokens[0].startswith("{"):
-        tokens[0] = tokens[0][1:] or ""
-    if tokens and tokens[-1].endswith("}"):
+    if tokens and tokens[0].startswith("{") and tokens[-1].endswith("}"):
+        tokens[0] = tokens[0][1:]
         tokens[-1] = tokens[-1][:-1] or ""
     flattened = []
     for t in tokens:
@@ -555,13 +554,11 @@ def parse_command_string(s: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
         header: Dict[str, str] = {}
         for i, t in enumerate(tokens):
             if t == "--header":
-                # collect header tokens until token that ends with '}'
+                # Header values may contain environment references with their own braces.
                 j = i + 1
                 parts = []
-                while j < n:
+                while j < n and not tokens[j].startswith("--"):
                     parts.append(tokens[j])
-                    if tokens[j].endswith("}"):
-                        break
                     j += 1
                 if parts:
                     header = _parse_header_from_parts(parts)

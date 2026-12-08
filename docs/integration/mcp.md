@@ -123,6 +123,8 @@ claude mcp add --scope project --transport sse datus "http://127.0.0.1:8000/sse/
 
 Claude Desktop requires [mcp-remote](https://www.npmjs.com/package/mcp-remote) to connect to a remote MCP server.
 
+Launch Claude Desktop with `DATUS_MCP_AUTH_HEADER` set in its environment to the full header value, including the `Bearer ` prefix. In a shell that already has the token, use `export DATUS_MCP_AUTH_HEADER="Bearer ${DATUS_MCP_TOKEN}"` (PowerShell: `$env:DATUS_MCP_AUTH_HEADER = "Bearer $env:DATUS_MCP_TOKEN"`). The space-free argument below lets `mcp-remote` expand the variable after `npx` starts, including on Windows.
+
 Start the Datus MCP server, then configure Claude Desktop using the following script:
 
 ```bash
@@ -141,7 +143,7 @@ cat > ~/Library/Application\ Support/Claude/claude_desktop_config.json << EOF
         "--transport",
         "sse-only",
         "--header",
-        "Authorization: Bearer \${DATUS_MCP_TOKEN}"
+        "Authorization:\${DATUS_MCP_AUTH_HEADER}"
       ],
       "env": {
         "PATH": "$NODE_BIN_DIR:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
@@ -165,7 +167,7 @@ Or manually add the following to your `claude_desktop_config.json`:
         "--transport",
         "sse-only",
         "--header",
-        "Authorization: Bearer ${DATUS_MCP_TOKEN}"
+        "Authorization:${DATUS_MCP_AUTH_HEADER}"
       ]
     }
   }
@@ -220,7 +222,7 @@ For MCP clients that support stdio transport:
 }
 ```
 
-For MCP clients that support HTTP/SSE transport:
+The HTTP/SSE examples below use Datus client syntax. Other clients expand environment variables according to their own configuration format. In Cursor, use `Bearer ${env:DATUS_MCP_TOKEN}` in the Authorization header. [Cursor MCP configuration](https://cursor.com/docs/context/mcp#config-interpolation)
 
 - **SSE:**
 ```json
@@ -228,7 +230,7 @@ For MCP clients that support HTTP/SSE transport:
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/sse/<your datasource>",
-      "transport": "sse",
+      "type": "sse",
       "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
@@ -241,7 +243,7 @@ For MCP clients that support HTTP/SSE transport:
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/mcp/<your datasource>",
-      "transport": "http",
+      "type": "http",
       "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }

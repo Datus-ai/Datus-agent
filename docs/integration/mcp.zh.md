@@ -107,6 +107,8 @@ claude mcp add --scope project --transport sse datus "http://127.0.0.1:8000/sse/
 
 Claude Desktop 需要通过 [mcp-remote](https://www.npmjs.com/package/mcp-remote) 连接远程 MCP 服务。
 
+启动 Claude Desktop 前，在它继承的环境中把 `DATUS_MCP_AUTH_HEADER` 设为包含 `Bearer ` 前缀的完整值。如果当前 shell 已配置令牌，可执行 `export DATUS_MCP_AUTH_HEADER="Bearer ${DATUS_MCP_TOKEN}"`。PowerShell 可用 `$env:DATUS_MCP_AUTH_HEADER = "Bearer $env:DATUS_MCP_TOKEN"`。下例的参数不含空格，由 `mcp-remote` 在 `npx` 启动后展开，Windows 也能正确传参。
+
 启动 Datus MCP 服务后，使用以下脚本配置 Claude Desktop：
 
 ```bash
@@ -125,7 +127,7 @@ cat > ~/Library/Application\ Support/Claude/claude_desktop_config.json << EOF
         "--transport",
         "sse-only",
         "--header",
-        "Authorization: Bearer \${DATUS_MCP_TOKEN}"
+        "Authorization:\${DATUS_MCP_AUTH_HEADER}"
       ],
       "env": {
         "PATH": "$NODE_BIN_DIR:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
@@ -149,7 +151,7 @@ EOF
         "--transport",
         "sse-only",
         "--header",
-        "Authorization: Bearer ${DATUS_MCP_TOKEN}"
+        "Authorization:${DATUS_MCP_AUTH_HEADER}"
       ]
     }
   }
@@ -204,7 +206,7 @@ EOF
 }
 ```
 
-支持 HTTP/SSE 传输的 MCP 客户端：
+以下 HTTP/SSE 示例使用 Datus 客户端的配置格式。其他客户端请使用各自的环境变量引用语法。例如，Cursor 的 Authorization 请求头应写为 `Bearer ${env:DATUS_MCP_TOKEN}`。[Cursor MCP 配置](https://cursor.com/docs/context/mcp#config-interpolation)
 
 - **SSE：**
 ```json
@@ -212,7 +214,7 @@ EOF
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/sse/<your datasource>",
-      "transport": "sse",
+      "type": "sse",
       "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }
@@ -225,7 +227,7 @@ EOF
   "mcpServers": {
     "DatusServer": {
       "url": "http://127.0.0.1:8000/mcp/<your datasource>",
-      "transport": "http",
+      "type": "http",
       "headers": {"Authorization": "Bearer ${DATUS_MCP_TOKEN}"}
     }
   }

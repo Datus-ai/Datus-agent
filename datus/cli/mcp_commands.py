@@ -212,7 +212,7 @@ class MCPCommands:
         if not rest:
             self._run_menu(seed_view="add_form")
             return
-        raw = " ".join(rest)
+        raw = shlex.join(rest)
         try:
             transport_type, server_name, config_params = parse_command_string(raw)
         except Exception as exc:

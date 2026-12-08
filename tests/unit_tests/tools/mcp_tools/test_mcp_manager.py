@@ -214,6 +214,15 @@ class TestMCPManagerPersistence:
         instance, _ = manager._create_server_instance(manager.get_server_config("remote"))
         assert instance.params["headers"]["Authorization"] == "Bearer rotated-test-value"
 
+    def test_mixed_case_public_media_types_survive_filter_edit(self, tmp_path):
+        headers = {"cOnTeNt-TyPe": "Application/JSON", "Accept": "Application/JSON, Text/Event-Stream"}
+        manager = _make_manager(tmp_path)
+        server = HTTPServerConfig(name="remote", url="https://example.org", headers=headers)
+        assert manager.add_server(server)[0]
+        manager = _make_manager(tmp_path)
+        assert manager.set_tool_filter("remote", ToolFilterConfig())[0]
+        assert json.loads(manager.config_path.read_text())["mcpServers"]["remote"]["headers"] == headers
+
     @pytest.mark.parametrize("value", ["literal-test-value", "${MISSING:-literal-test-value}"])
     def test_refuse_persisting_literal_headers(self, tmp_path, value):
         manager = _make_manager(tmp_path)

@@ -101,6 +101,21 @@ class TestDispatch:
             cmds.cmd_mcp("add --transport stdio srv python")
         cmds.mcp_tool.add_server.assert_called_once_with(name="srv", type="stdio", command="python")
 
+    def test_add_keeps_header_reference_with_spaces_and_braces(self, commands):
+        cmds, _ = commands
+        cmds.mcp_tool.add_server.return_value = _ok(result={"name": "api-server"})
+        cmds.cmd_mcp(
+            "add --transport sse api-server https://example.org/sse "
+            "--header 'Authorization: Bearer ${MCP_TOKEN}' --timeout 30"
+        )
+        cmds.mcp_tool.add_server.assert_called_once_with(
+            name="api-server",
+            type="sse",
+            url="https://example.org/sse",
+            headers={"Authorization": "Bearer ${MCP_TOKEN}"},
+            timeout=30.0,
+        )
+
     def test_add_parse_failure_prints_error(self, commands):
         cmds, cli = commands
         with patch("datus.cli.mcp_commands.parse_command_string", side_effect=ValueError("bad")):

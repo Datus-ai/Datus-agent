@@ -59,7 +59,7 @@ _HEADER_MIGRATION = (
 
 def _has_unsafe_header_values(config: MCPConfig) -> bool:
     return any(
-        not _HEADER_REFERENCE.fullmatch(value) and value not in _PUBLIC_HEADER_VALUES.get(name.lower(), ())
+        not _HEADER_REFERENCE.fullmatch(value) and value.lower() not in _PUBLIC_HEADER_VALUES.get(name.lower(), ())
         for server in config.servers.values()
         for name, value in (getattr(server, "headers", None) or {}).items()
     )
