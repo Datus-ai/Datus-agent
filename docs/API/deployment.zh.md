@@ -85,7 +85,10 @@ datus-api --daemon --pid-file /var/run/datus-api.pid --daemon-log-file /var/log/
 `datus --web` 使用相同的环境变量，在打开的页面输入令牌即可。页面刷新后需要重新输入。
 使用反向代理时，将客户端请求的主机名加入 `DATUS_ALLOWED_HOSTS`，通过 HTTPS 传输令牌。
 独立前端还需配置完整来源，例如 `DATUS_CORS_ORIGINS=https://studio.example.com`。
-直接通过 `file://` 打开的导出仪表盘无法调用实时查询；实时查询客户端需要受信任的 HTTP(S) 来源和 API 令牌。
+
+代理终止 TLS 时，请保留公网 `Host`，覆盖客户端传入的 `X-Forwarded-Proto` 为 `https`，并用 Uvicorn 的 `FORWARDED_ALLOW_IPS` 指定可信代理的地址。如果上游仍看到 HTTP，在 `DATUS_CORS_ORIGINS` 中列出浏览器使用的完整 HTTPS 来源，例如 `https://agent.example.com`（非默认端口也要写出）。仅配置主机名可以通过登录 HEAD 检查，但带 Origin 的 POST 仍会被拒绝。
+
+从导出的 `index.html` 点击 **Open live dashboard**，在 `datus --web` 页面输入令牌。服务从当前项目读取该仪表盘并执行实时查询。旧导出也可以直接打开 `http://localhost:8501/?dashboard=<slug>`。离线部署可通过 `--report-dist` 指定可信的渲染器包目录，通过 `--chatbot-dist` 提供本地 React 运行时。
 
 ## 配置文件解析优先级
 

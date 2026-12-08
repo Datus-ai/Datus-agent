@@ -12,6 +12,7 @@ Prerequisites:
     playwright install chromium
     Set DATUS_TEST_CHATBOT_DIST to the published @datus/web-chatbot dist directory
     with react.production.min.js from react@18.3.1 added alongside the bundle.
+    Set DATUS_TEST_ARTIFACT_DIST to the published @datus/web-artifact-render dist directory.
 """
 
 import json
@@ -23,9 +24,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.integration.api.test_api_chat import parse_sse_body
 from tests.nightly_requirements import import_required
@@ -89,7 +92,13 @@ def web_token():
 
 @pytest.fixture(scope="module")
 def web_server(web_artifacts, web_token):
-    """Start the FastAPI web chatbot server, wait for ready, yield URL, then terminate."""
+    with _web_server(web_artifacts, web_token, PROJECT_ROOT / "tests/conf/agent.yml", "ssb_sqlite") as url:
+        yield url
+
+
+@contextmanager
+def _web_server(web_artifacts, web_token, config, datasource, extra_args=()):
+    """Start the FastAPI web server with the project's own config and datasource."""
     chatbot_dist = local_chatbot_dist()
     log_path = web_artifacts / "server.log"
     log_file = log_path.open("w", encoding="utf-8")
@@ -113,9 +122,10 @@ def web_server(web_artifacts, web_token):
                     "--host",
                     "127.0.0.1",
                     "--config",
-                    str(PROJECT_ROOT / "tests" / "conf" / "agent.yml"),
+                    str(config),
                     "--datasource",
-                    "ssb_sqlite",
+                    datasource,
+                    *extra_args,
                 ],
                 env={**os.environ, "DATUS_API_TOKEN": web_token},
                 stdout=log_file,
@@ -241,3 +251,76 @@ class TestWebE2E:
         ]
         assert any(re.search(rf"\b{count}\b", json.dumps(result)) for result in sql_results), sql_results
         expect(root).to_contain_text(re.compile(rf"Europe has\s+{count}\s+customers", re.I), timeout=15_000)
+
+
+def test_exported_dashboard_live_query(page, tmp_path, web_token):
+    from datus.agent.node.visual_artifact.dashboard_html_renderer import render_dashboard_html
+
+    renderer_dist = Path(os.environ["DATUS_TEST_ARTIFACT_DIST"])
+    database = tmp_path / "sales.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE orders (amount INTEGER)")
+        db.executemany("INSERT INTO orders VALUES (?)", [(19,), (24,)])
+    config = tmp_path / "agent.yml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "home": str(tmp_path / ".datus"),
+                    "project_root": str(tmp_path),
+                    "services": {"datasources": {"sales": {"type": "sqlite", "uri": str(database)}}},
+                }
+            }
+        )
+    )
+    board = tmp_path / "dashboards" / "orders"
+    (board / "render").mkdir(parents=True)
+    (board / "queries").mkdir()
+    (board / "manifest.json").write_text(
+        json.dumps(
+            {
+                "slug": "orders",
+                "name": "Orders",
+                "description": "Order totals",
+                "kind": "dashboard",
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+        )
+    )
+    (board / "render/app.jsx").write_text("""
+import React from 'react';
+import { useDatusArtifact } from '@datus/web-artifact';
+export default function App() {
+  const { useQuerySql } = useDatusArtifact();
+  const { data } = useQuerySql('queries/order_total');
+  return <p>Order total {data?.rows?.[0]?.total}</p>;
+}
+""")
+    (board / "queries/order_total.sql.j2").write_text("SELECT SUM(amount) AS total FROM orders")
+    (board / "queries/order_total.params.json").write_text(
+        json.dumps(
+            {
+                "slug": "order_total",
+                "datasource": "sales",
+                "params": [],
+                "columns": [{"name": "total", "type": "integer"}],
+                "saved_at": "2026-01-01T00:00:00Z",
+                "sample_row_count": 1,
+            }
+        )
+    )
+    with _web_server(tmp_path, web_token, config, "sales", ("--report-dist", str(renderer_dist))) as web_url:
+        endpoint = f"{web_url}/api/v1/dashboard/query"
+        export = render_dashboard_html(project_root=tmp_path, dashboard_slug="orders", query_endpoint=endpoint)
+        assert web_token not in export.read_text()
+        page.route("https://**/*", lambda route: route.abort())
+        page.goto(export.as_uri())
+        page.get_by_role("link", name="Open live dashboard").click()
+        page.get_by_label("Datus API token").fill(web_token)
+        with page.expect_response(lambda res: res.url == endpoint and res.request.method == "POST") as query:
+            page.get_by_role("button", name="Open dashboard").click()
+        assert query.value.request.frame == page.main_frame
+        assert query.value.request.headers["x-datus-api-token"] == web_token
+        assert query.value.status == 200
+        assert query.value.json()["data"]["rows"] == [{"total": 43}]
+        expect(page.frame_locator("iframe").get_by_text("Order total 43")).to_be_visible()

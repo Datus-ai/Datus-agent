@@ -85,7 +85,10 @@ Set the token before starting the service. Clients send it in the `X-Datus-API-T
 For `datus --web`, set the same environment variable and enter the token on the landing page. Reloading the page requires signing in again.
 For a reverse proxy, add the hostname clients use to `DATUS_ALLOWED_HOSTS` and use HTTPS to transport the token.
 For a separate frontend, also set its exact origin, for example `DATUS_CORS_ORIGINS=https://studio.example.com`.
-Exported dashboards opened via `file://` cannot issue live queries. Live-query clients require a trusted HTTP(S) origin and the API token.
+
+When terminating TLS at a proxy, preserve the public `Host`, overwrite the incoming `X-Forwarded-Proto` with `https`, and set Uvicorn’s `FORWARDED_ALLOW_IPS` to the trusted proxy address. If the upstream still sees HTTP, include the browser’s exact HTTPS origin in `DATUS_CORS_ORIGINS`, for example `https://agent.example.com` (include any non-default port). Allowing the hostname alone lets the login HEAD check pass while browser POSTs carrying Origin are rejected.
+
+From an exported `index.html`, select **Open live dashboard** and enter the token on the `datus --web` page. The server loads that dashboard from the current project and runs its live queries. For older exports, open `http://localhost:8501/?dashboard=<slug>` directly. For offline deployments, pass a trusted renderer bundle directory via `--report-dist` and supply the local React runtime via `--chatbot-dist`.
 
 ## Configuration resolution priority
 

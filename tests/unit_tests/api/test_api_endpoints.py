@@ -390,6 +390,31 @@ class TestApiAccess:
         assert response.headers["cache-control"] == "no-store"
         assert client.head(path, headers={"Host": "[::1]:8000", "Origin": "http://[::1]:8000"}).status_code == 204
 
+    @pytest.mark.parametrize("allow_external_origin", [False, True])
+    def test_browser_post_behind_tls_terminating_proxy(self, monkeypatch, allow_external_origin):
+        from datus.api.service import create_app
+
+        host = "agent.example.test"
+        origin = f"https://{host}"
+        monkeypatch.setenv("DATUS_ALLOWED_HOSTS", host)
+        monkeypatch.setenv("DATUS_CORS_ORIGINS", origin if allow_external_origin else "")
+        app = create_app(argparse.Namespace())
+        app.state.api_token = "test-token"
+        # The proxy preserved Host. Uvicorn sees an HTTP scope because it did
+        # not trust the forwarded protocol from this hop.
+        client = TestClient(app, base_url=f"http://{host}", headers={"X-Datus-API-Token": "test-token"})
+        assert client.head("/api/v1/auth").status_code == 204
+        response = client.post(
+            "/auth/token",
+            headers={"Origin": origin},
+            data={
+                "client_id": "datus_client",
+                "client_secret": "datus_secret_key",
+                "grant_type": "client_credentials",
+            },
+        )
+        assert response.status_code == (200 if allow_external_origin else 403)
+
     def test_preflight_and_requests_from_explicit_origin(self, monkeypatch):
         from datus.api.service import create_app
 

@@ -12,7 +12,7 @@ For interactive BI dashboards on Superset or another external platform, ask the 
 
 ## Quick Start
 
-First confirm `datus --web` is running locally — the dashboard's filters need this backend to answer queries:
+Set `DATUS_API_TOKEN` and start `datus --web` in the project containing the dashboard. See the [API deployment guide](../API/deployment.md) for token setup.
 
 ```bash
 uv run datus --datasource <your_datasource> --web
@@ -44,7 +44,7 @@ Add an "AOV range" filter to dashboard store_sales_overview.
 In "Store Sales Overview", switch the monthly aggregation to weekly.
 ```
 
-Once the dashboard is built, the chat panel prints the HTML file's absolute path together with the `datus --web --datasource <ds>` command anyone else needs to run before opening that file — open the HTML in a browser and the dashboard is live. Closing and reopening it later requires no re-build.
+Open the exported HTML, select **Open live dashboard**, and enter the API token on the Datus Web page. The viewer loads the project's current dashboard and queries its datasource as you change filters.
 
 ## Start from a Metric or Your Own SQL
 
@@ -127,7 +127,7 @@ agent:
 | `web_port` | No | Port baked into the HTML's filter-query endpoint | `8501` |
 | `query_endpoint` | No | Full URL override; takes precedence over `web_host` + `web_port` composition | Composed from `web_host` + `web_port` |
 
-> When you share the generated HTML with someone else, they'll need to start the backend locally with the same `datus --web --datasource <ds>` command. If the host or port differs, update `web_host` / `web_port` in `agent.yml` accordingly — or set `query_endpoint` directly — so the URL baked into the HTML matches the actual backend.
+> When you share the generated HTML with someone else, they'll need the project's dashboard files, datasource, and an authorized `datus --web` session. If the host or port differs, update `web_host` / `web_port` in `agent.yml` accordingly — or set `query_endpoint` directly — so the URL baked into the HTML matches the actual backend.
 
 ## Tips for Better Prompts
 

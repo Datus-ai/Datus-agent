@@ -119,6 +119,22 @@ class TestCreateWebApp:
             assert app is mock_app
             mock_create_app.assert_called_once()
 
+    def test_dashboard_page_uses_operator_renderer(self, tmp_path):
+        from fastapi.testclient import TestClient
+
+        from datus.cli.web.chatbot import create_web_app
+
+        for name in ("index.umd.js", "index.css"):
+            (tmp_path / name).write_text("/* local renderer */")
+        app = create_web_app(argparse.Namespace(datasource="test", report_dist=str(tmp_path)))
+        client = TestClient(app, base_url="http://localhost")
+        response = client.get("/", params={"dashboard": "orders"})
+        assert response.status_code == 200
+        assert "Open dashboard" in response.text
+        assert 'src="artifact-assets/index.umd.js"' in response.text
+        assert client.get("/artifact-assets/index.umd.js").text == "/* local renderer */"
+        assert client.get("/api/v1/dashboard/detail?slug=orders").status_code == 401
+
     def test_mounts_chatbot_assets_when_dist_exists(self, tmp_path):
         """Static files should be mounted when dist directory exists."""
         from datus.cli.web.chatbot import create_web_app

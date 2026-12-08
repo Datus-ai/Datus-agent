@@ -555,14 +555,22 @@ jobs:
           mkdir -p "$chatbot_root"
           chatbot_version=$(uv run --no-sync python -c 'from datus.cli.web.chatbot import _CDN_CHATBOT_VERSION; print(_CDN_CHATBOT_VERSION)')
           react_version=$(uv run --no-sync python -c 'from datus.cli.web.chatbot import _CDN_REACT_VERSION; print(_CDN_REACT_VERSION)')
-          npm pack "@datus/web-chatbot@$chatbot_version" "react@$react_version" \
+          artifact_version=$(uv run --no-sync python -c 'from datus.agent.node.visual_artifact._artifact_html_renderer import _CDN_BUNDLE_VERSION; print(_CDN_BUNDLE_VERSION)')
+          npm pack "@datus/web-chatbot@$chatbot_version" "react@$react_version" "@datus/web-artifact-render@$artifact_version" \
             --ignore-scripts --json --registry=https://registry.npmjs.org \
             --fetch-timeout=60000 --fetch-retries=2 \
             --pack-destination "$chatbot_root" > "$chatbot_root/pack.json"
-          chatbot_archive=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[0]["filename"])' "$chatbot_root/pack.json")
-          react_archive=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[1]["filename"])' "$chatbot_root/pack.json")
+          archive_for() {
+            python3 -c 'import json, sys; print(next(p["filename"] for p in json.load(open(sys.argv[1])) if p["name"] == sys.argv[2]))' "$chatbot_root/pack.json" "$1"
+          }
+          chatbot_archive=$(archive_for "@datus/web-chatbot")
+          react_archive=$(archive_for react)
           tar -xzf "$chatbot_root/$chatbot_archive" -C "$chatbot_root" --strip-components=1 package/dist
           tar -xOf "$chatbot_root/$react_archive" package/umd/react.production.min.js > "$chatbot_root/dist/react.production.min.js"
+          artifact_archive=$(archive_for "@datus/web-artifact-render")
+          mkdir -p "$chatbot_root/artifact"
+          tar -xzf "$chatbot_root/$artifact_archive" -C "$chatbot_root/artifact" --strip-components=1 package/dist
+          echo "DATUS_TEST_ARTIFACT_DIST=$chatbot_root/artifact/dist" >> "$GITHUB_ENV"
           test -s "$chatbot_root/dist/react.production.min.js"
           test -s "$chatbot_root/dist/datus-chatbot.css"
           test -s "$chatbot_root/dist/datus-chatbot.umd.js"

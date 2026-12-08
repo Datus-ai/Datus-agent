@@ -17,12 +17,14 @@ import os
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from datus.agent.node.visual_artifact._artifact_html_renderer import CDN_BUNDLE_CSS, CDN_BUNDLE_JS
 from datus.api.auth.access import configured_token
 from datus.api.service import create_app
 from datus.configuration.logging_config import resolve_logging_arguments
@@ -141,17 +143,34 @@ def create_web_app(args: argparse.Namespace) -> FastAPI:
     user_name = getattr(args, "user_name", None) or os.getenv("USER", "User")
 
     # Escape the HTML script delimiter in the inline JSON string.
-    static_html = (
-        html_template.replace("{{ chatbot_css }}", chatbot_css)
-        .replace("{{ chatbot_js }}", chatbot_js)
-        .replace("{{ react_js }}", react_js)
-        .replace("{{ user_name_json }}", json.dumps(user_name).replace("<", "\\u003c"))
+    html_template = html_template.replace("{{ react_js }}", react_js).replace(
+        "{{ user_name_json }}", json.dumps(user_name).replace("<", "\\u003c")
     )
 
-    # Override the default JSON root endpoint with the chatbot page
+    def render_page(css: str, js: str, title: str, button: str) -> str:
+        return (
+            html_template.replace("{{ chatbot_css }}", css)
+            .replace("{{ chatbot_js }}", js)
+            .replace("{{ title }}", title)
+            .replace("{{ open_label }}", button)
+        )
+
+    chatbot_html = render_page(chatbot_css, chatbot_js, "Datus Chatbot", "Open chatbot")
+    dashboard_css, dashboard_js = CDN_BUNDLE_CSS, CDN_BUNDLE_JS
+    if report_dist := getattr(args, "report_dist", None):
+        dist = Path(report_dist).expanduser().resolve()
+        if not all((dist / name).is_file() for name in ("index.css", "index.umd.js")):
+            raise ValueError("--report-dist requires index.css and index.umd.js for the web viewer")
+        app.mount("/artifact-assets", StaticFiles(directory=dist), name="artifact-assets")
+        dashboard_css, dashboard_js = "artifact-assets/index.css", "artifact-assets/index.umd.js"
+    dashboard_html = render_page(dashboard_css, dashboard_js, "Datus Dashboard", "Open dashboard")
+
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-    async def chatbot_page() -> HTMLResponse:
-        return HTMLResponse(content=static_html, headers={"Content-Security-Policy": "frame-ancestors 'none'"})
+    async def chatbot_page(dashboard: str = "") -> HTMLResponse:
+        return HTMLResponse(
+            content=dashboard_html if dashboard else chatbot_html,
+            headers={"Content-Security-Policy": "frame-ancestors 'none'"},
+        )
 
     return app
 

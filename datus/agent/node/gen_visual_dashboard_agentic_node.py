@@ -224,7 +224,7 @@ class GenVisualDashboardAgenticNode(
             f"Live queries will be served from {query_endpoint}.\n"
             f"Start the query backend with:\n"
             f"  {web_command}\n"
-            "Then open the HTML file in a browser (the CLI auto-opens it unless you passed --no-open-report)."
+            "Open the exported HTML. For standalone queries, select Open live dashboard and sign in with DATUS_API_TOKEN."
         )
         return ActionHistory.create_action(
             role=ActionRole.WORKFLOW,
