@@ -22,6 +22,9 @@ class ChannelAdapter(ABC):
     (WebSocket, Stream SDK, Socket Mode, etc.) — no inbound webhooks.
     """
 
+    # Adapters that send cumulative snapshots can opt in to timed delta batching.
+    batch_stream_deltas = False
+
     def __init__(
         self,
         channel_id: str,

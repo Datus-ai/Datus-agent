@@ -19,6 +19,9 @@ from datus.api.models.cli_models import (
     SSEMessageData,
     SSEMessagePayload,
 )
+from datus.api.services.chat_task_manager import ChatTask, ChatTaskManager
+from datus.gateway.adapters.feishu import FeishuAdapter
+from datus.gateway.adapters.wecom import WeComAdapter
 from datus.gateway.bridge import _MAX_BOT_MSG_MAP, ChannelBridge
 from datus.gateway.channel.base import ChannelAdapter
 from datus.gateway.models import (
@@ -1512,6 +1515,65 @@ class TestStreamIdAndFinalize:
         task_manager = MagicMock()
         bridge = ChannelBridge(agent_config, task_manager)
         return bridge, adapter, task_manager
+
+    @pytest.mark.parametrize("adapter_class", [FeishuAdapter, WeComAdapter])
+    @pytest.mark.asyncio
+    async def test_batches_streaming_deltas_and_flushes_before_finalize(self, tmp_path, adapter_class):
+        agent_config = MagicMock(session_dir=str(tmp_path / "sessions"))
+        manager = ChatTaskManager()
+        task = ChatTask("stream-test", None)
+        manager.start_chat = AsyncMock(return_value=task)
+        bridge = ChannelBridge(agent_config, manager)
+        adapter = adapter_class("ch1", {}, bridge)
+        adapter.add_reaction = AsyncMock()
+        adapter.remove_reaction = AsyncMock()
+        replies = asyncio.Queue()
+        adapter.finalize_stream = AsyncMock(side_effect=lambda stream_id: replies.put_nowait(None))
+
+        async def record(message):
+            replies.put_nowait(message)
+
+        adapter.send_message = AsyncMock(side_effect=record)
+
+        async def push(event):
+            async with task.condition:
+                task.events.append(event)
+                task.condition.notify_all()
+
+        handler = asyncio.create_task(bridge.handle_message(_make_inbound("q"), adapter))
+        try:
+            async with asyncio.timeout(3):
+                await push(_make_sse_thinking("first"))
+                assert (await replies.get()).text == "first"
+
+                # Separate producer ticks model deltas arriving while the stream is live.
+                for text in (" second", " third", " fourth"):
+                    await push(_make_sse_thinking(text))
+                    await asyncio.sleep(0.01)
+                assert (await replies.get()).text == " second third fourth"
+                adapter.finalize_stream.assert_not_awaited()
+
+                await push(_make_sse_thinking(" tail"))
+                await asyncio.sleep(0.01)
+                await push(_make_sse_sql("SELECT 1"))
+                assert (await replies.get()).text == " tail"
+                sql = await replies.get()
+                assert (sql.text, sql.sql) == ("\n\n", "SELECT 1")
+
+                await push(_make_sse_thinking(" final"))
+                await asyncio.sleep(0.01)
+                async with task.condition:
+                    task.status = "completed"
+                    task.condition.notify_all()
+                await handler
+        finally:
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
+
+        assert replies.get_nowait().text == "\n\n final"
+        assert replies.get_nowait() is None
+        assert replies.empty()
+        adapter.finalize_stream.assert_awaited_once_with("ch1_msg1")
 
     @pytest.mark.asyncio
     async def test_stream_id_set_on_outbound(self, setup):
