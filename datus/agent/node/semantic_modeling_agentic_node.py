@@ -400,7 +400,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         invalid = None if submission is not None else _outcome_validation_error(payload)
         tokens_used = self._extract_total_tokens(ctx.get_run_actions()) if interactive else 0
         net_changes = self.authoring_session.has_net_changes()
-        changed = net_changes if interactive else self._target_was_mutated()
+        changed = net_changes if interactive else self.authoring_session.has_delivery_work()
         delivery_target = self.osi_target_state.selected is not None and (
             net_changes or self.authoring_session.has_pending_kb_reconcile()
         )

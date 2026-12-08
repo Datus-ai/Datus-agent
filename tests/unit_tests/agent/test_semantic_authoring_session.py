@@ -698,3 +698,32 @@ def test_delivery_checks_and_records_revision_under_artifact_lock(real_agent_con
     monkeypatch.setattr(semantic_authoring_session, "semantic_artifact_lock", observe_lock)
     submitted = session.submit_semantic_delivery("generated", "Ready")
     assert submitted.success == 1, submitted.error
+
+
+def test_reverted_draft_without_pending_work_accepts_skipped_delivery(real_agent_config, tmp_path):
+    session = SemanticAuthoringSession(real_agent_config)
+    path = tmp_path / "schools.yml"
+    baseline = b"name: schools\n"
+    path.write_bytes(baseline)
+    session.osi_target_state.select(
+        {
+            "absolute_path": str(path),
+            "semantic_model_file": path.name,
+            "semantic_model_name": "schools",
+            "artifact_sha256": hashlib.sha256(baseline).hexdigest(),
+        },
+        mode="bound",
+    )
+    session.osi_target_state.record_artifact_snapshot(path, baseline)
+    path.write_bytes(b"name: schools\ndescription: Temporary\n")
+    session.osi_target_state.record_selected_write()
+    assert session.has_delivery_work() is True
+
+    # Revert the file back to baseline so no net changes or pending KB work remain.
+    path.write_bytes(baseline)
+    assert session.has_delivery_work() is False
+    generated = session.submit_semantic_delivery("generated", "Nothing to publish")
+    assert generated.success == 0
+    skipped = session.submit_semantic_delivery("skipped", "Reverted to baseline", skip_reason="no_semantic_change")
+    assert skipped.success == 1, skipped.error
+    assert session.delivery_submission["status"] == "skipped"

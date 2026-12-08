@@ -358,7 +358,7 @@ class SemanticAuthoringSession:
                             error="No semantic draft changes or pending KB reconciliation. "
                             "Finish and validate the edits first, or submit skipped with skip_reason=no_semantic_change.",
                         )
-                elif self._target_was_mutated() or plugin["has_changes"]:
+                elif self.has_delivery_work(plugin):
                     return FuncToolResult(
                         success=0,
                         error="The current draft has changes. Submit generated once validated, or explain the draft in Markdown.",
