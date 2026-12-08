@@ -1328,11 +1328,11 @@ class TestAgentConfigKnowledgeBase:
             self._make(tmp_path, kb={"search": {"mode": "hybrid"}})
 
     def test_override_kb_search_mode(self, tmp_path):
-        cfg = self._make(tmp_path)
+        cfg = self._make(tmp_path, kb={"search": {"metric_exact_index": True}})
 
         cfg.override_by_args(kb_search_mode="fts")
 
-        assert cfg.kb_search == KbSearchConfig(mode="fts")
+        assert cfg.kb_search == KbSearchConfig(mode="fts", metric_exact_index=True)
         assert cfg.kb_search_mode == "fts"
 
 

@@ -372,6 +372,7 @@ class TestSearchAllReferenceSql:
         results = ref_sql_storage.search_all_reference_sql(subject_path=["Finance", "Revenue"])
         assert len(results) == 1
         assert results[0]["name"] == "query_1"
+        assert results[0]["subject_path"] == ["Finance", "Revenue"]
 
     def test_search_all_with_select_fields(self, ref_sql_storage):
         """select_fields should limit returned fields."""

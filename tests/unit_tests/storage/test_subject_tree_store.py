@@ -354,15 +354,34 @@ class TestSubjectTreeStore:
 
         assert len(ancestors) == 0
 
-    def test_get_full_path(self, store):
+    def test_get_full_path(self, store, monkeypatch):
         """Test getting full path."""
         finance = store.create_node(None, "Finance")
         revenue = store.create_node(finance["node_id"], "Revenue")
         q1 = store.create_node(revenue["node_id"], "Q1")
+        store.create_node(None, "Unrelated")
 
         path = store.get_full_path(q1["node_id"])
 
         assert path == ["Finance", "Revenue", "Q1"]
+        assert store.get_full_paths([finance["node_id"], q1["node_id"], 99999]) == {
+            finance["node_id"]: ["Finance"],
+            q1["node_id"]: ["Finance", "Revenue", "Q1"],
+            99999: [],
+        }
+
+        store.rename(["Finance"], ["Accounting"])
+        found_names = []
+        query = store._table.query
+
+        def observe_nodes(*args, **kwargs):
+            rows = query(*args, **kwargs)
+            found_names.extend(row.name for row in rows)
+            return rows
+
+        monkeypatch.setattr(store._table, "query", observe_nodes)
+        assert store.get_full_paths([q1["node_id"]]) == {q1["node_id"]: ["Accounting", "Revenue", "Q1"]}
+        assert set(found_names) == {"Accounting", "Revenue", "Q1"}
 
     def test_get_full_path_not_found(self, store):
         """Test getting path for non-existent node."""
