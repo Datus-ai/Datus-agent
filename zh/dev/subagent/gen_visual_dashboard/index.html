@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/gen_visual_dashboard/">
       
       
         <link rel="prev" href="../gen_visual_report/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5290,7 +5284,7 @@
 <p>HTML 仪表盘是一个<strong>活的数据视图</strong>——每次切换日期、地区、产品线等筛选条件，仪表盘都会把 SQL 模板按新参数渲染后真实跑库取数。这跟 <code>gen_visual_report</code> 那种把数据<strong>一次性固化</strong>到页面里的长篇报告不一样：报告适合发邮件、做汇报；仪表盘适合需要反复探索、自助筛选的场景。</p>
 <p>如果你要的是接 Superset 等外部 BI 平台的仪表盘，请让主 agent 直接使用已安装的 BI plugin。旧 BI dashboard 节点仅作为<a href="../gen_dashboard/">兼容说明</a>保留。</p>
 <h2 id="_2">快速开始<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
-<p>先确认本地已经通过 <code>--web</code> 启动了 datus（HTML 仪表盘的筛选器需要这个后端处理查询）：</p>
+<p>先设置 <code>DATUS_API_TOKEN</code>，在仪表盘所在的项目中启动 <code>datus --web</code>。令牌设置见 <a href="../../API/deployment/">API 部署指南</a>。</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>uv<span class="w"> </span>run<span class="w"> </span>datus<span class="w"> </span>--datasource<span class="w"> </span>&lt;你的数据源&gt;<span class="w"> </span>--web
 </span></code></pre></div>
 <p>把当前 agent 切到 <code>gen_visual_dashboard</code>——之前的 <code>/gen_visual_dashboard ...</code> slash 调用方式已经移除，统一通过 <code>/agent</code> 选择：</p>
@@ -5306,7 +5300,7 @@
 </span></code></pre></div>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>修改「门店销售总览」,把按月聚合改成按周
 </span></code></pre></div>
-<p>仪表盘生成完成后,聊天面板会输出 HTML 文件的绝对路径,以及供他人启动后端时使用的 <code>datus --web --datasource &lt;ds&gt;</code> 命令——浏览器里把 HTML 打开就能用,关掉再开也不用重新生成。</p>
+<p>打开导出的 HTML，点击 <strong>Open live dashboard</strong>，在 Datus Web 页面输入 API 令牌。页面会读取当前项目的仪表盘，并在切换筛选器时查询对应的数据源。</p>
 <h2 id="metric-sql">用 metric 或你自己的 SQL 生成仪表盘<a class="headerlink" href="#metric-sql" title="Permanent link">&para;</a></h2>
 <p><code>gen_visual_dashboard</code> 接受两种同样合法的起点:</p>
 <ul>
@@ -5405,7 +5399,7 @@
 </tbody>
 </table>
 <blockquote>
-<p>把 HTML 发给别人时,接收方需要在本地用相同的 <code>datus --web --datasource &lt;ds&gt;</code> 启动后端;如果换了 host / port,记得在 <code>agent.yml</code> 里同步改 <code>web_host</code> / <code>web_port</code>,或直接配 <code>query_endpoint</code>,这样 HTML 烘焙进去的查询地址才能对上。</p>
+<p>把 HTML 发给别人时,接收方需要对应的项目仪表盘文件、数据源和已授权的 <code>datus --web</code> 会话;如果换了 host / port,记得在 <code>agent.yml</code> 里同步改 <code>web_host</code> / <code>web_port</code>,或直接配 <code>query_endpoint</code>,这样 HTML 烘焙进去的查询地址才能对上。</p>
 </blockquote>
 <h2 id="prompt">怎么让 prompt 更有效<a class="headerlink" href="#prompt" title="Permanent link">&para;</a></h2>
 <p>下面这些信息越明确,仪表盘越对路:</p>
