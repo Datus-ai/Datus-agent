@@ -145,6 +145,7 @@ def test_failure_traceback_is_printed_before_the_next_test(tmp_path, showlocals,
         cwd=tmp_path,
         env={
             **{name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"},
+            "DATUS_NIGHTLY_SUITE_NAME": "Example suite",
             "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         },
@@ -164,6 +165,11 @@ def test_failure_traceback_is_printed_before_the_next_test(tmp_path, showlocals,
         "test_early_failure.py::test_after": "passed",
     }
     assert evidence["exit_code"] == 1
+    first = evidence["case_details"]["test_early_failure.py::test_fails"]
+    assert first["duration_seconds"] > 0
+    assert first["failure_reason"] == "call: AssertionError: EARLY_FAILURE"
+    assert evidence["case_details"]["test_early_failure.py::test_after"]["duration_seconds"] > 0
+    assert evidence["duration_seconds"] >= first["duration_seconds"]
 
 
 @pytest.mark.parametrize("worker", [False, True])
@@ -172,9 +178,10 @@ def test_failure_accounting_survives_missing_reporter_or_worker(worker, monkeypa
         # This module can itself run under the gate plugin; preserve its live state.
         for name in ("_collected", "_executed"):
             isolated.setattr(gate, name, set())
-        for name in ("_outcomes", "_excluded"):
+        for name in ("_outcomes", "_excluded", "_case_details"):
             isolated.setattr(gate, name, {})
         isolated.setattr(gate, "_config", None)
+        isolated.setattr(gate, "_session_started", None)
         reporter = Mock()
         config = SimpleNamespace(
             pluginmanager=SimpleNamespace(get_plugin=lambda _name: reporter if worker else None),
@@ -283,3 +290,22 @@ def test_sticky_failure_preserves_nonzero_or_ungated_exit(monkeypatch, tmp_path,
         )
         gate.pytest_sessionfinish(session, initial)
         assert session.exitstatus == expected
+
+
+def test_case_failure_reason_masks_credentials_before_truncation(monkeypatch):
+    monkeypatch.setenv("EXAMPLE_API_KEY", "example-private-value")
+    report = SimpleNamespace(
+        when="setup",
+        longrepr="ValueError: example-private-value rejected, token=abc123, Bearer auth123 postgres://db:pass@host",
+    )
+    assert gate._report_reason(report) == (
+        "setup: ValueError: [REDACTED] rejected, token=[REDACTED], Bearer [REDACTED] postgres://db:[REDACTED]@host"
+    )
+
+
+def test_reason_masks_overlapping_environment_matches_and_complete_quoted_values(monkeypatch):
+    monkeypatch.setenv("SHORT_TOKEN", "abc123")
+    monkeypatch.setenv("LONG_API_KEY", "abc123xyz")
+    monkeypatch.setenv("TAIL_SECRET", "xyz456")
+    report = SimpleNamespace(when="call", longrepr="""abc123xyz456 password="one two" token='three; four' ok""")
+    assert gate._report_reason(report) == "call: [REDACTED] password=[REDACTED] token=[REDACTED] ok"

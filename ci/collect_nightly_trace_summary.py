@@ -242,6 +242,7 @@ def summarize_observations(
         "agent_span_count": type_counts.get("AGENT", 0),
         "failed_span_count": len(failed_spans),
         "token_usage": _collect_token_usage(observations),
+        **_recorded_tokens(observations),
         "slowest_spans": [_span_summary(item, duration) for duration, item in slowest],
         "finding_type_counts": dict(Counter(str(finding.get("type")) for finding in findings)),
         "diagnostic_findings": findings,
@@ -273,12 +274,17 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     durations: list[float] = []
     tool_spans = generation_spans = agent_spans = failed_spans = observations = 0
     trace_refs = 0
+    recorded_tokens = []
+    seen_traces = set()
 
     for row in rows:
         status = str(row.get("trace_fetch_status") or "unknown")
         fetch_status_counts[status] += 1
         if row.get("trace_id"):
             trace_refs += 1
+            if row["trace_id"] not in seen_traces and row.get("recorded_tokens") is not None:
+                recorded_tokens.append(row["recorded_tokens"])
+                seen_traces.add(row["trace_id"])
         observations += int(row.get("observation_count") or 0)
         tool_spans += int(row.get("tool_span_count") or 0)
         generation_spans += int(row.get("generation_span_count") or 0)
@@ -295,6 +301,10 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "case_count": len(rows),
+        "recorded_tokens": sum(recorded_tokens) if recorded_tokens else None,
+        "token_usage_partial": any(
+            row.get("token_usage_partial") or row.get("recorded_tokens") is None for row in rows
+        ),
         "trace_reference_count": trace_refs,
         "trace_fetch_status_counts": dict(sorted(fetch_status_counts.items())),
         "finding_type_counts": dict(sorted(finding_type_counts.items())),
@@ -411,20 +421,51 @@ def _span_summary(item: dict[str, Any], duration: float | None) -> dict[str, Any
 def _collect_token_usage(observations: list[dict[str, Any]]) -> dict[str, int]:
     totals: Counter[str] = Counter()
     for item in observations:
-        usage_payload: dict[str, Any] | None = None
-        for payload_key in ["usageDetails", "usage_details", "usage", "usageMetadata"]:
-            payload = item.get(payload_key)
-            if isinstance(payload, dict):
-                usage_payload = payload
-                break
-        if usage_payload is not None:
-            _merge_numeric_usage(totals, usage_payload)
-        else:
-            for key in ["promptTokens", "completionTokens", "totalTokens", "inputTokens", "outputTokens"]:
-                value = item.get(key)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    totals[_normalize_usage_key(key)] += int(value)
+        _merge_numeric_usage(totals, _usage_payload(item))
     return dict(totals)
+
+
+def _usage_payload(item: dict[str, Any]) -> dict[str, Any]:
+    for key in ("usageDetails", "usage_details", "usage", "usageMetadata"):
+        if isinstance(item.get(key), dict) and item[key]:
+            return item[key]
+    keys = ("promptTokens", "completionTokens", "totalTokens", "inputTokens", "outputTokens")
+    return {key: item[key] for key in keys if key in item}
+
+
+def _recorded_tokens(observations: list[dict[str, Any]]) -> dict[str, Any]:
+    # A parent agent span can repeat the usage of its model spans.
+    model_spans = [item for item in observations if _observation_type(item) in {"GENERATION", "EMBEDDING"}]
+    spans = model_spans or [item for item in observations if _usage_payload(item)]
+    amounts: list[int] = []
+    seen = set()
+    missing = False
+    for span in spans:
+        if span.get("id") and span["id"] in seen:
+            continue
+        seen.add(span.get("id"))
+        usage = _usage_payload(span)
+        total = _token_value(usage, "total", "total_tokens", "totalTokens")
+        if total is None:
+            inputs = _token_value(usage, "input", "input_tokens", "prompt_tokens", "inputTokens", "promptTokens")
+            outputs = _token_value(
+                usage, "output", "output_tokens", "completion_tokens", "outputTokens", "completionTokens"
+            )
+            if inputs is not None and outputs is not None:
+                total = inputs + outputs
+        if total is None:
+            missing = True
+        else:
+            amounts.append(total)
+    return {"recorded_tokens": sum(amounts) if amounts else None, "token_usage_partial": missing}
+
+
+def _token_value(usage: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        value = usage.get(key)
+        if type(value) in (int, float) and value >= 0:
+            return int(value)
+    return None
 
 
 def _merge_numeric_usage(target: Counter[str], payload: dict[str, Any]) -> None:
