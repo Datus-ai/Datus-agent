@@ -19,10 +19,17 @@ _UID_PATTERN = re.compile(r"[a-z][a-z0-9]{23}")
 _UID_GENERATOR = Cuid(length=24)
 
 
+def _extension_key(metric: dict[str, Any], *, native: bool = False) -> str:
+    if "nonportable_extensions" in metric or (native and "custom_extensions" not in metric):
+        return "nonportable_extensions"
+    return "custom_extensions"
+
+
 def _extension(metric: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    extensions = metric.get("custom_extensions", [])
+    key = _extension_key(metric)
+    extensions = metric.get(key, [])
     if not isinstance(extensions, list) or any(not isinstance(item, dict) for item in extensions):
-        raise ValueError(f"{metric.get('name')}: custom_extensions must be a list of objects")
+        raise ValueError(f"{metric.get('name')}: {key} must be a list of objects")
     entries = [item for item in extensions if str(item.get("vendor_name", "")).strip().upper() == "DATUS"]
     if len(entries) > 1:
         raise ValueError(f"{metric.get('name')}: metric identity requires a single DATUS extension")
@@ -53,7 +60,7 @@ def metric_uid(metric: dict[str, Any]) -> str:
     return validate_metric_uid(payload.get("uid"), str(metric.get("name") or ""))
 
 
-def _set_metric_uid(metric: dict[str, Any], uid: str) -> bool:
+def _set_metric_uid(metric: dict[str, Any], uid: str, *, native: bool = False) -> bool:
     """Set or remove one metric's UID without mutating shared YAML extensions."""
     extension, payload = _extension(metric)
     payload = dict(payload)
@@ -65,18 +72,21 @@ def _set_metric_uid(metric: dict[str, Any], uid: str) -> bool:
         if "uid" not in payload:
             return False
         del payload["uid"]
-    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    extensions = list(metric.get("custom_extensions", []))
+    key = _extension_key(metric, native=native)
+    data = (
+        payload if key == "nonportable_extensions" else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    extensions = list(metric.get(key, []))
     if extension is None:
         extensions.append({"vendor_name": "DATUS", "data": data})
     else:
         # YAML anchors can share extension objects across different metrics.
         extensions = [{**item, "data": data} if item is extension else item for item in extensions]
-    metric["custom_extensions"] = extensions
+    metric[key] = extensions
     return True
 
 
-def ensure_metric_uid(metric: dict[str, Any], previous: dict[str, Any] | None = None) -> bool:
+def ensure_metric_uid(metric: dict[str, Any], previous: dict[str, Any] | None = None, *, native: bool = False) -> bool:
     """Preserve the authoritative UID, generating one when it is missing.
 
     With a prior definition, only its UID is authoritative. Without one, the
@@ -84,7 +94,7 @@ def ensure_metric_uid(metric: dict[str, Any], previous: dict[str, Any] | None = 
     Return whether its extension changed.
     """
     uid = metric_uid(previous if previous is not None else metric)
-    return _set_metric_uid(metric, uid or _UID_GENERATOR.generate())
+    return _set_metric_uid(metric, uid or _UID_GENERATOR.generate(), native=native)
 
 
 def _named_metrics(document: Any) -> list[dict[str, Any]]:
@@ -187,13 +197,14 @@ def prepare_metric_uids(document: Any, previous: Any = None) -> list[str]:
         if len(names) == 1 and len(prior) == 1 and id(prior[0]) not in retained:
             matched[names[0]] = prior[0]
 
+    native = isinstance(document, dict) and document.get("version") == "0.3.0.dev0"
     changed = []
     for metric in metrics:
         if previous is None:
-            updated = ensure_metric_uid(metric)
+            updated = ensure_metric_uid(metric, native=native)
         else:
             prior = matched.get(str(metric["name"]).strip())
-            updated = _set_metric_uid(metric, metric_uid(prior) if prior is not None else "")
+            updated = _set_metric_uid(metric, metric_uid(prior) if prior is not None else "", native=native)
         if updated:
             changed.append(metric["name"])
     validate_metric_uids(metrics)

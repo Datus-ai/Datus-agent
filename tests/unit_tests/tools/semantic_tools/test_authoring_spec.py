@@ -66,7 +66,7 @@ def test_native_authoring_errors_explain_complete_object_repairs():
     metrics[2]["expression"]["dialects"][0]["expression"] = "SUM(orders.amount)"
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     mismatch = next(e for e in result["compile_errors"] if e["code"] == "derive_expression_mismatch")
-    assert "does not generate" in mismatch["hint"]
+    assert "same upsert_osi_metrics batch with expression omitted" in mismatch["hint"]
     second_ratio = copy.deepcopy(metrics[2])
     second_ratio["name"] = "another_ratio"
     second_ratio["expression"]["dialects"][0]["expression"] = "COUNT(DISTINCT orders.order_id)"
