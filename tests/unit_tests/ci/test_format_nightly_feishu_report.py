@@ -204,7 +204,8 @@ console.log(message);
     assert "### Failure Classification" not in message
 
 
-def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path, partial):
     (tmp_path / "nightly-process-diagnostics.json").write_text(
         json.dumps(
             {
@@ -216,6 +217,7 @@ def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path):
                     "failed_span_count": 1,
                     "avg_duration_seconds": 12.5,
                     "token_usage": {"total": 100},
+                    "token_usage_partial": partial,
                 }
             }
         ),
@@ -238,7 +240,9 @@ console.log(message);
     message = result.stdout
 
     assert (
-        "**Trace Diagnostics:** 3 expected/traced cases, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100, failed spans: 1."
+        "**Trace Diagnostics:** 3 expected/traced cases, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100"
+        + (" (partial)" if partial else "")
+        + ", failed spans: 1."
         in message
     )
     assert "**Trace Findings:** failed_span: 1, slow_span: 2." in message
@@ -288,6 +292,8 @@ def test_case_report_joins_trace_usage_and_prioritizes_failures(tmp_path):
         {"nodeid": "bad", "trace_id": "t1", "token_usage": {"input": 15, "output": 5}},
         {"nodeid": "bad", "trace_id": "t2", "token_usage": {"total_tokens": 10, "total": 10}},
         {"nodeid": "bad", "trace_id": "t3", "token_usage": {}},
+        {"nodeid": "bad", "trace_id": "t1", "recorded_tokens": None},
+        {"nodeid": "late missing", "trace_id": "t1", "recorded_tokens": None},
     ]
     (tmp_path / "nightly-trace-summary.jsonl").write_text(
         "\n".join(json.dumps({**row, "suite": "Agent tests"}) for row in refs) + '\n{"partial":'
@@ -296,13 +302,13 @@ def test_case_report_joins_trace_usage_and_prioritizes_failures(tmp_path):
     assert card["header"]["template"] == "red"
     assert card["header"]["title"]["content"] == "Datus-agent Nightly: FAILED"
     assert card["elements"][-1]["actions"][0]["url"].endswith("/actions/runs/1")
-    assert "30 (partial, 2/3003 cases measured)" in card["elements"][0]["text"]["content"]
+    assert "30 (partial, 2/3004 cases measured)" in card["elements"][0]["text"]["content"]
     assert "Duration: 10s" in card["elements"][0]["text"]["content"]
     assert "bad | FAILED | 2.5s | 30 (partial) | call: expected A &#124; B" in summary
     assert "no result | NO RESULT | Unavailable | Unavailable | No pytest outcome recorded" in summary
     assert "zero | SUCCESS | Unavailable | 0 |" in full
     assert extra[-1] in full and extra[-1] not in summary
-    assert len(summary.encode()) < 1024 * 1024 and "of 3003 cases" in summary
+    assert len(summary.encode()) < 1024 * 1024 and "of 3004 cases" in summary
     assert "https://example.test/artifacts/2" in summary
 
 

@@ -302,6 +302,9 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "case_count": len(rows),
         "recorded_tokens": sum(recorded_tokens) if recorded_tokens else None,
+        "token_usage_partial": any(
+            row.get("token_usage_partial") or row.get("recorded_tokens") is None for row in rows
+        ),
         "trace_reference_count": trace_refs,
         "trace_fetch_status_counts": dict(sorted(fetch_status_counts.items())),
         "finding_type_counts": dict(sorted(finding_type_counts.items())),

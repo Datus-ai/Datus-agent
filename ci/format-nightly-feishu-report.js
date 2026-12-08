@@ -305,7 +305,7 @@ function summarizeTraceDiagnostics(processDiagnostics) {
     ? summary.recorded_tokens
     : tokenUsage.total ?? tokenUsage.total_tokens;
   const durationText = avgDuration != null ? `, avg trace duration: ${avgDuration}s` : '';
-  const tokenText = totalTokens != null ? `, total tokens: ${totalTokens}` : '';
+  const tokenText = totalTokens != null ? `, total tokens: ${totalTokens}${summary.token_usage_partial ? ' (partial)' : ''}` : '';
   const failedSpanText = failedSpanCount > 0 ? `, failed spans: ${failedSpanCount}` : '';
 
   return {

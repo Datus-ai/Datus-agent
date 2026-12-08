@@ -34,7 +34,11 @@ function caseTraces(workspace) {
     if (!traces.has(row.suite)) traces.set(row.suite, new Map());
     const suite = traces.get(row.suite);
     if (!suite.has(row.nodeid)) suite.set(row.nodeid, new Map());
-    suite.get(row.nodeid).set(row.trace_id || '', row);
+    const byTrace = suite.get(row.nodeid);
+    const key = row.trace_id || '';
+    const previous = byTrace.get(key);
+    if (previous && Number.isFinite(recordedTokens(previous)) && !Number.isFinite(recordedTokens(row))) continue;
+    byTrace.set(key, row);
   }
   return traces;
 }
@@ -90,7 +94,10 @@ function suiteReport(suite, traces = new Map()) {
   for (const nodeid of nodeids) {
     const refs = [...(traces.get(nodeid)?.values() || [])];
     const amounts = refs.map(recordedTokens);
-    for (const row of refs) if (row.trace_id) groupTraces.set(row.trace_id, recordedTokens(row));
+    for (const row of refs) {
+      const amount = recordedTokens(row);
+      if (row.trace_id && Number.isFinite(amount)) groupTraces.set(row.trace_id, amount);
+    }
     const known = amounts.filter(Number.isFinite);
     const missing = known.length < amounts.length || refs.some((row) => row.token_usage_partial);
     if (known.length) measured++;

@@ -31,12 +31,28 @@ def _report_reason(report):
         return None
     # Summary files and artifacts do not receive the runner's stdout masking.
     reason = lines[0]
+    spans = []
     for name, value in os.environ.items():
-        if value and re.search(r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|WEBHOOK_URL)(?:_|$)", name):
-            reason = reason.replace(value, "[REDACTED]")
+        if not value or not re.search(r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|PRIVATE_KEY|WEBHOOK_URL)(?:_|$)", name):
+            continue
+        start = reason.find(value)
+        while start >= 0:
+            spans.append((start, start + len(value)))
+            start = reason.find(value, start + 1)
+    if spans:
+        parts = []
+        end = 0
+        for start, stop in sorted(spans):
+            if start >= end:
+                parts.extend((reason[end:start], "[REDACTED]"))
+            end = max(end, stop)
+        reason = "".join(parts) + reason[end:]
     reason = re.sub(r"(?i)(\bBearer\s+)\S+", r"\1[REDACTED]", reason)
     reason = re.sub(
-        r"(?i)((?:password|token|api[_-]?key|secret)['\"]?\s*[:=]\s*)['\"]?[^\s,;&'\"]+", r"\1[REDACTED]", reason
+        r"""(?i)((?:password|passwd|token|api[_-]?key|secret)['"]?\s*[:=]\s*)"""
+        r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;&'"]+)""",
+        r"\1[REDACTED]",
+        reason,
     )
     reason = re.sub(r"(://[^/\s:@]+:)[^@/\s]+@", r"\1[REDACTED]@", reason)
     return f"{report.when}: {reason[:500]}"

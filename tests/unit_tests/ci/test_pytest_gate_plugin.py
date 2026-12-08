@@ -301,3 +301,11 @@ def test_case_failure_reason_masks_credentials_before_truncation(monkeypatch):
     assert gate._report_reason(report) == (
         "setup: ValueError: [REDACTED] rejected, token=[REDACTED], Bearer [REDACTED] postgres://db:[REDACTED]@host"
     )
+
+
+def test_reason_masks_overlapping_environment_matches_and_complete_quoted_values(monkeypatch):
+    monkeypatch.setenv("SHORT_TOKEN", "abc123")
+    monkeypatch.setenv("LONG_API_KEY", "abc123xyz")
+    monkeypatch.setenv("TAIL_SECRET", "xyz456")
+    report = SimpleNamespace(when="call", longrepr="""abc123xyz456 password="one two" token='three; four' ok""")
+    assert gate._report_reason(report) == "call: [REDACTED] password=[REDACTED] token=[REDACTED] ok"
