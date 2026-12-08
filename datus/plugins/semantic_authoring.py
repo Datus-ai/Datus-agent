@@ -23,8 +23,9 @@ class SemanticAuthoringHost:
 
         Read delivery before preparing or publishing, since those operations can
         change the draft revision. An optional synchronous runtime draft_state()
-        returns a draft_id (str or None) and has_changes (bool) without mutating
-        either draft. The ID must identify the current plugin draft revision.
+        returns draft_id and a boolean has_changes without mutating either draft.
+        When has_changes is True, draft_id must be a non-empty string identifying
+        the current plugin draft revision. None is valid only when has_changes is False.
         """
         return await self._invoke("state")
 

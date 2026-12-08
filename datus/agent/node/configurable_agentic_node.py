@@ -579,6 +579,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 node_name=self.get_node_name(),
                 path_allowed=self._allows_authoring_path,
                 plugin_draft_state=self._plugin_draft_state,
+                host_has_net_changes=self._has_net_semantic_changes,
             )
             self._semantic_authoring_session = session
             session.setup(
@@ -713,6 +714,7 @@ class ConfigurableAgenticNode(AgenticNode):
             generation_evidence=evidence,
             path_allowed=self._allows_authoring_path,
             plugin_draft_state=self._plugin_draft_state,
+            host_has_net_changes=self._has_net_semantic_changes,
         )
         self._semantic_authoring_session = new_session
         new_session.setup(
@@ -875,14 +877,6 @@ class ConfigurableAgenticNode(AgenticNode):
         provider = getattr(self._runtime, "draft_state", None)
         return provider() if callable(provider) else None
 
-    def _has_delivery_draft_changes(self) -> bool:
-        session = self._get_semantic_authoring_session()
-        return (
-            self._has_net_semantic_changes()
-            or session.has_pending_kb_reconcile()
-            or session.plugin_draft_state()["has_changes"]
-        )
-
     def _semantic_delivery_selected(self) -> bool:
         return any(tool_definition(tool).tool_id == SEMANTIC_DELIVERY_TOOL_ID for tool in self._native_tools)
 
@@ -893,7 +887,7 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
         session = self._get_semantic_authoring_session()
-        return session.delivery_submission is None and self._has_delivery_draft_changes()
+        return session.delivery_submission is None and session.has_delivery_work()
 
     def _build_success_result(self, ctx: StreamRunContext) -> ConfigurableNodeResult:
         content = ctx.response_content
@@ -901,9 +895,10 @@ class ConfigurableAgenticNode(AgenticNode):
         tokens_used = self._extract_total_tokens(ctx.get_run_actions())
         # Use the native selection so filtering a denied tool cannot enable text delivery.
         if self._semantic_delivery_selected():
-            delivery = self._get_semantic_authoring_session().delivery_submission
+            session = self._get_semantic_authoring_session()
+            delivery = session.delivery_submission
             if delivery is not None:
-                if delivery["status"] == "generated" and not self._has_delivery_draft_changes():
+                if delivery["status"] == "generated" and not session.has_delivery_work():
                     raise RuntimeError(
                         "status='generated' requires semantic draft changes or pending KB reconciliation."
                     )
@@ -917,7 +912,7 @@ class ConfigurableAgenticNode(AgenticNode):
                     blocker_code=delivery["blocker_code"],
                     skip_reason=delivery["skip_reason"],
                 )
-            if self._has_delivery_draft_changes():
+            if session.has_delivery_work():
                 error = "Draft changes were not published."
             elif self.execution_mode == "workflow":
                 error = "No valid semantic delivery was submitted for this turn."
@@ -952,7 +947,13 @@ class ConfigurableAgenticNode(AgenticNode):
             if updated is not None:
                 if not isinstance(updated, dict):
                     raise TypeError("finalize must return a result mapping or None")
-                merged = ConfigurableNodeResult.model_validate({**result.model_dump(), **updated})
+                original = result.model_dump()
+                if formal_delivery and original.get("status") == "blocked":
+                    updated = {
+                        **updated,
+                        **{field: original[field] for field in ("success", "status", "error", "blocker_code")},
+                    }
+                merged = ConfigurableNodeResult.model_validate({**original, **updated})
                 # Keep the same object the base stream serializes after this hook.
                 result.__dict__.update(merged.__dict__)
                 result.__pydantic_extra__ = merged.__pydantic_extra__
@@ -975,7 +976,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 and is_generated_modeling_response(result.response, self.execution_mode)
             )
         )
-        net_changes = self._has_delivery_draft_changes() if formal_delivery else self._has_net_semantic_changes()
+        net_changes = session.has_delivery_work() if formal_delivery else self._has_net_semantic_changes()
         if not net_changes and not kb_delivery:
             if state.artifact_snapshot_path:
                 # The edits already restored the baseline. Release the snapshot

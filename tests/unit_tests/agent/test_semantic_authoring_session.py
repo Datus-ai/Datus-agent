@@ -8,6 +8,7 @@ import csv
 import hashlib
 import io
 import json
+from contextlib import contextmanager
 from json import JSONDecodeError
 from pathlib import Path
 from unittest.mock import Mock
@@ -15,11 +16,13 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from datus.agent import semantic_authoring_session
 from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
 from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 from datus.agent.semantic_authoring_session import SemanticAuthoringSession
 from datus.storage.metric.store import MetricRAG
+from datus.storage.semantic_model.artifact_file import model_lock_held, semantic_artifact_lock
 from datus.tools.permission.profiles import get_profile
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
 from datus.tools.semantic_tools.metric_identity import metric_uid
@@ -508,7 +511,8 @@ def create_runtime(config, host):
         submissions = [
             entry["output"] for entry in mock_llm_create.tool_results if entry["tool"] == "submit_semantic_delivery"
         ]
-        assert [submission["success"] for submission in submissions] == ([1, 1] if formal and generated else [])
+        assert [submission["success"] for submission in submissions] == ([0, 1] if formal and generated else [])
+        assert all("submit skipped" in submission["error"] for submission in submissions if not submission["success"])
         deletion = next(entry for entry in mock_llm_create.tool_results if entry["tool"] == "delete_osi_metrics")
         assert deletion["output"]["result"]["already_absent"] == ["missing_metric"]
         assert model.read_bytes() == original
@@ -537,6 +541,7 @@ def create_runtime(config, host):
     ("arguments", "error"),
     [
         ({"status": "generated", "output": "  "}, "non-empty output"),
+        ({"status": "generated", "output": "Ready"}, "submit skipped"),
         ({"status": "blocked", "output": "Missing target"}, "blocker_code"),
         ({"status": "skipped", "output": "Nothing changed"}, "skip_reason"),
         ({"status": "generated", "output": "Ready", "skip_reason": "no_semantic_change"}, "skip_reason"),
@@ -563,15 +568,18 @@ async def test_delivery_tool_validates_outcome_before_recording(real_agent_confi
     capability = TOOL_CAPABILITIES["semantic_tools.submit_semantic_delivery"]
     assert (capability.access, capability.direct_call) == ("write", False)
 
+    accepted = session.submit_semantic_delivery("skipped", "No changes", skip_reason="no_semantic_change")
+    assert accepted.success == 1
+    previous = session.delivery_state()
     result = await tool.on_invoke_tool(None, json.dumps(arguments))
     assert result["success"] == 0
     assert error in result["error"]
-    assert session.delivery_state() == {"delivery": None, "delivery_stale": False}
+    assert session.delivery_state() == previous
 
 
 @pytest.mark.parametrize("changed_side", ["semantic", "plugin_revision", "plugin_change_flag"])
 def test_delivery_tracks_both_draft_revisions(real_agent_config, tmp_path, changed_side):
-    plugin = {"draft_id": "ontology-v1", "has_changes": False}
+    plugin = {"draft_id": "ontology-v1", "has_changes": changed_side == "plugin_revision"}
     session = SemanticAuthoringSession(real_agent_config, plugin_draft_state=lambda: plugin)
     path = tmp_path / "schools.yml"
     baseline = b"name: schools\n"
@@ -585,7 +593,12 @@ def test_delivery_tracks_both_draft_revisions(real_agent_config, tmp_path, chang
         },
         mode="bound",
     )
-    result = session.submit_semantic_delivery("generated", "Ready", knowledge_sources=["schema"])
+    if plugin["has_changes"]:
+        result = session.submit_semantic_delivery("generated", "Ready", knowledge_sources=["schema"])
+    else:
+        result = session.submit_semantic_delivery(
+            "skipped", "No changes", skip_reason="no_semantic_change", knowledge_sources=["schema"]
+        )
     assert result.success == 1, result.error
     delivery = session.delivery_state()
     assert delivery["delivery"]["knowledge_sources"] == ["schema"]
@@ -610,8 +623,78 @@ def test_delivery_tracks_both_draft_revisions(real_agent_config, tmp_path, chang
         rejected = session.submit_semantic_delivery(status, "Draft pending", **arguments)
         assert rejected.success == 0
         assert "current draft has changes" in rejected.error
+        assert session.delivery_state() == {"delivery": None, "delivery_stale": True}
 
     assert session.submit_semantic_delivery("generated", "Updated draft").success == 1
     assert session.delivery_submission["output"] == "Updated draft"
     session.begin_turn()
     assert session.delivery_state() == {"delivery": None, "delivery_stale": False}
+
+
+def test_identical_metric_upsert_invalidates_skipped_delivery(real_agent_config, mock_llm_create):
+    node = SemanticModelingAgenticNode(real_agent_config)
+    session = node.authoring_session
+    model = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "schools.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    metric = {
+        "name": "school_count",
+        "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(*)"}]},
+        "custom_extensions": [{"vendor_name": "DATUS", "data": json.dumps({"uid": "a" * 24})}],
+    }
+    dataset = {
+        "name": "schools",
+        "source": "main.schools",
+        "fields": [{"name": "CDSCode", "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "CDSCode"}]}}],
+    }
+    model.write_text(
+        yaml.safe_dump(
+            {"version": "0.2.0.dev0", "name": "schools", "datasets": [dataset], "metrics": [metric]}, sort_keys=False
+        )
+    )
+    original = model.read_bytes()
+    assert session.list_existing_osi_semantic_models().success == 1
+    bound = session.bind_osi_semantic_model_target(semantic_model_name="schools")
+    assert bound.success == 1, bound.error
+    skipped = session.submit_semantic_delivery("skipped", "No changes", skip_reason="no_semantic_change")
+    assert skipped.success == 1, skipped.error
+
+    upserted = session.semantic_model_editing_tools.upsert_osi_metrics(str(model), [metric])
+
+    assert upserted.success == 1, upserted.error
+    assert upserted.result["unchanged"] == [metric["name"]]
+    assert model.read_bytes() == original
+    assert session.delivery_state() == {"delivery": None, "delivery_stale": True}
+    assert session.submit_semantic_delivery("generated", "Ready to reconcile").success == 1
+
+
+def test_delivery_checks_and_records_revision_under_artifact_lock(real_agent_config, tmp_path, monkeypatch):
+    path = tmp_path / "schools.yml"
+    baseline = b"name: schools\n"
+    path.write_bytes(baseline)
+
+    def plugin_draft_state():
+        assert model_lock_held(path)
+        return {"draft_id": "ontology-v1", "has_changes": True}
+
+    session = SemanticAuthoringSession(real_agent_config, plugin_draft_state=plugin_draft_state)
+    session.osi_target_state.select(
+        {
+            "absolute_path": str(path),
+            "semantic_model_file": path.name,
+            "semantic_model_name": "schools",
+            "artifact_sha256": hashlib.sha256(baseline).hexdigest(),
+        },
+        mode="bound",
+    )
+
+    @contextmanager
+    def observe_lock(target_path, *, load_before_lock=True):
+        assert target_path == path
+        assert load_before_lock is False
+        with semantic_artifact_lock(target_path, load_before_lock=load_before_lock):
+            yield
+            assert session.delivery_submission["output"] == "Ready"
+
+    monkeypatch.setattr(semantic_authoring_session, "semantic_artifact_lock", observe_lock)
+    submitted = session.submit_semantic_delivery("generated", "Ready")
+    assert submitted.success == 1, submitted.error

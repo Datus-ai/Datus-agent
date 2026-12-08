@@ -96,8 +96,9 @@ class SemanticModelingResultRetryPolicy(NoRetryPolicy):
 
     max_attempts: int = 2
 
-    def __init__(self, needs_confirmation: Callable[[StreamRunContext], bool]):
+    def __init__(self, needs_confirmation: Callable[[StreamRunContext], bool], *, delivery_available: bool = True):
         self.needs_confirmation = needs_confirmation
+        self.delivery_available = delivery_available
 
     def reset(self, ctx: StreamRunContext) -> None:
         ctx.response_content = ""
@@ -107,6 +108,8 @@ class SemanticModelingResultRetryPolicy(NoRetryPolicy):
         return ctx.attempt < self.max_attempts and self.needs_confirmation(ctx)
 
     def next_prompt(self, ctx: StreamRunContext) -> str:
+        if not self.delivery_available:
+            return "Reply to the user in natural Markdown only."
         return (
             "Confirm the outcome of this turn. If the outcome is ready for formal delivery, call "
             "submit_semantic_delivery for the current draft. If you are intentionally deferring publication "
@@ -349,9 +352,14 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         return context
 
     def _get_retry_policy(self) -> NoRetryPolicy:
-        if SEMANTIC_DELIVERY_TOOL not in self._visible_tool_names():
-            if self._delivery_denied():
+        if self._delivery_denied():
+            if self.execution_mode == "workflow":
                 return NoRetryPolicy()
+            return SemanticModelingResultRetryPolicy(
+                lambda ctx: isinstance(ctx.response_content, str) and not ctx.response_content.strip(),
+                delivery_available=False,
+            )
+        if SEMANTIC_DELIVERY_TOOL not in self._visible_tool_names():
             return _LegacySemanticModelingRetryPolicy(self)
         return SemanticModelingResultRetryPolicy(self._needs_delivery_confirmation)
 
@@ -378,8 +386,9 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         if isinstance(response_content, str) and not response_content.strip():
             response_content = ""
 
-        delivery_contract = SEMANTIC_DELIVERY_TOOL in self._visible_tool_names() or self._delivery_denied()
-        submission = self.authoring_session.delivery_submission
+        delivery_denied = self._delivery_denied()
+        delivery_contract = delivery_denied or SEMANTIC_DELIVERY_TOOL in self._visible_tool_names()
+        submission = None if delivery_denied else self.authoring_session.delivery_submission
         if submission is not None:
             payload = submission
         elif delivery_contract:

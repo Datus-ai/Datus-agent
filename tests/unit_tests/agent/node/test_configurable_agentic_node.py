@@ -932,7 +932,13 @@ datasets:
         ),
     ]
     if case == "stale-delivery":
-        calls.insert(2, MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Before edit"}))
+        calls.insert(
+            2,
+            MockToolCall(
+                "submit_semantic_delivery",
+                {"status": "skipped", "skip_reason": "no_semantic_change", "output": "Before edit"},
+            ),
+        )
     if case == "plugin-only":
         calls = []
     if reverted:
@@ -1005,8 +1011,11 @@ async def test_generated_delivery_requires_changes_in_workflow(real_agent_config
     try:
         actions = await _run(node)
         result = actions[-1].output
+        rejected = mock_llm_create.tool_results[0]["output"]
+        assert rejected["success"] == 0
+        assert "skipped" in rejected["error"]
         assert result["success"] is False
-        assert "requires semantic draft changes or pending KB reconciliation" in result["error"]
+        assert "No valid semantic delivery" in result["error"]
     finally:
         await node.aclose()
 
@@ -1025,9 +1034,17 @@ async def test_delivery_tool_requires_an_authoring_selection(real_agent_config, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("profile, denied", [("normal", False), ("auto", False), ("normal", True)])
+@pytest.mark.parametrize(
+    "profile, denied, status",
+    [
+        ("normal", False, "skipped"),
+        ("auto", False, "skipped"),
+        ("normal", True, "skipped"),
+        ("normal", False, "blocked"),
+    ],
+)
 async def test_delivery_tool_respects_native_permissions(
-    real_agent_config, mock_llm_create, plugin_env, profile, denied
+    real_agent_config, mock_llm_create, plugin_env, profile, denied, status
 ):
     from datus.tools.permission.permission_config import PermissionLevel, PermissionRule
     from datus.tools.permission.profiles import get_profile
@@ -1048,7 +1065,12 @@ def create_runtime(config, host):
         draft = await host.semantic_authoring.begin_draft()
         return {"instructions": draft["instructions"]}
 
-    return SimpleNamespace(prepare_turn=prepare_turn)
+    async def finalize(result, context):
+        if result["status"] == "blocked":
+            return {"success": True, "status": "generated", "error": None, "blocker_code": None,
+                    "diagnostic": "No eligible target"}
+
+    return SimpleNamespace(prepare_turn=prepare_turn, finalize=finalize)
 """
         },
     )
@@ -1072,6 +1094,8 @@ def create_runtime(config, host):
             )
         )
     payload = {"status": "skipped", "skip_reason": "no_semantic_change", "output": "Already current."}
+    if status == "blocked":
+        payload = {"status": "blocked", "blocker_code": "semantic_model_required", "output": "Choose a model."}
     mock_llm_create.reset(
         responses=[
             MockLLMResponse(content=json.dumps(payload), tool_calls=[MockToolCall("submit_semantic_delivery", payload)])
@@ -1081,8 +1105,10 @@ def create_runtime(config, host):
     try:
         actions = await _run(node)
         result = actions[-1].output
-        assert result["success"] is not denied
+        assert result["success"] is (not denied and status != "blocked")
         assert ("submit_semantic_delivery" in mock_llm_create.call_history[0]["tools"]) is not denied
+        assert result.get("blocker_code") == payload.get("blocker_code")
+        assert result.get("diagnostic") == ("No eligible target" if status == "blocked" else None)
         if denied:
             instructions = mock_llm_create.call_history[0]["instruction"]
             assert "Formal delivery is unavailable under the current permissions." in instructions
@@ -1090,7 +1116,8 @@ def create_runtime(config, host):
             assert "No valid semantic delivery" in result["error"]
             assert (await node._host.semantic_authoring.state())["delivery"] is None
         else:
-            assert result["status"] == "skipped"
-            assert result["response"] == "Already current."
+            assert result["status"] == status
+            assert result["response"] == payload["output"]
+            assert result["error"] == (payload["output"] if status == "blocked" else None)
     finally:
         await node.aclose()

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterator, List, Literal, Optional, TypedDict
@@ -124,6 +124,7 @@ class SemanticAuthoringSession:
         missing_target_guidance: Callable[[], str] | None = None,
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
         plugin_draft_state: Callable[[], PluginDraftState | None] | None = None,
+        host_has_net_changes: Callable[[], bool] | None = None,
     ) -> None:
         if authoring_scope not in {"datasets", "full"}:
             raise ValueError("authoring_scope must be datasets or full")
@@ -160,6 +161,7 @@ class SemanticAuthoringSession:
         self._scope_metric_baseline: bytes | None = None
         self.kb_sync_attempted = False
         self._plugin_draft_state = plugin_draft_state
+        self._host_has_net_changes = host_has_net_changes or self.has_net_changes
         self._submitted_delivery: tuple[dict[str, Any], DeliveryRevision] | None = None
 
     def setup(
@@ -293,7 +295,6 @@ class SemanticAuthoringSession:
     def _delivery_revision(self, plugin: PluginDraftState) -> DeliveryRevision:
         selected_path = self.osi_target_state.selected_path
         digest = None
-        deleted_metrics: list[str] = []
         if selected_path:
             path = Path(selected_path)
             if self.path_allowed is not None and not self.path_allowed(path):
@@ -302,12 +303,8 @@ class SemanticAuthoringSession:
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
             except FileNotFoundError:
                 pass  # A selected, planned path can still be absent.
-            if self.osi_target_state.touched_metric_names:
-                metric_names = (
-                    self.generation_tools.extract_osi_metric_names(selected_path) if self.generation_tools else []
-                )
-                _, deleted_metrics = self.osi_target_state.partition_touched_metrics(metric_names)
-        return selected_path, digest, tuple(sorted(deleted_metrics)), plugin["draft_id"], plugin["has_changes"]
+        touched_metrics = tuple(sorted(self.osi_target_state.touched_metric_names))
+        return selected_path, digest, touched_metrics, plugin["draft_id"], plugin["has_changes"]
 
     def delivery_state(self) -> dict[str, Any]:
         submitted = self._submitted_delivery
@@ -341,7 +338,6 @@ class SemanticAuthoringSession:
             knowledge_sources: Sources used to make the modeling decisions.
             decisions: Modeling decisions made in this turn.
         """
-        self._submitted_delivery = None
         if not output.strip():
             return FuncToolResult(success=0, error="Provide a non-empty output describing the delivery outcome.")
         if (status == "blocked") != (blocker_code is not None):
@@ -349,24 +345,36 @@ class SemanticAuthoringSession:
         if (status == "skipped") != (skip_reason is not None):
             return FuncToolResult(success=0, error="Provide skip_reason=no_semantic_change for skipped only.")
         try:
-            plugin = self.plugin_draft_state()
-            if status != "generated" and (self._target_was_mutated() or plugin["has_changes"]):
-                return FuncToolResult(
-                    success=0,
-                    error="The current draft has changes. Submit generated once validated, or explain the draft in Markdown.",
-                )
-            revision = self._delivery_revision(plugin)
+            selected_path = self.osi_target_state.selected_path
+            path = Path(selected_path) if selected_path else None
+            if path is not None and self.path_allowed is not None and not self.path_allowed(path):
+                raise PermissionError("Semantic model is outside scoped_context.project_files")
+            with semantic_artifact_lock(path, load_before_lock=False) if path is not None else nullcontext():
+                plugin = self.plugin_draft_state()
+                if status == "generated":
+                    if not self.has_delivery_work(plugin):
+                        return FuncToolResult(
+                            success=0,
+                            error="No semantic draft changes or pending KB reconciliation. "
+                            "Finish and validate the edits first, or submit skipped with skip_reason=no_semantic_change.",
+                        )
+                elif self._target_was_mutated() or plugin["has_changes"]:
+                    return FuncToolResult(
+                        success=0,
+                        error="The current draft has changes. Submit generated once validated, or explain the draft in Markdown.",
+                    )
+                revision = self._delivery_revision(plugin)
+                payload = {
+                    "status": status,
+                    "output": output,
+                    "blocker_code": blocker_code,
+                    "skip_reason": skip_reason,
+                    "knowledge_sources": [] if isinstance(knowledge_sources, FieldInfo) else list(knowledge_sources),
+                    "decisions": [] if isinstance(decisions, FieldInfo) else list(decisions),
+                }
+                self._submitted_delivery = (payload, revision)
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Cannot bind delivery to the current draft: {exc}")
-        payload = {
-            "status": status,
-            "output": output,
-            "blocker_code": blocker_code,
-            "skip_reason": skip_reason,
-            "knowledge_sources": [] if isinstance(knowledge_sources, FieldInfo) else list(knowledge_sources),
-            "decisions": [] if isinstance(decisions, FieldInfo) else list(decisions),
-        }
-        self._submitted_delivery = (payload, revision)
         return FuncToolResult(result={"status": status})
 
     def mutation_guard(self, path: Path) -> None:
@@ -529,6 +537,13 @@ class SemanticAuthoringSession:
     def has_pending_kb_reconcile(self) -> bool:
         """Metric touches can need KB cleanup even when the YAML already matches."""
         return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
+
+    def has_delivery_work(self, plugin: PluginDraftState | None = None) -> bool:
+        return (
+            self._host_has_net_changes()
+            or self.has_pending_kb_reconcile()
+            or (self.plugin_draft_state() if plugin is None else plugin)["has_changes"]
+        )
 
     def has_net_changes(self) -> bool:
         state = self.osi_target_state

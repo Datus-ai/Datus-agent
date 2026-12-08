@@ -662,7 +662,6 @@ def test_factory_creates_unified_semantic_modeling_node(real_agent_config, mock_
 )
 def test_generated_delivery_requires_modified_target(real_agent_config, mock_llm_create, execution_mode, bind_target):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
-    from datus.agent.node.stream_run_context import StreamRunContext
 
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode=execution_mode)
     node.input = SemanticNodeInput(user_message="Update the orders dataset")
@@ -680,13 +679,10 @@ def test_generated_delivery_requires_modified_target(real_agent_config, mock_llm
             },
             mode="bound",
         )
-    ctx = StreamRunContext(user_input=node.input, action_history_manager=ActionHistoryManager())
-    ctx.response_content = "Unrelated trailing prose"
     submitted = node.authoring_session.submit_semantic_delivery("generated", "Updated orders")
-    assert submitted.success == 1, submitted.error
-
-    with pytest.raises(RuntimeError, match="requires a changed semantic target or pending KB reconciliation"):
-        node._build_success_result(ctx)
+    assert submitted.success == 0
+    assert "submit skipped" in submitted.error
+    assert node.authoring_session.delivery_state() == {"delivery": None, "delivery_stale": False}
 
     node._finalize_selected_osi_artifact.assert_not_called()
     assert not (Path(real_agent_config.project_root) / ".datus/semantic-model-plans").exists()
@@ -1156,7 +1152,8 @@ def test_finalizer_fills_legacy_uids_and_reconciles_existing_kb_identities(
     assert node.generation_evidence.compiled_validation_passed(str(target), list(identities))
     assert node.osi_target_state.artifact_snapshot_path == ""
     content = target.read_bytes()
-    assert node.authoring_session.delivery_state()["delivery_stale"] is not legacy_has_uid
+    # Reconciling the legacy identity expands the touched scope even when the bytes stay the same.
+    assert node.authoring_session.delivery_state() == {"delivery": None, "delivery_stale": True}
     assert node._finalize_selected_osi_artifact() == str(target)
     assert target.read_bytes() == content
     node.semantic_tools.validate_semantic.assert_called_once()
@@ -1222,22 +1219,34 @@ def test_finalizer_enforces_kb_name_uniqueness_before_uid_or_kb_writes(real_agen
 
 
 @pytest.mark.parametrize(
-    ("reply", "recovery"),
+    ("reply", "recovery", "denied"),
     [
-        ('{"status":"generated","output":"example"}', None),
-        ('```json\n{"status":"generated","output":"example"}\n```', None),
-        ('Here is an example: {"status":"generated","output":"example"}', None),
-        ('{"status":"generated","output":"example","other":true}', None),
-        ("", "The removal avoided a duplicate metric."),
-        ("   ", "The removal avoided a duplicate metric."),
+        ('{"status":"generated","output":"example"}', None, False),
+        ('```json\n{"status":"generated","output":"example"}\n```', None, False),
+        ('Here is an example: {"status":"generated","output":"example"}', None, False),
+        ('{"status":"generated","output":"example","other":true}', None, False),
+        ("", "The removal avoided a duplicate metric.", False),
+        ("   ", "The removal avoided a duplicate metric.", False),
+        ("", "The removal avoided a duplicate metric.", True),
+        ("   ", '{"status":"generated","output":"example"}', True),
+        ('{"status":"generated","output":"example"}', None, True),
     ],
 )
 @pytest.mark.asyncio
 async def test_interactive_followup_preserves_reply_without_delivery(
-    real_agent_config, mock_llm_create, reply, recovery
+    real_agent_config, mock_llm_create, reply, recovery, denied
 ):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.tools.permission.permission_config import PermissionConfig
 
+    if denied:
+        real_agent_config.permissions_config = PermissionConfig.from_dict(
+            {
+                "default_permission": "allow",
+                "rules": [{"tool": "semantic_tools", "pattern": "submit_semantic_delivery", "permission": "deny"}],
+            }
+        )
+        real_agent_config.restrict_tool_visibility = True
     node = SemanticModelingAgenticNode(real_agent_config)
     node.input = SemanticNodeInput(user_message="Why were the original repair metrics removed?")
     responses = [build_simple_response(reply)]
@@ -1248,8 +1257,11 @@ async def test_interactive_followup_preserves_reply_without_delivery(
 
     actions = [action async for action in node.execute_stream(ActionHistoryManager())]
 
-    assert "submit_semantic_delivery" in mock_llm_create.call_history[0]["tools"]
+    assert ("submit_semantic_delivery" in mock_llm_create.call_history[0]["tools"]) is not denied
     assert _stream_call_count(mock_llm_create) == (2 if recovery is not None else 1)
+    assert (mock_llm_create.call_history[-1]["prompt"] == "Reply to the user in natural Markdown only.") is (
+        denied and recovery is not None
+    )
     assert not any(action.role == "tool" for action in actions)
     assert actions[-1].output["response"] == (recovery or reply)
     assert actions[-1].output["success"] is True
