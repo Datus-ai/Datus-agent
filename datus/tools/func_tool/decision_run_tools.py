@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from datetime import date
 from typing import Literal, Protocol
@@ -16,6 +17,17 @@ from datus.tools.func_tool.base import FuncToolResult, tool_schema
 from datus.tools.registry.contracts import tool_contract
 
 Scalar = str | int | float | bool
+
+
+def _code_fence(text: str, minimum_length: int) -> str:
+    longest_run = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(minimum_length, longest_run + 1)
+
+
+def _inline_code(text: str) -> str:
+    fence = _code_fence(text, 1)
+    padding = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{padding}{text}{padding}{fence}"
 
 
 class DecisionRunHost(Protocol):
@@ -81,13 +93,21 @@ class DecisionRunTools:
                 if scope["population"] == "all"
                 else json.dumps(scope["keys"], ensure_ascii=False)
             )
+            decision = f"{summary['decision']} ({summary['versionId']})"
+            parameters = json.dumps(summary["params"], ensure_ascii=False)
+            definition = summary["definition"]
+            fence = _code_fence(definition, 3)
             question = "\n".join(
                 [
-                    f"{labels[0]}: {summary['decision']} ({summary['versionId']})",
-                    f"{labels[1]}: {summary['asOf']}",
-                    f"{labels[2]}: {subjects}",
-                    f"{labels[3]}: {json.dumps(summary['params'], ensure_ascii=False)}",
-                    f"{labels[4]}:\n{summary['definition']}",
+                    f"{labels[0]}: {_inline_code(decision)}",
+                    f"{labels[1]}: {_inline_code(summary['asOf'])}",
+                    f"{labels[2]}: {_inline_code(subjects)}",
+                    f"{labels[3]}: {_inline_code(parameters)}",
+                    f"{labels[4]}:",
+                    "",
+                    fence,
+                    definition,
+                    fence,
                 ]
             )
             approved = False
