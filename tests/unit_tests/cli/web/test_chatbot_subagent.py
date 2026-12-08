@@ -30,9 +30,11 @@ class TestSubagentCLIParam:
         args = parser.parser.parse_args(["--chatbot-dist", "/some/path"])
         assert args.chatbot_dist == "/some/path"
 
-    def test_run_web_interface_creates_app(self):
+    def test_run_web_interface_creates_app(self, monkeypatch):
         """run_web_interface should create a FastAPI app and start uvicorn.Server."""
         from datus.cli.web.chatbot import run_web_interface
+
+        monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
 
         args = Namespace(
             config="conf/agent.yml",
@@ -64,23 +66,6 @@ class TestSubagentCLIParam:
             call_kwargs = mock_uvicorn.Config.call_args
             assert call_kwargs[1]["host"] == "localhost"
             assert call_kwargs[1]["port"] == 8501
-
-
-@pytest.mark.ci
-class TestSubagentParsing:
-    """Tests for subagent arg parsing from argv."""
-
-    def test_parse_subagent_from_argv(self):
-        """--subagent should be parsed from ArgumentParser."""
-        parser = ArgumentParser()
-        args = parser.parser.parse_args(["--subagent", "baisheng"])
-        assert args.subagent == "baisheng"
-
-    def test_parse_no_subagent(self):
-        """Without --subagent, subagent should be empty string."""
-        parser = ArgumentParser()
-        args = parser.parser.parse_args([])
-        assert args.subagent == ""
 
 
 @pytest.mark.ci

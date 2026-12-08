@@ -41,18 +41,21 @@ from datus.api.services.action_sse_converter import (
     action_to_sse_event,
 )
 from datus.api.services.background_drain import track_background_task
-from datus.api.services.chat_extensions import ChatNodeFactory
-from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+from datus.api.services.chat_extensions import ChatNodeFactory, ChatToolBinder
+from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
 from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
+from datus.schemas.at_context import AtContextInput
 from datus.schemas.node_models import Metric, ReferenceSql, TableSchema
 from datus.tools.proxy.proxy_tool import apply_proxy_tools
 from datus.utils.artifact_output import session_user_scope
+from datus.utils.catalog_scope import catalog_scope_matches, catalog_scope_tokens
 from datus.utils.loggings import get_logger
 from datus.utils.path_manager import set_current_path_manager
+from datus.utils.sql_utils import parse_table_name_parts
 from datus.utils.time_utils import now_utc_iso
 from datus.utils.trace_context import (
     build_chat_trace_context,
@@ -82,19 +85,53 @@ def _release_stamp() -> Optional[str]:
 logger = get_logger(__name__)
 
 
-def _subagent_datasource(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
-    """Resolve a direct subagent's saved datasource by configuration name or API id."""
+def _subagent_scope(agent_config: AgentConfig, name_or_id: Optional[str]) -> dict | None:
     if not name_or_id:
         return None
     for name, entry in (agent_config.agentic_nodes or {}).items():
         entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
-        if name != name_or_id and entry_id != name_or_id:
-            continue
-        config = agent_config.sub_agent_config(name)
-        scope = config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
-        datasource = scope.get("datasource") if isinstance(scope, dict) else getattr(scope, "datasource", None)
-        return datasource if isinstance(datasource, str) and datasource else None
+        if name == name_or_id or entry_id == name_or_id:
+            config = agent_config.sub_agent_config(name)
+            scope = (
+                config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
+            )
+            if isinstance(scope, dict):
+                return scope
+            return scope.model_dump() if hasattr(scope, "model_dump") else {}
     return None
+
+
+def _subagent_datasource(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
+    scope = _subagent_scope(agent_config, name_or_id) or {}
+    datasource = scope.get("datasource")
+    return datasource if isinstance(datasource, str) and datasource else None
+
+
+def _scoped_table_paths(
+    agent_config: AgentConfig, name_or_id: Optional[str], paths: list[str] | None
+) -> list[str] | None:
+    if not paths:
+        return paths
+    scope = _subagent_scope(agent_config, name_or_id)
+    if scope is None:
+        return paths
+
+    datasource = agent_config.current_datasource
+    bound = scope.get("datasource") or datasource
+    if scope.get("tables_by_datasource") is None and datasource != bound:
+        return []
+
+    dialect = str(agent_config.db_type or "")
+    patterns = [parse_table_name_parts(token, dialect) for token in catalog_scope_tokens(scope, datasource)]
+    visible = []
+    for path in paths:
+        try:
+            coordinates = parse_table_name_parts(path, dialect)
+        except ValueError:
+            continue
+        if any(catalog_scope_matches(coordinates, pattern) for pattern in patterns):
+            visible.append(path)
+    return visible
 
 
 HEARTBEAT_INTERVAL = 10  # seconds
@@ -153,7 +190,7 @@ def _assistant_content_fingerprint(event: SSEEvent) -> str:
             continue
         payload = getattr(item, "payload", {}) or {}
         content = payload.get("content")
-        if content:
+        if content and payload.get("kind") != "compact_summary":
             parts.append(str(content).strip())
     if not parts:
         return ""
@@ -230,8 +267,13 @@ def _message_id_of(event: SSEEvent) -> str:
 
 
 def _is_turn_error_action(action) -> bool:
-    """True for the main agent's terminal ``error`` action (not a sub-agent's)."""
-    return action.action_type == "error" and action.status == ActionStatus.FAILED and getattr(action, "depth", 0) == 0
+    """Recognize top-level terminal failures, including failed node result wrappers."""
+    return (
+        action.role == ActionRole.ASSISTANT
+        and (action.action_type == "error" or action.action_type.endswith("_response"))
+        and action.status == ActionStatus.FAILED
+        and getattr(action, "depth", 0) == 0
+    )
 
 
 def _turn_error_message(action) -> str:
@@ -280,7 +322,11 @@ def _is_visible_assistant_response(action, event: SSEEvent, *, tool_result_seen:
         return False
     if getattr(action, "depth", 0) > 0:
         return False
-    if not action.action_type or action.action_type == "thinking_delta" or action.action_type.endswith("_response"):
+    if (
+        not action.action_type
+        or action.action_type in ("thinking_delta", "compact_summary")
+        or action.action_type.endswith("_response")
+    ):
         return False
     if not _has_visible_content(event):
         return False
@@ -540,6 +586,8 @@ class ChatTaskManager:
         policy_context: Optional[Dict[str, Any]] = None,
         stats_context: Optional[Dict[str, Any]] = None,
         on_turn_end: Optional["TurnEndCallback"] = None,
+        *,
+        tool_binder: ChatToolBinder | None = None,
     ) -> ChatTask:
         """Create a background task for the agentic loop.
             :param sub_agent_id: builtin name or custom sub-agent DB ID
@@ -674,6 +722,13 @@ class ChatTaskManager:
             resolved.append(value)
             inherit = inherit and value == previous.get(field, "")
             use_defaults = use_defaults and value == default
+            if (
+                field == "catalog"
+                and defaults
+                and defaults.type == "databricks"
+                and previous.get("datasource") == datasource
+            ):
+                use_defaults = use_defaults and value == previous.get("catalog", "")
         request.catalog, request.database, request.db_schema = resolved
         agent_config.set_runtime_db_context(
             datasource=datasource, catalog=request.catalog, database=request.database, schema=request.db_schema
@@ -709,6 +764,7 @@ class ChatTaskManager:
                 request,
                 sub_agent_id=sub_agent_id,
                 user_id=user_id,
+                **({"tool_binder": tool_binder} if tool_binder is not None else {}),
             )
         )
         task.asyncio_task = asyncio_task
@@ -837,6 +893,8 @@ class ChatTaskManager:
         request: StreamChatInput,
         sub_agent_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        *,
+        tool_binder: ChatToolBinder | None = None,
     ) -> None:
         """Execute the full agentic loop, pushing SSE events to the task buffer."""
         session_id = task.session_id
@@ -866,13 +924,14 @@ class ChatTaskManager:
         # before this method's ``finally`` runs — so keep a copy to bill from.
         last_usage = None
         semantic_snapshot = None
+        semantic_paths: set[str] = set()
         semantic_diff_task: Optional[asyncio.Task[None]] = None
 
         async def publish_semantic_diff() -> None:
             """Compare settled YAML snapshots and append a live-only SSE message."""
             nonlocal event_id
             try:
-                changes = await asyncio.to_thread(semantic_snapshot.changes)
+                changes = await asyncio.to_thread(semantic_snapshot.changes, semantic_paths)
                 if not changes:
                     return
                 # Buffered for SSE resume only. Never add this to the node's action
@@ -905,7 +964,7 @@ class ChatTaskManager:
         async def emit_semantic_diff(*, finish_on_cancel: bool = False) -> None:
             """Reuse one publisher and drain it despite cancellation during terminal cleanup."""
             nonlocal semantic_diff_task
-            if semantic_snapshot is None:
+            if semantic_snapshot is None or not semantic_paths:
                 return
             if semantic_diff_task is None:
                 semantic_diff_task = asyncio.create_task(publish_semantic_diff())
@@ -962,15 +1021,25 @@ class ChatTaskManager:
                 )
 
             async def _init_owned_node():
-                task.node = await asyncio.to_thread(_init_node)
-                return task.node
+                node = await asyncio.to_thread(_init_node)
+                task.node = node
+                if tool_binder is not None and sub_agent_id is None and interactive_enabled:
+                    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+
+                    if type(node) is ChatAgenticNode and not node._is_subagent:
+
+                        def _bind_host_tools():
+                            node.install_host_tools(tool_binder(node))
+
+                        await asyncio.to_thread(_bind_host_tools)
+                return node
 
             initialization = asyncio.create_task(_init_owned_node())
             try:
                 node = await asyncio.shield(initialization)
             except asyncio.CancelledError:
-                # A running constructor cannot be stopped by cancelling its
-                # awaiter. Adopt its result before terminal cleanup can run.
+                # Worker-thread initialization cannot be stopped by cancelling
+                # its awaiter. Finish it before releasing the node.
                 async def finish_initialization():
                     await asyncio.gather(initialization, return_exceptions=True)
 
@@ -1053,7 +1122,7 @@ class ChatTaskManager:
             at_tables, at_metrics, at_sqls, at_hints = await asyncio.to_thread(
                 self._resolve_at_context,
                 agent_config,
-                request.table_paths,
+                _scoped_table_paths(agent_config, sub_agent_id, request.table_paths),
                 request.metric_paths,
                 request.sql_paths,
                 request.knowledge_paths,
@@ -1072,6 +1141,7 @@ class ChatTaskManager:
                 db_schema=request.db_schema,
                 plan_mode=request.plan_mode or False,
                 source_session_id=request.source_session_id,
+                artifact_slug=request.artifact_slug,
             )
             node.input = node_input
 
@@ -1142,8 +1212,11 @@ class ChatTaskManager:
                 seen_assistant_message_fingerprints: dict[str, str] = {}
                 pending_delta_ids: dict[tuple[int, Optional[str]], str] = {}
                 response_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
+                deferred_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 async for action in node.execute_stream_with_interactions(action_history):
                     action_count += 1
+                    if semantic_snapshot is not None:
+                        semantic_paths.update(semantic_model_paths(action, semantic_snapshot.project_root))
                     if _is_turn_error_action(action):
                         turn_error = _turn_error_message(action)
                     running = getattr(node, "running_turn_usage", None)
@@ -1184,6 +1257,21 @@ class ChatTaskManager:
                                 # action id. Replace this producer's JSON stream
                                 # instead of leaving it above a new summary bubble.
                                 message_id = pending_id
+
+                    provenance = action.input if isinstance(action.input, dict) else {}
+                    if (
+                        provenance.get("_defer_model_output") is True
+                        and action.role == ActionRole.ASSISTANT
+                        and action.status == ActionStatus.SUCCESS
+                        and action.action_type in ("message", "response", "final_response")
+                    ):
+                        output = action.output if isinstance(action.output, dict) else {}
+                        raw = output.get("response") or output.get("content") or output.get("raw_output")
+                        if isinstance(raw, str) and raw:
+                            deferred_sources[scope] = (message_id, raw)
+                            # Hide each provisional row on replay. The host result replaces the
+                            # final matching row, including after a recovery attempt.
+                            self._record_node_response(task, action, (message_id, raw), [], deferred=True)
 
                     source = response_sources.get(scope)
                     is_resolved_sql_update = bool(source and _is_resolved_sql_file_response(action))
@@ -1259,6 +1347,13 @@ class ChatTaskManager:
                             )
                             if original is not None:
                                 sse.data.payload.content = [IMessageContent(**part) for part in original]
+                        if scope in deferred_sources and (
+                            action.action_type == "error"
+                            or (action.action_type.endswith("_response") and action.action_type != "final_response")
+                        ):
+                            self._record_node_response(
+                                task, action, deferred_sources.pop(scope), sse.data.payload.content, deferred=True
+                            )
                         await self._push_event(task, sse)
                         event_id += 1
                         _remember_assistant_message(sse, seen_assistant_message_fingerprints)
@@ -1340,6 +1435,7 @@ class ChatTaskManager:
                         else:
                             parts.append({"type": "markdown", "payload": {"content": text}})
                     task.register_message_contents(combined, parts)
+                previous_input = node.input
                 node.input = self._create_node_input(
                     user_message=combined,
                     current_node=node,
@@ -1352,7 +1448,17 @@ class ChatTaskManager:
                     db_schema=request.db_schema,
                     plan_mode=request.plan_mode or False,
                     source_session_id=None,
+                    artifact_slug=request.artifact_slug,
                 )
+                if isinstance(previous_input, AtContextInput) and isinstance(node.input, AtContextInput):
+                    from datus.tools.func_tool._visual_artifact_target import selected_visual_slug
+
+                    for kind in ("report", "dashboard"):
+                        previous_slug = selected_visual_slug(previous_input, kind)
+                        if previous_slug:
+                            node.input.studio_edit_targets[kind] = [previous_slug]
+                            # Reject conflicting cards before even a chat parent can issue a write.
+                            selected_visual_slug(node.input, kind)
 
             # 6.5 Persist this turn's @-context (table/metric/sql/knowledge refs)
             # so the history API can re-render them. Best-effort and off the
@@ -1525,11 +1631,14 @@ class ChatTaskManager:
             logger.warning("Turn settlement hook failed for session %s", task.session_id, exc_info=True)
 
     @staticmethod
-    def _record_node_response(task, action, source: tuple[str, str], contents: List[IMessageContent]) -> None:
+    def _record_node_response(
+        task, action, source: tuple[str, str], contents: List[IMessageContent], *, deferred: bool = False
+    ) -> None:
         part = {
             "type": "node-response",
             "payload": {
                 "parent_action_id": action.parent_action_id,
+                **({"deferred": True} if deferred else {}),
                 "raw_output": source[1],
                 "node_class": _response_node_class(action),
                 "content": [item.model_dump() for item in contents],
@@ -1738,7 +1847,7 @@ class ChatTaskManager:
                         },
                     )
                     record["parts"] = [p for p in record["parts"] if p["type"] != part.type]
-                    record["parts"].append(copy.deepcopy(part.model_dump()))
+                    record["parts"].append(part.model_dump(mode="json"))
         logger.debug(f"Pushing event: {event}")
         async with task.condition:
             task.events.append(event)
@@ -1884,6 +1993,7 @@ class ChatTaskManager:
         db_schema: Optional[str] = None,
         plan_mode: bool = False,
         source_session_id: Optional[str] = None,
+        artifact_slug: Optional[str] = None,
     ):
         """Create node input based on node type.
 
@@ -1915,6 +2025,7 @@ class ChatTaskManager:
             prompt_language="en",
             plan_mode=plan_mode,
             source_session_id=source_session_id,
+            artifact_slug=artifact_slug,
         )
 
     # ------------------------------------------------------------------
@@ -1951,32 +2062,17 @@ class ChatTaskManager:
         return event_id + 1
 
     @staticmethod
-    def _match_table_entry(flatten: Dict[str, Any], path: str) -> Optional[Dict[str, Any]]:
-        """Best-effort match when the picker's fullName != the metadata-store key.
-
-        The @-picker builds table paths from live introspection (the catalog
-        tree), while the completer indexes the schema-metadata store; the two can
-        differ in catalog presence or schema level (e.g. picker sends
-        ``default_catalog.db.table`` but the store key is ``db.schema.table``).
-        Fall back to matching the trailing components — table name, plus the
-        database when the path carries one. Returns a hit only when exactly one
-        candidate matches, so a genuinely ambiguous name never resolves to the
-        wrong table.
-        """
-        segs = [s.strip().strip('"').lower() for s in path.split(".") if s.strip()]
-        if not segs:
-            return None
-        want_table = segs[-1]
-        want_db = segs[-2] if len(segs) >= 2 else None
-        candidates: List[Dict[str, Any]] = []
-        for entry in flatten.values():
-            if str(entry.get("table_name", "")).lower() != want_table:
-                continue
-            if want_db is not None:
-                entry_db = str(entry.get("database_name", "")).lower()
-                if entry_db and entry_db != want_db:
-                    continue
-            candidates.append(entry)
+    def _match_table_entry(flatten: Dict[str, Any], coordinates: Dict[str, str]) -> Optional[Dict[str, Any]]:
+        """Allow an omitted metadata namespace only when the remaining match is unique."""
+        candidates = [
+            entry
+            for entry in flatten.values()
+            if entry.get("table_name") == coordinates["table_name"]
+            and all(
+                not provided or not entry.get(field) or entry[field] == provided
+                for field, provided in coordinates.items()
+            )
+        ]
         return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
@@ -2004,28 +2100,6 @@ class ChatTaskManager:
         if not segs:
             return [], ""
         return segs[:-1], segs[-1]
-
-    @staticmethod
-    def _synthesize_table_entry(path: str) -> Optional[Dict[str, Any]]:
-        """Build a name-only table entry from a picked path when the store can't resolve it.
-
-        Only ``table_name`` is surfaced to the prompt ("Available tables"), so an
-        empty ``definition`` is fine — the node inspects the real DDL via its own
-        ``describe_table``. ``database_name`` is a best-effort guess from the
-        leading segment for display/scoping; it isn't required for resolution.
-        """
-        segs = [s.strip().strip('"') for s in path.split(".") if s.strip()]
-        if not segs:
-            return None
-        return {
-            "identifier": path,
-            "catalog_name": "",
-            "database_name": segs[-2] if len(segs) >= 2 else "",
-            "schema_name": "",
-            "table_name": segs[-1],
-            "table_type": "table",
-            "definition": "",
-        }
 
     def _resolve_at_context(
         self,
@@ -2093,23 +2167,24 @@ class ChatTaskManager:
             table_flatten = {}
         for path in table_paths:
             try:
-                entry = table_flatten.get(path) or self._match_table_entry(table_flatten, path)
+                coordinates = parse_table_name_parts(path, str(agent_config.db_type or ""))
+                if not coordinates["table_name"]:
+                    continue
+                entry = table_flatten.get(path) or self._match_table_entry(table_flatten, coordinates)
                 if not entry:
                     # The @-picker builds table paths from live introspection, so a
                     # picked table always exists even when the schema-metadata store
                     # is empty/stale (KB not indexed for this datasource). The prompt
-                    # injection only needs the table NAME (the node's own describe_table
-                    # fetches the DDL), so synthesise a name-only entry rather than
-                    # silently dropping the reference and re-asking the user.
+                    # injection can use the selected path while describe_table
+                    # reads the live columns.
                     logger.warning(
                         "Unresolved @Table path '%s' (%d indexed tables); using name-only reference. Sample keys: %s",
                         path,
                         len(table_flatten),
                         list(table_flatten.keys())[:5],
                     )
-                    entry = self._synthesize_table_entry(path)
-                if entry:
-                    tables.append(TableSchema.from_dict(entry))
+                    entry = {**coordinates, "identifier": path, "definition": ""}
+                tables.append(TableSchema.from_dict({**entry, "reference_path": path}))
             except Exception as e:
                 logger.warning(f"Failed to resolve table path '{path}': {e}")
         return tables

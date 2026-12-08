@@ -2,25 +2,27 @@
 Test cases for SemanticTools utility functions and query_metrics compression.
 """
 
+import errno
 import hashlib
 import json
+import os
 from enum import Enum
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
-from datus.configuration.agent_config import DbConfig
+from datus.configuration.agent_config import AgentConfig, DbConfig
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.semantic_tools import SemanticTools, _run_async, render_metric_list
 from datus.tools.semantic_tools.models import (
-    AttributionRequest,
-    AttributionWindow,
     QueryResult,
 )
 from datus.utils.query_result_text import QueryResultText, parse_query_result_text
+from tests.conftest import TEST_DATA_DIR
 
 
 def _text(result):
@@ -161,7 +163,29 @@ class TestQueryMetricsCompression:
         assert calls == [(["revenue"], params)]
 
     def test_tool_schema_exposes_dosi_time_range_and_query_arguments(self, semantic_tools):
-        schema = trans_to_function_tool(semantic_tools.query_metrics).params_json_schema
+        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
+
+        query_tool = next(tool for tool in semantic_tools.available_tools() if tool.name == "query_metrics")
+        schema = query_tool.params_json_schema
+        verifier = SemanticVerificationTools(None, semantic_tools, None, lambda: None)
+        verify_tool = verifier.available_tools()[0]
+        definitions = verify_tool.params_json_schema["$defs"]
+        plan = definitions["MetricQueryCheck"]["properties"]
+        for field, terms in {
+            "dimensions": ["group", "metric_time", "dimension_datasets", "get_dataset"],
+            "time_start": ["filter", "no time grouping"],
+            "time_end": ["filter", "no time grouping"],
+            "time_granularity": ["selected temporal", "requires_time_axis", "supported grain"],
+            "where": ["before aggregation", "after aggregation", "window"],
+            "context_filter": ["input rows", "before aggregation"],
+        }.items():
+            description = " ".join(schema["properties"][field]["description"].split())
+            assert description == " ".join(plan[field]["description"].split())
+            assert all(term in description for term in terms)
+        output = definitions["SemanticOutputCheck"]["properties"]
+        assert "including case" in output["reference_column"]["description"]
+        mapping = output["dimension_mapping"]["description"]
+        assert "including case" in mapping and '{"month": "metric_time"}' in mapping
 
         start_description = schema["properties"]["time_start"]["description"].lower()
         end_description = schema["properties"]["time_end"]["description"].lower()
@@ -1273,7 +1297,9 @@ class TestAllToolsName:
         assert "get_metric" in names
         assert "query_metrics" in names
         assert "validate_semantic" in names
-        assert "attribution_analyze" in names
+        assert "attribute_metrics" in names
+        assert "attribute_dimensions" in names
+        assert "attribution_analyze" not in names
 
 
 class TestAvailableTools:
@@ -1298,7 +1324,8 @@ class TestAvailableTools:
             "get_dataset",
             "query_metrics",
             "validate_semantic",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
         ]
         runtime.assert_not_called()
 
@@ -1428,6 +1455,89 @@ class TestRuntimeDbContext:
 
 
 class TestListMetrics:
+    @pytest.fixture
+    def model_catalog(self, tmp_path):
+        """Use the native catalog and a local model without a warehouse or knowledge base."""
+        database = tmp_path / "catalog.sqlite"
+        database.touch()
+        config = AgentConfig(
+            nodes={},
+            home=str(tmp_path / "home"),
+            project_root=str(tmp_path / "project"),
+            project_name="list_metrics_tests",
+            skip_init_dirs=True,
+            services={"datasources": {"window_filters": {"type": "sqlite", "uri": str(database), "default": True}}},
+        )
+        config.current_datasource = "window_filters"
+        model_file = config.path_manager.semantic_model_path(config.current_datasource) / "model.yaml"
+        model = TEST_DATA_DIR / "semantic_models" / "window_filters" / "model.yaml"
+        model_file.write_bytes(model.read_bytes())
+        with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
+            yield SemanticTools(agent_config=config), model_file
+
+    @pytest.mark.parametrize("directory_exists", [True, False], ids=["empty", "missing"])
+    def test_refreshes_after_models_become_available(self, model_catalog, directory_exists):
+        tool, model_file = model_catalog
+        model_dir = model_file.parent
+        content = model_file.read_bytes()
+        model_file.unlink()
+        if not directory_exists:
+            model_dir.rmdir()
+
+        empty = tool.list_metrics()
+        assert empty.success == 1, empty.error
+        assert empty.result == "no metrics"
+
+        missing = tool.get_metric("score_total")
+        assert missing.success == 0
+        assert "no OSI model file" in missing.error
+
+        model_dir.mkdir(exist_ok=True)
+        model_file.write_bytes(content)
+        populated = tool.list_metrics()
+        assert populated.success == 1, populated.error
+        assert "- score_total -- Total score" in populated.result.splitlines()
+
+    def test_reports_an_unreadable_model_directory(self, model_catalog, monkeypatch):
+        tool, model_file = model_catalog
+        scandir = os.scandir
+
+        def deny_model_directory(path):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == model_file.parent:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", deny_model_directory)
+
+        result = tool.list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
+    def test_keeps_the_discovery_error_for_a_model_in_a_literal_glob_path(self, model_catalog, monkeypatch):
+        tool, model_file = model_catalog
+        config = tool.agent_config
+        literal_dir = model_file.parent.rename(model_file.parent.with_name("window_filters[literal]"))
+        monkeypatch.setattr(config.path_manager, "semantic_model_path", lambda datasource: literal_dir)
+
+        result = SemanticTools(agent_config=config).list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
+    def test_keeps_the_discovery_error_when_a_cached_runtime_misses_inline_models(self, model_catalog):
+        tool, model_file = model_catalog
+        model_file.unlink()
+        ontology_dir = tool.agent_config.path_manager.ontology_dir
+        ontology_dir.mkdir()
+        mapping = TEST_DATA_DIR / "ontology_inline" / "mini-flights.mapping.yaml"
+        (ontology_dir / mapping.name).write_bytes(mapping.read_bytes())
+
+        result = tool.list_metrics()
+
+        assert result.success == 0
+        assert "no OSI model file" in result.error
+
     def test_success_from_runtime(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Commerce", "Orders"]}]
@@ -1853,6 +1963,53 @@ class TestRenderMetricDetail:
         assert lines[-1] == "time: none"
         assert not any(line.startswith(("path:", "params")) for line in lines)
 
+    def test_attribution_line_answers_for_both_tools(self):
+        from datus.tools.func_tool.semantic_tools import render_metric_detail
+
+        both = {"metrics": {"supported": True}, "dimensions": {"supported": True}}
+        lines = render_metric_detail({**RETURNING_METRIC, "attribution": both}).splitlines()
+        assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
+
+        distinct = {
+            "metrics": {"supported": True},
+            "dimensions": {"supported": False, "code": "insufficient_state", "message": "counts distinct values"},
+        }
+        lines = render_metric_detail({**RETURNING_METRIC, "attribution": distinct}).splitlines()
+        assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions no (insufficient_state)"
+
+        # A distinct count splits only by what its field determines: every
+        # field written out, by dataset.
+        only_by = {
+            "metrics": {"supported": True},
+            "dimensions": {
+                "supported": True,
+                "only_by": [
+                    {"name": "orders", "fields": ["region", "city"]},
+                    {"name": "stores", "fields": ["store_name"]},
+                ],
+            },
+        }
+        lines = render_metric_detail({**RETURNING_METRIC, "attribution": only_by}).splitlines()
+        assert lines[-1] == (
+            "attribution: attribute_metrics yes; attribute_dimensions only by orders(region, city), stores(store_name)"
+        )
+        # An empty list says nothing more than a plain yes.
+        empty = {"metrics": {"supported": True}, "dimensions": {"supported": True, "only_by": []}}
+        lines = render_metric_detail({**RETURNING_METRIC, "attribution": empty}).splitlines()
+        assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
+
+        untimed = {
+            "metrics": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
+            "dimensions": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
+        }
+        lines = render_metric_detail({**RETURNING_METRIC, "attribution": untimed}).splitlines()
+        assert lines[-1] == (
+            "attribution: attribute_metrics no (no_time_dimension); attribute_dimensions no (no_time_dimension)"
+        )
+
+        # A catalog that says nothing about attribution gets no line.
+        assert not any(line.startswith("attribution") for line in render_metric_detail(RETURNING_METRIC).splitlines())
+
 
 class TestRenderDatasetDetail:
     def test_fields_markers_and_relationships(self):
@@ -2023,6 +2180,15 @@ class TestGetDataset:
 
 
 class TestValidateSemantic:
+    @pytest.fixture
+    def file_validation_tool(self, tmp_path, semantic_tools):
+        from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
+
+        model_file = tmp_path / "model.yaml"
+        model_file.write_text("version: 0.2.0.dev0\nname: model\ndatasets: []\n")
+        semantic_tools._runtime = DosiRuntime(DosiConfig(semantic_model_path=str(model_file)))
+        return semantic_tools
+
     def test_valid_result(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         evidence = GenerationEvidence()
@@ -2082,48 +2248,80 @@ class TestValidateSemantic:
         assert "compiled_metrics" not in result.result
         assert evidence.compiled_validation_passed(artifact, ["revenue"])
 
-    def test_invalid_result(self, semantic_tools_with_runtime):
-        tool, mock_runtime = semantic_tools_with_runtime
+    @pytest.mark.parametrize("scope", ["all", "semantic_model"])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "bad config",
+            'bad config: unknown version "No metrics present in the model."',
+            {"code": "invalid_datus_extension", "message": "No metrics present in the model."},
+        ],
+        ids=["plain", "quoted-text", "coded-error"],
+    )
+    def test_invalid_result(self, file_validation_tool, scope, error):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
+
+        tool = file_validation_tool
         evidence = GenerationEvidence()
         tool.generation_evidence = evidence
-
-        mock_issue = Mock()
-        mock_issue.model_dump.return_value = {"severity": "error", "message": "bad config"}
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = [mock_issue]
-
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
-            result = tool.validate_semantic()
+        with patch.object(load_binding(), "validate", return_value={"valid": False, "compile_errors": [error]}):
+            result = tool.validate_semantic(scope=scope)
 
         assert result.success == 0
         assert result.result["valid"] is False
         assert len(result.result["issues"]) == 1
+        assert result.result["issues"][0]["severity"] == "error"
+        detail = error if isinstance(error, str) else error["message"]
+        assert detail in result.result["issues"][0]["message"]
+        assert result.result["ignored_issues"] == []
         assert "1 validation errors" in result.error
-        assert "bad config" in result.error
+        assert detail in result.error
         assert evidence.validation_passed is False
 
-    def test_invalid_result_is_compact_for_large_backend_errors(self, semantic_tools_with_runtime):
-        tool, _ = semantic_tools_with_runtime
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = []
-        for index in range(20):
-            issue = Mock()
-            issue.model_dump.return_value = {
-                "severity": "error",
-                "message": f"issue {index}: " + ("x" * 5000),
-            }
-            mock_validation.issues.append(issue)
+    def test_invalid_result_is_compact_for_large_backend_errors(self, file_validation_tool):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
 
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
-            result = tool.validate_semantic()
+        hint = "Check the referenced dataset column."
+        native = {
+            "valid": False,
+            "issues": [{"severity": "warning", "message": "issue 0"}],
+            "compile_errors": [
+                {
+                    "code": "unknown_column",
+                    "location": f"metric_{index}",
+                    "message": f"issue {index}: " + ("x" * 5000 if index != 2 else "quantity"),
+                    "hint": hint,
+                }
+                for index in range(1, 20)
+            ],
+        }
+        native["compile_errors"][2]["hint"] = "Check the model alias. " * 100
+        for index, size in enumerate((550, 595, 596, 597), start=3):
+            native["compile_errors"][index].update(
+                message="column quantity does not exist",
+                hint=f"Check metric {index}. ".ljust(size, "x"),
+            )
+        with patch.object(load_binding(), "validate", return_value=native):
+            result = file_validation_tool.validate_semantic()
 
         assert result.success == 0
         assert result.result["issue_count"] == 20
         assert len(result.result["issues"]) == 9
+        messages = [issue["message"] for issue in result.result["issues"]]
+        assert sum(message.count(hint) for message in messages) == 1
+        assert "issue 1:" in messages[1] and "[truncated]" in messages[1]
+        assert "issue 2: quantity" in messages[2]
+        assert "issue 3:" in messages[3] and "Check the model alias." in messages[3]
+        for index, message in enumerate(messages[4:8], start=3):
+            assert "unknown_column: column quantity does not exist" in message
+            assert f"Check metric {index}." in message
+        assert all(len(message) <= 600 + len("... [truncated]") for message in messages)
         assert len(json.dumps(result.result, ensure_ascii=False)) < 8_000
-        assert len(result.error) < 2_500
+        assert "19 validation errors" in result.error
+        assert "issue 1" in result.error
+        assert "issue 0" not in result.error
+        assert "issue 2:" not in result.error
+        assert len(result.error) < 200
         assert "additional validation issue" in result.result["issues"][-1]["message"]
 
     def test_all_scope_keeps_no_metrics_validation_error(self, semantic_tools_with_runtime):
@@ -2149,30 +2347,36 @@ class TestValidateSemantic:
         assert result.result["ignored_issues"] == []
         assert evidence.validation_passed is False
 
-    def test_semantic_model_scope_ignores_no_metrics_validation_error(self, semantic_tools_with_runtime):
-        tool, mock_runtime = semantic_tools_with_runtime
+    @pytest.mark.parametrize(
+        "issues",
+        [
+            ["No metrics present in the model."],
+            [{"severity": "error", "message": "message='No metrics present in the model.' context=None"}],
+            [],
+        ],
+        ids=["plain", "legacy-metricflow", "unexplained-failure"],
+    )
+    def test_semantic_model_scope_only_overrides_no_metrics_failure(self, file_validation_tool, issues):
+        from datus.tools.semantic_tools.dosi.engine import load_binding
+
+        tool = file_validation_tool
         evidence = GenerationEvidence()
         tool.generation_evidence = evidence
 
-        mock_issue = Mock()
-        mock_issue.model_dump.return_value = {
-            "severity": "error",
-            "message": "No metrics present in the model.",
-        }
-        mock_validation = Mock()
-        mock_validation.valid = False
-        mock_validation.issues = [mock_issue]
-
-        with patch("datus.tools.func_tool.semantic_tools._run_async", return_value=mock_validation):
+        with patch.object(load_binding(), "validate", return_value={"valid": False, "issues": issues}):
             with patch.object(tool, "_reload_runtime", return_value=True):
                 result = tool.validate_semantic(scope="semantic_model")
 
-        assert result.success == 1
-        assert result.result["valid"] is True
+        has_no_metrics_issue = bool(issues)
+        assert result.success == int(has_no_metrics_issue)
+        assert result.result["valid"] is has_no_metrics_issue
         assert result.result["issues"] == []
-        assert result.result["ignored_issues"] == [{"severity": "error", "message": "No metrics present in the model."}]
+        assert result.result["ignored_issue_count"] == len(issues)
+        assert result.result["ignored_issues"] == [
+            {"severity": "error", "message": issue} if isinstance(issue, str) else issue for issue in issues
+        ]
         assert result.result["scope"] == "semantic_model"
-        assert evidence.validation_passed is True
+        assert evidence.validation_passed is has_no_metrics_issue
 
     def test_semantic_model_scope_keeps_real_validation_errors(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
@@ -2300,25 +2504,6 @@ class TestValidateSemantic:
         assert result["semantic_model_file"] == str(artifact.resolve())
         assert len(result["semantic_model_file_sha256"]) == 64
 
-    def test_dosi_resolves_osi_target_artifact_evidence(self, semantic_tools_with_runtime, tmp_path):
-        tool, _ = semantic_tools_with_runtime
-        artifact = tmp_path / "commerce.yml"
-        artifact.write_text("name: commerce\n", encoding="utf-8")
-
-        with patch(
-            "datus.agent.node.semantic_authoring.discover_osi_semantic_models",
-            return_value=[
-                {
-                    "semantic_model_name": "commerce",
-                    "absolute_path": str(artifact),
-                }
-            ],
-        ):
-            result = tool._semantic_model_artifact_evidence("commerce")
-
-        assert result["semantic_model_name"] == "commerce"
-        assert result["semantic_model_file"] == str(artifact.resolve())
-
     def test_exception_returns_failure(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
 
@@ -2329,7 +2514,17 @@ class TestValidateSemantic:
         assert "runtime crash" in result.error
 
 
-class TestAttributionAnalyze:
+def _periods(**extra):
+    return dict(
+        baseline_start="2024-01-01",
+        baseline_end="2024-01-08",
+        current_start="2024-01-08",
+        current_end="2024-01-15",
+        **extra,
+    )
+
+
+class TestAttributionTools:
     def test_execution_failure_preserves_warehouse_cancellation_diagnostics(self, semantic_tools_with_runtime):
         from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
@@ -2337,143 +2532,204 @@ class TestAttributionAnalyze:
         info = [{"query_execution_id": "athena-1", "cancellation_requested": True, "cancellation_confirmed": False}]
         tool._attribute = AsyncMock(side_effect=SemanticCoreException("warehouse timeout", execution_info=info))
 
-        result = tool.attribution_analyze(
-            metric_name="revenue",
-            candidate_dimensions=["region"],
-            baseline_start="2024-01-01",
-            baseline_end="2024-01-08",
-            current_start="2024-01-08",
-            current_end="2024-01-15",
-        )
+        result = tool.attribute_dimensions(metric="revenue", dimensions=["region"], **_periods())
 
         assert result.success == 0
         assert result.result == {"execution_info": info}
 
-    def test_tool_schema_exposes_drilldown_guardrail_parameters(self, semantic_tools_with_runtime):
+    def test_schemas_take_the_metric_query_fields_and_no_dry_run(self, semantic_tools_with_runtime):
         tool, _ = semantic_tools_with_runtime
 
-        schema = trans_to_function_tool(tool.attribution_analyze).params_json_schema
+        metrics = trans_to_function_tool(tool.attribute_metrics).params_json_schema
+        dimensions = trans_to_function_tool(tool.attribute_dimensions).params_json_schema
 
-        assert {
+        shared = {
+            "metric",
+            "baseline_start",
+            "baseline_end",
+            "current_start",
+            "current_end",
             "where",
-            "max_dimension_values",
-            "time_dimension",
+            "context_filter",
             "params",
-        }.issubset(schema["properties"])
-        assert "path" not in schema["properties"]
-        assert "anomaly_context" not in schema["properties"]
-        assert "exclusive" in schema["properties"]["baseline_end"]["description"].lower()
-        assert "exclusive" in schema["properties"]["current_end"]["description"].lower()
+            "group_by",
+            "time_dimension",
+        }
+        assert set(metrics["properties"]) == shared
+        assert set(dimensions["properties"]) == shared | {"dimensions", "top_groups"}
+        assert set(metrics["required"]) == {"metric", "baseline_start", "baseline_end", "current_start", "current_end"}
+        assert "dimensions" in dimensions["required"]
+        assert "exclusive" in metrics["properties"]["baseline_end"]["description"].lower()
+        assert "exclusive" in dimensions["properties"]["current_end"]["description"].lower()
 
-    def test_tool_description_is_explicitly_non_causal(self, semantic_tools_with_runtime):
+    def test_descriptions_say_how_to_read_the_text(self, semantic_tools_with_runtime):
         tool, _ = semantic_tools_with_runtime
 
-        description = " ".join(trans_to_function_tool(tool.attribution_analyze).description.lower().split())
+        metrics = " ".join(trans_to_function_tool(tool.attribute_metrics).description.split())
+        dimensions = " ".join(trans_to_function_tool(tool.attribute_dimensions).description.split())
 
-        assert "descriptive dimension analysis" in description
-        assert "do not establish causation" in description
-        assert "root cause analysis" not in description
-        assert "failed, truncated, and non-additive dimensions are excluded" in description
+        assert "A parent's effect is the sum of its children's" in metrics
+        assert "`<input> in all, <n> places | <effect>` then gives its whole effect" in metrics
+        assert "call it on that metric with group_by, and fix the row with where" in metrics
+        assert "can be passed as `metric` to attribute_dimensions" in metrics
+        assert "one drill-down in the order given" in dimensions
+        assert "The first level's effects are those of a call by its dimension alone" in dimensions
+        assert "Drill down when a group with a large effect, of either sign" in dimensions
+        assert "call once per dimension" in dimensions
+        assert "Shares from different calls do not add up" in dimensions
 
-    def test_success_builds_unified_request(self, semantic_tools_with_runtime):
+    def test_flat_arguments_become_dosi_request_and_text(self, semantic_tools_with_runtime):
+        from tests.unit_tests.tools.semantic_tools.dosi_fakes import ATTRIBUTE_DIMENSIONS_RESULT
+
         tool, mock_runtime = semantic_tools_with_runtime
-        mock_result = Mock()
-        mock_result.model_dump.return_value = {
-            "metric": "revenue",
-            "implementation": "dosi",
-            "strategy": "term_wise",
-            "dimension_ranking": [],
-            "selected_dimensions": [],
-            "top_dimension_values": [],
-            "warnings": [{"code": "unequal_windows", "message": "not equal"}],
-        }
-        tool._attribute = AsyncMock(return_value=mock_result)
+        tool._attribute = AsyncMock(return_value=ATTRIBUTE_DIMENSIONS_RESULT)
 
-        result = tool.attribution_analyze(
-            metric_name="revenue",
-            candidate_dimensions=["region"],
-            baseline_start="2024-01-01",
-            baseline_end="2024-01-08",
-            current_start="2024-01-08",
-            current_end="2024-01-15",
-            where="region = 'US'",
-            max_dimension_values=25,
-            time_dimension="orders.order_date",
+        result = tool.attribute_dimensions(
+            metric="revenue",
+            dimensions=["orders.status", " orders.status ", "orders.order_date:month"],
+            where="orders.region = 'US'",
+            context_filter="orders.channel = 'web'",
             params={"currency": "USD"},
+            group_by=["orders.store", "orders.order_date:month"],
+            time_dimension="orders.order_date",
+            top_groups=5,
+            **_periods(),
         )
 
         assert result.success == 1
-        assert result.result["warnings"][0]["code"] == "unequal_windows"
-        called_runtime, request = tool._attribute.await_args.args
+        called_runtime, name, request = tool._attribute.await_args.args
         assert called_runtime is mock_runtime
-        assert request.metric == "revenue"
-        assert request.dimensions == ["region"]
-        assert request.where_sql == "region = 'US'"
-        assert request.max_values_per_dimension == 25
-        assert request.time_dimension == "orders.order_date"
-        assert request.params == {"currency": "USD"}
-        mock_result.model_dump.assert_called_once_with(exclude_none=True)
+        assert name == "attribute_dimensions"
+        assert request == {
+            "metric": "revenue",
+            "baseline": {"start": "2024-01-01", "end": "2024-01-08", "dimension": "orders.order_date"},
+            "current": {"start": "2024-01-08", "end": "2024-01-15", "dimension": "orders.order_date"},
+            "where_sql": "orders.region = 'US'",
+            "context_filter": "orders.channel = 'web'",
+            "params": {"currency": "USD"},
+            "group_by": [{"field": "orders.store"}, {"field": "orders.order_date", "grain": "month"}],
+            "dimensions": ["orders.status", "orders.order_date:month"],
+            "top_groups": 5,
+        }
+        assert result.result.splitlines() == [
+            "status complete",
+            "",
+            "revenue by orders.status | 100 → 150 | change +50",
+            "- paid | 80 → 140 | +60 (120.0%)",
+            "- refunded | 20 → 10 | -10 (-20.0%)",
+        ]
 
-    @pytest.mark.asyncio
-    async def test_attribute_prefers_native_runtime(self, semantic_tools_with_runtime):
-        tool, runtime = semantic_tools_with_runtime
-        native_result = Mock()
-        runtime.attribute = AsyncMock(return_value=native_result)
-        request = AttributionRequest(
-            metric="revenue",
-            dimensions=["region"],
-            baseline=AttributionWindow(start="2024-01-01", end="2024-01-08"),
-            current=AttributionWindow(start="2024-01-08", end="2024-01-15"),
+    def test_metric_tree_omits_what_was_not_given(self, semantic_tools_with_runtime):
+        from tests.unit_tests.tools.semantic_tools.dosi_fakes import ATTRIBUTE_METRICS_RESULT
+
+        tool, _ = semantic_tools_with_runtime
+        tool._attribute = AsyncMock(return_value=ATTRIBUTE_METRICS_RESULT)
+
+        result = tool.attribute_metrics(metric="avg_order_value", where="", params={}, group_by=[], **_periods())
+
+        _, name, request = tool._attribute.await_args.args
+        assert name == "attribute_metrics"
+        assert request == {
+            "metric": "avg_order_value",
+            "baseline": {"start": "2024-01-01", "end": "2024-01-08"},
+            "current": {"start": "2024-01-08", "end": "2024-01-15"},
+        }
+        assert result.result.splitlines()[2:] == [
+            "avg_order_value | 50 → 60 | +10 (100.0%)",
+            "  revenue | 1000 → 1500 | +22.5 (225.0%)",
+            "  order_count | 20 → 25 | -12.5 (-125.0%)",
+        ]
+
+    def test_periods_of_different_length_get_a_note(self, semantic_tools_with_runtime):
+        from tests.unit_tests.tools.semantic_tools.dosi_fakes import ATTRIBUTE_METRICS_RESULT
+
+        tool, _ = semantic_tools_with_runtime
+        tool._attribute = AsyncMock(return_value=ATTRIBUTE_METRICS_RESULT)
+
+        result = tool.attribute_metrics(
+            metric="avg_order_value",
+            baseline_start="2024-02-01",
+            baseline_end="2024-03-01",
+            current_start="2024-03-01",
+            current_end="2024-04-01",
         )
 
-        result = await tool._attribute(runtime, request)
+        assert result.result.splitlines()[1] == (
+            "note the periods differ in length (29 days and 31 days); values are not scaled to one length"
+        )
 
-        assert result is native_result
+    def test_an_unsupported_metric_is_an_answer_not_a_failure(self, semantic_tools_with_runtime):
+        tool, _ = semantic_tools_with_runtime
+        tool._attribute = AsyncMock(
+            return_value={
+                "schema_version": 3,
+                "status": "unsupported",
+                "metric": "distinct_buyers",
+                "dimensions": ["orders.status"],
+                "algorithm": None,
+                "accuracy": None,
+                "tree": None,
+                "issues": [
+                    {
+                        "code": "insufficient_state",
+                        "severity": "error",
+                        "message": "`COUNT(DISTINCT buyer)` counts distinct values",
+                    }
+                ],
+                "execution": {},
+            }
+        )
+
+        result = tool.attribute_dimensions(metric="distinct_buyers", dimensions=["orders.status"], **_periods())
+
+        assert result.success == 1
+        assert result.result == (
+            "status unsupported\nissue error insufficient_state: `COUNT(DISTINCT buyer)` counts distinct values"
+        )
+
+    @pytest.mark.asyncio
+    async def test_attribute_calls_the_runtime_method_of_the_tool(self, semantic_tools_with_runtime):
+        tool, runtime = semantic_tools_with_runtime
+        runtime.attribute_metrics = AsyncMock(return_value={"status": "complete"})
+
+        result = await tool._attribute(runtime, "attribute_metrics", {"metric": "revenue"})
+
+        assert result == {"status": "complete"}
+        runtime.attribute_metrics.assert_awaited_once_with({"metric": "revenue"})
 
     def test_exception_returns_failure(self, semantic_tools_with_runtime):
         tool, _ = semantic_tools_with_runtime
         tool._attribute = AsyncMock(side_effect=Exception("analysis failed"))
 
-        result = tool.attribution_analyze(
-            metric_name="revenue",
-            candidate_dimensions=["region"],
-            baseline_start="2024-01-01",
-            baseline_end="2024-01-08",
-            current_start="2024-01-08",
-            current_end="2024-01-15",
-        )
+        result = tool.attribute_metrics(metric="revenue", **_periods())
 
         assert result.success == 0
-        assert "analysis failed" in result.error
+        assert result.error == "attribute_metrics failed: analysis failed"
 
-    def test_native_validation_exception_returns_runtime_payload(self, semantic_tools_with_runtime):
+    def test_request_error_is_its_code_and_message(self, semantic_tools_with_runtime):
         tool, _ = semantic_tools_with_runtime
         payload = Mock(
             error_type="semantic_validation_error",
-            code="unknown_metric",
-            message="Unknown metric 'revenues'.",
+            code="dimensions_required",
+            message="name at least one dimension | candidates: orders.status, customers.region",
         )
         payload.model_dump.return_value = {
             "error_type": "semantic_validation_error",
-            "code": "unknown_metric",
-            "message": "Unknown metric 'revenues'.",
+            "code": "dimensions_required",
+            "message": payload.message,
+            "candidates": ["orders.status", "customers.region"],
         }
         error = Exception(payload.message)
         error.payload = payload
         tool._attribute = AsyncMock(side_effect=error)
 
-        result = tool.attribution_analyze(
-            metric_name="revenues",
-            candidate_dimensions=["region"],
-            baseline_start="2024-01-01",
-            baseline_end="2024-01-08",
-            current_start="2024-01-08",
-            current_end="2024-01-15",
-        )
+        result = tool.attribute_dimensions(metric="revenue", dimensions=[], **_periods())
 
         assert result.success == 0
-        assert result.error == "Unknown metric 'revenues'."
-        assert result.result["code"] == "unknown_metric"
+        assert result.error == (
+            "dimensions_required: name at least one dimension | candidates: orders.status, customers.region"
+        )
+        assert result.result["candidates"] == ["orders.status", "customers.region"]
 
 
 class TestExtractDbConfig:
@@ -2731,7 +2987,7 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     from datus.configuration.agent_config import DbConfig
 
     bound = SimpleNamespace(context_json=json.dumps({"database": actual_database, "schema": "sales"}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     manager = Mock()
     manager.get_conn.return_value.dialect = "postgres"
@@ -2739,6 +2995,7 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
     scoped_configs = []
     scoped_manager = Mock()
+    scoped_manager.get_conn.return_value.dialect = "postgres"
     monkeypatch.setattr(
         "datus.tools.db_tools.db_manager.DBManager", lambda configs: scoped_configs.append(configs) or scoped_manager
     )
@@ -2760,18 +3017,90 @@ def test_dosi_policy_metadata_uses_selected_database_and_rejects_mismatch(semant
     assert semantic_tools.agent_config.datasource_configs["warehouse"].schema == "public"
 
 
+def test_dosi_policy_metadata_follows_datasource_switch_with_static_schema(semantic_tools, monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    configs = {name: DbConfig(type="postgres", host=host) for name, host in [("first", "db-a"), ("second", "db-b")]}
+    semantic_tools.agent_config.datasource_configs = configs
+    semantic_tools.set_runtime_db_context({"schema": "sales"})
+    manager = DBManager(configs)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr(
+        DBManager,
+        "_build_conn",
+        lambda self, cfg: SimpleNamespace(dialect=cfg.type, host=cfg.host, schema=cfg.schema, close=lambda: None),
+    )
+    runtime = Mock()
+    runtime.requires_bound_read.return_value = True
+    runtime.bind_read.return_value = SimpleNamespace(context_json='{"schema": "sales"}')
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+
+    for source in ("first", "second"):
+        semantic_tools.agent_config.current_datasource = source
+        semantic_tools._bind_dosi_read()
+
+    assert [
+        (call.kwargs["datasource"], call.kwargs["connector"].host, call.kwargs["connector"].schema)
+        for call in runtime.bind_read.call_args_list
+    ] == [("first", "db-a", "sales"), ("second", "db-b", "sales")]
+
+
+@pytest.mark.parametrize("selected", ["", "finance"])
+def test_databricks_metric_metadata_matches_runtime_schema(semantic_tools, monkeypatch, selected):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    config = DbConfig(
+        type="databricks", catalog="main", schema="analytics", extra={"warehouse_id": "wh", "schema_name": "stale"}
+    )
+    configs = {"warehouse": config}
+    semantic_tools.agent_config.datasource_configs = configs
+    manager = DBManager(configs)
+    observed = []
+
+    def open_connector(dialect, options):
+        assert dialect == "databricks"
+        observed.append(options)
+        return SimpleNamespace(dialect="databricks", close=lambda: None)
+
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr(
+        semantic_tools,
+        "_runtime_db_context",
+        lambda: {"datasource": "warehouse", "catalog": "other", "database": "", "schema": selected},
+    )
+    bound = SimpleNamespace(context_json=json.dumps({"catalog": "other", "schema": selected}))
+    runtime = SimpleNamespace(requires_bound_read=lambda *a, **kw: True, bind_read=lambda **kw: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.connector_registry.is_registered", lambda dialect: True)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.connector_registry.create_connector", open_connector)
+    try:
+        assert semantic_tools._bind_dosi_read() is bound
+        assert [(c["catalog"], c.get("schema", ""), c.get("schema_name", "")) for c in observed] == [
+            ("other", selected, "")
+        ]
+    finally:
+        manager.close()
+
+
 def test_dosi_policy_uses_trusted_request_context(semantic_tools, monkeypatch):
     from types import MappingProxyType
 
+    monkeypatch.setattr(semantic_tools, "_runtime_db_context", lambda: {"datasource": "native"})
     contexts = []
-    runtime = SimpleNamespace(requires_bound_read=lambda value: contexts.append(value) or False)
+    runtime = SimpleNamespace(
+        requires_bound_read=lambda value, *, datasource: (
+            contexts.append((value, datasource)) or datasource == "protected"
+        )
+    )
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     semantic_tools.agent_config.policy_context = {"tenant_id": "configured"}
     semantic_tools._policy_context_provider = lambda: MappingProxyType(
         {"tenant_id": "request", "sql_policy": {"version": "v2"}}
     )
     assert semantic_tools._bind_dosi_read() is None
-    assert contexts == [{"tenant_id": "request", "sql_policy": {"version": "v2"}}]
+    assert contexts == [({"tenant_id": "request", "sql_policy": {"version": "v2"}}, "native")]
 
 
 @pytest.mark.parametrize("context", ["invalid", ["tenant_id", 42]])
@@ -2798,7 +3127,7 @@ def test_evicted_preview_requires_its_original_policy_scope(semantic_tools, monk
 
 def test_dosi_sqlite_policy_uses_main_namespace_instead_of_file_stem(semantic_tools, monkeypatch):
     bound = SimpleNamespace(context_json=json.dumps({"database": "main", "catalog": None, "schema": None}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     connector = SimpleNamespace(dialect="sqlite")
     manager = SimpleNamespace(get_conn=lambda *_: connector)
@@ -2816,7 +3145,7 @@ def test_dosi_duckdb_namespace_comparison_uses_live_identifier_rules(semantic_to
     from datus.utils.exceptions import DatusException
 
     bound = SimpleNamespace(context_json=json.dumps({"database": "memory", "schema": "main"}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     with duckdb.connect() as db:
         connector = SimpleNamespace(
@@ -2839,23 +3168,101 @@ def test_dosi_duckdb_namespace_comparison_uses_live_identifier_rules(semantic_to
                 semantic_tools._bind_dosi_read()
 
 
+@pytest.mark.parametrize(
+    "fields,selected,actual,denied",
+    [
+        ({"schema"}, {"database": "service", "schema": "Sales"}, {"schema": "Sales"}, None),
+        ({"schema"}, {"schema": "", "catalog": "unused"}, {"schema": "Sales"}, None),
+        ({"schema"}, {"schema": "Sales"}, {"schema": "sales"}, "schema"),
+        ({"schema"}, {"schema": "Sales"}, {}, "schema"),
+        ({"catalog", "database"}, {"catalog": "C", "database": "D"}, {"catalog": "c", "database": "D"}, "catalog"),
+        ({"database"}, {"database": "D"}, {"database": "other"}, "database"),
+    ],
+)
+def test_dosi_policy_compares_external_adapter_coordinates(
+    semantic_tools, monkeypatch, fields, selected, actual, denied
+):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools import connector_registry
+    from datus.utils.exceptions import DatusException
+
+    dialect = "external_sql"
+    monkeypatch.setitem(connector_registry._capabilities, dialect, fields)
+    bound = SimpleNamespace(context_json=json.dumps(actual))
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    manager = Mock()
+    manager.get_conn.return_value = SimpleNamespace(dialect=dialect)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.DBManager", lambda _: manager)
+    semantic_tools.agent_config.datasource_configs = {"warehouse": DbConfig(type=dialect)}
+    semantic_tools.set_runtime_db_context({"datasource": "warehouse", **selected})
+    if denied:
+        with pytest.raises(DatusException, match=f"Dosi {denied} does not match"):
+            semantic_tools._bind_dosi_read()
+    else:
+        assert semantic_tools._bind_dosi_read() is bound
+
+
+def test_runtime_connection_keeps_service_database_until_explicitly_cleared(semantic_tools, tmp_path):
+    from datus.configuration.agent_config import AgentConfig
+
+    config = AgentConfig(
+        nodes={},
+        home=str(tmp_path),
+        skip_init_dirs=True,
+        services={"datasources": {"warehouse": {"type": "external_sql", "service_name": "svc", "default": True}}},
+    )
+    semantic_tools.agent_config = config
+    config.override_by_args(datasource="warehouse", schema="sales")
+    assert semantic_tools.runtime_connection_config().db_config["database"] == "svc"
+    config.set_runtime_db_context(datasource="warehouse", schema="sales")
+    assert semantic_tools.runtime_connection_config().db_config["database"] == "svc"
+    config.set_runtime_db_context(datasource="warehouse", database="", schema="sales")
+    assert "database" not in semantic_tools.runtime_connection_config().db_config
+
+
+@pytest.mark.parametrize("case_mode", [0, 1, 2])
+def test_dosi_mysql_database_comparison_uses_server_case_mode(semantic_tools, monkeypatch, case_mode):
+    from datus.tools.db_tools import connector_registry
+    from datus.utils.exceptions import DatusException
+
+    monkeypatch.setitem(connector_registry._capabilities, "mysql", {"database"})
+    connector = SimpleNamespace(
+        dialect="mysql",
+        get_current_context=lambda: {"database_name": "sales"},
+        execute_query=lambda *_, **__: SimpleNamespace(
+            success=True, sql_return=[{"lower_case_table_names": case_mode}]
+        ),
+    )
+    bound = SimpleNamespace(context_json=json.dumps({"database": "sales"}))
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
+    monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
+    manager = SimpleNamespace(get_conn=lambda *_: connector)
+    monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda _: manager)
+    semantic_tools.set_runtime_db_context({"datasource": "warehouse", "database": "SALES"})
+    if case_mode:
+        assert semantic_tools._bind_dosi_read() is bound
+    else:
+        with pytest.raises(DatusException, match="Dosi database does not match"):
+            semantic_tools._bind_dosi_read()
+
+
 @pytest.mark.parametrize("service_name", ["FREEPDB1", None])
 @pytest.mark.parametrize("actual_database,allowed", [("FREEPDB1", True), ("OTHERPDB", False)])
 def test_dosi_oracle_namespace_uses_the_configured_service_target(
     semantic_tools, monkeypatch, service_name, actual_database, allowed
 ):
     from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools import connector_registry
     from datus.utils.exceptions import DatusException
 
+    monkeypatch.setitem(connector_registry._capabilities, "oracle", {"schema"})
     database = "legacy_alias" if service_name else "FREEPDB1"
     config = DbConfig(type="oracle", database=database, extra={"service_name": service_name})
     semantic_tools.agent_config.current_db_config.return_value = config
-    monkeypatch.setattr(
-        "datus.tools.sql_read_context.SqlReadContext",
-        lambda *_: SimpleNamespace(canonical_name=lambda name: name),
-    )
     bound = SimpleNamespace(context_json=json.dumps({"database": actual_database}))
-    runtime = SimpleNamespace(requires_bound_read=lambda _: True, bind_read=lambda **_: bound)
+    runtime = SimpleNamespace(requires_bound_read=lambda _, *, datasource: True, bind_read=lambda **_: bound)
     monkeypatch.setattr("datus.tools.policy_runtime.PolicyRuntime", lambda _: runtime)
     connector = SimpleNamespace(dialect="oracle")
     manager = SimpleNamespace(get_conn=lambda *_: connector)

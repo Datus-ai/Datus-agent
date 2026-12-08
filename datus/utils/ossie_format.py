@@ -12,6 +12,29 @@ LEGACY_VERSION = "0.2.0.dev0"
 CURRENT_VERSION = "0.3.0.dev0"
 LEGACY_EXTENSIONS = "custom_extensions"
 EXTENSIONS = "nonportable_extensions"
+LEGACY_DIALECTS = "dialects"
+DIALECTS = "nonportable_dialects"
+
+
+def dialect_entries(expression: Any) -> list[dict]:
+    """An expression's dialect entries under either name.
+
+    Dosi rewrites a file's format on load but keeps an expression's ``dialects``
+    as written, so both names occur; one expression holding both is refused by Dosi.
+    """
+    if not isinstance(expression, dict):
+        return []
+    entries = expression.get(DIALECTS)
+    if entries is None:
+        entries = expression.get(LEGACY_DIALECTS)
+    return [entry for entry in entries or [] if isinstance(entry, dict)]
+
+
+def dialect_key(expression: Any) -> str:
+    """The key new dialect entries go under: the name the expression already uses, else the 0.3 name."""
+    if isinstance(expression, dict) and LEGACY_DIALECTS in expression and DIALECTS not in expression:
+        return LEGACY_DIALECTS
+    return DIALECTS
 
 
 def extension_entries(node: dict) -> list:

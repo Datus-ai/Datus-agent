@@ -66,8 +66,8 @@ def test_partition_touched_metrics_uses_final_yaml_presence_and_canonical_names(
 @pytest.mark.parametrize(
     ("mode", "remediation"),
     [
-        ("planned", "Plan the target again before writing."),
-        ("bound", "Inspect the live inventory and bind it again before writing."),
+        ("planned", "Start a fresh turn, list existing models and plan"),
+        ("bound", "Start a fresh turn, list existing models and bind"),
     ],
 )
 def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_path, mode, remediation):
@@ -456,21 +456,6 @@ def test_failed_rebind_clears_previous_unwritten_target(tmp_path):
 
 
 def test_failed_rebind_after_touch_keeps_bound_target_poisoned(tmp_path):
-    config, model_dir = _config(tmp_path)
-    target = model_dir / "orders.yml"
-    _write_model(target, name="orders_model")
-    tools = OsiSemanticModelTargetTools(config)
-    assert tools.bind_osi_semantic_model_target(semantic_model_file=str(target)).result["status"] == "bound"
-    tools.target_state.touched_metric_names = ["order_count"]
-
-    result = tools.bind_osi_semantic_model_target(semantic_model_file="missing.yml")
-
-    assert not result.success
-    assert tools.target_state.bound["semantic_model_name"] == "orders_model"
-    assert tools.target_state.last_error_code == "semantic_model_target_invalid"
-
-
-def test_failed_rebind_after_another_touch_keeps_bound_target_poisoned(tmp_path):
     config, model_dir = _config(tmp_path)
     target = model_dir / "orders.yml"
     _write_model(target, name="orders_model")

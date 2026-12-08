@@ -11,14 +11,16 @@ import json
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
+from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Union
 
-from agents import Tool
+from agents import FunctionTool, Tool
 from datus_db_core import BaseSqlConnector, connector_registry
 
 from datus.configuration.agent_config import AgentConfig
@@ -53,7 +55,7 @@ from datus.tools.db_tools.database_import import (
 from datus.tools.db_tools.datasource_plan import DatasourcePlanError, plan_from_ddl
 from datus.tools.db_tools.datasource_quality import QualityChecker, summarize
 from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
-from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
+from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, trans_to_function_tool, write_back_tool_args
 from datus.tools.func_tool.bulk_query_tools import BulkQueryTools
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.compress_utils import DataCompressor
@@ -63,12 +65,50 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.result_pagination import SnapshotStore, list_page, native_pagination, validate_page
-from datus.utils.sql_utils import parse_dialect, parse_table_name_parts
+from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key, parse_dialect, parse_table_name_parts
 
 logger = get_logger(__name__)
 
-# Bounds SQL tool waits after approval, independently of driver/server deadlines.
+# Default Agent wait after approval, independently of driver/server deadlines.
 SQL_TOOL_TIMEOUT_SECONDS = 300.0
+SQL_PREVIEW_ROW_THRESHOLD = 50
+SQL_PREVIEW_TOKEN_THRESHOLD = 2048
+_SQL_TOOL_MAX_TIMEOUT_ENV = "DATUS_SQL_TOOL_MAX_TIMEOUT_SECONDS"
+_sql_query_timeout: ContextVar[int | None] = ContextVar("sql_query_timeout", default=None)
+
+
+@dataclass
+class _SqlToolExecutionState:
+    deadline_monotonic: float
+    timed_out: bool = False
+
+
+_sql_tool_state: ContextVar[Optional[_SqlToolExecutionState]] = ContextVar("sql_tool_state", default=None)
+
+
+def _timeout_result(context, seconds, override):
+    # Cancelling to_thread stops waiting, not the database driver. A mutation
+    # may still finish, so callers must check its outcome before retrying.
+    if context is not None:
+        context._datus_tool_status = "timeout"
+    guidance = (
+        "Do not retry write statements without checking their outcome."
+        if override is None
+        else "Check its outcome before retrying the query."
+    )
+    return FuncToolResult(
+        success=0,
+        error=(f"SQL tool timed out after {seconds:g} seconds. Database execution may still be running. {guidance}"),
+    ).model_dump(mode="json")
+
+
+def _sql_tool_max_timeout() -> int:
+    value = os.getenv(_SQL_TOOL_MAX_TIMEOUT_ENV, "").strip()
+    if not value:
+        return int(SQL_TOOL_TIMEOUT_SECONDS)
+    if not (value.isascii() and value.isdecimal()) or int(value) < SQL_TOOL_TIMEOUT_SECONDS:
+        raise ValueError(f"{_SQL_TOOL_MAX_TIMEOUT_ENV} must be an integer >= {SQL_TOOL_TIMEOUT_SECONDS:g}")
+    return int(value)
 
 
 def _parse_profile_text(text: str):
@@ -140,6 +180,14 @@ def _pattern_matches(pattern: str, value: str) -> bool:
     return fnmatchcase(value, normalized_pattern)
 
 
+def canonical_skill_dialect(value: Any) -> str:
+    """Map an adapter key or enum to its dialect skill name component."""
+    key = getattr(value, "value", value)
+    if not isinstance(key, str):
+        return ""
+    return connector_registry._resolve_key(key.strip()).replace("_", "-")
+
+
 @mcp_tool_class(
     name="db_tool",
     availability_property="has_db_tools",
@@ -184,6 +232,7 @@ class DBFuncTool(BulkQueryTools):
         default_database: Optional[str] = None,
         sub_agent_name: Optional[str] = None,
         scoped_tables: Optional[Iterable[str]] = None,
+        additional_scoped_tables: Optional[Iterable[str]] = None,
         connector_cache_size: int = DEFAULT_CONNECTOR_CACHE_SIZE,
         read_only: bool = False,
         filesystem_root: Optional[str] = None,
@@ -196,12 +245,15 @@ class DBFuncTool(BulkQueryTools):
                                   or None to auto-create a DBManager from agent_config.
             agent_config: Agent configuration (required when connector_or_manager is None or DBManager)
             default_datasource: Datasource key (top-level ``services.datasources`` entry). Overrides
-                                ``agent_config.current_datasource`` for connector routing.
+                                ``agent_config.current_datasource`` for connector routing. With a single
+                                connector, pass its configured key to identify it to SQL policies.
             default_database: Physical database name. Metadata only (the connector targets the database
                               configured for its datasource); defaults to the datasource config's ``database``.
             sub_agent_name: Optional sub-agent name for scoped context
             scoped_tables: Optional explicit table scope patterns. Cannot be combined with
                            ``scoped_context.tables_by_datasource``; conflicting scopes are rejected.
+            additional_scoped_tables: Optional further restriction on table access.
+                                      Tables must also match the original scope.
             connector_cache_size: Max lookup entries (LRU), default 8; DBManager owns connection limits
             filesystem_root: Root that ``load_file_as_table`` resolves relative paths
                        against. Pass the node's own workspace root: a node configured
@@ -226,6 +278,7 @@ class DBFuncTool(BulkQueryTools):
         """
         # A grouped scope declares its own default independently of the
         # project's current connection. Keep the live policy config unchanged.
+        connector_datasource = default_datasource
         storage_config = agent_config
         if agent_config is not None and sub_agent_name:
             self.agent_config = agent_config
@@ -278,7 +331,12 @@ class DBFuncTool(BulkQueryTools):
             self._primary_connector = self._resolve_connector(self._default_datasource, self._default_database)
             self._is_multi_connector = True
         else:
-            self._init_single_db_connector(connector_or_manager)
+            services = getattr(agent_config, "services", None)
+            source = default_datasource or getattr(services, "default_datasource", None)
+            self._init_single_db_connector(connector_or_manager, source if isinstance(source, str) else "")
+            # Project and scope defaults cannot identify a connector supplied by the caller.
+            if connector_datasource and connector_datasource.strip():
+                self._track_connector(connector_or_manager, connector_datasource)
 
         self._compressor: Optional[DataCompressor] = None
         self._compressor_config = agent_config
@@ -303,6 +361,13 @@ class DBFuncTool(BulkQueryTools):
             self._require_scoped_datasource(self._default_datasource)
             self._datasources = [name for name in self._datasources if name in self._tables_by_datasource]
             self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
+        self._additional_scoped_patterns = (
+            self._load_scoped_patterns(additional_scoped_tables) if additional_scoped_tables else []
+        )
+        if additional_scoped_tables and not self._additional_scoped_patterns:
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message="The additional table scope has no valid patterns."
+            )
 
         self._semantic_datasets = None
         if agent_config and isinstance(getattr(agent_config, "project_name", ""), str):
@@ -335,7 +400,9 @@ class DBFuncTool(BulkQueryTools):
     def policy_context(self) -> Dict[str, Any]:
         """Request-scoped policy inputs, read fresh from the config."""
         policy_context = getattr(self.agent_config, "policy_context", None)
-        return dict(policy_context) if isinstance(policy_context, dict) else {}
+        if policy_context is not None and not isinstance(policy_context, dict):
+            raise DatusException(ErrorCode.TOOL_INVALID_INPUT, message="policy_context must be a JSON object")
+        return dict(policy_context or {})
 
     @property
     def read_only(self) -> bool:
@@ -448,14 +515,7 @@ class DBFuncTool(BulkQueryTools):
     def _metadata_search_rows(metadata: Any) -> List[Dict[str, Any]]:
         rows = metadata.to_pylist()
         result: List[Dict[str, Any]] = []
-        metadata_fields = [
-            "catalog_name",
-            "database_name",
-            "schema_name",
-            "table_name",
-            "table_type",
-            "identifier",
-        ]
+        metadata_fields = [*METADATA_TABLE_FIELDS, "identifier"]
         for row in rows:
             payload: Dict[str, Any] = {}
             payload_json = row.get("payload_json")
@@ -478,14 +538,8 @@ class DBFuncTool(BulkQueryTools):
 
     @staticmethod
     def _qualified_table_name(row: Dict[str, Any]) -> str:
-        parts = [
-            str(row.get("catalog_name") or "").strip(),
-            str(row.get("database_name") or "").strip(),
-            str(row.get("schema_name") or "").strip(),
-            str(row.get("table_name") or "").strip(),
-        ]
-        qualified_name = ".".join(part for part in parts if part)
-        return qualified_name or str(row.get("identifier") or row.get("table_name") or "").strip()
+        qualified_name = ".".join(part for part in metadata_table_key(row)[:-1] if part)
+        return qualified_name or str(row.get("identifier") or "")
 
     @staticmethod
     def _format_sample_rows(value: Any) -> list[Any]:
@@ -516,39 +570,36 @@ class DBFuncTool(BulkQueryTools):
         return [text]
 
     @classmethod
-    def _sample_rows_by_identifier(cls, sample_values: Any) -> Dict[str, list[Any]]:
+    def _sample_rows_by_table(cls, sample_values: Any) -> Dict[tuple[str, ...], list[Any]]:
         if sample_values is None:
             return {}
         if getattr(sample_values, "num_rows", None) == 0:
             return {}
-        selected_fields = ["identifier", "sample_rows"]
-        available_fields = getattr(sample_values, "column_names", None)
-        if available_fields is not None:
-            selected_fields = [field for field in selected_fields if field in available_fields]
-        if not selected_fields:
+        selected_fields = [*METADATA_TABLE_FIELDS, "sample_rows"]
+        columns = getattr(sample_values, "column_names", None)
+        if columns is not None and not set(selected_fields).issubset(columns):
             return {}
         rows = sample_values.select(selected_fields).to_pylist()
-        result: Dict[str, list[Any]] = {}
+        result: Dict[tuple[str, ...], list[Any]] = {}
         for row in rows:
-            identifier = str(row.get("identifier") or "").strip()
-            if not identifier:
+            if not row.get("table_name"):
                 continue
             sample_rows = cls._format_sample_rows(row.get("sample_rows"))
             if sample_rows:
-                result[identifier] = sample_rows
+                result[metadata_table_key(row)] = sample_rows
         return result
 
     @classmethod
     def _search_table_result_row(
         cls,
         metadata_row: Dict[str, Any],
-        sample_rows_by_identifier: Dict[str, list[Any]],
+        sample_rows_by_table: Dict[tuple[str, ...], list[Any]],
     ) -> Dict[str, Any]:
         result: Dict[str, Any] = {"table_name": cls._qualified_table_name(metadata_row)}
         description = str(metadata_row.get("description") or "").strip()
         if description:
             result["description"] = description
-        sample_rows = sample_rows_by_identifier.get(str(metadata_row.get("identifier") or "").strip())
+        sample_rows = sample_rows_by_table.get(metadata_table_key(metadata_row))
         if sample_rows:
             result["sample_rows"] = sample_rows
         return result
@@ -564,10 +615,10 @@ class DBFuncTool(BulkQueryTools):
         for lease in leases:
             lease.release()
 
-    def _init_single_db_connector(self, connector: BaseSqlConnector):
+    def _init_single_db_connector(self, connector: BaseSqlConnector, datasource: str):
         # Legacy single connector mode
         self._db_manager = None
-        self._default_datasource = ""
+        self._default_datasource = datasource
         self._default_database = ""
         # Empty rather than absent: the attribute is read unconditionally when
         # deciding which tools to mount, so leaving it unset makes this mode
@@ -582,6 +633,48 @@ class DBFuncTool(BulkQueryTools):
     def connector(self) -> BaseSqlConnector:
         """Get the primary/default connector (for backward compatibility)."""
         return self._primary_connector
+
+    @property
+    def routable_datasources(self) -> tuple[str, ...]:
+        """Named overrides this tool can route within its configured scope."""
+        return tuple(self._datasources)
+
+    @staticmethod
+    def _config_skill_dialect(config: Any) -> str:
+        raw_type = config.get("type") if isinstance(config, dict) else getattr(config, "type", None)
+        return canonical_skill_dialect(raw_type)
+
+    @property
+    def bound_db_type(self) -> str:
+        """Identify the bound adapter, independently of whether any secondary is routable."""
+        if self._is_multi_connector:
+            config = self.agent_config.current_db_configs().get(self._default_datasource)
+            dialect = self._config_skill_dialect(config)
+            if dialect:
+                return dialect
+        connector = self._primary_connector
+        try:
+            get_type = getattr(connector, "get_type", None)
+            raw_type = get_type() if get_type is not None else getattr(connector, "dialect", None)
+            return canonical_skill_dialect(raw_type)
+        except Exception as exc:
+            logger.debug("Failed to read bound database type: %s", exc)
+            return ""
+
+    @property
+    def accessible_db_types(self) -> tuple[str, ...]:
+        """Return the bound dialect followed by distinct, routable secondary dialects."""
+        primary = self.bound_db_type
+        dialects = (primary,) if primary else ()
+        if not self._is_multi_connector:
+            return dialects
+        configs = self.agent_config.current_db_configs()
+        secondary = {
+            self._config_skill_dialect(configs.get(source))
+            for source in self.routable_datasources
+            if source != self._default_datasource
+        }
+        return (*dialects, *sorted(secondary - {"", primary}))
 
     @connection_scope
     def get_sql_generation_context(self, datasource: Optional[str] = None, database: str = "") -> Dict[str, Any]:
@@ -615,9 +708,23 @@ class DBFuncTool(BulkQueryTools):
         from datus.schemas.database_context import DatabaseExecutionContext
 
         coordinates = DatabaseExecutionContext.from_mapping(context)
+        if self._db_manager is not None:
+            self._require_scoped_datasource(coordinates.datasource)
+
+        if coordinates.database:
+            dialect = (
+                self._db_manager.datasource_dialect(coordinates.datasource)
+                if self._db_manager is not None
+                else self.connector.dialect
+            )
+            if dialect == "trino":
+                # Older Trino adapters copied the schema into both saved coordinates.
+                if coordinates.database != coordinates.schema:
+                    raise ValueError("Invalid saved Trino context: database must match the saved schema")
+                coordinates = replace(coordinates, database="")
+
         if self._db_manager is None:
             return self.connector
-        self._require_scoped_datasource(coordinates.datasource)
         connector = borrow_connector(self, coordinates.datasource, coordinates.database, context=coordinates)
         return self._track_connector(connector, coordinates.datasource)
 
@@ -697,7 +804,9 @@ class DBFuncTool(BulkQueryTools):
             self._datasource_pattern_cache[key] = patterns
         return self._datasource_pattern_cache[key]
 
-    def _get_connector(self, datasource: Optional[str] = None, database: str = "") -> BaseSqlConnector:
+    def _get_connector(
+        self, datasource: Optional[str] = None, database: str = "", *, defer_query_connect: bool = False
+    ) -> BaseSqlConnector:
         """
         Get connector for the specified (datasource, database).
 
@@ -744,8 +853,13 @@ class DBFuncTool(BulkQueryTools):
                 message=f"Datasource '{ds}' is not configured. Available datasources: {', '.join(self._datasources)}.",
             ) from e
 
-        # Ensure connector is connected
-        if hasattr(connector, "connect"):
+        # Deadline-aware reads open the connection under their budgeted lock.
+        defer_connect = (
+            defer_query_connect
+            and _sql_tool_state.get() is not None
+            and getattr(connector, "supports_read_query_timeout", False) is True
+        )
+        if not defer_connect and hasattr(connector, "connect"):
             connector.connect()
 
         # Add to cache with LRU eviction
@@ -1126,8 +1240,12 @@ class DBFuncTool(BulkQueryTools):
         """
         from datus.utils.sql_utils import read_workspace_sql_file
 
+        workspace_root = self._resolve_workspace_root()
+        path_allowed = getattr(self, "sql_file_allowed", None)
         try:
-            return read_workspace_sql_file(file_path, self._resolve_workspace_root())
+            if path_allowed is not None:
+                return read_workspace_sql_file(file_path, workspace_root, path_allowed=path_allowed)
+            return read_workspace_sql_file(file_path, workspace_root)
         except FileNotFoundError:
             raise DatusException(
                 ErrorCode.COMMON_FILE_NOT_FOUND,
@@ -1233,10 +1351,15 @@ class DBFuncTool(BulkQueryTools):
                 setattr(coordinate, field, self._normalize_identifier_part(parsed[parsed_field]))
         return coordinate
 
+    def _table_scope_groups(self, connector: Optional[BaseSqlConnector]) -> tuple[List[ScopedTablePattern], ...]:
+        return self._patterns_for_connector(connector), getattr(self, "_additional_scoped_patterns", [])
+
     def _table_matches_scope(self, coordinate: TableCoordinate, connector: Optional[BaseSqlConnector] = None) -> bool:
         """Check a table coordinate against the selected connector's table scope."""
-        patterns = self._patterns_for_connector(connector)
-        return not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+        return all(
+            not patterns or any(pattern.matches(coordinate) for pattern in patterns)
+            for patterns in self._table_scope_groups(connector)
+        )
 
     def _filter_table_entries(
         self,
@@ -1247,7 +1370,7 @@ class DBFuncTool(BulkQueryTools):
         connector: BaseSqlConnector,
     ) -> List[Dict[str, Any]]:
         """Keep metadata entries permitted by the routed connector's table scope."""
-        if not self._patterns_for_connector(connector):
+        if not any(self._table_scope_groups(connector)):
             return list(entries)
 
         filtered: List[Dict[str, Any]] = []
@@ -1320,8 +1443,8 @@ class DBFuncTool(BulkQueryTools):
     def _check_sql_table_scope(self, sql: str, connector: Optional[BaseSqlConnector] = None) -> List[str]:
         """Return table names from *sql* that fall outside the scoped context."""
         routed_connector = connector or self._primary_connector
-        patterns = self._patterns_for_connector(routed_connector)
-        if not patterns:
+        scope_groups = self._table_scope_groups(routed_connector)
+        if not any(scope_groups):
             return []
         from datus.utils.sql_utils import extract_table_names_for_scope
 
@@ -1335,23 +1458,24 @@ class DBFuncTool(BulkQueryTools):
         for name in table_names:
             coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
             if native_analysis:
-                candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
                 unresolved = [
                     field
                     for field in self._determine_field_order(routed_connector)
                     if field != "table" and not getattr(coordinate, field)
                 ]
-                if candidates and not any(
-                    all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
-                ):
-                    field = next(
-                        field
-                        for field in unresolved
-                        if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
-                    )
-                    raise ValueError(
-                        f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
-                    )
+                for patterns in scope_groups:
+                    candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
+                    if candidates and not any(
+                        all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
+                    ):
+                        field = next(
+                            field
+                            for field in unresolved
+                            if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
+                        )
+                        raise ValueError(
+                            f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
+                        )
             if not self._table_matches_scope(coordinate, routed_connector):
                 out_of_scope.append(name)
         return out_of_scope
@@ -1446,6 +1570,47 @@ class DBFuncTool(BulkQueryTools):
             excluded.add("catalog")
         return excluded
 
+    def _supports_sql_tool_timeout(self) -> bool:
+        if getattr(self.connector, "supports_query_timeout_override", False) is True:
+            return True
+        if not self._is_multi_connector or not self.agent_config:
+            return False
+
+        try:
+            configs = self.agent_config.current_db_configs()
+        except Exception:
+            return False
+        if not isinstance(configs, dict):
+            return False
+
+        for datasource in self._datasources:
+            if datasource == self._default_datasource:
+                continue
+            config = configs.get(datasource)
+            if config is None:
+                continue
+            raw_type = config.get("type", "") if isinstance(config, dict) else getattr(config, "type", "")
+            metadata = connector_registry.get_metadata(self._dialect_name(raw_type))
+            if metadata is None:
+                continue
+            capability = getattr(metadata.connector_class, "supports_query_timeout_override", False)
+            if capability is True:
+                return True
+            if not isinstance(capability, property):
+                continue
+            # A subclass can inherit the property while using a different
+            # dialect. Check the registered dialect before applying its options.
+            dialect = metadata.db_type
+            raw_extra = config.get("extra") if isinstance(config, dict) else getattr(config, "extra", None)
+            options = raw_extra if isinstance(raw_extra, dict) else {}
+            if dialect == "hive" and (options.get("server_type") or "hive") == "hive":
+                return True
+            if dialect in {"doris", "greenplum", "mysql", "postgresql", "starrocks", "tidb"} and not coerce_bool(
+                options.get("aurora"), False
+            ):
+                return True
+        return False
+
     def to_function_tool(self, bound_method: Callable) -> Tool:
         excluded = self._excluded_tool_params()
         read_query = bound_method.__name__ == "execute_sql" and self.read_only
@@ -1453,32 +1618,7 @@ class DBFuncTool(BulkQueryTools):
             excluded.update({"min_rows", "max_rows"})
         tool = trans_to_function_tool(bound_method, excluded_params=excluded)
         if bound_method.__name__ == "execute_sql":
-            timeout = SQL_TOOL_TIMEOUT_SECONDS
-            invoke = tool.on_invoke_tool
-
-            async def invoke_sql(context, arguments):
-                deadline = asyncio.timeout(timeout)
-                try:
-                    async with deadline:
-                        return await invoke(context, arguments)
-                except TimeoutError:
-                    if not deadline.expired():
-                        raise
-                    # Cancelling to_thread stops waiting, not the database
-                    # driver. A mutation may still finish; never imply it is
-                    # safe to repeat, or claim that the server killed it.
-                    if context is not None:
-                        context._datus_tool_status = "timeout"
-                    return FuncToolResult(
-                        success=0,
-                        error=(
-                            f"SQL tool timed out after {timeout:g} seconds. "
-                            "Database execution may still be running. "
-                            "Do not retry write statements without checking their outcome."
-                        ),
-                    ).model_dump(mode="json")
-
-            tool.on_invoke_tool = invoke_sql
+            self._configure_sql_tool_timeout(tool, supports_override=self._supports_sql_tool_timeout())
         if read_query:
             tool.description = (
                 "Execute one read-only SQL statement (SELECT, SHOW, DESCRIBE or EXPLAIN). "
@@ -1488,9 +1628,77 @@ class DBFuncTool(BulkQueryTools):
             )
         return tool
 
+    @staticmethod
+    def _configure_sql_tool_timeout(tool: FunctionTool, *, supports_override: bool) -> None:
+        maximum = _sql_tool_max_timeout() if supports_override else None
+        schema = tool.params_json_schema
+        if supports_override:
+            schema["properties"]["timeout"] = {
+                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                "description": (
+                    f"Optional timeout in seconds (1 to {maximum}) for a SELECT on a supported database. "
+                    "Bounds this tool's wait and overrides the datasource's default query timeout for this SELECT. "
+                    "Leave timeout hints or settings out of the SQL when relying on this argument. "
+                    "Omit or use null for the defaults. Driver/network timeouts apply independently. "
+                    "A tool timeout can leave the query running."
+                ),
+            }
+            if tool.strict_json_schema:
+                schema.setdefault("required", []).append("timeout")
+        invoke = tool.on_invoke_tool
+
+        async def invoke_sql(context, arguments):
+            args, canonical, error = parse_tool_args(arguments, tool_name=tool.name, params_schema=schema)
+            if error:
+                write_back_tool_args(context, canonical)
+                return FuncToolResult(success=0, error=error).model_dump(mode="json")
+            has_timeout = "timeout" in args
+            if not supports_override:
+                override = None
+                if has_timeout and args["timeout"] is not None:
+                    write_back_tool_args(context, canonical)
+                    return FuncToolResult(
+                        success=0,
+                        error="This datasource does not support a per-query timeout. Omit timeout to use its defaults. "
+                        "SQL was not executed.",
+                    ).model_dump(mode="json")
+            else:
+                override = args.pop("timeout", None)
+                if override is not None and (type(override) is not int or not 1 <= override <= maximum):
+                    write_back_tool_args(context, canonical)
+                    return FuncToolResult(
+                        success=0,
+                        error=f"timeout must be an integer from 1 to {maximum} seconds. SQL was not executed.",
+                    ).model_dump(mode="json")
+
+            seconds = SQL_TOOL_TIMEOUT_SECONDS if override is None else override
+            deadline = asyncio.timeout(seconds)
+            state = _SqlToolExecutionState(deadline_monotonic=time.monotonic() + seconds)
+            token = _sql_query_timeout.set(override)
+            state_token = _sql_tool_state.set(state)
+            strip_timeout = supports_override and has_timeout
+            try:
+                async with deadline:
+                    result = await invoke(context, json.dumps(args, ensure_ascii=False) if strip_timeout else canonical)
+                if state.timed_out:
+                    return _timeout_result(context, seconds, override)
+                return result
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                return _timeout_result(context, seconds, override)
+            finally:
+                _sql_tool_state.reset(state_token)
+                _sql_query_timeout.reset(token)
+                if strip_timeout:
+                    write_back_tool_args(context, canonical)
+
+        tool.on_invoke_tool = invoke_sql
+
     def available_tools(self) -> List[Tool]:
         bound_tools = []
         methods_to_convert: List[Callable] = [self.list_tables, self.describe_table]
+        allow_writes = self._allows_database_writes()
 
         if self.has_schema:
             methods_to_convert.append(self.search_table)
@@ -1503,7 +1711,9 @@ class DBFuncTool(BulkQueryTools):
         # Only mount the uploads loader where there is a catalog to load into.
         # Without the datasource every call would fail with "not configured", so
         # on a CLI install this would be a tool that exists only to error.
-        if LOCAL_FILES_DATASOURCE in self._datasources:
+        # The callable can register tables. Read-only callers can still use its
+        # inspect_only branch directly.
+        if allow_writes and LOCAL_FILES_DATASOURCE in self._datasources:
             methods_to_convert.append(self.load_file_as_table)
 
         # Both of these speak DuckDB directly (ATTACH, duckdb_tables(), CHECKPOINT), so they are
@@ -1512,7 +1722,8 @@ class DBFuncTool(BulkQueryTools):
         # deployment. A call routed at a non-DuckDB datasource is refused by _duckdb_connection.
         if "duckdb" in self._configured_tool_dialects():
             methods_to_convert.append(self.plan_datasource)
-            methods_to_convert.append(self.import_database_file)
+            if allow_writes:
+                methods_to_convert.append(self.import_database_file)
             methods_to_convert.append(self.check_datasource_quality)
 
         if self._configured_supports("database"):
@@ -1524,6 +1735,11 @@ class DBFuncTool(BulkQueryTools):
         for bound_method in methods_to_convert:
             bound_tools.append(self.to_function_tool(bound_method))
         return bound_tools
+
+    def _allows_database_writes(self) -> bool:
+        # The catalog builder interprets property references in available_tools
+        # as tool registrations. Query the policy through a private helper.
+        return not self.read_only
 
     @staticmethod
     def _identity_host_is_valid(value: str) -> bool:
@@ -1713,7 +1929,11 @@ class DBFuncTool(BulkQueryTools):
                 )
                 sample_rows_for_search_results = getattr(self.schema_rag, "sample_rows_for_search_results", None)
                 sample_values = (
-                    sample_rows_for_search_results(metadata) if callable(sample_rows_for_search_results) else None
+                    sample_rows_for_search_results(
+                        metadata, require_verified_samples=bool(self._additional_scoped_patterns)
+                    )
+                    if callable(sample_rows_for_search_results)
+                    else None
                 )
             else:
                 metadata, sample_values = self.schema_rag.search_similar(
@@ -1728,6 +1948,23 @@ class DBFuncTool(BulkQueryTools):
             metadata_rows: List[Dict[str, Any]] = []
             if metadata is not None and getattr(metadata, "num_rows", 1) != 0:
                 metadata_rows = self._metadata_search_rows(metadata)
+            if metadata_rows and self._additional_scoped_patterns:
+                connector = self._get_connector(datasource, database)
+                metadata_rows = [
+                    row
+                    for row in metadata_rows
+                    if row.get("table_name")
+                    and self._table_matches_scope(
+                        TableCoordinate(
+                            catalog=row["catalog_name"] or self._default_field_value("catalog", catalog, connector),
+                            database=row["database_name"]
+                            or self._default_field_value("database", rag_database, connector),
+                            schema=row["schema_name"] or self._default_field_value("schema", schema_name, connector),
+                            table=row["table_name"],
+                        ),
+                        connector,
+                    )
+                ]
             if not metadata_rows:
                 return FuncToolResult(success=1, result=result_dict)
 
@@ -1736,9 +1973,9 @@ class DBFuncTool(BulkQueryTools):
                 if description:
                     metadata_row["description"] = description
 
-            sample_rows_by_identifier = self._sample_rows_by_identifier(sample_values)
+            sample_rows_by_table = self._sample_rows_by_table(sample_values)
             result_dict["metadata"] = [
-                self._search_table_result_row(metadata_row, sample_rows_by_identifier) for metadata_row in metadata_rows
+                self._search_table_result_row(metadata_row, sample_rows_by_table) for metadata_row in metadata_rows
             ]
             return FuncToolResult(result=result_dict)
         except Exception as e:
@@ -2485,7 +2722,14 @@ class DBFuncTool(BulkQueryTools):
                     return FuncToolResult(result=details)
 
                 if range or include:
-                    return FuncToolResult(success=0, error="range and include require inspect_only=true.")
+                    return FuncToolResult(
+                        success=0,
+                        error=(
+                            "range and include require inspect_only=true. "
+                            "To inspect cells, retry with inspect_only=true. "
+                            "To register the file as a table, omit range and include."
+                        ),
+                    )
 
                 loaded, skipped = load_file(
                     target,
@@ -2539,7 +2783,11 @@ class DBFuncTool(BulkQueryTools):
         # as a whole - one replaces tables, the other enumerates and reports on all of them - so
         # there is no meaningful way to honour the scope, and silently ignoring it would let a
         # scoped agent reach past its boundary. Refuse instead.
-        if self._scoped_patterns or getattr(self, "_tables_by_datasource", None) is not None:
+        if (
+            self._scoped_patterns
+            or self._additional_scoped_patterns
+            or getattr(self, "_tables_by_datasource", None) is not None
+        ):
             return None, FuncToolResult(
                 success=0,
                 error=(
@@ -2880,14 +3128,16 @@ class DBFuncTool(BulkQueryTools):
                     status and a one-line explanation.
         """
         try:
-            # QualityChecker uses raw DuckDB queries, not the bound SQL read
-            # surface. Refuse contexts requiring row filters or column masks.
+            # QualityChecker runs raw DuckDB queries, so it cannot apply read policies.
             from datus.tools.policy_runtime import PolicyRuntime
 
-            if PolicyRuntime(self.agent_config).requires_bound_read(self.policy_context):
+            confirmed_datasource = self._resolve_policy_datasource(datasource)
+            if PolicyRuntime(self.agent_config).protects_raw_reads(
+                self.policy_context, datasource=confirmed_datasource
+            ):
                 return FuncToolResult(
                     success=0,
-                    error="Quality checks are unavailable when a bound SQL read policy is required.",
+                    error="Quality checks require a datasource that can be read without SQL read policies.",
                 )
             config: Dict[str, Any] = {}
             if config_path:
@@ -2916,7 +3166,7 @@ class DBFuncTool(BulkQueryTools):
                     # caller would see an opaque "Quality check failed" instead of the real cause.
                     offending.append(f"{name}: 'sql' must be a non-empty string")
                     continue
-                guard_error = self._reject_unsafe_uploads_sql(sql, datasource)
+                guard_error = self._reject_unsafe_uploads_sql(sql, confirmed_datasource)
                 if guard_error is not None:
                     offending.append(f"{name}: {guard_error.error}")
                     continue
@@ -2943,7 +3193,7 @@ class DBFuncTool(BulkQueryTools):
                 checks = QualityChecker(connection, config, meta).run()
 
             result: Dict[str, Any] = {
-                "datasource": self._resolve_effective_datasource(datasource),
+                "datasource": confirmed_datasource or "default",
                 "summary": {k: v for k, v in summarize(checks).items() if k not in ("failures", "warnings")},
                 "checks": checks,
             }
@@ -3049,7 +3299,6 @@ class DBFuncTool(BulkQueryTools):
             looks_like_sql_file_ref,
             parse_sql_statement_kind,
             parse_sql_type,
-            write_statement_reads_data,
         )
 
         try:
@@ -3068,14 +3317,40 @@ class DBFuncTool(BulkQueryTools):
             if guard_error is not None:
                 return guard_error
 
-            connector = self._get_connector(datasource, database)
+            connector = self._get_connector(datasource, database, defer_query_connect=True)
             analysis_error = self._validate_adapter_sql_analysis(sql, connector)
             if analysis_error is not None:
                 return analysis_error
             sql_type = parse_sql_type(sql, connector.dialect)
 
+            query_timeout_seconds = _sql_query_timeout.get()
+            if query_timeout_seconds is not None:
+                if sql_type != SQLType.SELECT:
+                    return FuncToolResult(
+                        success=0, error="timeout is only available for SELECT. SQL was not executed."
+                    )
+                if getattr(connector, "supports_query_timeout_override", False) is not True:
+                    return FuncToolResult(
+                        success=0,
+                        error="This datasource does not support a per-query timeout. Omit timeout to use its defaults. "
+                        "SQL was not executed.",
+                    )
+                return self.read_query(
+                    sql,
+                    datasource=datasource,
+                    database=database,
+                    query_timeout_seconds=query_timeout_seconds,
+                    preview_row_threshold=SQL_PREVIEW_ROW_THRESHOLD,
+                    preview_token_threshold=SQL_PREVIEW_TOKEN_THRESHOLD,
+                )
             if sql_type in (SQLType.SELECT, SQLType.METADATA_SHOW, SQLType.EXPLAIN):
-                return self.read_query(sql, datasource=datasource, database=database)
+                return self.read_query(
+                    sql,
+                    datasource=datasource,
+                    database=database,
+                    preview_row_threshold=SQL_PREVIEW_ROW_THRESHOLD,
+                    preview_token_threshold=SQL_PREVIEW_TOKEN_THRESHOLD,
+                )
             refusal = self._refuse_write_if_read_only(
                 "execute_sql",
                 datasource=datasource,
@@ -3090,36 +3365,6 @@ class DBFuncTool(BulkQueryTools):
             )
             if refusal:
                 return refusal
-
-            # A write can carry a read. `CREATE TABLE mine AS SELECT * FROM
-            # orders` is approved as a write, runs on the raw connector, and
-            # lands every row the policy just withheld in a table no policy
-            # covers — the person who may only SELECT two stores now owns all
-            # four. The plugin cannot see it: it hooks reads, and this is a
-            # write. With request or configured read protection, a write
-            # that embeds a query is refused before it is dispatched.
-            #
-            # The permission prompt is not this check. It asks whether the
-            # *user* consents to a write; consenting to a write they are
-            # allowed to make is not consent to read rows they are not.
-            #
-            # Ordered after the read-only gate above: a hardened deployment
-            # refuses every write outright, so it never needs to reason about
-            # what the write reads.
-            from datus.tools.policy_runtime import PolicyRuntime
-
-            if write_statement_reads_data(sql, connector.dialect) and (
-                self.policy_context or PolicyRuntime(self.agent_config).requires_bound_read(self.policy_context)
-            ):
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        "This project has row-level policies or column masking, so a write statement that "
-                        "reads from a query is not allowed — it would copy filtered rows "
-                        "into a table no policy covers. Create views and derived tables "
-                        "on the database side instead."
-                    ),
-                )
 
             if sql_type in (SQLType.INSERT, SQLType.UPDATE, SQLType.DELETE):
                 return self.execute_write(
@@ -3140,7 +3385,15 @@ class DBFuncTool(BulkQueryTools):
 
     @connection_scope
     def read_query(
-        self, sql: str, datasource: Optional[str] = "", database: Optional[str] = "", *, compress: bool = True
+        self,
+        sql: str,
+        datasource: Optional[str] = "",
+        database: Optional[str] = "",
+        *,
+        compress: bool = True,
+        query_timeout_seconds: int | None = None,
+        preview_row_threshold: Optional[int] = None,
+        preview_token_threshold: Optional[int] = None,
     ) -> FuncToolResult:
         """
         Execute a read-only SQL query and return the result rows (optionally compressed).
@@ -3160,6 +3413,8 @@ class DBFuncTool(BulkQueryTools):
             compress: Compress rows for presentation. Internal result comparisons use False;
                 read policies still apply, but transformed results cannot serve as a
                 complete calculation reference and are refused.
+            preview_row_threshold: Optional row threshold for this compressed preview.
+            preview_token_threshold: Optional token threshold for this compressed preview.
 
         Returns:
             FuncToolResult with result=self.compressor.compress(rows) when successful. On failure success=0 with the
@@ -3173,7 +3428,7 @@ class DBFuncTool(BulkQueryTools):
             if looks_like_sql_file_ref(sql_stripped):
                 sql = self._read_sql_from_file(sql_stripped)
 
-            connector = self._get_connector(datasource, database)
+            connector = self._get_connector(datasource, database, defer_query_connect=True)
             validation_error, sql_type = self._validate_read_sql(sql, connector)
             if validation_error:
                 return validation_error
@@ -3194,13 +3449,39 @@ class DBFuncTool(BulkQueryTools):
                 datasource=datasource,
                 result_format=result_format,
                 require_unmodified=not compress,
+                query_timeout_seconds=query_timeout_seconds,
             )
             if result.success:
+                rows = result.sql_return
+                if compress:
+                    preview_options = {}
+                    if preview_row_threshold is not None:
+                        preview_options["row_threshold"] = preview_row_threshold
+                    if preview_token_threshold is not None:
+                        preview_options["token_threshold"] = preview_token_threshold
+                    rows = self.compressor.compress(rows, **preview_options)
                 return FuncToolResult(
-                    result=self.compressor.compress(result.sql_return) if compress else result.sql_return,
+                    result=rows,
                     execution_context=self.execution_context(connector, datasource),
                 )
-            return FuncToolResult(success=0, error=result.error)
+            error_code = getattr(result, "error_code", None)
+            if error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code:
+                state = _sql_tool_state.get()
+                if state is not None:
+                    state.timed_out = True
+            error = result.error
+            # Some connectors serialize the DB error code only in the message.
+            connection_timeout = ErrorCode.DB_CONNECTION_TIMEOUT.code
+            if error_code == connection_timeout or (
+                isinstance(error, str) and error.startswith(f"error_code={connection_timeout},")
+            ):
+                error = (
+                    f"{error or 'The database connection timed out.'} "
+                    "Avoid immediately resubmitting the same SQL on the same connection. "
+                    "Check the datasource or try a smaller read when it can answer the question. "
+                    "The result is unverified until a query succeeds."
+                )
+            return FuncToolResult(success=0, error=error)
         except Exception as e:
             return FuncToolResult(success=0, error=str(e))
 
@@ -3213,6 +3494,7 @@ class DBFuncTool(BulkQueryTools):
         result_format: str = "list",
         policy_context: Optional[Dict[str, Any]] = None,
         require_unmodified: bool = False,
+        query_timeout_seconds: int | None = None,
     ) -> ExecuteSQLResult:
         """Run a read-only query through the shared read guardrails.
 
@@ -3220,7 +3502,7 @@ class DBFuncTool(BulkQueryTools):
         LLM ``read_query`` path plus the report/dashboard artifact save paths
         and dashboard view-time re-execution. Rejects multi-statement input and
         applies configured policy runtimes (rewrites / denials) before
-        the statement reaches the engine, then returns the connector's raw
+        the statement reaches the engine, then returns the
         ``ExecuteSQLResult`` after result policies have run. Without this,
         artifact query execution bypassed policy enforcement
         and could hand the engine an unbounded statement (e.g. a cross-join
@@ -3229,9 +3511,9 @@ class DBFuncTool(BulkQueryTools):
         validation_error, _ = self._validate_read_sql(sql, connector)
         if validation_error:
             return ExecuteSQLResult(success=False, error=validation_error.error, sql_query=sql)
-        effective_datasource = self._resolve_effective_datasource(datasource)
-        effective_policy_context = self.policy_context if policy_context is None else policy_context
         try:
+            effective_datasource = self._resolve_policy_datasource(datasource, connector=connector)
+            effective_policy_context = self.policy_context if policy_context is None else policy_context
             from datus.tools.policy_runtime import PolicyRuntime
             from datus.tools.read_observer import ReadObservation, notify_read
 
@@ -3305,7 +3587,21 @@ class DBFuncTool(BulkQueryTools):
             result_format in {"csv", "pandas", "list"}
             and getattr(runtime, "has_batch_only_result_hooks", False) is True
         )
-        result = connector.execute_query(enforced_sql, result_format="arrow" if typed_policy_result else result_format)
+        query_options = {} if query_timeout_seconds is None else {"query_timeout_seconds": query_timeout_seconds}
+        state = _sql_tool_state.get()
+        if state is not None:
+            if state.deadline_monotonic - time.monotonic() <= 0:
+                return ExecuteSQLResult(
+                    success=False,
+                    error="SQL tool deadline expired before query execution.",
+                    error_code=ErrorCode.DB_EXECUTION_TIMEOUT.code,
+                    sql_query=enforced_sql,
+                )
+            if getattr(connector, "supports_read_query_timeout", False) is True:
+                query_options["query_deadline_monotonic"] = state.deadline_monotonic
+        result = connector.execute_query(
+            enforced_sql, result_format="arrow" if typed_policy_result else result_format, **query_options
+        )
         if not result.success:
             return result
         try:
@@ -3343,6 +3639,12 @@ class DBFuncTool(BulkQueryTools):
                     error="Read policy transformed the reference result; complete calculation verification is unavailable.",
                     sql_query=enforced_sql,
                 )
+            if result_decision.result is not result.sql_return:
+                column_names = getattr(result_decision, "column_names", None) if result_format == "list" else None
+                if column_names is not None and not hasattr(result, "column_names"):
+                    result = ExecuteSQLResult.model_validate(result, from_attributes=True)
+                if hasattr(result, "column_names"):
+                    result.column_names = column_names
             result.sql_return = result_decision.result
             if typed_policy_result and result_format in {"csv", "pandas"}:
                 import pandas as pd
@@ -3445,12 +3747,41 @@ class DBFuncTool(BulkQueryTools):
         )
         return FuncToolResult(success=0, error=build_oversize_message(estimated, MAX_ESTIMATED_ROWS))
 
+    def _resolve_policy_datasource(
+        self, datasource: Optional[str], *, connector: Optional[BaseSqlConnector] = None
+    ) -> Optional[str]:
+        """Return the configured identity selected by connector routing."""
+        if self._db_manager is None:
+            if connector is None:
+                connector = self._primary_connector
+            return self._connector_datasources.get(id(connector))
+        source = datasource or self._default_datasource
+        if connector is not None and self._connector_datasources.get(id(connector), source) != source:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Datasource does not match the routed connector")
+        if source not in self._datasources:
+            raise DatusException(ErrorCode.POLICY_DENIED, message=f"Cannot confirm datasource {source!r}")
+        return source
+
+    def _write_read_policy_error(
+        self, sql: str, connector: BaseSqlConnector, datasource: Optional[str]
+    ) -> Optional[str]:
+        from datus.tools.policy_runtime import write_read_policy_error
+
+        return write_read_policy_error(
+            sql,
+            dialect=connector.dialect,
+            agent_config=self.agent_config,
+            policy_context=self.policy_context,
+            datasource=self._resolve_policy_datasource(datasource),
+        )
+
     def _resolve_effective_datasource(self, datasource: Optional[str]) -> str:
-        effective_datasource = datasource or self._default_datasource
-        if not effective_datasource and self.agent_config:
+        """Display label for logs and artifacts; policy checks require the confirmed identity."""
+        if self._db_manager is None:
             services = getattr(self.agent_config, "services", None)
-            effective_datasource = getattr(services, "default_datasource", "") or ""
-        return effective_datasource or "default"
+            source = self._default_datasource or getattr(services, "default_datasource", None)
+            return source if isinstance(source, str) and source.strip() else "default"
+        return self._resolve_policy_datasource(datasource) or "default"
 
     @staticmethod
     def _validate_adapter_sql_analysis(sql: str, connector: BaseSqlConnector) -> Optional[FuncToolResult]:
@@ -3655,8 +3986,11 @@ class DBFuncTool(BulkQueryTools):
             )
 
         try:
+            policy_error = self._write_read_policy_error(cleaned, connector, datasource)
+            if policy_error:
+                return FuncToolResult(success=0, error=policy_error)
             out_of_scope = self._check_sql_table_scope(cleaned, connector)
-        except ValueError as error:
+        except (DatusException, ValueError) as error:
             return FuncToolResult(success=0, error=str(error))
         if out_of_scope:
             return FuncToolResult(
@@ -3779,6 +4113,9 @@ class DBFuncTool(BulkQueryTools):
                     ),
                 )
 
+            policy_error = self._write_read_policy_error(normalized_sql, connector, datasource)
+            if policy_error:
+                return FuncToolResult(success=0, error=policy_error)
             out_of_scope = self._check_sql_table_scope(normalized_sql, connector)
             if out_of_scope:
                 return FuncToolResult(

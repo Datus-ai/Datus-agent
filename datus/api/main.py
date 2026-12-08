@@ -25,6 +25,7 @@ from typing import Optional, Tuple
 import uvicorn
 
 from datus import __version__
+from datus.api.auth.access import configured_token
 from datus.configuration.agent_config_loader import parse_config_path
 from datus.configuration.logging_config import add_logging_arguments, resolve_logging_arguments
 from datus.utils.loggings import configure_entrypoint_logging, get_logger
@@ -217,7 +218,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--version", action="version", version=f"Datus API {__version__}")
 
     # Server
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind the server to (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1", help="Host to bind the server to (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Port to bind the server to (default: 8000)")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload for development")
     parser.add_argument("--workers", type=int, default=1, help="Number of worker processes (default: 1)")
@@ -324,6 +325,11 @@ def main():
             raise SystemExit(_status(pid_file))
         if args.action == "stop":
             raise SystemExit(_stop(pid_file))
+
+    try:
+        configured_token()
+    except RuntimeError as exc:
+        parser.error(str(exc))
 
     if args.action == "restart":
         configure_entrypoint_logging(args)

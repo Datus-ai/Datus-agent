@@ -22,7 +22,7 @@ import yaml
 from datus.tools.semantic_tools.dosi.model import iter_semantic_models
 from datus.tools.semantic_tools.metric_identity import validate_metric_uid, validate_unique_metric_uids
 from datus.utils.exceptions import DatusException, ErrorCode
-from datus.utils.ossie_format import extension_entries
+from datus.utils.ossie_format import dialect_entries, extension_entries
 
 _TEMPORAL_DATATYPES = frozenset({"Date", "Time", "DateTime", "DateTimeTz"})
 
@@ -137,7 +137,7 @@ def _expression(node: dict[str, Any]) -> str | None:
         return expression
     if not isinstance(expression, dict):
         return None
-    dialects = [item for item in expression.get("dialects") or [] if isinstance(item, dict)]
+    dialects = dialect_entries(expression)
     if isinstance(expression.get("sql"), str):
         return expression["sql"]
     for preferred in ("OSSIE_SQL_2026", "ANSI_SQL"):

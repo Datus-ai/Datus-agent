@@ -10,6 +10,8 @@ from typing import List
 
 REFERENCE_PATH_REGEX = r'(?:(?:"[^"@\r\n]*"|[^@\s".]+)(?:\.(?:"[^"@\r\n]*"|[^@\s".]+))*)(?:\.)?'
 
+EXACT_SCOPE_PREFIX = {"metrics": "@Metrics ", "sqls": "@Sql "}
+
 
 def normalize_reference_path(path: str) -> str:
     """
@@ -156,3 +158,26 @@ def quote_path_segment(segment: str) -> str:
     if _NEEDS_QUOTE_CHARS.intersection(cleaned):
         return f'"{cleaned}"'
     return cleaned
+
+
+def format_scope_reference(subject_path: List[str] | None, name: str | None, *, field: str) -> str | None:
+    """Encode the stored subject and name as a lossless dotted scope path."""
+    if not isinstance(subject_path, list) or not subject_path:
+        return None
+    parts = [*subject_path, name]
+    # Scope lists use CSV separators and subject matching supports globs.
+    if any(not isinstance(part, str) or not part or any(ch in part for ch in ",/\r\n*?[") for part in parts):
+        return None
+    path = ".".join(quote_path_segment(part) for part in parts)
+    return EXACT_SCOPE_PREFIX[field] + path if split_reference_path(path) == parts else None
+
+
+def split_scope_reference(token: str, *, field: str) -> List[str]:
+    """Parse a canonical exact item for the given scope field."""
+    prefix = EXACT_SCOPE_PREFIX[field]
+    if not token.startswith(prefix):
+        return []
+    parts = split_reference_path(token[len(prefix) :])
+    if len(parts) >= 2 and format_scope_reference(parts[:-1], parts[-1], field=field) == token:
+        return parts
+    return []

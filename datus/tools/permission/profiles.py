@@ -113,6 +113,17 @@ _NORMAL_RULES = [
     _rule("semantic_tools", "end_*_generation", PermissionLevel.ALLOW),
     _rule("semantic_tools", "generate_*_id", PermissionLevel.ALLOW),
     _rule("semantic_tools", "*", PermissionLevel.ALLOW),
+    # Official semantic publisher tools are installed separately from the native catalog.
+    *[
+        _rule("ontology_tools", name, PermissionLevel.ALLOW)
+        for name in (
+            "list_ontology_targets",
+            "read_ontology_draft",
+            "validate_ontology",
+            "describe_concept",
+            "find_concept_paths",
+        )
+    ],
     # scheduler read + destructive deny
     _rule("scheduler_tools", "list_*", PermissionLevel.ALLOW),
     _rule("scheduler_tools", "get_*", PermissionLevel.ALLOW),
@@ -132,7 +143,7 @@ _NORMAL_RULES = [
     _rule("semantic_tools", "delete_osi_metrics", PermissionLevel.ASK),
     _rule("semantic_tools", "delete_osi_datasets", PermissionLevel.ASK),
     # persistent memory: ALLOW. add_memory/edit_memory only touch a single
-    # hidden, 2000-byte-capped MEMORY.md with no external reach — gating
+    # hidden MEMORY.md with no external reach — gating
     # benign self-notes behind a prompt would fire on routine "remember this"
     # turns for zero safety benefit.
     _rule("memory_tools", "*", PermissionLevel.ALLOW),
@@ -160,7 +171,7 @@ _NORMAL_RULES = [
     # these into ``semantic_tools`` (ALLOW) while chat left them in the
     # catch-all (ASK); the dedicated category unifies on ALLOW.
     _rule("reference_template_tools", "*", PermissionLevel.ALLOW),
-    # artifact authoring helpers (``start_new_*`` / ``bind_existing_*`` /
+    # artifact authoring helpers (``start_new_*`` /
     # ``save_query*`` / ``validate_render``) are subagent-internal state
     # mutations confined to the artifact tree; users review the artifact as
     # a whole via the rendered preview, not per-call prompts. Mirrors the
@@ -318,6 +329,17 @@ NORMAL = PermissionConfig(
 # posture, so forcing them to switch to ``dangerous`` just to remove one
 # chart is hostile. ASK still gates each call via the broker.
 _AUTO_EXTRA_RULES = [
+    *[
+        _rule("ontology_tools", name, PermissionLevel.ALLOW)
+        for name in (
+            "bind_ontology_target",
+            "upsert_ontology_concepts",
+            "upsert_ontology_mappings",
+            "update_ontology_metadata",
+        )
+    ],
+    _rule("ontology_tools", "delete_ontology_concepts", PermissionLevel.ASK),
+    _rule("ontology_tools", "delete_ontology_mappings", PermissionLevel.ASK),
     _rule("semantic_tools", "write_semantic_model_plan_file", PermissionLevel.ALLOW),
     # workspace writes — ALLOW promotes the INTERNAL × write decision in
     # ``_handle_filesystem_zone`` so the auto profile no longer falls through

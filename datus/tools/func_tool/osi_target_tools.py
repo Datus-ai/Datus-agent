@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.base import FuncToolResult
@@ -131,11 +131,13 @@ class OsiSemanticModelTargetState:
                 raise ValueError(f"Cannot read the planned OSI semantic model: {exc}") from exc
             if current_sha256 != self.artifact_sha256:
                 raise ValueError(
-                    "The planned OSI semantic model changed after planning. Plan the target again before writing."
+                    "The planned OSI semantic model changed after planning. "
+                    "Start a fresh turn, list existing models and plan the target again."
                 )
         elif requested.exists():
             raise ValueError(
-                "The planned OSI semantic-model path was created after planning. Plan the target again before writing."
+                "The planned OSI semantic-model path was created after planning. "
+                "Start a fresh turn, list existing models and plan the target again."
             )
         return planned
 
@@ -154,12 +156,11 @@ class OsiSemanticModelTargetState:
         except OSError as exc:
             raise ValueError(f"Cannot read the selected OSI semantic model: {exc}") from exc
         if current != self.artifact_sha256:
-            remediation = (
-                "Inspect the live inventory and bind it again before writing."
-                if self.mode == "bound"
-                else "Plan the target again before writing."
+            selection = "bind" if self.mode == "bound" else "plan"
+            raise ValueError(
+                "The selected OSI semantic model changed after selection. Start a fresh turn, "
+                f"list existing models and {selection} the target again before writing."
             )
-            raise ValueError(f"The selected OSI semantic model changed after selection. {remediation}")
 
     def record_planned_write(self) -> None:
         planned = self.planned
@@ -271,8 +272,11 @@ class OsiSemanticModelTargetTools:
         *,
         target_state: Optional[OsiSemanticModelTargetState] = None,
         generation_evidence: Optional["GenerationEvidence"] = None,
+        path_allowed: Callable[[Path], bool] | None = None,
     ):
         self.agent_config = agent_config
+        self.path_allowed = path_allowed
+        self.integrity_config = agent_config
         self.target_state = target_state or OsiSemanticModelTargetState()
         self.generation_evidence = generation_evidence
         self._inventory_cache: Optional[Dict[str, Any]] = None
@@ -326,6 +330,8 @@ class OsiSemanticModelTargetTools:
             canonical.relative_to(model_dir)
         except ValueError as exc:
             raise ValueError(f"semantic_model_file must resolve inside the active datasource {datasource!r}.") from exc
+        if self.path_allowed is not None and not self.path_allowed(canonical):
+            raise ValueError("Semantic model is outside scoped_context.project_files")
         if canonical.suffix.lower() not in {".yml", ".yaml"}:
             raise ValueError("semantic_model_file must be a .yml or .yaml file")
         return canonical
@@ -396,7 +402,9 @@ class OsiSemanticModelTargetTools:
         if self._inventory_revision != self.target_state.artifact_sha256:
             self.invalidate_inventory()
         if self._inventory_cache is None:
-            self._inventory_cache = inspect_osi_semantic_model_inventory(self.agent_config)
+            self._inventory_cache = inspect_osi_semantic_model_inventory(
+                self.agent_config, **({"path_allowed": self.path_allowed} if self.path_allowed is not None else {})
+            )
             self._inventory_revision = self.target_state.artifact_sha256
         return self._inventory_cache
 
@@ -415,6 +423,16 @@ class OsiSemanticModelTargetTools:
                 "The OSI semantic-model inventory changed after inspection. "
                 "Call list_existing_osi_semantic_models again before selecting a target."
             )
+
+    def _check_scoped_target_integrity(self, target: Path, model_name: str, *, creating: bool = False) -> None:
+        if self.path_allowed is None:
+            return
+        from datus.agent.node.semantic_authoring import osi_semantic_model_directory, require_unique_model_target
+
+        directory = osi_semantic_model_directory(self.integrity_config)
+        if directory is not None:
+            selected = directory.resolve() / target.relative_to(self._model_dir())
+            require_unique_model_target(self.integrity_config, selected, model_name, creating=creating)
 
     @tool_contract(access="restricted", direct_call=True)
     def plan_osi_semantic_model_target(
@@ -445,6 +463,9 @@ class OsiSemanticModelTargetTools:
                 )
 
             canonical = self._canonical_selector(str(target["semantic_model_file"]))
+            self._check_scoped_target_integrity(
+                canonical, str(target["semantic_model_name"]), creating=not target.get("exists")
+            )
             selected = {
                 **target,
                 "absolute_path": str(canonical),
@@ -601,6 +622,7 @@ class OsiSemanticModelTargetTools:
                 )
 
             selected = matches[0]
+            self._check_scoped_target_integrity(Path(selected["absolute_path"]), selected["semantic_model_name"])
             self._require_inventory_revision(selected)
             if self.generation_evidence is not None:
                 self.generation_evidence.invalidate_artifact_evidence()

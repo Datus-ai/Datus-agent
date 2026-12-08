@@ -1292,6 +1292,10 @@ class TestDBFuncToolIntegration:
             [
                 {
                     "identifier": "db1.public.orders",
+                    "catalog_name": "",
+                    "database_name": "db1",
+                    "schema_name": "public",
+                    "table_name": "orders",
                     "table_type": "table",
                     "sample_rows": [{"id": 1, "total": 10}],
                     "_distance": 0.07,
@@ -1304,6 +1308,10 @@ class TestDBFuncToolIntegration:
             [
                 {
                     "identifier": "db1.public.orders",
+                    "catalog_name": "",
+                    "database_name": "db1",
+                    "schema_name": "public",
+                    "table_name": "orders",
                     "table_type": "table",
                     "sample_rows": "id,total\n1,10\n",
                 }
@@ -1355,6 +1363,68 @@ class TestDBFuncToolIntegration:
             "sample_rows": [{"id": 1, "total": 10}],
         }
         assert "_distance" not in metadata[0]
+
+    @pytest.mark.parametrize(
+        "excluded_schema, excluded_table", [("private", "users"), ("public", "[orders]"), ("public", " orders")]
+    )
+    def test_search_table_with_additional_scope_only_returns_permitted_samples(
+        self, mock_connector, excluded_schema, excluded_table
+    ):
+        tool = DBFuncTool(mock_connector, additional_scoped_tables=["db1.public.orders"])
+        tool.has_schema = True
+        tool.schema_rag = Mock()
+        metadata = self._build_metadata_batch().to_pylist()
+        excluded = {
+            **metadata[0],
+            "table_name": excluded_table,
+            "schema_name": excluded_schema,
+            "identifier": f"db1.{excluded_schema}.{excluded_table}",
+        }
+        metadata.append(excluded)
+        samples = self._build_sample_batch().to_pylist()
+        samples.append({**excluded, "sample_rows": [{"id": 2}]})
+        tool.schema_rag.search_similar.return_value = FakeRecordBatch(metadata), FakeRecordBatch(samples)
+
+        result = tool.search_table("tables")
+
+        assert result.success == 1
+        assert result.result["metadata"] == [
+            {"table_name": "db1.public.orders", "sample_rows": [{"id": 1, "total": 10}]}
+        ]
+
+    @pytest.mark.parametrize("include_permitted_sample", [True, False])
+    def test_search_table_scope_preserves_literal_dots_in_table_names(self, mock_connector, include_permitted_sample):
+        mock_connector.schema_name = ""
+        tool = DBFuncTool(mock_connector, additional_scoped_tables=["db1.public.*"])
+        tool.has_schema = True
+        tool.schema_rag = Mock()
+        identifier = "db1.public.orders.period"
+        permitted = {
+            "database_name": "db1",
+            "schema_name": "public",
+            "table_name": "orders.period",
+            "identifier": identifier,
+        }
+        excluded = {
+            "database_name": "db1",
+            "schema_name": "public.orders",
+            "table_name": "period",
+            "identifier": identifier,
+        }
+        samples = [{**permitted, "sample_rows": [{"id": 1}]}] if include_permitted_sample else []
+        samples.append({**excluded, "sample_rows": [{"id": 2}]})
+        tool.schema_rag.search_similar.return_value = (
+            FakeRecordBatch([permitted, excluded]),
+            FakeRecordBatch(samples),
+        )
+
+        result = tool.search_table("orders")
+
+        assert result.success == 1
+        expected = {"table_name": identifier}
+        if include_permitted_sample:
+            expected["sample_rows"] = [{"id": 1}]
+        assert result.result["metadata"] == [expected]
 
     def test_search_table_enriches_semantic_model(self, db_func_tool):
         """When semantic models exist, metadata rows should include enriched context."""

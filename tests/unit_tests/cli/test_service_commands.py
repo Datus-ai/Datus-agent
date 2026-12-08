@@ -281,8 +281,8 @@ class TestArgParser:
         """Truly broken brackets fall through to CSV split."""
         cmd = ServiceCommands(_fake_cli())
         schema = {"properties": {"items": {"type": "array"}}}
-        parsed = cmd._parse_args("--items=a,b,c", schema)
-        assert parsed == {"items": ["a", "b", "c"]}
+        parsed = cmd._parse_args("--items=[a,b", schema)
+        assert parsed == {"items": ["[a", "b"]}
 
     def test_coerce_helper_directly_for_array(self):
         assert ServiceCommands._coerce("['a','b']", {"type": "array"}) == ["a", "b"]

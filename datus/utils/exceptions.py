@@ -167,6 +167,7 @@ class ErrorCode(Enum):
         "500004",
         "Permission denied when performing '{operation}' on database. Error details: {error_message}",
     )
+    DB_FILE_LOCKED = ("500012", "The data source is currently in use by another process. Try again in a moment.")
 
     # Database errors - Query Execution (SQLAlchemy + Snowflake specific)
     DB_EXECUTION_SYNTAX_ERROR = (
@@ -268,6 +269,23 @@ class DatusException(Exception):
         else:
             final_message = self.code.desc
         return final_message
+
+
+class ToolScopeDenied(DatusException):
+    """A concrete tool invocation is outside the agent's resource scope."""
+
+    def __init__(self, message: str):
+        super().__init__(ErrorCode.COMMON_CONFIG_ERROR, message=message)
+
+
+class InvalidToolArgument(DatusException):
+    """An invalid model-supplied argument detected before tool execution."""
+
+    def __init__(self, name: str, requirement: str):
+        super().__init__(
+            ErrorCode.COMMON_VALIDATION_FAILED,
+            message=f"Tool argument '{name}' must be {requirement}.",
+        )
 
 
 def setup_exception_handler(console_logger=None, prefix_wrap_func=None):

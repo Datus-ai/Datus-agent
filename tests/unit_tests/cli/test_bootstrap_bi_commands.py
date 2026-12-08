@@ -120,16 +120,19 @@ def test_cmd_forwards_user_context_and_plan_mode(agent_config, console) -> None:
     cli = _cli(agent_config, console, plan_mode=True)
     cmd = BootstrapBiCommands(cli)
 
-    cmd.cmd("Superset profile prod, dashboard 42, run automatically")
+    scope = "Superset profile prod, dashboard 42, run automatically and persist both dashboard subagents"
+    cmd.cmd(scope)
 
     cli.chat_commands.execute_chat_command.assert_called_once_with(
         render_skill_prompt(
             _DASHBOARD_BOOTSTRAP_PROMPT,
-            "Superset profile prod, dashboard 42, run automatically",
+            scope,
         ),
         plan_mode=True,
         subagent_name=None,
     )
+    prompt = cli.chat_commands.execute_chat_command.call_args.args[0]
+    assert "explicitly requested subagents" in prompt
 
 
 def test_cmd_without_cli_reports_chat_requirement(agent_config, console) -> None:

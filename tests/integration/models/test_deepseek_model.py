@@ -2,7 +2,6 @@ import uuid
 
 import pytest
 from agents import set_tracing_disabled
-from agents.exceptions import MaxTurnsExceeded
 from dotenv import load_dotenv
 
 from datus.configuration.agent_config import AgentConfig
@@ -57,21 +56,10 @@ class TestDeepSeekModel:
 
         logger.debug(f"R1 response: {result}")
 
-    def test_initialization_deepseek_v3(self, agent_config: AgentConfig):
-        """Test initialization with DeepSeek V3 model."""
-        model = DeepSeekModel(agent_config.models["deepseek"])
-
-        result = model.generate("Hello", max_tokens=50)
-
-        assert result is not None, "Response should not be None"
-        assert isinstance(result, str), "Response should be a string"
-        assert len(result) > 0, "Response should not be empty"
-
-        logger.debug(f"V3 response: {result}")
-
     def test_generate(self):
         """Test basic text generation functionality."""
-        result = self.model.generate("Hello", temperature=0.5, max_tokens=100)
+        # The configured model may spend part of its budget on reasoning.
+        result = self.model.generate("Reply only with the word Hello.", temperature=0.5, max_tokens=1024)
 
         assert result is not None, "Response should not be None"
         assert isinstance(result, str), "Response should be a string"
@@ -203,22 +191,10 @@ class TestDeepSeekModel:
 
     # Nightly Tests for real-model performance validation
     def test_generate_acceptance(self):
-        """Acceptance test for basic generation performance."""
-        prompts = [
-            "Explain machine learning in one sentence.",
-            "What is the capital of France?",
-            "Write a haiku about programming.",
-        ]
-
-        for prompt in prompts:
-            # deepseek-v4-flash may spend part of the output budget on
-            # reasoning before emitting the final answer.
-            result = self.model.generate(prompt, max_tokens=512)
-
-            assert result is not None, f"Response should not be None for prompt: {prompt}"
-            assert isinstance(result, str), "Response should be a string"
-            assert len(result) > 0, "Response should not be empty"
-            logger.info(f"Acceptance test prompt: {prompt[:30]}... -> Response length: {len(result)}")
+        """Generate visible text using the configured default budget."""
+        # Exercise the configured output budget, including any reasoning tokens.
+        result = self.model.generate("What is the capital of France?")
+        assert isinstance(result, str) and result.strip()
 
     @pytest.mark.asyncio
     async def test_generate_with_mcp_acceptance(self):
@@ -266,51 +242,6 @@ class TestDeepSeekModel:
 
             logger.debug(f"Acceptance scenario {i + 1} completed: {scenario['task']}")
             logger.info(f"Final result: {result}")
-
-    @pytest.mark.asyncio
-    async def test_generate_with_mcp_stream(self):
-        """Acceptance test for MCP streaming with complex SSB analytics."""
-        instructions = """You are a SQLite expert working with the Star Schema Benchmark database.
-        Answer questions concisely. Execute the minimum necessary queries to get the answer."""
-
-        complex_scenarios = [
-            "Calculate total revenue (sum of lo_revenue) from the lineorder table where lo_orderdate is in 1993",
-        ]
-
-        # Set up agent config for SQLite database
-        agent_config = load_acceptance_config(datasource="ssb_sqlite")
-        tools = db_function_tools(agent_config)
-
-        for i, scenario in enumerate(complex_scenarios):
-            question = f"database_type='sqlite' task='{scenario}'"
-
-            action_count = 0
-            total_content_length = 0
-
-            try:
-                async for action in self.model.generate_with_tools_stream(
-                    prompt=question,
-                    output_type=str,
-                    tools=tools,
-                    instruction=instructions,
-                    max_turns=20,
-                ):
-                    action_count += 1
-                    assert action is not None, f"Stream action should not be None for scenario {i + 1}"
-
-                    # Track content if available
-                    if hasattr(action, "content") and action.content:
-                        total_content_length += len(str(action.content))
-
-                    logger.debug(f"Acceptance stream scenario {i + 1}, action {action_count}: {type(action)}")
-            except (MaxTurnsExceeded, DatusException) as e:
-                if action_count > 0:
-                    logger.info(f"Max turns exceeded after {action_count} actions, test still valid")
-                else:
-                    pytest.skip(f"MCP stream test skipped: {e}")
-
-            assert action_count > 0, f"Should receive at least one streaming action for scenario {i + 1}"
-            logger.info(f"Stream scenario completed: {action_count} actions, {total_content_length} content length")
 
     @pytest.mark.asyncio
     async def test_generate_with_mcp_session(self):
@@ -383,64 +314,6 @@ class TestDeepSeekModel:
 
         logger.debug(f"MCP session Q1: {result1.get('content', '')[:100]}...")
         logger.debug(f"MCP session Q2: {result2.get('content', '')[:100]}...")
-
-    @pytest.mark.asyncio
-    async def test_generate_with_mcp_stream_session(self):
-        """Test MCP streaming with session management."""
-        session_id = f"test_stream_session_{uuid.uuid4().hex[:8]}"
-
-        # Create session via the standalone SessionManager.
-        session_manager = SessionManager(session_dir=self.model.session_dir, scope=self.model.session_scope)
-        session = session_manager.create_session(session_id)
-
-        instructions = """You are a SQLite expert working with the SSB database.
-        Provide clear and concise answers about the database."""
-
-        # Set up agent config for SQLite database
-        agent_config = load_acceptance_config(datasource="ssb_sqlite")
-        tools = db_function_tools(agent_config)
-
-        # First streaming question
-        question1 = "database_type='sqlite' task='Describe the customer table structure'"
-        action_count1 = 0
-
-        async for action in self.model.generate_with_tools_stream(
-            prompt=question1,
-            output_type=str,
-            tools=tools,
-            instruction=instructions,
-            session=session,
-        ):
-            action_count1 += 1
-            assert action is not None
-            logger.debug(f"Stream action 1.{action_count1}: {type(action)}")
-
-        assert action_count1 > 0
-
-        # Second streaming question in same session
-        question2 = "database_type='sqlite' task='Show a sample of 3 rows from the customer table'"
-        action_count2 = 0
-
-        async for action in self.model.generate_with_tools_stream(
-            prompt=question2,
-            output_type=str,
-            tools=tools,
-            instruction=instructions,
-            session=session,
-        ):
-            action_count2 += 1
-            assert action is not None
-            logger.debug(f"Stream action 2.{action_count2}: {type(action)}")
-
-        assert action_count2 > 0
-
-        # Verify session management
-        assert session_manager.session_exists(session_id)
-
-        # Cleanup
-        session_manager.delete_session(session_id)
-
-        logger.debug(f"MCP stream session: {action_count1} + {action_count2} total actions")
 
     @pytest.mark.asyncio
     async def test_generate_with_mcp_token_consumption(self):

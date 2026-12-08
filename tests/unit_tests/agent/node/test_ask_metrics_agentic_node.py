@@ -36,6 +36,7 @@ def test_real_query_node_keeps_the_interaction_channel_on_rebuild(
     )
     for _ in range(2):
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert sum(tool.name == "ask_user" for tool in captured_tools) == int(mode == "interactive")
@@ -58,6 +59,7 @@ def test_custom_delegation_preserves_parent_execution_and_profile(real_agent_con
     node = tool._create_node("custom_reader")
     assert node.execution_mode == mode
     assert node.permission_manager.active_profile == ("auto" if mode == "interactive" else "dangerous")
+    node._prepare_turn_tools()
     node._compose_hooks()
     assert sum(t.name == "ask_user" for t in node.tools) == int(mode == "interactive")
 
@@ -85,6 +87,7 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
     question = None
     await asyncio.sleep(0)
     try:
+        node._prepare_turn_tools()
         node._compose_hooks()
         question = asyncio.create_task(
             node.ask_user_tool.ask_user([{"question": "Continue reading?", "options": ["Proceed", "Cancel"]}])
@@ -129,7 +132,8 @@ def _semantic_tools():
         "get_dataset",
         "query_metrics",
         "validate_semantic",
-        "attribution_analyze",
+        "attribute_metrics",
+        "attribute_dimensions",
     ):
         setattr(tools, name, Mock(name=name))
     tools.available_tools.return_value = [
@@ -138,7 +142,8 @@ def _semantic_tools():
         _fake_function_tool(tools.get_dataset),
         _fake_function_tool(tools.query_metrics),
         _fake_function_tool(tools.validate_semantic),
-        _fake_function_tool(tools.attribution_analyze),
+        _fake_function_tool(tools.attribute_metrics),
+        _fake_function_tool(tools.attribute_dimensions),
     ]
     return tools
 
@@ -193,7 +198,8 @@ class TestAskMetricsAgenticNode:
                     "get_dataset",
                     "query_metrics",
                     "validate_semantic",
-                    "attribution_analyze",
+                    "attribute_metrics",
+                    "attribute_dimensions",
                 },
             ),
         ],
@@ -261,7 +267,8 @@ class TestAskMetricsAgenticNode:
             "get_metric",
             "get_dataset",
             "query_metrics",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
             "read_file",
             "glob",
             "grep",
@@ -287,14 +294,15 @@ class TestAskMetricsAgenticNode:
         assert "do not call `search_metrics` for metrics that match these entries directly" in prompt
         assert "When the subject tree gives a direct metric/path match" in prompt
         assert "dedicated catalog metric" in prompt
-        assert "## Attribution Playbook" in prompt
-        assert "reuse its `drill_down.where_sql`" in prompt
-        assert "Read detailed contributions from `per_dimension" in prompt
+        assert "## Explaining a Change" in prompt
+        assert "call `attribute_metrics` first, then `attribute_dimensions` on the nodes" in prompt
+        assert "Compare candidate dimensions in parallel calls" in prompt
+        assert "look inside the groups with the largest effects, of either sign" in prompt
+        assert "When the status is not complete, say so and give the reason" in prompt
         assert "`query_metrics.time_end` is inclusive" not in prompt
-        assert "If `strategy` is `unsupported`" in prompt
-        assert "`non_additive` or `truncated`" in prompt
-        assert "failed, was non-additive, or was truncated" in prompt
-        assert "`dimension_analysis_failed`" in prompt
+        # How to read a result is the tools' own description, not the prompt's.
+        for absent in ("drill_down", "per_dimension", "strategy", "non_additive", "dimension_analysis_failed"):
+            assert absent not in prompt, absent
         assert "Do not invent helper metrics" in prompt
         assert "do not add a `where` filter that enumerates dimension values" in prompt
         assert "Never pass empty JSON values" in prompt
@@ -561,7 +569,8 @@ class TestAskMetricsAgenticNode:
             "get_metric",
             "get_dataset",
             "query_metrics",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
             "read_file",
             "glob",
             "grep",
@@ -791,7 +800,8 @@ class TestAskMetricsAgenticNode:
             "get_metric",
             "get_dataset",
             "query_metrics",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
             "read_file",
             "glob",
             "grep",
@@ -937,7 +947,8 @@ class TestAskMetricsAgenticNode:
             "get_metric",
             "get_dataset",
             "query_metrics",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
             "search_metrics",
             "read_file",
             "glob",
@@ -963,7 +974,14 @@ class TestAskMetricsAgenticNode:
         )
         tools = {tool.name: tool for tool in node.tools}
 
-        assert {"read_file", "glob", "grep", "query_metrics", "attribution_analyze"} <= tools.keys()
+        assert {
+            "read_file",
+            "glob",
+            "grep",
+            "query_metrics",
+            "attribute_metrics",
+            "attribute_dimensions",
+        } <= tools.keys()
         assert not {"write_file", "edit_file", "delete_file", "bash", "execute_sql"} & tools.keys()
         for name, args, expected in (
             ("glob", {"pattern": "*.md", "path": "knowledge"}, "business.md"),
@@ -982,7 +1000,8 @@ class TestAskMetricsAgenticNode:
             "semantic_tools.list_metrics",
             "semantic_tools.get_metric",
             "semantic_tools.query_metrics",
-            "semantic_tools.attribution_analyze",
+            "semantic_tools.attribute_metrics",
+            "semantic_tools.attribute_dimensions",
         ]
         if file_tool:
             patterns.append(f"filesystem_tools.{file_tool}")
@@ -995,7 +1014,7 @@ class TestAskMetricsAgenticNode:
             assert "## Project Business Knowledge" not in prompt
             assert "consider a targeted project-file lookup" not in prompt
         else:
-            context = prompt.split("## Project Business Knowledge", 1)[1].split("## Attribution Playbook", 1)[0]
+            context = prompt.split("## Project Business Knowledge", 1)[1].split("## Explaining a Change", 1)[0]
             for name in ("read_file", "glob", "grep"):
                 assert (f"Use `{name}`" in context) == (name == file_tool)
             assert (
@@ -1007,7 +1026,7 @@ class TestAskMetricsAgenticNode:
             assert "no need to re-read supplied background merely to repeat it" in context
             assert ("skip clearly unrelated files" in context) == (file_tool == "glob")
             assert "Stop once there is enough evidence to proceed" in context
-            assert "do not establish causation by themselves" in prompt
+            assert "Attribution says how much each part contributed, not why" in prompt
 
     @pytest.mark.parametrize("synced", [True, False])
     def test_semantic_object_search_is_mounted_only_with_objects_to_search(
@@ -1233,3 +1252,20 @@ class TestUpdateContext:
 
         parent_update.assert_called_once()
         assert result["message"] == "parent called"
+
+
+def test_configured_project_skill_is_loadable(real_agent_config, mock_llm_create, tmp_path):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    directory = tmp_path / "skills" / "guidance"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: guidance\ndescription: Example\n---\nMetric guidance.")
+    real_agent_config.skills_config = SkillConfig(directories=[str(directory.parent)])
+    real_agent_config.agentic_nodes["reader"] = {"node_class": "ask_metrics", "skills": "guidance"}
+
+    node = create_interactive_node("reader", real_agent_config)
+    node._ensure_lazy_tools_mounted()
+    assert "load_skill" in {tool.name for tool in node.tools}
+    assert '<skill name="guidance">' in node._get_available_skills_context()
+    assert "Metric guidance." in node.skill_func_tool.load_skill("guidance").result

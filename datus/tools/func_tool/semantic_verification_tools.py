@@ -22,13 +22,44 @@ class MetricQueryCheck(BaseModel):
     """Arguments passed unchanged to query_metrics, without a preview limit."""
 
     model_config = ConfigDict(extra="forbid")
-    dimensions: list[str] = Field(default_factory=list, description="Query dimensions from get_metric")
-    time_start: str | None = Field(default=None, description="Inclusive business-time lower bound")
-    time_end: str | None = Field(default=None, description="Exclusive business-time upper bound")
-    time_granularity: str | None = Field(default=None, description="Query time grain, e.g. month or day")
-    where: str | None = Field(default=None, description="Metric result filter; match its scope in reference_sql")
+    dimensions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field from a "
+            "dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields."
+        ),
+    )
+    time_start: str | None = Field(
+        default=None,
+        description="Inclusive start of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.",
+    )
+    time_end: str | None = Field(
+        default=None,
+        description="Exclusive end of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.",
+    )
+    time_granularity: str | None = Field(
+        default=None,
+        description=(
+            "Grain for each selected temporal dimension. A grain requires a temporal dimension in dimensions. "
+            "When requires_time_axis is true, group by the effective metric time axis at a supported grain."
+        ),
+    )
+    where: str | None = Field(
+        default=None,
+        description=(
+            "SQL boolean expression without WHERE. Each top-level AND condition is placed separately. "
+            "Ordinary source-column conditions filter input rows before aggregation. "
+            "Conditions on selected metrics filter results after aggregation. In window queries, "
+            "conditions on grouping fields alone filter results after the window calculation, preserving ranks "
+            "and partition counts."
+        ),
+    )
     context_filter: str | None = Field(
-        default=None, description="Metric input-population filter; match its scope in reference_sql"
+        default=None,
+        description=(
+            "SQL boolean expression applied to input rows before aggregation in every part of the query that "
+            "can read its columns, including fixed values and window populations."
+        ),
     )
     params: dict[str, Any] = Field(default_factory=dict, description="Metric parameter bindings")
 
@@ -45,12 +76,17 @@ class SemanticOutputCheck(BaseModel):
             "or rewrite a calculation merely to obtain a pass."
         ),
     )
-    reference_column: str = Field(min_length=1, description="Value column returned by reference_sql")
+    reference_column: str = Field(
+        min_length=1, description="Exact output value column alias returned by reference_sql, including case"
+    )
     query: MetricQueryCheck = Field(default_factory=MetricQueryCheck)
     dimension_mapping: dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Reference result key -> metric query dimension or returned key column. "
+            "Keys must be exact output grouping column aliases returned by reference_sql, including case. "
+            "Values must resolve to requested query dimensions or returned metric key columns, not measure columns. "
+            "For reference columns month, n and a metric grouped by metric_time returning metric_time__month, "
+            'set reference_column="n" and dimension_mapping={"month": "metric_time"}. '
             "Use {} for scalar results. Only these keys are compared; no dimensions are added. "
             "Time dimensions normalize ISO date representations, including YYYY-MM and YYYY. "
             "Duplicate keys in either full result are reported as unverified."
@@ -126,25 +162,27 @@ def compare_output_rows(
             return value.isoformat()
         return value
 
-    def index(rows, keys, value_column, source):
-        indexed = {}
-        for row in rows:
-            missing = [k for k in [*keys.values(), value_column] if k not in row]
-            if missing:
-                raise ValueError(f"{source} result is missing columns: {', '.join(missing)}")
-            key = tuple(key_value(row[c], reference_key) for reference_key, c in keys.items())
-            if key in indexed:
-                raise ValueError(f"{source} has duplicate rows at the comparison grain: {key!r}")
-            indexed[key] = row[value_column]
-        return indexed
+    def unverified(cause: str, reason: str) -> dict:
+        return {"status": "unverified", "cause": cause, "reason": reason}
 
-    try:
-        left = index(expected, {key: key for key in dimensions}, reference_value, "Reference")
-        right = index(actual, dimensions, metric_value, "Metric")
-    except (ValueError, TypeError) as exc:
-        return {"status": "unverified", "reason": str(exc)}
+    left, right = {}, {}
+    for source, rows, columns, value_column, indexed in (
+        ("Reference", expected, dimensions.keys(), reference_value, left),
+        ("Metric", actual, dimensions.values(), metric_value, right),
+    ):
+        for row in rows:
+            missing = [c for c in [*columns, value_column] if c not in row]
+            if missing:
+                return unverified("missing_columns", f"{source} result is missing columns: {', '.join(missing)}")
+            try:
+                key = tuple(key_value(row[c], ref) for ref, c in zip(dimensions, columns))
+                if key in indexed:
+                    return unverified("duplicate_keys", f"{source} has duplicate rows at the comparison grain: {key!r}")
+                indexed[key] = row[value_column]
+            except (ValueError, TypeError) as exc:
+                return unverified("invalid_group_key", str(exc))
     if not left and not right:
-        return {"status": "unverified", "reason": "Empty results cannot prove business equivalence"}
+        return unverified("empty_results", "Empty results cannot prove business equivalence")
     missing, extra = left.keys() - right.keys(), right.keys() - left.keys()
     differences = []
     difference_count = 0
@@ -158,12 +196,12 @@ def compare_output_rows(
             try:
                 equal = _as_datetime(a) == _as_datetime(b)
             except (ValueError, TypeError):
-                return {"status": "unverified", "reason": "Cannot normalize a declared temporal result value"}
+                return unverified("invalid_time_value", "Cannot normalize a declared temporal result value")
         else:
             non_null = True
             da, db = _decimal(a), _decimal(b)
             if any(value is not None and not value.is_finite() for value in (da, db)):
-                return {"status": "unverified", "reason": "Non-finite values cannot prove business equivalence"}
+                return unverified("nonfinite_value", "Non-finite values cannot prove business equivalence")
             if da is not None and db is not None:
                 equal = abs(da - db) <= max(absolute_tolerance, relative_tolerance * max(abs(da), abs(db)))
             else:
@@ -172,16 +210,18 @@ def compare_output_rows(
             difference_count += 1
             if len(differences) < 5:
                 differences.append({"group": list(key), "reference": a, "metric": b})
-    status = "failed" if missing or extra or difference_count else "passed" if non_null else "unverified"
+    if missing or extra or difference_count:
+        outcome = {
+            "status": "failed",
+            "cause": "group_mismatch" if missing or extra else "value_mismatch",
+            "reason": f"Missing {len(missing)} groups, extra {len(extra)} groups, {difference_count} value differences",
+        }
+    elif non_null:
+        outcome = {"status": "passed", "reason": "All groups and values agree"}
+    else:
+        outcome = unverified("all_null", "All compared values are NULL; business equivalence is unverified")
     return {
-        "status": status,
-        "reason": (
-            f"Missing {len(missing)} groups, extra {len(extra)} groups, {difference_count} value differences"
-            if status == "failed"
-            else "All groups and values agree"
-            if status == "passed"
-            else "All compared values are NULL; business equivalence is unverified"
-        ),
+        **outcome,
         "reference_groups": len(left),
         "metric_groups": len(right),
         "missing_groups": len(missing),
@@ -220,14 +260,14 @@ class SemanticVerificationTools:
         comparisons are bound to the metric's actual model file and version.
 
         Choose matching populations, time ranges, parameters and business grouping in
-        both queries. Query arguments are passed unchanged; where filters result rows
-        and context_filter scopes inputs according to query_metrics semantics. Write
+        both queries. Query arguments follow query_metrics filter placement. Write
         those conditions at the corresponding stages of reference_sql, especially for
         windows. Comparison checks the supplied results; it does not prove that two
         independently chosen SQL definitions have the same business meaning.
 
         Results are passed, failed or unverified with a reason, group counts and bounded
-        difference examples. Missing/extra groups and unequal values fail. Query errors,
+        difference examples. The batch summary counts final statuses and lists the five most
+        common causes with up to five distinct metric names per cause. Missing/extra groups and unequal values fail. Query errors,
         missing result columns, duplicate keys, empty/all-NULL or unavailable full results
         are unverified. Each invocation executes again. After fixing the model or query,
         rerun that check. Check outputs individually before using query_metrics for a
@@ -236,8 +276,8 @@ class SemanticVerificationTools:
         Args:
             checks: Business outputs, each with metric, query, reference_sql,
                 reference_column and dimension_mapping. For example, reference_sql
-                returns market,n; metric revenue groups by orders.market; set
-                reference_column="n" and dimension_mapping={"market":"orders.market"}.
+                returns month, n and the metric groups by metric_time, returning metric_time__month.
+                Set reference_column="n" and dimension_mapping={"month": "metric_time"}.
         """
         try:
             validated = [
@@ -248,6 +288,8 @@ class SemanticVerificationTools:
         except ValueError as exc:
             return FuncToolResult(success=0, error=str(exc))
 
+        summary = {"total": len(validated), "passed": 0, "failed": 0, "unverified": 0}
+        reasons = {}
         results = []
         for check in validated:
             started = perf_counter()
@@ -265,11 +307,19 @@ class SemanticVerificationTools:
                 before = {"path": actual_path, "sha256": binding["model_revision"]}
                 self._compare(check, result)
                 if self.evidence._semantic_artifact_state(actual_path) != before:
+                    result["cause"] = "artifact_revision"
                     result.update(status="unverified", reason="Model changed during this comparison; rerun the check")
             except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
                 result.update(status="unverified", reason=str(exc))
             except Exception as exc:
                 result.update(status="unverified", reason=f"Comparison could not complete: {exc}")
+            cause = result.pop("cause", "artifact_binding")
+            summary[result["status"]] += 1
+            if result["status"] != "passed":
+                group = reasons.setdefault(cause, {"cause": cause, "count": 0, "metrics": []})
+                group["count"] += 1
+                if len(group["metrics"]) < 5 and check.metric not in group["metrics"]:
+                    group["metrics"].append(check.metric)
             result.update(
                 name=check.name,
                 metric=check.metric,
@@ -283,15 +333,18 @@ class SemanticVerificationTools:
                     before["path"], {**result, "artifact": before, "check": check.model_dump(), "run_id": run_id}
                 )
             results.append(result)
-        return FuncToolResult(result={"checks": results})
+        summary["common_reasons"] = sorted(reasons.values(), key=lambda group: -group["count"])[:5]
+        return FuncToolResult(result={"checks": results, "summary": summary})
 
     def _compare(self, check: SemanticOutputCheck, result: dict) -> None:
+        result["cause"] = "check_arguments"
         absolute, relative = Decimal(check.absolute_tolerance), Decimal(check.relative_tolerance)
         if not all(value.is_finite() and value >= 0 for value in (absolute, relative)):
             raise ValueError("Comparison tolerances must be finite and nonnegative")
         if len(set(check.dimension_mapping.values())) != len(check.dimension_mapping):
             raise ValueError("Each reference key must map to a different metric result key")
 
+        result["cause"] = "metric_query"
         response = self.semantic_tools.query_metrics(
             metrics=[check.metric], **check.query.model_dump(exclude_none=True)
         )
@@ -299,8 +352,11 @@ class SemanticVerificationTools:
             result.update(query_status="failed", reason=f"Metric query failed: {response.error}")
             if response.result:
                 result["query_diagnostic"] = response.result
+                if isinstance(response.result, dict) and response.result.get("code"):
+                    result["cause"] = response.result["code"]
             return
         result["query_status"] = "passed"
+        result["cause"] = "metric_result"
         # The agent reads the result text; the cached result keeps the rows and
         # the metadata this check compares by.
         parsed = parse_query_result_text(response.result)
@@ -320,14 +376,18 @@ class SemanticVerificationTools:
         if len(metric_columns) > 1:
             raise ValueError("The parameter bindings produce multiple value columns; compare one binding per check")
         metric_column = metric_columns[0] if metric_columns else check.metric
+        result["cause"] = "metric_dimensions"
         time_bindings = {
-            dimension: (self._result_column(dimension, cache["columns"], grain), grain)
+            dimension: (
+                self._result_column(dimension, cache["columns"], grain, check.query.dimensions, metric_column),
+                grain,
+            )
             for dimension, grain in metadata.get("time_dimensions", {}).items()
         }
         dimensions = {
             source: time_bindings[dimension][0]
             if dimension in time_bindings
-            else self._result_column(dimension, cache["columns"], None)
+            else self._result_column(dimension, cache["columns"], None, check.query.dimensions, metric_column)
             for source, dimension in check.dimension_mapping.items()
         }
         time_dimensions = {
@@ -337,14 +397,29 @@ class SemanticVerificationTools:
             if column == time_column
         }
 
+        result["cause"] = "reference_query"
         reference = self.db_tool.read_query(check.reference_sql, compress=False)
         if not reference.success:
             result.update(reference_status="failed", reason=f"Reference query failed: {reference.error}")
             return
         result["reference_status"] = "passed"
+        result["cause"] = "reference_columns"
+        expected = _rows(reference.result)
+        if expected:
+            missing = [key for key in [*check.dimension_mapping, check.reference_column] if key not in expected[0]]
+            if missing:
+                result["cause"] = "missing_columns"
+                result["reason"] = (
+                    f"Reference result is missing columns: {', '.join(missing)}; "
+                    f"reference_sql returned columns: {list(expected[0])}; "
+                    f"submitted dimension_mapping: {check.dimension_mapping}"
+                )
+                return
+
+        result["cause"] = "comparison_error"
         result.update(
             compare_output_rows(
-                _rows(reference.result),
+                expected,
                 actual,
                 check.reference_column,
                 metric_column,
@@ -355,12 +430,23 @@ class SemanticVerificationTools:
             )
         )
 
+        if not expected:
+            result["reason"] += "; reference_sql returned [] (no rows to identify column aliases)"
+
     @staticmethod
-    def _result_column(dimension: str, columns: list[str], grain: str | None) -> str:
+    def _result_column(
+        dimension: str, columns: list[str], grain: str | None, query_dimensions: list[str], metric_column: str
+    ) -> str:
         candidates = [dimension, dimension.rsplit(".", 1)[-1]]
         if grain:
             candidates = [f"{candidate}__{grain}" for candidate in candidates]
-        matches = list(dict.fromkeys(candidate for candidate in candidates if candidate in columns))
+        matches = list(
+            dict.fromkeys(candidate for candidate in candidates if candidate != metric_column and candidate in columns)
+        )
         if len(matches) != 1:
-            raise ValueError(f"Cannot identify metric result column for {dimension!r}; returned columns: {columns}")
+            problem = f"Multiple matches {matches}" if matches else "No match"
+            raise ValueError(
+                f"{problem} for metric result dimension {dimension!r}; "
+                f"query.dimensions: {query_dimensions}; returned columns: {columns}"
+            )
         return matches[0]

@@ -563,7 +563,7 @@ class DatusCLI:
         segments.
         """
         try:
-            state = self._status_bar_provider.current_state()
+            state = self._status_bar_provider.current_state(use_cached_usage=True)
             return state.to_formatted_tokens()
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(f"status bar render failed: {e}")
@@ -796,6 +796,7 @@ class DatusCLI:
         mode_lexers = {InputMode.SQL: sql_lexer, InputMode.BASH: bash_lexer}
         self.tui_app = DatusApp(
             status_tokens_fn=self._status_tokens_for_tui,
+            refresh_status_usage=lambda: self._status_bar_provider.refresh_session_totals(),
             dispatch_fn=self._dispatch_command_text,
             completer=completer,
             history=self.history,
@@ -1142,6 +1143,7 @@ class DatusCLI:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        chat = getattr(self, "chat_commands", None)
         self.agent_ready = False
         self.agent_initializing = False
         bg_sync = getattr(self, "bg_sync", None)
@@ -1175,6 +1177,11 @@ class DatusCLI:
                 if not loop.is_running():
                     loop.close()
 
+        if chat is not None:
+            from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+
+            if isinstance(getattr(chat, "current_node", None), ConfigurableAgenticNode):
+                chat.current_node = None
         if self.db_connector:
             try:
                 self.db_connector.close()
@@ -1614,14 +1621,29 @@ class DatusCLI:
         """
 
         visible = {name for name in self.available_subagents if name not in HIDDEN_SYS_SUB_AGENTS}
-        visible &= self._available_system_subagents() | {name for name in visible if name not in SYS_SUB_AGENTS}
+        from datus.agent.agent_registry import is_configurable_entry, list_configurable_agents
+
+        current_db = getattr(self.agent_config, "current_datasource", None)
+        configurable = list_configurable_agents(self.agent_config)
         if hasattr(self.agent_config, "agentic_nodes") and self.agent_config.agentic_nodes:
-            current_db = getattr(self.agent_config, "current_datasource", None)
             for name, sub_config in self.agent_config.agentic_nodes.items():
+                if is_configurable_entry(sub_config):
+                    visible.discard(name)
+                    continue
                 sc = (sub_config or {}).get("scoped_context", {})
                 scoped_ns = sc.get("datasource")
                 if scoped_ns and scoped_ns != current_db:
                     visible.discard(name)
+        for name, definition in configurable.items():
+            scope = definition.spec.scoped_context
+            if scope is not None and scope.tables_by_datasource is not None:
+                if current_db not in scope.tables_by_datasource:
+                    continue
+            elif scope is not None and scope.datasource and scope.datasource != current_db:
+                continue
+            if name not in HIDDEN_SYS_SUB_AGENTS:
+                visible.add(name)
+        visible &= self._available_system_subagents() | {name for name in visible if name not in SYS_SUB_AGENTS}
         return visible
 
     def _available_system_subagents(self) -> set[str]:

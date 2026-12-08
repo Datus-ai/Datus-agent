@@ -1,0 +1,22 @@
+# The adapter fixture runs webserver, scheduler and triggerer concurrently.
+# Give them a transactional metadata database scoped to this Compose project.
+services:
+  airflow-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: nightly
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  airflow:
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:nightly@airflow-db/airflow
+      AIRFLOW__WEBSERVER__WORKERS: "1"

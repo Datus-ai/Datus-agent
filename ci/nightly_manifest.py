@@ -40,6 +40,7 @@ PACKAGE_NAMES = (
     "datus-trino",
     "datus-greenplum",
     "datus-hive",
+    "datus-hana",
     "datus-spark",
     "datus-gaussdb",
     "datus-tidb",
@@ -130,6 +131,64 @@ def env_value(name: str) -> str:
     return os.environ.get(name, "")
 
 
+def nightly_case_scope() -> list[dict[str, str]]:
+    """Separate legacy provider suites from the daily credentialed product cases."""
+    excluded = [
+        "tests/integration/cli/test_interactive_init.py::TestInitKimiConnectivity",
+        "tests/regression/test_regression_llm.py",
+        "tests/integration/models/test_claude_model.py",
+        "tests/integration/models/test_claude_subscription.py",
+        "tests/integration/models/test_codex_model.py",
+        "tests/integration/models/test_openrouter_model.py",
+        "tests/integration/models/test_other_models.py",
+        "tests/integration/models/test_qwen_model.py",
+        "tests/integration/models/test_custom_model_preflight.py::test_self_hosted_model_reads_code_from_image",
+    ]
+    cases = [
+        {
+            "nodeid": nodeid,
+            "status": "not_applicable",
+            "frequency": "nightly",
+            "reason": "Nightly live inference is scoped to DeepSeek.",
+        }
+        for nodeid in excluded
+    ]
+    for nodeid, target in (
+        (
+            "tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction",
+            "deepseek",
+        ),
+        ("tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents", "deepseek"),
+        ("tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop", "deepseek"),
+        (
+            "tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification",
+            "hana-express",
+        ),
+        ("tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate", "hana-express"),
+        ("tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn", "hana-express"),
+    ):
+        cases.append(
+            {
+                "nodeid": nodeid,
+                "status": "required",
+                "frequency": "nightly",
+                "reason": "A dedicated nightly group supplies the service or credentialed environment.",
+                "target": target,
+            }
+        )
+    return cases
+
+
+def print_case_scope(args: argparse.Namespace) -> None:
+    scope = nightly_case_scope()
+    if args.deselected_nodeids:
+        for case in scope:
+            if case["status"] in {"scheduled_out", "not_applicable"}:
+                print(case["nodeid"])
+    else:
+        print(json.dumps(scope, indent=2))
+
+
 def init_manifest(args: argparse.Namespace) -> None:
     repo_root = Path(args.repo_root).resolve()
     external_root = Path(args.external_repos_root).resolve()
@@ -184,6 +243,7 @@ def init_manifest(args: argparse.Namespace) -> None:
             if os.environ.get("DATUS_SQL_POLICY_RECEIPT")
             else None
         ),
+        "case_scope": nightly_case_scope(),
         "compose_projects": [],
         "suites": [],
     }
@@ -317,6 +377,16 @@ def record_collection(args: argparse.Namespace) -> None:
     write_manifest(path, manifest)
 
 
+def record_execution(args: argparse.Namespace) -> None:
+    path = Path(args.output)
+    manifest = load_manifest(path)
+    execution = json.loads(Path(args.execution_report).read_text(encoding="utf-8"))
+    if not isinstance(execution, dict) or not isinstance(execution.get("outcomes"), dict):
+        raise ValueError("Invalid pytest execution report")
+    find_suite(manifest, args.name)["execution"] = execution
+    write_manifest(path, manifest)
+
+
 def record_compose_project(args: argparse.Namespace) -> None:
     path = Path(args.output)
     manifest = load_manifest(path)
@@ -368,6 +438,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    scope_parser = subparsers.add_parser("case-scope")
+    scope_parser.add_argument("--deselected-nodeids", action="store_true")
+    scope_parser.set_defaults(func=print_case_scope)
+
     init_parser = subparsers.add_parser("init")
     init_parser.add_argument("--output", required=True)
     init_parser.add_argument("--repo-root", required=True)
@@ -395,6 +469,12 @@ def build_parser() -> argparse.ArgumentParser:
     collection_parser.add_argument("--exit-code", required=True, type=int)
     collection_parser.add_argument("--collection-output", required=True)
     collection_parser.set_defaults(func=record_collection)
+
+    execution_parser = subparsers.add_parser("record-execution")
+    execution_parser.add_argument("--output", required=True)
+    execution_parser.add_argument("--name", required=True)
+    execution_parser.add_argument("--execution-report", required=True)
+    execution_parser.set_defaults(func=record_execution)
 
     compose_parser = subparsers.add_parser("record-compose-project")
     compose_parser.add_argument("--output", required=True)

@@ -25,11 +25,14 @@ A lightweight MinimalCLI helper (real object, not mock) provides the attributes
 ChatCommands needs without constructing a full DatusCLI.
 """
 
+import asyncio
 import io
 import json
 import os
 import sqlite3
+from contextlib import aclosing
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,6 +42,7 @@ from datus.cli.chat_commands import ChatCommands, _is_model_config_error
 from datus.cli.cli_context import CliContext
 from datus.cli.execution_state import ExecutionInterrupted, InterruptController, PendingInputQueue
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
+from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 # ===========================================================================
 # Lightweight real helpers (NOT mocks)
@@ -1668,6 +1672,72 @@ class TestDisplayExceptionPaths:
 
 class TestExecuteChatCommandResponseProcessing:
     """Tests for execute_chat_command response processing paths."""
+
+    @pytest.mark.parametrize("with_runtime", [False, True])
+    def test_json_agent_displays_only_finalized_output(
+        self, real_agent_config, mock_llm_create, plugin_env, monkeypatch, with_runtime
+    ):
+        """Internal JSON waits for finalization; user-requested JSON remains visible exactly once."""
+        from datus.cli.tui.live_display_state import LiveDisplayState
+        from tests.unit_tests.mock_llm_model import build_simple_response
+
+        if with_runtime:
+            plugin_env(
+                "json-reporter",
+                """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+                files={
+                    "runtime.py": """
+class Runtime:
+    def finalize(self, result, context):
+        return {"response": "Final report saved and synchronized."}
+def create_runtime(config, host):
+    return Runtime()
+"""
+                },
+            )
+        real_agent_config.agentic_nodes["research"] = {
+            "node_class": "configurable",
+            "output": {"format": "json"},
+            **({"source": {"plugin": "json-reporter", "agent": "research"}} if with_runtime else {}),
+        }
+        body = '{"customer_count": 2}'
+        mock_llm_create.reset(responses=[build_simple_response(body)])
+        original_stream = mock_llm_create.generate_with_tools_stream
+
+        async def stream_response(*args, **kwargs):
+            yield ActionHistory(
+                action_id="json-stream",
+                role=ActionRole.ASSISTANT,
+                messages="",
+                action_type="thinking_delta",
+                input={},
+                output={"delta": body, "accumulated": body},
+                status=ActionStatus.PROCESSING,
+            )
+            async for action in original_stream(*args, **kwargs):
+                if action.role == ActionRole.ASSISTANT:
+                    action.output["is_thinking"] = False
+                yield action
+
+        monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream_response)
+        cmds = _make_chat_commands(real_agent_config)
+        cmds.cli.live_state = LiveDisplayState()
+        try:
+            cmds.execute_chat_command("Return the report", subagent_name="research")
+            assert cmds.current_node.result.success is True, cmds.current_node.result.error
+            output = _get_console_output(cmds.console)
+            if with_runtime:
+                assert output.count("Final report saved and synchronized.") == 1
+                assert "customer_count" not in output
+            else:
+                assert output.count("customer_count") == 1
+        finally:
+            if cmds.current_node is not None:
+                asyncio.run(cmds.current_node.aclose())
 
     def test_execute_with_mock_response_processes_output(self, real_agent_config, mock_llm_create):
         """execute_chat_command with a mock LLM response processes the output."""
@@ -3680,47 +3750,16 @@ class TestIsAgentSwitch:
 
 class TestSessionPreservationOnSwitch:
     def test_session_copied_on_switch_with_correct_prefix(self, chat_cmd):
-        """When switching agents, session is copied and the new id has the target node prefix.
+        chat_cmd.current_node = MagicMock(session_id="chat_session_abc123")
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch", return_value="gen_sql_session_def456") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        The copy must happen *before* node construction so the new id flows into
-        the constructor — no post-construct mutation.
-        """
-        from datus.agent.node.node_factory import resolve_node_name
-
-        old_node = MagicMock()
-        old_node.session_id = "chat_session_abc123"
-        old_node.get_node_name.return_value = "chat"
-        chat_cmd.current_node = old_node
-        chat_cmd.current_subagent_name = None  # was on chat
-
-        # Capture session_id forwarded to factory and return a stub node with that id.
-        def _create_new_node(name, session_id=None):
-            stub = MagicMock()
-            stub.session_id = session_id
-            return stub
-
-        chat_cmd._create_new_node = MagicMock(side_effect=_create_new_node)
-        chat_cmd._copy_session_for_switch = MagicMock(return_value="gen_sql_session_def456")
-
-        # Simulate _execute_chat logic for agent switch
-        subagent_name = "gen_sql"
-        need_new_node = chat_cmd._should_create_new_node(subagent_name)
-        is_switch = chat_cmd._is_agent_switch(subagent_name)
-
-        assert need_new_node is True
-        assert is_switch is True
-
-        prev_session_id = chat_cmd.current_node.session_id if is_switch and chat_cmd.current_node else None
-        new_session_id = (
-            chat_cmd._copy_session_for_switch(prev_session_id, resolve_node_name(subagent_name))
-            if prev_session_id
-            else None
-        )
-        chat_cmd.current_node = chat_cmd._create_new_node(subagent_name, session_id=new_session_id)
-
-        # Verify the new session_id has the target node prefix, not the source prefix
-        assert chat_cmd.current_node.session_id == "gen_sql_session_def456"
-        chat_cmd._copy_session_for_switch.assert_called_once_with("chat_session_abc123", "gen_sql")
+        copy.assert_called_once_with("chat_session_abc123", "gen_sql")
+        create.assert_called_once_with("gen_sql", session_id="gen_sql_session_def456")
 
     def test_copy_session_delegates_to_session_manager(self, chat_cmd):
         """_copy_session_for_switch delegates to SessionManager.copy_session."""
@@ -3741,20 +3780,15 @@ class TestSessionPreservationOnSwitch:
         assert result is None
 
     def test_session_id_not_carried_on_fresh_start(self, chat_cmd):
-        """First node creation (no previous node) does not carry session_id."""
-        chat_cmd.current_node = None
-        chat_cmd.current_subagent_name = None
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        new_node = MagicMock()
-        new_node.session_id = None
-        chat_cmd._create_new_node = MagicMock(return_value=new_node)
-
-        is_switch = chat_cmd._is_agent_switch("gen_sql")
-        assert is_switch is False
-
-        chat_cmd.current_node = chat_cmd._create_new_node("gen_sql")
-        # session_id remains None (will be auto-generated on first use)
-        assert chat_cmd.current_node.session_id is None
+        copy.assert_not_called()
+        create.assert_called_once_with("gen_sql", session_id=None)
 
 
 # ---------------------------------------------------------------------------
@@ -3976,6 +4010,57 @@ class TestMakeInputCollector:
         result = collector(action, console)
         assert result is None
 
+    @pytest.mark.asyncio
+    async def test_expired_embedded_prompt_releases_streaming_display(self, real_agent_config, mock_llm_create):
+        from datus.cli.action_display import ActionHistoryDisplay, InlineStreamingContext
+        from datus.cli.execution_state import InteractionBroker
+        from datus.schemas.interaction_event import InteractionEvent
+
+        chat_cmd, console = self._make(real_agent_config)
+        broker = InteractionBroker()
+        loop = asyncio.get_running_loop()
+        mounted = asyncio.Event()
+        forced_exit = False
+
+        def run_wizard(build_panel):
+            async def wait_for_input():
+                nonlocal forced_exit
+                done = loop.create_future()
+                build_panel(done)
+                mounted.set()
+                try:
+                    return await asyncio.wait_for(done, 1)
+                except TimeoutError:
+                    forced_exit = True
+                    return None
+
+            return asyncio.run_coroutine_threadsafe(wait_for_input(), loop).result(timeout=2)
+
+        chat_cmd.cli.tui_app = SimpleNamespace(_loop=loop, run_wizard=run_wizard)
+        request = asyncio.create_task(
+            broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
+        )
+        async with aclosing(broker.fetch()) as actions:
+            prompt = await anext(actions)
+            rendered = [prompt]
+            ctx = InlineStreamingContext(rendered, ActionHistoryDisplay(console), interaction_broker=broker)
+            ctx.set_event_loop(loop)
+            ctx.set_input_collector(chat_cmd._make_input_collector(self._make_esc_guard(), broker))
+            display_task = asyncio.create_task(asyncio.to_thread(ctx._process_actions))
+
+            await asyncio.wait_for(mounted.wait(), 1)
+            broker._expire(prompt.action_id)
+            with pytest.raises(TimeoutError):
+                await request
+            rendered.append(await anext(actions))
+            broker.emit_user_insert("Next action")
+            rendered.append(await anext(actions))
+            await display_task
+            ctx._process_actions()
+
+        assert not forced_exit
+        assert "Next action" in console.file.getvalue()
+
 
 # ===========================================================================
 # _drop_if_matches_final (thinking pending reconcile helper)
@@ -4152,6 +4237,19 @@ class TestRenderFinalResponseValidationReport:
             output_data=output,
             status=status,
         )
+
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_semantic_wrapper_renders_host_text_verbatim(self, real_agent_config, mock_llm_create, failed):
+        cmds = _make_chat_commands(real_agent_config)
+        text = '{"status":"generated","output":"example"}'
+        action = self._make_action(
+            ActionStatus.FAILED if failed else ActionStatus.SUCCESS,
+            {"error": "Draft not published" if failed else None, "response": text},
+        )
+        action.action_type = "semantic_modeling_response"
+        with patch.object(cmds, "_display_markdown_response") as display:
+            cmds._render_final_response(action)
+        display.assert_called_once_with("Draft not published" if failed else text)
 
     def test_renders_validation_report_on_failed_status(self, real_agent_config, mock_llm_create):
         """FAILED action with a validation_report must still trigger the panel."""

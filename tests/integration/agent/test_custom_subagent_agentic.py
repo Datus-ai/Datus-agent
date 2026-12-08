@@ -24,6 +24,7 @@ additionally gated behind ``product_e2e`` and ``DEEPSEEK_API_KEY``.
 
 import copy
 import os
+import sqlite3
 
 import pytest
 
@@ -126,7 +127,10 @@ class TestCustomSubagentRealLLM:
         assert node.get_node_name() == CUSTOM_SUBAGENT_NAME
 
         node.input = GenSQLNodeInput(
-            user_message="How many schools are there in Alameda county?",
+            user_message=(
+                "Use execute_sql to count the schools in Alameda county. Return the verified SQL "
+                "that yields the count as a single cell."
+            ),
             database="california_schools",
         )
 
@@ -139,3 +143,10 @@ class TestCustomSubagentRealLLM:
         assert actions[-1].status == ActionStatus.SUCCESS, (
             f"Custom subagent run should end SUCCESS, got {actions[-1].status}: {actions[-1].output}"
         )
+        assert any(a.action_type == "execute_sql" and a.status == ActionStatus.SUCCESS for a in actions)
+        assert node.result.success and node.result.sql, node.result
+        db_path = config.current_db_config().uri.removeprefix("sqlite:///")
+        with sqlite3.connect(db_path) as db:
+            db.execute("PRAGMA query_only = ON")
+            oracle = db.execute("SELECT COUNT(*) FROM schools WHERE County = 'Alameda'").fetchall()
+            assert db.execute(node.result.sql).fetchall() == oracle

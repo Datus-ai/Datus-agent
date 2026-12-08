@@ -78,18 +78,46 @@ def test_verify_local_sources_accepts_every_expected_checkout(monkeypatch, tmp_p
     assert verify_sources.verify_local_sources(external_root) == []
 
 
+@pytest.mark.parametrize(
+    "source,expected_error",
+    [
+        ("missing", "datus-hana: package is not installed"),
+        ("registry", "datus-hana: package has no direct_url.json and was likely installed from a registry"),
+        ("other-checkout", "datus-hana: expected checkout source {expected}, got {actual}"),
+    ],
+)
+def test_hana_source_cannot_be_missing_or_satisfied_by_a_registry_package(
+    monkeypatch, tmp_path, source, expected_error
+):
+    external_root = tmp_path / "external"
+    distributions = {
+        name: _local_distribution(external_root / relative_path)
+        for name, relative_path in verify_sources.EXPECTED_LOCAL_PACKAGES.items()
+    }
+
+    def distribution(name):
+        if name != "datus-hana":
+            return distributions[name]
+        if source == "missing":
+            raise verify_sources.metadata.PackageNotFoundError(name)
+        if source == "registry":
+            return _FakeDistribution(None)
+        return _local_distribution(tmp_path / "unrelated-hana-checkout")
+
+    monkeypatch.setattr(verify_sources.metadata, "distribution", distribution)
+    errors = verify_sources.verify_local_sources(external_root)
+    assert errors == [
+        expected_error.format(
+            expected=(external_root / "datus-db-adapters/datus-hana").resolve(),
+            actual=(tmp_path / "unrelated-hana-checkout").resolve(),
+        )
+    ]
+
+
 def test_expected_sources_include_the_tidb_checkout_path():
     """`test_verify_local_sources_accepts_every_expected_checkout` builds its
     fixtures from this same mapping, so a typo here would pass it unnoticed."""
     assert verify_sources.EXPECTED_LOCAL_PACKAGES["datus-tidb"] == "datus-db-adapters/datus-tidb"
-
-
-def test_expected_sources_include_the_maxcompute_checkout_path():
-    assert verify_sources.EXPECTED_LOCAL_PACKAGES["datus-maxcompute"] == "datus-db-adapters/datus-maxcompute"
-
-
-def test_expected_sources_include_the_bigquery_checkout_path():
-    assert verify_sources.EXPECTED_LOCAL_PACKAGES["datus-bigquery"] == "datus-db-adapters/datus-bigquery"
 
 
 def test_bigquery_contract_requires_dialect_and_sql_guidance_hooks():
@@ -313,16 +341,6 @@ def test_verify_database_adapter_imports_requires_complete_oracle_operations(mon
     assert verify_sources.verify_database_adapter_imports() == [
         "datus_oracle dialect operations are missing callable methods: render_count"
     ]
-
-
-def test_verify_local_sources_does_not_require_registry_semantic_packages(monkeypatch, tmp_path):
-    external_root = tmp_path / "external"
-    distributions = {
-        name: _local_distribution(external_root / relative_path)
-        for name, relative_path in verify_sources.EXPECTED_LOCAL_PACKAGES.items()
-    }
-    monkeypatch.setattr(verify_sources.metadata, "distribution", distributions.__getitem__)
-    assert verify_sources.verify_local_sources(external_root) == []
 
 
 def test_verify_local_sources_rejects_wrong_checkout(monkeypatch, tmp_path):

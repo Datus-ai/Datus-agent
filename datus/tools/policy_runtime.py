@@ -11,9 +11,12 @@ the meaning of ``policy_context`` and the concrete read transformations.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Optional
+
+import pyarrow as pa
 
 from datus.plugins.registry import collect_plugin_policy_runtime_factories
 from datus.utils.bounded_tool_output import bounded_text
@@ -21,6 +24,20 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+
+def _datasource_kwargs(hook: Callable[..., Any], datasource: Optional[str]) -> dict[str, Any]:
+    """Pass the optional keyword only to hooks whose calling convention supports it."""
+    try:
+        parameters = inspect.signature(hook).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    for param in parameters:
+        if param.kind == param.VAR_KEYWORD or (
+            param.name == "datasource" and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+        ):
+            return {"datasource": datasource}
+    return {}
 
 
 def _same_row_value(left: Any, right: Any) -> bool:
@@ -104,6 +121,8 @@ class ReadResultDecision:
     result: Any = None
     reason: Optional[str] = None
     applied_policies: list[str] = field(default_factory=list)
+    # Projection of an Arrow replacement, even when the output rows are empty.
+    column_names: Optional[list[str]] = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +131,24 @@ class MetricReadDecision:
     where: Optional[str] = None
     reason: Optional[str] = None
     applied_policies: list[str] = field(default_factory=list)
+
+
+def write_read_policy_error(
+    sql: str, *, dialect: str, agent_config: Any, policy_context: Optional[Dict[str, Any]], datasource: Optional[str]
+) -> Optional[str]:
+    """Return the refusal for a write that would bypass enforced reads."""
+    from datus.utils.sql_utils import write_statement_reads_data
+
+    if not write_statement_reads_data(sql, dialect):
+        return None
+    if policy_context is None:
+        policy_context = getattr(agent_config, "policy_context", None)
+    if PolicyRuntime(agent_config).protects_raw_reads(policy_context, datasource=datasource):
+        return (
+            "Cannot confirm an unprotected datasource for this write. A write statement that reads from a query "
+            "cannot enforce row-level policies or column masking."
+        )
+    return None
 
 
 class PolicyRuntime:
@@ -191,24 +228,48 @@ class PolicyRuntime:
                 # through their context validation hook.
                 hook = getattr(runtime, "validate_context", None)
                 if callable(hook):
-                    result = self._invoke(plugin_name, "validate_context", hook, {})
+                    result = self._invoke(plugin_name, "validate_context", hook, {}, **_datasource_kwargs(hook, None))
                     if not self._validation_decision(plugin_name, result).allowed:
                         return True
         return False
 
     def before_metric_read(
-        self, *, datasets: set[str], where: Optional[str], policy_context: Optional[Dict[str, Any]]
+        self,
+        *,
+        datasets: Optional[set[str]],
+        where: Optional[str],
+        policy_context: Optional[Dict[str, Any]],
+        datasource: Optional[str] = None,
+        native_sql_execution: bool = False,
     ) -> MetricReadDecision:
         """Apply the same plugin metric hooks as interactive semantic tools."""
         context = self._normalize_context(policy_context)
+        validation = self.validate_context(context, datasource=datasource)
+        if not validation.allowed:
+            return MetricReadDecision(allowed=False, reason=validation.reason)
         applied: list[str] = []
         current_where = where
         for name, runtime in self._runtimes:
             hook = getattr(runtime, "before_metric_read", None)
             if not callable(hook):
                 continue
+            if callable(getattr(runtime, "bind_read", None)):
+                if native_sql_execution or (
+                    name == "sql-policy"
+                    and datasource
+                    and not self._requires_binding(name, runtime, context, datasource)
+                ):
+                    continue
+            if datasets is None:
+                raise DatusException(ErrorCode.POLICY_DENIED, message="Metric policy datasets could not be resolved")
             raw = self._invoke(
-                name, "before_metric_read", hook, datasets=datasets, where=current_where, policy_context=context
+                name,
+                "before_metric_read",
+                hook,
+                datasets=datasets,
+                where=current_where,
+                policy_context=context,
+                **_datasource_kwargs(hook, datasource),
             )
             if not self._allowed(name, raw):
                 return MetricReadDecision(allowed=False, reason=_explain(context, getattr(raw, "reason", None)))
@@ -222,7 +283,9 @@ class PolicyRuntime:
             applied.extend(self._policy_names(name, raw))
         return MetricReadDecision(allowed=True, where=current_where, applied_policies=applied)
 
-    def validate_context(self, policy_context: Optional[Dict[str, Any]]) -> PolicyValidationResult:
+    def validate_context(
+        self, policy_context: Optional[Dict[str, Any]], *, datasource: Optional[str] = None
+    ) -> PolicyValidationResult:
         context = self._normalize_context(policy_context)
         if not self._runtimes and any(
             key in context for key in ("row_filter", "column_masking", "column_mask", "sql_policy", "masking_profile")
@@ -241,34 +304,72 @@ class PolicyRuntime:
             hook = getattr(runtime, "validate_context", None)
             if not callable(hook):
                 continue
-            raw = self._invoke(plugin_name, "validate_context", hook, context)
+            raw = self._invoke(plugin_name, "validate_context", hook, context, **_datasource_kwargs(hook, datasource))
             decision = self._validation_decision(plugin_name, raw)
             if not decision.allowed:
                 return replace(decision, reason=_explain(context, decision.reason))
+        row_filter = context.get("row_filter")
+        if (
+            context.get("access_mode") == "denied"
+            or isinstance(row_filter, dict)
+            and row_filter.get("access_mode") == "denied"
+        ):
+            return PolicyValidationResult(
+                allowed=False, reason=_explain(context, "Policy context denies all data reads")
+            )
         return PolicyValidationResult(allowed=True)
 
-    def requires_bound_read(self, policy_context: Optional[Dict[str, Any]]) -> bool:
+    def _requires_binding(self, name: str, runtime: Any, context: dict, datasource: Optional[str]) -> bool:
+        requirement = getattr(runtime, "requires_bound_read", None)
+        if callable(requirement):
+            required = self._invoke(
+                name, "requires_bound_read", requirement, context, **_datasource_kwargs(requirement, datasource)
+            )
+            if not isinstance(required, bool):
+                raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Invalid bound read requirement")
+            return required
+        if callable(getattr(runtime, "bind_read", None)):
+            return True
+        if hasattr(runtime, "policies"):
+            return bool(runtime.policies)
+        return callable(getattr(runtime, "before_metric_read", None))
+
+    def requires_bound_read(
+        self,
+        policy_context: Optional[Dict[str, Any]],
+        *,
+        datasource: Optional[str] = None,
+        bound_providers_only: bool = False,
+    ) -> bool:
+        """Validate every plugin, then ask the providers relevant to this execution path."""
         context = self._normalize_context(policy_context)
-        validation = self.validate_context(context)
+        validation = self.validate_context(context, datasource=datasource)
         if not validation.allowed:
             raise DatusException(ErrorCode.POLICY_DENIED, message=validation.reason or "Policy denied")
+        return any(
+            self._requires_binding(name, runtime, context, datasource)
+            for name, runtime in self._runtimes
+            if not bound_providers_only or callable(getattr(runtime, "bind_read", None))
+        )
+
+    def protects_raw_reads(self, policy_context: Optional[Dict[str, Any]], *, datasource: Optional[str]) -> bool:
+        """Raw write and quality paths cannot enforce a read policy or infer an unknown target."""
+        if self.requires_bound_read(policy_context, datasource=datasource):
+            return True
+        if not datasource:
+            return bool(self._runtimes)
+        read_hooks = ("before_sql_read", "after_read_result", "after_read_batch")
         for _, runtime in self._runtimes:
-            requirement = getattr(runtime, "requires_bound_read", None)
-            if callable(requirement):
-                if requirement(context):
-                    return True
-            elif hasattr(runtime, "policies"):
-                if runtime.policies:
-                    return True
-            elif callable(getattr(runtime, "before_metric_read", None)):
+            if callable(getattr(runtime, "requires_bound_read", None)):
+                continue  # This provider already answered for the selected datasource.
+            if not policy_context and getattr(runtime, "policies", None) == []:
+                continue  # An empty legacy rule list has no work without a request policy context.
+            if any(callable(getattr(runtime, hook, None)) for hook in read_hooks):
                 return True
         return False
 
-    def bind_read(self, *, connector: Any, datasource: str, policy_context: Optional[Dict[str, Any]]):
+    def bind_read(self, *, connector: Any, datasource: Optional[str], policy_context: Optional[Dict[str, Any]]):
         context = self._normalize_context(policy_context)
-        validation = self.validate_context(context)
-        if not validation.allowed:
-            raise DatusException(ErrorCode.POLICY_DENIED, message=validation.reason or "Policy denied")
         providers = [
             (name, runtime) for name, runtime in self._runtimes if callable(getattr(runtime, "bind_read", None))
         ]
@@ -276,21 +377,22 @@ class PolicyRuntime:
             raise DatusException(
                 ErrorCode.COMMON_CONFIG_ERROR, message="Only one source-level SQL policy provider can be bound"
             )
-        if not providers:
-            if self.requires_bound_read(context):
-                raise DatusException(
-                    ErrorCode.POLICY_DENIED,
-                    message="Installed metric policy provider does not support native Dosi protection",
-                )
-            return None
-        from datus.tools.sql_read_context import SqlReadContext
-
-        name, runtime = providers[0]
-        # Empty policies need no connection or metadata. The provider owns this
-        # decision, including a trusted effective snapshot supplied per request.
-        required = getattr(runtime, "requires_bound_read", lambda context: True)(context)
+        # With a native provider, its requirement alone determines whether to bind.
+        # Without one, fail closed if a legacy metric policy needed native protection.
+        required = self.requires_bound_read(context, datasource=datasource, bound_providers_only=bool(providers))
+        if providers and not datasource:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Cannot confirm the datasource for SQL policy")
         if not required:
             return None
+        if not providers:
+            raise DatusException(
+                ErrorCode.POLICY_DENIED,
+                message="Installed metric policy provider does not support native Dosi protection",
+            )
+        name, runtime = providers[0]
+
+        from datus.tools.sql_read_context import SqlReadContext
+
         if connector is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="A live connector is required to bind SQL policies")
         read_context = SqlReadContext(connector, datasource, capture_metadata=False)
@@ -305,13 +407,13 @@ class PolicyRuntime:
         self,
         sql: str,
         *,
-        datasource: str,
+        datasource: Optional[str],
         dialect: str,
         policy_context: Optional[Dict[str, Any]],
         connector: Any = None,
     ) -> SqlReadDecision:
         context = self._normalize_context(policy_context)
-        validation = self.validate_context(context)
+        validation = self.validate_context(context, datasource=datasource)
         if not validation.allowed:
             return SqlReadDecision(allowed=False, reason=validation.reason)
         current_sql = sql
@@ -410,7 +512,7 @@ class PolicyRuntime:
         result: Any,
         *,
         sql: str,
-        datasource: str,
+        datasource: Optional[str],
         dialect: str,
         policy_context: Optional[Dict[str, Any]],
         batch_schema: Any = None,
@@ -422,6 +524,7 @@ class PolicyRuntime:
         """
         context = self._normalize_context(policy_context)
         current_result = result
+        column_names = None
         applied: list[str] = []
         for plugin_name, runtime in self._runtimes:
             hook = getattr(runtime, "after_read_result", None)
@@ -436,8 +539,6 @@ class PolicyRuntime:
             list_result = hook_name == "after_read_batch" and isinstance(current_result, list)
             hook_result = current_result
             if list_result:
-                import pyarrow as pa
-
                 try:
                     columns = set(current_result[0]) if current_result else set()
                     if any(not isinstance(row, dict) or set(row) != columns for row in current_result):
@@ -473,18 +574,28 @@ class PolicyRuntime:
             decision = self._result_decision(plugin_name, raw, hook_result)
             if not decision.allowed:
                 return replace(decision, reason=_explain(context, decision.reason))
-            if list_result:
-                if not isinstance(decision.result, pa.Table):
-                    raise DatusException(
-                        ErrorCode.TOOL_INVALID_INPUT,
-                        message=f"Policy runtime {plugin_name!r} after_read_batch must return an Arrow table",
-                    )
+            if list_result and not isinstance(decision.result, pa.Table):
+                raise DatusException(
+                    ErrorCode.TOOL_INVALID_INPUT,
+                    message=f"Policy runtime {plugin_name!r} after_read_batch must return an Arrow table",
+                )
+            if isinstance(decision.result, pa.Table):
                 batch_schema = decision.result.schema
-                restored = current_result if decision.result is hook_result else decision.result.to_pylist()
-                decision = replace(decision, result=restored)
-            current_result = decision.result
+                if decision.result is not hook_result:
+                    column_names = batch_schema.names
+            elif decision.result is not hook_result:
+                column_names = None
+                if isinstance(decision.result, list) and not decision.result:
+                    # A replacement empty list cannot tell a later batch hook which columns survived.
+                    batch_schema = None
+            if list_result:
+                current_result = current_result if decision.result is hook_result else decision.result.to_pylist()
+            else:
+                current_result = decision.result
             applied.extend(decision.applied_policies)
-        return ReadResultDecision(allowed=True, result=current_result, applied_policies=applied)
+        return ReadResultDecision(
+            allowed=True, result=current_result, applied_policies=applied, column_names=column_names
+        )
 
     @staticmethod
     def _normalize_context(policy_context: Optional[Dict[str, Any]]) -> Dict[str, Any]:

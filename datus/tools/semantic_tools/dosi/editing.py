@@ -19,7 +19,7 @@ import yaml
 from sqlglot import exp
 
 from datus.tools.semantic_tools.dosi.authoring import dosi_validation_text_payload
-from datus.utils.ossie_format import EXTENSIONS, upgrade_document
+from datus.utils.ossie_format import EXTENSIONS, dialect_entries, upgrade_document
 
 _OPERATORS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Mod: "%"}
 _MAX_EXPANDED_SQL = 1_000_000
@@ -94,7 +94,7 @@ def _ratio_sql(sql: str, dialect: str) -> str:
 
 def _member_expression(expression: dict, language: str, name: str) -> tuple[str, str]:
     """Select the matching vendor variant, then the portable fallback."""
-    variants = expression.get("dialects", [])
+    variants = dialect_entries(expression)
     portable = "OSSIE_SQL_2026"
     order = [language]
     if language != portable:
@@ -226,7 +226,7 @@ def prepare_metric_definitions(
 
             metric = by_name[name]
             expression = metric.get("expression", {})
-            variants = [(entry["dialect"], entry, "expression") for entry in expression.get("dialects", [])]
+            variants = [(entry["dialect"], entry, "expression") for entry in dialect_entries(expression)]
             if "sql" in expression:
                 variants.append(("OSSIE_SQL_2026", expression, "sql"))
             if not variants:

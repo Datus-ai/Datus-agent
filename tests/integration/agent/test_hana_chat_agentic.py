@@ -262,9 +262,7 @@ def _run_chat(environment, questions, case_name):
                 text = json.dumps([a.model_dump(mode="json") for a in actions], ensure_ascii=False, indent=2)
                 text = text.replace(os.environ["HANA_PASSWORD"], "<redacted>")
                 (path / f"{case_name}-actions.json").write_text(text)
-            cli.bg_sync.shutdown()
-            cli._bg_loop.call_soon_threadsafe(cli._bg_loop.stop)
-            cli._bg_loop_thread.join(timeout=5)
+            cli.close()
 
 
 def _successful_queries(response):

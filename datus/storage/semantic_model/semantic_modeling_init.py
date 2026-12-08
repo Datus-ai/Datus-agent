@@ -32,7 +32,7 @@ logger = get_logger(__name__)
 
 BIZ_NAME = "semantic_modeling_init"
 DEFAULT_SEMANTIC_MODELING_BATCH_SIZE = 5
-SEMANTIC_MODELING_RESPONSE_ACTION_TYPE = f"{SemanticModelingAgenticNode.NODE_NAME}_response"
+SEMANTIC_MODELING_RESPONSE_ACTION_TYPE = "semantic_modeling_response"
 SemanticAuthoringScope = Literal["datasets", "full"]
 
 
@@ -118,6 +118,17 @@ def _normalized_model_path(path: str) -> str:
     return str(Path(path)).replace("\\", "/").removeprefix("./")
 
 
+def semantic_modeling_result_error(result: Any) -> str:
+    if not isinstance(result, dict):
+        return "semantic_modeling completed without a structured final result"
+    if result.get("success") is True and (
+        result.get("status") == "generated"
+        or (result.get("status") == "skipped" and result.get("skip_reason") == "no_semantic_change")
+    ):
+        return ""
+    return str(result.get("error") or "semantic_modeling did not complete the batch")
+
+
 async def _run_semantic_modeling_batch(
     agent_config: "AgentConfig",
     source_queries: list[SourceQueryEvidence],
@@ -181,16 +192,7 @@ async def _run_semantic_modeling_batch(
     if terminal_error:
         event_helper.item_failed(batch_id, terminal_error)
         return False, terminal_error, None
-    if final_result is None:
-        error = "semantic_modeling completed without a structured final result"
-        event_helper.item_failed(batch_id, error)
-        return False, error, None
-    result_status = str(final_result.get("status") or "").strip().lower()
-    completed = result_status == "generated" or (
-        result_status == "skipped" and final_result.get("skip_reason") == "no_semantic_change"
-    )
-    if not final_result.get("success") or not completed:
-        error = str(final_result.get("error") or "semantic_modeling did not complete the batch")
+    if error := semantic_modeling_result_error(final_result):
         event_helper.item_failed(batch_id, error)
         return False, error, final_result
 

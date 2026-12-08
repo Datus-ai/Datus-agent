@@ -25,7 +25,7 @@ from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.json_utils import json2csv
 from datus.utils.loggings import get_logger
-from datus.utils.sql_utils import parse_table_name_parts
+from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key, parse_table_name_parts
 
 if TYPE_CHECKING:
     from datus.configuration.agent_config import AgentConfig
@@ -110,13 +110,7 @@ def _semantic_rows_text(rows: Any) -> str:
 
 
 def _qualified_name(row: Dict[str, Any]) -> str:
-    parts = [
-        str(row.get("catalog_name") or "").strip(),
-        str(row.get("database_name") or "").strip(),
-        str(row.get("schema_name") or "").strip(),
-        str(row.get("table_name") or "").strip(),
-    ]
-    return ".".join(part for part in parts if part)
+    return ".".join(part for part in metadata_table_key(row)[:-1] if part)
 
 
 def _build_where_clause(
@@ -573,16 +567,29 @@ class MetadataFtsRAG:
         self.document_store.delete_datasource_rows(self.datasource_id)
 
     def store_batch(self, schemas: List[Dict[str, Any]], values: List[Dict[str, Any]]) -> None:
-        sample_by_identifier = self._sample_rows_by_identifier(values)
-        fact_rows = [
-            self._fact_row(schema, sample_by_identifier.get(schema.get("identifier", ""), "")) for schema in schemas
-        ]
-        fact_rows = [row for row in fact_rows if row.get("identifier") and row.get("table_name")]
-        if not fact_rows:
+        sample_by_table = self._sample_rows_by_table(values)
+        schemas = [row for row in schemas if row.get("identifier") and row.get("table_name")]
+        if not schemas:
             return
+
+        # Reuse an existing key only for the same coordinate, so incremental writes
+        # can update old indexes in place without producing duplicate hits.
+        legacy_ids = list({self._legacy_fact_id(row) for row in schemas})
+        legacy_rows = self.facts_store._search_all(
+            where=and_(datasource_condition(self.datasource_id), in_("fact_id", legacy_ids)),
+            select_fields=["fact_id", *METADATA_TABLE_FIELDS],
+        ).to_pylist()
+        legacy_ids_by_table = {metadata_table_key(row): row["fact_id"] for row in legacy_rows}
+        fact_rows = [
+            self._fact_row(
+                schema,
+                sample_by_table.get(metadata_table_key(schema), ""),
+                fact_id=legacy_ids_by_table.get(metadata_table_key(schema)),
+            )
+            for schema in schemas
+        ]
         self.facts_store.upsert_batch(fact_rows)
-        docs = [self._document_row(row) for row in fact_rows]
-        self.document_store.upsert_batch(docs)
+        self.document_store.upsert_batch([self._document_row(row) for row in fact_rows])
 
     def after_init(self, build_mode: str = "overwrite") -> None:
         if build_mode == "incremental":
@@ -650,8 +657,8 @@ class MetadataFtsRAG:
         self._record_search_info(index_status=FtsIndexStatus.READY)
         return result
 
-    def sample_rows_for_search_results(self, metadata: pa.Table) -> pa.Table:
-        return self._sample_rows_for_metadata(metadata)
+    def sample_rows_for_search_results(self, metadata: pa.Table, *, require_verified_samples: bool = False) -> pa.Table:
+        return self._sample_rows_for_metadata(metadata, require_verified_samples=require_verified_samples)
 
     def search_similar(
         self,
@@ -841,7 +848,7 @@ class MetadataFtsRAG:
     def refresh_profiles(self, profiles: List[Dict[str, Any]]) -> int:
         updated_docs: List[Dict[str, Any]] = []
         for profile in profiles:
-            table_name = str(profile.get("table_name") or "").strip()
+            table_name = str(profile.get("table_name") or "")
             if not table_name:
                 continue
             rows = self.facts_store._search_all(
@@ -863,7 +870,7 @@ class MetadataFtsRAG:
         updated_docs: List[Dict[str, Any]] = []
         seen_fact_ids: set[str] = set()
         for table_ref in table_refs:
-            table_name = str(table_ref.get("table_name") or "").strip()
+            table_name = str(table_ref.get("table_name") or "")
             if not table_name:
                 continue
             rows = self.facts_store._search_all(
@@ -876,7 +883,7 @@ class MetadataFtsRAG:
                 )
             ).to_pylist()
             for fact in rows:
-                fact_id = self._fact_id(fact)
+                fact_id = fact["fact_id"]
                 if fact_id in seen_fact_ids:
                     continue
                 seen_fact_ids.add(fact_id)
@@ -905,14 +912,10 @@ class MetadataFtsRAG:
             return self.facts_store._empty_result(self.SCHEMA_SELECT_FIELDS)
 
         hits = metadata.to_pylist()
-        fact_ids = self._unique_nonempty(hit.get("entity_key") for hit in hits)
-        identifiers = self._unique_nonempty(hit.get("identifier") for hit in hits)
-        fact_by_id, fact_by_identifier = self._fact_lookup_maps(fact_ids=fact_ids, identifiers=identifiers)
+        facts = self._facts_for_metadata(hits, self.SCHEMA_SELECT_FIELDS)
         rows: List[Dict[str, Any]] = []
         for hit in hits:
-            fact = fact_by_id.get(str(hit.get("entity_key") or "").strip())
-            if fact is None:
-                fact = fact_by_identifier.get(str(hit.get("identifier") or "").strip())
+            fact = facts.get(metadata_table_key(hit))
             if fact is None:
                 continue
             schema_row = {field: fact.get(field, "") for field in self.SCHEMA_SELECT_FIELDS}
@@ -924,97 +927,65 @@ class MetadataFtsRAG:
             return self.facts_store._empty_result(self.SCHEMA_SELECT_FIELDS)
         return pa.Table.from_pylist(rows)
 
-    def _fact_lookup_maps(
-        self, *, fact_ids: Sequence[str], identifiers: Sequence[str]
-    ) -> tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-        lookup_conditions = []
-        if fact_ids:
-            lookup_conditions.append(in_("fact_id", list(fact_ids)))
-        if identifiers:
-            lookup_conditions.append(in_("identifier", list(identifiers)))
-        if not lookup_conditions:
-            return {}, {}
-        lookup_where = lookup_conditions[0] if len(lookup_conditions) == 1 else or_(*lookup_conditions)
-        rows = self.facts_store._search_all(
-            where=and_(datasource_condition(self.datasource_id), lookup_where),
-            select_fields=["fact_id", *self.SCHEMA_SELECT_FIELDS],
-        ).to_pylist()
-        fact_by_id = {str(row.get("fact_id") or ""): row for row in rows if row.get("fact_id")}
-        fact_by_identifier = {str(row.get("identifier") or ""): row for row in rows if row.get("identifier")}
-        return fact_by_id, fact_by_identifier
-
-    def _sample_rows_for_metadata(self, metadata: pa.Table) -> pa.Table:
-        if metadata.num_rows == 0:
-            return self.facts_store._empty_result(self.VALUE_SELECT_FIELDS)
-        identifiers = self._unique_nonempty(row.get("identifier") for row in metadata.to_pylist())
+    def _facts_for_metadata(
+        self, metadata: List[Dict[str, Any]], fields: List[str]
+    ) -> Dict[tuple[str, ...], Dict[str, Any]]:
+        identifiers = {str(row["identifier"]) for row in metadata if row.get("identifier")}
         if not identifiers:
-            return self.facts_store._empty_result(self.VALUE_SELECT_FIELDS)
-        rows_by_identifier = {
-            str(row.get("identifier") or ""): row
+            return {}
+        return {
+            metadata_table_key(row): row
             for row in self.facts_store._search_all(
                 where=and_(datasource_condition(self.datasource_id), in_("identifier", list(identifiers))),
-                select_fields=self.VALUE_SELECT_FIELDS,
+                select_fields=["fact_id", *fields],
             ).to_pylist()
-            if row.get("identifier")
         }
-        rows = [
-            rows_by_identifier[identifier]
-            for identifier in identifiers
-            if rows_by_identifier.get(identifier, {}).get("sample_rows")
-        ]
+
+    def _sample_rows_for_metadata(self, metadata: pa.Table, *, require_verified_samples: bool = False) -> pa.Table:
+        metadata_rows = metadata.to_pylist()
+        facts = self._facts_for_metadata(metadata_rows, self.VALUE_SELECT_FIELDS)
+        rows = []
+        for key in dict.fromkeys(metadata_table_key(row) for row in metadata_rows):
+            fact = facts.get(key)
+            if not fact or not fact.get("sample_rows"):
+                continue
+            # Old indexes could attach a different table's sample while writing
+            # the fact. Keep the metadata usable without trusting that sample.
+            if require_verified_samples and fact["fact_id"] != self._fact_id(fact):
+                continue
+            rows.append({field: fact[field] for field in self.VALUE_SELECT_FIELDS})
         return pa.Table.from_pylist(rows) if rows else self.facts_store._empty_result(self.VALUE_SELECT_FIELDS)
 
-    @staticmethod
-    def _unique_nonempty(values: Sequence[Any]) -> List[str]:
-        result: List[str] = []
-        seen: set[str] = set()
-        for value in values:
-            text = str(value or "").strip()
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            result.append(text)
-        return result
-
-    def _sample_rows_by_identifier(self, values: List[Dict[str, Any]]) -> Dict[str, str]:
-        result: Dict[str, str] = {}
+    def _sample_rows_by_table(self, values: List[Dict[str, Any]]) -> Dict[tuple[str, ...], str]:
+        result: Dict[tuple[str, ...], str] = {}
         for item in values:
-            identifier = str(item.get("identifier") or "").strip()
-            if not identifier:
+            if not item.get("table_name"):
                 continue
             sample_rows = item.get("sample_rows")
             if isinstance(sample_rows, list):
                 sample_rows = json2csv(sample_rows)
             text = _normalize_row_text(sample_rows)
             if text:
-                result[identifier] = text
+                result[metadata_table_key(item)] = text
         return result
 
     def _fact_id(self, row: Dict[str, Any]) -> str:
-        return "|".join(
-            [
-                self.datasource_id,
-                str(row.get("identifier") or ""),
-                str(row.get("table_type") or ""),
-            ]
-        )
+        return json.dumps((self.datasource_id, *metadata_table_key(row)), ensure_ascii=False)
 
-    def _doc_id(self, row: Dict[str, Any]) -> str:
-        return "metadata:table:" + self._fact_id(row)
+    def _legacy_fact_id(self, row: Dict[str, Any]) -> str:
+        return "|".join((self.datasource_id, str(row.get("identifier") or "").strip(), metadata_table_key(row)[-1]))
 
-    def _fact_row(self, schema: Dict[str, Any], sample_rows: str = "") -> Dict[str, Any]:
+    def _fact_row(
+        self, schema: Dict[str, Any], sample_rows: str = "", *, fact_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         row = {
-            "identifier": str(schema.get("identifier") or "").strip(),
-            "catalog_name": str(schema.get("catalog_name") or "").strip(),
-            "database_name": str(schema.get("database_name") or "").strip(),
-            "schema_name": str(schema.get("schema_name") or "").strip(),
-            "table_name": str(schema.get("table_name") or "").strip(),
-            "table_type": str(schema.get("table_type") or "table").strip() or "table",
+            "identifier": str(schema.get("identifier") or ""),
+            **dict(zip(METADATA_TABLE_FIELDS, metadata_table_key(schema))),
             "definition": str(schema.get("definition") or ""),
             "sample_rows": sample_rows,
         }
         row[DATASOURCE_ID_COLUMN] = self.datasource_id
-        row["fact_id"] = self._fact_id(row)
+        row["fact_id"] = fact_id or self._fact_id(row)
         row["content_hash"] = _stable_hash(row)
         row["updated_at"] = _utc_now()
         return row
@@ -1056,11 +1027,11 @@ class MetadataFtsRAG:
             payload["description"] = profile.get("description", "")
         search_text = _normalize_row_text(" ".join(search_parts))
         row = {
-            "doc_id": self._doc_id(fact),
+            "doc_id": "metadata:table:" + fact["fact_id"],
             DATASOURCE_ID_COLUMN: self.datasource_id,
             "component_type": "metadata",
             "entity_type": "table",
-            "entity_key": self._fact_id(fact),
+            "entity_key": fact["fact_id"],
             "identifier": fact.get("identifier", ""),
             "catalog_name": fact.get("catalog_name", ""),
             "database_name": fact.get("database_name", ""),

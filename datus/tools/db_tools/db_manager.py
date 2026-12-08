@@ -343,8 +343,9 @@ class DBManager:
 
         Without ``context``, ``database`` empty selects the datasource default.
         A resolved ``context`` is authoritative. An empty database is allowed for
-        server profiles without a default target, but cannot restore a configured
-        database or select a file database.
+        server profiles without a default target and adapters declaring no SQL
+        database namespace. Other contexts cannot restore a configured database
+        or select a file database.
         For a glob (``path_pattern``)
         datasource each matched file is a database; for server DBs ``database`` overrides the
         configured one (cloned into the connection URI).
@@ -385,6 +386,11 @@ class DBManager:
         # name. Both are real database names — never the datasource name.
         return (connector.database_name or resolved), connector
 
+    def datasource_dialect(self, datasource: str) -> str:
+        """Look up the configured dialect without opening a connection."""
+        config = self._db_configs.get(datasource)
+        return _normalize_dialect_name(config.type) if config is not None else ""
+
     def missing_connector_type(self, datasource: str) -> Optional[str]:
         """Return ``datasource``'s (normalized) db type when its connector is
         not registered yet, else ``None``.
@@ -395,10 +401,7 @@ class DBManager:
         to phrase the announcement accurately (about to install / installing /
         already failed).
         """
-        cfg = self._db_configs.get(datasource)
-        if cfg is None:
-            return None
-        db_type = _normalize_dialect_name(cfg.type)
+        db_type = self.datasource_dialect(datasource)
         if not db_type or connector_registry.is_registered(db_type):
             return None
         return db_type
@@ -493,7 +496,18 @@ class DBManager:
                     requires_selection = not isinstance(effective_config, dict) or bool(
                         effective_config.get("database") or effective_config.get("uri")
                     )
-                if requires_selection:
+                # Schema-only adapters use service/PDB values as connection
+                # targets, not SQL database defaults. File targets still require
+                # an explicit binding, even when metadata declares no database.
+                db_type = _normalize_dialect_name(getattr(configured, "type", None))
+                schema_only = (
+                    configured is not None
+                    and not configured.path_pattern
+                    and db_type not in (DBType.SQLITE, DBType.DUCKDB)
+                    and connector_registry.has_capabilities(db_type)
+                    and not connector_registry.support_database(db_type)
+                )
+                if requires_selection and not schema_only:
                     raise ValueError(
                         "Select a database explicitly; a resolved empty database cannot use a connection default"
                     )
@@ -505,7 +519,10 @@ class DBManager:
         if context is not None:
             if context.datasource != datasource or (context.database and context.database != db_name):
                 raise ValueError("Connection context does not match its datasource/database")
-            db_config = dataclasses.replace(db_config, catalog=context.catalog, schema=context.schema)
+            extra = db_config.extra
+            if db_config.is_databricks_warehouse:
+                extra = {k: v for k, v in (extra or {}).items() if k not in {"catalog", "schema", "schema_name"}}
+            db_config = dataclasses.replace(db_config, catalog=context.catalog, schema=context.schema, extra=extra)
             cache_key = (db_name, context.catalog, context.schema)
         key = (datasource, cache_key)
         with self._condition:

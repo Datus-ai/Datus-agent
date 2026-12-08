@@ -128,7 +128,16 @@ def _build_tool_result_content(action: ActionHistory) -> List[IMessageContent]:
     if error_message:
         payload_data["error"] = error_message
 
-    return [IMessageContent(type="call-tool-result", payload=payload_data)]
+    contents = [IMessageContent(type="call-tool-result", payload=payload_data)]
+    result = result_payload.get("result")
+    if function_name == "task" and error_message and isinstance(result, dict) and result.get("task_description"):
+        # Keep the notice at the point of failure. The parent card gets the
+        # same result by callToolId, and history can replay both from the result.
+        notice = {"content": error_message}
+        if error_code := result.get("error_code"):
+            notice["errorCode"] = error_code
+        contents.append(IMessageContent(type="error", payload=notice))
+    return contents
 
 
 def _normalize_tool_result_payload(
@@ -388,6 +397,10 @@ def _build_response_content(action: ActionHistory) -> List[IMessageContent]:
         contents.append(_sql_response_content(sql, resolved=bool(action_output.get("sql_file_path"))))
 
     response = action_output.get("response") or action_output.get("content") or action_output.get("raw_output") or ""
+    if action.action_type == "semantic_modeling_response" and (
+        data.get("_defer_model_output") or "success" in action_output
+    ):
+        return [IMessageContent(type="markdown", payload={"content": response})] if response else []
     structured = _build_structured_response_content(response, _response_protocol(action), include_sql=not contents)
     if structured is not None:
         # Prefer the host's resolved SQL (which may have been loaded from a
@@ -511,18 +524,20 @@ _ARTIFACT_PREVIEW_LIMIT = 200
 def _build_artifact_content(action: ActionHistory) -> Optional[List[IMessageContent]]:
     """Build an artifact-card content block from a finished gen_visual_* run.
 
-    Returns ``None`` when the action does not actually carry an artifact
-    payload (missing slug or kind) so the caller can fall back to the
-    regular ``_response`` markdown rendering.
+    A completed text turn can carry a bound slug without a successful
+    ``validate_render``. Require the validated entry path for that artifact;
+    otherwise the caller can fall back to the regular ``_response`` rendering.
 
     The payload mirrors :class:`IArtifactPayload`. ``mode`` reuses the
     backend artifact-tools vocabulary (``'new'`` / ``'edit'``) so there
     is no translation layer between the NodeResult and the wire payload.
     """
     output = action.output if isinstance(action.output, dict) else {}
-    slug = output.get("report_slug") or output.get("dashboard_slug")
     kind = output.get("artifact_kind")
-    if not slug or kind not in ("report", "dashboard"):
+    if kind not in ("report", "dashboard"):
+        return None
+    slug = output.get(f"{kind}_slug")
+    if not slug or output.get("app_jsx_path") != f"{kind}s/{slug}/render/app.jsx":
         return None
 
     response_text = output.get("response") or ""
@@ -576,6 +591,8 @@ def _build_interaction_result_content(action: ActionHistory) -> Optional[List[IM
     if not content:
         return None
     payload_data = {"content": content}
+    if timed_out_id := output.get("timed_out_interaction_id"):
+        payload_data["timedOutInteractionKey"] = timed_out_id
     return [IMessageContent(type="markdown", payload=payload_data)]
 
 
@@ -803,6 +820,12 @@ def action_to_sse_event(
     try:
         role = action.role
         status = action.status
+        source = action.input if isinstance(action.input, dict) else {}
+        if source.get("_defer_model_output") is True and (
+            action.action_type in ("thinking_delta", "message", "response", "final_response")
+            and role == ActionRole.ASSISTANT
+        ):
+            return None
 
         sse_role = "assistant"
         sse_type = SSEDataType.CREATE_MESSAGE
@@ -900,10 +923,8 @@ def action_to_sse_event(
             if isinstance(action.output, dict) and action.output.get("artifact_kind") in ("report", "dashboard"):
                 contents = _build_artifact_content(action)
 
-            # Either this is a plain wrapper response (no artifact) or the
-            # artifact payload was malformed (e.g. missing slug). Don't
-            # drop the event silently — fall back to the standard
-            # ``_response`` handling so the assistant's parsed output can
+            # Fall back to the standard ``_response`` handling when there is
+            # no validated artifact, so the assistant's parsed output can
             # still be surfaced to history tooling when requested.
             if contents is None:
                 if not include_final_response:
@@ -916,11 +937,24 @@ def action_to_sse_event(
             if not contents:
                 return None
         elif status == ActionStatus.FAILED:
+            if action.depth > 0 and source.get("_error_reported_by_task_result"):
+                return None
             contents = _build_error_content(action)
         else:
             contents = _build_thinking_content(action)
             if contents is None:
                 return None  # Skip empty content
+
+        if action.action_type == "semantic_modeling_response" and isinstance(action.output, dict):
+            for part in contents:
+                if part.type in ("markdown", "error"):
+                    part.payload.update(
+                        {
+                            key: action.output[key]
+                            for key in ("status", "semantic_models", "ontology_file", "mapping_files", "recovery")
+                            if action.output.get(key)
+                        }
+                    )
 
         sse_data = SSEMessageData(
             type=sse_type,

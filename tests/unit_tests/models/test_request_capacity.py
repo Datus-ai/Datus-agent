@@ -5,7 +5,9 @@ import json
 from itertools import product
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import anthropic
 import litellm
+import openai
 import pytest
 from agents import ModelSettings
 from agents.models.interface import ModelTracing
@@ -18,8 +20,10 @@ from datus.models.request_capacity import (
     DEFAULT_MAX_TOKENS,
     ContextCapacityError,
     RequestCapacity,
+    effective_request,
     guard_request,
 )
+from datus.observability.model_call import ModelCall
 from datus.tools.registry.contracts import tool_contract
 
 pytestmark = pytest.mark.component
@@ -414,13 +418,49 @@ def test_opaque_media_is_not_counted_as_a_short_identifier(block):
     assert RequestCapacity("gpt-4o", 8192, 1024).check({"input": [{"role": "user", "content": [block]}]}) >= 4096
 
 
-def test_extra_body_effective_output_is_counted():
+@pytest.mark.parametrize("sdk", [openai, anthropic], ids=["openai", "anthropic"])
+def test_effective_request_merges_sdk_overrides(sdk):
+    payload = {
+        "prompt": sdk.Omit(),
+        "text": sdk.NotGiven(),
+        "max_tokens": 100,
+        "temperature": 1,
+        "extra_args": {"max_tokens": 200, "temperature": sdk.NotGiven(), "tools": ["search"], "prompt": "first"},
+        "extra_body": {"max_tokens": sdk.NotGiven(), "tools": sdk.Omit(), "prompt": None, "input": "hello"},
+    }
+    assert effective_request(payload) == {"max_tokens": 200, "temperature": 1, "prompt": None, "input": "hello"}
+
+
+def test_guard_ignores_omitted_responses_fields():
+    capacity = RequestCapacity("private-deployment", 8192, 1024)
+    payload = {"input": "hello"}
+    omitted = dict.fromkeys(("max_output_tokens", "prompt", "text", "tool_choice"), openai.Omit())
+    with ModelCall(model=capacity.model, model_impl="openai_responses", protocol="responses") as call:
+        assert guard_request(capacity, {**payload, **omitted}) == capacity.count(payload)
+    assert call.fields["capacity_max_output_tokens"] == 1024
+
+
+@pytest.mark.parametrize(
+    "base,extra_body,reason",
+    [
+        (100, {"max_tokens": 8192}, "CONTEXT_LIMIT_EXCEEDED"),
+        (8192, {"max_tokens": openai.NotGiven()}, "CONTEXT_LIMIT_EXCEEDED"),
+        (8192, {"max_tokens": anthropic.Omit()}, None),
+        (8192, {"max_completion_tokens": None}, "CONTEXT_LIMIT_EXCEEDED"),
+        (8192, {"max_completion_tokens": 0}, "CONTEXT_SPEC_MISSING"),
+        (8192, {"max_completion_tokens": False}, "CONTEXT_SPEC_MISSING"),
+    ],
+    ids=["override", "preserve", "remove", "null-alias", "zero", "false"],
+)
+def test_extra_body_effective_output_is_counted(base, extra_body, reason):
     capacity = RequestCapacity("gpt-4o", 8192, 100)
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        guard_request(
-            capacity,
-            {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 100, "extra_body": {"max_tokens": 8192}},
-        )
+    content = {"messages": [{"role": "user", "content": "hello"}]}
+    payload = {**content, "max_tokens": base, "extra_body": extra_body}
+    if reason is None:
+        assert guard_request(capacity, payload) == capacity.count(content)
+    else:
+        with pytest.raises(ContextCapacityError, match=reason):
+            guard_request(capacity, payload)
 
 
 @pytest.mark.parametrize("field,value", [("context_length", 0), ("max_tokens", -1), ("context_length", True)])
@@ -634,6 +674,20 @@ def test_subscription_budget_reserves_service_ceiling_without_wire_parameter():
     capacity = RequestCapacity("gpt-4o", 262144, 16384, supports_output_limit=False, output_ceiling=32768)
     assert capacity.output_limit(4000) == 32768
     assert capacity.input_limit(4000) == 216268
+
+
+def test_codex_responses_builder_reserves_subscription_ceiling(monkeypatch):
+    from datus.models.codex_model import CodexModel
+
+    name = "gpt-5.3-codex"
+    monkeypatch.setitem(litellm.model_cost, name, {"max_output_tokens": 32768})
+    with patch("datus.models.codex_model.OAuthManager"):
+        model = CodexModel(ModelConfig(type="codex", api_key="test", model=name, max_tokens=1024))
+    transport = model._get_responses_model()
+    with ModelCall(model=name, model_impl="codex", protocol="responses") as call:
+        params = transport._build_response_create_kwargs("system", "hello", ModelSettings(), [], None, [])
+    assert isinstance(params["max_output_tokens"], openai.Omit)
+    assert call.fields["capacity_max_output_tokens"] == 32768
 
 
 @pytest.mark.parametrize("structured", [False, True])
@@ -1043,3 +1097,18 @@ def test_file_estimation_preserves_tool_schemas_and_business_data():
     business = {"type": "input_file", "file_data": "A" * 10000}
     payload = {"messages": [{"role": "tool", "content": business}], "tools": [{"parameters": business}]}
     assert capacity.count(payload) > 20000
+
+
+def test_live_capacity_fixture_fits_serialized_chat_budget():
+    from tests.integration.models.test_deepseek_capacity_live import near_limit_messages
+
+    capacity = RequestCapacity("deepseek/deepseek-v4-flash", 32768, 8192, tokenizer_ref="tiktoken:cl100k_base")
+    records = [f'Catalog record "{number}": tenant archive ledger event.' for number in range(4000)]
+    messages, tokens = near_limit_messages(
+        capacity, records, "Maintain project notes.", "Return the marker.", "A73", 8192
+    )
+    assert messages[-1]["content"].endswith("Approved project marker: A73.\nReturn the marker.")
+    assert 0.9 * capacity.input_limit(8192) <= tokens <= 0.95 * capacity.input_limit(8192)
+    assert capacity.check({"messages": messages, "temperature": 0, "max_tokens": 8192}, 8192) < capacity.input_limit(
+        8192
+    )

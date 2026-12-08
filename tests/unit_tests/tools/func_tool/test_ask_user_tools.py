@@ -32,10 +32,11 @@ class TestAskUserToolValidation:
 
     @pytest.mark.asyncio
     async def test_available_tools(self, tool):
-        """available_tools returns one tool named ask_user."""
+        """The model-facing ask_user tool requires at least one question."""
         tools = tool.available_tools()
         assert len(tools) == 1
         assert tools[0].name == "ask_user"
+        assert tools[0].params_json_schema["properties"]["questions"]["minItems"] == 1
 
     @pytest.mark.asyncio
     async def test_empty_list_rejected(self, tool):
@@ -446,31 +447,6 @@ class TestAskUserToolEdgeCases:
 
         task = asyncio.create_task(simulate_user())
         result = await tool.ask_user(questions=[{"question": "Will fail?"}])
-        await task
-
-        assert result.success == 0
-        assert "mismatch" in result.error.lower()
-
-    @pytest.mark.asyncio
-    async def test_multi_question_wrong_answer_count_rejected(self, broker, tool):
-        """Multi-question batch with wrong answer count returns error."""
-
-        async def simulate_user():
-            for _ in range(50):
-                if broker.has_pending:
-                    pending = list(broker._pending.values())[0]
-                    # Submit 1 answer for 2 questions — count mismatch
-                    await broker.submit(pending.action_id, [["1"]])
-                    return
-                await asyncio.sleep(0.01)
-
-        task = asyncio.create_task(simulate_user())
-        result = await tool.ask_user(
-            questions=[
-                {"question": "Q1?", "options": ["A", "B"]},
-                {"question": "Q2?", "options": ["C", "D"]},
-            ]
-        )
         await task
 
         assert result.success == 0

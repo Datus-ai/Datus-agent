@@ -453,21 +453,6 @@ class TestGenerate:
         call_kwargs = mock_lit.call_args[1]
         assert "top_p" not in call_kwargs
 
-    def test_top_p_explicit_none_blocks_non_reasoning_default(self):
-        """When neither kwargs (non-None) nor model_config provide a
-        value, the non-reasoning code path defaults to ``top_p=1.0``.
-        An explicit ``None`` in kwargs must short-circuit BEFORE that
-        default kicks in — this is the exact path that broke for
-        Claude finalize."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        # _uses_completion_tokens_parameter is unset → non-reasoning path,
-        # which is where the default ``top_p=1.0`` lives.
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", top_p=None)
-        call_kwargs = mock_lit.call_args[1]
-        assert "top_p" not in call_kwargs
-
     # ------------------------------------------------------------------
     # Provider-gated top_p suppression — Anthropic rejects requests with
     # BOTH ``temperature`` and ``top_p`` set, so the suppression has to
@@ -2319,11 +2304,11 @@ class TestBuildRunConfigInputFilter:
 
     @pytest.mark.asyncio
     async def test_filter_appends_queued_items_and_persists_to_session(self):
-        """When the queue has pending text, the filter appends each as a
-        structured Responses user message AND calls ``session.add_items``
-        once per item so future runs see them. With a broker plumbed in,
-        each drained item also flows out as a USER ``user_insert``
-        ActionHistory so the TUI and API SSE see the injection live."""
+        """Persist queued user messages in one ordered batch.
+
+        Each drained item also emits a USER ``user_insert`` ActionHistory so
+        the TUI and API SSE see the injection live.
+        """
         from datus.cli.execution_state import InteractionBroker, PendingInputQueue
         from datus.schemas.action_history import ActionRole
 
@@ -2349,8 +2334,7 @@ class TestBuildRunConfigInputFilter:
             assert injected["content"][0]["type"] == "input_text"
             assert injected["content"][0]["text"] == expected
 
-        # Session persistence: once per drained item.
-        assert session.add_items.await_count == 2
+        session.add_items.assert_awaited_once_with(result.input[1:])
         # Queue drained.
         assert len(queue) == 0
         # Instructions passed through untouched.

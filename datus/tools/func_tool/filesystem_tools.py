@@ -13,6 +13,7 @@ from wcmatch import glob as wc_glob
 from datus.storage.semantic_model.artifact_file import path_mutation_lock
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
+from datus.tools.func_tool._visual_artifact_helpers import artifact_write_lock, is_intent_file
 from datus.tools.func_tool.fs_path_policy import (
     PathAllowlist,
     PathZone,
@@ -65,6 +66,12 @@ class FilesystemConfig:
     ):
         self.root_path = root_path or os.getcwd()
         self.max_file_size = max_file_size
+
+
+def _file_mutation_lock(path: Path):
+    if is_intent_file(path):
+        return artifact_write_lock(path)
+    return path_mutation_lock(path)
 
 
 @mcp_tool_class(
@@ -143,15 +150,18 @@ class FilesystemFuncTool(BaseTool):
         current_node: Optional[str] = None,
         datus_home: Optional[str] = None,
         strict: bool = False,
+        read_only: bool = False,
         session_data_dir: Optional[str] = None,
         path_allowlist: Optional[PathAllowlist] = None,
         path_allowlist_provider: Optional[Callable[[], Optional[PathAllowlist]]] = None,
+        report_search_paths: bool = True,
         mutation_callback: Optional[Callable[..., None]] = None,
         mutation_guard: Optional[Callable[[Path], None]] = None,
         **kwargs,
     ):
         """
         Args:
+            read_only: Expose only file readers and reject direct mutation calls.
             strict: When ``True``, ``EXTERNAL`` paths (anything outside the
                 project root and its whitelist) are rejected at the tool layer
                 with the same "not found" semantics as ``HIDDEN``. This is the
@@ -173,8 +183,10 @@ class FilesystemFuncTool(BaseTool):
                 ``strict`` off.
             path_allowlist_provider: Optional live allowlist for skills loaded after
                 this tool was created. The node's permission hooks use the same roots.
+            report_search_paths: Include resolved search paths and archive hints in tool feedback.
         """
         super().__init__(**kwargs)
+        self.read_only = read_only
         self.root_path = root_path or os.getcwd()
         self.config = FilesystemConfig(root_path=self.root_path)
         self._current_node = current_node
@@ -184,6 +196,7 @@ class FilesystemFuncTool(BaseTool):
         self._session_data_dir = Path(session_data_dir).expanduser().resolve(strict=False) if session_data_dir else None
         self._path_allowlist = path_allowlist
         self._path_allowlist_provider = path_allowlist_provider
+        self._report_search_paths = report_search_paths
         self._mutation_callback = mutation_callback
         self._mutation_guard = mutation_guard
 
@@ -217,6 +230,27 @@ class FilesystemFuncTool(BaseTool):
         return self._strict
 
     @property
+    def workspace_root(self) -> Path:
+        return self._root_resolved
+
+    @property
+    def session_data_dir(self) -> Optional[Path]:
+        return self._session_data_dir
+
+    def set_session_data_dir(self, path: Optional[Path]) -> None:
+        """Replace the archive anchor when the owning node relocates its session."""
+        self._session_data_dir = path
+
+    @property
+    def report_search_paths(self) -> bool:
+        return self._report_search_paths
+
+    @property
+    def configured_path_allowlist(self) -> Optional[PathAllowlist]:
+        """Configured grants accepted by this tool, before runtime skill grants."""
+        return self._path_allowlist
+
+    @property
     def path_allowlist(self) -> Optional[PathAllowlist]:
         """Include skill bundles loaded after this tool was constructed."""
         return self._path_allowlist_provider() if self._path_allowlist_provider else self._path_allowlist
@@ -225,48 +259,28 @@ class FilesystemFuncTool(BaseTool):
         """Get all available filesystem tools"""
         from datus.tools.func_tool import trans_to_function_tool
 
-        bound_tools = []
-        methods_to_convert = [
-            self.read_file,
-            self.read_image,
-            self.write_file,
-            self.edit_file,
-            self.delete_file,
-            self.glob,
-            self.grep,
-        ]
-
-        for bound_method in methods_to_convert:
-            bound_tools.append(trans_to_function_tool(bound_method))
-        return bound_tools
-
-    # ``BaseTool`` framework methods that aren't tools themselves — must be
-    # filtered out of the introspection result so the saas tool catalog only
-    # carries actual filesystem operations.
-    _BASE_TOOL_FRAMEWORK_METHODS: frozenset = frozenset({"call_action", "get_actions", "set_tool_context"})
+        methods_to_convert = [self.read_file, self.read_image]
+        if not self.read_only:
+            methods_to_convert.extend([self.write_file, self.edit_file, self.delete_file])
+        methods_to_convert.extend([self.glob, self.grep])
+        return [trans_to_function_tool(method) for method in methods_to_convert]
 
     @staticmethod
     def all_tools_name() -> List[str]:
-        """Return every public tool method on this class.
-
-        Mirrors ``DBFuncTool.all_tools_name()`` so ``VALID_TOOL_METHODS``
-        in ``datus.api.services.agent_service`` can derive the
-        ``filesystem_tools`` set by introspection instead of hand-curating
-        it — the latter has drifted from the runtime in the past
-        (``delete_file`` was missing for a while).
-        """
+        """Return public operations with a declared tool contract."""
         from datus.utils.class_utils import get_public_instance_methods
 
         return [
             name
-            for name in get_public_instance_methods(FilesystemFuncTool).keys()
-            if name != "available_tools" and name not in FilesystemFuncTool._BASE_TOOL_FRAMEWORK_METHODS
+            for name, method in get_public_instance_methods(FilesystemFuncTool).items()
+            if hasattr(method, "__datus_tool_contract__")
         ]
 
     # ------------------------------------------------------------------ zones
 
-    def _classify(self, path: str) -> ResolvedPath:
-        resolved = classify_path(
+    def classify_path_policy(self, path: str) -> ResolvedPath:
+        """Classify access without opening the target file."""
+        return classify_path(
             path,
             root_path=self._root_resolved,
             current_node=self._current_node,
@@ -274,6 +288,9 @@ class FilesystemFuncTool(BaseTool):
             session_data_dir=self._session_data_dir,
             allowlist=self.path_allowlist,
         )
+
+    def _classify(self, path: str) -> ResolvedPath:
+        resolved = self.classify_path_policy(path)
         if (
             resolved.zone == PathZone.INTERNAL
             and "semantic_models" in resolved.resolved.parts
@@ -317,6 +334,7 @@ class FilesystemFuncTool(BaseTool):
                 resolved.display,
                 root_path=self._root_resolved,
                 allowlist=self.path_allowlist,
+                session_data_dir=self._session_data_dir if self._report_search_paths else None,
             ),
         )
 
@@ -495,6 +513,8 @@ class FilesystemFuncTool(BaseTool):
         """
         del file_type
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             resolved = self._classify(path)
             if resolved.zone == PathZone.HIDDEN:
                 return self._not_found(resolved)
@@ -509,8 +529,8 @@ class FilesystemFuncTool(BaseTool):
                 return guard_error
 
             try:
-                with path_mutation_lock(target_path):
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with _file_mutation_lock(target_path):
                     target_path.write_text(content, encoding="utf-8")
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File written successfully: {resolved.display}")
@@ -543,6 +563,8 @@ class FilesystemFuncTool(BaseTool):
                   - 'result' (Optional[str]): Success message on success.
         """
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             resolved = self._classify(path)
             if resolved.zone == PathZone.HIDDEN:
                 return self._not_found(resolved)
@@ -555,21 +577,22 @@ class FilesystemFuncTool(BaseTool):
             guard_error = self._mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
-            if not target_path.exists():
-                return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
-            if target_path.is_dir():
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        f"Path is a directory, not a file: {resolved.display}. "
-                        "delete_file refuses to remove directories — handle them explicitly."
-                    ),
-                )
-            if not target_path.is_file():
-                return FuncToolResult(success=0, error=f"Path is not a regular file: {resolved.display}")
-
             try:
-                with path_mutation_lock(target_path):
+                if not target_path.parent.is_dir():
+                    return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
+                with _file_mutation_lock(target_path):
+                    if not target_path.exists():
+                        return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
+                    if target_path.is_dir():
+                        return FuncToolResult(
+                            success=0,
+                            error=(
+                                f"Path is a directory, not a file: {resolved.display}. "
+                                "delete_file refuses to remove directories — handle them explicitly."
+                            ),
+                        )
+                    if not target_path.is_file():
+                        return FuncToolResult(success=0, error=f"Path is not a regular file: {resolved.display}")
                     target_path.unlink()
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File deleted successfully: {resolved.display}")
@@ -599,6 +622,8 @@ class FilesystemFuncTool(BaseTool):
                   - 'result' (Optional[str]): Success message on success.
         """
         try:
+            if self.read_only:
+                return self._read_only_reject(self.classify_path_policy(path))
             if not old_string:
                 return FuncToolResult(success=0, error="old_string must not be empty")
 
@@ -614,12 +639,6 @@ class FilesystemFuncTool(BaseTool):
             guard_error = self._mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
-            if not target_path.exists():
-                return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
-
-            if not target_path.is_file():
-                return FuncToolResult(success=0, error=f"Path is not a file: {resolved.display}")
-
             try:
                 # read -> replace -> write is one critical section. The agent framework dispatches
                 # tool calls with ``asyncio.gather``, so two edits of the same file can interleave:
@@ -627,7 +646,14 @@ class FilesystemFuncTool(BaseTool):
                 # successfully". A measured production run lost a `tier_bands` change that way and
                 # spent five turns plus a full regeneration cycle working out why the file still
                 # held the old value.
-                with path_mutation_lock(target_path):
+                if not target_path.parent.is_dir():
+                    return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
+                with _file_mutation_lock(target_path):
+                    if not target_path.exists():
+                        return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
+
+                    if not target_path.is_file():
+                        return FuncToolResult(success=0, error=f"Path is not a file: {resolved.display}")
                     content = target_path.read_text(encoding="utf-8")
                     new_content, error = apply_single_replacement(content, old_string, new_string)
                     if error is not None:
@@ -869,6 +895,12 @@ class FilesystemFuncTool(BaseTool):
                 return remainder, candidate
         return pattern, path
 
+    def _search_path_error(self, message: str, seed: ResolvedPath) -> FuncToolResult:
+        error = f"{message}: {seed.display}"
+        if self._report_search_paths and seed.display != str(seed.resolved):
+            error += f" (resolved: {seed.resolved})"
+        return FuncToolResult(success=0, error=error)
+
     @mcp_tool()
     @tool_contract(access="read", direct_call=True)
     def glob(self, pattern: str, path: str = ".") -> FuncToolResult:
@@ -898,9 +930,9 @@ class FilesystemFuncTool(BaseTool):
 
             target_path = seed.resolved
             if not target_path.exists():
-                return FuncToolResult(success=0, error=f"Directory not found: {seed.display}")
+                return self._search_path_error("Directory not found", seed)
             if not target_path.is_dir():
-                return FuncToolResult(success=0, error=f"Path is not a directory: {seed.display}")
+                return self._search_path_error("Path is not a directory", seed)
 
             report_relative_to: Optional[Path] = None
             if seed.zone in (PathZone.INTERNAL, PathZone.WHITELIST):
@@ -937,6 +969,8 @@ class FilesystemFuncTool(BaseTool):
                 "files": matches,
                 "truncated": truncated,
             }
+            if not matches and self._report_search_paths:
+                result_data["searched_path"] = str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             if truncated:
@@ -977,7 +1011,7 @@ class FilesystemFuncTool(BaseTool):
 
             target_path = seed.resolved
             if not target_path.exists():
-                return FuncToolResult(success=0, error=f"Path not found: {seed.display}")
+                return self._search_path_error("Path not found", seed)
 
             flags = 0 if case_sensitive else re.IGNORECASE
             try:
@@ -1034,13 +1068,15 @@ class FilesystemFuncTool(BaseTool):
                     if len(matches) >= max_matches:
                         break
             else:
-                return FuncToolResult(success=0, error=f"Path is not a file or directory: {seed.display}")
+                return self._search_path_error("Path is not a file or directory", seed)
 
             truncated = len(matches) >= max_matches
             result_data: dict = {
                 "matches": matches,
                 "truncated": truncated,
             }
+            if not matches and self._report_search_paths:
+                result_data["searched_path"] = str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             return FuncToolResult(result=result_data)

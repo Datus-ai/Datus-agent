@@ -42,12 +42,59 @@ METRIC_TOOL_NAMES = {
     "get_dataset",
     "query_metrics",
     "get_query_metrics_result",
-    "attribution_analyze",
+    "attribute_metrics",
+    "attribute_dimensions",
 }
 
 # ===========================================================================
 # ChatAgenticNode Inheritance Tests
 # ===========================================================================
+
+
+_ATTRIBUTION_PERIODS = {
+    "baseline_start": "2024-01-01",
+    "baseline_end": "2024-02-01",
+    "current_start": "2024-02-01",
+    "current_end": "2024-03-01",
+}
+
+
+def _inflight_scoped_semantic_tools(real_agent_config, tmp_path):
+    """Chat's semantic tools over the attribution fixture, scoped to the
+    `Finance.Allowed` subject (`net`), and a function that narrows the scope
+    to `Finance.Hidden` (`x_total`) as a host would while a call runs."""
+    import duckdb
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.storage.metric.store import MetricRAG
+
+    fixtures = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution"
+    database = tmp_path / "inflight.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute((fixtures / "seed.sql").read_text())
+    real_agent_config.services.datasources["inflight"] = DbConfig(type="duckdb", uri=str(database))
+    real_agent_config.current_datasource = "inflight"
+    models = real_agent_config.path_manager.semantic_model_path("inflight")
+    models.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fixtures / "model.yaml", models / "model.yaml")
+    MetricRAG(real_agent_config).store_batch(
+        [
+            {
+                "name": name,
+                "semantic_model_name": "attribution_model",
+                "subject_path": ["Finance", subject],
+                "description": f"{name} in the {subject} subject",
+            }
+            for name, subject in (("net", "Allowed"), ("x_total", "Hidden"))
+        ]
+    )
+    real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Allowed"}
+    node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
+
+    def narrow_scope():
+        real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Hidden"}
+
+    return node.semantic_tools, narrow_scope
 
 
 class TestChatMetricTools:
@@ -82,12 +129,14 @@ class TestChatMetricTools:
         context = node.context_search_tools
         channel = ToolResultChannel()
         apply_proxy_tools(node, ["filesystem_tools.*"], channel=channel)
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert "search_metrics" not in {tool.name for tool in node.tools}
         preserved_names = node.proxied_tool_names | {"execute_sql", "query_metrics"}
         existing_tools = {tool.name: tool for tool in node.tools if tool.name in preserved_names}
 
         assert tree.rename(["ArchivedFinance"], ["Finance"]) is True
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert node.context_search_tools is context
         assert "search_metrics" in {tool.name for tool in node.tools}
@@ -116,37 +165,7 @@ class TestChatMetricTools:
     async def test_inflight_metric_scope_change_does_not_publish_rows(
         self, real_agent_config, mock_llm_create, tmp_path, monkeypatch, page_size, change_at
     ):
-        import duckdb
-
-        from datus.configuration.agent_config import DbConfig
-        from datus.storage.metric.store import MetricRAG
-
-        fixtures = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution"
-        database = tmp_path / "inflight.duckdb"
-        with duckdb.connect(str(database)) as connection:
-            connection.execute((fixtures / "seed.sql").read_text())
-        real_agent_config.services.datasources["inflight"] = DbConfig(type="duckdb", uri=str(database))
-        real_agent_config.current_datasource = "inflight"
-        models = real_agent_config.path_manager.semantic_model_path("inflight")
-        models.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fixtures / "model.yaml", models / "model.yaml")
-        MetricRAG(real_agent_config).store_batch(
-            [
-                {
-                    "name": name,
-                    "semantic_model_name": "attribution_model",
-                    "subject_path": ["Finance", subject],
-                    "description": f"{name} in the {subject} subject",
-                }
-                for name, subject in (("net", "Allowed"), ("x_total", "Hidden"))
-            ]
-        )
-        real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Allowed"}
-        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        semantic = node.semantic_tools
-
-        def narrow_scope():
-            real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Hidden"}
+        semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
 
         if change_at == "query":
             original = semantic.runtime.query_metrics
@@ -172,6 +191,51 @@ class TestChatMetricTools:
         assert result.result is None
         assert "scope changed" in result.error
         assert len(semantic._query_metrics_result_cache) == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["attribute_metrics", "attribute_dimensions"])
+    async def test_inflight_metric_scope_change_does_not_return_an_attribution(
+        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch, tool
+    ):
+        semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
+        original = getattr(semantic.runtime, tool)
+
+        async def changed_call(request):
+            result = await original(request)
+            narrow_scope()
+            return result
+
+        monkeypatch.setattr(semantic.runtime, tool, changed_call)
+        kwargs = {"metric": "net", **_ATTRIBUTION_PERIODS}
+        if tool == "attribute_dimensions":
+            kwargs["dimensions"] = ["ledger.cat"]
+
+        result = getattr(semantic, tool)(**kwargs)
+        assert result.success == 0
+        assert result.result is None
+        assert "scope changed" in result.error
+
+    @pytest.mark.asyncio
+    async def test_a_scope_that_cannot_be_read_after_the_call_returns_no_attribution(
+        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch
+    ):
+        semantic, _ = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
+        original = semantic.runtime.attribute_metrics
+
+        def unreadable():
+            raise RuntimeError("policy context provider is down")
+
+        async def call_then_fail(request):
+            result = await original(request)
+            monkeypatch.setattr(semantic, "_policy_cache_scope", unreadable)
+            return result
+
+        monkeypatch.setattr(semantic.runtime, "attribute_metrics", call_then_fail)
+
+        result = semantic.attribute_metrics(metric="net", **_ATTRIBUTION_PERIODS)
+        assert result.success == 0
+        assert result.result is None
+        assert result.error == "Configured metric scope could not be verified."
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reader", ["query_metrics", "get_query_metrics_result"])
@@ -331,17 +395,8 @@ class TestChatMetricTools:
         for name, arguments in (
             ("get_metric", {"name": "net"}),
             ("query_metrics", {"metrics": ["net"]}),
-            (
-                "attribution_analyze",
-                {
-                    "metric_name": "net",
-                    "candidate_dimensions": ["ledger.cat"],
-                    "baseline_start": "2024-01-01",
-                    "baseline_end": "2024-02-01",
-                    "current_start": "2024-02-01",
-                    "current_end": "2024-03-01",
-                },
-            ),
+            ("attribute_metrics", {"metric": "net", **_ATTRIBUTION_PERIODS}),
+            ("attribute_dimensions", {"metric": "net", "dimensions": ["ledger.cat"], **_ATTRIBUTION_PERIODS}),
         ):
             result = await tools[name].on_invoke_tool(None, json.dumps(arguments))
             assert result["success"] == 0
@@ -358,32 +413,92 @@ class TestChatMetricTools:
         assert float(parsed.csv.splitlines()[1]) == 240.0
 
     def test_session_snapshot_tracks_tools_and_replays_when_unchanged(self, real_agent_config, mock_llm_create):
-        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        node.session_id = "chat_session_metric_tools_snapshot"
+        session_id = "chat_session_metric_tools_snapshot"
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, session_id=session_id)
+        node._prepare_turn_tools()
         prompt = node._get_session_system_prompt()
         meta = node._system_prompt_snapshot_meta(None)
-        assert "## Attribution Playbook" in prompt
+        assert "## Explaining a Change" in prompt
         assert node._get_session_system_prompt() == prompt
         assert node._system_prompt_snapshot_meta(None) == meta
 
-        resumed = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        resumed.session_id = node.session_id
+        resumed = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, session_id=session_id)
+        before = resumed.tools
+        before_tools = tuple(before)
+        resumed._system_prompt_snapshot_meta(None)
+        assert resumed.tools is before
+        assert tuple(resumed.tools) == before_tools
+        resumed._prepare_turn_tools()
+        prepared = tuple(resumed.tools)
+        with patch.object(resumed, "_get_system_prompt", wraps=resumed._get_system_prompt) as render:
+            assert resumed._get_session_system_prompt() == prompt
+        render.assert_not_called()
+        assert tuple(resumed.tools) == prepared
+        assert [tool.name for tool in resumed.tools] == [tool.name for tool in node.tools]
         assert resumed._system_prompt_snapshot_meta(None) == meta
-        assert resumed._get_session_system_prompt() == prompt
 
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
+        node._prepare_turn_tools()
         restricted = node._get_session_system_prompt()
-        assert "## Attribution Playbook" not in restricted
+        assert "## Explaining a Change" not in restricted
         assert "## Metric Queries" not in restricted
         assert node._system_prompt_snapshot_meta(None) != meta
 
-        node.node_config["tools"] = "semantic_tools.attribution_analyze"
+        node.node_config["tools"] = "semantic_tools.attribute_metrics,semantic_tools.attribute_dimensions"
         node._rebuild_tools()
+        node._prepare_turn_tools()
         metric_only = node._get_session_system_prompt()
-        assert "## Attribution Playbook" in metric_only
+        assert "## Explaining a Change" in metric_only
         assert "generate and execute read-only SQL here" not in metric_only
         assert node._get_session_system_prompt() == metric_only
+
+    @pytest.mark.asyncio
+    async def test_live_context_search_grant_and_prompt_track_mounted_tools(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        from datus.agent.node.node_factory import create_node_input
+        from datus.prompts.prompt_manager import PromptManager
+        from datus.storage.metric.store import MetricRAG
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
+
+        MetricRAG(real_agent_config).store_batch(
+            [{"name": "net", "semantic_model_name": "ledger", "subject_path": ["Finance"], "description": "Net amount"}]
+        )
+        real_agent_config.restrict_tool_visibility = True
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
+        render = PromptManager.render_template
+        tool_contexts = []
+
+        def capture(manager, template_name, **kwargs):
+            if template_name == "chat_system":
+                tool_contexts.append((kwargs["tool_names"], kwargs["native_tools"], kwargs["has_task_tool"]))
+            return render(manager, template_name=template_name, **kwargs)
+
+        monkeypatch.setattr(PromptManager, "render_template", capture)
+        denied = PermissionConfig(
+            rules=[
+                PermissionRule(tool="context_search_tools", pattern="search_metrics", permission="deny"),
+                PermissionRule(tool="sub_agent_tools", pattern="task", permission="deny"),
+            ]
+        )
+        try:
+            turn_tools = []
+            for permissions in (None, denied, None):
+                node.permission_manager.switch_profile("dangerous", user_overrides=permissions)
+                node.input = create_node_input("Find the net amount metric", node)
+                mock_llm_create.reset(responses=[build_simple_response("Reviewed metric access.")])
+                actions = [action async for action in node.execute_stream()]
+                assert actions[-1].status == ActionStatus.SUCCESS
+                turn_tools.append((mock_llm_create.call_history[-1]["tools"], [tool.name for tool in node.tools]))
+            assert ["search_metrics" in sent for sent, _ in turn_tools] == [True, False, True]
+            for (sent, mounted), (names, native_tools, has_task) in zip(turn_tools, tool_contexts, strict=True):
+                assert names == sorted(sent) == sorted(mounted)
+                assert native_tools == names
+                assert has_task == ("task" in sent)
+            assert [has_task for _, _, has_task in tool_contexts[:2]] == [True, False]
+        finally:
+            await node.aclose()
 
     @pytest.mark.asyncio
     async def test_chat_defers_native_initialization_but_authoring_retains_it(
@@ -434,8 +549,8 @@ class TestChatMetricTools:
             ("semantic_tools.query_metrics", {"query_metrics"}),
             ("semantic_tools.get_query_metrics_result", {"get_query_metrics_result"}),
             (
-                ["semantic_tools.query_metrics", "semantic_tools.attribution_analyze"],
-                {"query_metrics", "attribution_analyze"},
+                ["semantic_tools.query_metrics", "semantic_tools.attribute_dimensions"],
+                {"query_metrics", "attribute_dimensions"},
             ),
             ("semantic_tools.*", METRIC_TOOL_NAMES | {"validate_semantic"}),
             ("db_tools.*", set()),
@@ -447,7 +562,9 @@ class TestChatMetricTools:
             names = {tool.name for tool in node.tools}
             assert names & (METRIC_TOOL_NAMES | {"validate_semantic"}) == expected
             prompt = node._get_system_prompt()
-            assert ("Use `attribution_analyze` directly" in prompt) == ("attribution_analyze" in expected)
+            assert ("Explain a metric's change directly" in prompt) == bool(
+                {"attribute_metrics", "attribute_dimensions"} & expected
+            )
             assert ("Read each metric with `get_metric`" in prompt) == ("get_metric" in expected)
             assert ("## Period-Over-Period Metric Queries" in prompt) == ("query_metrics" in expected)
             assert ("generate and execute read-only SQL here" in prompt) == ("execute_sql" in names)
@@ -463,33 +580,33 @@ class TestChatMetricTools:
         assert node.semantic_tools is None
         assert {"execute_sql", "read_file"} <= names
         assert not METRIC_TOOL_NAMES & names
-        assert "## Attribution Playbook" not in node._get_system_prompt()
+        assert "## Explaining a Change" not in node._get_system_prompt()
 
     def test_rebuild_does_not_restore_excluded_metric_tools(self, real_agent_config, mock_llm_create):
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
         assert not METRIC_TOOL_NAMES & {tool.name for tool in node.tools}
-        assert "## Attribution Playbook" not in node._get_system_prompt()
+        assert "## Explaining a Change" not in node._get_system_prompt()
 
     @pytest.mark.parametrize(
         "patterns",
         [
             "semantic_tools.query_metrics,semantic_tools.get_metric,sub_agent_tools.*",
-            "semantic_tools.attribution_analyze,sub_agent_tools.*",
+            "semantic_tools.attribute_dimensions,sub_agent_tools.*",
             "semantic_tools.query_metrics,semantic_tools.get_metric,db_tools.*,sub_agent_tools.*",
         ],
     )
-    def test_task_routing_sql_fallback_matches_exposed_tools(self, real_agent_config, mock_llm_create, patterns):
+    def test_data_question_sql_fallback_matches_exposed_tools(self, real_agent_config, mock_llm_create, patterns):
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, tools=patterns)
         names = {tool.name for tool in node.tools}
         assert "task" in names
         prompt = " ".join(node._get_session_system_prompt().split())
-        routing = prompt.split("Chat routing priority:", 1)[1].split("## Data Questions and Attribution", 1)[0]
-        assert ("If no suitable metric exists, generate and execute read-only SQL here" in routing) == (
+        guidance = prompt.split("## Data Questions and Attribution", 1)[1]
+        assert ("If no suitable metric exists, use the available schema and business knowledge" in guidance) == (
             "execute_sql" in names
         )
-        assert ("no SQL tool is available, explain the actual missing capability" in routing) == (
+        assert ("no SQL tool is available, explain the actual missing capability" in guidance) == (
             "execute_sql" not in names
         )
 
@@ -544,19 +661,27 @@ class TestChatMetricTools:
         assert cached["columns"] == ["net"]
         assert cached["row_count"] == 1
         assert float(cached["csv"].splitlines()[1]) == 120.0
-        attribution = await invoke(
-            "attribution_analyze",
-            {
-                "metric_name": "net",
-                "candidate_dimensions": ["ledger.cat"],
-                "baseline_start": "2024-01-01",
-                "baseline_end": "2024-02-01",
-                "current_start": "2024-02-01",
-                "current_end": "2024-03-01",
-            },
+        by_formula = await invoke("attribute_metrics", {"metric": "net", **_ATTRIBUTION_PERIODS})
+        # January and February differ in length: the tool says so.
+        assert by_formula.splitlines() == [
+            "status complete",
+            "note the periods differ in length (31 days and 29 days); values are not scaled to one length",
+            "",
+            "net | 120 → 140 | +20 (100.0%)",
+            "  x_total | 150 → 230 | +80 (400.0%)",
+            "  (SUM(y)) | 30 → 90 | -60 (-300.0%)",
+        ]
+        by_group = await invoke(
+            "attribute_dimensions", {"metric": "net", "dimensions": ["ledger.cat"], **_ATTRIBUTION_PERIODS}
         )
-        assert attribution["total_change"]["delta"] == 20.0
-        assert attribution["per_dimension"]["ledger.cat"]["reconciliation"]["passed"]
+        assert by_group.splitlines() == [
+            "status complete",
+            "note the periods differ in length (31 days and 29 days); values are not scaled to one length",
+            "",
+            "net by ledger.cat | 120 → 140 | change +20",
+            "- a | 80 → 120 | +40 (200.0%)",
+            "- b | 40 → 20 | -20 (-100.0%)",
+        ]
         node.semantic_tools.metric_rag.store_batch(
             [
                 {
@@ -581,17 +706,8 @@ class TestChatMetricTools:
         for tool_name, arguments in (
             ("get_metric", {"name": "x_total"}),
             ("query_metrics", {"metrics": ["net", "x_total"]}),
-            (
-                "attribution_analyze",
-                {
-                    "metric_name": "x_total",
-                    "candidate_dimensions": ["ledger.cat"],
-                    "baseline_start": "2024-01-01",
-                    "baseline_end": "2024-02-01",
-                    "current_start": "2024-02-01",
-                    "current_end": "2024-03-01",
-                },
-            ),
+            ("attribute_metrics", {"metric": "x_total", **_ATTRIBUTION_PERIODS}),
+            ("attribute_dimensions", {"metric": "x_total", "dimensions": ["ledger.cat"], **_ATTRIBUTION_PERIODS}),
         ):
             denied = await tools[tool_name].on_invoke_tool(None, json.dumps(arguments))
             assert denied["success"] == 0
@@ -602,17 +718,8 @@ class TestChatMetricTools:
             ("list_metrics", {}),
             ("get_metric", {"name": "net"}),
             ("query_metrics", {"metrics": ["net"]}),
-            (
-                "attribution_analyze",
-                {
-                    "metric_name": "net",
-                    "candidate_dimensions": ["ledger.cat"],
-                    "baseline_start": "2024-01-01",
-                    "baseline_end": "2024-02-01",
-                    "current_start": "2024-02-01",
-                    "current_end": "2024-03-01",
-                },
-            ),
+            ("attribute_metrics", {"metric": "net", **_ATTRIBUTION_PERIODS}),
+            ("attribute_dimensions", {"metric": "net", "dimensions": ["ledger.cat"], **_ATTRIBUTION_PERIODS}),
         ):
             denied = await tools[tool_name].on_invoke_tool(None, json.dumps(arguments))
             assert denied["success"] == 0
@@ -1287,7 +1394,7 @@ class TestChatAgenticNodeMCPSetup:
 class TestChatAgenticNodeSystemPrompt:
     """Verify system prompt generation and error handling."""
 
-    def test_chat_routing_is_in_system_prompt_only(self, real_agent_config, mock_llm_create):
+    def test_chat_delegation_principles_reference_current_task_capabilities(self, real_agent_config, mock_llm_create):
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
 
         node = ChatAgenticNode(
@@ -1299,18 +1406,21 @@ class TestChatAgenticNodeSystemPrompt:
         prompt = node._get_system_prompt()
         task_description = node.sub_agent_task_tool.available_tools()[0].description
 
-        assert "Chat routing priority" in prompt
+        assert "Chat delegation principles" in prompt
+        assert "Match the requested work to those descriptions" in prompt
+        assert "plugin replaces an assistant under an existing name" in prompt
+        assert "A draft-only request still belongs to that owner" in " ".join(prompt.split())
         assert "table_target_unverified" in prompt
-        assert "For file artifacts such as skills" in prompt
+        assert "For file artifacts, establish the file" in prompt
         assert "no database binding is required" in prompt
         assert "using this chat's available tools" in prompt
         assert "Missing metrics alone" in prompt
-        assert "only when the user explicitly requests that work" in prompt
-        assert "Scheduling and external BI operations use installed plugins directly" in prompt
-        assert "only to types listed as available" in prompt
-        assert "External BI-to-Datus conversion is a main-agent orchestration workflow" in prompt
+        assert "only when the user explicitly requests creating or changing definitions" in prompt
+        assert "Use only currently available, authorized assistants" in prompt
+        assert "Keep multi-stage workflows in the main agent" in prompt
+        assert "Capability descriptions do not grant additional permissions" in " ".join(prompt.split())
         assert 'load_skill(skill_name="dashboard-bootstrap")' in prompt
-        assert "Chat routing priority" not in task_description
+        assert "Match a bounded task to the current capability descriptions" in task_description
 
     def test_get_system_prompt_returns_string(self, real_agent_config, mock_llm_create):
         """_get_system_prompt returns a non-empty string for valid template."""
@@ -2291,6 +2401,66 @@ class TestChatAgenticNodePlanMode:
 class TestChatAgenticNodeRebuildTools:
     """Verify _rebuild_tools correctly assembles tools from all sources."""
 
+    def test_host_tool_survives_rebuild_without_leaking_to_another_node(
+        self, real_agent_config, mock_llm_create, monkeypatch
+    ):
+        from agents import function_tool
+
+        from datus.agent.node.chat_agentic_node import ChatAgenticNode
+        from datus.tools.registry.contracts import ToolDefinition, register_tool_definition
+
+        @function_tool
+        def host_status() -> str:
+            """Read host status."""
+            return "ready"
+
+        register_tool_definition(host_status, ToolDefinition("host_tools.host_status", "read", False))
+        node = ChatAgenticNode(
+            node_id="host-chat", description="Host chat", node_type=NodeType.TYPE_CHAT, agent_config=real_agent_config
+        )
+        with monkeypatch.context() as scoped:
+            context_tools = MagicMock(side_effect=AssertionError("Installing a host tool must not query context tools"))
+            scoped.setattr(node, "_available_context_search_tools", context_tools)
+            node.install_host_tools([host_status])
+        node.setup_tools()
+        child = ChatAgenticNode(
+            node_id="child-chat",
+            description="Child chat",
+            node_type=NodeType.TYPE_CHAT,
+            agent_config=real_agent_config,
+            is_subagent=True,
+        )
+
+        assert host_status in node.tools
+        assert node.tool_registry.get("host_status") == "host_tools"
+        assert "host_status" not in {tool.name for tool in child.tools}
+
+    @pytest.mark.parametrize("name", ["list_tables", "web_search"])
+    def test_host_tool_cannot_claim_an_unmounted_builtin_name(self, real_agent_config, mock_llm_create, name):
+        from agents import function_tool
+
+        from datus.agent.node.chat_agentic_node import ChatAgenticNode
+        from datus.tools.registry.contracts import ToolDefinition, register_tool_definition
+
+        @function_tool(name_override=name)
+        def host_tool() -> str:
+            """Read host status."""
+            return "ready"
+
+        register_tool_definition(host_tool, ToolDefinition(f"host_tools.{name}", "read", False))
+        real_agent_config.agentic_nodes["chat"] = {"tools": "filesystem_tools"}
+        node = ChatAgenticNode(
+            node_id="host-chat", description="Host chat", node_type=NodeType.TYPE_CHAT, agent_config=real_agent_config
+        )
+        original_tools = list(node.tools)
+        assert name not in {tool.name for tool in original_tools}
+
+        with pytest.raises(ValueError, match=f"Duplicate host tool: {name}"):
+            node.install_host_tools([host_tool])
+
+        node._rebuild_tools()
+        assert {tool.name for tool in node.tools} == {tool.name for tool in original_tools}
+
     def test_rebuild_tools_with_all_components(self, real_agent_config, mock_llm_create):
         """_rebuild_tools includes tools from db, context, date, filesystem, skills, sub_agent, ask_user."""
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
@@ -2431,40 +2601,24 @@ class TestChatAgenticNodeRebuildTools:
 
 
 class TestChatAgenticNodePermissionOverrides:
-    """Verify _get_node_permission_overrides extracts config correctly."""
-
-    def test_returns_empty_dict_when_no_permissions_config(self, real_agent_config, mock_llm_create):
-        """Returns empty dict when chat config has no 'permissions' key."""
+    def test_missing_permissions_config_keeps_skill_checks(self, real_agent_config, mock_llm_create):
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
+        from datus.tools.permission.profiles import get_profile
 
+        del real_agent_config.permissions_config
+        real_agent_config.active_profile_name = "normal"
         node = ChatAgenticNode(
-            node_id="test_perm_empty",
-            description="Test empty permissions",
+            node_id="test_perm_default",
+            description="Test default permissions",
             node_type=NodeType.TYPE_CHAT,
             agent_config=real_agent_config,
         )
 
-        result = node._get_node_permission_overrides()
-        assert result == {}
-
-    def test_returns_empty_dict_when_no_agent_config(self, real_agent_config, mock_llm_create):
-        """Returns empty dict when agent_config is None."""
-        from datus.agent.node.chat_agentic_node import ChatAgenticNode
-
-        node = ChatAgenticNode(
-            node_id="test_perm_no_config",
-            description="Test no config permissions",
-            node_type=NodeType.TYPE_CHAT,
-            agent_config=real_agent_config,
-        )
-
-        original = node.agent_config
-        node.agent_config = None
-
-        result = node._get_node_permission_overrides()
-        assert result == {}
-
-        node.agent_config = original
+        manager = node.permission_manager
+        assert manager.active_profile == "normal"
+        assert manager.global_config == get_profile("normal")
+        assert node.skill_manager.permission_manager is manager
+        assert node.permission_manager.node_overrides == {}
 
 
 class TestChatSystemPromptCurrentDate:
@@ -2624,7 +2778,7 @@ class TestChatAgenticNodeHonoursConfiguredTools:
     """
 
     @staticmethod
-    def _node(real_agent_config, tools=None):
+    def _node(real_agent_config, tools=None, *, session_id=None):
         """Build a chat node with `tools` set to *tools*, or removed entirely.
 
         The shared fixture's `chat` entry declares a narrow `tools` list, so a
@@ -2647,6 +2801,7 @@ class TestChatAgenticNodeHonoursConfiguredTools:
             description="Test configured tools",
             node_type=NodeType.TYPE_CHAT,
             agent_config=real_agent_config,
+            session_id=session_id,
         )
 
     @staticmethod
@@ -2843,6 +2998,25 @@ class TestChatAgenticNodeHonoursConfiguredTools:
         # not receive it.
         for expected in ("add_memory", "bash", "load_skill", "web_fetch"):
             assert expected in names
+
+    @pytest.mark.parametrize("tools", ["db_tools.*", "db_tools.*, skills.*", None])
+    def test_skill_advertising_matches_the_mounted_tool_families(self, real_agent_config, mock_llm_create, tools):
+        from datus.tools.skill_tools import SkillConfig
+
+        real_agent_config.skills_config = SkillConfig(
+            directories=[str(Path(__file__).resolve().parents[3] / "data" / "skills")]
+        )
+        real_agent_config.agentic_nodes["chat"]["skills"] = "report-*"
+        node = self._node(real_agent_config, tools=tools)
+        prompt = node._finalize_system_prompt("Configured tool availability")
+        tool_names = {tool.name for tool in node.tools}
+        if tools == "db_tools.*":
+            assert "load_skill" not in tool_names
+            assert "report-generator" not in prompt
+            assert node._get_available_skills_context() == ""
+        else:
+            assert "load_skill" in tool_names
+            assert "report-generator" in prompt
 
     def test_a_selected_family_survives_the_lazy_mount(self, real_agent_config, mock_llm_create):
         """Gating is per family, not a blanket "narrowed nodes get nothing lazy"."""

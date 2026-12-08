@@ -24,6 +24,7 @@ Design principle: NO mock except LLM.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -148,6 +149,23 @@ class TestGenJobAgenticNodeInit:
         assert "interactive vs workflow authorization rules" in prompt
         assert "replace existing tables only when explicitly authorized" in prompt
         assert "Use `mode='replace'` only for a new target table" in prompt
+
+    def test_migration_instructions_route_ddl_to_the_target_datasource(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
+
+        node = GenJobAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+        context = node._prepare_template_context(SemanticNodeInput(user_message="Migrate a table"))
+        prompt = node._get_system_prompt(context)
+        skill = (Path(__file__).resolve().parents[4] / "datus/resources/skills/data-migration/SKILL.md").read_text()
+
+        for instructions in (prompt, skill):
+            assert "get_migration_capabilities(datasource=target_datasource)" in instructions
+            assert "suggest_table_layout(datasource=target_datasource, columns_json=" in instructions
+            assert "validate_ddl(datasource=target_datasource, database=target_database," in instructions
+            assert (
+                "If either datasource argument cannot select the requested physical database"
+                in instructions[: instructions.index("### Phase 3")]
+            )
 
 
 # ---------------------------------------------------------------------------

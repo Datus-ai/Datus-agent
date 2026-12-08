@@ -9,13 +9,15 @@ CI-level: zero external dependencies. All Agent, TaskStore, and LLM calls mocked
 """
 
 import argparse
+import asyncio
+import json
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
 from datus.api.legacy_models import FeedbackRequest, FeedbackStatus, RunWorkflowRequest
-from datus.api.service import DatusAPIService
+from datus.api.service import DatusAPIService, generate_sse_stream
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 
 # ---------------------------------------------------------------------------
@@ -147,7 +149,7 @@ class TestGenerateTaskId:
         task_id = service._generate_task_id("client")
         # Format: {client_id}_{YYYYMMDDHHMMSS}
         parts = task_id.split("_")
-        assert len(parts) == 2
+        assert len(parts) == 3
         assert parts[1].isdigit()
 
 
@@ -169,14 +171,16 @@ class TestGetAgent:
 
     def test_creates_agent_for_new_datasource(self):
         service = _make_service()
-        service.agent_config = MagicMock()
-        mock_agent = MagicMock()
+        service.agent_config = argparse.Namespace(current_datasource="original")
 
-        with patch("datus.api.service.Agent", return_value=mock_agent):
-            agent = service.get_agent("new_ns")
+        with patch("datus.api.service.Agent", side_effect=lambda args, config: MagicMock(global_config=config)):
+            first = service.get_agent("new_ns")
+            second = service.get_agent("another_ns")
 
-        assert agent is mock_agent
-        assert "new_ns" in service.agents
+        assert first is service.agents["new_ns"]
+        assert first.global_config.current_datasource == "new_ns"
+        assert second.global_config.current_datasource == "another_ns"
+        assert service.agent_config.current_datasource == "original"
 
     def test_returns_cached_agent_for_existing_datasource(self):
         service = _make_service()
@@ -262,7 +266,13 @@ class TestRunWorkflow:
         mock_agent = MagicMock()
         mock_agent.global_config.output_dir = "/tmp/out"
         mock_runner = MagicMock()
-        mock_runner.run.return_value = {"status": "completed"}
+
+        # The sync runner executes agentic nodes via asyncio.run. Invoking it
+        # directly on the FastAPI request loop fails before the model is called.
+        async def complete():
+            return {"status": "completed"}
+
+        mock_runner.run.side_effect = lambda task: asyncio.run(complete())
         mock_context = MagicMock()
         mock_context.sql_query = "SELECT 1"
         mock_context.sql_return = "id\n1"
@@ -427,6 +437,38 @@ class TestDatusAPIServiceAcceptance:
 
 
 class TestRunWorkflowStream:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_id", [None, "explicit-id"])
+    async def test_sse_tracks_the_same_task_that_the_agent_executes(self, caller_id):
+        service = _make_service()
+        service.task_store = MagicMock()
+        agent = MagicMock()
+        agent.global_config.output_dir = "/tmp/out"
+        service.agents["test_ns"] = agent
+        executed_ids = []
+
+        async def run_stream(task, action_history_manager):
+            executed_ids.append(task.id)
+            yield ActionHistory(
+                action_id="completed",
+                role=ActionRole.WORKFLOW,
+                messages="done",
+                action_type="workflow_completion",
+                status=ActionStatus.SUCCESS,
+            )
+
+        agent.run_stream = run_stream
+        request = _make_request(task_id=caller_id)
+        with patch("datus.api.service.service", service):
+            events = [event async for event in generate_sse_stream(request, "client")]
+        assert events[0].startswith("event: started\n")
+        task_id = json.loads(events[0].split("data: ", 1)[1])["task_id"]
+        assert task_id == (caller_id or executed_ids[0])
+        assert executed_ids == [task_id]
+        service.task_store.create_task.assert_called_once_with(task_id, request.task)
+        service.task_store.update_task.assert_called_once_with(task_id, status="completed")
+        assert events[1].startswith("event: done\n")
+
     @pytest.mark.asyncio
     async def test_yields_actions_from_agent(self):
         service = _make_service()

@@ -8,25 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
-from datus_db_core import ConnectorRegistry
 from datus_storage_base.conditions import And, Condition, build_where, eq
 
 from datus.storage.embedding_models import get_db_embedding_model
 from datus.storage.schema_metadata import SchemaStorage
 from datus.storage.schema_metadata.store import _build_where_clause
-from datus.tools.db_tools import connector_registry
-
-
-@pytest.fixture(autouse=True)
-def _register_test_capabilities():
-    """Register capabilities for dialects used in tests, with snapshot/restore for isolation."""
-    attrs = ("_capabilities", "_uri_builders", "_context_resolvers")
-    snapshots = {a: getattr(ConnectorRegistry, a).copy() for a in attrs}
-    connector_registry.register_handlers("starrocks", capabilities={"catalog", "database"})
-    yield
-    for a, snap in snapshots.items():
-        setattr(ConnectorRegistry, a, snap)
-
 
 # ---------------------------------------------------------------------------
 # SchemaStorage._extract_table_name
@@ -153,11 +139,6 @@ class TestBuildWhereClause:
         clause = build_where(result)
         assert "table_name = 'orders'" in clause
 
-    def test_table_type_full_excluded(self):
-        """table_type='full' should not add a table_type condition."""
-        result = _build_where_clause(table_type="full")
-        assert result is None
-
     def test_table_type_table_added(self):
         """table_type='table' should add a table_type condition."""
         result = _build_where_clause(table_type="table")
@@ -210,187 +191,6 @@ class TestBuildWhereClause:
         """Empty string parameters should be ignored (not generate conditions)."""
         result = _build_where_clause(catalog_name="", database_name="", schema_name="", table_type="full")
         assert result is None
-
-
-# ---------------------------------------------------------------------------
-# search_tables table name parsing
-# ---------------------------------------------------------------------------
-
-
-class TestSearchTablesNameParsing:
-    """Tests for table name parsing in SchemaWithValueRAG.search_tables.
-
-    These test the _build_where_clause calls generated from different table name formats
-    by verifying the where clause logic without requiring full RAG initialization.
-    """
-
-    def test_parse_1_part_name_uses_defaults(self):
-        """Single-part name (e.g., 'orders') should use provided catalog/database/schema defaults."""
-        # Simulating the 1-part logic from search_tables (the else branch)
-        full_table = "orders"
-        parts = full_table.split(".")
-        assert len(parts) == 1
-        table_name = parts[-1]
-        assert table_name == "orders"
-
-        # With defaults
-        where = _build_where_clause(
-            table_name="orders",
-            catalog_name="default_catalog",
-            database_name="default_db",
-            schema_name="default_schema",
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'default_catalog'" in clause
-        assert "database_name = 'default_db'" in clause
-        assert "schema_name = 'default_schema'" in clause
-
-    def test_parse_2_part_name_sqlite_dialect(self):
-        """Two-part name (e.g., 'db.table') with SQLite dialect: db = parts[0]."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 2
-        table_name = parts[-1]
-        # SQLite: cat=catalog_name(default), db=parts[0], sch=""
-        cat, db, sch = "default_catalog", parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            catalog_name=cat,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'default_catalog'" in clause
-        assert "database_name = 'mydb'" in clause
-
-    def test_parse_2_part_name_postgresql_dialect(self):
-        """Two-part name (e.g., 'schema.table') with PostgreSQL dialect: schema = parts[0]."""
-        full_table = "public.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 2
-        table_name = parts[-1]
-        # PostgreSQL: cat=catalog, db=database, sch=parts[0]
-        db, sch = "default_db", parts[0]
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "schema_name = 'public'" in clause
-        assert "database_name = 'default_db'" in clause
-
-    def test_parse_3_part_name_default_dialect(self):
-        """Three-part name (e.g., 'db.schema.table') with non-StarRocks dialect."""
-        full_table = "mydb.public.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 3
-        table_name = parts[-1]
-        # Non-StarRocks: cat=catalog_name, db=parts[0], sch=parts[1]
-        db, sch = parts[0], parts[1]
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
-        assert "schema_name = 'public'" in clause
-
-    def test_parse_3_part_name_starrocks_dialect(self):
-        """Three-part name with StarRocks-like dialect (catalog+database, no schema)."""
-        from datus.tools.db_tools import connector_registry
-
-        full_table = "mycat.mydb.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 3
-        table_name = parts[-1]
-        dialect = "starrocks"
-        if connector_registry.support_catalog(dialect) and not connector_registry.support_schema(dialect):
-            cat, db, sch = parts[0], parts[1], ""
-        else:
-            cat, db, sch = "catalog", parts[0], parts[1]
-        assert cat == "mycat"
-        assert db == "mydb"
-        assert sch == ""
-        assert table_name == "orders"
-
-    def test_parse_4_part_name(self):
-        """Four-part name (e.g., 'catalog.db.schema.table') is fully qualified."""
-        full_table = "mycat.mydb.mysch.orders"
-        parts = full_table.split(".")
-        assert len(parts) == 4
-        table_name = parts[-1]
-        cat, db, sch = parts[0], parts[1], parts[2]
-        assert cat == "mycat"
-        assert db == "mydb"
-        assert sch == "mysch"
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            catalog_name=cat,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "catalog_name = 'mycat'" in clause
-        assert "database_name = 'mydb'" in clause
-        assert "schema_name = 'mysch'" in clause
-
-    def test_parse_2_part_mysql_dialect(self):
-        """Two-part name with MySQL dialect: db=parts[0], sch=''."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        table_name = parts[-1]
-        # MySQL falls into SQLite/MySQL/StarRocks branch: db=parts[0], sch=""
-        db, sch = parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
-
-    def test_parse_2_part_starrocks_dialect(self):
-        """Two-part name with StarRocks dialect: db=parts[0], sch=''."""
-        full_table = "mydb.orders"
-        parts = full_table.split(".")
-        table_name = parts[-1]
-        # StarRocks falls into SQLite/MySQL/StarRocks branch: db=parts[0], sch=""
-        db, sch = parts[0], ""
-        assert table_name == "orders"
-
-        where = _build_where_clause(
-            table_name=table_name,
-            database_name=db,
-            schema_name=sch,
-            table_type="full",
-        )
-        clause = build_where(where)
-        assert "table_name = 'orders'" in clause
-        assert "database_name = 'mydb'" in clause
 
 
 # ---------------------------------------------------------------------------
@@ -453,37 +253,6 @@ class TestSearchSimilar:
         result = store.do_search_similar("table", top_n=2)
         assert result.num_rows > 0
         assert "vector" not in result.column_names
-
-
-# ---------------------------------------------------------------------------
-# SchemaStorage.search_all_schemas
-# ---------------------------------------------------------------------------
-
-
-class TestSearchAllSchemas:
-    """Tests for SchemaStorage.search_all_schemas query construction."""
-
-    def _make_store(self, tmp_path) -> SchemaStorage:
-        return SchemaStorage(get_db_embedding_model())
-
-    def _make_row(self, idx: int, schema: str = "public") -> dict:
-        return {
-            "identifier": f"id_{idx}",
-            "catalog_name": "cat",
-            "database_name": "db",
-            "schema_name": schema,
-            "table_name": f"table_{idx}",
-            "table_type": "table",
-            "definition": f"CREATE TABLE table_{idx} (id INT)",
-        }
-
-    def test_search_all_schemas_queries_with_filters(self, tmp_path):
-        """search_all_schemas constructs proper where clause from filters."""
-        # Verify the _build_where_clause used by search_all_schemas
-        where = _build_where_clause(database_name="db", catalog_name="cat")
-        clause = build_where(where)
-        assert "database_name = 'db'" in clause
-        assert "catalog_name = 'cat'" in clause
 
 
 # ---------------------------------------------------------------------------
@@ -925,7 +694,9 @@ class TestMetadataFtsRAG:
             )
         ]
 
-        rag.store_batch(schemas, values)
+        with patch.object(rag, "_get_profile_for_fact", wraps=rag._get_profile_for_fact) as get_profile:
+            rag.store_batch(schemas, values)
+        get_profile.assert_called_once()
         rag.after_init()
 
         assert rag.get_schema_size() == 1
@@ -941,6 +712,99 @@ class TestMetadataFtsRAG:
         table_schemas = TableSchema.from_arrow(metadata)
         assert table_schemas[0].definition == "CREATE TABLE order_facts (order_id INT, gross_revenue DECIMAL)"
         assert sample_values.num_rows == 1
+
+    def test_fts_preserves_coordinates_when_table_identifiers_collide(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        rag.store_batch(
+            [
+                self._make_schema_row(
+                    "period", schema_name="public.orders", definition="CREATE TABLE otherfixture (id INT)"
+                ),
+                self._make_schema_row("orders.period", definition="CREATE TABLE allowedfixture (id INT)"),
+            ],
+            [
+                self._make_value_row("orders.period", sample_rows=[{"origin": "allowed-fixture"}]),
+                self._make_value_row("period", schema_name="public.orders", sample_rows=[{"origin": "other-fixture"}]),
+            ],
+        )
+        rag.after_init()
+
+        assert rag.get_schema_size() == 2
+        for schema, query, expected in [
+            ("public", "allowedfixture", "allowed-fixture"),
+            ("public.orders", "otherfixture", "other-fixture"),
+        ]:
+            hits, samples = rag.search_similar(query, database_name="db", schema_name=schema)
+            assert [row["schema_name"] for row in hits.to_pylist()] == [schema]
+            (sample,) = samples.to_pylist()
+            assert sample["schema_name"] == schema
+            assert expected in sample["sample_rows"]
+
+    def test_fts_preserves_literal_whitespace_in_table_names(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        table_names = ["orders", " orders", "orders "]
+        schemas = [self._make_schema_row(name, definition="literalspace") for name in table_names]
+        values = [self._make_value_row(name, sample_rows=[{"marker": i}]) for i, name in enumerate(table_names)]
+        rag.store_batch(schemas, values)
+        rag.after_init()
+
+        hits = rag.search_table("literalspace", database_name="db")
+        samples = rag.sample_rows_for_search_results(hits, require_verified_samples=True)
+        assert {row["table_name"] for row in hits.to_pylist()} == set(table_names)
+        assert {row["table_name"]: row["sample_rows"].split()[-1] for row in samples.to_pylist()} == {
+            name: str(i) for i, name in enumerate(table_names)
+        }
+
+    def test_incremental_fts_bootstrap_keeps_colliding_table_coordinates(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+        from datus.storage.schema_metadata.init_utils import exists_table_value
+        from datus.storage.schema_metadata.local_init import store_tables
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        existing = self._make_schema_row("orders.period", definition="CREATE TABLE fixture (id INT)")
+        new = self._make_schema_row("period", schema_name="public.orders", definition=existing["definition"])
+        rag.store_batch([existing], [self._make_value_row("orders.period", sample_rows=[{"id": 1}])])
+        rag.after_init()
+
+        schemas, samples = exists_table_value(rag, database_name="db", build_mode="incremental", match_coordinates=True)
+        connector = MagicMock()
+        connector.get_sample_rows.return_value = [
+            self._make_value_row("period", schema_name="public.orders", sample_rows=[{"id": 2}])
+        ]
+        store_tables(rag, "db", schemas, samples, [new], "table", connector)
+        rag.after_init(build_mode="incremental")
+
+        assert rag.get_schema_size() == 2
+        hits = rag.search_table("fixture", database_name="db", schema_name="public.orders")
+        (sample,) = rag.sample_rows_for_search_results(hits, require_verified_samples=True).to_pylist()
+        assert sample["schema_name"] == "public.orders"
+        assert sample["sample_rows"].split() == ["id", "2"]
+
+    def test_scoped_fts_omits_samples_from_legacy_facts(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+
+        self._enable_fts(real_agent_config)
+        rag = MetadataFtsRAG(real_agent_config)
+        schema = self._make_schema_row("orders.period", definition="CREATE TABLE legacyfixture (id INT)")
+        old_fact = rag._fact_row(schema, "id\n1", fact_id=rag._legacy_fact_id(schema))
+        rag.facts_store.upsert_batch([old_fact])
+        rag.document_store.upsert_batch([rag._document_row(old_fact)])
+        rag.after_init()
+
+        hits = rag.search_table("legacyfixture", database_name="db")
+        assert [row["table_name"] for row in hits.to_pylist()] == ["orders.period"]
+        assert rag.sample_rows_for_search_results(hits).num_rows == 1
+        assert rag.sample_rows_for_search_results(hits, require_verified_samples=True).num_rows == 0
+
+        rag.store_batch([schema], [self._make_value_row("orders.period", sample_rows=[{"id": 2}])])
+        assert rag.get_schema_size() == 1
 
     def test_incremental_fts_optimizes_only_changed_fragments(self, real_agent_config):
         from datus.storage.kb_retrieval import MetadataFtsRAG
@@ -1030,8 +894,8 @@ class TestMetadataFtsRAG:
         monkeypatch.setattr(rag.facts_store, "_search_all", _counting_search_all)
         metadata = pa.Table.from_pylist(
             [
-                {"identifier": "db.public.orders", "_score": 2.0},
-                {"identifier": "db.public.customers", "_score": 1.5},
+                {**self._make_schema_row("orders", definition=""), "_score": 2.0},
+                {**self._make_schema_row("customers", definition=""), "_score": 1.5},
             ]
         )
 

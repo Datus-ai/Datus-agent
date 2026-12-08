@@ -34,6 +34,9 @@ class BulkQueryTools:
 
     def _bulk_sql(self, value: str, files: ProjectFiles) -> tuple[str, str]:
         if looks_like_sql_file_ref(value.lower()):
+            path_allowed = getattr(self, "sql_file_allowed", None)
+            if path_allowed is not None:
+                return files.read_sql(value.strip(), MAX_SQL_FILE_BYTES, path_allowed=path_allowed)
             return files.read_sql(value.strip(), MAX_SQL_FILE_BYTES)
         return value, "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -66,7 +69,7 @@ class BulkQueryTools:
             },
         )
 
-    def _stage_bulk_query(self, sql: str, connector, datasource: str, spool: QuerySpool) -> dict:
+    def _stage_bulk_query(self, sql: str, connector, datasource: Optional[str], spool: QuerySpool) -> dict:
         guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
         if guard_error is not None:
             raise PermissionError(guard_error.error)
@@ -176,7 +179,13 @@ class BulkQueryTools:
             raise ValueError("Source query or result policy exceeds max_rows/max_bytes")
 
     def _stage_streaming_query(
-        self, sql: str, connector, datasource: str, runtime: PolicyRuntime, spool: QuerySpool, applied: set[str]
+        self,
+        sql: str,
+        connector,
+        datasource: Optional[str],
+        runtime: PolicyRuntime,
+        spool: QuerySpool,
+        applied: set[str],
     ) -> None:
         read_rows = read_bytes = 0
         with closing(connector.iter_query_batches(sql, batch_size=spool.limits.batch_rows)) as batches:
@@ -231,9 +240,9 @@ class BulkQueryTools:
             )
         files = directory = None
         try:
-            effective_datasource = self._resolve_effective_datasource(datasource)
+            effective_datasource = self._resolve_policy_datasource(datasource)
             if self._db_manager is None:
-                if datasource and effective_datasource != self._resolve_effective_datasource(None):
+                if datasource and datasource != effective_datasource:
                     raise ValueError("Cannot select another datasource from a fixed connector")
                 if database and database != self._active_database_of(self.connector):
                     raise ValueError("Cannot select another database from a fixed connector")

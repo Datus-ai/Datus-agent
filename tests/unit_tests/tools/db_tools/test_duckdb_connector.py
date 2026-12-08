@@ -2,7 +2,10 @@
 alignment that lets datus and SQLAlchemy+duckdb_engine clients coexist."""
 
 import sys
+import threading
+import time
 import types
+from unittest.mock import Mock
 
 import duckdb
 import pytest
@@ -11,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from datus.tools.db_tools.config import DuckDBConfig
 from datus.tools.db_tools.duckdb_connector import DuckdbConnector
-from datus.utils.exceptions import DatusException
+from datus.utils.exceptions import DatusException, ErrorCode
 
 
 def _fake_duckdb_engine(monkeypatch):
@@ -33,6 +36,19 @@ def test_connect_and_close(db_path):
 
     connector.close()
     assert connector.connection is None
+
+
+def test_connect_preserves_non_lock_io_error(db_path, monkeypatch):
+    _fake_duckdb_engine(monkeypatch)
+    error = duckdb.IOException(f'IO Error: Could not open file "{db_path}": Permission denied')
+    monkeypatch.setattr(duckdb, "connect", Mock(side_effect=error))
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path))
+
+    with pytest.raises(DatusException) as exc_info:
+        connector.connect()
+
+    assert exc_info.value.code is ErrorCode.DB_CONNECTION_FAILED
+    assert exc_info.value.__cause__ is error
 
 
 def test_database_name_visible_across_threads(tmp_path):
@@ -612,3 +628,131 @@ def test_iceberg_rejects_invalid_catalog_alias(monkeypatch):
     )
     with pytest.raises(Exception, match="Failed to establish connection"):
         connector.connect()
+
+
+@pytest.mark.parametrize(
+    "sql, timeout, expected_error",
+    [
+        ("SHOW TABLES", 1, "SELECT"),
+        ("EXPLAIN SELECT 1", 1, "SELECT"),
+        ("CREATE TABLE should_not_exist (id INT)", 1, "SELECT"),
+        ("SELECT 1; CREATE TABLE should_not_exist (id INT); SELECT 42", 1, "single SELECT"),
+        (r"SELECT '\'; CREATE TABLE should_not_exist (id INT); SELECT '\'", 1, "single SELECT"),
+        ("SELECT 1", 0, "positive integer"),
+        ("SELECT 1", -1, "positive integer"),
+        ("SELECT 1", True, "positive integer"),
+    ],
+)
+def test_execute_query_timeout_rejects_non_select_and_invalid_values(sql, timeout, expected_error):
+    connector = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+    try:
+        result = connector.execute_query(sql, result_format="list", query_timeout_seconds=timeout)
+        assert result.success is False
+        assert expected_error in result.error
+        tables = connector.execute_query("SHOW TABLES", result_format="list")
+        assert tables.success is True
+        assert tables.sql_return == []
+    finally:
+        connector.close()
+
+
+@pytest.mark.timeout(8)
+def test_execute_query_timeout_propagates_timeout_error_and_recovers():
+    connector = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+    sql = "SELECT SUM(sin(i)) FROM range(1000000000) AS t(i)"
+    try:
+        connector.connect()
+        connection = connector.connection
+        timed_out = connector.execute_query(sql, result_format="list", query_timeout_seconds=1)
+        assert timed_out.success is False
+        assert "Interrupted" in timed_out.error
+        assert timed_out.error_code == "500007"
+        assert timed_out.sql_query == sql
+
+        recovered = connector.execute_query(
+            r"SELECT '\' AS slash, ';' AS semi; -- trailing comment", result_format="list", query_timeout_seconds=2
+        )
+        assert recovered.success is True
+        assert recovered.sql_return == [{"slash": "\\", "semi": ";"}]
+        assert connector.connection is connection
+    finally:
+        connector.close()
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.parametrize(
+    "sql, expected_rows",
+    [("SELECT SUM(sin(i)) FROM range(100000000) AS t(i)", None), ("SELECT 1", [(1,)])],
+    ids=["retry-interrupts-slow-query", "discard-late-rows"],
+)
+def test_duckdb_handles_an_interrupt_issued_before_native_execution(sql, expected_rows):
+    connector = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+    first_interrupt = threading.Event()
+    fetch_finished = threading.Event()
+    interrupt_calls = []
+    fetched_rows = []
+
+    class DelayedCursor:
+        def __init__(self, cursor):
+            self.native = cursor
+
+        def execute(self, statement):
+            if statement == sql and not first_interrupt.wait(timeout=2):
+                raise AssertionError("The first interrupt did not arrive before execution")
+            result = self.native.execute(statement)
+            return self if statement == sql and expected_rows is not None else result
+
+        def fetchall(self):
+            rows = self.native.fetchall()
+            fetched_rows.extend(rows)
+            fetch_finished.set()
+            return rows
+
+        @property
+        def description(self):
+            return self.native.description
+
+        def interrupt(self):
+            interrupt_calls.append(True)
+            if expected_rows is not None and first_interrupt.is_set():
+                # Keep retries from racing the quick query under a slow scheduler.
+                fetch_finished.wait(timeout=2)
+            self.native.interrupt()
+            first_interrupt.set()
+
+        def close(self):
+            self.native.close()
+
+    class DelayedConnection:
+        def __init__(self, connection):
+            self.native = connection
+
+        def execute(self, statement):
+            return self.native.execute(statement)
+
+        def cursor(self):
+            return DelayedCursor(self.native.cursor())
+
+        def close(self):
+            self.native.close()
+
+    try:
+        connector.connect()
+        connector.connection = DelayedConnection(connector.connection)
+        timed_out = connector.execute_query(
+            sql,
+            result_format="arrow" if expected_rows is None else "list",
+            query_deadline_monotonic=time.monotonic() + 0.25,
+        )
+        assert timed_out.success is False
+        assert timed_out.error_code == "500007"
+        if expected_rows is None:
+            assert "Interrupted" in timed_out.error
+            assert len(interrupt_calls) >= 2
+        else:
+            assert fetched_rows == expected_rows
+        recovered = connector.execute_query("SELECT 42 AS answer", result_format="arrow")
+        assert recovered.success is True
+        assert recovered.sql_return.to_pylist() == [{"answer": 42}]
+    finally:
+        connector.close()

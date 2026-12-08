@@ -307,8 +307,10 @@ class MidTurnCompactor(AgentHooks):
         self._instruction_rebuilt = False
         self._init_instruction = ""
         self.pending_user_turns = 0
+        self.history_pending: Optional[List[Dict[str, Any]]] = None
         self._output_tokens: Optional[int] = None
         self._capacity_pressure: Optional[int] = None
+        self._major_error_reason: Optional[str] = None
         self._max_failures = max(1, int(max_failures))
         self._warned_no_context_length = False
         self.reset()
@@ -402,6 +404,7 @@ class MidTurnCompactor(AgentHooks):
         capacity = self._capacity()
         available = capacity.input_limit(self._output_tokens) if capacity is not None else None
         self._capacity_pressure = None
+        self._major_error_reason = None
         try:
             measured = self._check(projected)
             if measured is not None and available is not None and measured > available:
@@ -422,7 +425,12 @@ class MidTurnCompactor(AgentHooks):
             self._capacity_pressure = None
         final = rewritten if rewritten is not None else projected
         # Independent of the soft compactor's switches and failure breaker.
-        self._check(final)
+        try:
+            self._check(final)
+        except ContextCapacityError as exc:
+            if self._major_error_reason:
+                exc.add_note(f"Major compaction failed before the final capacity check: {self._major_error_reason}")
+            raise
         return final if final is not view else None
 
     def anchor_turn(self, items: List[Any]) -> None:
@@ -579,6 +587,7 @@ class MidTurnCompactor(AgentHooks):
         self.anchor_turn(view)
 
         base_tokens, tail_start = self._base_tokens(view)
+        archive_options = {"history_pending": self.history_pending} if self.history_pending else {}
         result = await self._node.compact_mid_turn(
             view,
             item_format=item_format,
@@ -591,6 +600,7 @@ class MidTurnCompactor(AgentHooks):
             archive_history=self._calls == 0 and not self._turn_state.get("history_archived", False),
             pending_user_turns=self.pending_user_turns,
             output_tokens=self._output_tokens,
+            **archive_options,
         )
         if self._calls == 0 and isinstance(result, dict) and result.get("success"):
             self._turn_state["history_archived"] = True
@@ -598,6 +608,7 @@ class MidTurnCompactor(AgentHooks):
             return None
         mode = result.get("mode", "noop")
         success = bool(result.get("success", False))
+        self._major_error_reason = result.get("major_error_reason")
         failed = (not success) or bool(result.get("major_error"))
         if failed:
             self._record_failure()

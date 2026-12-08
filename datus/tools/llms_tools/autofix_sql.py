@@ -76,7 +76,7 @@ def autofix_sql(
             return FixResult(success=False, error="sql generation failed, no result", sql_query=sql_query)
     except json.JSONDecodeError as e:
         logger.error(f"SQL json decode failed: {str(e)} SQL: {sql_query}")
-        return FixResult(success=False, error=str(e), sql_query={sql_query}, explanation="")
+        return FixResult(success=False, error=str(e), sql_query=sql_query, explanation="")
     except Exception as e:
         logger.error(f"SQL fix failed: {str(e)}")
         return FixResult(success=False, error=str(e), sql_query="", explanation="")

@@ -365,12 +365,11 @@ class TestAutoDetectWithBaseUrl:
         assert adapter.provider == "deepseek"
 
     def test_domain_match_accepts_subdomain(self):
-        """Ensure 'api.deepseek.com' matches via .deepseek.com suffix."""
         adapter = LiteLLMAdapter(
             provider="openai",
             model="deepseek-chat",
             api_key="test-key",
-            base_url="https://api.deepseek.com/v1",
+            base_url="https://regional.api.deepseek.com/v1",
         )
         assert adapter.provider == "deepseek"
 

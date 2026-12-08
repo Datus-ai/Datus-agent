@@ -28,6 +28,8 @@ import pytest
 from datus.tools.permission.permission_manager import PermissionManager
 from datus.tools.skill_tools import SkillFuncTool, SkillManager
 from datus.utils.loggings import get_logger
+from tests.helpers.skill_actions import successful_skill_loads
+from tests.helpers.skill_stream import run_skill_stream
 
 logger = get_logger(__name__)
 
@@ -80,9 +82,9 @@ class TestLocalSkillDiscoveryAndExecutionGate:
 class TestRealLLMSkillExecution:
     """Real-LLM execution of an installed local skill via ChatAgenticNode.
 
-    Reuses the ``llm_agent_config`` fixture (skips automatically when the
-    DEEPSEEK key, california_schools DB, or the local report-generator skill is
-    missing). No marketplace network is touched.
+    Reuses ``llm_agent_config`` with isolated, versioned california_schools
+    and report-generator fixtures. The model transport stays real; no
+    marketplace network is touched.
     """
 
     QUESTION = (
@@ -116,9 +118,7 @@ class TestRealLLMSkillExecution:
         node.permission_manager.approve_for_session("skills", "*")
 
         action_manager = ActionHistoryManager()
-        actions = []
-        async for action in node.execute_stream(action_manager):
-            actions.append(action)
+        await run_skill_stream(node, action_manager)
 
         all_actions = action_manager.get_actions()
         assert len(all_actions) >= 2, f"Expected at least 2 actions, got {len(all_actions)}"
@@ -127,7 +127,8 @@ class TestRealLLMSkillExecution:
         has_load_skill = "load_skill" in action_types
         assert has_load_skill, f"Agent should invoke load_skill for a local skill. Action types: {action_types}"
 
+        successful_loads = successful_skill_loads(all_actions, "report-generator")
+        assert successful_loads, "Loading report-generator must actually succeed; another skill does not count"
         final_action = all_actions[-1]
-        assert final_action.status in ("success", "failed"), (
-            f"Run must reach a terminal status, got {final_action.status}"
-        )
+        assert final_action.status == "success", f"Skill execution failed: {final_action.output}"
+        assert node.result.success, node.result.error

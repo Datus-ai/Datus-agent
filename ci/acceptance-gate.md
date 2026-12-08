@@ -41,3 +41,17 @@ Do not promote these to merge queue acceptance:
 Cross-repository harness ownership is tracked separately in
 `ci/cross-repo-harness.md`. Datus-agent merge queue acceptance should not replace
 adapter-owned Docker or package/build gates.
+
+### When a change needs no new Nightly scenario
+
+Add a commit trailer after a blank line with a short reason, for example:
+
+```text
+Nightly-Exempt: Internal refactor with unchanged product behavior
+```
+
+This waives the incremental admission requirement to supply a new scenario for
+files changed by that commit. If another non-merge commit in the same PR or
+merge group touches a file without a reason, that file still needs coverage.
+The gate still validates and selects any E2E cases you added. Existing CI
+checks and scheduled suites run as usual.

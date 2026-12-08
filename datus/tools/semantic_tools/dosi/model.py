@@ -169,19 +169,40 @@ def queryable_grains(native_grain: Any) -> list[str]:
     return list(TIME_GRAINS[TIME_GRAINS.index(normalized) :])
 
 
-def validation_messages(payload: dict[str, Any]) -> list[str]:
-    """Flatten blocking validation issues into stable human-readable messages."""
+def validation_diagnostics(
+    payload: dict[str, Any], seen_hints: set[tuple[str, str]]
+) -> Iterator[tuple[str | None, str, str, str, str | None]]:
+    """Yield severity, location, group, display text and the first occurrence of each repair hint."""
 
-    messages: list[str] = []
-    for issue in payload.get("issues") or []:
-        if isinstance(issue, dict) and issue.get("severity") == "error":
-            location = f"{issue['location']}: " if issue.get("location") else ""
-            messages.append(f"{location}{issue.get('code', 'issue')}: {issue.get('message', '')}")
-    for issue in payload.get("compile_errors") or []:
-        if isinstance(issue, dict):
-            location = f"{issue['location']}: " if issue.get("location") else ""
-            message = f"{location}{issue.get('code', 'compile_error')}: {issue.get('message', '')}"
-            if issue.get("hint"):
-                message = f"{message} | {issue['hint']}"
-            messages.append(message)
+    for key, default_group in (("issues", "issue"), ("compile_errors", "compile_error")):
+        for issue in payload.get(key) or []:
+            if not isinstance(issue, dict):
+                yield "error", "", default_group, str(issue), None
+                continue
+            code = issue.get("code")
+            group = code or default_group
+            message = issue.get("message", "")
+            detail = f"{code}: {message}" if code else message
+            severity = "error" if key == "compile_errors" else issue.get("severity")
+            hint = issue.get("hint") if key == "compile_errors" else None
+            if hint and (group, hint) in seen_hints:
+                hint = None
+            elif hint:
+                seen_hints.add((group, hint))
+            yield severity, issue.get("location") or "", group, detail, hint
+
+
+def validation_messages(payload: dict[str, Any]) -> list[str]:
+    """Group blocking diagnostics by code and summarize batches before their details."""
+    groups: dict[str, list[str]] = {}
+    for severity, location, group, message, hint in validation_diagnostics(payload, set()):
+        if severity == "error":
+            prefix = f"{location}: " if location else ""
+            if hint:
+                message = f"{message} | {hint}"
+            groups.setdefault(group, []).append(f"{prefix}{message}")
+    messages = [message for group in groups.values() for message in group]
+    if len(messages) > 1:
+        counts = ", ".join(f"{code} ({len(group)})" for code, group in groups.items())
+        messages.insert(0, f"{len(messages)} validation errors: {counts}")
     return messages

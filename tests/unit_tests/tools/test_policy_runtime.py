@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from datus.schemas.node_models import ExecuteSQLResult
 from datus.tools.func_tool.database import DBFuncTool
 from datus.tools.policy_runtime import PolicyRuntime
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -299,10 +300,12 @@ def test_invalid_plugin_context_requirements_fail_closed(monkeypatch, answer):
 
 
 def test_empty_legacy_metric_provider_needs_no_connection(monkeypatch):
-    legacy = SimpleNamespace(policies=[], before_metric_read=lambda **kwargs: None)
+    legacy = SimpleNamespace(policies=[], before_metric_read=Mock(), before_sql_read=Mock(), after_read_result=Mock())
     runtime = runtime_with(legacy, monkeypatch)
     assert not runtime.requires_bound_read({})
     assert runtime.bind_read(connector=None, datasource="warehouse", policy_context={}) is None
+    assert not runtime.protects_raw_reads({}, datasource="warehouse")
+    assert runtime.protects_raw_reads({"region": "west"}, datasource="warehouse")
 
 
 @pytest.mark.parametrize("sql", ["SHOW TABLES", "DESCRIBE main.orders"])
@@ -370,14 +373,14 @@ def test_invalid_runtime_decision_fails_closed(monkeypatch):
         runtime.validate_context({})
 
 
-def make_db_tool(connector, agent_config):
+def make_db_tool(connector, agent_config, *, default_datasource=None):
     with (
         patch("datus.tools.func_tool.database.SchemaWithValueRAG") as mock_rag,
         patch("datus.tools.func_tool.database.SemanticDatasetRAG") as mock_sem,
     ):
         mock_rag.return_value.schema_store.table_size.return_value = 0
         mock_sem.return_value.get_size.return_value = 0
-        return DBFuncTool(connector, agent_config=agent_config)
+        return DBFuncTool(connector, agent_config=agent_config, default_datasource=default_datasource)
 
 
 def connector():
@@ -393,7 +396,8 @@ def connector():
 
 
 @pytest.mark.parametrize("allowed", [False, True])
-def test_db_read_cannot_skip_a_batch_only_policy(monkeypatch, allowed):
+@pytest.mark.parametrize("emails", [[], ["a@example.com"]])
+def test_db_read_cannot_skip_a_batch_only_policy(monkeypatch, allowed, emails):
     import pyarrow as pa
 
     received = []
@@ -402,7 +406,7 @@ def test_db_read_cannot_skip_a_batch_only_policy(monkeypatch, allowed):
         received.append(table.to_pylist())
         return SimpleNamespace(
             allowed=allowed,
-            result=table.set_column(0, "email", pa.array(["masked"] * table.num_rows)),
+            result=table.set_column(0, "masked_email", pa.array(["masked"] * table.num_rows, type=pa.string())),
             reason="Batch policy denied read",
             applied_policies=["mask"],
         )
@@ -412,18 +416,61 @@ def test_db_read_cannot_skip_a_batch_only_policy(monkeypatch, allowed):
         lambda active: {"sql-policy": lambda profile: SimpleNamespace(after_read_batch=hook)},
     )
     db = connector()
-    db.execute_query.return_value = SimpleNamespace(
-        success=True, sql_return=pa.table({"email": ["a@example.com"]}), error=None, result_format="arrow"
+    db.execute_query.return_value = ExecuteSQLResult(
+        success=True,
+        sql_return=pa.table({"email": pa.array(emails, type=pa.string())}),
+        result_format="arrow",
+        column_names=["email"] if not emails else None,
     )
     result = make_db_tool(db, config()).execute_read_enforced("SELECT * FROM orders", db)
-    assert received == [[{"email": "a@example.com"}]]
+    assert received == [[{"email": email} for email in emails]]
     if allowed:
         assert result.success is True
-        assert result.sql_return == [{"email": "masked"}]
+        assert result.sql_return == [{"masked_email": "masked"} for _ in emails]
+        assert result.column_names == ["masked_email"]
     else:
         assert result.success is False
         assert result.error == "Batch policy denied read"
         assert result.sql_return is None
+
+
+@pytest.mark.parametrize("discard_projection", [False, True])
+def test_db_read_keeps_only_the_final_authoritative_arrow_projection(monkeypatch, discard_projection):
+    import pyarrow as pa
+    from datus_db_core.models import ExecuteSQLResult as ConnectorResult
+
+    def project(result, **kwargs):
+        return SimpleNamespace(allowed=True, result=pa.table({"masked_email": pa.array([], type=pa.string())}))
+
+    def discard(result, **kwargs):
+        return SimpleNamespace(allowed=True, result=[])
+
+    received_columns = []
+
+    def pass_batch(table, **kwargs):
+        received_columns.append(table.column_names)
+        return SimpleNamespace(allowed=True, result=table)
+
+    policies = {"project": lambda profile: SimpleNamespace(after_read_result=project)}
+    if discard_projection:
+        policies["discard"] = lambda profile: SimpleNamespace(after_read_result=discard)
+    policies["batch"] = lambda profile: SimpleNamespace(after_read_batch=pass_batch)
+    monkeypatch.setattr("datus.tools.policy_runtime.collect_plugin_policy_runtime_factories", lambda active: policies)
+
+    db = connector()
+    db.execute_query.return_value = ConnectorResult(
+        success=True, sql_return=pa.table({"email": pa.array([], type=pa.string())}), result_format="arrow"
+    )
+    result = make_db_tool(db, config()).execute_read_enforced("SELECT email FROM orders WHERE 1 = 0", db)
+
+    assert result.success is True
+    assert result.sql_return == []
+    if discard_projection:
+        assert received_columns == [[]]
+        assert getattr(result, "column_names", None) is None
+    else:
+        assert received_columns == [["masked_email"]]
+        assert result.column_names == ["masked_email"]
 
 
 def test_db_read_applies_before_and_after_hooks(monkeypatch):
@@ -439,6 +486,25 @@ def test_db_read_applies_before_and_after_hooks(monkeypatch):
     assert db.execute_query.call_args.args[0] == "SELECT * FROM orders WHERE store_id = 1"
     assert result.sql_return == [{"email": "***"}]
     assert fake.contexts[-1] == cfg.policy_context
+
+
+@pytest.mark.parametrize("replacement, expected_columns", [(None, ["email"]), ([], None)])
+def test_db_read_carries_empty_projection_only_for_original_result(monkeypatch, replacement, expected_columns):
+    fake = FakeRuntime(result=replacement)
+    monkeypatch.setattr(
+        "datus.tools.policy_runtime.collect_plugin_policy_runtime_factories",
+        lambda active: {"sql-policy": lambda profile: fake},
+    )
+    db = connector()
+    db.execute_query.return_value = ExecuteSQLResult(
+        success=True, sql_return=[], result_format="list", column_names=["email"]
+    )
+
+    result = make_db_tool(db, config()).execute_read_enforced("SELECT email FROM orders WHERE 1 = 0", db)
+
+    assert result.success is True
+    assert result.sql_return == []
+    assert result.column_names == expected_columns
 
 
 @pytest.mark.parametrize("level", [logging.DEBUG, logging.INFO])
@@ -621,7 +687,7 @@ class TestDenialExplanation:
     def test_an_allowed_context_is_unaffected(self, monkeypatch):
         rt = runtime_with(FakeRuntime(), monkeypatch)
 
-        assert rt.validate_context(self.DENIED).allowed is True
+        assert rt.validate_context({"row_filter": {"access_mode": "unrestricted"}, "x_saas_denial": "unused"}).allowed
 
 
 @pytest.mark.parametrize("initial_where", [None, "amount > 0"])
@@ -670,3 +736,126 @@ def test_metric_hook_rejects_non_string_filters(monkeypatch, invalid_where):
         runtime.before_metric_read(datasets={"orders"}, where="amount > 0", policy_context={})
 
     assert exc.value.code == ErrorCode.COMMON_CONFIG_ERROR
+
+
+@pytest.mark.parametrize("fixed,allowed", [("protected", False), ("native", True), (None, False)])
+def test_single_connector_policy_uses_bound_identity(datasource_policy, fixed, allowed):
+    cfg = config({"tenant": "west"})
+    cfg.services = SimpleNamespace(default_datasource="native")
+    db = connector()
+    tool = make_db_tool(db, cfg, default_datasource=fixed)
+    result = tool.execute_read_enforced("SELECT 1", db, datasource="other")
+    assert result.success is allowed
+    if allowed:
+        db.execute_query.assert_called_once_with("SELECT 1", result_format="list")
+    else:
+        assert result.error_code == ErrorCode.POLICY_DENIED.code
+        assert ("returned no bound policy" if fixed else "confirm the datasource") in result.error
+        db.execute_query.assert_not_called()
+
+
+@pytest.mark.parametrize("hook", ["before_sql_read", "after_read_result", "after_read_batch"])
+def test_raw_reads_respect_an_independent_read_hook(datasource_policy, hook):
+    # The native provider explicitly allows this source. Another policy still needs its hook to run.
+    datasource_policy["other"] = lambda _: SimpleNamespace(**{hook: Mock()})
+    runtime = PolicyRuntime(config())
+    assert runtime.protects_raw_reads({"region": "west"}, datasource="native")
+    assert runtime.protects_raw_reads({}, datasource="native")
+    assert runtime.bind_read(connector=None, datasource="native", policy_context={"region": "west"}) is None
+
+
+def test_inactive_bound_provider_preserves_other_hooks(datasource_policy):
+    class Other:
+        def requires_bound_read(self, context):
+            return True
+
+        def validate_context(self, context):
+            return SimpleNamespace(allowed=True)
+
+        def before_sql_read(self, sql, **kwargs):
+            return SimpleNamespace(allowed=True, sql=sql + " LIMIT 1")
+
+        def before_metric_read(self, *, datasource, where, **kwargs):
+            return SimpleNamespace(allowed=True, where=f"{where} AND source = '{datasource}'")
+
+    datasource_policy["other"] = lambda _: Other()
+    runtime = PolicyRuntime(config())
+    assert runtime.requires_bound_read({}, datasource="native")
+    assert runtime.bind_read(connector=None, datasource="native", policy_context={}) is None
+    sql = runtime.before_sql_read("SELECT * FROM orders", datasource="native", dialect="sqlite", policy_context={})
+    assert sql.allowed and sql.sql == "SELECT * FROM orders LIMIT 1" and sql.verify_context is None
+    metric = runtime.before_metric_read(datasets={"orders"}, where="n > 0", policy_context={}, datasource="native")
+    assert metric.allowed and metric.where == "n > 0 AND source = 'native'"
+
+
+@pytest.mark.parametrize("context", [{"row_filter": {"access_mode": "denied"}}, {"sql_policy": []}, []])
+def test_invalid_or_denied_context_blocks_native_reads(datasource_policy, context):
+    db = connector()
+    cfg = config()
+    result = make_db_tool(db, cfg, default_datasource="native").execute_read_enforced(
+        "SELECT 1", db, policy_context=context
+    )
+    assert not result.success
+    db.execute_query.assert_not_called()
+
+
+def test_multi_connector_policy_follows_routing(datasource_policy):
+    from datus.tools.db_tools.db_manager import DBManager
+
+    connections = {"protected": connector(), "native": connector()}
+    manager = Mock(spec=DBManager)
+    manager.get_conn.side_effect = lambda source, database, **kwargs: connections[source]
+    cfg = config()
+    cfg.current_datasource = "protected"
+    cfg.current_db_configs = lambda: connections
+    tool = make_db_tool(manager, cfg)
+    result = tool.read_query("SELECT * FROM orders", datasource="native", compress=False)
+    assert result.success == 1, result.error
+    connections["native"].execute_query.assert_called_once_with("SELECT * FROM orders", result_format="list")
+    for source in ("protected", "native", "unknown"):
+        refused = tool.execute_read_enforced("SELECT * FROM orders", tool.connector, datasource=source)
+        assert refused.error_code == ErrorCode.POLICY_DENIED.code
+    connections["protected"].execute_query.assert_not_called()
+
+
+def test_requirement_hook_failure_is_not_retried_without_datasource(monkeypatch):
+    class FailingProvider:
+        def validate_context(self, context):
+            return SimpleNamespace(allowed=True)
+
+        def requires_bound_read(self, context, **kwargs):
+            if "datasource" in kwargs:
+                raise TypeError("failed inside provider")
+            return False
+
+    runtime = runtime_with(FailingProvider(), monkeypatch)
+    with pytest.raises(DatusException, match="failed inside provider"):
+        runtime.requires_bound_read({}, datasource="native")
+
+
+@pytest.mark.parametrize("relation", ["orders", "orders_view"])
+def test_matched_provider_rewrites_and_verifies_the_actual_read(monkeypatch, relation):
+    db = connector()
+    verify = Mock()
+    scoped_sql = f"SELECT * FROM {relation} WHERE tenant_id = 7"
+
+    class Provider:
+        def validate_context(self, context, *, datasource=None):
+            return SimpleNamespace(allowed=datasource == "warehouse")
+
+        def requires_bound_read(self, context, *, datasource=None):
+            return datasource == "warehouse"
+
+        def bind_read(self, *, read_context, policy_context):
+            assert read_context.connector is db and read_context.datasource == "warehouse"
+            return SimpleNamespace(
+                target=7, rewrite_sql=lambda sql, target: f"{sql} WHERE tenant_id = {target}", verify_context=verify
+            )
+
+    runtime_with(Provider(), monkeypatch)
+    cfg = config()
+    tool = make_db_tool(db, cfg, default_datasource="warehouse")
+    result = tool.execute_read_enforced(f"SELECT * FROM {relation}", db, datasource="other")
+    assert result.success is True, result.error
+    db.execute_query.assert_called_once_with(scoped_sql, result_format="list")
+    verify.assert_called_once_with()

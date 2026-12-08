@@ -11,7 +11,7 @@ database (optional), ask_user, and skill loading tools, running with a
 configurable max_turns budget for extended multi-step interactions.
 """
 
-from typing import Dict, List, Literal, Optional
+from typing import ClassVar, Dict, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -34,6 +34,12 @@ class SkillCreatorAgenticNode(AgenticNode):
     tools (read+write), optional database tools, ask_user for interactive
     interview, and skill loading tools for edit mode.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = True
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     # Canonical class identifier. ``get_node_class_name()`` returns this even
     # when a custom alias (e.g. ``my_skill_editor: { node_class: gen_skill }``)
@@ -237,8 +243,8 @@ class SkillCreatorAgenticNode(AgenticNode):
 
         version = prompt_version or self.node_config.get("prompt_version")
         template_name = "skill_creator_system"
-        self._ensure_lazy_tools_mounted()
-        self._populate_tool_registry()
+        from datus.tools.registry.contracts import tool_definition
+
         tool_names = {tool.name for tool in self.tools}
 
         # Gather configured skill directories
@@ -253,7 +259,7 @@ class SkillCreatorAgenticNode(AgenticNode):
         from datus.utils.node_utils import build_datasource_prompt_context
 
         context = {
-            "has_db_tools": any(self.tool_registry.get(name) == "db_tools" for name in tool_names),
+            "has_db_tools": any(tool_definition(tool).category == "db_tools" for tool in self.tools),
             "has_validate_skill": "validate_skill" in tool_names,
             "skill_directories": skill_directories,
             "workspace_root": self._resolve_workspace_root(),

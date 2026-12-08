@@ -15,10 +15,11 @@ uv sync
 ### 前台启动（默认）
 
 ```bash
-datus-api --host 0.0.0.0 --port 8000
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+datus-api --port 8000
 
 # 或通过 uv 运行
-uv run datus-api --host 0.0.0.0 --port 8000
+uv run datus-api --port 8000
 ```
 
 ### 后台守护进程模式
@@ -76,9 +77,18 @@ datus-api --daemon --pid-file /var/run/datus-api.pid --daemon-log-file /var/log/
 | `DATUS_DATASOURCE`     | `--datasource`   | 默认 `default` |
 | `DATUS_OUTPUT_DIR`    | `--output-dir`  | 默认 `./output` |
 | `DATUS_LOG_LEVEL`     | `--log-level`   | 默认 `INFO` |
-| `DATUS_CORS_ORIGINS`  | —               | 逗号分隔来源,默认 `*` |
+| `DATUS_API_TOKEN` | — | 必填，服务端与授权客户端共享的管理令牌 |
+| `DATUS_ALLOWED_HOSTS` | — | 允许的额外主机名，以逗号分隔。默认允许 `localhost`、`127.0.0.1`、`[::1]` |
+| `DATUS_CORS_ORIGINS` | — | 允许跨域访问的完整来源，以逗号分隔。默认只允许同源 |
 
-`DATUS_CORS_ORIGINS` 非 `*` 时,CORS 中间件会启用 `allow_credentials=true`。
+启动服务前设置令牌。调用方通过 `X-Datus-API-Token` 请求头发送该令牌，持有者可以读取配置和管理工具。
+`datus --web` 使用相同的环境变量，在打开的页面输入令牌即可。页面刷新后需要重新输入。
+使用反向代理时，将客户端请求的主机名加入 `DATUS_ALLOWED_HOSTS`，通过 HTTPS 传输令牌。
+独立前端还需配置完整来源，例如 `DATUS_CORS_ORIGINS=https://studio.example.com`。
+
+代理终止 TLS 时，请保留公网 `Host`，覆盖客户端传入的 `X-Forwarded-Proto` 为 `https`，并用 Uvicorn 的 `FORWARDED_ALLOW_IPS` 指定可信代理的地址。如果上游仍看到 HTTP，在 `DATUS_CORS_ORIGINS` 中列出浏览器使用的完整 HTTPS 来源，例如 `https://agent.example.com`（非默认端口也要写出）。仅配置主机名可以通过登录 HEAD 检查，但带 Origin 的 POST 仍会被拒绝。
+
+从导出的 `index.html` 点击 **Open live dashboard**，在 `datus --web` 页面输入令牌。服务从当前项目读取该仪表盘并执行实时查询。旧导出也可以直接打开 `http://localhost:8501/?dashboard=<slug>`。离线部署可通过 `--report-dist` 指定可信的渲染器包目录，通过 `--chatbot-dist` 提供本地 React 运行时。
 
 ## 配置文件解析优先级
 
@@ -111,11 +121,13 @@ datus-api --port 8000 &
 curl http://127.0.0.1:8000/health
 
 # 3. 列出 catalog(以用户 alice 身份)
-curl -H 'X-Datus-User-Id: alice' \
+curl -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
+  -H 'X-Datus-User-Id: alice' \
   'http://127.0.0.1:8000/api/v1/catalog/list'
 
 # 4. 流式 chat
 curl -N -X POST http://127.0.0.1:8000/api/v1/chat/stream \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'X-Datus-User-Id: alice' \
   -d '{"message": "上周新增用户数是多少?"}'

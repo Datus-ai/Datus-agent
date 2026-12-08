@@ -34,7 +34,9 @@ def environment(tmp_path):
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE orders(region TEXT, amount REAL)")
         connection.executemany("INSERT INTO orders VALUES (?, ?)", [("North", 12), ("South", 8), ("North", 5)])
-    db = DBFuncTool(connector_or_manager=SQLiteConnector(SQLiteConfig(db_path=str(database))))
+    db = DBFuncTool(
+        connector_or_manager=SQLiteConnector(SQLiteConfig(db_path=str(database))), default_datasource="warehouse"
+    )
     db.execute_read_enforced = MagicMock(wraps=db.execute_read_enforced)
 
     class Runtime:
@@ -107,6 +109,42 @@ def _save(env, kind="report", query=None, **kwargs):
         **kwargs,
     )
     return tools, saved
+
+
+@pytest.mark.parametrize("cleanup_operation", ["exists", "unlink"])
+def test_report_metric_cache_cleanup_failure_preserves_save_and_manifest(environment, monkeypatch, cleanup_operation):
+    from pathlib import Path
+
+    from datus.utils import artifact_preview
+
+    replace = artifact_preview.os.replace
+    cleanup_owner = artifact_preview.os.path if cleanup_operation == "exists" else artifact_preview.os
+    cleanup = getattr(cleanup_owner, cleanup_operation)
+    cleanup_attempts = []
+
+    def fail_cache_publish(source, target):
+        if Path(source).name.startswith(".metadata-"):
+            raise PermissionError("Cannot publish optional metadata cache")
+        return replace(source, target)
+
+    def fail_cache_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith(".metadata-"):
+            cleanup_attempts.append(path)
+            raise PermissionError("Cannot clean up optional metadata cache")
+        return cleanup(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifact_preview.os, "replace", fail_cache_publish)
+    monkeypatch.setattr(cleanup_owner, cleanup_operation, fail_cache_cleanup)
+    tools, saved = _save(environment)
+
+    assert saved.success == 1, saved.error
+    assert len(cleanup_attempts) == 1
+    result = json.loads((tools.queries_dir / "sales.json").read_text())
+    assert result["rows"] == [{"revenue": 25.0}]
+    assert (tools.queries_dir / "sales.metric.json").is_file()
+    manifest = json.loads((tools.report_dir / "manifest.json").read_text())
+    assert manifest["updated_at"] == result["executed_at"]
+    assert saved.result["manifest_warning"] is None
 
 
 @pytest.mark.parametrize("kind", ["report", "dashboard"])
@@ -325,6 +363,27 @@ def test_metric_bundle_validation_rejects_mismatched_sidecars(environment, chang
         data["sql"] = "SELECT 0"
         path.write_text(json.dumps(data))
     assert "Invalid saved metric query" in tools._validate_metric_queries("report")
+
+
+@pytest.mark.parametrize(
+    "cls, tool_name",
+    [(ReportArtifactTools, "save_query"), (DashboardArtifactTools, "save_query_template")],
+)
+@pytest.mark.parametrize("with_semantic_tools", [False, True])
+def test_raw_sql_tool_schema_reflects_fallback_contract(environment, cls, tool_name, with_semantic_tools):
+    tools = cls(
+        agent_config=environment.config,
+        db_func_tool=environment.db,
+        semantic_tools=environment.semantic if with_semantic_tools else None,
+    )
+    tool = next(tool for tool in tools.available_tools() if tool.name == tool_name)
+    schema = tool.params_json_schema
+    assert ("fallback_reason" in schema["required"]) is with_semantic_tools
+    assert "candidate_metrics" not in schema["required"]
+    candidates = schema["properties"]["candidate_metrics"]
+    array = next(option for option in candidates["anyOf"] if option.get("type") == "array")
+    item = schema["$defs"][array["items"]["$ref"].split("/")[-1]]
+    assert set(item["required"]) == {"path", "name"}
 
 
 def test_sql_fallback_requires_recorded_reason_and_clears_previous_metric_source(environment):
@@ -649,6 +708,8 @@ def test_published_execution_uses_saved_model_after_studio_changes(environment, 
             self.path = Path(config.semantic_model_path)
             assert self.path.read_bytes() == original
             assert config.semantic_models_path is None
+            assert config.ontology_dir is None
+            assert config.db_config == {"type": "duckdb", "database": "warehouse"}
             if normalizes_model:
                 self.path.write_text("version: 0.2.0.dev0\nname: model\ndatasets: []\n")
 
@@ -666,7 +727,13 @@ def test_published_execution_uses_saved_model_after_studio_changes(environment, 
     monkeypatch.setattr("datus.tools.semantic_tools.dosi.DosiRuntime", FrozenRuntime)
     policy = {"reader": "alice"}
     result, _ = execute_published_metric_query(
-        query, runtime_config=DosiConfig(), db_tool=env.db, params={}, policy_context=policy
+        query,
+        runtime_config=DosiConfig(
+            ontology_dir=str(env.model.parent), db_config={"type": "duckdb", "database": "warehouse"}
+        ),
+        db_tool=env.db,
+        params={},
+        policy_context=policy,
     )
     assert result.rows == [{"revenue": 25.0}]
     assert env.db.execute_read_enforced.call_args.kwargs["policy_context"] == policy
@@ -1019,6 +1086,7 @@ def test_metric_artifact_replays_its_original_database_after_a_turn_switch(envir
             connection.execute("INSERT INTO orders VALUES ('Other', 999)")
         config = DbConfig(type="sqlite", path_pattern=str(env.root / "*.sqlite"))
     manager = DBManager({"warehouse": config})
+    env.db._datasources = ["warehouse"]
     env.db._db_manager = manager
     env.db._is_multi_connector = True
     env.db._default_datasource = "warehouse"
@@ -1269,6 +1337,7 @@ async def test_builder_metric_preview_uses_artifact_snapshot_without_source_mode
             return await env.runtime.query_metrics(**kwargs)
 
     env.runtime.config = DosiConfig()
+    env.semantic.runtime_connection_config = lambda: env.runtime.config
     monkeypatch.setattr("datus.tools.semantic_tools.dosi.DosiRuntime", FrozenRuntime)
     monkeypatch.setattr("datus.tools.func_tool.DBFuncTool", lambda **kwargs: env.db)
     monkeypatch.setattr("datus.tools.func_tool.semantic_tools.SemanticTools", lambda **kwargs: env.semantic)
@@ -1334,3 +1403,69 @@ metrics:
             assert response.data.rows == [{"revenue": 25.0}]
         else:
             assert json.loads((tools.queries_dir / "sales.json").read_text())["rows"] == [{"revenue": 25.0}]
+
+
+@pytest.mark.parametrize("kind", ["report", "dashboard"])
+def test_first_query_save_on_existing_artifact_records_one_intent(environment, kind):
+    env = environment
+    kwargs = {"params": [], "sample_params": {}} if kind == "dashboard" else {}
+    original, saved = _save(env, kind, **kwargs)
+    assert saved.success == 1, saved.error
+    (original.render_dir / "app.jsx").write_text("export default function App() { return null; }")
+    tools = type(original)(
+        agent_config=env.config, db_func_tool=env.db, semantic_tools=env.semantic, user_message="Compare net revenue."
+    )
+    target = {f"{kind}_slug": "demo"}
+    if kind == "report":
+        raw, metric = tools.save_query, tools.save_metric_query
+        source = {"sql": "SELECT 1 AS amount"}
+    else:
+        raw, metric = tools.save_query_template, tools.save_metric_query_template
+        source = {"sql_template": "-- @datus-params\nSELECT 1 AS amount", "sample_params": {}}
+    brief = {"name": "total", "goal": "Revenue", "hypothesis": "Measure net revenue"}
+    assert not raw(**target, **brief, **source).success
+    notes = original.analysis_dir / "intent.md"
+    assert not notes.exists()
+    result = raw(**target, **brief, **source, fallback_reason="A fixed baseline for the comparison")
+    assert result.success == 1, result.error
+    assert notes.read_text().count("Compare net revenue.") == 1
+    result = metric(**target, **brief, **kwargs, query={"metric": REF})
+    assert result.success == 1, result.error
+    assert notes.read_text().count("Compare net revenue.") == 1
+
+
+def test_inactive_native_policy_allows_artifact_without_datasets(environment, datasource_policy):
+    env = environment
+    env.db.agent_config = env.config
+    env.config.policy_context = {"region": "North"}
+    result, _ = execute_metric_artifact_query(
+        MetricQueryRequest(metric=REF), semantic_tools=env.semantic, db_tool=env.db, project_root=env.root
+    )
+    assert result.rows == [{"revenue": 25.0}]
+
+
+@pytest.mark.parametrize("has_datasets", [False, True])
+def test_artifact_preserves_other_metric_policy_on_native_source(environment, datasource_policy, has_datasets):
+    from datus.utils.exceptions import DatusException
+
+    env = environment
+    env.db.agent_config = env.config
+    if has_datasets:
+        binding = env.runtime.artifact_metric_binding("revenue")
+        env.runtime.artifact_metric_binding = lambda _: {**binding, "datasets": ["orders"]}
+    env.runtime.compile_for_sql_execution = env.runtime.query_metrics
+
+    class RegionPolicy:
+        def before_metric_read(self, *, datasets, where, policy_context):
+            assert datasets == {"orders"}
+            return SimpleNamespace(allowed=True, where="orders.region = 'North'")
+
+    datasource_policy["region"] = lambda _: RegionPolicy()
+    args = dict(semantic_tools=env.semantic, db_tool=env.db, project_root=env.root)
+    if has_datasets:
+        result, _ = execute_metric_artifact_query(MetricQueryRequest(metric=REF), **args)
+        assert result.rows == [{"revenue": 17.0}]
+    else:
+        with pytest.raises(DatusException, match="datasets could not be resolved"):
+            execute_metric_artifact_query(MetricQueryRequest(metric=REF), **args)
+        env.db.execute_read_enforced.assert_not_called()

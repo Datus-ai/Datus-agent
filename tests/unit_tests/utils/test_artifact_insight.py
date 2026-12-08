@@ -8,6 +8,7 @@ import pytest
 
 from datus.schemas.gen_visual_dashboard_models import QueryTemplateMetaFile
 from datus.utils.artifact_insight import artifact_revision, build_artifact_insight, query_lineage, query_revision
+from datus.utils.artifact_preview import preview_files
 
 
 def manifest(kind="report"):
@@ -41,13 +42,15 @@ def report_files():
 def test_report_uses_saved_result_and_literal_bindings():
     files = report_files()
     data = build_artifact_insight(manifest(), files)
-    assert data.queries[0].result.rows == [{"amount": 12}]
+    assert data.queries[0].result.row_count == 1
+    assert data.queries[0].result.columns[0].name == "amount"
+    assert "rows" not in data.queries[0].result.model_dump()
     assert data.queries[0].lineage.tables == ["shop.orders"]
     assert data.queries[0].brief.uses.metrics[0].path == ["Sales"]
     assert data.blocks[0].query_ids == ["sales"]
     assert data.blocks_status == "partial"
     assert data.metric_details == []  # No live model lookup for old artifacts.
-    assert data.source_revision == artifact_revision(manifest(), files)
+    assert data.source_revision == artifact_revision(manifest(), preview_files(files))
 
 
 def test_revision_is_order_independent_and_sensitive_to_sql_and_render():

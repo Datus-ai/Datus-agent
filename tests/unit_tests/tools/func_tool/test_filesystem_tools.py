@@ -431,12 +431,14 @@ class TestGlobSearch:
         tool = _make_tool(str(tmp_path))
         result = tool.glob("*.py", "nonexistent")
         assert result.success == 0
+        assert result.error == f"Directory not found: nonexistent (resolved: {tmp_path / 'nonexistent'})"
 
     def test_glob_file_as_directory(self, tmp_path):
         (tmp_path / "file.txt").write_text("x")
         tool = _make_tool(str(tmp_path))
         result = tool.glob("*.py", "file.txt")
         assert result.success == 0
+        assert result.error == f"Path is not a directory: file.txt (resolved: {tmp_path / 'file.txt'})"
 
     def test_glob_ignores_git_directory(self, tmp_path):
         (tmp_path / ".git").mkdir()
@@ -452,10 +454,12 @@ class TestGlobSearch:
 
     def test_glob_empty_results(self, tmp_path):
         tool = _make_tool(str(tmp_path))
-        result = tool.glob("*.xyz_nonexistent")
+        (tmp_path / "src").mkdir()
+        result = tool.glob("src/*.xyz_nonexistent")
         assert result.success == 1
         assert result.result["files"] == []
         assert result.result["truncated"] is False
+        assert result.result["searched_path"] == str(tmp_path / "src")
 
     def test_glob_excludes_gitignore_patterns(self, tmp_path):
         (tmp_path / ".gitignore").write_text("*.log\nbuild/\n__pycache__\n")
@@ -496,6 +500,7 @@ class TestGlobSearch:
 
         assert result.success == 1
         assert result.result["files"] == ["subject/semantic_models/starrocks/metrics/v_udata_ac_info_metrics.yml"]
+        assert "searched_path" not in result.result
 
     def test_glob_truncation(self, tmp_path):
         """Results are truncated when exceeding max_results (200)."""
@@ -568,10 +573,17 @@ class TestGrep:
         assert result.success == 0
         assert "invalid regex" in result.error.lower()
 
-    def test_grep_nonexistent_directory(self, tmp_path):
+    @pytest.mark.parametrize("absolute", [False, True])
+    def test_grep_nonexistent_directory(self, tmp_path, absolute):
         tool = _make_tool(str(tmp_path))
-        result = tool.grep("pattern", "nonexistent")
+        target = tmp_path / "missing"
+        if absolute:
+            # An external path already uses an absolute display.
+            target = tmp_path.parent / f"{tmp_path.name}-outside"
+        result = tool.grep("pattern", str(target) if absolute else "missing")
         assert result.success == 0
+        expected = str(target) if absolute else f"missing (resolved: {target})"
+        assert result.error == f"Path not found: {expected}"
 
     def test_grep_returns_line_numbers(self, tmp_path):
         (tmp_path / "code.py").write_text("line1\ntarget\nline3\n")
@@ -608,6 +620,7 @@ class TestGrep:
         assert len(result.result["matches"]) == 2
         assert result.result["matches"][0]["line"] == 1
         assert result.result["matches"][1]["line"] == 3
+        assert "searched_path" not in result.result
 
     def test_grep_single_file_no_match(self, tmp_path):
         f = tmp_path / "empty.py"
@@ -616,6 +629,7 @@ class TestGrep:
         result = tool.grep("missing", "empty.py")
         assert result.success == 1
         assert result.result["matches"] == []
+        assert result.result["searched_path"] == str(f)
 
     def test_grep_file_not_dir_error_gone(self, tmp_path):
         f = tmp_path / "code.sql"
@@ -793,10 +807,12 @@ class TestPathZones:
         project.mkdir(parents=True)
         dags = workspace / "proj" / "dags"
         dags.mkdir()
+        archive = tmp_path / "sessions" / "current" / "data"
         tool = FilesystemFuncTool(
             root_path=str(project),
             current_node="chat",
             strict=True,
+            session_data_dir=str(archive),
             path_allowlist=PathAllowlist.from_dict({"allow_write": [str(dags)]}),
         )
         result = tool.glob("**/*.py", str(workspace))
@@ -804,6 +820,7 @@ class TestPathZones:
         assert str(workspace.resolve()) in (result.error or "")
         assert str(project.resolve()) in (result.error or "")
         assert str(dags.resolve()) in (result.error or "")
+        assert f"session archive (read-only): {archive.resolve()}" in result.error
 
     def test_strict_allows_internal_and_whitelist(self, tmp_path):
         """Strict mode must NOT break project-internal / whitelist access —

@@ -4,15 +4,14 @@ As a SQL expert for {{ dialect }} databases, analyze the user's question and dat
    - Keyword match (table/column names)
    - Table relationships (foreign keys)
    - Time range coverage
-2. Explain why other tables are excluded
-3. Output JSON with:
-   - Matched tables (sorted by relevance) with full table name: 
+2. Rank matched tables by relevance and use their fully qualified names.
+3. Give the reasons each matched table is relevant in its `reasons` array.
 
 Required input:
 - Business question
 - Database DDL
 
-Example output:
+Return ONLY valid JSON. Use an array of matched tables with the following structure.
 
 ```json
 [
@@ -21,5 +20,5 @@ Example output:
     "score": 0.8,
     "reasons": ["has 'order_date' field", "links to customers"]
   }
-]//...
-``` 
+]
+```

@@ -38,6 +38,139 @@ from datus.tools.proxy.tool_result_channel import ToolResultChannel
 
 
 @pytest.mark.asyncio
+async def test_subagent_result_with_action_timestamps_is_saved_in_wire_format():
+    task = ChatTask(session_id="task-errors", asyncio_task=MagicMock())
+    manager = ChatTaskManager()
+    timestamp = datetime(2026, 11, 23, 8, 52, 43)
+    event = SSEEvent(
+        id=1,
+        event="message",
+        data=SSEMessageData(
+            type=SSEDataType.CREATE_MESSAGE,
+            payload=SSEMessagePayload(
+                message_id="task-result",
+                role="assistant",
+                content=[
+                    IMessageContent(
+                        type="call-tool-result",
+                        payload={
+                            "callToolId": "delegate",
+                            "result": {"success": 0, "result": {"action_history": [{"end_time": timestamp}]}},
+                        },
+                    )
+                ],
+            ),
+        ),
+    )
+
+    await manager._push_event(task, event)
+
+    saved = task.tool_result_contents["tool-result:delegate"]["parts"][0]
+    assert saved["payload"]["result"]["result"]["action_history"][0]["end_time"] == "2026-11-23T08:52:43"
+
+
+@pytest.mark.asyncio
+async def test_semantic_diff_only_appears_in_overlapping_authoring_turns(tmp_path, real_agent_config):
+    """Each authoring turn reports its own files; a concurrent metric query reports none."""
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import SUBAGENT_COMPLETE_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
+
+    author_file = "subject/semantic_models/ds/model.yaml"
+    editor_file = "subject/semantic_models/other_ds/model.yaml"
+    (tmp_path / author_file).parent.mkdir(parents=True)
+    (tmp_path / editor_file).parent.mkdir(parents=True)
+    (tmp_path / author_file).write_text("# before\n")
+    real_agent_config._project_root = tmp_path
+    ready = {name: asyncio.Event() for name in ("reader", "editor")}
+    model_written = asyncio.Event()
+
+    class FakeNode:
+        permission_manager = PermissionManager(global_config=get_profile("auto"), active_profile="auto")
+        proxied_tool_names = set()
+
+        def __init__(self, session_id):
+            self.session_id = session_id
+
+        def get_node_name(self):
+            return "chat"
+
+        async def execute_stream_with_interactions(self, action_history_manager):
+            if self.session_id == "author":
+                for started in ready.values():
+                    await started.wait()
+                (tmp_path / author_file).write_text("# authored\n")
+                model_written.set()
+                yield ActionHistory(
+                    action_id="semantic-modeler",
+                    role=ActionRole.ASSISTANT,
+                    action_type="semantic_modeling_response",
+                    input={"_node_class": "semantic_modeling"},
+                    output={"success": True, "semantic_models": [author_file]},
+                    status=ActionStatus.SUCCESS,
+                )
+                yield ActionHistory(
+                    action_id="semantic-modeler-complete",
+                    role=ActionRole.SYSTEM,
+                    action_type=SUBAGENT_COMPLETE_ACTION_TYPE,
+                    output={"subagent_type": "semantic_modeling", "tool_count": 1},
+                    status=ActionStatus.SUCCESS,
+                )
+                return
+
+            ready[self.session_id].set()
+            await model_written.wait()
+            tool = "query_metrics" if self.session_id == "reader" else "upsert_osi_metrics"
+            if self.session_id == "editor":
+                (tmp_path / editor_file).write_text("# updated by another author\n")
+            yield ActionHistory(
+                action_id=f"complete_{self.session_id}",
+                role=ActionRole.TOOL,
+                action_type=tool,
+                input={"function_name": tool},
+                output={
+                    "success": True,
+                    "raw_output": {
+                        "success": 1,
+                        "result": {"semantic_model_file": str(tmp_path / editor_file), "created": ["metric"]},
+                    },
+                },
+                status=ActionStatus.SUCCESS,
+            )
+
+        async def get_last_turn_usage(self):
+            return None
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, node_id, **kwargs: FakeNode(node_id)
+    manager._create_node_input = lambda **kwargs: SimpleNamespace(**kwargs)
+    try:
+        tasks = [
+            await manager.start_chat(real_agent_config, StreamChatInput(message=name, source="web", session_id=name))
+            for name in ("reader", "author", "editor")
+        ]
+        await asyncio.wait_for(asyncio.gather(*(task.asyncio_task for task in tasks)), timeout=6)
+        assert {task.session_id: task.status for task in tasks} == dict.fromkeys(
+            ("reader", "author", "editor"), "completed"
+        )
+
+        diffs = {
+            task.session_id: [
+                part.payload
+                for event in task.events
+                if isinstance(event.data, SSEMessageData)
+                for part in event.data.payload.content
+                if part.type == "semantic-model-diff"
+            ]
+            for task in tasks
+        }
+        assert {session: len(cards) for session, cards in diffs.items()} == {"reader": 0, "author": 1, "editor": 1}
+        assert [change["filePath"] for change in diffs["author"][0]["files"]] == [author_file]
+        assert [change["filePath"] for change in diffs["editor"][0]["files"]] == [editor_file]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["added", "modified", "deleted", "rollback", "error", "cancelled"])
 async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path, real_agent_config, outcome):
     """Aggregate each terminal outcome into one replayable diff without adding history content."""
@@ -67,6 +200,15 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
             model.write_text("metrics: [retained, new]\n")
             if outcome == "deleted":
                 model.unlink()
+            tool = "delete_file" if outcome == "deleted" else "write_file"
+            yield ActionHistory(
+                action_id="complete_write",
+                role=ActionRole.TOOL,
+                action_type=tool,
+                input={"function_name": tool, "arguments": {"path": str(model)}},
+                output={"success": True},
+                status=ActionStatus.SUCCESS,
+            )
             if outcome == "error":
                 raise RuntimeError("terminal failure")
             if outcome == "cancelled":
@@ -97,6 +239,7 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
         task,
         real_agent_config,
         StreamChatInput(message="update metrics", source="web", session_id="semantic-turn"),
+        sub_agent_id="semantic_modeling",
     )
     notifications = [
         event
@@ -126,7 +269,11 @@ async def test_turn_emits_one_final_semantic_diff_without_persisting_it(tmp_path
     replayed = [item async for item in manager.consume_events(task, start_from=0)]
     assert [item for item in replayed if item in notifications] == notifications
     assert not task.message_contents
-    assert not task.tool_result_contents
+    assert all(
+        part["type"] != "semantic-model-diff"
+        for result in task.tool_result_contents.values()
+        for part in result["parts"]
+    )
     assert task.node is None
     assert task.llm_session_id == "llm-semantic-diff"
     reference = weakref.ref(node)
@@ -144,6 +291,7 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     """Keep SSE consumers open until the final diff survives repeated stop requests."""
     from datus.api.models.cli_models import StreamChatInput
     from datus.api.services.semantic_model_diff import SemanticModelSnapshot
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 
     root = tmp_path / "subject" / "semantic_models" / "ds"
     root.mkdir(parents=True)
@@ -159,6 +307,14 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     async def write_then_stream(action_history_manager):
         """Change the real YAML before the fake model reaches its terminal outcome."""
         model.write_text("metrics: [final]\n")
+        yield ActionHistory(
+            action_id="complete_write",
+            role=ActionRole.TOOL,
+            action_type="write_file",
+            input={"function_name": "write_file", "arguments": {"path": str(model)}},
+            output={"success": True},
+            status=ActionStatus.SUCCESS,
+        )
         async for action in stream(action_history_manager):
             yield action
 
@@ -177,11 +333,11 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
     changes = SemanticModelSnapshot.changes
     push_event = manager._push_event
 
-    def blocked_changes(snapshot):
+    def blocked_changes(snapshot, paths):
         """Hold the worker scan while the run receives several cancellations."""
         loop.call_soon_threadsafe(scan_started.set)
         assert release_scan.wait(timeout=3)
-        return changes(snapshot)
+        return changes(snapshot, paths)
 
     async def blocked_publication(current, event):
         """Hold the actual SSE append to verify consumers cannot finish early."""
@@ -201,6 +357,7 @@ async def test_repeated_cancellation_drains_semantic_diff_before_terminal_state(
             task,
             real_agent_config,
             StreamChatInput(message="update metrics", source="web", session_id=task.session_id),
+            sub_agent_id="semantic_modeling",
         )
     )
     task.asyncio_task = runner
@@ -1475,25 +1632,96 @@ class TestStartChat:
     """Tests for start_chat — background task creation."""
 
     @pytest.mark.parametrize("type_field", ["node_class", "type"])
-    async def test_old_custom_report_streams_migration_error(self, real_agent_config, type_field):
+    async def test_unknown_custom_type_streams_an_error(self, real_agent_config, type_field):
         from datus.api.models.cli_models import StreamChatInput
 
-        real_agent_config.agentic_nodes["legacy_report"] = {
-            "id": "legacy-report-id",
-            type_field: "gen_report",
+        real_agent_config.agentic_nodes["custom_agent"] = {
+            "id": "custom-agent-id",
+            type_field: "unknown_type",
         }
         manager = ChatTaskManager()
-        request = StreamChatInput(message="Create a sales report", session_id="legacy-report-session")
+        request = StreamChatInput(message="Analyze sales", session_id="custom-agent-session")
 
-        task = await manager.start_chat(real_agent_config, request, sub_agent_id="legacy-report-id")
+        task = await manager.start_chat(real_agent_config, request, sub_agent_id="custom-agent-id")
         await task.asyncio_task
         events = [event async for event in manager.consume_events(task)]
 
         assert task.status == "error"
         error = next(event.data for event in events if event.event == "error")
-        assert "legacy_report" in error.error
-        assert "Subagent 'gen_report' does not exist" in error.error
-        assert "Use 'gen_visual_report' instead" in error.error
+        assert "Unknown subagent type 'unknown_type' configured for 'custom_agent'" in error.error
+
+    @pytest.mark.parametrize(
+        ("subagent_id", "interactive", "injected"),
+        [(None, True, True), ("gen_sql", True, False), (None, False, False)],
+    )
+    async def test_host_tools_bind_only_to_the_interactive_main_node(
+        self, real_agent_config, mock_llm_create, monkeypatch, subagent_id, interactive, injected
+    ):
+        from agents import function_tool
+
+        from datus.agent.node.chat_agentic_node import ChatAgenticNode
+        from datus.api.models.cli_models import StreamChatInput
+        from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+        from datus.tools.registry.contracts import ToolDefinition, register_tool_definition
+
+        @function_tool
+        def host_status() -> str:
+            """Read host status."""
+            return "ready"
+
+        register_tool_definition(host_status, ToolDefinition("host_tools.host_status", "read", False))
+        event_loop_thread = threading.get_ident()
+        thread_ids = {}
+        original_install = ChatAgenticNode.install_host_tools
+
+        def bind(node):
+            thread_ids["bind"] = threading.get_ident()
+            return [host_status]
+
+        def install(node, tools):
+            thread_ids["install"] = threading.get_ident()
+            return original_install(node, tools)
+
+        binder = MagicMock(side_effect=bind)
+        monkeypatch.setattr(ChatAgenticNode, "install_host_tools", install)
+        seen_tools = []
+
+        async def execute(node, action_history_manager):
+            seen_tools.extend(tool.name for tool in node.tools)
+            yield ActionHistory(
+                action_id="answer",
+                role=ActionRole.ASSISTANT,
+                action_type="chat_response",
+                messages="done",
+                input={},
+                output={"response": "done"},
+                status=ActionStatus.SUCCESS,
+            )
+
+        monkeypatch.setattr(ChatAgenticNode, "execute_stream_with_interactions", execute)
+        manager = ChatTaskManager()
+
+        def create_node(config, subagent_id, node_id, **kwargs):
+            return ChatAgenticNode(node_id, "Chat", "chat", agent_config=config)
+
+        # Exercise the dispatch guard even when a host returns a chat node
+        # for a targeted request.
+        monkeypatch.setattr(manager, "_create_node", create_node)
+        task = await manager.start_chat(
+            real_agent_config,
+            StreamChatInput(message="check status", interactive=interactive),
+            sub_agent_id=subagent_id,
+            tool_binder=binder,
+        )
+        await task.asyncio_task
+
+        assert task.status == "completed"
+        assert ("host_status" in seen_tools) is injected
+        assert binder.call_count == int(injected)
+        if injected:
+            assert thread_ids["bind"] == thread_ids["install"] != event_loop_thread
+        else:
+            assert thread_ids == {}
 
     async def test_start_chat_creates_task(self, real_agent_config, mock_llm_create):
         """start_chat creates a ChatTask and returns it."""
@@ -1785,6 +2013,7 @@ class TestResolveAtContext:
             tables = manager._resolve_table_paths(real_agent_config, ["db.schema.table"])
 
         assert [t.table_name for t in tables] == ["table"]
+        assert tables[0].reference_path == "db.schema.table"
 
     def test_metric_store_failure_degrades_to_hint(self, real_agent_config):
         """A store failure yields no typed metric but a look-up hint (not a silent drop)."""
@@ -2830,16 +3059,22 @@ class TestStartChatDatasourceOverride:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "selection,expected",
+        "warehouse,selection,expected",
         [
-            ({"catalog": "cat_b"}, {"catalog": "cat_b"}),
-            ({"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
-            ({"database": "other"}, {"catalog": "cat_a", "database": "other"}),
-            ({}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (False, {"catalog": "cat_b"}, {"catalog": "cat_b"}),
+            (False, {"db_schema": ""}, {"catalog": "cat_a", "database": "analytics"}),
+            (False, {"database": "other"}, {"catalog": "cat_a", "database": "other"}),
+            (False, {}, {"catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}),
+            (True, {"database": "", "db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"db_schema": "orders"}, {"catalog": "cat_a", "schema": "orders"}),
+            (True, {"catalog": "cat_b", "db_schema": ""}, {"catalog": "cat_b"}),
+            (True, {"catalog": "configured"}, {"catalog": "configured"}),
+            (True, {"db_schema": ""}, {"catalog": "cat_a"}),
+            (True, {}, {"catalog": "cat_a", "schema": "tenant_a"}),
         ],
     )
     async def test_parent_changes_invalidate_children_and_empty_schema_is_explicit(
-        self, real_agent_config, monkeypatch, selection, expected
+        self, real_agent_config, monkeypatch, warehouse, selection, expected
     ):
         import json
 
@@ -2848,7 +3083,11 @@ class TestStartChatDatasourceOverride:
         source = real_agent_config.current_datasource
         cfg = real_agent_config.current_db_config()
         cfg.catalog, cfg.database, cfg.schema = "cat_a", "analytics", "tenant_a"
-        previous = {"datasource": source, "catalog": "cat_a", "database": "analytics", "schema": "tenant_a"}
+        if warehouse:
+            cfg.type, cfg.extra, cfg.database = "databricks", {"warehouse_id": "wh"}, ""
+        if selection.get("catalog") == "configured":
+            cfg.catalog = "configured"
+        previous = {"datasource": source, "catalog": "cat_a", "database": cfg.database, "schema": "tenant_a"}
         manager = ChatTaskManager()
         sessions = MagicMock()
         sessions.load_session_meta.return_value = json.dumps(previous)
@@ -2942,80 +3181,137 @@ class TestStartChatDatasourceOverride:
         assert captured["db_schema"] == "picked_schema"
 
 
-class TestMatchTableEntry:
-    """_match_table_entry — resilient @Table resolution when the picker's
-    fullName (live introspection) diverges from the metadata-store key."""
-
-    FLAT = {
-        "sample_shop.main.raw_stores": {
-            "table_name": "raw_stores",
-            "database_name": "sample_shop",
-            "schema_name": "main",
-            "definition": "x",
-            "identifier": "i",
-        },
-        "sample_shop.main.raw_orders": {
-            "table_name": "raw_orders",
-            "database_name": "sample_shop",
-            "schema_name": "main",
-            "definition": "x",
-            "identifier": "i",
-        },
+def test_catalog_reference_resolves_to_its_selected_namespace():
+    coordinates = {
+        "catalog_name": "default_catalog",
+        "database_name": "shop",
+        "schema_name": "",
+        "table_name": "revenue",
     }
+    other = {**coordinates, "catalog_name": "other_catalog"}
+    omitted = {**coordinates, "catalog_name": ""}
+    match = ChatTaskManager._match_table_entry({"other": other, "legacy": omitted}, coordinates)
+    assert match == omitted
+    assert ChatTaskManager._match_table_entry({"other": other}, coordinates) is None
 
-    def test_catalog_prefix_mismatch_resolves(self):
-        entry = ChatTaskManager._match_table_entry(self.FLAT, "default_catalog.sample_shop.raw_stores")
-        assert entry and entry["table_name"] == "raw_stores"
 
-    def test_bare_db_table_resolves(self):
-        entry = ChatTaskManager._match_table_entry(self.FLAT, "sample_shop.raw_stores")
-        assert entry and entry["table_name"] == "raw_stores"
+def test_catalog_reference_paths_are_restricted_to_the_subagent_scope():
+    from types import SimpleNamespace
 
-    def test_unknown_table_returns_none(self):
-        assert ChatTaskManager._match_table_entry(self.FLAT, "default_catalog.sample_shop.nope") is None
+    from datus.api.services.chat_task_manager import _scoped_table_paths
 
-    def test_ambiguous_without_db_returns_none(self):
-        amb = {
-            "db1.t": {"table_name": "t", "database_name": "db1"},
-            "db2.t": {"table_name": "t", "database_name": "db2"},
+    scope = {"datasource": "warehouse", "tables": "default_catalog.shop.revenue"}
+    config = SimpleNamespace(
+        agentic_nodes={"sql": {"id": "agent_id"}},
+        sub_agent_config=lambda name: {"scoped_context": scope},
+        current_datasource="warehouse",
+        db_type="starrocks",
+    )
+    paths = ["default_catalog.shop.revenue", "default_catalog.shop.orders", "other_catalog.shop.revenue"]
+    assert _scoped_table_paths(config, "agent_id", paths) == ["default_catalog.shop.revenue"]
+    assert _scoped_table_paths(config, None, paths) == paths
+
+    scope["tables"] = "default_catalog.shop.*"
+    assert _scoped_table_paths(config, "agent_id", paths) == paths[:2]
+    config.current_datasource = "other"
+    assert _scoped_table_paths(config, "agent_id", paths) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dispatched_id", "requested_id", "expected"),
+    [
+        ("sales-id", None, ["sales_view"]),
+        ("sales-id", "finance-id", ["sales_view"]),
+        (None, "sales-id", ["sales_view", "finance_view"]),
+    ],
+)
+async def test_chat_table_references_follow_the_dispatched_node(
+    real_agent_config, dispatched_id, requested_id, expected
+):
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    real_agent_config.agentic_nodes.update(
+        {
+            "sales": {"id": "sales-id", "scoped_context": {"tables": "sales_view"}},
+            "finance": {"id": "finance-id", "scoped_context": {"tables": "finance_view"}},
         }
-        assert ChatTaskManager._match_table_entry(amb, "t") is None
+    )
 
-    def test_ambiguous_disambiguated_by_db(self):
-        amb = {
-            "db1.t": {"table_name": "t", "database_name": "db1"},
-            "db2.t": {"table_name": "t", "database_name": "db2"},
-        }
-        entry = ChatTaskManager._match_table_entry(amb, "db2.t")
-        assert entry and entry["database_name"] == "db2"
+    class FakeNode:
+        session_id = "s-dispatched-table-scope"
 
-    def test_sqlite_single_level_resolves(self):
-        flat = {"raw_stores": {"table_name": "raw_stores", "definition": "x"}}
-        entry = ChatTaskManager._match_table_entry(flat, "raw_stores")
-        assert entry and entry["table_name"] == "raw_stores"
+        async def execute_stream_with_interactions(self, action_history_manager):
+            yield ActionHistory(
+                action_id="final",
+                role=ActionRole.ASSISTANT,
+                action_type="chat_response",
+                output={"response": "done"},
+                status=ActionStatus.SUCCESS,
+            )
+
+        async def get_last_turn_usage(self):
+            return None
+
+    node = FakeNode()
+    manager = ChatTaskManager(node_factory=lambda **kwargs: node)
+    request = StreamChatInput(
+        message="Query views", subagent_id=requested_id, table_paths=["sales_view", "finance_view"]
+    )
+    task = await manager.start_chat(real_agent_config, request, sub_agent_id=dispatched_id)
+    await task.asyncio_task
+
+    assert task.status == "completed", task.error
+    assert [table.reference_path for table in node.input.schemas] == expected
 
 
-class TestSynthesizeTableEntry:
-    """_synthesize_table_entry — name-only fallback when the metadata store
-    can't resolve a picked @Table (KB not indexed for the datasource)."""
+@pytest.mark.parametrize("entry", [{"id": "agent_id"}, {"id": "agent_id", "scoped_context": {}}])
+def test_named_subagent_cannot_reference_tables_without_a_scope(entry):
+    from types import SimpleNamespace
 
-    def test_three_part_path(self):
-        from datus.schemas.node_models import TableSchema
+    from datus.api.services.chat_task_manager import _scoped_table_paths
 
-        entry = ChatTaskManager._synthesize_table_entry("default_catalog.sample_shop.raw_orders")
-        assert entry["table_name"] == "raw_orders"
-        assert entry["database_name"] == "sample_shop"
-        # Must build a valid TableSchema and render to its own name in the prompt.
-        ts = TableSchema.from_dict(entry)
-        assert TableSchema.table_names_to_prompt([ts]) == "raw_orders"
+    config = SimpleNamespace(
+        agentic_nodes={"sql": entry},
+        sub_agent_config=lambda name: entry,
+        current_datasource="warehouse",
+        db_type="starrocks",
+    )
+    paths = ["default_catalog.shop.revenue"]
+    assert _scoped_table_paths(config, "agent_id", paths) == []
+    assert _scoped_table_paths(config, None, paths) == paths
 
-    def test_single_segment(self):
-        entry = ChatTaskManager._synthesize_table_entry("raw_orders")
-        assert entry["table_name"] == "raw_orders"
-        assert entry["database_name"] == ""
 
-    def test_empty_path(self):
-        assert ChatTaskManager._synthesize_table_entry("") is None
+@pytest.mark.parametrize(
+    ("grouped", "datasource", "expected"),
+    [
+        ({}, "warehouse", []),
+        ({"other": "*"}, "warehouse", []),
+        ({"warehouse": ""}, "warehouse", []),
+        ({"other": 'warehouse.public."sales.daily"'}, "other", ['warehouse.public."sales.daily"']),
+        (None, "warehouse", ['warehouse.public."sales.daily"', "warehouse.public.orders"]),
+    ],
+)
+def test_chat_references_respect_an_explicit_datasource_map(grouped, datasource, expected):
+    from types import SimpleNamespace
+
+    from datus.api.services.chat_task_manager import _scoped_table_paths
+
+    scope = {
+        "datasource": "warehouse",
+        "tables": "warehouse.public.*",
+        "tables_by_datasource": grouped,
+    }
+    entry = {"id": "agent_id", "scoped_context": scope}
+    config = SimpleNamespace(
+        agentic_nodes={"sql": entry},
+        sub_agent_config=lambda name: entry,
+        current_datasource=datasource,
+        db_type="duckdb",
+    )
+    paths = ['warehouse.public."sales.daily"', "warehouse.public.orders"]
+    assert _scoped_table_paths(config, "agent_id", paths) == expected
 
 
 class TestSplitSubjectPath:
@@ -4030,3 +4326,106 @@ async def test_shutdown_during_metadata_loading_prevents_late_registration(real_
         release.set()
         await asyncio.gather(registering, return_exceptions=True)
         await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_type,outcome,body,failed",
+    [
+        ("final_response", None, '{"status":"generated","output":"example"}', False),
+        ("final_response", None, "Semantic model changes were not published.", True),
+        ("final_response", "generated", "Validated files saved to the project.", False),
+        ("message", "generated", "Validated files saved to the project.", False),
+        ("final_response", "blocked", "Choose the model to edit.", True),
+        ("final_response", "kb_sync_failed", "Saved files: orders.yaml. KB synchronization requires recovery.", True),
+    ],
+)
+async def test_deferred_model_result_replays_host_display(real_agent_config, terminal_type, outcome, body, failed):
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.api.services.chat_service import ChatService
+    from datus.models.session_manager import SessionManager
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    sid = "semantic_modeling_session_replay"
+    storage = SessionManager(session_dir=real_agent_config.session_dir)
+    session = storage.get_session(sid)
+    raw = '{"status":"generated","output":"proposed delivery"}'
+
+    retained = (
+        {"semantic_models": ["orders.yaml"], "recovery": {"required": True, "files_retained": True}}
+        if outcome == "kb_sync_failed"
+        else {}
+    )
+
+    class Node:
+        session_id = sid
+
+        def get_node_name(self):
+            return "semantic_modeling"
+
+        async def get_last_turn_usage(self):
+            return None
+
+        async def execute_stream_with_interactions(self, history):
+            await session.add_items(
+                [
+                    {"role": "user", "content": "check"},
+                    {"role": "assistant", "content": "Partial draft"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "output_text", "text": "terminal preface"},
+                            {"type": "output_text", "text": raw},
+                        ],
+                    },
+                ]
+            )
+            source = {"_node_class": "semantic_modeling", "_defer_model_output": True}
+            for kind, output in [
+                ("compact_summary", {"summary": "Earlier context compacted"}),
+                ("thinking_delta", {"delta": raw}),
+                ("response", {"raw_output": "Partial draft", "is_thinking": False}),
+                (terminal_type, {"response": raw}),
+                (
+                    "semantic_modeling_response",
+                    {
+                        "response": body,
+                        "error": body if failed else None,
+                        "success": not failed,
+                        "status": outcome,
+                        **retained,
+                    },
+                ),
+            ]:
+                yield ActionHistory(
+                    action_id=kind,
+                    action_type=kind,
+                    role=ActionRole.ASSISTANT,
+                    input=source,
+                    output=output,
+                    status=ActionStatus.FAILED
+                    if failed and kind == "semantic_modeling_response"
+                    else ActionStatus.SUCCESS,
+                )
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, **kwargs: Node()
+    task = ChatTask(session_id=sid, asyncio_task=MagicMock())
+    await manager._run_loop(
+        task, real_agent_config, StreamChatInput(message="check", session_id=sid, stream_response=True)
+    )
+    assert task.status == ("error" if failed else "completed")
+    assert task.error == (body if failed else None)
+    live = [
+        part
+        for event in task.events
+        if event.event == "message" and event.data.payload.role == "assistant"
+        for part in event.data.payload.content
+        if part.type in ("markdown", "error", "thinking", "thinking-delta")
+    ]
+    assert live.pop(0).payload["kind"] == "compact_summary"
+    assert [(p.type, p.payload["content"]) for p in live] == [("error" if failed else "markdown", body)]
+    assert live[0].payload == {"content": body, **({"status": outcome} if outcome else {}), **retained}
+    history = ChatService(real_agent_config).get_history(sid)
+    replay = [part for msg in history.data.messages if msg.role == "assistant" for part in msg.content]
+    assert replay == live

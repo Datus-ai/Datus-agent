@@ -5,7 +5,7 @@
 """Shared runtime for semantic authoring agentic nodes."""
 
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
+from typing import Any, AsyncGenerator, ClassVar, Dict, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -34,6 +34,13 @@ class SemanticAuthoringAgenticNode(AgenticNode):
     - Dosi runtime integration
     - Session-based conversation management
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "semantic_authoring"
     INCLUDE_OSI_CORE_SPEC = False
@@ -119,7 +126,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
                     yield action
             finally:
                 result = getattr(self, "result", None)
-                if result is not None and not getattr(result, "success", False):
+                if not (result is not None and getattr(result, "success", False)):
                     workspace = getattr(self, "semantic_model_workspace", None)
                     try:
                         if workspace is not None and workspace.rollback_failed_authoring():
@@ -136,49 +143,27 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         if self.osi_target_tools is not None:
             self.osi_target_tools.invalidate_inventory()
 
-    def _ensure_bash_tool_in_tools(self) -> None:
-        """Keep semantic authoring on its narrow filesystem surface."""
-
     def _make_filesystem_tool(self, **kwargs):
         """Build restricted model-file access with request-local authoring state."""
         from datus.configuration.inherited_memory_overrides import get_inherited_memory
 
         filesystem_tool_cls = kwargs.pop("filesystem_tool_cls", SemanticModelFilesystemTools)
 
-        root_path = kwargs.pop("root_path", None) or self._resolve_workspace_root()
-        datus_home = kwargs.pop("datus_home", None)
-        if datus_home is None and self.agent_config is not None:
-            path_manager = getattr(self.agent_config, "path_manager", None)
-            if path_manager is not None:
-                try:
-                    datus_home = str(path_manager.datus_home)
-                except Exception:
-                    datus_home = None
-        strict = kwargs.pop("strict", None)
-        if strict is None:
-            strict = self._resolve_filesystem_strict()
         current_node = kwargs.pop("current_node", None) or self.get_node_name()
         inherited_memory_node = kwargs.pop("inherited_memory_node", None)
         if inherited_memory_node is None:
             inherited_memory_node = get_inherited_memory(current_node)
-        session_data_dir = kwargs.pop("session_data_dir", None) or self._resolve_session_data_dir()
         mutation_callback = kwargs.pop(
             "mutation_callback",
             self.generation_evidence.record_artifact_mutation,
         )
-        path_allowlist = kwargs.pop("path_allowlist", None) or self._resolve_filesystem_allowlist()
-        return filesystem_tool_cls(
-            root_path=root_path,
+        return super()._make_filesystem_tool(
+            tool_cls=filesystem_tool_cls,
             current_node=current_node,
-            datus_home=datus_home,
-            strict=strict,
             inherited_memory_node=inherited_memory_node,
-            session_data_dir=session_data_dir,
             mutation_callback=mutation_callback,
             osi_target_state=self.osi_target_state,
             generation_evidence=self.generation_evidence,
-            path_allowlist=path_allowlist,
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(path_allowlist),
             **kwargs,
         )
 
@@ -208,66 +193,9 @@ class SemanticAuthoringAgenticNode(AgenticNode):
             reference_dir=reference_dir,
         )
 
-    def _setup_semantic_tools(self):
-        """Setup semantic tools for metrics querying and exploration."""
-        try:
-            from datus.tools.func_tool.semantic_tools import SemanticTools
-
-            # Initialize semantic func tool
-            self.semantic_tools = SemanticTools(
-                agent_config=self.agent_config,
-                sub_agent_name=self.NODE_NAME,
-                generation_evidence=self.generation_evidence,
-                runtime_db_context_provider=self._semantic_runtime_db_context,
-                warehouse_dry_run_provider=self._warehouse_dry_run_compiled_sql,
-                semantic_model_path_provider=lambda: self.osi_target_state.selected_path,
-                semantic_metric_names_provider=self._semantic_validation_metric_names,
-            )
-
-            # Add all available tools from semantic func tool
-            semantic_tools = [
-                tool
-                for tool in self.semantic_tools.available_tools()
-                if tool.name in {"get_metric", "query_metrics", "validate_semantic"}
-            ]
-            self.tools.extend(semantic_tools)
-
-            tool_names = [tool.name for tool in semantic_tools]
-            logger.info(f"Added Dosi semantic tools: {', '.join(tool_names)}")
-
-        except Exception as e:
-            logger.error(f"Failed to setup semantic tools: {e}")
-
     def _semantic_validation_metric_names(self) -> List[str]:
         """Return present touched metrics for same-pass compile evidence."""
-        state = self.osi_target_state
-        path = state.selected_path
-        if not path or not state.touched_metric_names or not self.generation_tools:
-            return []
-        current_names = self.generation_tools.extract_osi_metric_names(path)
-        present, _ = state.partition_touched_metrics(current_names)
-        return present
-
-    def _setup_db_tools(self, *, expose_tools: bool = True):
-        """Setup the database helper, optionally without exposing LLM tools."""
-        try:
-            from datus.tools.func_tool import DBFuncTool
-
-            self.db_func_tool = DBFuncTool(
-                # Same anchor the filesystem tools use, so a path the model got
-                # from glob resolves identically in load_file_as_table.
-                filesystem_root=self._resolve_workspace_root(),
-                agent_config=self.agent_config,
-                sub_agent_name=self.NODE_NAME,
-                read_only=not expose_tools,
-            )
-            if expose_tools:
-                self.tools.extend(self.db_func_tool.available_tools())
-                logger.debug("Added database tools from DBFuncTool")
-            else:
-                logger.debug("Initialized internal read-only database helper")
-        except Exception as e:
-            logger.error(f"Failed to setup database tools: {e}")
+        return self.authoring_session.validation_metric_names()
 
     def _warehouse_dry_run_compiled_sql(self, sql: str) -> Dict[str, Any]:
         """Validate adapter-compiled SQL with a read-only warehouse EXPLAIN."""
@@ -349,6 +277,7 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         meta["semantic_target_scope"] = "agent_bound_v4"
         meta["semantic_evidence_policy"] = "direct_sql_and_business_checks_v2"
         meta["metric_identity_policy"] = "cuid2_v1"
+        meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
         meta.update(authoring_prompt_snapshot_meta(self.agent_config, self.NODE_NAME))
         return meta
 

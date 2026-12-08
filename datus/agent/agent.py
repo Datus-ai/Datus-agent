@@ -598,6 +598,7 @@ class Agent:
                         table_type=self.args.schema_linking_type,
                         init_catalog_name=self.args.catalog or "",
                         init_database_name=self.args.database_name or "",
+                        init_schema_name=getattr(self.args, "schema_name", None),
                         pool_size=pool_size,
                     )
                 elif benchmark_platform == "spider2":

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.agent_config_loader import load_agent_config
@@ -33,9 +34,8 @@ TESTS_ROOT = Path(__file__).parent.parent  # tests/
 CONF_DIR = TESTS_ROOT / "conf"
 SKILLS_DIR = TESTS_ROOT / "data" / "skills"
 
-# Real LLM integration test paths
-REAL_SKILLS_DIR = Path.home() / ".datus" / "skills"
-REAL_SQLITE_DB = Path.home() / ".datus" / "benchmark" / "california_schools" / "california_schools.sqlite"
+# Versioned fixtures for real-model Skill execution, copied per test module.
+SKILL_SQLITE_DB = TESTS_ROOT.parent / "datus" / "sample_data" / "california_schools" / "california_schools.sqlite"
 
 
 @dataclass(frozen=True)
@@ -44,19 +44,6 @@ class RequiredPostgresqlStorage:
 
     rdb_config: Any
     vector_config: Any
-
-
-@dataclass(frozen=True)
-class P0ExternalSources:
-    """Source checkouts required by the deterministic P0 integration suites."""
-
-    storage_adapters: Path
-    sql_policies: Path
-    datus_plugins: Path
-
-    @property
-    def superset_plugin(self) -> Path:
-        return self.datus_plugins / "datus-superset-plugin"
 
 
 @dataclass(frozen=True)
@@ -72,7 +59,10 @@ class ManagedPluginRuntime:
         check: bool = True,
         cwd: Path | None = None,
         timeout: float | None = None,
+        stdin: str | None = None,
+        sensitive_stdin: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        __tracebackhide__ = True
         host_home = Path.home()
         env = os.environ.copy()
         # Keep build caches and rustup's toolchain selection when isolating the
@@ -86,8 +76,10 @@ class ManagedPluginRuntime:
             completed = subprocess.run(
                 command,
                 check=False,
-                capture_output=True,
+                stdout=subprocess.DEVNULL if sensitive_stdin else subprocess.PIPE,
+                stderr=subprocess.DEVNULL if sensitive_stdin else subprocess.PIPE,
                 text=True,
+                input=stdin,
                 env=env,
                 cwd=cwd or self.home,
                 timeout=timeout,
@@ -95,18 +87,23 @@ class ManagedPluginRuntime:
         except subprocess.TimeoutExpired as exc:
             # pytest runs with --showlocals. Do not retain provider credentials
             # in a traceback frame when a managed command times out.
-            env.clear()
             raise subprocess.TimeoutExpired(
                 exc.cmd,
                 exc.timeout,
                 output=exc.output,
                 stderr=exc.stderr,
             ) from None
+        except OSError as exc:
+            if sensitive_stdin:
+                raise RuntimeError(f"Could not start managed login ({type(exc).__name__})") from None
+            raise
+        finally:
+            env.clear()
+            stdin = None
 
         if check and completed.returncode != 0:
             # ``subprocess.run(check=True)`` retains the full environment in
             # its failing frame, which --showlocals would publish to CI logs.
-            env.clear()
             error = subprocess.CalledProcessError(
                 completed.returncode,
                 completed.args,
@@ -179,55 +176,34 @@ def required_postgresql_storage() -> RequiredPostgresqlStorage:
             pytest.fail(f"Required PostgreSQL/pgvector teardown failed: {'; '.join(teardown_errors)}", pytrace=False)
 
 
-def _resolve_external_root() -> Path:
-    configured = os.environ.get("EXTERNAL_REPOS_ROOT")
-    if configured:
-        return Path(configured).expanduser().resolve()
-
-    repo_root = Path(__file__).resolve().parents[2]
-    for candidate in repo_root.parents:
-        if (candidate / "datus-storage-adapters").is_dir() and (candidate / "Datus-Plugins").is_dir():
-            return candidate
-    pytest.fail("P0 external repository root was not found; set EXTERNAL_REPOS_ROOT", pytrace=False)
+def _external_source(relative_path: str) -> Path:
+    if configured := os.environ.get("EXTERNAL_REPOS_ROOT"):
+        roots = [Path(configured).expanduser().resolve()]
+    else:
+        repo = Path(__file__).resolve().parents[2]
+        roots = [repo / "external", *repo.parents]
+    for root in roots:
+        source = root / relative_path
+        if source.is_dir():
+            return source
+    pytest.fail(f"Missing {relative_path} under external roots {roots}; set EXTERNAL_REPOS_ROOT", pytrace=False)
 
 
 @pytest.fixture(scope="session")
 def sql_policy_source() -> Path:
     if wheel := os.environ.get("DATUS_SQL_POLICY_WHEEL"):
         return Path(wheel).resolve(strict=True)
-    source = _resolve_external_root() / "datus-sql-policies"
-    if not source.is_dir():
-        pytest.fail(f"SQL policy source checkout missing: {source}", pytrace=False)
-    return source
+    return _external_source("datus-sql-policies")
 
 
 @pytest.fixture(scope="session")
 def superset_plugin_source() -> Path:
-    source = _resolve_external_root() / "Datus-Plugins" / "datus-superset-plugin"
-    if not source.is_dir():
-        pytest.fail(f"P0 Superset plugin source checkout missing: {source}", pytrace=False)
-    return source
+    return _external_source("Datus-Plugins/datus-superset-plugin")
 
 
 @pytest.fixture(scope="session")
-def p0_external_sources() -> P0ExternalSources:
-    """Require the three P0 source checkouts used by Nightly."""
-    root = _resolve_external_root()
-    sources = P0ExternalSources(
-        storage_adapters=root / "datus-storage-adapters",
-        sql_policies=root / "datus-sql-policies",
-        datus_plugins=root / "Datus-Plugins",
-    )
-    required = {
-        "datus-storage-adapters": sources.storage_adapters,
-        "datus-sql-policies": sources.sql_policies,
-        "Datus-Plugins": sources.datus_plugins,
-        "datus-superset-plugin": sources.superset_plugin,
-    }
-    missing = [f"{name} ({path})" for name, path in required.items() if not path.is_dir()]
-    if missing:
-        pytest.fail(f"P0 external source checkout(s) missing: {', '.join(missing)}", pytrace=False)
-    return sources
+def airflow_plugin_source() -> Path:
+    return _external_source("Datus-Plugins/datus-airflow-plugin")
 
 
 @pytest.fixture
@@ -363,36 +339,49 @@ def skill_func_tool(skill_manager) -> SkillFuncTool:
 
 @pytest.fixture(scope="module")
 def llm_agent_config(tmp_path_factory) -> AgentConfig:
-    """Load AgentConfig for real LLM integration tests.
+    """Run real-model Skill tests using isolated, versioned assets.
 
-    Uses tests/conf/agent_llm_skill.yml with california_schools database
-    and real skills from ~/.datus/skills/.
-
-    Skips if prerequisites missing:
-    - DEEPSEEK_API_KEY not set
-    - california_schools.sqlite not found
-    - ~/.datus/skills/report-generator/ not found
+    The model transport stays real. Database and skill prerequisites are copied
+    from the repository instead of relying on a developer's global Datus home.
     """
     if not os.environ.get("DEEPSEEK_API_KEY"):
+        if os.environ.get("DATUS_STRICT_NIGHTLY_REQUIREMENTS") == "1":
+            pytest.fail("Required nightly Skill tests need DEEPSEEK_API_KEY")
         pytest.skip("DEEPSEEK_API_KEY not set")
-    if not REAL_SQLITE_DB.exists():
-        pytest.skip(f"SQLite database not found: {REAL_SQLITE_DB}")
-    if not (REAL_SKILLS_DIR / "report-generator" / "SKILL.md").exists():
-        pytest.skip(f"report-generator skill not found: {REAL_SKILLS_DIR}")
+    skill_source = SKILLS_DIR / "report-generator"
+    for required in (SKILL_SQLITE_DB, skill_source / "SKILL.md", skill_source / "scripts" / "generate_report.py"):
+        if not required.is_file():
+            pytest.fail(f"Required versioned Skill fixture is missing: {required}")
 
-    src = CONF_DIR / "agent_llm_skill.yml"
     tmp_dir = tmp_path_factory.mktemp("llm_skill_conf")
-    tmp_cfg = tmp_dir / "agent_llm_skill.yml"
-    shutil.copy2(src, tmp_cfg)
+    home = tmp_dir / "home"
+    database = home / "benchmark" / "california_schools" / "california_schools.sqlite"
+    database.parent.mkdir(parents=True)
+    shutil.copy2(SKILL_SQLITE_DB, database)
+    skills = home / "skills"
+    shutil.copytree(skill_source, skills / "report-generator")
+    workspace = home / "workspace"
+    workspace.mkdir()
 
-    config = load_agent_config(
+    data = yaml.safe_load((CONF_DIR / "agent_llm_skill.yml").read_text(encoding="utf-8"))
+    agent = data["agent"]
+    agent.update(home=str(home), project_root=str(workspace), project_name="nightly_skill_execution")
+    agent["services"]["datasources"]["california_schools"]["uri"] = str(database)
+    agent["skills"]["directories"] = [str(skills)]
+    agent["storage"]["base_path"] = str(home / "data")
+    tmp_cfg = tmp_dir / "agent_llm_skill.yml"
+    tmp_cfg.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+    return load_agent_config(
         config=str(tmp_cfg),
         datasource="california_schools",
+        home=str(home),
+        project_root=str(workspace),
+        project_name="nightly_skill_execution",
         reload=True,
         force=True,
         yes=True,
     )
-    return config
 
 
 # ── CLI shared fixtures ──
@@ -440,6 +429,28 @@ def nightly_agent_config(tmp_path) -> AgentConfig:
     isolate_bird_sqlite_databases(config, tmp_path, ("california_schools",))
     config.rag_base_path = "tests/data"
     config.agentic_nodes = copy.deepcopy(config.agentic_nodes)
+    return config
+
+
+@pytest.fixture
+def bird_school_semantic_project(tmp_path, monkeypatch):
+    """Keep the subject tree, Dosi catalog and SQLite database in the same isolated project."""
+    from tests.conftest import isolate_bird_sqlite_databases
+
+    acceptance_config = Path(os.getenv("DATUS_ACCEPTANCE_CONFIG", str(CONF_DIR / "agent.yml"))).resolve()
+    monkeypatch.chdir(tmp_path)
+    config = load_agent_config(
+        config=str(acceptance_config),
+        datasource="bird_school",
+        project_root=str(tmp_path),
+        home=str(tmp_path / "home"),
+        reload=True,
+        force=True,
+        yes=True,
+    )
+    isolate_bird_sqlite_databases(config, tmp_path, ("california_schools",))
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    shutil.copy2(TESTS_ROOT / "data" / "semantic_models" / "bird_school" / "frpm.yml", model_dir / "frpm.yml")
     return config
 
 

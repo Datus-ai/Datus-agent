@@ -15,11 +15,17 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
+import anthropic
+import openai
+
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.image_content import image_blocks, replace_images
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+_OMIT_TYPES = (openai.Omit, anthropic.Omit)
+_NOT_GIVEN_TYPES = (openai.NotGiven, anthropic.NotGiven)
 
 # Budget assumptions for models without published specifications, not detected
 # server limits. Explicit deployment settings and known model specs take priority.
@@ -311,16 +317,27 @@ class RequestCapacity:
 
 def effective_request(payload: dict[str, Any]) -> dict[str, Any]:
     """Apply the same top-level extra-body overrides as the SDK transport."""
-    result = {k: v for k, v in payload.items() if k not in {"extra_body", "extra_args"}}
+    result = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"extra_body", "extra_args"} and not isinstance(v, _OMIT_TYPES + _NOT_GIVEN_TYPES)
+    }
     for key in ("extra_args", "extra_body"):
         if isinstance(payload.get(key), dict):
-            result.update(payload[key])
+            for field, value in payload[key].items():
+                if isinstance(value, _NOT_GIVEN_TYPES):
+                    continue
+                if isinstance(value, _OMIT_TYPES):
+                    result.pop(field, None)
+                else:
+                    result[field] = value
     return result
 
 
 def guard_request(capacity: RequestCapacity, payload: dict[str, Any]) -> int:
     request = effective_request(payload)
-    output = request.get("max_completion_tokens", request.get("max_output_tokens", request.get("max_tokens")))
+    aliases = ("max_completion_tokens", "max_output_tokens", "max_tokens")
+    output = next((request[key] for key in aliases if request.get(key) is not None), None)
     output = capacity.output_limit(output)
     content = {
         k: request[k]

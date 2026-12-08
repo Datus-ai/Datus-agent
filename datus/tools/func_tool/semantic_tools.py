@@ -17,15 +17,21 @@ import json
 import re
 import secrets
 import weakref
+from asyncio import to_thread
 from collections import OrderedDict
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 from agents import Tool
 from pydantic import BaseModel
 
-from datus.configuration.agent_config import AgentConfig, _db_config_to_dosi_profile
+from datus.configuration.agent_config import (
+    AgentConfig,
+    _apply_runtime_db_context_to_dosi_profile,
+    _db_config_to_dosi_profile,
+)
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
 from datus.tools.func_tool.base import (
     FuncToolResult,
@@ -36,12 +42,10 @@ from datus.tools.func_tool.base import (
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
-from datus.tools.semantic_tools.dosi.engine import has_model_files
-from datus.tools.semantic_tools.models import (
-    AttributionRequest,
-    AttributionResult,
-    AttributionWindow,
-)
+from datus.tools.semantic_tools.dosi.attribution_text import render_attribution
+from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError
+from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -53,6 +57,7 @@ from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.query_result_text import omitted_rows_line
 from datus.utils.result_pagination import native_pagination, validate_page
+from datus.utils.sql_utils import table_name_field_order
 
 logger = get_logger(__name__)
 
@@ -281,7 +286,52 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
         line("requires_time_axis", "true")
     grains = detail.get("time_granularities") or []
     line("time", f"metric_time ({', '.join(grains)})" if grains else "none")
+    line("attribution", _render_attribution_capability(detail.get("attribution")))
     return "\n".join(lines)
+
+
+# Dosi's catalog ``attribution`` keys, by the tool each one is about.
+_ATTRIBUTION_TOOLS = (("metrics", "attribute_metrics"), ("dimensions", "attribute_dimensions"))
+
+
+def _render_attribution_capability(capability: Any) -> Optional[str]:
+    """``attribute_metrics yes; attribute_dimensions no (<code>)``: whether
+    each tool can explain the metric, with the code a call would be refused
+    with. Both are always written, so a metric one tool cannot explain does
+    not read as the only one with a limit. ``attribute_dimensions only by
+    orders(region), stores(city)`` when it splits the metric by those fields
+    alone (a distinct count, by what its field determines), every field
+    written out. None when the catalog says nothing."""
+    if not isinstance(capability, Mapping):
+        return None
+    parts = []
+    for key, tool in _ATTRIBUTION_TOOLS:
+        support = capability.get(key)
+        if not isinstance(support, Mapping) or not isinstance(support.get("supported"), bool):
+            continue
+        only_by = _render_only_by(support.get("only_by"))
+        if support["supported"] and only_by:
+            parts.append(f"{tool} only by {only_by}")
+        elif support["supported"]:
+            parts.append(f"{tool} yes")
+        else:
+            parts.append(f"{tool} no ({support.get('code') or 'unsupported'})")
+    return "; ".join(parts) or None
+
+
+def _render_only_by(only_by: Any) -> str:
+    """``orders(region, city), stores(store_name)``: the fields of Dosi's
+    ``only_by``, by dataset; empty when there are none."""
+    if not isinstance(only_by, list):
+        return ""
+    datasets = []
+    for dataset in only_by:
+        if not isinstance(dataset, Mapping) or not dataset.get("name"):
+            continue
+        fields = [str(field) for field in dataset.get("fields") or [] if field]
+        if fields:
+            datasets.append(f"{dataset['name']}({', '.join(fields)})")
+    return ", ".join(datasets)
 
 
 def _render_query_warning(warning: Any) -> str:
@@ -408,6 +458,29 @@ def _normalize_name_list(value) -> List[str]:
     return names
 
 
+def _period_days(window: Mapping[str, Any]) -> Optional[float]:
+    """A period's length in days, when both ends are ISO dates or timestamps."""
+    try:
+        start = datetime.fromisoformat(str(window.get("start")))
+        end = datetime.fromisoformat(str(window.get("end")))
+    except (TypeError, ValueError):
+        return None
+    return (end - start).total_seconds() / 86400
+
+
+def _period_length_notes(baseline: Mapping[str, Any], current: Mapping[str, Any]) -> List[str]:
+    """A note when the two periods differ in length: Dosi compares the values
+    as they are, a total over 31 days with one over 30."""
+    before, after = _period_days(baseline), _period_days(current)
+    if before is None or after is None or before == after:
+        return []
+
+    def days(value: float) -> str:
+        return f"{value:g} day" + ("" if value == 1 else "s")
+
+    return [f"the periods differ in length ({days(before)} and {days(after)}); values are not scaled to one length"]
+
+
 def _normalize_optional_path(value) -> Optional[List[str]]:
     """Normalize optional subject paths and drop null placeholders."""
     names = _normalize_name_list(value)
@@ -481,6 +554,9 @@ def extract_time_query_capabilities(raw_dimensions) -> Dict[str, Any]:
 def _serialize_validation_issue(issue) -> dict:
     if hasattr(issue, "model_dump"):
         issue_data = issue.model_dump(mode="json")
+        if isinstance(issue, ValidationIssue) and issue.repair_hint:
+            issue_data["message"] = issue.message.removesuffix(f" | {issue.repair_hint}")
+            issue_data["hint"] = issue.repair_hint
     else:
         issue_data = {"severity": "error", "message": str(issue)}
 
@@ -491,8 +567,13 @@ def _serialize_validation_issue(issue) -> dict:
 
 
 def _is_no_metrics_present_issue(issue: dict) -> bool:
-    message = str(issue.get("message") or "")
-    return NO_METRICS_PRESENT_MESSAGE in message
+    # MetricFlow exposed this uncoded error both as plain text and as a serialized validation issue.
+    if issue.get("severity") != "error" or issue.get("code"):
+        return False
+    return issue.get("message") in (
+        NO_METRICS_PRESENT_MESSAGE,
+        f"message='{NO_METRICS_PRESENT_MESSAGE}' context=None",
+    )
 
 
 def _validation_has_errors(issues: List[dict]) -> bool:
@@ -517,12 +598,19 @@ def _compact_validation_issues(
     compact: List[_CompactValidationIssue] = []
     for issue in issues[:limit]:
         message = str(issue.get("message") or "").strip()
-        if len(message) > message_limit:
-            message = f"{message[:message_limit]}... [truncated]"
+        hint = issue.get("hint")
+        suffix = f" | {hint}" if hint else ""
+        # Reserve up to half for the cause. Either part can use any space the other doesn't need.
+        hint_limit = message_limit - min(len(message), message_limit // 2)
+        if len(suffix) > hint_limit:
+            suffix = suffix[: max(0, hint_limit - 3)] + "..."[:hint_limit]
+        detail_limit = message_limit - len(suffix)
+        if len(message) > detail_limit:
+            message = f"{message[:detail_limit]}... [truncated]"
         compact.append(
             _CompactValidationIssue(
                 severity=str(issue.get("severity") or "error").lower(),
-                message=message,
+                message=message + suffix,
                 location=issue.get("location"),
             )
         )
@@ -537,21 +625,14 @@ def _compact_validation_issues(
 
 
 def _format_validation_error(issues: List[dict]) -> str:
-    count = len(issues)
-    if count == 0:
-        return "0 validation errors"
-
-    messages = []
-    for issue in issues[:3]:
-        message = str(issue.get("message") or "").strip()
-        if message:
-            messages.append(message)
-
-    if not messages:
-        return f"{count} validation errors"
-
-    suffix = f"; ... {count - len(messages)} more" if count > len(messages) else ""
-    return f"{count} validation errors: {'; '.join(messages)}{suffix}"
+    errors = [issue for issue in issues if issue.get("severity") == "error"]
+    if not errors:
+        return "Semantic validation failed"
+    first = _one_line(errors[0].get("message") or "")
+    if len(first) > 120:
+        first = first[:120].rstrip() + "..."
+    summary = f"{len(errors)} validation errors"
+    return f"{summary}: {first}" if first else summary
 
 
 def _run_async(coro):
@@ -595,7 +676,8 @@ class SemanticTools:
             "get_dataset",
             "query_metrics",
             "validate_semantic",
-            "attribution_analyze",
+            "attribute_metrics",
+            "attribute_dimensions",
             *cls.ONTOLOGY_TOOL_NAMES,
         ]
 
@@ -1267,6 +1349,18 @@ class SemanticTools:
             )
         return self._runtime_db_context()
 
+    def runtime_connection_config(self, runtime_db_context: Optional[Dict[str, str]] = None) -> DosiConfig:
+        """Build the request's connection profile without discovering project models."""
+        if runtime_db_context is None:
+            runtime_db_context = self._runtime_db_context()
+        datasource = runtime_db_context.get("datasource") or self.agent_config.current_datasource
+        db_config = _apply_runtime_db_context_to_dosi_profile(self._extract_db_config(datasource), runtime_db_context)
+        return DosiConfig(
+            datasource=datasource,
+            db_config=db_config,
+            timeout_seconds=float((db_config or {}).get("timeout_seconds", 30)),
+        )
+
     @property
     def runtime(self) -> Optional[DosiRuntime]:
         """Load the embedded Dosi runtime for the current datasource/model."""
@@ -1287,17 +1381,11 @@ class SemanticTools:
                 self._runtime = None
                 self._runtime_context_key = None
 
-            from datus.configuration.agent_config import _apply_runtime_db_context_to_dosi_profile
-
-            db_config = _apply_runtime_db_context_to_dosi_profile(
-                self._extract_db_config(datasource), runtime_db_context
-            )
-            runtime_config = DosiConfig(
-                datasource=datasource,
-                db_config=db_config,
-                timeout_seconds=float((db_config or {}).get("timeout_seconds", 30)),
-                semantic_models_path=str(self.agent_config.path_manager.semantic_model_path(datasource)),
-                semantic_model_path=semantic_model_path or None,
+            runtime_config = self.runtime_connection_config(runtime_db_context).model_copy(
+                update={
+                    "semantic_models_path": str(self.agent_config.path_manager.semantic_model_path(datasource)),
+                    "semantic_model_path": semantic_model_path or None,
+                }
             )
             # Ontology-aware agents always load the ontology directory. Every
             # other agent stays on the plain model, unless the datasource has
@@ -1334,61 +1422,76 @@ class SemanticTools:
         elif not isinstance(context, Mapping):
             raise DatusException(ErrorCode.POLICY_DENIED, message="Policy context must be a mapping")
         context = dict(context)
-        if not runtime.requires_bound_read(context):
-            return None
         current = self._runtime_db_context()
         datasource = current.get("datasource") or self.agent_config.current_datasource
-        manager = db_manager_instance(self.agent_config.datasource_configs)
-        connector = manager.get_conn(datasource, current.get("database", ""))
-        # File-backed connections must retain the live session's attachments
-        # and temporary objects. Server metadata uses an isolated connector
-        # when the request selects a catalog/schema, including ask_metrics
-        # turns which do not mount a database tool to switch the shared one.
-        if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
-            key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
-            if key not in self._policy_metadata_managers:
-                config = self.agent_config.datasource_configs[datasource]
-                overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
-                extra = dict(config.extra or {})
-                for name in overrides:
-                    extra.pop(name, None)
-                    extra.pop(name + "_name", None)
-                scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
-                scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
-                self._policy_metadata_managers[key] = (scoped_manager, scoped)
+        if not runtime.requires_bound_read(context, datasource=datasource):
+            return None
+        config = self.agent_config.datasource_configs.get(datasource)
+        if getattr(config, "type", "") == "databricks" and any(k in current for k in ("catalog", "schema")):
+            scope = config.schema_execution_context(datasource, current.get("catalog"), current.get("schema"))
+            if scope not in self._policy_metadata_managers:
+                scoped_manager = DBManager({datasource: config})
+                scoped = scoped_manager.get_conn(datasource, context=scope)
+                self._policy_metadata_managers[scope] = (scoped_manager, scoped)
                 weakref.finalize(self, scoped_manager.close)
-            connector = self._policy_metadata_managers[key][1]
+            connector = self._policy_metadata_managers[scope][1]
+        else:
+            manager = db_manager_instance(self.agent_config.datasource_configs)
+            connector = manager.get_conn(datasource, current.get("database", ""))
+            # File-backed connections must retain the live session's attachments
+            # and temporary objects. Server metadata uses an isolated connector
+            # when the request selects a catalog/schema, including ask_metrics
+            # turns which do not mount a database tool to switch the shared one.
+            if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
+                key = (datasource, current.get("catalog", ""), current.get("database", ""), current.get("schema", ""))
+                if key not in self._policy_metadata_managers:
+                    config = self.agent_config.datasource_configs[datasource]
+                    overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
+                    extra = dict(config.extra or {})
+                    for name in overrides:
+                        extra.pop(name, None)
+                        extra.pop(name + "_name", None)
+                    scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
+                    scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
+                    self._policy_metadata_managers[key] = (scoped_manager, scoped)
+                    weakref.finalize(self, scoped_manager.close)
+                connector = self._policy_metadata_managers[key][1]
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
-        if bound is not None:
-            actual = json.loads(bound.context_json)
-            names = None
-            for namespace in ("catalog", "database", "schema"):
-                # SQLite's Agent database label is the file stem; its SQL
-                # namespace is always main (or an explicit ATTACH alias).
-                if connector.dialect == "sqlite" and namespace == "database":
-                    continue
-                expected = current.get(namespace)
-                if connector.dialect == "oracle" and namespace == "database":
-                    # Match both the adapter and Dosi: service_name wins over
-                    # the legacy database alias, including a chat selection
-                    # which still carries that alias in its runtime context.
-                    profile = self._extract_db_config(datasource) or {}
-                    expected = profile.get("service_name") or expected
-                if expected and actual.get(namespace) != expected:
-                    from datus.tools.sql_read_context import SqlReadContext
+        if bound is None:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")
+        actual = json.loads(bound.context_json)
+        dialect = connector.dialect
+        namespaces = (field.removesuffix("_name") for field in table_name_field_order(dialect)[:-1])
+        coordinates = {name: current.get(name) for name in namespaces}
+        if dialect == "sqlite":
+            # The selected file stem and SQLite's SQL namespace (main) differ.
+            coordinates.pop("database", None)
+        elif dialect == "oracle":
+            # The bound service is a connection target even for schema-only adapters.
+            profile = self._extract_db_config(datasource) or {}
+            coordinates["database"] = profile.get("service_name") or current.get("database")
+        elif dialect == "hana":
+            coordinates["database"] = current.get("database")  # Connection tenant.
 
-                    if names is None:
-                        names = SqlReadContext(connector, datasource)
-                    if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
-                        continue
-                    raise DatusException(
-                        ErrorCode.POLICY_DENIED,
-                        message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+        names = None
+        for namespace, expected in coordinates.items():
+            value = actual.get(namespace)
+            if not expected or value == expected:
+                continue
+            if dialect in {"duckdb", "hive", "trino", "mysql", "tidb", "spark"} and isinstance(value, str):
+                from datus.tools.sql_read_context import SqlReadContext
+
+                if names is None:
+                    names = SqlReadContext(
+                        connector, datasource, capture_metadata=dialect in {"mysql", "tidb", "spark"}
                     )
+                if names.canonical_name(value) == names.canonical_name(expected):
+                    continue
+            raise DatusException(
+                ErrorCode.POLICY_DENIED,
+                message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+            )
         return bound
-
-    async def _attribute(self, runtime: DosiRuntime, request: AttributionRequest) -> AttributionResult:
-        return await runtime.attribute(request)
 
     def _runtime_unavailable_message(self) -> str:
         """Return a consistent message for Dosi runtime failures."""
@@ -1447,7 +1550,8 @@ class SemanticTools:
             trans_to_function_tool(self.get_dataset),
             trans_to_function_tool(self.query_metrics),
             trans_to_function_tool(self.validate_semantic),
-            trans_to_function_tool(self.attribution_analyze),
+            trans_to_function_tool(self.attribute_metrics),
+            trans_to_function_tool(self.attribute_dimensions),
         ]
         if self.ontology_enabled:
             tools.extend(trans_to_function_tool(getattr(self, name)) for name in self.ONTOLOGY_TOOL_NAMES)
@@ -1709,6 +1813,14 @@ class SemanticTools:
             return self._metric_list_result(runtime_metrics, total=None, offset=offset, limit=limit)
 
         except Exception as e:
+            if isinstance(e, NoSemanticModelFilesError) and _run_async(
+                to_thread(
+                    confirm_no_model_files,
+                    runtime.config.semantic_models_path,
+                    runtime.config.ontology_dir or str(self.agent_config.path_manager.ontology_dir),
+                )
+            ):
+                return self._metric_list_result([], total=0, offset=offset, limit=limit)
             logger.error(f"Error listing metrics: {e}")
             return FuncToolResult(
                 success=0,
@@ -1831,6 +1943,10 @@ class SemanticTools:
           the default); ``none`` for a metric
           whose table has no time field (a snapshot): query it without
           time_start/time_end and pick the day it reads in ``where``.
+        - ``attribution``: whether attribute_metrics and attribute_dimensions
+          can each explain this metric's change: ``yes``; ``only by
+          dataset(field, ...)``, every field its change can be split by; or
+          ``no (<code>)`` with the code a call would be refused with.
 
         Args:
             name: Exact metric name from the selected model or metric catalog.
@@ -2065,27 +2181,19 @@ class SemanticTools:
 
         Args:
             metrics: List of metric names to query
-            dimensions: Optional list of dimensions to group by, as `dataset.field`,
-                        from the datasets get_metric lists under `dimension_datasets`
-                        (get_dataset shows their fields). To group by the metric's time axis, use
-                        `metric_time`, with `time_granularity` for its grain.
-            time_start: Optional inclusive start of a half-open time range (ISO date YYYY-MM-DD)
-            time_end: Optional exclusive end of a half-open time range (ISO date YYYY-MM-DD)
-            time_granularity: Optional time granularity for aggregation ('day', 'week', 'month', 'quarter', 'year')
-            where: Optional SQL boolean expression (without the WHERE keyword). Each
-                   top-level AND condition runs where its columns exist: a condition on a
-                   selected metric (`revenue > 1000`) filters the result rows after
-                   aggregation, like HAVING; in a query with a window metric, a condition
-                   on group-by fields only also filters the result, so the kept rows keep
-                   the ranks and partition counts of the whole population; every other
-                   condition filters rows before aggregation.
-            context_filter: Optional SQL boolean expression every part of the query
-                   applies to its input rows before aggregation, where it can read
-                   the columns — the
-                   metrics, the rows a fixed value is computed over, the population
-                   a window ranks. `where="market = 'North'"` shows North's rank
-                   among all markets; `context_filter="market = 'North'"` ranks
-                   North's rows against each other.
+            dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
+                from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
+            time_start: Inclusive start of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_end: Exclusive end of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_granularity: Grain for each selected temporal dimension. A grain requires a temporal dimension in
+                dimensions. When requires_time_axis is true, group by the effective metric time axis at a supported
+                grain.
+            where: SQL boolean expression without WHERE. Each top-level AND condition is placed separately. Ordinary
+                source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
+                results after aggregation. In window queries, conditions on grouping fields alone filter results
+                after the window calculation, preserving ranks and partition counts.
+            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
+                query that can read its columns, including fixed values and window populations.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
@@ -2542,7 +2650,7 @@ class SemanticTools:
                 effective_issues = [issue for issue in issues_data if not _is_no_metrics_present_issue(issue)]
 
             effective_valid = validation_result.valid or (
-                scope == "semantic_model" and not _validation_has_errors(effective_issues)
+                _validation_has_errors(ignored_issues) and not _validation_has_errors(effective_issues)
             )
 
             if issues_data:
@@ -2593,7 +2701,7 @@ class SemanticTools:
             tool_result = FuncToolResult(
                 success=1 if effective_valid else 0,
                 result=result_payload,
-                error=None if effective_valid else _format_validation_error(compact_issues),
+                error=None if effective_valid else _format_validation_error(effective_issues),
             )
             if self.generation_evidence:
                 self.generation_evidence.record_validation_result(tool_result)
@@ -2616,94 +2724,261 @@ class SemanticTools:
     @tool_schema(strict_mode=False)
     @mcp_tool()
     @tool_contract(access="read", direct_call=True)
-    def attribution_analyze(
+    def attribute_metrics(
         self,
-        metric_name: str,
-        candidate_dimensions: List[str],
+        metric: str,
         baseline_start: str,
         baseline_end: str,
         current_start: str,
         current_end: str,
-        max_selected_dimensions: int = 3,
-        top_n_values: int = 10,
         where: Optional[str] = None,
-        max_dimension_values: int = 500,
-        time_dimension: Optional[str] = None,
+        context_filter: Optional[str] = None,
         params: Optional[Dict[str, Any]] = None,
+        group_by: Optional[List[str]] = None,
+        time_dimension: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        Descriptive dimension analysis for metric changes.
+        Explain a metric's change between two periods through its formula: which
+        inputs moved it and by how much. Use it first when the metric is built
+        from other metrics (get_metric `expr`). A rank, a share of a total or a
+        change on the period before is explained the same way: call it on that
+        metric with group_by, and fix the row with where.
 
-        Ranks candidate dimensions by change concentration and calculates delta
-        contributions for selected dimensions. Results describe where a metric change
-        is concentrated; they do not establish causation. Failed, truncated, and
-        non-additive dimensions are excluded from rankings and summary contributions.
+        The result is text: a `status` line, `issue` lines when something is
+        missing or refused, then the formula tree, one node per line, indented
+        by level:
+          <metric> | <baseline> → <current> | <effect> (<share>)
+        - effect is the node's contribution to the top line's change, in the
+          metric's unit. A parent's effect is the sum of its children's; share
+          is effect over the top line's change. A node's own change is not its
+          effect: a growing denominator has a negative effect.
+        - A node with nothing under it is an input: an aggregate read from
+          data. One input can sit under several parents (a ratio's numerator
+          and denominator); a last line `<input> in all, <n> places | <effect>`
+          then gives its whole effect. Quote that, not one of its lines.
+        - To say what drove the change, compare the inputs by their whole
+          effects. A formula node in between (a numerator, a denominator, an
+          average of channels) only groups inputs; it is not a cause itself.
+        - A node is written by its metric's name (get_metric has its formula),
+          or as `(<formula>)` when it has no name of its own. A node with a
+          metric's name can be passed as `metric` to attribute_dimensions with
+          the same other arguments; a formula in parentheses cannot.
+        - `row` is the row the top line reads, for a metric with group_by;
+          `@ field=value` is the row or period a node reads where it differs
+          (the month before, the row being ranked).
+        Numbers have 6 significant digits; sums can differ in the last one.
 
         Args:
-            metric_name: Metric to analyze(from list_metrics/search_metrics)
-            candidate_dimensions: List of dimensions to evaluate (from get_metric)
-            baseline_start: Inclusive baseline start date in an OSI half-open range (e.g., "2026-01-01")
-            baseline_end: Exclusive baseline end date (e.g., "2026-01-08" for Jan 1-7)
-            current_start: Inclusive current start date in an OSI half-open range (e.g., "2026-01-08")
-            current_end: Exclusive current end date (e.g., "2026-01-15" for Jan 8-14)
-            max_selected_dimensions: Maximum dimensions to select (default 3)
-            top_n_values: Number of top dimension values to return (default 10)
-            where: Optional SQL boolean expression applied to every attribution query
-            max_dimension_values: Maximum grouped values per dimension (hard-capped at 1000)
-            time_dimension: Optional metric time dimension used for both windows
-            params: Optional parameter bindings for a parameterized metric
-
-        Returns:
-            FuncToolResult with:
-            - dimension_ranking: All dimensions ranked by importance score
-            - selected_dimensions: Top dimensions selected for analysis
-            - top_dimension_values: Delta contributions of dimension values
-            - implementation: dosi or generic
-            - strategy: term_wise, mix_shift, factor_shapley, or unsupported
-            - total_change: Baseline, current, and delta values
-            - per_dimension: Per-dimension contribution details
+            metric: The metric to explain.
+            baseline_start: Start of the earlier period, YYYY-MM-DD, inclusive.
+            baseline_end: End of the earlier period, exclusive.
+            current_start: Start of the later period, inclusive. Make the two periods the same length.
+            current_end: End of the later period, exclusive.
+            where: As in query_metrics; it cannot name a metric.
+            context_filter: As in query_metrics.
+            params: As in query_metrics, but one value per parameter: an attribution explains one
+                binding, and a list of values is refused (`param_out_of_domain`).
+            group_by: Only for a metric computed per row of a grouping (a rank, a share of a total,
+                a previous-period or running value, or get_metric `required`): its fields,
+                `dataset.field[:grain]`. where must then fix each with `field = value`, so the
+                target is one row.
+            time_dimension: The time field to cut the periods on, if not the metric's own.
         """
-        scope_error = self._check_metric_scope([metric_name])
+        return self._run_attribution(
+            "attribute_metrics",
+            self._attribution_request(
+                metric,
+                baseline_start,
+                baseline_end,
+                current_start,
+                current_end,
+                where=where,
+                context_filter=context_filter,
+                params=params,
+                group_by=group_by,
+                time_dimension=time_dimension,
+            ),
+        )
+
+    # Dosi parameter names come from metric declarations and require an open schema.
+    @tool_schema(strict_mode=False)
+    @mcp_tool()
+    @tool_contract(access="read", direct_call=True)
+    def attribute_dimensions(
+        self,
+        metric: str,
+        dimensions: List[str],
+        baseline_start: str,
+        baseline_end: str,
+        current_start: str,
+        current_end: str,
+        where: Optional[str] = None,
+        context_filter: Optional[str] = None,
+        params: Optional[Dict[str, Any]] = None,
+        group_by: Optional[List[str]] = None,
+        time_dimension: Optional[str] = None,
+        top_groups: Optional[int] = None,
+    ) -> FuncToolResult:
+        """
+        Explain a metric's change between two periods by the groups of its
+        dimensions: which groups moved it and by how much.
+
+        The result is text: a `status` line, `issue` lines, a line for the
+        metric, then its groups:
+          - <value> | <baseline> → <current> | <effect> (<share>) | <n> below
+        - baseline → current is the metric computed on that group alone; `no own
+          value` for a metric that compares rows, such as a rank.
+        - effect is the group's contribution to the metric's change. The groups
+          under a parent, with its `others` line, add up to the parent's effect.
+        - The tree lists the top_groups largest effects across all levels, with
+          the groups above them; the rest are summed in `others` lines.
+        Several dimensions are one drill-down in the order given: the first
+        dimension, then the second within each of its groups. They are not
+        separate views. The first level's effects are those of a call by its
+        dimension alone; each group's effect is then split among its groups by
+        the next dimension, and the largest effects at any level are listed.
+        Drill down when a group with a large effect, of either sign, has finer
+        categories under it. A filter on that group instead explains the group's
+        own change, not its part of the total. To compare unrelated dimensions,
+        call once per dimension; the calls can run in parallel. Shares from
+        different calls do not add up.
+
+        Args:
+            metric: The metric to explain.
+            dimensions: What to split by, fields as `dataset.field[:grain]` of the datasets
+                get_metric lists under `dimension_datasets`; a field that does not exist is
+                answered with the candidates. Business categories, not ids and not the time field
+                the periods are cut on. When get_metric's attribution says `only by`, only those.
+            baseline_start: Start of the earlier period, YYYY-MM-DD, inclusive.
+            baseline_end: End of the earlier period, exclusive.
+            current_start: Start of the later period, inclusive. Make the two periods the same length.
+            current_end: End of the later period, exclusive.
+            where: As in attribute_metrics.
+            context_filter: As in attribute_metrics.
+            params: As in attribute_metrics.
+            group_by: As in attribute_metrics.
+            time_dimension: As in attribute_metrics.
+            top_groups: How many groups to list in all (default 20, at most 200).
+        """
+        request = self._attribution_request(
+            metric,
+            baseline_start,
+            baseline_end,
+            current_start,
+            current_end,
+            where=where,
+            context_filter=context_filter,
+            params=params,
+            group_by=group_by,
+            time_dimension=time_dimension,
+        )
+        request["dimensions"] = list(dict.fromkeys(_normalize_name_list(dimensions)))
+        if top_groups is not None:
+            request["top_groups"] = top_groups
+        return self._run_attribution("attribute_dimensions", request)
+
+    @staticmethod
+    def _attribution_request(
+        metric: str,
+        baseline_start: str,
+        baseline_end: str,
+        current_start: str,
+        current_end: str,
+        *,
+        where: Optional[str],
+        context_filter: Optional[str],
+        params: Optional[Dict[str, Any]],
+        group_by: Optional[List[str]],
+        time_dimension: Optional[str],
+    ) -> Dict[str, Any]:
+        """The tool's flat arguments as Dosi's request: two periods on one time
+        field, ``group_by`` fields as ``{field, grain}``."""
+        dimension = str(normalize_null(time_dimension) or "").strip() or None
+
+        def period(start: str, end: str) -> Dict[str, Any]:
+            window: Dict[str, Any] = {"start": str(start).strip(), "end": str(end).strip()}
+            if dimension:
+                window["dimension"] = dimension
+            return window
+
+        request: Dict[str, Any] = {
+            "metric": str(normalize_null(metric) or "").strip(),
+            "baseline": period(baseline_start, baseline_end),
+            "current": period(current_start, current_end),
+        }
+        where = normalize_null(where)
+        if where:
+            request["where_sql"] = where
+        context_filter = normalize_null(context_filter)
+        if context_filter:
+            request["context_filter"] = context_filter
+        params = normalize_null(params)
+        if params:
+            request["params"] = params
+        fields = []
+        for text in _normalize_name_list(group_by):
+            field, _, grain = text.partition(":")
+            fields.append({"field": field, "grain": grain} if grain else {"field": field})
+        if fields:
+            request["group_by"] = fields
+        return request
+
+    async def _attribute(self, runtime: DosiRuntime, tool_name: str, request: Dict[str, Any]) -> Dict[str, Any]:
+        return await getattr(runtime, tool_name)(request)
+
+    def _run_attribution(self, tool_name: str, request: Dict[str, Any]) -> FuncToolResult:
+        """Run one attribution tool and answer with its text. A result is a
+        success whatever its status: an unsupported metric is an answer, said by
+        the status and issue lines. Only a refused request or a failed call is a
+        failure."""
+        authorized_scope = None
+        if self._enforce_metric_scope:
+            try:
+                authorized_scope = self._query_cache_scope(self._policy_cache_scope())
+            except Exception as exc:
+                logger.warning("Could not capture configured metric scope: %s", exc)
+                return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
+        scope_error = self._check_metric_scope([request["metric"]])
         if scope_error is not None:
             return scope_error
-        runtime, error = self._require_runtime("attribution_analyze")
+        runtime, error = self._require_runtime(tool_name)
         if error:
             return error
         assert runtime is not None
-
         try:
-            request = AttributionRequest(
-                metric=metric_name,
-                dimensions=candidate_dimensions,
-                baseline=AttributionWindow(start=baseline_start, end=baseline_end),
-                current=AttributionWindow(start=current_start, end=current_end),
-                where_sql=where,
-                time_dimension=time_dimension,
-                max_values_per_dimension=max_dimension_values,
-                top_n_dimensions=max_selected_dimensions,
-                top_n_values=top_n_values,
-                params=params or {},
-            )
-            result = _run_async(self._attribute(runtime, request))
-
-            return FuncToolResult(
-                success=1,
-                result=result.model_dump(exclude_none=True),
-            )
-
-        except Exception as e:
+            result = _run_async(self._attribute(runtime, tool_name, request))
+        except Exception as e:  # noqa: BLE001 - reported to the model below
             payload = getattr(e, "payload", None)
             if payload is not None and getattr(payload, "error_type", None) == "semantic_validation_error":
                 data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
-                logger.debug("attribution validation rejection: code=%s", data.get("code"))
+                logger.debug("%s rejected the request: code=%s", tool_name, data.get("code"))
                 return FuncToolResult(
                     success=0,
-                    error=getattr(payload, "message", "") or "attribution validation failed",
+                    error=f"{data.get('code')}: {getattr(payload, 'message', '') or 'invalid request'}",
                     result=data,
                 )
-            logger.error(f"Error in attribution analysis: {e}")
+            logger.error(f"{tool_name} failed: {e}")
+            info = getattr(e, "execution_info", None)
             return FuncToolResult(
                 success=0,
-                error=f"Failed to analyze attribution: {str(e)}",
-                result={"execution_info": e.execution_info} if getattr(e, "execution_info", None) else None,
+                error=f"{tool_name} failed: {e}",
+                result={"execution_info": info} if info else None,
             )
+        # As query_metrics: a scope the host narrowed while the call ran wins,
+        # and one that cannot be read again is not assumed unchanged.
+        if authorized_scope is not None:
+            try:
+                current_scope = self._query_cache_scope(self._policy_cache_scope())
+            except Exception as exc:
+                logger.warning("Could not verify configured metric scope after %s: %s", tool_name, exc)
+                return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
+        if authorized_scope is not None and current_scope != authorized_scope:
+            return FuncToolResult(
+                success=0,
+                error="Configured metric scope changed while the attribution was running; retry in the current scope.",
+            )
+        scope_error = self._check_metric_scope([request["metric"]])
+        if scope_error is not None:
+            return scope_error
+        notes = _period_length_notes(request["baseline"], request["current"])
+        return FuncToolResult(success=1, result=render_attribution(result, notes))

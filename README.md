@@ -43,7 +43,7 @@ The diagram reads top to bottom: who uses Datus, what the agent is made of, and 
 
 - **Automated semantic modeling**: the agent reads your database schema and SQL history, then generates [OSI](https://dosi.datus.ai/) semantic models and metric definitions, with no hand-written YAML.
 - **[Dosi](https://dosi.datus.ai/) execution engine**: compiles one semantic model into SQL for 13+ database dialects, and ships as an independent program you can also run as a CLI, REST server, or MCP server.
-- **Metric Q&A and attribution**: [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) answers business questions from metric definitions instead of improvising SQL, and when a metric moves, dimension attribution locates which dimension drove the change.
+- **Metric Q&A and attribution**: [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) answers business questions from metric definitions instead of improvising SQL, and when a metric moves, attribution splits the change over the inputs of its formula and over the groups of its dimensions.
 
 ### Agent and context
 
@@ -103,6 +103,33 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # Lin
 ```
 
 See [CLAUDE.md](CLAUDE.md) for development conventions, architecture patterns, and testing rules.
+
+### Incremental E2E admission
+
+The `E2E admission` check compares each pull request or merge group with its
+merge base. For a new flow, tool or route detected by the gate, add a pytest
+case and map it to the owning flow or rule in `ci/harness/coverage-map.yml`.
+The gate runs selected local cases by ID and checks registration for cases that
+need a live provider. An empty selection starts no E2E suite.
+The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
+
+**When to use `Nightly-Exempt`.** Use it for an internal refactor that preserves tool inputs, outputs and side effects. A
+new tool or a change to the agent's observable behavior normally needs coverage.
+Documentation-only edits need no trailer.
+
+Put the trailer at the end of the commit that changes the files, after a blank
+line, and give a nonempty reason. If another non-merge commit in the PR or
+merge group touches the same file without a reason, that file still needs
+coverage. Added tests still go through registration and selection. Other CI and
+scheduled runs keep their usual behavior.
+
+```text
+refactor(agent): extract tool argument normalization
+
+Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
+```
+
+[Detailed admission rules](ci/acceptance-gate.md)
 
 ### Developing a plugin
 

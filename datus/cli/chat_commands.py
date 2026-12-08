@@ -23,7 +23,7 @@ from rich.syntax import Syntax
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.cli.action_display.display import ActionHistoryDisplay
-from datus.cli.action_display.renderers import render_assistant_response_markdown
+from datus.cli.action_display.renderers import is_provisional_model_response, render_assistant_response_markdown
 from datus.cli.cli_styles import (
     CODE_THEME,
     print_error,
@@ -31,7 +31,12 @@ from datus.cli.cli_styles import (
     render_compact_progress_line,
     render_compact_summary_panel,
 )
-from datus.cli.execution_state import ExecutionInterrupted, PendingInputQueue, auto_submit_interaction
+from datus.cli.execution_state import (
+    ExecutionInterrupted,
+    InteractionBroker,
+    PendingInputQueue,
+    auto_submit_interaction,
+)
 from datus.cli.list_selector_app import ListItem, ListSelectorApp
 from datus.schemas.action_history import INTERRUPTED_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 from datus.schemas.node_models import SQLContext
@@ -110,6 +115,25 @@ def _drop_if_matches_final(
 
 class ChatCommands:
     """Handles all chat-related commands and functionality."""
+
+    @property
+    def current_node(self):
+        return getattr(self, "_current_node", None)
+
+    @current_node.setter
+    def current_node(self, node):
+        previous = getattr(self, "_current_node", None)
+        if previous is not None and previous is not node:
+            from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+
+            if isinstance(previous, ConfigurableAgenticNode):
+                try:
+                    from datus.utils.async_utils import run_async
+
+                    run_async(previous.aclose())
+                except Exception:
+                    logger.exception("Failed to release configurable agent runtime on switch")
+        self._current_node = node
 
     def __init__(self, cli_instance: "DatusCLI"):
         """Initialize with reference to the CLI instance for shared resources."""
@@ -593,6 +617,15 @@ class ChatCommands:
                     self.current_node = self._create_new_node(None)
                     current_node = self.current_node
 
+            # JSON output is a result contract: its model payload may be
+            # replaced by runtime finalization before it becomes user-facing.
+            # Keep it out of the live transcript until the node emits its result.
+            output_spec = getattr(getattr(current_node, "spec", None), "output", None)
+            defer_json_model_output = (
+                getattr(output_spec, "format", None) == "json"
+                or getattr(current_node, "defer_model_output", False) is True
+            )
+
             # Ensure the node has a pending-input queue so the TUI Enter
             # handler, the API ``/insert`` route, and the model layer's
             # ``call_model_input_filter`` can all push and drain through
@@ -705,8 +738,10 @@ class ChatCommands:
                             # the main-agent accumulator; sub-agents have their own
                             # pinned-region path.
                             if action.action_type == "thinking_delta":
-                                if action.depth == 0 and action.action_id:
+                                if action.depth == 0 and action.action_id and not defer_json_model_output:
                                     streaming_deltas.setdefault(action.action_id, []).append(action)
+                                continue
+                            if defer_json_model_output and is_provisional_model_response(action):
                                 continue
                             # Node final actions (e.g. chat_response) — keep for
                             # final response rendering but skip streaming trace.
@@ -806,7 +841,9 @@ class ChatCommands:
                 self.current_streaming_ctx = streaming_ctx
                 try:
                     with esc_cm as esc_guard, streaming_ctx:
-                        streaming_ctx.set_input_collector(self._make_input_collector(esc_guard))
+                        streaming_ctx.set_input_collector(
+                            self._make_input_collector(esc_guard, current_node.interaction_broker)
+                        )
                         try:
                             self.cli.run_on_bg_loop(
                                 run_chat_stream(),
@@ -910,8 +947,10 @@ class ChatCommands:
                                         await auto_submit_interaction(broker, action)
                                 continue
                             if action.action_type == "thinking_delta":
-                                if action.depth == 0 and action.action_id:
+                                if action.depth == 0 and action.action_id and not defer_json_model_output:
                                     streaming_deltas.setdefault(action.action_id, []).append(action)
+                                continue
+                            if defer_json_model_output and is_provisional_model_response(action):
                                 continue
                             # Node final actions (e.g. chat_response) — keep for
                             # final response rendering but skip streaming trace.
@@ -997,7 +1036,8 @@ class ChatCommands:
                     is_success = final_action.status == ActionStatus.SUCCESS
                     has_validation_report = bool(final_action.output.get("validation_report"))
 
-                    if is_success:
+                    semantic_response = final_action.action_type == "semantic_modeling_response"
+                    if is_success and not semantic_response:
                         sql = final_action.output.get("sql")
                         response = final_action.output.get("response")
 
@@ -1015,10 +1055,8 @@ class ChatCommands:
                     # itself gates downstream SQL / markdown rendering by status;
                     # ``skip_markdown_body`` is forwarded so the streaming
                     # context's already-flushed body does not get reprinted.
-                    if is_success or has_validation_report:
+                    if is_success or has_validation_report or semantic_response:
                         self._render_final_response(final_action, skip_markdown_body=streamed_body)
-
-                    if is_success or has_validation_report:
                         # Merge node_final_action back for history tracking.
                         # FAILED-with-validation_report turns are kept so
                         # Ctrl+O (``_full_screen_reprint``) can replay them;
@@ -1135,6 +1173,12 @@ class ChatCommands:
         if validation_report:
             self._display_validation_report(validation_report)
 
+        if final_action.action_type == "semantic_modeling_response":
+            if models := final_action.output.get("semantic_models"):
+                self._display_semantic_model(models)
+            if body := final_action.output.get("error") or final_action.output.get("response"):
+                self._display_markdown_response(body)
+            return
         if final_action.status != ActionStatus.SUCCESS:
             return
 
@@ -1304,7 +1348,7 @@ class ChatCommands:
             if (
                 action.role != ActionRole.ASSISTANT
                 or action.depth != 0
-                or action.status != ActionStatus.SUCCESS
+                or (action.status != ActionStatus.SUCCESS and action.action_type != "semantic_modeling_response")
                 or not action.action_type
             ):
                 continue
@@ -1492,7 +1536,7 @@ class ChatCommands:
             # Fallback to simple display
             self.console.print(f"\n[bold yellow]SQL Summary File:[/] {sql_summary_file}")
 
-    def _make_input_collector(self, esc_guard):
+    def _make_input_collector(self, esc_guard, broker: Optional[InteractionBroker] = None):
         """Create a synchronous input collector callback for INTERACTION actions.
 
         Returns ``List[List[str]]`` via :class:`InteractionApp`.
@@ -1510,7 +1554,10 @@ class ChatCommands:
                 with esc_guard.paused():
                     app = InteractionApp(events)
                     tui_app = getattr(self.cli, "tui_app", None)
-                    result = app.run(tui_app=tui_app)
+                    expiry = broker.watch_expiry(action.action_id) if broker is not None else None
+                    result = app.run(tui_app=tui_app, expiry=expiry)
+                    if expiry is not None and expiry.done():
+                        return None
                     return result.answers
             except Exception as e:
                 logger.error(f"Error collecting interaction input: {e}")
@@ -1719,7 +1766,7 @@ class ChatCommands:
                 self._render_final_response(final_action)
                 return
             output = final_action.output if isinstance(final_action.output, dict) else None
-            if output and output.get("validation_report"):
+            if output and (output.get("validation_report") or final_action.action_type == "semantic_modeling_response"):
                 self._render_final_response(final_action)
 
         if self.all_turn_actions:

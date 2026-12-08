@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agents.extensions.memory import AdvancedSQLiteSession
 
+from datus.models.history_archive import HistoryArchive, HistoryArchiveReadError
 from datus.models.sqlite_session import (
     CONTEXT_USED_RESET_SQL,
     DERIVED_SESSION_META_KEYS,
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_CHAT_AGENT = "chat"
+SessionUsageRevision = tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]
 
 
 @dataclass(frozen=True)
@@ -327,6 +330,7 @@ class SessionManager:
         try:
             with sqlite3.connect(db_path, timeout=5.0) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                HistoryArchive(conn, Path(db_path), session_id).truncate(checkpoint.max_message_id)
                 if self._table_exists(conn, "message_structure"):
                     conn.execute(
                         "DELETE FROM message_structure "
@@ -556,6 +560,7 @@ class SessionManager:
         # relies on a JOIN between agent_messages and message_structure, so copying
         # agent_messages alone would result in an empty conversation history.
         with sqlite3.connect(source_db_path, timeout=5.0) as src_conn:
+            src_conn.execute("BEGIN")
             cursor = src_conn.cursor()
             cursor.execute(
                 "SELECT id, message_data, created_at FROM agent_messages WHERE session_id = ? ORDER BY id",
@@ -592,6 +597,7 @@ class SessionManager:
             # for the copy's own scan to find, so without this the new session
             # would list as untitled.
             meta_rows = self._read_session_meta(cursor, source_session_id)
+            hidden_through = HistoryArchive(src_conn, Path(source_db_path), source_session_id).hidden_through
             content_rows = self._read_message_contents(src_conn, source_session_id)
 
         # Materialize tables in the new DB first (short-lived session is released
@@ -630,6 +636,11 @@ class SessionManager:
                 [(new_session_id, *row) for row in turn_usage_rows],
             )
             self._write_session_meta(new_conn, new_session_id, meta_rows)
+            if hidden_through:
+                # The branch starts from copied model context, so its own
+                # transcript inherits the visibility boundary, not the files.
+                cutoff = min(hidden_through, max((row[0] for row in message_rows), default=0))
+                HistoryArchive(new_conn, Path(new_db_path), new_session_id).write_segment([], cutoff)
             new_conn.execute(self._MESSAGE_CONTENTS_DDL)
             new_conn.executemany(
                 "INSERT OR REPLACE INTO chat_message_contents VALUES (?, ?, ?)",
@@ -685,6 +696,7 @@ class SessionManager:
 
         # Read source messages ordered by creation time
         with sqlite3.connect(source_db_path, timeout=5.0) as src_conn:
+            src_conn.execute("BEGIN")
             cursor = src_conn.cursor()
             cursor.execute(
                 "SELECT id, session_id, message_data, created_at FROM agent_messages "
@@ -692,6 +704,7 @@ class SessionManager:
                 (source_session_id,),
             )
             rows = cursor.fetchall()
+            hidden_through = HistoryArchive(src_conn, Path(source_db_path), source_session_id).hidden_through
 
         # Determine the truncation boundary
         user_turn_count = 0
@@ -830,6 +843,11 @@ class SessionManager:
                     (new_session_id, *usage_row),
                 )
             self._write_session_meta(new_conn, new_session_id, meta_rows)
+            if hidden_through:
+                # The branch starts from copied model context, so its own
+                # transcript inherits the visibility boundary, not the files.
+                cutoff = min(hidden_through, max(kept_message_ids))
+                HistoryArchive(new_conn, Path(new_db_path), new_session_id).write_segment([], cutoff)
             new_conn.execute(self._MESSAGE_CONTENTS_DDL)
             new_conn.executemany(
                 "INSERT OR REPLACE INTO chat_message_contents VALUES (?, ?, ?)",
@@ -1210,7 +1228,21 @@ class SessionManager:
             return None
         return row[0] if row else None
 
-    def get_detailed_usage(self, session_id: str) -> Dict[str, Any]:
+    def get_usage_revision(self, session_id: str) -> SessionUsageRevision:
+        """Identify changes to a session database, including uncheckpointed WAL writes."""
+        self._validate_session_id(session_id)
+        db_path = Path(self.session_dir, f"{session_id}.db")
+
+        def revision(path: Path) -> tuple[int, int, int] | None:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                return None
+            return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+        return revision(db_path), revision(db_path.with_suffix(".db-wal"))
+
+    def get_detailed_usage(self, session_id: str, *, wait_for_lock: bool = True) -> Dict[str, Any]:
         """Query turn_usage table and return aggregated + per-turn token usage.
 
         When a mid-turn ``running_turn_usage`` snapshot exists (populated by
@@ -1219,6 +1251,10 @@ class SessionManager:
         live view of the in-progress turn. The raw snapshot is also surfaced
         as the ``"running"`` field for callers that need to distinguish
         persisted turns from the in-flight delta.
+
+        A polling caller can opt out of SQLite's busy wait. Read errors then
+        propagate so the caller can keep its last value and try on the next
+        poll. A missing usage table still represents an empty history.
         """
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
@@ -1249,7 +1285,7 @@ class SessionManager:
         turns: List[Dict[str, Any]] = []
 
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, requests, input_tokens, output_tokens, "
@@ -1295,10 +1331,12 @@ class SessionManager:
                             "created_at": to_utc_iso(created_at),
                         }
                     )
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not wait_for_lock and not str(exc).startswith("no such table:"):
+                raise
             logger.debug(f"turn_usage table not found for session {session_id}")
 
-        running = self._read_running_turn_usage(db_path)
+        running = self._read_running_turn_usage(db_path, wait_for_lock=wait_for_lock)
         if running is not None:
             cumulative = running.get("cumulative") or {}
             total["requests"] += int(cumulative.get("requests", 0) or 0)
@@ -1387,11 +1425,11 @@ class SessionManager:
         except sqlite3.OperationalError as exc:
             logger.debug(f"clear_running_turn_usage failed for {session_id}: {exc}")
 
-    def _read_running_turn_usage(self, db_path: str) -> Optional[Dict[str, Any]]:
+    def _read_running_turn_usage(self, db_path: str, *, wait_for_lock: bool = True) -> Optional[Dict[str, Any]]:
         if not os.path.exists(db_path):
             return None
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, cumulative_json, context_length, updated_at "
@@ -1399,7 +1437,9 @@ class SessionManager:
                     (os.path.splitext(os.path.basename(db_path))[0],),
                 )
                 row = cursor.fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not wait_for_lock and not str(exc).startswith("no such table:"):
+                raise
             return None
         if not row:
             return None
@@ -1466,10 +1506,17 @@ class SessionManager:
             return
         with sqlite3.connect(db_path, timeout=5.0) as conn:
             conn.execute(self._MESSAGE_CONTENTS_DDL)
-            rows = conn.execute(
-                "SELECT id, message_data FROM agent_messages WHERE session_id = ? AND id > ? ORDER BY id",
-                (session_id, previous_message_id),
-            ).fetchall()
+            conn.execute("BEGIN IMMEDIATE")
+            archive = HistoryArchive(conn, Path(db_path), session_id)
+            if archive.hidden_through:
+                rows = [
+                    (row_id, raw) for row_id, raw, _, _ in archive.rows(previous_message_id + 1, archive.snapshot())
+                ]
+            else:
+                rows = conn.execute(
+                    "SELECT id, message_data FROM agent_messages WHERE session_id = ? AND id > ? ORDER BY id",
+                    (session_id, previous_message_id),
+                ).fetchall()
             records = [record for record in contents.values() if record.get("persist", True)]
             pending = [
                 record for record in records if not record.get("tool_call_id") and "assistant_text" not in record
@@ -1517,7 +1564,11 @@ class SessionManager:
                         parts = []
                         for part in record["parts"]:
                             payload = part.get("payload", {})
-                            if part.get("type") == "node-response" and isinstance(payload.get("content"), list):
+                            if (
+                                part.get("type") == "node-response"
+                                and not payload.get("deferred")
+                                and isinstance(payload.get("content"), list)
+                            ):
                                 content = merge_assistant_response(blocks, assistant_text, payload["content"])
                                 part = {**part, "payload": {**payload, "content": content}}
                             parts.append(part)
@@ -1573,13 +1624,27 @@ class SessionManager:
             return {}
         with sqlite3.connect(db_path, timeout=5.0) as conn:
             try:
-                rows = conn.execute(
-                    "SELECT c.contents_json FROM chat_message_contents c "
-                    "JOIN agent_messages m ON m.id = c.message_id AND m.session_id = c.session_id "
-                    "WHERE c.session_id = ? AND (? IS NULL OR c.message_id >= ?) "
-                    "AND (? IS NULL OR c.message_id <= ?) ORDER BY c.message_id",
-                    (session_id, min_id, min_id, max_id, max_id),
-                ).fetchall()
+                conn.execute("BEGIN")
+                archive = HistoryArchive(conn, Path(db_path), session_id)
+                if archive.hidden_through:
+                    first, last = min_id or 1, max_id if max_id is not None else archive.snapshot()
+                    candidates = conn.execute(
+                        "SELECT message_id,contents_json FROM chat_message_contents "
+                        "WHERE session_id=? AND message_id BETWEEN ? AND ? ORDER BY message_id",
+                        (session_id, first, last),
+                    ).fetchall()
+                    if not candidates:
+                        return {}
+                    visible_ids = {r[0] for r in archive.rows(candidates[0][0], candidates[-1][0])}
+                    rows = [(raw,) for message_id, raw in candidates if message_id in visible_ids]
+                else:
+                    rows = conn.execute(
+                        "SELECT c.contents_json FROM chat_message_contents c "
+                        "JOIN agent_messages m ON m.id = c.message_id AND m.session_id = c.session_id "
+                        "WHERE c.session_id = ? AND (? IS NULL OR c.message_id >= ?) "
+                        "AND (? IS NULL OR c.message_id <= ?) ORDER BY c.message_id",
+                        (session_id, min_id, min_id, max_id, max_id),
+                    ).fetchall()
             except sqlite3.OperationalError:
                 return {}
         results = {}
@@ -1730,6 +1795,15 @@ class SessionManager:
         if not last_assistant or not last_assistant.messages:
             return None
 
+        provenance = last_assistant.input if isinstance(last_assistant.input, dict) else {}
+        if provenance.get("_defer_model_output") and isinstance(provenance.get("_response_content"), list):
+            current_assistant_group["content"] = "\n".join(
+                part["payload"]["content"]
+                for part in provenance["_response_content"]
+                if part.get("type") in ("markdown", "error")
+            )
+            return None
+
         result_json = llm_result2json(last_assistant.messages)
         if isinstance(result_json, str):
             # Plain string output — use directly as content
@@ -1763,10 +1837,18 @@ class SessionManager:
         return None
 
     def get_session_messages(
-        self, session_id: str, *, min_id: Optional[int] = None, max_id: Optional[int] = None
+        self,
+        session_id: str,
+        *,
+        min_id: Optional[int] = None,
+        max_id: Optional[int] = None,
+        include_archive: bool = False,
     ) -> List[Dict]:
         """
-        Get all messages from a session stored in SQLite, aggregating consecutive assistant messages.
+        Read session messages, aggregating consecutive assistant messages.
+
+        Studio includes the archive. Model-view consumers such as CLI rewind
+        keep selecting turns from the SQLite rows they can branch from.
 
         Args:
             session_id: Session ID to load messages from
@@ -1798,28 +1880,34 @@ class SessionManager:
 
         try:
             with sqlite3.connect(str(db_path)) as conn:
-                cursor = conn.cursor()
-                conditions = ["session_id = ?"]
-                params = [session_id]
-                if min_id is not None:
-                    conditions.append("id >= ?")
-                    params.append(min_id)
-                if max_id is not None:
-                    conditions.append("id <= ?")
-                    params.append(max_id)
-                cursor.execute(
-                    "SELECT id, message_data, created_at FROM agent_messages WHERE "
-                    + " AND ".join(conditions)
-                    + " ORDER BY created_at, id",
-                    params,
-                )
-                rows = cursor.fetchall()
+                conn.execute("BEGIN")
+                archive = HistoryArchive(conn, db_path, session_id) if include_archive else None
+                indexed_children: dict[tuple[int, str], str] = {}
+                if archive and archive.hidden_through:
+                    first, last = min_id or 1, max_id if max_id is not None else archive.snapshot()
+                    history_rows = list(archive.rows(first, last))
+                    indexed_children = archive.indexed_task_children(first, last)
+                    rows = [(row_id, raw, timestamp) for row_id, raw, timestamp, _ in history_rows]
+                    turn_map = {row_id: turn for row_id, _, _, turn in history_rows if turn is not None}
+                else:
+                    conditions = ["session_id = ?"]
+                    params = [session_id]
+                    if min_id is not None:
+                        conditions.append("id >= ?")
+                        params.append(min_id)
+                    if max_id is not None:
+                        conditions.append("id <= ?")
+                        params.append(max_id)
+                    rows = conn.execute(
+                        "SELECT id, message_data, created_at FROM agent_messages WHERE "
+                        + " AND ".join(conditions)
+                        + " ORDER BY created_at, id",
+                        params,
+                    ).fetchall()
+                    turn_map = self._read_message_turn_map(conn, session_id)
 
-                # Side-table @-context (table/metric/sql/knowledge refs) keyed by
-                # user_turn_number, plus the message_id -> turn map to attach each
-                # to the right user bubble. Empty when the session predates the
-                # feature or carried no references.
-                turn_map = self._read_message_turn_map(conn, session_id)
+                # Reattach the saved @-context using the original SDK turn
+                # number, including when the message now lives in an archive.
                 context_map = self._read_user_message_context(conn, session_id)
                 content_map = self._read_message_contents(conn, session_id, min_id=min_id, max_id=max_id)
 
@@ -1859,7 +1947,13 @@ class SessionManager:
                                 if tool_results and not has_user_text:
                                     for tr in tool_results:
                                         self._attach_native_tool_result(
-                                            current_actions, tr.get("tool_use_id"), tr.get("content"), created_at
+                                            current_actions,
+                                            tr.get("tool_use_id"),
+                                            tr.get("content"),
+                                            created_at,
+                                            indexed_child_session_id=indexed_children.get(
+                                                (row_id, tr.get("tool_use_id"))
+                                            ),
                                         )
                                     continue
                             # Before adding user message, flush any pending assistant group
@@ -1998,6 +2092,7 @@ class SessionManager:
                                     start_time=last_action.start_time,
                                     end_time=datetime.fromisoformat(created_at) if created_at else datetime.now(),
                                 )
+                                success_action._indexed_child_session_id = indexed_children.get((row_id, call_id))
                                 current_actions.append(success_action)
                             continue
 
@@ -2005,6 +2100,11 @@ class SessionManager:
                         if role == "assistant":
                             # Assistant message - aggregate consecutive ones
                             content_array = message_json.get("content", [])
+                            if isinstance(content_array, str) and any(
+                                part.get("type") == "node-response" and part.get("payload", {}).get("deferred")
+                                for part in content_map.get(row_id, [])
+                            ):
+                                content_array = [{"type": "text", "text": content_array}]
                             had_prior_assistant_text = any(
                                 action.role == ActionRole.ASSISTANT for action in current_actions
                             )
@@ -2085,6 +2185,7 @@ class SessionManager:
                                                 **thinking_action.input,
                                                 "_node_class": saved.get("node_class"),
                                                 "_response_content": saved.get("content"),
+                                                "_defer_model_output": saved.get("deferred", False),
                                             }
                                     current_actions.append(thinking_action)
 
@@ -2132,6 +2233,8 @@ class SessionManager:
                         current_assistant_group["actions"] = current_actions.copy()
                     messages.append(current_assistant_group)
 
+        except HistoryArchiveReadError:
+            raise
         except Exception as e:
             logger.exception(f"Failed to load session messages for {session_id}: {e}")
 
@@ -2178,6 +2281,8 @@ class SessionManager:
         tool_use_id: Optional[str],
         raw_content: Any,
         created_at: Optional[str],
+        *,
+        indexed_child_session_id: Optional[str] = None,
     ) -> None:
         """Pair a Claude-native tool result with its in-flight tool_use action.
 
@@ -2232,6 +2337,7 @@ class SessionManager:
             start_time=match.start_time,
             end_time=datetime.fromisoformat(created_at) if created_at else datetime.now(),
         )
+        success_action._indexed_child_session_id = indexed_child_session_id
         current_actions.append(success_action)
 
     def close_all_sessions(self) -> None:

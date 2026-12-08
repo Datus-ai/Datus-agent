@@ -784,15 +784,6 @@ class TestApplyProjectOverrideSqlAllow:
 class TestPermissionModeCliOverride:
     """--permission-mode kwarg reshapes permissions.profile at load time."""
 
-    def test_override_injected_into_raw_permissions(self):
-        agent_raw = {"permissions": {"profile": "normal", "rules": []}}
-        # Reuse the same code path load_agent_config runs (inline for isolation).
-        permission_mode = "dangerous"
-        permissions_raw = agent_raw.get("permissions") or {}
-        permissions_raw["profile"] = permission_mode
-        agent_raw["permissions"] = permissions_raw
-        assert agent_raw["permissions"]["profile"] == "dangerous"
-
     def test_load_agent_config_applies_permission_mode(self, tmp_path, monkeypatch):
         cfg = tmp_path / "agent.yml"
         cfg.write_text("agent:\n  permissions:\n    profile: normal\n")

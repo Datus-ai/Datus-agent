@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,7 +41,8 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
         "semantic_tools.list_metrics",
         "semantic_tools.get_metric",
         "semantic_tools.query_metrics",
-        "semantic_tools.attribution_analyze",
+        "semantic_tools.attribute_metrics",
+        "semantic_tools.attribute_dimensions",
         "context_search_tools.search_metrics",
     )
 
@@ -160,6 +162,11 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
             logger.warning("Invalid ontology_analyst %s=%r; using default %s", key, raw, default)
             return default
         return value if value > 0 else default
+
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        meta["concept_catalog_sha256"] = hashlib.sha256(self.concept_catalog_prompt.encode("utf-8")).hexdigest()
+        return meta
 
     def _extra_prompt_context(self) -> Dict[str, Any]:
         return {

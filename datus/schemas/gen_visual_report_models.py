@@ -5,11 +5,12 @@
 """GenVisualReport Agentic Node Models.
 
 Schemas for the ``gen_visual_report`` subagent, which produces a React-JSX
-report artifact (``main.jsx`` + ``queries/*.sql`` + ``queries/*.json``).
-See ``docs/gen-report-artifact.md`` for the wire contract this file enforces.
+report artifact (``render/app.jsx`` + ``queries/*.sql`` + ``queries/*.json``).
+See ``docs/subagent/gen_visual_report.md`` for the artifact format.
 """
 
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -53,7 +54,7 @@ class QueryColumnMeta(BaseModel):
     type: ColumnSemanticType
 
 
-class QueryResultFile(ArtifactDatasource):
+class QueryResultMetadata(ArtifactDatasource):
     """Schema for ``queries/<slug>.json`` files."""
 
     model_config = ConfigDict(extra="forbid")
@@ -62,9 +63,20 @@ class QueryResultFile(ArtifactDatasource):
     execution_context: Optional[Dict[str, str]] = None
     row_count: int = Field(..., ge=0)
     columns: List[QueryColumnMeta] = Field(..., min_length=1)
-    rows: List[Dict[str, Any]] = Field(...)
     sql: Optional[str] = None
     source: Optional[Dict[str, Any]] = None
+
+
+class QueryResultSummary(QueryResultMetadata):
+    """Metadata returned online, with an identity for the saved result bytes."""
+
+    result_revision: str | None = None
+
+
+class QueryResultFile(QueryResultMetadata):
+    """Saved complete result; online detail returns QueryResultMetadata instead."""
+
+    rows: List[Dict[str, Any]] = Field(...)
 
     @model_validator(mode="after")
     def _row_count_matches(self) -> "QueryResultFile":
@@ -85,6 +97,15 @@ class QueryResultFile(ArtifactDatasource):
 class GenVisualReportNodeInput(AtContextInput):
     """Input model for GenVisualReportAgenticNode."""
 
+    report_slug: Optional[str] = Field(None, pattern=REPORT_SLUG_RE.pattern, description="Caller-selected edit target")
+    intent_message: Optional[str] = Field(
+        None, description="Original user request when the generator is delegated a task"
+    )
+    intent_timestamp: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        pattern=r"^[0-9T:.+Z-]{19,35}$",
+        description="Stable timestamp for this logical turn, preserved when retrying its input.",
+    )
     user_message: str = Field(..., description="User's analysis question (required)")
     catalog: Optional[str] = Field(None, description="Database catalog")
     database: Optional[str] = Field(None, description="Database name")
@@ -108,7 +129,7 @@ class GenVisualReportNodeResult(BaseResult):
     )
     artifact_mode: Optional[Literal["new", "edit"]] = Field(
         default=None,
-        description="Whether the LLM chose start_new_report (new) or bind_existing_report (edit). None when the run failed before binding.",
+        description="Whether the turn created or edited the artifact.",
     )
     name: Optional[str] = Field(
         default=None,

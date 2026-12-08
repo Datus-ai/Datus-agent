@@ -151,6 +151,33 @@ class TestClear:
 
 
 class TestGetDetailedUsageMerges:
+    @pytest.mark.parametrize("has_running_table", [True, False])
+    def test_usage_reads_release_connections(self, sm: SessionManager, monkeypatch, has_running_table: bool) -> None:
+        session_id = "chat_session_release"
+        sm.get_session(session_id)
+        if has_running_table:
+            sm.upsert_running_turn_usage(session_id, 1, {"total_tokens": 512}, 1024)
+
+        connect = sqlite3.connect
+        opened = []
+
+        def track_connection(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            opened.append(connection)
+            return connection
+
+        monkeypatch.setattr(sqlite3, "connect", track_connection)
+        try:
+            detailed = sm.get_detailed_usage(session_id)
+            assert detailed["total"]["total_tokens"] == (512 if has_running_table else 0)
+            assert opened
+            for connection in opened:
+                with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                    connection.execute("SELECT 1")
+        finally:
+            for connection in opened:
+                connection.close()
+
     def test_running_snapshot_is_folded_into_total(self, sm: SessionManager) -> None:
         """``get_detailed_usage`` must add the running row's cumulative
         counters to ``total`` so a status bar that reads ``total.total_tokens``

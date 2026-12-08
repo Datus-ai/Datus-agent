@@ -514,6 +514,26 @@ def test_project_file_descriptors_are_closed_after_success_and_failure(tmp_path,
             os.fstat(descriptor)
 
 
+def test_scoped_sql_reuses_the_authorized_file_after_a_symlink_change(tmp_path):
+    from datus.utils.sql_utils import read_workspace_sql_file
+
+    allowed = tmp_path / "allowed.sql"
+    hidden = tmp_path / "hidden.sql"
+    alias = tmp_path / "alias.sql"
+    allowed.write_text("SELECT 1")
+    hidden.write_text("SELECT 2")
+    alias.symlink_to(allowed)
+
+    def authorize(path):
+        if path != allowed.resolve():
+            return False
+        alias.unlink()
+        alias.symlink_to(hidden)
+        return True
+
+    assert read_workspace_sql_file(alias.name, str(tmp_path), path_allowed=authorize) == "SELECT 1"
+
+
 @pytest.mark.parametrize("phase", ["directory", "file"])
 def test_staging_initialization_error_releases_handles_and_temporary_files(environment, monkeypatch, phase):
     import os
@@ -618,11 +638,19 @@ def test_diagnostic_directory_swapped_after_resolution_stays_scoped(environment,
     assert not list(outside.iterdir())
 
 
-def test_read_only_agent_can_export_but_cannot_transfer(environment):
-    tool, _, _, _ = environment
+def test_read_only_agent_can_export_but_cannot_transfer(routed_environment):
+    tool, _ = routed_environment
+    assert {"export_query", "import_database_file", "load_file_as_table"} <= {
+        registered.name for registered in tool.available_tools()
+    }
+
     tool.read_only = True
+
+    names = {registered.name for registered in tool.available_tools()}
+    assert {"execute_sql", "export_query"} <= names
+    assert names.isdisjoint({"import_database_file", "load_file_as_table"})
     assert tool.export_query("SELECT 1 AS id").success == 1
-    assert tool.transfer_query_result("SELECT 1 AS id", "source", "orders", "target").success == 0
+    assert tool.transfer_query_result("SELECT 1 AS id", "warehouse", "orders", "other").success == 0
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -1349,3 +1377,12 @@ async def test_timed_out_workers_keep_slots_until_the_driver_exits(environment, 
         release.set()
         await asyncio.sleep(0.15)
     assert not list(root.glob("timeout_*.csv"))
+
+
+def test_export_requires_confirmed_policy_datasource(environment, datasource_policy):
+    tool, _, _, root = environment
+    tool._default_datasource = ""
+    tool.agent_config.policy_context = {"tenant": "west"}
+    result = tool.export_query("SELECT 1", "unknown.csv")
+    assert not result.success and "confirm the datasource" in result.error
+    assert not (root / "unknown.csv").exists()

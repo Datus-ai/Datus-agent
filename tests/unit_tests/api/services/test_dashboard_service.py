@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import duckdb
 import pytest
 
 from datus.api.services.dashboard_service import (
@@ -33,6 +34,8 @@ from datus.api.services.dashboard_service import (
     _validate_params,
 )
 from datus.schemas.gen_visual_dashboard_models import TemplateParamDecl
+from datus.tools.db_tools.config import DuckDBConfig
+from datus.tools.db_tools.duckdb_connector import DuckdbConnector
 from datus.utils.exceptions import ErrorCode
 
 
@@ -84,7 +87,12 @@ async def test_metric_failure_logs_traceback_only_for_unexpected_errors(
     logger = MagicMock()
     monkeypatch.setattr(dashboard_service, "logger", logger)
     query = SimpleNamespace(
-        name="sales", datasource="warehouse", model_path="models/shop.yml", parameter_names=lambda: set()
+        name="sales",
+        datasource="warehouse",
+        model_path="models/shop.yml",
+        use_model_snapshot=None,
+        model_snapshot=None,
+        parameter_names=lambda: set(),
     )
     meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
     result = await DashboardService(agent_config=_artifact_config())._run_metric_query(query, meta, {}, None, None)
@@ -117,13 +125,58 @@ async def test_dashboard_metric_tools_keep_explicit_request_policy_context(monke
 
     monkeypatch.setattr(metric_artifact_tools, "execute_metric_artifact_query", execute)
     query = SimpleNamespace(
-        name="sales", datasource="warehouse", model_path="models/shop.yml", parameter_names=lambda: set()
+        name="sales",
+        datasource="warehouse",
+        model_path="models/shop.yml",
+        use_model_snapshot=None,
+        model_snapshot=None,
+        parameter_names=lambda: set(),
     )
     meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
     result = await DashboardService(agent_config=config)._run_metric_query(query, meta, {}, None, request_context)
     assert result.errorCode == "POLICY_DENIED"
     assert captured == [request_context]
     assert config.policy_context is config_context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force_snapshot", [True, None])
+async def test_metric_preview_uses_saved_model_with_destination_policy(monkeypatch, tmp_path, force_snapshot):
+    from types import SimpleNamespace
+
+    from datus.tools import func_tool
+    from datus.tools.func_tool import metric_artifact_tools, semantic_tools
+    from datus.utils.exceptions import DatusException
+
+    config = SimpleNamespace(project_root=str(tmp_path))
+    policy_context = {"sql_policy": {"version": "destination"}}
+    query = SimpleNamespace(
+        name="sales",
+        datasource="destination",
+        execution_context={"datasource": "destination"},
+        model_path="subject/semantic_models/source/shop.yml",
+        use_model_snapshot=force_snapshot,
+        model_snapshot="saved model",
+        model_snapshot_path="models/shop.yml",
+        parameter_names=lambda: set(),
+    )
+    meta = SimpleNamespace(slug="sales", datasource="destination", params=[])
+
+    def build_semantic_tools(**kwargs):
+        assert kwargs["runtime_db_context_provider"]() == query.execution_context
+        return SimpleNamespace(runtime_connection_config=lambda: config)
+
+    def execute(saved, *, policy_context, **_):
+        assert saved is query
+        assert policy_context == {"sql_policy": {"version": "destination"}}
+        raise DatusException(ErrorCode.POLICY_DENIED, message="destination denies the query")
+
+    monkeypatch.setattr(func_tool, "DBFuncTool", lambda **_: object())
+    monkeypatch.setattr(semantic_tools, "SemanticTools", build_semantic_tools)
+    monkeypatch.setattr(metric_artifact_tools, "execute_published_metric_query", execute)
+
+    result = await DashboardService(agent_config=config)._run_metric_query(query, meta, {}, tmp_path, policy_context)
+    assert result.errorCode == "POLICY_DENIED"
 
 
 def _write_dashboard(
@@ -726,6 +779,45 @@ async def test_run_query_datasource_resolution_failure_returns_datasource_unavai
 
     assert result.success is False
     assert result.errorCode == "DATASOURCE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metric", [False, True], ids=["sql", "metric"])
+async def test_dashboard_returns_datasource_busy_for_duckdb_lock(tmp_path, monkeypatch, metric):
+    from datus.tools import func_tool
+
+    db_path = tmp_path / "warehouse.duckdb"
+    connector = DuckdbConnector(DuckDBConfig(db_path=str(db_path)))
+    driver_error = duckdb.IOException(
+        f'IO Error: Could not set lock on file "{db_path}": Conflicting lock is held in PID 0.'
+    )
+    original_connect = duckdb.connect
+
+    def connect(path, **kwargs):
+        if path == str(db_path):
+            raise driver_error
+        return original_connect(path, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", connect)
+    monkeypatch.setattr(func_tool, "DBFuncTool", lambda **_: connector.connect())
+    service = DashboardService(agent_config=_artifact_config())
+
+    if metric:
+        query = SimpleNamespace(name="sales", datasource="warehouse", parameter_names=set)
+        meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
+        result = await service._run_metric_query(query, meta, {}, tmp_path, None)
+    else:
+        _write_dashboard(tmp_path)
+        result = await service.run_query(
+            project_files_root=tmp_path,
+            dashboard_slug="demo",
+            query_slug="by_region",
+            params={"region": "APAC"},
+        )
+
+    assert result.success is False
+    assert result.errorCode == "DATASOURCE_BUSY"
+    assert str(db_path) not in result.errorMessage
 
 
 @pytest.mark.asyncio
