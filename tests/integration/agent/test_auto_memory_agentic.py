@@ -136,7 +136,9 @@ class TestAutoMemoryLoadAndInherit:
             node_name=CUSTOM_AGENT,
             execution_mode="workflow",
         )
-        assert has_memory(custom_node.get_node_name()) is True, "custom (non-builtin) subagent must be memory-enabled"
+        assert has_memory(custom_node.get_node_name()) is True, "custom top-level agent must be memory-enabled"
+        # Match turn startup: finalize tool visibility before rendering memory.
+        custom_node._prepare_turn_tools()
         custom_prompt = custom_node._get_system_prompt()
         assert CUSTOM_MEMORY_MARKER in custom_prompt, "Custom agent must load its own MEMORY.md"
 
@@ -146,6 +148,7 @@ class TestAutoMemoryLoadAndInherit:
             node_type=NodeType.TYPE_CHAT,
             agent_config=config,
         )
+        chat_node._prepare_turn_tools()
         chat_prompt = chat_node._get_system_prompt()
         assert CUSTOM_MEMORY_MARKER not in chat_prompt, (
             "chat node must NOT see the custom agent's memory (per-node workspace isolation)"
