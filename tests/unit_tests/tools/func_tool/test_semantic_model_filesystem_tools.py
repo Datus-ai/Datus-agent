@@ -137,11 +137,11 @@ def test_edit_file_rejects_selected_model_rename_and_preserves_editability(ident
                     "description": None,
                     "unique_keys": [["id", "amount"]],
                     "ai_context": {"vendor_context": ["sales"]},
-                    "custom_extensions": [{"vendor_name": "Example", "data": "source note"}],
+                    "nonportable_extensions": [{"vendor_name": "Example", "data": {"note": "source note"}}],
                     "fields": [
                         {
                             "name": "amount",
-                            "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "amount"}]},
+                            "expression": {"sql": "amount"},
                             "label": None,
                             "datatype": None,
                             "dimension": {"is_time": False},
@@ -165,16 +165,16 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
     item_schema = schema["$defs"][item_ref.removeprefix("#/$defs/")]
     assert set(item_schema["required"]) == {"name", "source" if parameter == "datasets_json" else "expression"}
     assert all(shape["additionalProperties"] is False for shape in schema["$defs"].values())
-    ext_ref = item_schema["properties"]["custom_extensions"]["items"]["$ref"]
-    assert schema["$defs"][ext_ref.removeprefix("#/$defs/")]["properties"]["data"]["type"] == "string"
+    ext_ref = item_schema["properties"]["nonportable_extensions"]["items"]["$ref"]
+    assert schema["$defs"][ext_ref.removeprefix("#/$defs/")]["properties"]["data"]["type"] == "object"
     payload = json.dumps(objects) if encoded else objects
     result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
     assert result["success"] == 1, result
     collection = parameter.removesuffix("_json")
     stored = yaml.safe_load(target.read_bytes())[collection][0]
-    extensions = stored.pop("custom_extensions")
-    assert stored == {key: value for key, value in objects[0].items() if key != "custom_extensions"}
-    assert [ext for ext in extensions if ext["vendor_name"] != "DATUS"] == objects[0].get("custom_extensions", [])
+    extensions = stored.pop("nonportable_extensions")
+    assert stored == {key: value for key, value in objects[0].items() if key != "nonportable_extensions"}
+    assert [ext for ext in extensions if ext["vendor_name"] != "DATUS"] == objects[0].get("nonportable_extensions", [])
     before_retry = target.read_bytes()
     retry = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
     assert retry["result"]["unchanged"] == [stored["name"]]
@@ -190,9 +190,9 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
         (
             "metrics_json",
             _osi_metric("a", "COUNT(*)"),
-            {"custom_extensions": [{"vendor_name": "Example", "data": {}}]},
-            "custom_extensions.0.data",
-            "string_type",
+            {"nonportable_extensions": [{"vendor_name": "Example", "data": "{}"}]},
+            "nonportable_extensions.0.data",
+            "dict_type",
         ),
     ],
 )

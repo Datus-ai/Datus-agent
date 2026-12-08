@@ -140,11 +140,15 @@ def test_broken_file_does_not_hide_healthy_catalog_and_remains_repairable(projec
         historical_model().replace("name: shop", "name: broken").replace("SUM(orders.amount)", "SUM(orders.missing)")
     )
     runtime = DosiRuntime(DosiConfig(semantic_models_path=str(path.parent)))
-    errors = runtime.initialize()
-    assert list(errors) == [str(bad)]
-    assert "missing" in errors[str(bad)]
+    # Dosi loads a model whose metric does not compile without that metric
+    # (Ossie 0.3): the healthy catalog stays whole, and validation names it.
+    assert runtime.initialize() == {}
     assert yaml.safe_load(bad.read_text())["name"] == "broken"
-    assert [item.name for item in runtime.list_semantic_models()] == ["orders"]
+    import dosi_engine
+
+    validated = dosi_engine.validate(bad.read_text(), mode="datus")
+    assert not validated["valid"]
+    assert any("missing" in issue["message"] for issue in validated["compile_errors"])
     bad.write_text(MODEL.replace("name: shop", "name: repaired").replace("name: revenue", "name: other_revenue"))
     assert runtime.initialize() == {}
     assert len(runtime.list_semantic_models()) == 2

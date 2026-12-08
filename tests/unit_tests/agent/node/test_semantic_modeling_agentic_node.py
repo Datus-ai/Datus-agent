@@ -1221,7 +1221,7 @@ async def test_conditional_edit_delivers_or_rolls_back(
     model_dir.mkdir(parents=True, exist_ok=True)
     model = model_dir / "orders.yaml"
     denominator = "opened" if change else "closed"
-    original = f"version: 0.2.0.dev0\nname: orders\ndescription: {denominator} orders\ndatasets:\n  - name: orders\n    source: orders\n    fields: []\n"
+    original = f"version: 0.3.0.dev0\nname: orders\ndescription: {denominator} orders\ndatasets:\n  - name: orders\n    source: orders\n    fields: []\n"
     model.write_text(original)
     tools = [
         MockToolCall("list_existing_osi_semantic_models", {}),
@@ -1283,7 +1283,7 @@ async def test_nov17_followup_reads_original_metrics_without_redelivering(real_a
     model.write_text(
         yaml.safe_dump(
             {
-                "version": "0.2.0.dev0",
+                "version": "0.3.0.dev0",
                 "name": "orders",
                 "datasets": [
                     {
@@ -1293,7 +1293,7 @@ async def test_nov17_followup_reads_original_metrics_without_redelivering(real_a
                         "fields": [
                             {
                                 "name": "CDSCode",
-                                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "CDSCode"}]},
+                                "expression": {"sql": "CDSCode"},
                             }
                         ],
                     }
@@ -1301,9 +1301,9 @@ async def test_nov17_followup_reads_original_metrics_without_redelivering(real_a
                 "metrics": [
                     {
                         "name": name,
-                        "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(schools.CDSCode)"}]},
-                        "custom_extensions": [
-                            {"vendor_name": "DATUS", "data": json.dumps({"v": "1.4", "dataset": "schools"})}
+                        "expression": {"sql": "COUNT(schools.CDSCode)"},
+                        "nonportable_extensions": [
+                            {"vendor_name": "DATUS", "data": {"v": "1.4", "dataset": "schools"}}
                         ],
                     }
                     for name in names
