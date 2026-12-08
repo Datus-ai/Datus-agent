@@ -196,6 +196,7 @@ class SemanticAuthoringSession:
                 mutation_callback=self.record_mutation,
             )
             self.semantic_model_workspace = self.filesystem_func_tool.workspace
+            self.semantic_model_workspace.agent_config = self.agent_config
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
