@@ -81,6 +81,44 @@ class TestMetricStorageSchema:
         assert len({name.encode()[:63] for name in names}) == 4
         assert all(len(name.encode()) <= 63 for name in names)
 
+    @pytest.mark.parametrize("count", [0, 1, 3])
+    def test_postgres_exact_lookup_binds_project_and_metric_scope(self, metric_storage, monkeypatch, count):
+        import pyarrow as pa
+        from datus_storage_base.backend_config import LOGICAL_NAMESPACE_COLUMN, IsolationType
+        from datus_storage_base.conditions import compile_where_params, eq
+        from datus_storage_postgresql.vector.backend import PgVectorTable
+
+        connection = Mock()
+        ids = [f"metric:revenue_{i}" for i in range(count)]
+        connection.execute.return_value.fetchall.return_value = [{"id": value} for value in ids]
+        table = PgVectorTable(
+            table_name="project.metrics",
+            pool=SimpleNamespace(connection=lambda: nullcontext(connection)),
+            isolation=IsolationType.LOGICAL,
+            logical_namespace="workspace_a",
+        )
+        monkeypatch.setattr(metric_storage, "_open_existing_table_for_read", lambda: table)
+        read_rows = Mock(return_value=pa.Table.from_pylist([{"id": value, "name": "Revenue"} for value in ids]))
+        monkeypatch.setattr(metric_storage, "_search_all", read_rows)
+
+        model = "Retailer's 20% cohort"
+        result = metric_storage.search_indexed_exact_metrics({"revenue"}, None, [eq("semantic_model_name", model)])
+        query, params = connection.execute.call_args.args
+        statement = query.as_string(None)
+        assert 'FROM "project"."metrics"' in statement
+        assert f"{LOGICAL_NAMESPACE_COLUMN} = %s" in statement
+        assert "datasource_id" in statement and "semantic_model_name = %s" in statement
+        assert statement.count("= ANY(%s)") == 2
+        assert model not in statement and params[0] == "workspace_a" and model in params
+        assert params[-2:] == [["revenue"], ["revenue"]]
+        if count == 1:
+            assert result == [{"id": ids[0], "name": "Revenue", "subject_path": []}]
+            fragment, values = compile_where_params(read_rows.call_args.kwargs["where"])
+            assert "id IN (" in fragment and ids[0] in values and model in values
+        else:
+            read_rows.assert_not_called()
+            assert result == ([] if count == 0 else None)
+
     def test_schema_has_expected_fields(self, metric_storage: MetricStorage):
         """Schema should contain all expected metric fields."""
         expected_fields = {

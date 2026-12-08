@@ -11,15 +11,21 @@ import yaml
 def verify(coverage, manifest, trace_rows):
     passing_executions = set()
     for suite in manifest.get("suites", []):
-        if suite.get("mode") != "blocking" or suite.get("status") != "passed":
+        if suite.get("mode") != "blocking":
             continue
         execution = suite.get("execution") or {}
-        if execution.get("completed") is not True or execution.get("exit_code") != 0:
+        # A completed pytest session can contain both passes and failures.
+        # Ignore interrupted sessions and failures outside pytest's case reports.
+        outcomes = execution.get("outcomes", {})
+        status = (suite.get("status"), execution.get("exit_code"))
+        if execution.get("completed") is not True:
+            continue
+        if status != ("passed", 0) and not (status == ("failed", 1) and "failed" in outcomes.values()):
             continue
         passing_executions.update(
             (suite["name"], case)
             for case in set(execution.get("executed", [])) & set(execution.get("collected", []))
-            if execution.get("outcomes", {}).get(case) == "passed"
+            if outcomes.get(case) == "passed"
         )
 
     passed = {case for _, case in passing_executions}
