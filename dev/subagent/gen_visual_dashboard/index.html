@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
       
       
         <link rel="prev" href="../gen_visual_report/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5230,7 +5224,7 @@
 <p>An HTML dashboard is a <strong>live data view</strong> — every change to the date range, region, product line, or any other filter renders the saved SQL template with the new parameters and re-queries the database. That's the key difference from <code>gen_visual_report</code>, which bakes data into the page at build time: reports are for sharing in emails or briefings; dashboards are for the cases where you need to keep exploring or hand the page to someone who'll filter it themselves.</p>
 <p>For interactive BI dashboards on Superset or another external platform, ask the main agent to use the installed BI plugin directly. The old BI dashboard node is documented only as a <a href="../gen_dashboard/">legacy compatibility path</a>.</p>
 <h2 id="quick-start">Quick Start<a class="headerlink" href="#quick-start" title="Permanent link">&para;</a></h2>
-<p>First confirm <code>datus --web</code> is running locally — the dashboard's filters need this backend to answer queries:</p>
+<p>Set <code>DATUS_API_TOKEN</code> and start <code>datus --web</code> in the project containing the dashboard. See the <a href="../../API/deployment/">API deployment guide</a> for token setup.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>uv<span class="w"> </span>run<span class="w"> </span>datus<span class="w"> </span>--datasource<span class="w"> </span>&lt;your_datasource&gt;<span class="w"> </span>--web
 </span></code></pre></div>
 <p>Activate <code>gen_visual_dashboard</code> as your current agent — the legacy <code>/gen_visual_dashboard ...</code> slash invocation was removed in favor of <code>/agent</code>-based selection:</p>
@@ -5246,7 +5240,7 @@
 </span></code></pre></div>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>In<span class="w"> </span><span class="s2">"Store Sales Overview"</span>,<span class="w"> </span>switch<span class="w"> </span>the<span class="w"> </span>monthly<span class="w"> </span>aggregation<span class="w"> </span>to<span class="w"> </span>weekly.
 </span></code></pre></div>
-<p>Once the dashboard is built, the chat panel prints the HTML file's absolute path together with the <code>datus --web --datasource &lt;ds&gt;</code> command anyone else needs to run before opening that file — open the HTML in a browser and the dashboard is live. Closing and reopening it later requires no re-build.</p>
+<p>Open the exported HTML, select <strong>Open live dashboard</strong>, and enter the API token on the Datus Web page. The viewer loads the project's current dashboard and queries its datasource as you change filters.</p>
 <h2 id="start-from-a-metric-or-your-own-sql">Start from a Metric or Your Own SQL<a class="headerlink" href="#start-from-a-metric-or-your-own-sql" title="Permanent link">&para;</a></h2>
 <p><code>gen_visual_dashboard</code> accepts two equally valid starting points:</p>
 <ul>
@@ -5345,7 +5339,7 @@
 </tbody>
 </table>
 <blockquote>
-<p>When you share the generated HTML with someone else, they'll need to start the backend locally with the same <code>datus --web --datasource &lt;ds&gt;</code> command. If the host or port differs, update <code>web_host</code> / <code>web_port</code> in <code>agent.yml</code> accordingly — or set <code>query_endpoint</code> directly — so the URL baked into the HTML matches the actual backend.</p>
+<p>When you share the generated HTML with someone else, they'll need the project's dashboard files, datasource, and an authorized <code>datus --web</code> session. If the host or port differs, update <code>web_host</code> / <code>web_port</code> in <code>agent.yml</code> accordingly — or set <code>query_endpoint</code> directly — so the URL baked into the HTML matches the actual backend.</p>
 </blockquote>
 <h2 id="tips-for-better-prompts">Tips for Better Prompts<a class="headerlink" href="#tips-for-better-prompts" title="Permanent link">&para;</a></h2>
 <p>You'll get a sharper dashboard when your prompt includes:</p>

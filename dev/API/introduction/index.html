@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/API/introduction/">
       
       
         <link rel="prev" href="../../workflow/api/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/API/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/API/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/API/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/API/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5163,10 +5157,10 @@ management as HTTP endpoints. It is started via the <code>datus-api</code> comma
 </tbody>
 </table>
 <h2 id="authentication-model">Authentication model<a class="headerlink" href="#authentication-model" title="Permanent link">&para;</a></h2>
-<p>The open-source build ships a header-based identification scheme. There is no token; the caller identifies itself
-by sending a <code>X-Datus-User-Id</code> header whose value matches <code>^[A-Za-z0-9_-]+$</code>. When omitted, requests run under a
-default unscoped session; when present, the user id is used to isolate chat sessions and tool state per user.</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-User-Id: alice
+<p>Set <code>DATUS_API_TOKEN</code> before starting the server. Send the token in the <code>X-Datus-API-Token</code> header on API calls.
+The optional <code>X-Datus-User-Id</code> header scopes the authorized caller's sessions and tool state. Its value must match <code>^[A-Za-z0-9_-]+$</code>.</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-API-Token: &lt;token&gt;
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>X-Datus-User-Id: alice
 </span></code></pre></div>
 <p>Datasource isolation is controlled separately by the <code>--datasource</code> CLI flag (or <code>DATUS_DATASOURCE</code> env var) and selects
 which datasource from <code>agent.yml</code> is used to load databases and knowledge.</p>
