@@ -1436,6 +1436,7 @@ execution:
         - datus/utils/constants.py
         - datus/utils/exceptions.py
         - datus/tools/db_tools/
+        - datus/tools/func_tool/bulk_query_tools.py
         - datus/tools/func_tool/database.py
         - datus/tools/registry/
         - datus/utils/mcp_decorators.py
