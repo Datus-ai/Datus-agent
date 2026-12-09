@@ -549,3 +549,36 @@ def test_profile_unknown_selection_is_noop():
 
     # Unknown profile name hits the guard, prints error, doesn't switch.
     assert cli.active_profile == "normal"
+
+
+def test_replaced_agent_config_does_not_replay_old_profile_snapshot():
+    """Replacing ``cli.agent_config`` (e.g. after reloading ``agent.yml``) must not replay stale overrides."""
+    from types import SimpleNamespace
+
+    from datus.cli.chat_commands import ChatCommands
+    from datus.cli.repl import DatusCLI
+    from datus.tools.permission.permission_config import PermissionLevel
+
+    old_config = _make_agent_config("normal")
+    cli = _FakeCLI(PermissionManager(active_profile="normal"), old_config, profile_responses=[])
+    cli.chat_commands = ChatCommands(cli)
+    cli.chat_commands.current_node = SimpleNamespace(permission_manager=PermissionManager(active_profile="normal"))
+
+    # Switch on the old config to populate ``_permission_profile_snapshot``.
+    DatusCLI._switch_permission_profile(cli, "dangerous", confirm_dangerous=False, announce=False)
+    assert cli._permission_profile_snapshot == (old_config, "dangerous", None)
+
+    # Simulate ``service_commands._reload_agent_config`` replacing ``cli.agent_config`` with stricter rules.
+    fresh_config = _make_agent_config("normal")
+    fresh_config._raw_permissions = {
+        "profile": "normal",
+        "rules": [{"tool": "db_tools", "pattern": "execute_sql", "permission": "deny"}],
+    }
+    fresh_config.permissions_config = fresh_config._init_permissions_config(fresh_config._raw_permissions)
+    cli.agent_config = fresh_config
+
+    fresh_manager = PermissionManager(global_config=fresh_config.permissions_config, active_profile="normal")
+    cli.chat_commands.current_node = SimpleNamespace(permission_manager=fresh_manager)
+
+    assert fresh_manager.active_profile == "normal"
+    assert fresh_manager.check_permission("db_tools", "execute_sql", "chat") == PermissionLevel.DENY

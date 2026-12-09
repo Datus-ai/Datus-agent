@@ -248,7 +248,7 @@ class DatusCLI:
         # Active permission profile name. Initialized from agent_config;
         # mutated by /permission. StatusBarProvider reads this for display.
         self.active_profile: str = getattr(self.agent_config, "active_profile_name", "normal")
-        self._permission_profile_snapshot: tuple[str, PermissionConfig | None] | None = None
+        self._permission_profile_snapshot: tuple[Any, str, PermissionConfig | None] | None = None
 
         # Bind the process-wide path-manager ContextVar once so implicit callers
         # (e.g. ``get_path_manager()`` inside storage init) resolve against the
@@ -2460,7 +2460,7 @@ class DatusCLI:
                 self.agent_config.permissions_config = new_effective
                 self.agent_config.active_profile_name = choice
                 self.active_profile = choice
-                self._permission_profile_snapshot = (choice, user_rules_cfg)
+                self._permission_profile_snapshot = (self.agent_config, choice, user_rules_cfg)
         except Exception as e:
             print_error(self.console, f"Profile switch failed: {e}")
             return
