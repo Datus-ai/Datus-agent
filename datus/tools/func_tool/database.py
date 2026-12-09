@@ -4367,7 +4367,7 @@ class DBFuncTool(BulkQueryTools):
         """Transfer query results into a target table.
 
         Keeps replace/append behavior and the existing one-million-row limit.
-        batch_size must be 1..10000. The batched SQL writer limits statements to 1 MiB.
+        batch_size must be 1..10000. The 1 MiB INSERT limit applies to SQL-literal batches, which native DuckDB bypasses.
         Native DuckDB transfers use a single transaction and register the input as a relation.
         Returns bounded metadata and short error summaries without echoing
         full SQL or query result sets.
@@ -4551,15 +4551,15 @@ class DBFuncTool(BulkQueryTools):
             return self._bulk_failure(exc, stage="source_read")
 
         if builtin_duckdb:
+            if verify_context is not None:
+                try:
+                    verify_context()
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="source_read")
 
             def before_native_write(quoted_target: str) -> None:
                 if self._check_sql_table_scope(f"INSERT INTO {quoted_target} VALUES (NULL)", target_conn):
                     raise ValueError(f"Target table is outside scoped context: {target_table}")
-                if verify_context is not None:
-                    try:
-                        verify_context()
-                    except Exception as exc:
-                        raise DuckDBTransferError("source_read", exc) from exc
 
             try:
                 native_result = target_conn.write_transfer_table(
@@ -4583,6 +4583,7 @@ class DBFuncTool(BulkQueryTools):
                     native_result.rows_written,
                     native_result.create_sql is not None,
                     native_result.create_sql,
+                    resolved_target=native_result.resolved_target,
                 )
             if use_arrow:
                 try:
@@ -4709,6 +4710,7 @@ class DBFuncTool(BulkQueryTools):
         rows_written: int,
         target_table_created: bool,
         target_table_create_sql: str | None = None,
+        resolved_target: tuple[str, str, str] | None = None,
     ) -> FuncToolResult:
         message = "Transfer completed successfully"
         if not source_row_count:
@@ -4740,7 +4742,8 @@ class DBFuncTool(BulkQueryTools):
                     target_table=target_table,
                     source_row_count=source_row_count,
                     transferred_row_count=rows_written,
-                    target_active_database=self._active_database_of(target_conn),
+                    target_active_database=self._active_database_of(target_conn) if resolved_target is None else "",
+                    resolved_target=resolved_target,
                 ),
             }
         )
@@ -4760,11 +4763,13 @@ class DBFuncTool(BulkQueryTools):
         source_row_count: int,
         transferred_row_count: int,
         target_active_database: str = "",
+        resolved_target: tuple[str, str, str] | None = None,
     ) -> Dict[str, Any]:
         """Construct the ``deliverable_target`` payload for a transfer call.
 
         ``TableTarget.database`` gets the *physical* database the transfer
-        wrote into — taken from the parsed ``target_table`` identifier when
+        wrote into — taken from the bound target when available, from the parsed
+        ``target_table`` identifier when
         it carries a ``db.schema.table`` qualifier, otherwise from the
         target connector's active namespace (``target_active_database``).
         It is left empty when neither is available: the datasource key is a
@@ -4774,11 +4779,13 @@ class DBFuncTool(BulkQueryTools):
         from datus.utils.sql_utils import parse_table_name_parts
         from datus.validation.report import DBRef, TableTarget, TransferTarget
 
-        parts = parse_table_name_parts(target_table)
-        parsed_db = parts.get("database_name") or parts.get("catalog_name") or None
-        schema = parts.get("schema_name") or None
-        table = parts.get("table_name") or target_table
-        effective_database = parsed_db or target_active_database or ""
+        if resolved_target is not None:
+            effective_database, schema, table = resolved_target
+        else:
+            parts = parse_table_name_parts(target_table)
+            effective_database = parts.get("database_name") or parts.get("catalog_name") or target_active_database or ""
+            schema = parts.get("schema_name") or None
+            table = parts.get("table_name") or target_table
 
         tgt = TransferTarget(
             source=DBRef(name=source_datasource),

@@ -331,6 +331,23 @@ class TestDuckDBTool:
             "SELECT constraint_type FROM duckdb_constraints() WHERE table_name='orders' ORDER BY constraint_type"
         ).fetchall() == [("NOT NULL",), ("PRIMARY KEY",)]
 
+    def test_duckdb_transfer_rejects_parent_temp_table_without_committing(self, duckdb_transfer):
+        tool, connection = duckdb_transfer
+        connection.execute(
+            "CREATE TABLE parent_work (id INT); CREATE TEMP TABLE orders (id INT); INSERT INTO orders VALUES (7)"
+        )
+        connection.execute("BEGIN; INSERT INTO parent_work VALUES (42)")
+
+        result = tool.transfer_query_result("SELECT 1 AS id", target_table="orders")
+
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == [(42,)]
+        connection.execute("ROLLBACK")
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == []
+        assert connection.execute("SELECT * FROM orders").fetchall() == [(7,)]
+        assert result.success == 0, result.result
+        assert result.result["stage"] == "target_prepare"
+        assert "session-local temporary table" in result.error
+
     def test_duckdb_transfer_rolls_back_create(self, duckdb_transfer, duckdb_arrow_policy):
         tool, connection = duckdb_transfer
 
@@ -406,6 +423,40 @@ class TestDuckDBTool:
         assert result.result["error_code"] == "500004"
         assert "read-only" in result.error.lower()
         assert connection.execute("SELECT * FROM archive.main.orders").fetchall() == [(7,)]
+
+    def test_duckdb_transfer_does_not_truncate_table_outside_qualified_lookup(self, duckdb_transfer):
+        import duckdb
+
+        tool, connection = duckdb_transfer
+        connection.execute(
+            "ATTACH ':memory:' AS archive; CREATE SCHEMA archive.staging; "
+            "CREATE TABLE archive.main.orders (id INT); INSERT INTO archive.main.orders VALUES (7); "
+            "SET search_path='archive.staging,main'"
+        )
+        with pytest.raises(duckdb.CatalogException, match="does not exist"):
+            connection.execute("EXPLAIN TRUNCATE TABLE archive.orders")
+
+        result = tool.transfer_query_result("SELECT 1 AS id", target_table="archive.orders")
+
+        assert connection.execute("SELECT * FROM archive.main.orders").fetchall() == [(7,)]
+        assert result.success == 1, result.error
+        assert result.result["target_table_created"] is True
+        assert connection.execute("SELECT * FROM archive.staging.orders").fetchall() == [(1,)]
+
+    def test_duckdb_transfer_reports_physical_target_from_search_path(self, duckdb_transfer, tmp_path):
+        tool, connection = duckdb_transfer
+        connection.execute(
+            f"ATTACH '{tmp_path / 'archive.duckdb'}' AS archive; CREATE SCHEMA archive.reporting; "
+            "CREATE TABLE archive.reporting.orders (id INT); INSERT INTO archive.reporting.orders VALUES (7); "
+            "SET search_path='staging,archive.reporting'"
+        )
+
+        result = tool.transfer_query_result("SELECT 1 AS id", target_table="orders")
+
+        assert result.success == 1, result.error
+        assert connection.execute("SELECT * FROM archive.reporting.orders").fetchall() == [(1,)]
+        target = result.result["deliverable_target"]["target"]
+        assert (target["database"], target["schema"], target["table"]) == ("archive", "reporting", "orders")
 
     def test_duckdb_transfer_preserves_authorized_arrow_types(self, duckdb_transfer, duckdb_arrow_policy):
         from datetime import date, datetime, time
