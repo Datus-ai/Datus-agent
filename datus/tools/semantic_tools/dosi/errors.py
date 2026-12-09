@@ -76,6 +76,7 @@ def validation_error_from_query_error(
     requested_metrics: Optional[List[str]] = None,
     requested_dimensions: Optional[List[str]] = None,
     requested_time_granularity: Optional[str] = None,
+    metric_date_range: bool = False,
 ) -> SemanticValidationError:
     """Reshape an engine ``QueryError`` into a ``SemanticValidationError``.
 
@@ -144,6 +145,27 @@ def validation_error_from_query_error(
         unsupported_dimensions = [d for d in (requested_dimensions or []) if d not in candidates]
 
     hint = getattr(exc, "hint", None)
+    native_message = str(getattr(exc, "message", "") or exc)
+    if (
+        metric_date_range
+        and code == "time_range_needs_dimension"
+        and len(candidates) > 1
+        and (
+            (native_message.startswith("the group-by contains ") and "time dimensions; name the one" in native_message)
+            or native_message.startswith("group_by has several time items; name time_range.dimension")
+        )
+    ):
+        hint = (
+            "Choose the business time dimension for the date range and keep it as the only time dimension "
+            "in dimensions. Keep the original time_start and time_end values. If you need multiple time groups "
+            "and an ordinary row-level filter is equivalent to the date range for these metrics, use where "
+            "on the confirmed time column instead of time_start and time_end. This alternative does not "
+            "apply to metrics that need a lookback window."
+        )
+        message = f"The date range is ambiguous because dimensions selects multiple time groupings. {hint}"
+        suggested_retry = None
+    else:
+        message = _message_with_context(exc)
     raw_detail = getattr(exc, "detail", None)
     raw_detail = dict(raw_detail) if isinstance(raw_detail, dict) else None
     violations = getattr(exc, "violations", None)
@@ -169,7 +191,7 @@ def validation_error_from_query_error(
         candidates=candidates,
         hint=str(hint) if hint else None,
         detail=raw_detail,
-        message=_message_with_context(exc),
+        message=message,
     )
 
 
