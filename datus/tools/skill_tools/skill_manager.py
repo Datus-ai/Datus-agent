@@ -319,6 +319,14 @@ class SkillManager:
         if skills:
             lines.append('To use a skill, call: load_skill(skill_name="<skill_name>")')
             lines.append(
+                "Unless the node's instructions specify an earlier prerequisite step, check the descriptions in "
+                "`<available_skills>` before calling tools for the current task. "
+                "When a listed workflow clearly applies and its instructions are not already in context, "
+                'call `load_skill(skill_name="<skill_name>")` and wait for the result before calling tools for '
+                "that workflow, even when those tools are already available. Respect the skill's stated trigger "
+                "and the node's tool and permission rules."
+            )
+            lines.append(
                 "HARD RULES for skill references:\n"
                 "  1. The list above is EXHAUSTIVE. Only names appearing inside "
                 "``<available_skills>`` are real.\n"
