@@ -989,6 +989,7 @@ class DatusApp:
         max_off = self._output_max_scroll()
         if max_off <= 0:
             return
+        self._selection_was_at_bottom = False
         rows = max(1, rows)
         if self._output_at_bottom:
             # Snapshot the current bottom-anchored position so the
@@ -997,8 +998,6 @@ class DatusApp:
             # and the user would feel a pause before the jump).
             self._output_scroll_offset = max_off
             self._output_at_bottom = False
-        if self._output_scroll_offset > 0:
-            self._selection_was_at_bottom = False
         self._output_scroll_offset = max(0, self._output_scroll_offset - rows)
 
     def _scroll_output_down(self, rows: int) -> None:

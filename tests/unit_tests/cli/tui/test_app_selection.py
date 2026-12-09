@@ -137,14 +137,26 @@ def test_double_click_without_output_buffer_keeps_following(monkeypatch: pytest.
     assert tui_app._get_output_scroll(tui_app._output_window) == 1
 
 
-def test_empty_release_preserves_scroll_up_during_drag(tui_app: DatusApp) -> None:
-    tui_app._output_buffer.write("fourth line\nfifth line\n")
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=3))
-    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=2, y=3, button=MouseButton.NONE))
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=3))
+@pytest.mark.parametrize(
+    ("overflow_during_drag", "expected_offset"),
+    [(False, 1), (True, 0)],
+    ids=["already-overflowing", "grows-during-drag"],
+)
+def test_empty_release_preserves_scroll_up_during_drag(
+    tui_app: DatusApp, overflow_during_drag: bool, expected_offset: int
+) -> None:
+    extra_output = "fourth line\nfifth line\n"
+    if not overflow_during_drag:
+        tui_app._output_buffer.write(extra_output)
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=2))
+    if overflow_during_drag:
+        tui_app._output_buffer.write(extra_output)
+    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=2, y=2, button=MouseButton.NONE))
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=2))
+    assert tui_app._get_output_scroll(tui_app._output_window) == expected_offset
     tui_app._output_buffer.write("new output\n")
     assert tui_app._output_at_bottom is False
-    assert tui_app._get_output_scroll(tui_app._output_window) == 1
+    assert tui_app._get_output_scroll(tui_app._output_window) == expected_offset
 
 
 @pytest.mark.parametrize("scroll_method", ["wheel", "jump"])
