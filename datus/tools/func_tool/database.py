@@ -1622,10 +1622,10 @@ class DBFuncTool(BulkQueryTools):
             self._configure_sql_tool_timeout(tool, supports_override=self._supports_sql_tool_timeout())
         if read_query:
             tool.description = (
-                "Execute one read-only SQL statement (SELECT, SHOW, DESCRIBE or EXPLAIN). "
-                "Accepts SQL text or a readable .sql file containing one statement. "
-                "Returns compressed query rows; success=0 includes the query error. "
-                "Use datasource and database only to select the connection."
+                "Execute one read-only SQL statement (SELECT, SHOW, DESCRIBE, or EXPLAIN) from SQL text or a readable "
+                "`.sql` file. Returns compressed query rows (`success=0` includes the error), so when available, "
+                "prefer `list_tables` or `describe_table` for table lists and full column metadata over metadata SQL "
+                "or system catalogs. `datasource` and `database` only select the connection."
             )
         return tool
 
@@ -2174,7 +2174,8 @@ class DBFuncTool(BulkQueryTools):
         snapshot_id: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        Return table-like objects (tables, views, materialized views) visible to the connector.
+        List visible tables, views, and materialized views within scope (default 200 per page, continue with
+        `snapshot_id` and `offset`). Prefer this over SHOW TABLES or system-catalog queries.
 
         Args:
             catalog: Optional catalog filter.
@@ -2182,11 +2183,6 @@ class DBFuncTool(BulkQueryTools):
             schema_name: Optional schema filter.
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_views: When True (default) also include views and materialized views.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
 
         Returns:
             FuncToolResult with result=[{"type": "table|view|materialized_view", "qualified_name": str}, ...].
@@ -2264,8 +2260,9 @@ class DBFuncTool(BulkQueryTools):
         semantic_model: Optional[str] = "",
     ) -> FuncToolResult:
         """
-        Fetch detailed column metadata, enriched with Semantic Model information.
-        Use this tool to understand the table schema and business meanings.
+        Fetch all columns reported by the connector for a known table within scope (names, types, comments,
+        and semantic model metadata when available) without SQL preview compression.
+        Prefer this over DESCRIBE or system-catalog queries.
 
         Args:
             table_name: Table identifier to describe.
@@ -3265,22 +3262,10 @@ class DBFuncTool(BulkQueryTools):
         max_rows: Optional[int] = None,
     ) -> FuncToolResult:
         """
-        Execute a single SQL statement against the current database connection.
-
-        This is the unified entry point for running SQL. The statement type is
-        detected automatically and routed accordingly:
-
-        * Read-only (SELECT, SHOW/DESCRIBE, EXPLAIN) — returns result rows; runs
-          without confirmation.
-        * DML (INSERT, UPDATE, DELETE) — modifies data and returns write metadata.
-        * Any other statement — DDL (CREATE/ALTER/DROP TABLE/VIEW, CREATE/DROP
-          SCHEMA or DATABASE, CTAS), plus TRUNCATE, MERGE, GRANT, etc. — runs
-          generically and returns execution metadata.
-
-        CAUTION: Everything except a read-only query modifies the database and
-        requires user confirmation. Prefer a read-only SELECT for inspection, and
-        only run a write/DDL statement when the task explicitly requires it.
-        Multi-statement scripts are rejected — submit one statement per call.
+        Execute one SQL statement per call. Read-only queries (SELECT, SHOW/DESCRIBE, EXPLAIN) return compressed
+        query rows. Writes, including DML (INSERT, UPDATE, DELETE) and DDL, require user confirmation and should
+        run only when the task explicitly requires them. When available, prefer `list_tables` or `describe_table`
+        for table lists and full column metadata over metadata SQL or system catalogs.
 
         Args:
             sql: A single SQL statement, or a ``.sql`` file path
