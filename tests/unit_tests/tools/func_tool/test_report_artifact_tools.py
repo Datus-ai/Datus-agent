@@ -357,6 +357,34 @@ class TestInferColumnType:
 
 
 class TestSaveQuery:
+    @pytest.mark.parametrize(
+        ("unit", "repeats", "fits"),
+        [("a", 1024 * 1024, False), ("\0", 256 * 1024, False), ('名\n"\\', 40000, True)],
+        ids=["plain-too-large", "escaped-too-large", "fits"],
+    )
+    def test_large_text_cell_is_encoded_in_bounded_pieces(self, tmp_path, monkeypatch, unit, repeats, fits):
+        import hashlib
+
+        from datus.tools.func_tool import report_artifact_tools as tools
+
+        payload = {"rows": [{"text": unit * repeats}]}
+        expected = json.dumps(payload, ensure_ascii=False, indent=2).encode() if fits else None
+        monkeypatch.setattr(tools, "_MAX_QUERY_BYTES", 512 * 1024)
+        escape = json.encoder.encode_basestring
+
+        def bounded_escape(part):
+            assert len(part) <= 64 * 1024, "escaped a full large scalar"
+            return escape(part)
+
+        monkeypatch.setattr(json.encoder, "encode_basestring", bounded_escape)
+        path = tmp_path / "result.json"
+        if expected is None:
+            with pytest.raises(tools._QueryResultTooLarge):
+                tools._write_staged_query_json(path, payload)
+        else:
+            assert tools._write_staged_query_json(path, payload) == hashlib.sha256(expected).hexdigest()
+            assert path.read_bytes() == expected
+
     def test_utf8_byte_limit_preserves_previous_bundle(self, report_tools, monkeypatch):
         from datus.tools.func_tool import report_artifact_tools
 

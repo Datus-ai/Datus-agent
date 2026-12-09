@@ -31,6 +31,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set
 
@@ -205,14 +206,45 @@ class _QueryResultTooLarge(ValueError):
     pass
 
 
+def _query_json_fragments(value: Any, encoder: json.JSONEncoder, depth: int = 0) -> Iterator[str]:
+    """Match indent=2 JSON while bounding the allocation for escaping a single cell."""
+    if isinstance(value, str):
+        if len(value) > _MAX_QUERY_BYTES:
+            raise _QueryResultTooLarge
+        chunk_chars = 16 * 1024
+        if len(value) <= chunk_chars:
+            yield encoder.encode(value)
+        else:
+            yield '"'
+            for start in range(0, len(value), chunk_chars):
+                yield encoder.encode(value[start : start + chunk_chars])[1:-1]
+            yield '"'
+    elif isinstance(value, (dict, list, tuple)):
+        mapping = isinstance(value, dict)
+        yield "{" if mapping else "["
+        if value:
+            indent = "\n" + "  " * (depth + 1)
+            for index, item in enumerate(value):
+                yield "," + indent if index else indent
+                if mapping:
+                    yield from _query_json_fragments(item, encoder, depth + 1)
+                    yield ": "
+                    item = value[item]
+                yield from _query_json_fragments(item, encoder, depth + 1)
+            yield "\n" + "  " * depth
+        yield "}" if mapping else "]"
+    else:
+        yield encoder.encode(value)
+
+
 def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> str:
     """Write the existing wire format incrementally in the private staging directory."""
-    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=_normalize_value)
+    encoder = json.JSONEncoder(ensure_ascii=False, default=_normalize_value)
     digest = hashlib.sha256()
     remaining = _MAX_QUERY_BYTES
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb", buffering=64 * 1024) as stream:
-        for fragment in encoder.iterencode(payload):
+        for fragment in _query_json_fragments(payload, encoder):
             if len(fragment) > remaining:
                 raise _QueryResultTooLarge
             data = fragment.encode("utf-8")

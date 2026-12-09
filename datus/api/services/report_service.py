@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from anyio import CapacityLimiter
+from anyio import CapacityLimiter, to_thread
 from anyio.lowlevel import RunVar
 
 from datus.api.models.base_models import Result
@@ -221,7 +221,8 @@ class ReportService:
             return report_query_result(files, query_slug)
 
         try:
-            return Result(success=True, data=await asyncio.to_thread(read_result))
+            result = await to_thread.run_sync(read_result, limiter=_report_slots_for_loop())
+            return Result(success=True, data=result)
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("Cannot read report query %s/%s: %s", report_slug, query_slug, exc)
             return Result(
