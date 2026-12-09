@@ -164,7 +164,8 @@ class ScrollbarController:
         elif et == MouseEventType.MOUSE_MOVE and event.button == MouseButton.LEFT:
             if self._dragging:
                 self.scroll_to_track_row(event.position.y)
-        elif et == MouseEventType.MOUSE_UP:
+        elif et == MouseEventType.MOUSE_UP and self._dragging:
+            self.scroll_to_track_row(event.position.y)
             self._dragging = False
         elif et == MouseEventType.SCROLL_UP:
             # Forwarding wheel events on the scrollbar to the same
