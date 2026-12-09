@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Annotated, Any, Callable, Iterator, List, Literal, Optional, TypedDict
 
 import yaml
+from pydantic import Field
+from pydantic.fields import FieldInfo
 
 from datus.configuration.agent_config import AgentConfig
 from datus.storage.semantic_model.artifact_file import semantic_artifact_lock
@@ -30,6 +33,22 @@ logger = get_logger(__name__)
 SEMANTIC_READ_ONLY_DB_TOOLS = frozenset(
     {"list_databases", "list_schemas", "list_tables", "search_table", "describe_table", "execute_sql"}
 )
+SEMANTIC_DELIVERY_TOOL = "submit_semantic_delivery"
+SEMANTIC_DELIVERY_TOOL_ID = f"semantic_tools.{SEMANTIC_DELIVERY_TOOL}"
+SemanticBlockerCode = Literal[
+    "semantic_model_required",
+    "semantic_model_selection_required",
+    "semantic_model_target_invalid",
+    "semantic_model_inline_in_mapping",
+]
+DeliveryRevision = tuple[str | None, str | None, tuple[str, ...], str | None, bool]
+
+
+class PluginDraftState(TypedDict):
+    draft_id: str | None
+    has_changes: bool
+
+
 AUTHORING_TOOL_NAMES = frozenset(
     {
         "list_existing_osi_semantic_models",
@@ -104,6 +123,8 @@ class SemanticAuthoringSession:
         path_allowed: Callable[[Path], bool] | None = None,
         missing_target_guidance: Callable[[], str] | None = None,
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
+        plugin_draft_state: Callable[[], PluginDraftState | None] | None = None,
+        host_has_net_changes: Callable[[], bool] | None = None,
     ) -> None:
         if authoring_scope not in {"datasets", "full"}:
             raise ValueError("authoring_scope must be datasets or full")
@@ -139,6 +160,9 @@ class SemanticAuthoringSession:
         self._reconciled_sha256 = ""
         self._scope_metric_baseline: bytes | None = None
         self.kb_sync_attempted = False
+        self._plugin_draft_state = plugin_draft_state
+        self._host_has_net_changes = host_has_net_changes or self.has_net_changes
+        self._submitted_delivery: tuple[dict[str, Any], DeliveryRevision] | None = None
 
     def setup(
         self,
@@ -196,6 +220,7 @@ class SemanticAuthoringSession:
                 mutation_callback=self.record_mutation,
             )
             self.semantic_model_workspace = self.filesystem_func_tool.workspace
+            self.semantic_model_workspace.agent_config = self.agent_config
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
@@ -223,6 +248,9 @@ class SemanticAuthoringSession:
                 "bind_osi_semantic_model_target",
             )
         )
+        delivery_tool = trans_to_function_tool(self.submit_semantic_delivery)
+        delivery_tool.__datus_tool_local_only__ = True
+        tools.append(delivery_tool)
         if self.db_func_tool is not None:
             tools.extend(t for t in self.db_func_tool.available_tools() if t.name in SEMANTIC_READ_ONLY_DB_TOOLS)
         if self.filesystem_func_tool is not None:
@@ -249,6 +277,106 @@ class SemanticAuthoringSession:
         self._reconciled_sha256 = ""
         self._scope_metric_baseline = None
         self.kb_sync_attempted = False
+        self._submitted_delivery = None
+
+    def plugin_draft_state(self) -> PluginDraftState:
+        state = self._plugin_draft_state() if self._plugin_draft_state is not None else None
+        if state is None:
+            return {"draft_id": None, "has_changes": False}
+        if (
+            not isinstance(state, dict)
+            or "draft_id" not in state
+            or (state["draft_id"] is not None and not isinstance(state["draft_id"], str))
+            or not isinstance(state.get("has_changes"), bool)
+            or (state["has_changes"] and not state["draft_id"])
+        ):
+            raise ValueError("Plugin draft_state() must return a draft_id and a boolean has_changes.")
+        return {"draft_id": state["draft_id"], "has_changes": state["has_changes"]}
+
+    def _delivery_revision(self, plugin: PluginDraftState) -> DeliveryRevision:
+        selected_path = self.osi_target_state.selected_path
+        digest = None
+        if selected_path:
+            path = Path(selected_path)
+            if self.path_allowed is not None and not self.path_allowed(path):
+                raise PermissionError("Semantic model is outside scoped_context.project_files")
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except FileNotFoundError:
+                pass  # A selected, planned path can still be absent.
+        touched_metrics = tuple(sorted(self.osi_target_state.touched_metric_names))
+        return selected_path, digest, touched_metrics, plugin["draft_id"], plugin["has_changes"]
+
+    def delivery_state(self) -> dict[str, Any]:
+        submitted = self._submitted_delivery
+        if submitted is None:
+            return {"delivery": None, "delivery_stale": False}
+        payload, revision = submitted
+        stale = revision != self._delivery_revision(self.plugin_draft_state())
+        return {"delivery": None if stale else deepcopy(payload), "delivery_stale": stale}
+
+    @property
+    def delivery_submission(self) -> dict[str, Any] | None:
+        return self.delivery_state()["delivery"]
+
+    @tool_contract(access="write", direct_call=False)
+    def submit_semantic_delivery(
+        self,
+        status: Literal["generated", "skipped", "blocked"],
+        output: Annotated[str, Field(min_length=1)],
+        blocker_code: Optional[SemanticBlockerCode] = None,
+        skip_reason: Optional[Literal["no_semantic_change"]] = None,
+        knowledge_sources: list[str] = Field(default_factory=list),  # noqa: B008
+        decisions: list[str] = Field(default_factory=list),  # noqa: B008
+    ) -> FuncToolResult:
+        """Submit the formal outcome for the current draft after the last edit and validation.
+
+        Args:
+            status: Use generated for validated work ready to publish, skipped for no change, or blocked for a target issue.
+            output: User-facing summary, skip explanation, or guidance for resolving the blocker.
+            blocker_code: Required only for a blocked target outcome.
+            skip_reason: Required only for a skipped outcome.
+            knowledge_sources: Sources used to make the modeling decisions.
+            decisions: Modeling decisions made in this turn.
+        """
+        if not output.strip():
+            return FuncToolResult(success=0, error="Provide a non-empty output describing the delivery outcome.")
+        if (status == "blocked") != (blocker_code is not None):
+            return FuncToolResult(success=0, error="Provide blocker_code for blocked only.")
+        if (status == "skipped") != (skip_reason is not None):
+            return FuncToolResult(success=0, error="Provide skip_reason=no_semantic_change for skipped only.")
+        try:
+            selected_path = self.osi_target_state.selected_path
+            path = Path(selected_path) if selected_path else None
+            if path is not None and self.path_allowed is not None and not self.path_allowed(path):
+                raise PermissionError("Semantic model is outside scoped_context.project_files")
+            with semantic_artifact_lock(path, load_before_lock=False) if path is not None else nullcontext():
+                plugin = self.plugin_draft_state()
+                if status == "generated":
+                    if not self.has_delivery_work(plugin):
+                        return FuncToolResult(
+                            success=0,
+                            error="No semantic draft changes or pending KB reconciliation. "
+                            "Finish and validate the edits first, or submit skipped with skip_reason=no_semantic_change.",
+                        )
+                elif self.has_delivery_work(plugin):
+                    return FuncToolResult(
+                        success=0,
+                        error="The current draft has changes. Submit generated once validated, or explain the draft in Markdown.",
+                    )
+                revision = self._delivery_revision(plugin)
+                payload = {
+                    "status": status,
+                    "output": output,
+                    "blocker_code": blocker_code,
+                    "skip_reason": skip_reason,
+                    "knowledge_sources": [] if isinstance(knowledge_sources, FieldInfo) else list(knowledge_sources),
+                    "decisions": [] if isinstance(decisions, FieldInfo) else list(decisions),
+                }
+                self._submitted_delivery = (payload, revision)
+        except (OSError, ValueError) as exc:
+            return FuncToolResult(success=0, error=f"Cannot bind delivery to the current draft: {exc}")
+        return FuncToolResult(result={"status": status})
 
     def mutation_guard(self, path: Path) -> None:
         if self._reconciled_sha256:
@@ -410,6 +538,13 @@ class SemanticAuthoringSession:
     def has_pending_kb_reconcile(self) -> bool:
         """Metric touches can need KB cleanup even when the YAML already matches."""
         return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
+
+    def has_delivery_work(self, plugin: PluginDraftState | None = None) -> bool:
+        return (
+            self._host_has_net_changes()
+            or self.has_pending_kb_reconcile()
+            or (self.plugin_draft_state() if plugin is None else plugin)["has_changes"]
+        )
 
     def has_net_changes(self) -> bool:
         state = self.osi_target_state

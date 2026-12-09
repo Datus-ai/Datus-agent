@@ -6,12 +6,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
 
-from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
+from datus.storage.semantic_model.artifact_file import (
+    atomic_write_text,
+    ontology_bundle_lock,
+    ontology_dir_for_model,
+    semantic_artifact_lock,
+)
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
@@ -47,6 +54,7 @@ class SemanticModelWorkspace:
         self.set_tool_context = set_tool_context
         self.target_state = target_state
         self.generation_evidence = generation_evidence
+        self.agent_config: Any = None
 
     def require_metric_revision(self, path: str | Path) -> None:
         """Require the current bytes of the selected existing or planned model."""
@@ -93,6 +101,32 @@ class SemanticModelWorkspace:
                 self.generation_evidence.record_artifact_mutation(target_path)
             state.record_artifact_rollback(rollback_content)
         return True
+
+    @contextmanager
+    def identity_mutation_lock(self, target: Path) -> Iterator[Path | None]:
+        """Serialize identity-changing writes with draft publication."""
+        from datus.agent.node.semantic_authoring import osi_semantic_model_directory
+
+        directory = osi_semantic_model_directory(self.agent_config)
+        if directory is None or not target.resolve().is_relative_to(directory.resolve()):
+            yield None
+            return
+
+        # Managed projects already have a cross-process bundle lock. For a
+        # standalone datasource directory, use that same lock on its root.
+        lock_scope = ontology_dir_for_model(directory) or directory / "ontology"
+        with ontology_bundle_lock(lock_scope, create=True):
+            yield directory
+
+    @staticmethod
+    def validate_identities(directory: Path | None, target: Path, document: dict[str, Any]) -> str | None:
+        """Check the candidate against live sibling identities without disclosing them."""
+        from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+        if directory is None:
+            return None
+        issues = DosiRuntime.datasource_identity_issues(directory, target, candidate=document)
+        return issues[0].message if issues else None
 
     def validate_document(self, document: dict[str, Any] | str) -> str | None:
         """Validate the complete OSI document before committing a mutation."""

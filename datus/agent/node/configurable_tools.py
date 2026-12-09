@@ -67,6 +67,8 @@ def configurable_tool_catalog() -> dict[str, dict[str, Any]]:
 
 def resolve_native_tool_ids(selections: list[str]) -> list[str]:
     """Resolve explicit canonical IDs or unambiguous method names, with no default expansion."""
+    from datus.agent.semantic_authoring_session import SEMANTIC_DELIVERY_TOOL_ID, requests_semantic_authoring
+
     owners = _tool_owners()
     result = []
     for selection in selections:
@@ -79,6 +81,11 @@ def resolve_native_tool_ids(selections: list[str]) -> list[str]:
             )
         if matches[0] not in result:
             result.append(matches[0])
+    if SEMANTIC_DELIVERY_TOOL_ID in result and not requests_semantic_authoring(result):
+        raise DatusException(
+            ErrorCode.COMMON_CONFIG_ERROR,
+            message=f"{SEMANTIC_DELIVERY_TOOL_ID} requires selecting a semantic authoring tool.",
+        )
     return result
 
 

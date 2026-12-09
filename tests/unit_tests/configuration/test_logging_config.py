@@ -306,7 +306,7 @@ def test_managed_plugin_logging_never_loads_local_configuration(monkeypatch, run
         """Reject any attempt to resolve a local agent configuration."""
         pytest.fail("managed plugin logging must not inspect local configuration")
 
-    monkeypatch.setattr("datus.configuration.agent_config_loader.parse_config_path", forbidden_config_lookup)
+    monkeypatch.setattr("datus.configuration.config_path.parse_config_path", forbidden_config_lookup)
     args = argparse.Namespace()
     result = resolve_logging_arguments(args)
 
@@ -352,7 +352,7 @@ def test_managed_child_inherits_authoritative_redaction(tmp_path, monkeypatch, e
         """Reject a cross-tenant local YAML lookup."""
         pytest.fail("managed logging must use its transported settings")
 
-    monkeypatch.setattr("datus.configuration.agent_config_loader.parse_config_path", forbidden)
+    monkeypatch.setattr("datus.configuration.config_path.parse_config_path", forbidden)
     args = argparse.Namespace()
     config = resolve_logging_arguments(args)
     assert config.redact == redact

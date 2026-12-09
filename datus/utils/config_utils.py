@@ -10,9 +10,11 @@ private symbol.
 """
 
 import math
+import os
+import re
 from typing import Any
 
-__all__ = ["coerce_bool", "coerce_positive_int", "coerce_positive_seconds"]
+__all__ = ["coerce_bool", "coerce_positive_int", "coerce_positive_seconds", "resolve_env", "resolve_nested_value"]
 
 
 def coerce_bool(value: Any, default: bool) -> bool:
@@ -91,3 +93,31 @@ def coerce_positive_seconds(value: Any, default: float) -> float:
     if coerced > 0 and math.isfinite(coerced):
         return coerced
     return default
+
+
+def resolve_env(value: str) -> str:
+    if not value or not isinstance(value, str):
+        return value
+
+    pattern = r"\${([^}]+)}"
+
+    def replace_env(match):
+        expr = match.group(1)
+        env_var, separator, default = expr.partition(":-")
+        if separator:
+            return os.getenv(env_var, default)
+        return os.getenv(env_var, f"<MISSING:{env_var}>")
+
+    return re.sub(pattern, replace_env, value)
+
+
+def resolve_nested_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return resolve_env(value)
+    if isinstance(value, dict):
+        return {k: resolve_nested_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve_nested_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(resolve_nested_value(item) for item in value)
+    return value

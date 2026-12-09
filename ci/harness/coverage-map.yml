@@ -1842,6 +1842,7 @@ execution:
       paths:
         - datus/storage/semantic_model/
       targets:
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/storage/

@@ -27,7 +27,7 @@ change, inspect the current definition first and edit only if the condition call
    - When a requested definition conflicts with supplied SQL, ask the user to resolve the specific conflict if `ask_user` is available. Continue independent outputs while waiting. Without interaction, use the supplied SQL for that conflicting output and disclose the choice. This precedence never expands the requested output scope. Otherwise use the request and designated documents; report missing evidence instead of inventing a definition.
 2. **Select one target**:
    - Call `list_existing_osi_semantic_models` and compare its compact dataset, table, relationship, and metric coverage with the request.
-   - Prefer an explicit verified target, then the unique model containing the core fact dataset/table, then the unique model for the same business domain. Create a model only when none is suitable.
+   - Prefer an explicit verified target, then the unique model containing the core fact dataset/table, then the unique model for the same business domain. Create a model only when none is suitable. If the request explicitly asks for a separate new model with a proposed name, plan that new target instead of folding it into an existing model.
    - Group new semantic models by business domain by default. If the user explicitly requests another grouping, follow the user's grouping instead.
    - Bind a valid existing target and use the returned authoring outline. Read the selected YAML when changing an existing object's exact definition requires details beyond that outline. For a listed repairable target, plan that same model name so it can be repaired in place. Otherwise plan a new target. Select only once and keep that target for every mutation in this run.
    - Use the exact `semantic_model_name` and `semantic_model_file` returned by the target tool, including case and the `.yml` or `.yaml` suffix. A requested display name can be normalized during planning; do not rename the selected model afterward.
@@ -71,6 +71,11 @@ Auto/dangerous mode does not require an additional design confirmation.
 
 ## Final response
 
+{% if has_semantic_delivery_tool | default(false) %}For a formal modeling outcome, call `submit_semantic_delivery` after the last edit and validation. Supply a non-blank Markdown summary in `output`. You may include `knowledge_sources` and `decisions` as lists of strings.
+Use `generated` only when the current draft is ready for delivery. The host performs publication and KB synchronization afterward. Never claim those steps have already succeeded.
+If you edit either draft after submitting, call the tool again for the updated revision. Once it succeeds, no JSON response is needed.
+{% elif semantic_delivery_required | default(false) %}Formal delivery is unavailable under the current permissions. Explain the limitation and leave publication to a turn with delivery access.
+{% else %}
 {% if allow_conversational_response | default(true) %}For a formal modeling outcome only, return one bare JSON object.
 {% else %}Return only one JSON object:
 {% endif %}Use generated only when this turn completed and validated the requested changes for delivery.
@@ -83,5 +88,6 @@ The host performs publication and KB synchronization afterward. Never claim thos
   "output": "brief summary of reused and changed semantic objects"
 }
 
+{% endif %}
 - Use `status: "blocked"` only for unresolved target ambiguity or invalidity, with the `code` the target tool returned as `blocker_code`. When a target tool returns `semantic_model_inline_in_mapping`, the datasource's model is inline in an Ossie mapping document: stop at once without editing or creating files, return `blocker_code: "semantic_model_inline_in_mapping"`, and put the tool's guidance in `output`. Use `status: "skipped"` and `skip_reason: "no_semantic_change"` only when the request requires no semantic change.
 - In `output`, briefly explain the reusable assets created or reused, any request-driven result-set modeling choice, missing requested outputs/dimensions and unresolved definition conflicts. For full-scope runs distinguish query execution from numerical verification; the host records baseline comparisons separately. Missing SQL alone does not prevent generation.

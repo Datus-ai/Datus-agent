@@ -499,6 +499,7 @@ def test_set_span_attributes_stringifies_and_ignores_failures():
 
 
 def test_module_helpers_register_flush_and_delegate(monkeypatch):
+    from datus import observability
     from datus.observability import manager as manager_module
 
     ref = TraceReference(trace_id="trace", span_id="span", run_id="run", provider="fake")
@@ -527,12 +528,13 @@ def test_module_helpers_register_flush_and_delegate(monkeypatch):
     monkeypatch.setattr(manager_module, "_atexit_flush_registered", False)
     monkeypatch.setattr(manager_module.atexit, "register", lambda callback: registered.append(callback))
 
-    assert manager_module.configure_observability(ObservabilityConfig()) is True
-    assert manager_module.configure_observability(ObservabilityConfig()) is True
+    assert "get_trace_reference" in dir(observability)
+    assert observability.configure_observability(ObservabilityConfig()) is True
+    assert observability.configure_observability(ObservabilityConfig()) is True
     assert registered == [manager_module._flush_observability_at_exit]
-    assert manager_module.get_trace_reference() == ref
+    assert observability.get_trace_reference() == ref
 
-    manager_module.shutdown_observability()
+    observability.shutdown_observability()
     manager_module._flush_observability_at_exit()
 
     assert fake_manager.shutdown_called is True

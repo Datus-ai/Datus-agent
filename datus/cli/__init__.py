@@ -6,8 +6,6 @@
 Datus-CLI package initialization.
 """
 
-from .autocomplete import SQLCompleter
-
 __all__ = ["DatusCLI", "SQLCompleter"]
 
 
@@ -17,4 +15,12 @@ def __getattr__(name: str):
         from .repl import DatusCLI
 
         return DatusCLI
+    if name == "SQLCompleter":
+        from .autocomplete import SQLCompleter
+
+        return SQLCompleter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "SQLCompleter"})

@@ -29,3 +29,23 @@ def test_semantic_modeling_template_maps_dialect_to_engine_enum(datasource_diale
     assert 'scope="all"' in text
     assert 'scope="semantic_model"' in text
     assert "<required_skill>" in text
+
+
+@pytest.mark.parametrize(
+    ("mounted", "interactive", "instruction"),
+    [
+        (True, True, "call `submit_semantic_delivery` after the last edit and validation"),
+        (True, False, "call `submit_semantic_delivery` after the last edit and validation"),
+        (False, True, "For a formal modeling outcome only, return one bare JSON object."),
+        (False, False, "Return only one JSON object:"),
+    ],
+)
+def test_semantic_delivery_prompt_follows_mounted_tool(mounted, interactive, instruction):
+    text = get_prompt_manager().render_template(
+        template_name="semantic_modeling_system",
+        authoring_scope="datasets",
+        has_semantic_delivery_tool=mounted,
+        allow_conversational_response=interactive,
+    )
+    assert instruction in text
+    assert ("reply in natural Markdown" in text) is interactive
