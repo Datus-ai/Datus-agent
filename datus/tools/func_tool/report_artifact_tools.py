@@ -199,6 +199,37 @@ def _normalize_value(value: Any) -> Any:
     return str(value)
 
 
+class _QueryResultTooLarge(ValueError):
+    pass
+
+
+def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write the existing wire format incrementally in the private staging directory."""
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=_normalize_value)
+    remaining = _MAX_QUERY_BYTES
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb", buffering=64 * 1024) as stream:
+        for fragment in encoder.iterencode(payload):
+            if len(fragment) > remaining:
+                raise _QueryResultTooLarge
+            data = fragment.encode("utf-8")
+            remaining -= len(data)
+            if remaining < 0:
+                raise _QueryResultTooLarge
+            stream.write(data)
+
+
+def _normalized_query_row(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = row
+    for key, value in row.items():
+        converted = _normalize_value(value)
+        if converted is not value:
+            if normalized is row:
+                normalized = row.copy()
+            normalized[key] = converted
+    return normalized
+
+
 def _query_result_format(connector: BaseSqlConnector) -> Literal["list", "arrow"]:
     # SQLite permits values of different types in the same column.
     return "list" if isinstance(connector, SQLiteConnector) else "arrow"
@@ -226,7 +257,7 @@ def _query_rows_and_columns(execute_result: ExecuteSQLResult) -> tuple[list[dict
         names = dict.fromkeys(getattr(execute_result, "column_names", None) or [])
         return [], [{"name": name, "type": "string"} for name in names]
 
-    rows = [{key: _normalize_value(value) for key, value in row.items()} for row in result]
+    rows = [_normalized_query_row(row) for row in result]
     names = dict.fromkeys(key for row in rows for key in row)
     columns = [{"name": name, "type": _infer_column_type([row.get(name) for row in rows[:200]])} for name in names]
     return rows, columns
@@ -600,6 +631,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         try:
             rows, columns_meta = _query_rows_and_columns(execute_result)
+            del execute_result
         except ValueError as exc:
             return FuncToolResult(success=0, error=str(exc))
 
@@ -628,16 +660,6 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 error=f"Query result failed schema validation: {exc}",
             )
 
-        json_blob = json.dumps(payload, ensure_ascii=False, indent=2, default=_normalize_value)
-        if len(json_blob.encode("utf-8")) > _MAX_QUERY_BYTES:
-            return FuncToolResult(
-                success=0,
-                error=(
-                    f"Query result exceeds the {_MAX_QUERY_BYTES // (1024 * 1024)} MB limit. "
-                    "Aggregate or LIMIT the SQL before saving."
-                ),
-            )
-
         sql_path = self.queries_dir / f"{name}.sql"
         json_path = self.queries_dir / f"{name}.json"
         brief_path = self.queries_dir / f"{name}.brief.json"
@@ -648,6 +670,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         try:
             with staged_query_files(self.queries_dir, name, remove_suffixes=(".metric.json",)) as staging:
+                _write_staged_query_json(staging / json_path.name, payload)
                 brief_err = write_query_brief(
                     staging,
                     name=name,
@@ -659,7 +682,14 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 if brief_err:
                     raise ValueError(brief_err)
                 _atomic_write_text(staging / sql_path.name, sql_text)
-                _atomic_write_text(staging / json_path.name, json_blob)
+        except _QueryResultTooLarge:
+            return FuncToolResult(
+                success=0,
+                error=(
+                    f"Query result exceeds the {_MAX_QUERY_BYTES // (1024 * 1024)} MB limit. "
+                    "Aggregate or LIMIT the SQL before saving."
+                ),
+            )
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Failed to persist query files: {exc}")
 

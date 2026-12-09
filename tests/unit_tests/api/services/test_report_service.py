@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import anyio
 import pytest
 
 from datus.api.services.report_service import ReportService
@@ -370,3 +371,63 @@ async def test_report_missing_app_jsx_reports_not_found(tmp_path: Path):
     )
     assert result.success is False
     assert result.errorCode == "REPORT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_by", [0, 1])
+async def test_bundle_limit_counts_utf8_bytes_and_preserves_line_endings(tmp_path, monkeypatch, short_by):
+    from datus.api.services import report_service
+
+    report_dir = _write_report(tmp_path, render_files={"app.jsx": _SAMPLE_APP_JSX})
+    marker = "// currency: \u20ac\r\n"
+    optional = report_dir / "render" / "z.jsx"
+    optional.write_bytes(marker.encode("utf-8"))
+    files = report_service._iter_artifact_files(report_dir)
+    assert files[-1] == optional
+    byte_count = sum(p.stat().st_size for p in files)
+    monkeypatch.setattr(report_service, "_MAX_BUNDLE_BYTES", byte_count - short_by)
+    result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    assert result.success
+    contents = {f.path: f.content for f in result.data.files}
+    if short_by:
+        assert "render/z.jsx" not in contents
+    else:
+        assert contents["render/z.jsx"] == marker
+
+
+@pytest.mark.asyncio
+async def test_report_reads_share_capacity_across_service_instances(tmp_path, monkeypatch):
+    from datus.api.services import report_service
+
+    _write_report(tmp_path)
+    entered = 0
+    both_reading = anyio.Event()
+    release = anyio.Event()
+    load = ReportService._read_detail
+    results = []
+
+    async def paused_load(root, slug):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_reading.set()
+        await release.wait()
+        return await load(root, slug)
+
+    async def read():
+        result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")
+        results.append(result.success)
+
+    monkeypatch.setattr(ReportService, "_read_detail", staticmethod(paused_load))
+    async with anyio.create_task_group() as group:
+        for _ in range(3):
+            group.start_soon(read)
+        try:
+            with anyio.fail_after(5):
+                await both_reading.wait()
+                await anyio.wait_all_tasks_blocked()
+            assert entered == 2
+            assert report_service._report_slots_for_loop().statistics().tasks_waiting == 1
+        finally:
+            release.set()
+    assert results == [True, True, True]

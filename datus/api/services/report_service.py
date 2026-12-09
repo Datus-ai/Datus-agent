@@ -19,6 +19,9 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
+from anyio import CapacityLimiter
+from anyio.lowlevel import RunVar
+
 from datus.api.models.base_models import Result
 from datus.api.models.report_models import ArtifactFile, ReportDetail
 from datus.configuration.agent_config import AgentConfig
@@ -35,6 +38,19 @@ _MAX_FILES: int = 200
 
 # Same shape as the SaaS-side ``visual_reports.slug`` column constraint.
 REPORT_SLUG_RE = re.compile(r"^[a-z0-9_]{1,80}$")
+
+
+# A report bundle can contain up to 25 MiB of source files. Limit the number
+# materialized concurrently, independently of the general worker pool size.
+_report_slots = RunVar[CapacityLimiter]("report_bundle_slots")
+
+
+def _report_slots_for_loop() -> CapacityLimiter:
+    slots = _report_slots.get(None)
+    if slots is None:
+        slots = CapacityLimiter(2)
+        _report_slots.set(slots)
+    return slots
 
 
 def _resolve_report_dir(project_files_root: Path, report_slug: str) -> Optional[Path]:
@@ -88,6 +104,11 @@ class ReportService:
         that needs publication-side fields layers them on via its own
         subclass.
         """
+        async with _report_slots_for_loop():
+            return await self._read_detail(project_files_root, report_slug)
+
+    @staticmethod
+    async def _read_detail(project_files_root: Path, report_slug: str) -> Result[ReportDetail]:
         report_dir = _resolve_report_dir(project_files_root, report_slug)
         if report_dir is None:
             return Result(
@@ -143,11 +164,13 @@ class ReportService:
                 logger.warning("Truncated artifact files at %d entries for %s", _MAX_FILES, report_slug)
                 break
             try:
-                content = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
+                data = await asyncio.to_thread(path.read_bytes)
+                content = data.decode("utf-8")
             except OSError as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, report_slug, exc)
                 return Result(success=False, errorCode="REPORT_NOT_FOUND", errorMessage=str(exc))
-            total_bytes += len(content.encode("utf-8"))
+            total_bytes += len(data)
+            del data
             if total_bytes > _MAX_BUNDLE_BYTES:
                 logger.warning(
                     "Report %s exceeded %d-byte bundle limit; truncating to %d files",
