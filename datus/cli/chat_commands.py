@@ -132,10 +132,14 @@ class ChatCommands:
                 if live is None:
                     live = LivePermissionProfile(self.cli.agent_config, manager.active_profile)
                 policy = getattr(self.cli, "_permission_profile_snapshot", None)
-                if policy is not None and policy[0] is self.cli.agent_config:
-                    _, profile, overrides = policy
-                    # The node may have read an older config with the same profile name.
-                    live.switch(profile, user_overrides=overrides, force=True)
+                if policy is not None:
+                    if policy[0] is self.cli.agent_config:
+                        _, profile, overrides = policy
+                        # The node may have read an older config with the same profile name.
+                        live.switch(profile, user_overrides=overrides, force=True)
+                    else:
+                        self.cli._permission_profile_snapshot = None
+                        self.cli.active_profile = manager.active_profile
                 live.register(manager)
             self._current_node = node
         if previous is not None and previous is not node:

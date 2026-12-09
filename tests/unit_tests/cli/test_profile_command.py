@@ -559,16 +559,15 @@ def test_replaced_agent_config_does_not_replay_old_profile_snapshot():
     from datus.cli.repl import DatusCLI
     from datus.tools.permission.permission_config import PermissionLevel
 
+    # Direction 1: normal -> dangerous on old config, then reload stricter normal config.
     old_config = _make_agent_config("normal")
     cli = _FakeCLI(PermissionManager(active_profile="normal"), old_config, profile_responses=[])
     cli.chat_commands = ChatCommands(cli)
     cli.chat_commands.current_node = SimpleNamespace(permission_manager=PermissionManager(active_profile="normal"))
 
-    # Switch on the old config to populate ``_permission_profile_snapshot``.
     DatusCLI._switch_permission_profile(cli, "dangerous", confirm_dangerous=False, announce=False)
     assert cli._permission_profile_snapshot == (old_config, "dangerous", None)
 
-    # Simulate ``service_commands._reload_agent_config`` replacing ``cli.agent_config`` with stricter rules.
     fresh_config = _make_agent_config("normal")
     fresh_config._raw_permissions = {
         "profile": "normal",
@@ -581,4 +580,28 @@ def test_replaced_agent_config_does_not_replay_old_profile_snapshot():
     cli.chat_commands.current_node = SimpleNamespace(permission_manager=fresh_manager)
 
     assert fresh_manager.active_profile == "normal"
+    assert cli.active_profile == "normal"
+    assert cli._permission_profile_snapshot is None
     assert fresh_manager.check_permission("db_tools", "execute_sql", "chat") == PermissionLevel.DENY
+
+    # Direction 2: dangerous -> normal on old config, then reload dangerous config.
+    old_dangerous = _make_agent_config("dangerous")
+    cli_rev = _FakeCLI(PermissionManager(active_profile="dangerous"), old_dangerous, profile_responses=[])
+    cli_rev.chat_commands = ChatCommands(cli_rev)
+    cli_rev.chat_commands.current_node = SimpleNamespace(
+        permission_manager=PermissionManager(active_profile="dangerous")
+    )
+
+    DatusCLI._switch_permission_profile(cli_rev, "normal", confirm_dangerous=False, announce=False)
+    assert cli_rev.active_profile == "normal"
+
+    reloaded_dangerous = _make_agent_config("dangerous")
+    cli_rev.agent_config = reloaded_dangerous
+    reloaded_manager = PermissionManager(
+        global_config=reloaded_dangerous.permissions_config, active_profile="dangerous"
+    )
+    cli_rev.chat_commands.current_node = SimpleNamespace(permission_manager=reloaded_manager)
+
+    assert reloaded_manager.active_profile == "dangerous"
+    assert cli_rev.active_profile == "dangerous"
+    assert cli_rev._permission_profile_snapshot is None
