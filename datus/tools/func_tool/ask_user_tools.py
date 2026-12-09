@@ -12,7 +12,7 @@ questions, then returns the answers so the agent can continue.
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -76,7 +76,7 @@ class AskUserTool:
     @tool_contract(access="session", direct_call=False)
     async def ask_user(
         self,
-        questions: List[QuestionItem],
+        questions: Annotated[List[QuestionItem], Field(min_length=1)],
     ) -> FuncToolResult:
         """Ask the user one or more questions and wait for their responses.
 

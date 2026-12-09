@@ -268,30 +268,26 @@ class Application:
 
         configure_entrypoint_logging(args, console_output=False)
 
-        # REPL-only: ensure ./.datus/config.yml exists before anything touches
-        # agent config. Must run before _resolve_default_datasource so the
-        # project-level default_datasource can win over the base agent.yml's.
-        if args.print_mode is None and not args.web:
-            self._ensure_project_config(args)
-
         is_repl = args.print_mode is None and not args.web
-        if not args.datasource:
-            # Try to auto-select: default datasource or single datasource
-            args.datasource = self._resolve_default_datasource(args, allow_empty=is_repl)
-            if not args.datasource and not is_repl:
+        # Prepare the project overlay before the REPL loads its runtime config.
+        base_config_refreshed = self._ensure_project_config(args) if is_repl else False
+        if not is_repl and not args.datasource:
+            args.datasource = self._resolve_default_datasource(args)
+            if not args.datasource:
                 return
 
-        if args.proxy_tools and args.print_mode is None:
-            self.arg_parser.parser.error("--proxy_tools requires --print mode")
-
-        if getattr(args, "orchestrator_tools", False) and args.print_mode is None:
-            self.arg_parser.parser.error("--orchestrator-tools requires --print mode")
-
-        if getattr(args, "plan_mode", False) and args.print_mode is None:
-            self.arg_parser.parser.error("--plan-mode requires --print mode (use Shift+Tab in the REPL)")
-
-        if getattr(args, "execution_mode", None) and args.print_mode is None:
-            self.arg_parser.parser.error("--execution-mode requires --print mode (the REPL is always interactive)")
+        if args.print_mode is None:
+            for option, message in (
+                ("proxy_tools", "--proxy_tools requires --print mode"),
+                ("orchestrator_tools", "--orchestrator-tools requires --print mode"),
+                ("plan_mode", "--plan-mode requires --print mode (use Shift+Tab in the REPL)"),
+                ("execution_mode", "--execution-mode requires --print mode (the REPL is always interactive)"),
+            ):
+                if getattr(args, option, None):
+                    if is_repl and not args.datasource:
+                        # Preserve first-run config setup before these argument errors.
+                        args.datasource = self._resolve_default_datasource(args, allow_empty=True)
+                    self.arg_parser.parser.error(message)
 
         if args.print_mode is not None:
             from datus.cli.print_mode import PrintModeRunner
@@ -304,11 +300,13 @@ class Application:
             # when datus.cli.repl is broken (the whole point of self-upgrade).
             from datus.cli.repl import DatusCLI
 
-            cli = DatusCLI(args)
+            cli = DatusCLI(args, reload_config=not args.datasource and not base_config_refreshed)
+            if not args.datasource:
+                args.datasource = cli.agent_config.services.default_datasource or ""
             cli.run()
 
     def _resolve_default_datasource(self, args, allow_empty: bool = False) -> str:
-        """Auto-select datasource when --datasource is not specified."""
+        """Auto-select a datasource, allowing a REPL to proceed without one."""
         from rich.console import Console
         from rich.table import Table
 
@@ -332,7 +330,6 @@ class Application:
         default_db = config.services.default_datasource
         if default_db:
             return default_db
-
         if allow_empty:
             return ""
 
@@ -346,7 +343,7 @@ class Application:
         console.print(table)
         return ""
 
-    def _ensure_project_config(self, args) -> None:
+    def _ensure_project_config(self, args) -> bool:
         """Ensure ``./.datus/config.yml`` exists; create a minimal one when absent.
 
         Unlike the previous first-run wizard, this no longer prompts the user
@@ -357,6 +354,7 @@ class Application:
 
         When the file exists but references stale values, repair silently
         (clear the model target instead of prompting).
+        Return whether validation refreshed the base YAML for the REPL to reuse.
         """
         from datus.configuration.agent_config_loader import load_agent_config
         from datus.configuration.project_config import (
@@ -381,11 +379,12 @@ class Application:
             console = Console()
             console.print(f"[green]Created project config:[/] {written}")
             console.print("[dim]No model configured yet — use /model inside the CLI to set one.[/]")
-            return
+            # Bootstrap constructed a config before writing the project overlay.
+            return False
 
-        self._repair_project_overrides(args)
+        return self._repair_project_overrides(args)
 
-    def _repair_project_overrides(self, args) -> None:
+    def _repair_project_overrides(self, args) -> bool:
         """Clear stale model target silently; re-prompt only for datasource.
 
         Model target validation is deferred to runtime — if it is stale we
@@ -409,7 +408,7 @@ class Application:
 
         override = load_project_override()
         if override is None or override.is_empty():
-            return
+            return False
 
         try:
             raw = dict(configuration_manager(config_path=args.config or "", reload=True).data)
@@ -423,7 +422,7 @@ class Application:
         target_invalid, stale_desc = self._classify_target(override.target, raw, model_names)
         db_invalid = override.default_datasource is not None and override.default_datasource not in db_names
         if not (target_invalid or db_invalid):
-            return
+            return True
 
         console = Console()
         changed = False
@@ -470,6 +469,8 @@ class Application:
 
         if changed:
             save_project_override(override)
+        # The user may have edited agent.yml while choosing a replacement datasource.
+        return not db_invalid
 
     @staticmethod
     def _classify_target(target, raw, model_names):

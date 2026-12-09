@@ -176,7 +176,11 @@ def test_model_only_publication_leaves_unmodified_inline_mapping_alone(draft):
         coordinated.close()
 
 
-def test_publication_rechecks_new_out_of_scope_json_model_names(draft):
+@pytest.mark.parametrize(
+    "collision,expected_error",
+    [("model", "model name conflicts"), ("metric", "duplicate_metric: 'shared_metric' conflicts")],
+)
+def test_publication_rechecks_new_out_of_scope_json_identities(draft, collision, expected_error):
     from datus.schemas.agent_models import ScopedContext
 
     name = "subject/semantic_models/warehouse/sales.yaml"
@@ -184,12 +188,25 @@ def test_publication_rechecks_new_out_of_scope_json_model_names(draft):
     coordinated = SemanticAuthoringDraft(draft.scope)
     try:
         name, content = _change_model(coordinated)
-        conflicting = draft.live_root / "subject/semantic_models/warehouse/hidden.json"
-        conflicting.write_text(json.dumps(yaml.safe_load(coordinated.baseline[name])))
-        with pytest.raises(ValueError, match="model name conflicts") as error:
-            coordinated.publish({}, name, digest(content))
+        document = yaml.safe_load(content)
+        document["metrics"] = [
+            {
+                "name": "shared_metric",
+                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(orders.id)"}]},
+            }
+        ]
+        candidate = yaml.safe_dump(document).encode()
+        (coordinated.root / name).write_bytes(candidate)
+
+        conflicting = draft.live_root / Path(name).with_name("hidden.json")
+        sibling = yaml.safe_load(coordinated.baseline[name]) if collision == "model" else {**document, "name": "other"}
+        conflicting.write_text(json.dumps(sibling))
+
+        with pytest.raises(ValueError, match=expected_error) as error:
+            coordinated.publish({}, name, digest(candidate))
         assert "hidden.json" not in str(error.value)
-        assert (draft.live_root / name).read_bytes() == coordinated.baseline[name]
+        assert (coordinated.live_root / name).read_bytes() == coordinated.baseline[name]
+        assert coordinated.published == {}
     finally:
         coordinated.close()
 

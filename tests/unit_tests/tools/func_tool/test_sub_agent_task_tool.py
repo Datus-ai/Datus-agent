@@ -477,6 +477,10 @@ class TestResolveNodeType:
         semantic_description = BUILTIN_SUBAGENT_DESCRIPTIONS["semantic_modeling"]
         assert "Dosi" in semantic_description
         assert "SQL file path" in semantic_description
+        assert "one independent semantic model per task call" in semantic_description
+        assert "exact existing target or a distinct proposed model name" in semantic_description
+        assert "even when multiple models share a domain" in semantic_description
+        assert "Preserve the requested dataset and metric scope" in semantic_description
         assembled_description = task_tool.available_tools()[0].description
         assert semantic_description in assembled_description
 

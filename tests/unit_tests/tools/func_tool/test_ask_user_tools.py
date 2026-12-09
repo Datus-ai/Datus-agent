@@ -32,10 +32,11 @@ class TestAskUserToolValidation:
 
     @pytest.mark.asyncio
     async def test_available_tools(self, tool):
-        """available_tools returns one tool named ask_user."""
+        """The model-facing ask_user tool requires at least one question."""
         tools = tool.available_tools()
         assert len(tools) == 1
         assert tools[0].name == "ask_user"
+        assert tools[0].params_json_schema["properties"]["questions"]["minItems"] == 1
 
     @pytest.mark.asyncio
     async def test_empty_list_rejected(self, tool):

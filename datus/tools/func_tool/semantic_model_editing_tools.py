@@ -164,7 +164,7 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -235,6 +235,8 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["datasets"] = existing_datasets
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error and creating:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
@@ -450,7 +452,10 @@ class SemanticModelEditingTools:
             )
         # Native file loading can migrate the bound bytes before the revision
         # guard. Validate this transaction's candidate in memory instead.
-        with semantic_artifact_lock(target_path, load_before_lock=False):
+        with (
+            self.workspace.identity_mutation_lock(target_path) as directory,
+            semantic_artifact_lock(target_path, load_before_lock=False),
+        ):
             if self.workspace.target_state is not None:
                 try:
                     self.workspace.require_metric_revision(target_path)
@@ -553,6 +558,8 @@ class SemanticModelEditingTools:
                 validation_error = self.workspace.validate_document(document)
                 if not validation_error:
                     validation_error = validate_derived_metric_dialects(document)
+                if not validation_error:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
