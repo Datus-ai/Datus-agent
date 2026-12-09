@@ -312,7 +312,11 @@ class TestAskMetricsAgenticNode:
         assert "Call `get_dataset` for every dataset the query reads" in prompt
         assert "extra.time_dimension" not in prompt
         assert "extra.time_granularities" not in prompt
-        assert "advisory defaults, not an exhaustive allowlist" in prompt
+        assert "`time_start` and `time_end` only to filter the date range" in prompt
+        assert "For a total over the range, omit `time_granularity` unless the metric requires a time axis" in prompt
+        assert "requires_time_axis: true" in prompt
+        assert "business definition in `dimensions`, then pass `time_granularity`" in prompt
+        assert "as advisory defaults" in prompt
         assert "for Dosi validation" in prompt
         assert node.subject_tree_prompt_limit == 100
 

@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from datus.utils.config_utils import resolve_nested_value
+
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -90,7 +92,7 @@ def resolve_logging_arguments(args: argparse.Namespace, agent_config: Any = None
         import yaml
         from dotenv import load_dotenv
 
-        from datus.configuration.agent_config_loader import parse_config_path
+        from datus.configuration.config_path import parse_config_path
         from datus.utils.exceptions import DatusException, ErrorCode
 
         load_dotenv()
@@ -105,10 +107,8 @@ def resolve_logging_arguments(args: argparse.Namespace, agent_config: Any = None
                 raw = yaml.safe_load(stream) or {}
             logging_raw = (raw.get("agent") or {}).get("logging")
             if logging_raw is not None:
-                from datus.configuration.agent_config import _resolve_nested_value
-
                 try:
-                    config = LoggingConfig.from_dict(_resolve_nested_value(logging_raw))
+                    config = LoggingConfig.from_dict(resolve_nested_value(logging_raw))
                 except ValueError as exc:
                     raise DatusException(
                         ErrorCode.COMMON_CONFIG_ERROR, message_args={"config_error": str(exc)}

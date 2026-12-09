@@ -390,10 +390,14 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         The LLM picks the ``slug`` — it doubles as the on-disk directory
         name and as the stable identifier surfaced everywhere downstream
-        (SaaS list pages, IDE explorer, backend routes). **Before calling
-        this tool the LLM must ``glob('reports/*')`` and confirm the
-        chosen slug doesn't collide** — this tool refuses to overwrite
-        an existing directory.
+        (SaaS list pages, IDE explorer, backend routes).
+
+        Before calling this tool, run ``glob('reports/*/manifest.json')``
+        and use the parent directory names as occupied slugs. Glob only
+        returns files. If the slug is taken and the user wants a new report,
+        choose an unused variant (e.g. append ``_v2`` if available) within the
+        slug length limit. To edit an existing report, use its slug with the
+        edit tools. This tool refuses to overwrite an existing directory.
 
         Args:
             slug: Lowercase ASCII identifier matching ``^[a-z0-9_]{1,80}$``.

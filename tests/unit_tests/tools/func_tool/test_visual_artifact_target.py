@@ -1,6 +1,7 @@
 """Behavior of slug-addressed authoring tools and Studio's pinned edit target."""
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -34,6 +35,42 @@ def existing(request, tmp_path):
         assert result.success == 1, result.error
         (creator.render_dir / "app.jsx").write_text("export default function App() { return null; }")
     return kind, tmp_path / f"{kind}s/current", tools, fs_cls(root_path=str(tmp_path))
+
+
+def test_create_tool_description_points_to_existing_manifests(existing):
+    kind, _, make_tools, _ = existing
+    create_tool = next(tool for tool in make_tools().available_tools() if tool.name == f"start_new_{kind}")
+
+    assert f"glob('{kind}s/*/manifest.json')" in create_tool.description
+
+
+def test_create_logs_the_rejected_slug(existing, caplog):
+    kind, _, make_tools, _ = existing
+    invalid_slug = "wrong-slug\nnext-line"
+    create = getattr(make_tools(), f"start_new_{kind}")
+
+    with caplog.at_level(logging.WARNING, logger="datus.tools.func_tool._visual_artifact_target"):
+        result = create(invalid_slug, "Revenue analysis", "Revenue by month")
+
+    assert result.success == 0
+    assert any(
+        isinstance(record.msg, dict) and repr(invalid_slug) in record.msg.get("event", "") for record in caplog.records
+    )
+
+
+def test_create_collision_explains_how_to_retry_or_edit(existing):
+    kind, directory, make_tools, _ = existing
+    create = getattr(make_tools(), f"start_new_{kind}")
+    manifest = directory / "manifest.json"
+    before = manifest.read_bytes()
+
+    result = create(directory.name, "Different report", "Revenue by month")
+
+    assert result.success == 0
+    assert result.error
+    assert f"glob('{kind}s/*/manifest.json')" in result.error
+    assert "unused slug" in result.error and "edit" in result.error
+    assert manifest.read_bytes() == before
 
 
 @pytest.mark.asyncio

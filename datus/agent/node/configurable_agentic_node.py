@@ -24,12 +24,18 @@ from datus.agent.agent_registry import resolve_configurable_agent
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
 from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers
-from datus.agent.node.semantic_modeling_agentic_node import is_generated_modeling_response
+from datus.agent.node.semantic_modeling_agentic_node import (
+    SemanticModelingResultRetryPolicy,
+    is_generated_modeling_response,
+)
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
 from datus.agent.semantic_authoring_session import (
     AUTHORING_MUTATION_TOOL_IDS,
     AUTHORING_TOOL_NAMES,
+    SEMANTIC_DELIVERY_TOOL,
+    SEMANTIC_DELIVERY_TOOL_ID,
+    PluginDraftState,
     SemanticAuthoringSession,
     missing_semantic_target_guidance,
     requests_semantic_authoring,
@@ -572,6 +578,8 @@ class ConfigurableAgenticNode(AgenticNode):
                 else self.agent_config,
                 node_name=self.get_node_name(),
                 path_allowed=self._allows_authoring_path,
+                plugin_draft_state=self._plugin_draft_state,
+                host_has_net_changes=self._has_net_semantic_changes,
             )
             self._semantic_authoring_session = session
             session.setup(
@@ -669,6 +677,8 @@ class ConfigurableAgenticNode(AgenticNode):
             kind_subdir=f"subject/semantic_models/{self.agent_config.current_datasource}",
             current_datasource=self.agent_config.current_datasource,
             has_ask_user_tool=any(tool.name == "ask_user" for tool in self.tools),
+            has_semantic_delivery_tool=SEMANTIC_DELIVERY_TOOL in self._visible_tool_names(),
+            semantic_delivery_required=self._semantic_delivery_selected(),
         )
         instructions = get_prompt_manager(agent_config=self.agent_config).render_template(
             "semantic_modeling_system",
@@ -703,6 +713,8 @@ class ConfigurableAgenticNode(AgenticNode):
             target_state=state,
             generation_evidence=evidence,
             path_allowed=self._allows_authoring_path,
+            plugin_draft_state=self._plugin_draft_state,
+            host_has_net_changes=self._has_net_semantic_changes,
         )
         self._semantic_authoring_session = new_session
         new_session.setup(
@@ -769,6 +781,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 "changed": session._target_was_mutated(),
                 "net_changed": self._has_net_semantic_changes(),
                 "pending_kb_reconcile": session.has_pending_kb_reconcile(),
+                **session.delivery_state(),
             }
         path = session.osi_target_state.selected_path
         if not path:
@@ -840,12 +853,13 @@ class ConfigurableAgenticNode(AgenticNode):
         return _ScopeHooks(self, super()._compose_hooks(extra))
 
     def _build_template_context(self, ctx: StreamRunContext) -> dict[str, str]:
+        delivery_mounted = self._semantic_delivery_selected() and SEMANTIC_DELIVERY_TOOL in self._visible_tool_names()
         return {
             "instructions": "\n\n".join(filter(None, [self.spec.instructions, self._publisher_instructions()])),
             "runtime_instructions": self._prepared.instructions,
             "runtime_context": json.dumps(self._prepared.context, ensure_ascii=False),
             "scoped_context": json.dumps(self._host.scoped_context, ensure_ascii=False),
-            "output_format": self.spec.output.format,
+            "output_format": "markdown" if delivery_mounted else self.spec.output.format,
             "output_instructions": self.spec.output.instructions,
         }
 
@@ -859,24 +873,87 @@ class ConfigurableAgenticNode(AgenticNode):
             )
         return session.has_net_changes()
 
+    def _plugin_draft_state(self) -> PluginDraftState | None:
+        provider = getattr(self._runtime, "draft_state", None)
+        return provider() if callable(provider) else None
+
+    def _semantic_delivery_selected(self) -> bool:
+        return any(tool_definition(tool).tool_id == SEMANTIC_DELIVERY_TOOL_ID for tool in self._native_tools)
+
+    def _get_retry_policy(self):
+        if self._semantic_delivery_selected() and SEMANTIC_DELIVERY_TOOL in self._visible_tool_names():
+            return SemanticModelingResultRetryPolicy(self._needs_delivery_confirmation)
+        return super()._get_retry_policy()
+
+    def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
+        session = self._get_semantic_authoring_session()
+        return session.delivery_submission is None and session.has_delivery_work()
+
     def _build_success_result(self, ctx: StreamRunContext) -> ConfigurableNodeResult:
         content = ctx.response_content
         response = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-        data = json.loads(response) if self.spec.output.format == "json" else None
+        tokens_used = self._extract_total_tokens(ctx.get_run_actions())
+        # Use the native selection so filtering a denied tool cannot enable text delivery.
+        if self._semantic_delivery_selected():
+            session = self._get_semantic_authoring_session()
+            delivery = session.delivery_submission
+            if delivery is not None:
+                if delivery["status"] == "generated" and not session.has_delivery_work():
+                    raise RuntimeError(
+                        "status='generated' requires semantic draft changes or pending KB reconciliation."
+                    )
+                return ConfigurableNodeResult(
+                    success=delivery["status"] != "blocked",
+                    error=delivery["output"] if delivery["status"] == "blocked" else None,
+                    response=delivery["output"],
+                    data=delivery,
+                    tokens_used=tokens_used,
+                    status=delivery["status"],
+                    blocker_code=delivery["blocker_code"],
+                    skip_reason=delivery["skip_reason"],
+                )
+            if session.has_delivery_work():
+                error = "Draft changes were not published."
+            elif self.execution_mode == "workflow":
+                error = "No valid semantic delivery was submitted for this turn."
+            elif not response.strip():
+                error = "The model returned an empty response."
+            else:
+                error = None
+            if error:
+                response = "\n\n".join(filter(None, [response, error]))
+            return ConfigurableNodeResult(
+                success=error is None, error=error, response=response, tokens_used=tokens_used
+            )
         return ConfigurableNodeResult(
-            success=True, response=response, data=data, tokens_used=self._extract_total_tokens(ctx.get_run_actions())
+            success=True,
+            response=response,
+            data=json.loads(response) if self.spec.output.format == "json" else None,
+            tokens_used=tokens_used,
         )
 
     async def _stream_post_build(
         self, ctx: StreamRunContext, result: ConfigurableNodeResult
     ) -> AsyncGenerator[ActionHistory, None]:
+        formal_delivery = self._semantic_delivery_selected()
+        if formal_delivery and self._get_semantic_authoring_session().delivery_submission is None:
+            # An opted-in runtime must never interpret unsubmitted prose as permission to publish.
+            if getattr(result, "status", None) is not None:
+                raise RuntimeError("The semantic delivery expired before finalization.")
+            return
         finalize = getattr(self._runtime, "finalize", None)
         if finalize:
             updated = await _await_result(finalize(result.model_dump(mode="json"), deepcopy(self._turn_context)))
             if updated is not None:
                 if not isinstance(updated, dict):
                     raise TypeError("finalize must return a result mapping or None")
-                merged = ConfigurableNodeResult.model_validate({**result.model_dump(), **updated})
+                original = result.model_dump()
+                if formal_delivery and original.get("status") == "blocked":
+                    updated = {
+                        **updated,
+                        **{field: original[field] for field in ("success", "status", "error", "blocker_code")},
+                    }
+                merged = ConfigurableNodeResult.model_validate({**original, **updated})
                 # Keep the same object the base stream serializes after this hook.
                 result.__dict__.update(merged.__dict__)
                 result.__pydantic_extra__ = merged.__pydantic_extra__
@@ -893,9 +970,14 @@ class ConfigurableAgenticNode(AgenticNode):
         state = session.osi_target_state
         kb_delivery = session.has_pending_kb_reconcile() and (
             getattr(result, "status", None) == "generated"
-            or (self._runtime is None and is_generated_modeling_response(result.response, self.execution_mode))
+            or (
+                not formal_delivery
+                and self._runtime is None
+                and is_generated_modeling_response(result.response, self.execution_mode)
+            )
         )
-        if not self._has_net_semantic_changes() and not kb_delivery:
+        net_changes = session.has_delivery_work() if formal_delivery else self._has_net_semantic_changes()
+        if not net_changes and not kb_delivery:
             if state.artifact_snapshot_path:
                 # The edits already restored the baseline. Release the snapshot
                 # and mutation markers without rewriting the file on close.

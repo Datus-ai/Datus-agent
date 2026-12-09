@@ -849,9 +849,9 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reverted", [True, False], ids=["reverted-to-baseline", "unpublished-edit"])
+@pytest.mark.parametrize("case", ["reverted-to-baseline", "legacy-unpublished", "stale-delivery", "plugin-only"])
 async def test_unpublished_semantic_draft_finalizes_once_and_releases_snapshot(
-    real_agent_config, mock_llm_create, plugin_env, monkeypatch, reverted
+    real_agent_config, mock_llm_create, plugin_env, monkeypatch, case
 ):
     from unittest.mock import Mock
 
@@ -859,6 +859,8 @@ async def test_unpublished_semantic_draft_finalizes_once_and_releases_snapshot(
     from datus.agent.semantic_authoring_session import SemanticAuthoringSession
     from datus.tools.permission.profiles import get_profile
 
+    reverted = case == "reverted-to-baseline"
+    formal_delivery = case in {"stale-delivery", "plugin-only"}
     plugin_env(
         "private",
         """manifest_version: 1
@@ -869,18 +871,24 @@ agents:
         files={
             "runtime.py": """
 class Runtime:
-    def __init__(self, host):
+    def __init__(self, config, host):
+        self.config = config
         self.authoring = host.semantic_authoring
 
     async def prepare_turn(self, context):
         await self.authoring.begin_draft()
+
+    def draft_state(self):
+        if self.config.get("plugin_only"):
+            return {"draft_id": "ontology-revision", "has_changes": True}
+        return {"draft_id": None, "has_changes": False}
 
     async def finalize(self, result, context):
         state = await self.authoring.state()
         return {"success": not state["net_changed"], "draft_state": state}
 
 def create_runtime(config, host):
-    return Runtime(host)
+    return Runtime(config, host)
 """
         },
     )
@@ -902,12 +910,16 @@ datasets:
     model.write_bytes(baseline)
     real_agent_config.permissions_config = get_profile("dangerous")
     real_agent_config.active_profile_name = "dangerous"
+    tools = ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "filesystem_tools.edit_file"]
+    if formal_delivery:
+        tools.append("submit_semantic_delivery")
     node = create_interactive_node(
         "research",
         _configure(
             real_agent_config,
             source={"plugin": "private", "agent": "research"},
-            tools=["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "filesystem_tools.edit_file"],
+            tools=tools,
+            runtime_config={"plugin_only": case == "plugin-only"},
             scoped_context={"datasource": datasource, "project_files": [relative]},
         ),
     )
@@ -919,6 +931,16 @@ datasets:
             "edit_file", {"path": relative, "old_string": "Original description", "new_string": "Temporary description"}
         ),
     ]
+    if case == "stale-delivery":
+        calls.insert(
+            2,
+            MockToolCall(
+                "submit_semantic_delivery",
+                {"status": "skipped", "skip_reason": "no_semantic_change", "output": "Before edit"},
+            ),
+        )
+    if case == "plugin-only":
+        calls = []
     if reverted:
         calls.append(
             MockToolCall(
@@ -926,27 +948,176 @@ datasets:
                 {"path": relative, "old_string": "Temporary description", "new_string": "Original description"},
             )
         )
-    mock_llm_create.reset(responses=[MockLLMResponse(content=reply, tool_calls=calls)])
+    responses = [MockLLMResponse(content=reply, tool_calls=calls)]
+    clarification = "Which description should I use?"
+    if formal_delivery:
+        final_reply = '{"status":"generated","output":"Draft complete"}' if case == "stale-delivery" else clarification
+        responses = [
+            MockLLMResponse(content=reply, tool_calls=calls),
+            MockLLMResponse(content=final_reply),
+        ]
+    mock_llm_create.reset(responses=responses)
     publish, reconcile = Mock(), Mock()
     monkeypatch.setattr(SemanticAuthoringDraft, "publish", publish)
     monkeypatch.setattr(SemanticAuthoringSession, "reconcile_artifact", reconcile)
     try:
         actions = await _run(node)
         assert [entry["output"]["success"] for entry in mock_llm_create.tool_results] == [1] * len(calls)
-        assert len(mock_llm_create.call_history) == 1
+        assert len(mock_llm_create.call_history) == (2 if formal_delivery else 1)
         result = actions[-1].output
         assert result["success"] is reverted
-        assert result["draft_state"] == {
-            "selected": True,
-            "changed": True,
-            "net_changed": not reverted,
-            "pending_kb_reconcile": False,
-        }
-        assert result["response"] == reply
+        if formal_delivery:
+            assert final_reply in result["response"]
+            assert result["error"] == "Draft changes were not published."
+            assert "Confirm the outcome of this turn" in mock_llm_create.call_history[-1]["prompt"]
+        else:
+            assert result["draft_state"] == {
+                "selected": True,
+                "changed": True,
+                "net_changed": not reverted,
+                "pending_kb_reconcile": False,
+                "delivery": None,
+                "delivery_stale": False,
+            }
+            assert result["response"] == reply
         assert not node._semantic_authoring_session.osi_target_state.artifact_snapshot_path
         assert model.read_bytes() == baseline
         assert (node._semantic_draft.root / relative).read_bytes() == baseline
         publish.assert_not_called()
         reconcile.assert_not_called()
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_generated_delivery_requires_changes_in_workflow(real_agent_config, mock_llm_create):
+    config = _configure(
+        real_agent_config,
+        tools=["list_existing_osi_semantic_models", "submit_semantic_delivery"],
+        scoped_context={
+            "datasource": real_agent_config.current_datasource,
+            "project_files": ["subject/semantic_models/**"],
+        },
+    )
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="",
+                tool_calls=[MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Ready"})],
+            )
+        ],
+    )
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    try:
+        actions = await _run(node)
+        result = actions[-1].output
+        rejected = mock_llm_create.tool_results[0]["output"]
+        assert rejected["success"] == 0
+        assert "skipped" in rejected["error"]
+        assert result["success"] is False
+        assert "No valid semantic delivery" in result["error"]
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delivery_tool_requires_an_authoring_selection(real_agent_config, mock_llm_create):
+    config = _configure(real_agent_config, tools=["submit_semantic_delivery"])
+    node = create_interactive_node("research", config)
+    try:
+        actions = await _run(node)
+        assert actions[-1].output["success"] is False
+        assert "requires selecting a semantic authoring tool" in actions[-1].output["error"]
+        assert mock_llm_create.call_history == []
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "profile, denied, status",
+    [
+        ("normal", False, "skipped"),
+        ("auto", False, "skipped"),
+        ("normal", True, "skipped"),
+        ("normal", False, "blocked"),
+    ],
+)
+async def test_delivery_tool_respects_native_permissions(
+    real_agent_config, mock_llm_create, plugin_env, profile, denied, status
+):
+    from datus.tools.permission.permission_config import PermissionLevel, PermissionRule
+    from datus.tools.permission.profiles import get_profile
+
+    plugin_env(
+        "private",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+        files={
+            "runtime.py": """
+from types import SimpleNamespace
+
+def create_runtime(config, host):
+    async def prepare_turn(context):
+        draft = await host.semantic_authoring.begin_draft()
+        return {"instructions": draft["instructions"]}
+
+    async def finalize(result, context):
+        if result["status"] == "blocked":
+            return {"success": True, "status": "generated", "error": None, "blocker_code": None,
+                    "diagnostic": "No eligible target"}
+
+    return SimpleNamespace(prepare_turn=prepare_turn, finalize=finalize)
+"""
+        },
+    )
+    config = _configure(
+        real_agent_config,
+        source={"plugin": "private", "agent": "research"},
+        tools=["list_existing_osi_semantic_models", "submit_semantic_delivery"],
+        scoped_context={
+            "datasource": real_agent_config.current_datasource,
+            "project_files": ["subject/semantic_models/**"],
+        },
+    )
+    config.workflow_permission_profile = profile
+    config.permissions_config = get_profile(profile).model_copy(deep=True)
+    if denied:
+        config.permissions_config.rules.append(
+            PermissionRule(
+                tool="semantic_tools",
+                pattern="submit_semantic_delivery",
+                permission=PermissionLevel.DENY,
+            )
+        )
+    payload = {"status": "skipped", "skip_reason": "no_semantic_change", "output": "Already current."}
+    if status == "blocked":
+        payload = {"status": "blocked", "blocker_code": "semantic_model_required", "output": "Choose a model."}
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(content=json.dumps(payload), tool_calls=[MockToolCall("submit_semantic_delivery", payload)])
+        ]
+    )
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    try:
+        actions = await _run(node)
+        result = actions[-1].output
+        assert result["success"] is (not denied and status != "blocked")
+        assert ("submit_semantic_delivery" in mock_llm_create.call_history[0]["tools"]) is not denied
+        assert result.get("blocker_code") == payload.get("blocker_code")
+        assert result.get("diagnostic") == ("No eligible target" if status == "blocked" else None)
+        if denied:
+            instructions = mock_llm_create.call_history[0]["instruction"]
+            assert "Formal delivery is unavailable under the current permissions." in instructions
+            assert "Return only one JSON object:" not in instructions
+            assert "No valid semantic delivery" in result["error"]
+            assert (await node._host.semantic_authoring.state())["delivery"] is None
+        else:
+            assert result["status"] == status
+            assert result["response"] == payload["output"]
+            assert result["error"] == (payload["output"] if status == "blocked" else None)
     finally:
         await node.aclose()

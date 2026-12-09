@@ -167,7 +167,7 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -245,6 +245,8 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["datasets"] = existing_datasets
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error and creating:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
@@ -462,7 +464,7 @@ class SemanticModelEditingTools:
                 error="Bind an existing OSI semantic model before authoring metrics.",
                 result={"code": "semantic_model_required"},
             )
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             if self.workspace.target_state is not None:
                 try:
                     self.workspace.require_metric_revision(target_path)
@@ -544,6 +546,8 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["metrics"] = existing_metrics
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,

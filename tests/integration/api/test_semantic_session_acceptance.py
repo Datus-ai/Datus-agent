@@ -61,7 +61,12 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         tool_call(
             "upsert_osi_metrics", {"path": target, "metrics_json": json.dumps([_revenue_metric()])}, "a09_metric"
         ),
-        answer(json.dumps({"status": "generated", "output": "A09 revenue metric saved and queryable."})),
+        tool_call(
+            "submit_semantic_delivery",
+            {"status": "generated", "output": "A09 revenue metric saved and queryable."},
+            "a09_delivery",
+        ),
+        answer("A09 revenue metric saved and queryable."),
     )
     sid = "a09_semantic_terminal"
     client, manager = resource_project.client, resource_project.service.task_manager
@@ -98,7 +103,7 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         for message in model_server.requests[offset:][-1]["messages"]
         if message["role"] == "tool"
     ]
-    assert len(replies) == 4, replies
+    assert len(replies) == 5, replies
     assert all(reply["success"] == 1 for reply in replies), replies
     semantic_tools = SemanticTools(config)
     catalog = semantic_tools.list_metrics(limit=20, offset=0)

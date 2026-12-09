@@ -114,7 +114,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             return policy_error
         target_path = resolved.resolved
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -161,6 +161,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             if not validation_error and (upgraded or identities_changed):
                 new_content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
                 validation_error = self.workspace.validate_document(new_content)
+            if not validation_error:
+                validation_error = self.workspace.validate_identities(directory, target_path, document)
             if validation_error:
                 return FuncToolResult(
                     success=0,
