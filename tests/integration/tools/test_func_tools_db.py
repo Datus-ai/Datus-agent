@@ -279,6 +279,189 @@ class TestDuckDBTool:
     """Test the DuckDBTool class."""
 
     @pytest.fixture
+    def duckdb_arrow_policy(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        runtime = PolicyRuntime(None)
+        runtime._runtimes = [
+            (
+                "result",
+                SimpleNamespace(
+                    after_read_result=lambda table, **_: SimpleNamespace(allowed=True, result=table.slice(0, 1))
+                ),
+            )
+        ]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+
+    @pytest.fixture
+    def duckdb_transfer(self, tmp_path):
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+        connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "transfer.duckdb")))
+        with connector.exclusive_connection() as connection:
+            connection.execute("CREATE SCHEMA staging; SET schema='staging'")
+            try:
+                yield DBFuncTool(connector, filesystem_root=str(tmp_path)), connection
+            finally:
+                connector.close()
+
+    @pytest.mark.parametrize("active_parent", [False, True], ids=["autocommit", "parent_transaction"])
+    def test_duckdb_transfer_rolls_back_truncate(self, duckdb_transfer, active_parent):
+        tool, connection = duckdb_transfer
+        connection.execute(
+            "CREATE TABLE parent_work (id INT); CREATE TABLE orders (id INT PRIMARY KEY); INSERT INTO orders VALUES (7)"
+        )
+        if active_parent:
+            connection.execute("BEGIN; INSERT INTO parent_work VALUES (42)")
+
+        result = tool.transfer_query_result("SELECT 1 AS id FROM range(2)", target_table="orders")
+
+        assert result.success == 0, result.result
+        assert result.result["stage"] == "target_write", result.error
+        assert result.result["error_code"] == "500011"
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == ([(42,)] if active_parent else [])
+        if active_parent:
+            connection.execute("ROLLBACK")
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == []
+        assert connection.execute("SELECT * FROM orders").fetchall() == [(7,)]
+        assert connection.execute(
+            "SELECT constraint_type FROM duckdb_constraints() WHERE table_name='orders' ORDER BY constraint_type"
+        ).fetchall() == [("NOT NULL",), ("PRIMARY KEY",)]
+
+    def test_duckdb_transfer_rolls_back_create(self, duckdb_transfer, duckdb_arrow_policy):
+        tool, connection = duckdb_transfer
+
+        result = tool.transfer_query_result(
+            "SELECT 1234567890123456789::DECIMAL(19, 0) AS amount", target_table="orders"
+        )
+
+        assert result.success == 0, result.result
+        assert result.result["stage"] == "target_write", result.error
+        assert result.result["error_code"] == "500006"
+        assert connection.execute("SELECT table_name FROM duckdb_tables() WHERE table_name='orders'").fetchall() == []
+
+    def test_duckdb_transfer_large_value_maps_columns_by_name(self, duckdb_transfer):
+        tool, connection = duckdb_transfer
+        connection.execute('CREATE TABLE orders (id INT, "order" VARCHAR); CREATE TABLE parent_work (id INT)')
+        connection.execute("BEGIN; INSERT INTO parent_work VALUES (42)")
+
+        result = tool.transfer_query_result("SELECT repeat('x', 1048577) AS \"order\", 9 AS id", target_table="orders")
+
+        assert result.success == 1, result.error
+        assert result.result["rows_transferred"] == result.result["transferred_row_count"] == 1
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == [(42,)]
+        connection.execute("ROLLBACK")
+        assert connection.execute("SELECT * FROM parent_work").fetchall() == []
+        assert connection.execute("SELECT * FROM orders").fetchall() == [(9, "x" * 1048577)]
+
+    @pytest.mark.parametrize("mode, expected_rows", [("replace", []), ("append", [(7,)])])
+    def test_duckdb_transfer_empty_result_existing_table(self, duckdb_transfer, mode, expected_rows):
+        tool, connection = duckdb_transfer
+        connection.execute("CREATE TABLE orders (id BIGINT); INSERT INTO orders VALUES (7)")
+
+        result = tool.transfer_query_result("SELECT 1::BIGINT AS id WHERE false", target_table="orders", mode=mode)
+
+        assert result.success == 1, result.error
+        assert result.result["rows_transferred"] == result.result["transferred_row_count"] == 0
+        assert result.result["target_table_created"] is False
+        assert connection.execute("SELECT * FROM orders").fetchall() == expected_rows
+
+    def test_duckdb_transfer_empty_replace_creates_table(self, duckdb_transfer):
+        tool, connection = duckdb_transfer
+
+        result = tool.transfer_query_result("SELECT 1::BIGINT AS id WHERE false", target_table="orders")
+
+        assert result.success == 1, result.error
+        assert result.result["rows_transferred"] == result.result["transferred_row_count"] == 0
+        assert result.result["target_table_created"] is True
+        assert '"id" BIGINT' in result.result["target_table_create_sql"]
+        assert connection.execute("SELECT * FROM orders").fetchall() == []
+
+    def test_duckdb_transfer_empty_append_requires_table(self, duckdb_transfer):
+        tool, connection = duckdb_transfer
+
+        result = tool.transfer_query_result("SELECT 1 AS id WHERE false", target_table="orders", mode="append")
+
+        assert result.success == 0
+        assert result.result["stage"] == "target_prepare"
+        assert result.result["error_code"] == "500010"
+        assert connection.execute("SELECT table_name FROM duckdb_tables() WHERE table_name='orders'").fetchall() == []
+
+    def test_duckdb_transfer_rejects_read_only_attachment_even_for_empty_append(self, duckdb_transfer, tmp_path):
+        import duckdb
+
+        tool, connection = duckdb_transfer
+        path = tmp_path / "readonly.duckdb"
+        with duckdb.connect(str(path)) as attached:
+            attached.execute("CREATE TABLE orders (id INT); INSERT INTO orders VALUES (7)")
+        connection.execute(f"ATTACH '{path}' AS archive (READ_ONLY); SET search_path='staging,archive.main'")
+
+        result = tool.transfer_query_result("SELECT 1 AS id WHERE false", target_table="orders", mode="append")
+
+        assert result.success == 0, result.result
+        assert result.result["stage"] == "target_prepare"
+        assert result.result["error_code"] == "500004"
+        assert "read-only" in result.error.lower()
+        assert connection.execute("SELECT * FROM archive.main.orders").fetchall() == [(7,)]
+
+    def test_duckdb_transfer_preserves_authorized_arrow_types(self, duckdb_transfer, duckdb_arrow_policy):
+        from datetime import date, datetime, time
+        from decimal import Decimal
+
+        tool, connection = duckdb_transfer
+        result = tool.transfer_query_result(
+            """
+            SELECT 1.125::DECIMAL(7, 3) AS amount, DATE '2026-01-02' AS day,
+                   TIMESTAMP '2026-01-02 03:04:05.006' AS ts, TIME '03:04:05.006' AS clock,
+                   blob 'abc' AS raw, {'key': 7} AS payload, [1, 2] AS items,
+                   NULL AS "all null"
+            FROM range(2)
+            """,
+            target_table="orders",
+        )
+
+        assert result.success == 1, result.error
+        assert result.result["source_row_count"] == result.result["transferred_row_count"] == 1
+        assert result.result["target_table_created"] is True
+        assert '"all null" VARCHAR' in result.result["target_table_create_sql"]
+        assert [column[1] for column in connection.execute("DESCRIBE orders").fetchall()] == [
+            "DECIMAL(18,3)",
+            "DATE",
+            "TIMESTAMP",
+            "TIME",
+            "VARCHAR",
+            "VARCHAR",
+            "VARCHAR",
+            "VARCHAR",
+        ]
+        assert connection.execute("SELECT * FROM orders").fetchall() == [
+            (
+                Decimal("1.125"),
+                date(2026, 1, 2),
+                datetime(2026, 1, 2, 3, 4, 5, 6000),
+                time(3, 4, 5, 6000),
+                "b'abc'",
+                "{'key': 7}",
+                "[1 2]",
+                None,
+            )
+        ]
+
+    def test_duckdb_transfer_refuses_to_replace_view(self, duckdb_transfer):
+        tool, connection = duckdb_transfer
+        connection.execute("CREATE VIEW orders AS SELECT 7 AS id")
+
+        result = tool.transfer_query_result("SELECT 1 AS id", target_table="orders")
+
+        assert result.success == 0
+        assert result.result["stage"] == "target_prepare"
+        assert "base table" in result.error
+        assert connection.execute("SELECT * FROM orders").fetchall() == [(7,)]
+
+    @pytest.fixture
     def duckdb_config(self):
         """Load DuckDB datasource configuration."""
         from tests.conftest import load_acceptance_config

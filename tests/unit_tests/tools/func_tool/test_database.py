@@ -1674,6 +1674,42 @@ class TestTransferQueryResult:
         assert "JSONB" not in create_sql
         assert "BYTEA" not in create_sql
 
+    def test_duckdb_transfer_preserves_pandas_values_and_types(self):
+        from datetime import date, datetime, time
+        from decimal import Decimal
+
+        import pandas as pd
+
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+        values = (Decimal("99.125"), date(2026, 1, 2), datetime(2026, 1, 2, 3, 4), time(3, 4))
+        columns = ["amount", "day", "ts", "clock", "raw", "payload", "items", "all null"]
+        frame = pd.DataFrame([(*values, b"abc", {"key": 7}, [1, 2], None)], columns=columns)
+        target = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        try:
+            tool = self._make_multi_tool(self._make_source_connector(frame), target)
+            result = tool.transfer_query_result("SELECT * FROM users", "source_db", "orders", "target_db")
+
+            assert result.success == 1, result.error
+            assert result.result["rows_transferred"] == 1
+            with target.exclusive_connection() as connection:
+                assert [column[1] for column in connection.execute("DESCRIBE orders").fetchall()] == [
+                    "DECIMAL(18,3)",
+                    "DATE",
+                    "TIMESTAMP",
+                    "TIME",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                ]
+                assert connection.execute("SELECT * FROM orders").fetchall() == [
+                    (*values, "b'abc'", "{'key': 7}", "[1, 2]", None)
+                ]
+        finally:
+            target.close()
+
     def test_transfer_replace_creates_missing_target_for_empty_result(self):
         import pandas as pd
 

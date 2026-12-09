@@ -4306,10 +4306,7 @@ class DBFuncTool(BulkQueryTools):
 
         return choose("TEXT", duckdb="VARCHAR")
 
-    def _create_transfer_target_table(self, target_conn: Any, target_table: str, df: Any) -> FuncToolResult:
-        if not hasattr(target_conn, "execute_ddl"):
-            raise TypeError("Target datasource connector does not support DDL operations")
-
+    def _transfer_target_create_sql(self, target_conn: Any, target_table: str, df: Any) -> str:
         columns = list(df.columns)
         if not columns:
             raise ValueError("Cannot create target table because the source query returned no columns")
@@ -4337,7 +4334,13 @@ class DBFuncTool(BulkQueryTools):
             )
             column_defs.append(f"  {quoted_column} {column_type}")
 
-        create_sql = f"CREATE TABLE {target_table} (\n" + ",\n".join(column_defs) + "\n)"
+        return f"CREATE TABLE {target_table} (\n" + ",\n".join(column_defs) + "\n)"
+
+    def _create_transfer_target_table(self, target_conn: Any, target_table: str, df: Any) -> FuncToolResult:
+        if not hasattr(target_conn, "execute_ddl"):
+            raise TypeError("Target datasource connector does not support DDL operations")
+
+        create_sql = self._transfer_target_create_sql(target_conn, target_table, df)
         create_result = target_conn.execute_ddl(create_sql)
         if not create_result.success:
             return self._bulk_failure(
@@ -4361,10 +4364,11 @@ class DBFuncTool(BulkQueryTools):
         batch_size: int = 5000,
         timeout: Optional[int] = None,
     ) -> FuncToolResult:
-        """Transfer query results using the existing datasource write paths.
+        """Transfer query results into a target table.
 
         Keeps replace/append behavior and the existing one-million-row limit.
-        batch_size must be 1..10000; generated INSERTs must fit within 1 MiB.
+        batch_size must be 1..10000. The batched SQL writer limits statements to 1 MiB.
+        Native DuckDB transfers use a single transaction and register the input as a relation.
         Returns bounded metadata and short error summaries without echoing
         full SQL or query result sets.
         For a file deliverable, use export_query instead.
@@ -4398,8 +4402,8 @@ class DBFuncTool(BulkQueryTools):
         """
         Transfer query results from a source datasource to a target table in another datasource.
 
-        Executes source_sql on source_datasource, fetches the result as a DataFrame,
-        and batch-inserts into target_table on target_datasource.
+        Executes source_sql on source_datasource and writes the authorized results
+        into target_table on target_datasource.
 
         Args:
             source_sql: SQL query to execute on the source datasource.
@@ -4408,7 +4412,7 @@ class DBFuncTool(BulkQueryTools):
             target_datasource: Target datasource name. Uses default datasource if empty.
             mode: Transfer mode - 'replace' (TRUNCATE + INSERT, creating the target table if missing)
                   or 'append' (INSERT only).
-            batch_size: Number of rows per INSERT batch.
+            batch_size: Number of rows per batch for the batched SQL writer.
             timeout: Optional source SELECT execution timeout in seconds on supporting
                      adapters. Driver and network read timeouts apply independently.
 
@@ -4417,6 +4421,7 @@ class DBFuncTool(BulkQueryTools):
         """
         import pyarrow as pa
 
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector, DuckDBTransferError
         from datus.utils.sql_utils import is_single_select_statement
 
         if timeout is not None:
@@ -4485,6 +4490,7 @@ class DBFuncTool(BulkQueryTools):
         if self._check_sql_table_scope(f"INSERT INTO {target_table} VALUES (NULL)", target_conn):
             raise ValueError(f"Target table is outside scoped context: {target_table}")
 
+        builtin_duckdb = isinstance(target_conn, DuckdbConnector)
         verify_context = decision.verify_context
         try:
             if verify_context is not None:
@@ -4528,12 +4534,11 @@ class DBFuncTool(BulkQueryTools):
                 if not isinstance(table, pa.Table):
                     raise TypeError("Result policies must return an Arrow table")
                 self._check_transfer_row_limit(table.num_rows)
-                data = table.to_pandas(integer_object_nulls=True)
+                data = table if builtin_duckdb else table.to_pandas(integer_object_nulls=True)
                 applied.update(authorized.applied_policies)
-            df = data
             if verify_context is not None:
                 verify_context()
-            source_row_count = len(df)
+            source_row_count = len(data)
             notify_read(
                 ReadObservation(
                     phase="after_sql",
@@ -4544,6 +4549,48 @@ class DBFuncTool(BulkQueryTools):
             )
         except Exception as exc:
             return self._bulk_failure(exc, stage="source_read")
+
+        if builtin_duckdb:
+
+            def before_native_write(quoted_target: str) -> None:
+                if self._check_sql_table_scope(f"INSERT INTO {quoted_target} VALUES (NULL)", target_conn):
+                    raise ValueError(f"Target table is outside scoped context: {target_table}")
+                if verify_context is not None:
+                    try:
+                        verify_context()
+                    except Exception as exc:
+                        raise DuckDBTransferError("source_read", exc) from exc
+
+            try:
+                native_result = target_conn.write_transfer_table(
+                    target_table,
+                    data,
+                    mode,
+                    lambda name, frame: self._transfer_target_create_sql(target_conn, name, frame),
+                    before_native_write,
+                )
+            except DuckDBTransferError as exc:
+                return self._bulk_failure(exc.error, stage=exc.stage)
+            if native_result is not None:
+                return self._transfer_success(
+                    target_conn,
+                    target_table,
+                    mode,
+                    batch_size,
+                    effective_source,
+                    effective_target,
+                    source_row_count,
+                    native_result.rows_written,
+                    native_result.create_sql is not None,
+                    native_result.create_sql,
+                )
+            if use_arrow:
+                try:
+                    data = data.to_pandas(integer_object_nulls=True)
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="source_read")
+
+        df = data
         # Keep the existing conversion and writer selection. Validate generated
         # INSERT sizes before replace can clear any existing target rows.
         try:
@@ -4638,6 +4685,31 @@ class DBFuncTool(BulkQueryTools):
                     exc, stage=stage, prefix=f"Transfer failed after writing {rows_written} rows: "
                 )
 
+        return self._transfer_success(
+            target_conn,
+            target_table,
+            mode,
+            batch_size,
+            effective_source,
+            effective_target,
+            source_row_count,
+            rows_written,
+            target_table_created,
+        )
+
+    def _transfer_success(
+        self,
+        target_conn: BaseSqlConnector,
+        target_table: str,
+        mode: str,
+        batch_size: int,
+        effective_source: str | None,
+        effective_target: str | None,
+        source_row_count: int,
+        rows_written: int,
+        target_table_created: bool,
+        target_table_create_sql: str | None = None,
+    ) -> FuncToolResult:
         message = "Transfer completed successfully"
         if not source_row_count:
             if target_table_created:
@@ -4657,6 +4729,7 @@ class DBFuncTool(BulkQueryTools):
                 "mode": mode,
                 "rows_transferred": rows_written,
                 "target_table_created": target_table_created,
+                **({"target_table_create_sql": target_table_create_sql} if target_table_create_sql is not None else {}),
                 "source_row_count": source_row_count,
                 "source_row_count_verified": True,
                 "transferred_row_count": rows_written,

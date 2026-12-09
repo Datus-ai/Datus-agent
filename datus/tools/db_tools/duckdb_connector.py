@@ -8,8 +8,10 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, TypeVar, override
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Set, TypeVar, override
+from uuid import uuid4
 
 import duckdb
 from datus_db_core import BaseSqlConnector, DatusDbException, SchemaNamespaceMixin, list_to_in_str
@@ -24,6 +26,29 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+if TYPE_CHECKING:
+    import pandas as pd
+    import pyarrow as pa
+
+
+@dataclass(frozen=True)
+class DuckDBTransferResult:
+    rows_written: int
+    create_sql: str | None
+
+
+class DuckDBTransferError(Exception):
+    def __init__(self, stage: str, error: Exception):
+        super().__init__(str(error))
+        self.stage = stage
+        self.error = error
+
+
+def _quote_transfer_identifier(name: str) -> str:
+    if not name or "\x00" in name:
+        raise ValueError(f"Invalid DuckDB identifier: {name!r}")
+    return '"' + name.replace('"', '""') + '"'
 
 
 class _DBMetadataNames(BaseModel):
@@ -236,6 +261,244 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         with self._lock:
             self.connect()
             yield self.connection
+
+    @staticmethod
+    def _resolve_transfer_target(
+        cursor: duckdb.DuckDBPyConnection, parts: list[str], search_path: str
+    ) -> tuple[str, str | None, bool] | None:
+        """Resolve the qualified native target, its relation type and whether it is read-only."""
+        catalog, schema = cursor.execute("SELECT current_database(), current_schema()").fetchone()
+        databases = {
+            name.lower(): (name, engine, internal, readonly)
+            for name, engine, internal, readonly in cursor.execute(
+                "SELECT database_name, type, internal, readonly FROM system.main.duckdb_databases()"
+            ).fetchall()
+        }
+
+        # DuckDB serializes search_path as comma-separated [catalog.]schema entries,
+        # quoting names that contain dots, commas or double quotes.
+        def unquote(name: str) -> str:
+            return name[1:-1].replace('""', '"') if name.startswith('"') else name
+
+        component = r'"(?:[^"]|"")*"|[^".,]+'
+        path = [
+            (unquote(db) if ns else catalog, unquote(ns or db))
+            for db, ns in re.findall(rf"({component})(?:\.({component}))?", search_path)
+        ]
+
+        table = parts[-1]
+        if len(parts) == 3:
+            default = (parts[0], parts[1])
+            candidates = [default]
+        elif len(parts) == 2:
+            qualifier = parts[0]
+            # A two-part name can refer to either a schema or an attached catalog.
+            # Let DuckDB reject ambiguous names before we construct a fully qualified name.
+            if qualifier.lower() in databases:
+                cursor.get_table_names(
+                    f"SELECT * FROM {_quote_transfer_identifier(qualifier)}.{_quote_transfer_identifier(table)}"
+                )
+                candidates = [(db, ns) for db, ns in path if db.lower() == qualifier.lower()]
+                default = next(iter(candidates), (qualifier, "main"))
+                candidates = candidates or [default]
+            elif qualifier.lower() in ("information_schema", "pg_catalog"):
+                return None
+            else:
+                candidates = [(db, ns) for db, ns in path if ns.lower() == qualifier.lower()]
+                default = next(iter(candidates), (catalog, qualifier))
+                if qualifier.lower() == "main":
+                    candidates.append((catalog, qualifier))
+                candidates = candidates or [default]
+        else:
+            default = (catalog, schema)
+            candidates = [*path, (catalog, "main"), ("system", "main"), ("system", "pg_catalog")]
+
+        # A qualified external target can dispatch without listing its tables.
+        if len(candidates) == 1:
+            db_info = databases.get(candidates[0][0].lower())
+            if db_info and (db_info[1] != "duckdb" or db_info[2]):
+                return None
+
+        relations = {
+            (db.lower(), ns.lower()): table_type
+            for db, ns, table_type in cursor.execute(
+                "SELECT database_name, schema_name, 'BASE TABLE' FROM system.main.duckdb_tables() "
+                "WHERE lower(table_name) = lower(?) "
+                "UNION ALL "
+                "SELECT database_name, schema_name, 'VIEW' FROM system.main.duckdb_views() "
+                "WHERE lower(view_name) = lower(?)",
+                [table, table],
+            ).fetchall()
+        }
+        db, ns = next(
+            ((db, ns) for db, ns in candidates if (db.lower(), ns.lower()) in relations),
+            default,
+        )
+        db_info = databases.get(db.lower())
+        if db_info is None:
+            raise ValueError(f"DuckDB catalog {db!r} does not exist")
+        db, engine, internal, readonly = db_info
+        if engine != "duckdb" or internal:
+            return None
+        quoted_target = ".".join(_quote_transfer_identifier(part) for part in (db, ns, table))
+        return quoted_target, relations.get((db.lower(), ns.lower())), readonly
+
+    @staticmethod
+    def _transfer_registration_data(
+        data: "pa.Table | pd.DataFrame", text_columns: set[str]
+    ) -> "pa.Table | pd.DataFrame":
+        import numpy as np
+        import pandas as pd
+        import pyarrow as pa
+
+        # The existing inference maps binary and nested values to VARCHAR.
+        # Keep their Python text representation for those destinations.
+        if isinstance(data, pa.Table):
+            for index, name in enumerate(data.column_names):
+                column = data.column(index)
+                if name.lower() in text_columns and (
+                    pa.types.is_nested(column.type)
+                    or pa.types.is_binary(column.type)
+                    or pa.types.is_large_binary(column.type)
+                    or pa.types.is_fixed_size_binary(column.type)
+                ):
+                    values = column.to_pandas()
+                    data = data.set_column(
+                        index,
+                        name,
+                        pa.array([None if value is None else str(value) for value in values], type=pa.string()),
+                    )
+            return data
+
+        frame = data.copy(deep=False)
+        frame.columns = frame.columns.map(str)
+        for name in frame.columns:
+            if name.lower() in text_columns and frame[name].dtype == object:
+                frame[name] = pd.Series(
+                    [
+                        str(value)
+                        if isinstance(value, (bytes, bytearray, memoryview, dict, list, tuple, np.ndarray))
+                        else value
+                        for value in frame[name]
+                    ],
+                    index=frame.index,
+                    dtype=object,
+                )
+        return frame
+
+    def write_transfer_table(
+        self,
+        target_table: str,
+        data: "pa.Table | pd.DataFrame",
+        mode: Literal["replace", "append"],
+        build_create_sql: Callable[[str, "pd.DataFrame"], str],
+        before_write: Callable[[str], None],
+    ) -> DuckDBTransferResult | None:
+        """Write a native target atomically. Return None for targets handled by the legacy writer."""
+        import pyarrow as pa
+
+        stage = "target_prepare"
+        cursor = None
+        transaction = False
+        registered_view = None
+        try:
+            with self.exclusive_connection() as conn:
+                try:
+                    search_path = conn.execute("SELECT current_setting('search_path')").fetchone()[0]
+                    cursor = conn.cursor()
+                    cursor.execute(f"SET search_path={self._sql_literal(search_path)}")
+                    cursor.execute("BEGIN TRANSACTION")
+                    transaction = True
+                    parts = target_table.split(".")
+                    if len(parts) > 3 or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in parts):
+                        raise ValueError(f"Invalid DuckDB transfer target: {target_table!r}")
+                    if mode not in ("replace", "append"):
+                        raise ValueError(f"Invalid DuckDB transfer mode: {mode!r}")
+                    # Parent-session temporary objects cannot be written by the independent cursor.
+                    if (len(parts) == 1 or (len(parts) == 2 and parts[0].lower() == "main")) and conn.execute(
+                        "SELECT 1 FROM system.information_schema.tables "
+                        "WHERE table_catalog = 'temp' AND lower(table_name) = lower(?)",
+                        [parts[-1]],
+                    ).fetchone():
+                        return None
+                    target = self._resolve_transfer_target(cursor, parts, search_path)
+                    if target is None:
+                        return None
+                    quoted_target, table_type, readonly = target
+                    if readonly:
+                        raise DatusException(
+                            ErrorCode.DB_PERMISSION_DENIED,
+                            message_args={
+                                "operation": "transfer",
+                                "error_message": f"Target {quoted_target} is read-only.",
+                            },
+                        )
+                    if table_type not in (None, "BASE TABLE"):
+                        raise ValueError(f"Transfer target {quoted_target} must be a base table.")
+                    if table_type is None and mode == "append":
+                        raise DatusException(ErrorCode.DB_TABLE_NOT_EXISTS, message_args={"table_name": quoted_target})
+
+                    before_write(quoted_target)
+                    create_sql = None
+                    arrow = isinstance(data, pa.Table)
+                    if table_type is None:
+                        create_sql = build_create_sql(
+                            quoted_target, data.to_pandas(integer_object_nulls=True) if arrow else data
+                        )
+                        cursor.execute(create_sql)
+                    elif mode == "replace":
+                        cursor.execute(f"TRUNCATE TABLE {quoted_target}")
+
+                    rows_written = 0
+                    if len(data):
+                        stage = "target_write"
+                        names = data.column_names if arrow else list(map(str, data.columns))
+                        if len({name.lower() for name in names}) != len(names):
+                            raise ValueError("Transfer requires unique source column names.")
+                        columns = ", ".join(map(_quote_transfer_identifier, names))
+                        text_columns = {
+                            name.lower()
+                            for name, sql_type, *_ in cursor.execute(f"DESCRIBE {quoted_target}").fetchall()
+                            if sql_type == "VARCHAR"
+                        }
+                        registered_view = f"_datus_transfer_{uuid4().hex}"
+                        temp_view = f'"temp"."main".{_quote_transfer_identifier(registered_view)}'
+                        cursor.register(registered_view, self._transfer_registration_data(data, text_columns))
+                        rows_written = cursor.execute(
+                            f"INSERT INTO {quoted_target} ({columns}) SELECT {columns} FROM {temp_view}"
+                        ).fetchone()[0]
+                        cursor.unregister(registered_view)
+                        registered_view = None
+
+                    stage = "commit"
+                    cursor.execute("COMMIT")
+                    transaction = False
+                    return DuckDBTransferResult(rows_written, create_sql)
+                finally:
+                    if transaction:
+                        try:
+                            cursor.execute("ROLLBACK")
+                        except Exception:
+                            logger.warning("Could not roll back the DuckDB transfer transaction", exc_info=True)
+                    if cursor is not None:
+                        try:
+                            if registered_view is not None:
+                                cursor.unregister(registered_view)
+                        except Exception:
+                            logger.warning("Could not unregister the DuckDB transfer input", exc_info=True)
+                        finally:
+                            try:
+                                cursor.close()
+                            except Exception:
+                                logger.warning("Could not close the DuckDB transfer cursor", exc_info=True)
+        except DuckDBTransferError:
+            raise
+        except Exception as exc:
+            if stage == "commit" and not isinstance(exc, DatusException):
+                error = DatusException(ErrorCode.DB_TRANSACTION_FAILED, message_args={"error_message": str(exc)})
+            else:
+                error = self._handle_exception(exc) if isinstance(exc, duckdb.Error) else exc
+            raise DuckDBTransferError(stage, error) from exc
 
     @staticmethod
     def _sql_literal(value: Any) -> str:
