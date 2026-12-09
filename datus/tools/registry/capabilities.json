@@ -521,6 +521,11 @@
       "companion_of": null,
       "direct_call": true
     },
+    "semantic_tools.submit_semantic_delivery": {
+      "access": "write",
+      "companion_of": null,
+      "direct_call": false
+    },
     "semantic_tools.sync_osi_to_db": {
       "access": "write",
       "companion_of": null,

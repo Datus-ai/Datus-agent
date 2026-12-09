@@ -53,7 +53,12 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             query = "SELECT SUM(amount) AS total FROM orders"
             server.enqueue(
                 tool_call("execute_sql", {"sql": query, "datasource": "source_a"}),
-                answer(json.dumps({"status": "skipped", "skip_reason": "no_semantic_change", "output": "A:111"})),
+                tool_call(
+                    "submit_semantic_delivery",
+                    {"status": "skipped", "skip_reason": "no_semantic_change", "output": "A:111"},
+                    "delivery_a",
+                ),
+                answer("A:111"),
             )
             node.input = SemanticNodeInput(user_message="Read source A total; do not change any semantic assets.")
             first = [a async for a in node.execute_stream(ActionHistoryManager())]
@@ -111,7 +116,12 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
                 ),
                 tool_call("upsert_osi_datasets", {"path": target, "datasets_json": [_orders_dataset()]}, "dataset_b"),
                 tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric_b"),
-                answer(json.dumps({"status": "generated", "output": "B total:777; saved its revenue metric."})),
+                tool_call(
+                    "submit_semantic_delivery",
+                    {"status": "generated", "output": "B total:777; saved its revenue metric."},
+                    "delivery_b",
+                ),
+                answer("B total:777; saved its revenue metric."),
             )
             node.input = SemanticNodeInput(
                 user_message="Now use source B, read its total and create its revenue metric."
