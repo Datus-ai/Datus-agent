@@ -407,13 +407,12 @@ def _merge_delta_run(run: list[SSEEvent]) -> SSEEvent:
     )
 
 
-async def _wait_for_delta_batch(task: "ChatTask", cursor: int, deadline: float) -> None:
-    """With the task condition held, wait for more deltas up to a fixed deadline."""
+async def _wait_for_delta_batch(task: "ChatTask", cursor: int, message_id: str, deadline: float) -> None:
+    """With the task condition held, wait for deltas belonging to the active message."""
     first = task.events[cursor]
-    if task.status != "running" or not _is_thinking_delta(first):
+    if task.status != "running" or not _is_thinking_delta(first) or _delta_message_id(first) != message_id:
         return
 
-    message_id = _delta_message_id(first)
     checked = cursor + 1
 
     def batch_is_ready() -> bool:
@@ -858,6 +857,7 @@ class ChatTaskManager:
             cursor = max(task.consumer_offset - 1, 0)
 
         loop = asyncio.get_running_loop()
+        batch_message_id: str | None = None
         next_delta_at = 0.0
         while True:
             ping_event = None
@@ -874,8 +874,8 @@ class ChatTaskManager:
                                 timestamp=now_utc_iso(),
                             )
                             break  # exit inner loop so ping can be yielded
-                if next_delta_at and cursor < len(task.events) and loop.time() < next_delta_at:
-                    await _wait_for_delta_batch(task, cursor, next_delta_at)
+                if batch_message_id is not None and cursor < len(task.events) and loop.time() < next_delta_at:
+                    await _wait_for_delta_batch(task, cursor, batch_message_id, next_delta_at)
                 new_events = task.events[cursor:]
                 is_done = task.status != "running"
 
@@ -885,8 +885,13 @@ class ChatTaskManager:
 
             coalesced = _coalesce_deltas(new_events)
             for event in coalesced:
-                if delta_batch_interval and _is_thinking_delta(event) and _has_visible_content(event):
-                    next_delta_at = loop.time() + delta_batch_interval
+                if delta_batch_interval:
+                    message_id = _delta_message_id(event) if _is_thinking_delta(event) else None
+                    if message_id is not None and _has_visible_content(event):
+                        batch_message_id = message_id
+                        next_delta_at = loop.time() + delta_batch_interval
+                    elif message_id != batch_message_id:
+                        batch_message_id = None
                 yield event
             cursor += len(new_events)
             task.consumer_offset = cursor

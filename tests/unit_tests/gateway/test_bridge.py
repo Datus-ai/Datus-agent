@@ -1518,7 +1518,11 @@ class TestStreamIdAndFinalize:
 
     @pytest.mark.parametrize("adapter_class", [FeishuAdapter, WeComAdapter])
     @pytest.mark.asyncio
-    async def test_batches_streaming_deltas_and_flushes_before_finalize(self, tmp_path, adapter_class):
+    @pytest.mark.timeout(10)
+    async def test_batches_streaming_deltas_and_flushes_before_finalize(self, tmp_path, adapter_class, monkeypatch):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
         agent_config = MagicMock(session_dir=str(tmp_path / "sessions"))
         manager = ChatTaskManager()
         task = ChatTask("stream-test", None)
@@ -1535,6 +1539,15 @@ class TestStreamIdAndFinalize:
 
         adapter.send_message = AsyncMock(side_effect=record)
 
+        batch_waiting = asyncio.Event()
+        wait_for = task.condition.wait_for
+
+        async def signal_batch_wait(predicate):
+            batch_waiting.set()
+            return await wait_for(predicate)
+
+        monkeypatch.setattr(task.condition, "wait_for", signal_batch_wait)
+
         async def push(event):
             async with task.condition:
                 task.events.append(event)
@@ -1542,35 +1555,43 @@ class TestStreamIdAndFinalize:
 
         handler = asyncio.create_task(bridge.handle_message(_make_inbound("q"), adapter))
         try:
-            async with asyncio.timeout(3):
-                await push(_make_sse_thinking("first"))
-                assert (await replies.get()).text == "first"
+            await push(_make_sse_thinking("first"))
+            assert (await replies.get()).text == "first"
 
-                # Separate producer ticks model deltas arriving while the stream is live.
-                for text in (" second", " third", " fourth"):
-                    await push(_make_sse_thinking(text))
-                    await asyncio.sleep(0.01)
-                assert (await replies.get()).text == " second third fourth"
-                adapter.finalize_stream.assert_not_awaited()
+            await push(_make_sse_thinking(" second"))
+            await batch_waiting.wait()
+            await push(_make_sse_thinking(" third"))
+            await asyncio.sleep(0)
+            await push(_make_sse_thinking(" fourth"))
+            now += 0.19
+            await asyncio.sleep(0)
+            assert replies.empty()
+            now += 0.02
+            assert (await replies.get()).text == " second third fourth"
+            adapter.finalize_stream.assert_not_awaited()
 
-                await push(_make_sse_thinking(" tail"))
-                await asyncio.sleep(0.01)
-                await push(_make_sse_sql("SELECT 1"))
-                assert (await replies.get()).text == " tail"
-                sql = await replies.get()
-                assert (sql.text, sql.sql) == ("\n\n", "SELECT 1")
+            batch_waiting.clear()
+            await push(_make_sse_thinking(" tail"))
+            await batch_waiting.wait()
+            await push(_make_sse_sql("SELECT 1"))
+            assert (await replies.get()).text == " tail"
+            sql = await replies.get()
+            assert (sql.text, sql.sql) == ("\n\n", "SELECT 1")
 
-                await push(_make_sse_thinking(" final"))
-                await asyncio.sleep(0.01)
-                async with task.condition:
-                    task.status = "completed"
-                    task.condition.notify_all()
-                await handler
+            await push(_make_sse_thinking(" next"))
+            assert (await replies.get()).text == "\n\n next"
+            batch_waiting.clear()
+            await push(_make_sse_thinking(" final"))
+            await batch_waiting.wait()
+            async with task.condition:
+                task.status = "completed"
+                task.condition.notify_all()
+            await handler
         finally:
             handler.cancel()
             await asyncio.gather(handler, return_exceptions=True)
 
-        assert replies.get_nowait().text == "\n\n final"
+        assert replies.get_nowait().text == " final"
         assert replies.get_nowait() is None
         assert replies.empty()
         adapter.finalize_stream.assert_awaited_once_with("ch1_msg1")

@@ -2494,6 +2494,36 @@ class TestConsumeEventsCoalescing:
         # cursor should have advanced past all 3 original events
         assert task.consumer_offset == 3
 
+    @pytest.mark.parametrize("boundary", ["new_message", "markdown"])
+    async def test_batch_window_ends_at_message_boundary(self, monkeypatch, boundary):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
+        manager = ChatTaskManager()
+        task = ChatTask("batch-boundary", asyncio_task=MagicMock())
+        prefix = [_make_thinking_delta(0, "first")]
+        if boundary == "markdown":
+            prefix.append(_make_markdown_event(1, "between"))
+        events = manager.consume_events(task, start_from=0, delta_batch_interval=0.2)
+        observed = []
+        for event in prefix:
+            task.events.append(event)
+            observed.append(await anext(events))
+        assert observed == prefix
+
+        following = _make_thinking_delta(2, "following", message_id="m2" if boundary == "new_message" else "m1")
+        task.events.append(following)
+        delivery = asyncio.create_task(anext(events))
+        try:
+            # Let the consumer deliver the event while the first window is still open.
+            await asyncio.sleep(0)
+            assert delivery.done(), "the boundary's first delta waited for the previous batch window"
+            assert delivery.result() == following
+        finally:
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            await events.aclose()
+
 
 @pytest.mark.asyncio
 class TestRunLoopPathManagerContext:
