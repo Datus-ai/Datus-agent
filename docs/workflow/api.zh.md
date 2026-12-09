@@ -9,7 +9,8 @@ Datus Agent Workflow API Service 通过 REST 接口对外提供“自然语言 �
 ### 启动服务
 ```bash
 # 启动 API 服务
-python -m datus.api.main --host 0.0.0.0 --port 8000
+export DATUS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python -m datus.api.main --port 8000
 
 # 多进程
 python -m datus.api.main --workers 4 --port 8000
@@ -27,6 +28,7 @@ API 使用客户端凭证模式：
 #### 1）获取 Token
 ```bash
 curl -X POST "http://localhost:8000/auth/token" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "client_id=your_client_id&client_secret=your_client_secret&grant_type=client_credentials"
 ```
@@ -34,6 +36,7 @@ curl -X POST "http://localhost:8000/auth/token" \
 #### 2）调用时携带 Token
 ```bash
 curl -X POST "http://localhost:8000/workflows/run" \
+  -H "X-Datus-API-Token: $DATUS_API_TOKEN" \
   -H "Authorization: Bearer your_jwt_token" \
   -H "Content-Type: application/json" \
   -d '{"workflow": "fixed", "datasource": "your_db", "task": "Show me users"}'
@@ -61,6 +64,7 @@ jwt:
 **请求：**
 ```http
 POST /auth/token
+X-Datus-API-Token: <token>
 Content-Type: application/x-www-form-urlencoded
 
 client_id=your_client_id&client_secret=your_client_secret&grant_type=client_credentials
@@ -99,6 +103,7 @@ client_id=your_client_id&client_secret=your_client_secret&grant_type=client_cred
 #### 同步模式（mode: "sync"）
 **请求头：**
 ```yaml
+X-Datus-API-Token: <token>
 Authorization: Bearer your_jwt_token
 Content-Type: application/json
 ```
@@ -135,6 +140,7 @@ Content-Type: application/json
 #### 异步模式（mode: "async"）
 **请求头：**
 ```yaml
+X-Datus-API-Token: <token>
 Authorization: Bearer your_jwt_token
 Content-Type: application/json
 Accept: text/event-stream

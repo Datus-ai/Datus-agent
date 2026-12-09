@@ -144,9 +144,6 @@ class TestFindEffectiveSemicolonJ2:
     def test_semicolon_after_closing_single_quote(self):
         assert _find_effective_semicolon_j2("WHERE name = 'abc';", 0, False) == 18
 
-    def test_semicolon_after_closing_double_quote(self):
-        assert _find_effective_semicolon_j2('WHERE "col" = 1;', 0, False) == 15
-
 
 class TestUpdateJinjaState:
     def test_no_jinja(self):

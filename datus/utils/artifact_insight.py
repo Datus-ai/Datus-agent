@@ -26,9 +26,10 @@ from datus.schemas.artifact_insight import (
 )
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.schemas.gen_visual_dashboard_models import QueryTemplateMetaFile
-from datus.schemas.gen_visual_report_models import QueryResultFile, extract_query_slug
+from datus.schemas.gen_visual_report_models import QueryResultSummary, extract_query_slug
 from datus.schemas.key_tables_schema import KeyTablesSchemaFile
 from datus.schemas.metric_artifact_query import MetricQueryFile
+from datus.utils.artifact_preview import preview_files, result_metadata
 
 
 def artifact_revision(manifest: dict, files: dict[str, str]) -> str:
@@ -46,7 +47,8 @@ def _read(files: dict[str, str], path: str, model: type[BaseModel], warnings: li
         return None
 
     try:
-        return model.model_validate_json(files[path])
+        content = result_metadata(files[path]) if model is QueryResultSummary else files[path]
+        return model.model_validate_json(content)
     except (ValueError, ValidationError):
         warnings.append(path)
         return None
@@ -211,7 +213,9 @@ def build_artifact_insight(manifest: dict, files: dict[str, str]) -> ArtifactIns
             if parsed_manifest.kind == "dashboard"
             else None
         )
-        result = _read(files, base + ".json", QueryResultFile, warnings) if parsed_manifest.kind == "report" else None
+        result = (
+            _read(files, base + ".json", QueryResultSummary, warnings) if parsed_manifest.kind == "report" else None
+        )
 
         if brief is not None and brief.name != name:
             warnings.append(base + ".brief.json")
@@ -319,7 +323,7 @@ def build_artifact_insight(manifest: dict, files: dict[str, str]) -> ArtifactIns
     blocks = _blocks(files, names)
 
     return ArtifactInsight(
-        source_revision=artifact_revision(manifest, files),
+        source_revision=artifact_revision(manifest, preview_files(files)),
         manifest=parsed_manifest,
         queries=queries,
         blocks=blocks,

@@ -37,6 +37,7 @@ from genlib import (
 NUM_T = ("DECIMAL", "DOUBLE", "FLOAT", "REAL", "NUMERIC")
 INT_T = ("INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "INT")
 STR_T = ("VARCHAR", "CHAR", "TEXT", "STRING")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 # Column-semantics rules: (regex, allowed type prefixes, semantic). Order matters - first match wins.
 # Many columns in user DDL are bare words (channel / quantity / clicks / city) with no _cd/_cnt suffix,
@@ -443,13 +444,13 @@ class DDLEngine:
             stmt, failure = self._blame(leftover, stmts)
             raise ValueError(self._ddl_parse_error(stmt, failure, self._declared_names(stmts))) from None
         self.ddl_enums = self._scan_ddl_comments()
-        self.decl_pk, self.decl_uniq, self.decl_fk = self._scan_constraints(con)
         # Normalised CREATE TABLE text, so the built database can carry the declared
         # PRIMARY KEY / UNIQUE / FOREIGN KEY instead of the constraint-free shape that
         # CREATE TABLE AS SELECT produces. An agent reads those keys off the schema.
         self.decl_sql = {
             t: sql for t, sql in con.execute("SELECT table_name, sql FROM duckdb_tables()").fetchall() if sql
         }
+        self.decl_pk, self.decl_uniq, self.decl_fk, self.constraint_parents = self._scan_constraints(con)
         schema = {}
         for (t,) in con.execute("SELECT table_name FROM duckdb_tables() ORDER BY 1").fetchall():
             cols = con.execute(
@@ -465,24 +466,28 @@ class DDLEngine:
     def _scan_constraints(self, con):
         """Read the PRIMARY KEY / FOREIGN KEY / UNIQUE declared in the DDL. A relationship the user wrote down
         is authoritative and beats guesses such as "the first id column". DuckDB normalises the dialects."""
-        pk, uniq, fk = {}, {}, {}
+        pk, uniq, fk, parents = {}, {}, {}, {}
         try:
             rows = con.execute(
-                "SELECT table_name, constraint_type, constraint_column_names, constraint_text FROM duckdb_constraints()"
+                "SELECT table_name, constraint_type, constraint_column_names, referenced_table, referenced_column_names "
+                "FROM duckdb_constraints()"
             ).fetchall()
         except Exception:
-            return pk, uniq, fk
-        for t, ctype, cols, txt in rows:
+            return pk, uniq, fk, parents
+        # REFERENCES keeps the author's spelling; DuckDB identifiers ignore ASCII case.
+        table_names = {t.translate(_ASCII_LOWER): t for t in self.decl_sql}
+        for t, ctype, cols, parent, target_cols in rows:
             cols = list(cols or [])
             if ctype == "PRIMARY KEY" and cols:
                 pk[t] = cols
             elif ctype == "UNIQUE" and cols:
                 uniq.setdefault(t, []).append(cols)
             elif ctype == "FOREIGN KEY" and cols:
-                m = re.search(r'REFERENCES\s+["`]?([\w.]+)["`]?\s*\(\s*["`]?(\w+)', txt or "", re.I)
-                if m:
-                    fk[(t, cols[0])] = (m.group(1).split(".")[-1], m.group(2))
-        return pk, uniq, fk
+                parent = table_names[parent.translate(_ASCII_LOWER)]
+                parents.setdefault(t, set()).add(parent)
+                if target_cols:
+                    fk[(t, cols[0])] = (parent, target_cols[0])
+        return pk, uniq, fk, parents
 
     def _scan_ddl_comments(self):
         """Extract enum domains from DDL inline comments - people usually list the values there already, e.g.
@@ -2063,9 +2068,13 @@ class DDLEngine:
         # their own verification; naming the loop here puts it in front of them at the moment the
         # plan becomes a file. `generate()` repeats it after every build - see `_next_step`.
         print(
-            "then: write gen.py from profile_skeleton (fill calendar), run it once, and go straight to"
-            "\n  import_database_file + check_datasource_quality. The check is the verification step;"
-            "\n  correcting a default is what it is for, and designing one up front is not."
+            "then: write data/gen.py from profile_skeleton (fill calendar). Run it in its own Datus Bash call:"
+            "\n  python data/gen.py data/_build/datasource.duckdb"
+            "\n  In a terminal, use python3 if it has Datus installed."
+            "\n  Use the tool's exit status. On failure, stop before import and fix or report the cause."
+            "\n  An older build may still exist at the output path."
+            "\n  Once this run succeeds, call import_database_file, then check_datasource_quality."
+            "\n  Use the check to correct defaults after the build."
         )
 
     def _preview_ent(self, t, rng):
@@ -4211,7 +4220,8 @@ class DDLEngine:
             extra,
             self._comments(),
             types={t: [(c["name"], c["type"]) for c in cols] for t, cols in self.schema.items()},
-            create_sql=getattr(self, "decl_sql", None),
+            create_sql=self.decl_sql,
+            foreign_keys=self.constraint_parents,
         )
         shutil.rmtree(tmp, ignore_errors=True)
         self._dump_meta(out, sizes)

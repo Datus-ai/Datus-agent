@@ -2,13 +2,13 @@
 # Licensed under the Apache License, Version 2.0.
 """Object-level semantic editing through a shared authoring workspace."""
 
-from __future__ import annotations
-
 import copy
 import re
 from typing import TYPE_CHECKING, Any, Dict, List
 
 import yaml
+from pydantic import ConfigDict
+from typing_extensions import NotRequired, Required, TypedDict
 
 from datus.storage.metric.store import normalize_metric_name
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
@@ -23,12 +23,66 @@ if TYPE_CHECKING:
     from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
 
 
+class OsiDialectExpressionInput(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    dialect: str
+    expression: str
+
+
+class OsiExpressionInput(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    dialects: list[OsiDialectExpressionInput]
+
+
+class OsiDimensionInput(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    is_time: NotRequired[bool | None]
+
+
+class OsiExtensionInput(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    vendor_name: str
+    data: str
+
+
+class _OsiNamedInput(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    name: Required[str]
+    description: NotRequired[str | None]
+    ai_context: NotRequired[str | dict[str, Any] | None]
+    custom_extensions: NotRequired[list[OsiExtensionInput]]
+
+
+class OsiFieldInput(_OsiNamedInput):
+    expression: Required[OsiExpressionInput]
+    dimension: NotRequired[OsiDimensionInput | None]
+    datatype: NotRequired[str | None]
+    label: NotRequired[str | None]
+
+
+class OsiDatasetInput(_OsiNamedInput):
+    source: Required[str]
+    fields: NotRequired[list[OsiFieldInput]]
+    primary_key: NotRequired[list[str]]
+    unique_keys: NotRequired[list[list[str]]]
+
+
+class OsiMetricInput(_OsiNamedInput):
+    expression: Required[OsiExpressionInput]
+    datatype: NotRequired[str | None]
+
+
 class SemanticModelEditingTools:
     """Mutate datasets and metrics on the authoring node's selected OSI model."""
 
     permission_category = "semantic_tools"
 
-    def __init__(self, workspace: SemanticModelWorkspace):
+    def __init__(self, workspace: "SemanticModelWorkspace"):
         """Share path policy, target revisions and mutation tracking with raw file edits."""
         self.workspace = workspace
 
@@ -55,12 +109,11 @@ class SemanticModelEditingTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def upsert_osi_datasets(self, path: str, datasets_json: List[Dict[str, Any]] | str) -> FuncToolResult:
+    def upsert_osi_datasets(self, path: str, datasets_json: list[OsiDatasetInput]) -> FuncToolResult:
         """Create or update datasets in a planned OSI semantic-model file.
 
         Pass datasets_json as a non-empty array of complete OSI dataset objects,
-        not an encoded string. Legacy JSON-encoded array strings remain accepted.
-        By default,
+        with all fields to retain. By default,
         ``source`` is a qualified physical table or view; this does not require
         a primary or unique key. Follow the authoring skill's source-selection
         rules for a specific native capability gap or an explicit user request
@@ -72,8 +125,7 @@ class SemanticModelEditingTools:
 
         Args:
             path: Existing, planned OSI semantic-model YAML file.
-            datasets_json: Non-empty array of OSI dataset objects. Prefer a structured
-                array; a JSON-encoded array string is accepted for legacy callers.
+            datasets_json: Non-empty array of complete OSI dataset objects.
         """
         resolved = self.workspace.resolve_path(path)
         policy_error = self.workspace.reject_write_policy(resolved)
@@ -105,7 +157,7 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -176,10 +228,12 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["datasets"] = existing_datasets
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error and creating:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI dataset update: {validation_error}",
+                        error=f"Invalid OSI dataset update: {validation_error}\nNo datasets were written.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
@@ -297,7 +351,7 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI dataset deletion: {validation_error}",
+                        error=f"Invalid OSI dataset deletion: {validation_error}\nNo datasets were deleted.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
@@ -334,12 +388,11 @@ class SemanticModelEditingTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def upsert_osi_metrics(self, path: str, metrics_json: List[Dict[str, Any]] | str) -> FuncToolResult:
+    def upsert_osi_metrics(self, path: str, metrics_json: list[OsiMetricInput]) -> FuncToolResult:
         """Create or update metrics in an existing OSI semantic-model file.
 
         Pass metrics_json as a non-empty array of complete OSI metric objects,
-        not an encoded string. Legacy JSON-encoded array strings remain accepted.
-        Existing metrics are
+        with all fields to retain. Existing metrics are
         replaced by ``name`` and new metrics are appended. Identical metrics
         leave the file bytes unchanged but still enter this request's exact
         publish scope. The tool only owns the ``metrics`` collection, so
@@ -352,8 +405,7 @@ class SemanticModelEditingTools:
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
-            metrics_json: Non-empty array of complete OSI metric objects. Prefer a
-                structured array; a JSON-encoded array string is accepted for legacy callers.
+            metrics_json: Non-empty array of complete OSI metric objects.
         """
         resolved = self.workspace.resolve_path(path)
         policy_error = self.workspace.reject_write_policy(resolved)
@@ -387,7 +439,7 @@ class SemanticModelEditingTools:
                 error="Bind an existing OSI semantic model before authoring metrics.",
                 result={"code": "semantic_model_required"},
             )
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             if self.workspace.target_state is not None:
                 try:
                     self.workspace.require_metric_revision(target_path)
@@ -465,10 +517,15 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["metrics"] = existing_metrics
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI metric update: {validation_error}",
+                        error=(
+                            f"Invalid OSI metric update: {validation_error}\n"
+                            "No metrics were written. Repair the batch before referencing new members."
+                        ),
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
 
@@ -596,7 +653,7 @@ class SemanticModelEditingTools:
                 if validation_error:
                     return FuncToolResult(
                         success=0,
-                        error=f"Invalid OSI metric deletion: {validation_error}",
+                        error=f"Invalid OSI metric deletion: {validation_error}\nNo metrics were deleted.",
                         result={"written": False, "semantic_model_file": resolved.display},
                     )
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)

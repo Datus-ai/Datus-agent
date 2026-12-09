@@ -63,21 +63,6 @@ class TestClassifyWhitelist:
         assert r.zone == PathZone.WHITELIST
         assert r.display.startswith(".datus/skills/")
 
-    def test_own_memory_dir_is_hidden(self, project):
-        # Memory is owned exclusively by the dedicated add_memory/edit_memory
-        # tools; the whole subtree is HIDDEN to filesystem tools regardless of
-        # current_node.
-        r = classify_path(".datus/memory/gen_sql/MEMORY.md", root_path=project, current_node="gen_sql")
-        assert r.zone == PathZone.HIDDEN
-
-    def test_other_node_memory_is_hidden(self, project):
-        r = classify_path(".datus/memory/chat/MEMORY.md", root_path=project, current_node="gen_sql")
-        assert r.zone == PathZone.HIDDEN
-
-    def test_none_node_memory_is_hidden(self, project):
-        r = classify_path(".datus/memory/any/MEMORY.md", root_path=project, current_node=None)
-        assert r.zone == PathZone.HIDDEN
-
     def test_home_skills_whitelist(self, project, fake_home):
         r = classify_path(
             str(fake_home / "skills" / "global" / "SKILL.md"),
@@ -102,6 +87,10 @@ class TestClassifyMemoryAlwaysHidden:
 
     def test_own_memory_is_hidden(self, project):
         r = classify_path(".datus/memory/gen_sql/MEMORY.md", root_path=project, current_node="gen_sql")
+        assert r.zone == PathZone.HIDDEN
+
+    def test_none_node_memory_is_hidden(self, project):
+        r = classify_path(".datus/memory/any/MEMORY.md", root_path=project, current_node=None)
         assert r.zone == PathZone.HIDDEN
 
 
@@ -452,9 +441,21 @@ class TestStrictModeRejectionMessage:
             "/outside/x.py",
             root_path=project,
             allowlist=PathAllowlist.from_dict({"allow_write": [str(inside)], "allow_read": [str(inside)]}),
+            session_data_dir=inside,
         )
         assert msg.count(str(project.resolve())) == 1
         assert "read-only" not in msg
+
+    def test_session_archive_already_listed_as_read_root_is_not_repeated(self, project, tmp_path):
+        archive = tmp_path / "sessions" / "current" / "data"
+        msg = strict_mode_rejection_message(
+            "/outside/x.py",
+            root_path=project,
+            allowlist=PathAllowlist.from_dict({"allow_read": [str(archive)]}),
+            session_data_dir=archive,
+        )
+        assert f"read-only roots: {archive}" in msg
+        assert msg.count(str(archive)) == 1
 
     def test_long_allowlist_is_truncated(self, project, tmp_path):
         roots = [tmp_path / f"root{i}" for i in range(12)]

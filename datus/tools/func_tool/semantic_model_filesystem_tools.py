@@ -2,7 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 """Restricted file operations for OSI semantic-model authoring."""
 
-from typing import Any, Dict, Optional
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional
 
 import yaml
 from agents import Tool
@@ -10,9 +12,11 @@ from agents import Tool
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
 from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath, classify_path
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
+from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.metric_identity import metric_definitions, prepare_metric_uids
 from datus.utils.memory_loader import apply_single_replacement
@@ -26,10 +30,12 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         *args,
         osi_target_state: Optional[OsiSemanticModelTargetState] = None,
         generation_evidence: Optional[GenerationEvidence] = None,
+        plan_files: Optional[SemanticPlanFileTools] = None,
         **kwargs,
     ) -> None:
         """Create shared semantic state using the existing generic access policy."""
         super().__init__(*args, **kwargs)
+        self._plan_files = plan_files
         self.workspace = SemanticModelWorkspace(
             resolve_path=self._classify,
             reject_external_path=self._strict_reject,
@@ -40,6 +46,40 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             target_state=osi_target_state,
             generation_evidence=generation_evidence,
         )
+
+    def _classify(self, path: str) -> ResolvedPath:
+        writer = self._plan_files
+        if writer is not None:
+            project_path = writer.project_root / Path(path.strip()).expanduser()
+            plans = writer.project_root / ".datus/semantic-model-plans"
+            if project_path.is_relative_to(plans):
+                zone = PathZone.WHITELIST if writer.allows_chat_plan_read(project_path) else PathZone.HIDDEN
+                return ResolvedPath(path, project_path, zone, path, read_only=True)
+
+        resolved = super()._classify(path)
+        if (
+            writer is not None
+            and writer.project_root != self._root_resolved
+            and resolved.resolved.is_relative_to(writer.project_root / ".datus")
+        ):
+            # A workspace override or an alias must not expose hidden project files.
+            project_policy = classify_path(
+                str(resolved.resolved),
+                root_path=writer.project_root,
+                datus_home=self._datus_home,
+                session_data_dir=self._session_data_dir,
+            )
+            if project_policy.zone == PathZone.HIDDEN:
+                return replace(resolved, zone=PathZone.HIDDEN)
+        return resolved
+
+    def _walk_files(self, seed: ResolvedPath, include_pattern: str = "") -> Iterator[Path]:
+        writer = self._plan_files
+        for path in super()._walk_files(seed, include_pattern):
+            if writer is not None and path.is_relative_to(writer.project_root / ".datus"):
+                if self._classify(str(path)).zone == PathZone.HIDDEN:
+                    continue
+            yield path
 
     def available_tools(self) -> list[Tool]:
         """Expose read/search and validated text edits, with no raw write/delete."""
@@ -53,10 +93,11 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
     @tool_contract(access="write", direct_call=False)
     def edit_file(self, path: str, old_string: str, new_string: str) -> FuncToolResult:  # type: ignore[override]
-        """Replace one exact text occurrence on the selected target, validating before writing.
+        """Apply one exact text replacement on the selected target after whole-model validation.
 
         Prefer dataset/metric upserts for those objects; use this for relationships or metadata.
-        A failed whole-model validation writes nothing.
+        Loading a legacy model may upgrade its on-disk format before validation.
+        On validation failure, written=False means the requested replacement was not applied.
 
         Args:
             path: Path of the once-selected semantic model.
@@ -72,7 +113,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             return policy_error
         target_path = resolved.resolved
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -118,10 +159,12 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             if not validation_error and identities_changed:
                 new_content = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
                 validation_error = self.workspace.validate_document(new_content)
+            if not validation_error:
+                validation_error = self.workspace.validate_identities(directory, target_path, document)
             if validation_error:
                 return FuncToolResult(
                     success=0,
-                    error=f"Invalid OSI semantic model edit: {validation_error}",
+                    error=f"Invalid OSI semantic model edit: {validation_error}\nThe requested edit was not applied.",
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:

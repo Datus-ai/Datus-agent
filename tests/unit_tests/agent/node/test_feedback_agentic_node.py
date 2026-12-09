@@ -515,26 +515,19 @@ class TestMemoryEnabled:
         assert prompt == "BASE PROMPT"
         assert "## Memory" not in prompt
 
-    def test_explicit_override_forces_injection(self, real_agent_config, mock_llm_create):
-        """Passing override_node_name forces injection regardless of node identity (feedback path)."""
-        from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
-        from datus.configuration.node_type import NodeType
-        from datus.utils.memory_loader import has_memory
+    def test_feedback_writable_guidance_requires_its_caller_bound_tools(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
 
-        node = GenSQLAgenticNode(
-            node_id="test_gen_sql_override",
-            description="Test gen_sql override",
-            node_type=NodeType.TYPE_GEN_SQL,
-            agent_config=real_agent_config,
-            node_name="gen_sql",
-            execution_mode="workflow",
-        )
-        assert has_memory(node.get_node_name()) is False
+        node = FeedbackAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+        node._prepare_turn_tools()
+        memory_tools = [tool for tool in node.tools if tool.name in {"add_memory", "edit_memory"}]
+        assert len(memory_tools) == 2
+        assert node.memory_func_tool.memory_node == "chat"
+        assert "Use `add_memory(content)`" in node._inject_memory_context("BASE PROMPT", override_node_name="chat")
 
-        prompt = node._inject_memory_context("BASE PROMPT", override_node_name="chat")
-        assert "## Memory" in prompt
-        # Writable branch instructs the model to use the dedicated memory tools.
-        assert "add_memory" in prompt
+        node.tools.remove(memory_tools[0])
+        node._prepare_turn_tools()
+        assert node._inject_memory_context("BASE PROMPT", override_node_name="chat") == "BASE PROMPT"
 
     def test_builtin_as_main_agent_uses_chat_memory(self, real_agent_config, mock_llm_create):
         """A built-in node running as a MAIN agent (not a sub-agent) gets the
@@ -550,7 +543,7 @@ class TestMemoryEnabled:
             node_name="gen_sql",
             execution_mode="workflow",
         )
-        # Main agent (is_subagent defaults to False) → writable memory section.
+        node._prepare_turn_tools()
         prompt = node._inject_memory_context("BASE PROMPT")
         assert "## Memory" in prompt
         assert "add_memory" in prompt

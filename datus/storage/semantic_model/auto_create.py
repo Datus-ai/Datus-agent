@@ -243,6 +243,10 @@ async def create_semantic_model_for_table(
     """
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
+    from datus.storage.semantic_model.semantic_modeling_init import (
+        SEMANTIC_MODELING_RESPONSE_ACTION_TYPE,
+        semantic_modeling_result_error,
+    )
 
     try:
         current_db_config = agent_config.current_db_config()
@@ -291,15 +295,27 @@ async def create_semantic_model_for_table(
 
     action_history_manager = ActionHistoryManager()
     try:
+        final_result = None
         terminal_error = None
         async for action in semantic_node.execute_stream(action_history_manager):
             if emit:
                 emit(action)
             action_type = getattr(action, "action_type", "")
-            if action.status == ActionStatus.FAILED and action_type == "error":
-                terminal_error = action.messages or "Semantic model generation failed"
+            output = getattr(action, "output", None)
+            if action_type == SEMANTIC_MODELING_RESPONSE_ACTION_TYPE:
+                final_result = output if action.status == ActionStatus.SUCCESS else None
+            if action.status == ActionStatus.FAILED and action_type in (
+                "error",
+                SEMANTIC_MODELING_RESPONSE_ACTION_TYPE,
+            ):
+                terminal_error = (
+                    (output.get("error") if isinstance(output, dict) else None)
+                    or action.messages
+                    or "Semantic model generation failed"
+                )
                 logger.error(terminal_error)
                 continue
+        terminal_error = terminal_error or semantic_modeling_result_error(final_result)
         if terminal_error:
             return False, terminal_error
         return True, ""

@@ -30,9 +30,8 @@ class _UnavailableEmbeddingModel:
     def model(self):  # pragma: no cover - failure path assertion
         raise AssertionError("read-only storage path touched the embedding model")
 
-    @property
-    def dim_size(self):
-        return 2
+    def __init__(self, dim_size=2):
+        self.dim_size = dim_size
 
 
 class _ReadOnlyTable:
@@ -101,98 +100,6 @@ class TestGetCurrentTimestamp:
         after = datetime.now(timezone.utc)
         parsed = datetime.fromisoformat(ts)
         assert before <= parsed <= after
-
-
-# ---------------------------------------------------------------------------
-# Vector index parameter calculation
-# ---------------------------------------------------------------------------
-
-
-class TestVectorIndexParameterCalculation:
-    """Tests for create_vector_index index type and parameter calculations."""
-
-    def test_index_type_ivf_flat_for_small_dataset(self):
-        """Datasets with < 5000 rows should use IVF_FLAT."""
-        row_count = 4999
-        index_type = "IVF_PQ" if row_count >= 5000 else "IVF_FLAT"
-        assert index_type == "IVF_FLAT"
-
-    def test_index_type_ivf_pq_for_large_dataset(self):
-        """Datasets with >= 5000 rows should use IVF_PQ."""
-        row_count = 5000
-        index_type = "IVF_PQ" if row_count >= 5000 else "IVF_FLAT"
-        assert index_type == "IVF_PQ"
-
-    def test_index_type_ivf_pq_for_very_large_dataset(self):
-        """Very large datasets should still use IVF_PQ."""
-        row_count = 100000
-        index_type = "IVF_PQ" if row_count >= 5000 else "IVF_FLAT"
-        assert index_type == "IVF_PQ"
-
-    @pytest.mark.parametrize(
-        "row_count,expected_partitions",
-        [
-            (10, 1),  # < 1000 -> row_count // 10
-            (100, 10),  # < 1000 -> row_count // 10
-            (500, 50),  # < 1000 -> row_count // 10
-            (999, 99),  # < 1000 -> row_count // 10
-            (1000, 50),  # >= 1000 and < 5000 -> row_count // 20
-            (2000, 100),  # >= 1000 and < 5000 -> row_count // 20
-            (4999, 249),  # >= 1000 and < 5000 -> row_count // 20
-        ],
-    )
-    def test_partition_count_calculation(self, row_count, expected_partitions):
-        """Partition count must match production formula in base.py create_vector_index."""
-        num_partitions = max(1, min(1024, int(row_count**0.5)))
-        if row_count < 1000:
-            num_partitions = max(1, row_count // 10)
-        elif row_count < 5000:
-            num_partitions = max(1, row_count // 20)
-        assert num_partitions == expected_partitions
-
-    def test_partition_count_large_dataset_uses_sqrt(self):
-        """For row_count >= 5000, partitions = sqrt(row_count) clamped to [1, 1024]."""
-        row_count = 10000
-        num_partitions = max(1, min(1024, int(row_count**0.5)))
-        # sqrt(10000) = 100, within [1, 1024]
-        assert num_partitions == 100
-
-    def test_partition_count_clamped_to_1024(self):
-        """Partition count must not exceed 1024 for very large datasets."""
-        row_count = 2000000  # sqrt(2_000_000) ~ 1414
-        num_partitions = max(1, min(1024, int(row_count**0.5)))
-        assert num_partitions == 1024
-
-    @pytest.mark.parametrize(
-        "row_count,vector_dim,expected_sub_vectors",
-        [
-            # row_count >= 5000 and IVF_PQ -> min(96, max(32, dim // 16))
-            (5000, 384, 32),  # 384 // 16 = 24, max(32, 24) = 32, min(96, 32) = 32
-            (5000, 768, 48),  # 768 // 16 = 48, max(32, 48) = 48, min(96, 48) = 48
-            (5000, 1536, 96),  # 1536 // 16 = 96, max(32, 96) = 96, min(96, 96) = 96
-            (10000, 2048, 96),  # 2048 // 16 = 128, max(32, 128) = 128, min(96, 128) = 96
-        ],
-    )
-    def test_sub_vectors_for_ivf_pq_large(self, row_count, vector_dim, expected_sub_vectors):
-        """Sub-vector count must match production formula in base.py create_vector_index."""
-        num_sub_vectors = min(96, max(32, vector_dim // 16))
-        assert num_sub_vectors == expected_sub_vectors
-
-    @pytest.mark.parametrize(
-        "row_count,vector_dim,expected_sub_vectors",
-        [
-            # row_count < 1000 -> min(16, max(8, dim // 64))
-            (500, 384, 8),  # 384 // 64 = 6, max(8, 6) = 8, min(16, 8) = 8
-            (500, 1024, 16),  # 1024 // 64 = 16, max(8, 16) = 16, min(16, 16) = 16
-            (500, 256, 8),  # 256 // 64 = 4, max(8, 4) = 8, min(16, 8) = 8
-            (500, 2048, 16),  # 2048 // 64 = 32, max(8, 32) = 32, min(16, 32) = 16
-        ],
-    )
-    def test_sub_vectors_for_ivf_pq_small(self, row_count, vector_dim, expected_sub_vectors):
-        """Sub-vector calculation for IVF_PQ with < 1000 rows."""
-        # Note: IVF_PQ only used when row_count >= 5000, but the code calculates it anyway
-        num_sub_vectors = min(16, max(8, vector_dim // 64))
-        assert num_sub_vectors == expected_sub_vectors
 
 
 # ---------------------------------------------------------------------------
@@ -455,19 +362,14 @@ class TestUpsertWithRetry:
 
     def test_upsert_batch_deduplicates_input_in_memory(self, tmp_path):
         """upsert_batch deduplicates input data by on_column before sending to backend."""
-        import pandas as pd
-
-        _store = self._make_store(tmp_path)  # noqa: F841
+        store = self._make_store(tmp_path)
         data = [self._make_row(1), self._make_row(1)]
         data[1]["definition"] = "CREATE TABLE table_1 (id INT, name TEXT)"
 
-        # Replicate the dedup logic from upsert_batch without calling the backend
-        df = pd.DataFrame(data)
-        original_count = len(df)
-        df = df.drop_duplicates(subset=["identifier"], keep="last")
-        assert len(df) < original_count
-        assert len(df) == 1
-        assert df.iloc[0]["definition"] == "CREATE TABLE table_1 (id INT, name TEXT)"
+        store.upsert_batch(data, on_column="identifier")
+        rows = store.search_all(catalog_name="cat").to_pylist()
+
+        assert [(row["identifier"], row["definition"]) for row in rows] == [("id_1", data[1]["definition"])]
 
 
 # ---------------------------------------------------------------------------
@@ -1108,12 +1010,13 @@ class TestSearchAll:
 class _RecordingIndexTable:
     """A non-Lance backend implementing the VectorTable index contract."""
 
-    def __init__(self):
+    def __init__(self, row_count=128):
+        self.row_count = row_count
         self.scalar_index_calls = []
         self.vector_index_calls = []
 
     def count_rows(self, where=None):
-        return 128
+        return self.row_count
 
     def create_scalar_index(self, column):
         self.scalar_index_calls.append(column)
@@ -1138,16 +1041,16 @@ class TestRuntimeIndexingAcrossBackends:
     """Whether to build an index is the backend's call, not something base
     decides from the table's class name."""
 
-    def _make_store(self, table):
+    def _make_store(self, table, dim=2):
         schema = pa.schema(
             [
                 pa.field("name", pa.string()),
-                pa.field("vector", pa.list_(pa.float32(), list_size=2)),
+                pa.field("vector", pa.list_(pa.float32(), list_size=dim)),
             ]
         )
         store = BaseEmbeddingStore(
             table_name="test_table",
-            embedding_model=_UnavailableEmbeddingModel(),
+            embedding_model=_UnavailableEmbeddingModel(dim),
             db=_ReadOnlyVectorDb(exists=True, table=table),
             schema=schema,
         )
@@ -1163,27 +1066,25 @@ class TestRuntimeIndexingAcrossBackends:
 
         assert table.scalar_index_calls == ["name"]
 
-    def test_vector_index_reaches_a_non_lance_backend(self):
-        table = _RecordingIndexTable()
-        store = self._make_store(table)
+    @pytest.mark.parametrize(
+        "row_count, dim, sizing",
+        [
+            (1, 384, {"index_type": "IVF_FLAT", "num_partitions": 1}),
+            (999, 384, {"index_type": "IVF_FLAT", "num_partitions": 99}),
+            (1000, 384, {"index_type": "IVF_FLAT", "num_partitions": 50}),
+            (4999, 384, {"index_type": "IVF_FLAT", "num_partitions": 249}),
+            (5000, 384, {"index_type": "IVF_PQ", "num_partitions": 70, "num_sub_vectors": 32}),
+            (10000, 768, {"index_type": "IVF_PQ", "num_partitions": 100, "num_sub_vectors": 48}),
+            (2000000, 2048, {"index_type": "IVF_PQ", "num_partitions": 1024, "num_sub_vectors": 96}),
+        ],
+    )
+    def test_vector_index_passes_sizing_to_the_backend(self, row_count, dim, sizing):
+        table = _RecordingIndexTable(row_count)
+        store = self._make_store(table, dim)
 
         store.create_vector_index(metric="cosine")
 
-        assert len(table.vector_index_calls) == 1
-        column, metric, _ = table.vector_index_calls[0]
-        assert (column, metric) == ("vector", "cosine")
-
-    def test_index_sizing_travels_as_kwargs_the_backend_may_ignore(self):
-        """A backend with a different index family takes column and metric and
-        drops the rest, so none of the sizing may become a positional argument."""
-        table = _RecordingIndexTable()
-        store = self._make_store(table)
-
-        store.create_vector_index()
-
-        _, _, kwargs = table.vector_index_calls[0]
-        assert "index_type" in kwargs
-        assert "num_partitions" in kwargs
+        assert table.vector_index_calls == [("vector", "cosine", {"replace": True, **sizing})]
 
     def test_a_backend_refusing_an_index_does_not_break_its_caller(self):
         table = _RejectingIndexTable()

@@ -17,6 +17,7 @@ import json
 import re
 import secrets
 import weakref
+from asyncio import to_thread
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
@@ -26,7 +27,11 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 from agents import Tool
 from pydantic import BaseModel
 
-from datus.configuration.agent_config import AgentConfig, _db_config_to_dosi_profile
+from datus.configuration.agent_config import (
+    AgentConfig,
+    _apply_runtime_db_context_to_dosi_profile,
+    _db_config_to_dosi_profile,
+)
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
 from datus.tools.func_tool.base import (
     FuncToolResult,
@@ -38,7 +43,9 @@ from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
 from datus.tools.semantic_tools.dosi.attribution_text import render_attribution
-from datus.tools.semantic_tools.dosi.engine import has_model_files
+from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError
+from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -50,6 +57,7 @@ from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.query_result_text import omitted_rows_line
 from datus.utils.result_pagination import native_pagination, validate_page
+from datus.utils.sql_utils import table_name_field_order
 
 logger = get_logger(__name__)
 
@@ -546,6 +554,9 @@ def extract_time_query_capabilities(raw_dimensions) -> Dict[str, Any]:
 def _serialize_validation_issue(issue) -> dict:
     if hasattr(issue, "model_dump"):
         issue_data = issue.model_dump(mode="json")
+        if isinstance(issue, ValidationIssue) and issue.repair_hint:
+            issue_data["message"] = issue.message.removesuffix(f" | {issue.repair_hint}")
+            issue_data["hint"] = issue.repair_hint
     else:
         issue_data = {"severity": "error", "message": str(issue)}
 
@@ -556,8 +567,13 @@ def _serialize_validation_issue(issue) -> dict:
 
 
 def _is_no_metrics_present_issue(issue: dict) -> bool:
-    message = str(issue.get("message") or "")
-    return NO_METRICS_PRESENT_MESSAGE in message
+    # MetricFlow exposed this uncoded error both as plain text and as a serialized validation issue.
+    if issue.get("severity") != "error" or issue.get("code"):
+        return False
+    return issue.get("message") in (
+        NO_METRICS_PRESENT_MESSAGE,
+        f"message='{NO_METRICS_PRESENT_MESSAGE}' context=None",
+    )
 
 
 def _validation_has_errors(issues: List[dict]) -> bool:
@@ -582,12 +598,19 @@ def _compact_validation_issues(
     compact: List[_CompactValidationIssue] = []
     for issue in issues[:limit]:
         message = str(issue.get("message") or "").strip()
-        if len(message) > message_limit:
-            message = f"{message[:message_limit]}... [truncated]"
+        hint = issue.get("hint")
+        suffix = f" | {hint}" if hint else ""
+        # Reserve up to half for the cause. Either part can use any space the other doesn't need.
+        hint_limit = message_limit - min(len(message), message_limit // 2)
+        if len(suffix) > hint_limit:
+            suffix = suffix[: max(0, hint_limit - 3)] + "..."[:hint_limit]
+        detail_limit = message_limit - len(suffix)
+        if len(message) > detail_limit:
+            message = f"{message[:detail_limit]}... [truncated]"
         compact.append(
             _CompactValidationIssue(
                 severity=str(issue.get("severity") or "error").lower(),
-                message=message,
+                message=message + suffix,
                 location=issue.get("location"),
             )
         )
@@ -602,21 +625,14 @@ def _compact_validation_issues(
 
 
 def _format_validation_error(issues: List[dict]) -> str:
-    count = len(issues)
-    if count == 0:
-        return "0 validation errors"
-
-    messages = []
-    for issue in issues[:3]:
-        message = str(issue.get("message") or "").strip()
-        if message:
-            messages.append(message)
-
-    if not messages:
-        return f"{count} validation errors"
-
-    suffix = f"; ... {count - len(messages)} more" if count > len(messages) else ""
-    return f"{count} validation errors: {'; '.join(messages)}{suffix}"
+    errors = [issue for issue in issues if issue.get("severity") == "error"]
+    if not errors:
+        return "Semantic validation failed"
+    first = _one_line(errors[0].get("message") or "")
+    if len(first) > 120:
+        first = first[:120].rstrip() + "..."
+    summary = f"{len(errors)} validation errors"
+    return f"{summary}: {first}" if first else summary
 
 
 def _run_async(coro):
@@ -1335,8 +1351,6 @@ class SemanticTools:
 
     def runtime_connection_config(self, runtime_db_context: Optional[Dict[str, str]] = None) -> DosiConfig:
         """Build the request's connection profile without discovering project models."""
-        from datus.configuration.agent_config import _apply_runtime_db_context_to_dosi_profile
-
         if runtime_db_context is None:
             runtime_db_context = self._runtime_db_context()
         datasource = runtime_db_context.get("datasource") or self.agent_config.current_datasource
@@ -1408,57 +1422,75 @@ class SemanticTools:
         elif not isinstance(context, Mapping):
             raise DatusException(ErrorCode.POLICY_DENIED, message="Policy context must be a mapping")
         context = dict(context)
-        if not runtime.requires_bound_read(context):
-            return None
         current = self._runtime_db_context()
         datasource = current.get("datasource") or self.agent_config.current_datasource
-        manager = db_manager_instance(self.agent_config.datasource_configs)
-        connector = manager.get_conn(datasource, current.get("database", ""))
-        # File-backed connections must retain the live session's attachments
-        # and temporary objects. Server metadata uses an isolated connector
-        # when the request selects a catalog/schema, including ask_metrics
-        # turns which do not mount a database tool to switch the shared one.
-        if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
-            key = tuple(current.get(k, "") for k in ("datasource", "catalog", "database", "schema"))
-            if key not in self._policy_metadata_managers:
-                config = self.agent_config.datasource_configs[datasource]
-                overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
-                extra = dict(config.extra or {})
-                for name in overrides:
-                    extra.pop(name, None)
-                    extra.pop(name + "_name", None)
-                scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
-                scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
-                self._policy_metadata_managers[key] = (scoped_manager, scoped)
+        if not runtime.requires_bound_read(context, datasource=datasource):
+            return None
+        config = self.agent_config.datasource_configs.get(datasource)
+        if getattr(config, "type", "") == "databricks" and any(k in current for k in ("catalog", "schema")):
+            scope = config.schema_execution_context(datasource, current.get("catalog"), current.get("schema"))
+            if scope not in self._policy_metadata_managers:
+                scoped_manager = DBManager({datasource: config})
+                scoped = scoped_manager.get_conn(datasource, context=scope)
+                self._policy_metadata_managers[scope] = (scoped_manager, scoped)
                 weakref.finalize(self, scoped_manager.close)
-            connector = self._policy_metadata_managers[key][1]
+            connector = self._policy_metadata_managers[scope][1]
+        else:
+            manager = db_manager_instance(self.agent_config.datasource_configs)
+            connector = manager.get_conn(datasource, current.get("database", ""))
+            # File-backed connections must retain the live session's attachments
+            # and temporary objects. Server metadata uses an isolated connector
+            # when the request selects a catalog/schema, including ask_metrics
+            # turns which do not mount a database tool to switch the shared one.
+            if connector.dialect not in {"sqlite", "duckdb"} and any(current.get(k) for k in ("catalog", "schema")):
+                key = (datasource, current.get("catalog", ""), current.get("database", ""), current.get("schema", ""))
+                if key not in self._policy_metadata_managers:
+                    config = self.agent_config.datasource_configs[datasource]
+                    overrides = {k: current[k] for k in ("catalog", "schema") if current.get(k)}
+                    extra = dict(config.extra or {})
+                    for name in overrides:
+                        extra.pop(name, None)
+                        extra.pop(name + "_name", None)
+                    scoped_manager = DBManager({datasource: replace(config, **overrides, extra=extra)})
+                    scoped = scoped_manager.get_conn(datasource, current.get("database", ""))
+                    self._policy_metadata_managers[key] = (scoped_manager, scoped)
+                    weakref.finalize(self, scoped_manager.close)
+                connector = self._policy_metadata_managers[key][1]
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
-        if bound is not None:
-            actual = json.loads(bound.context_json)
-            names = None
-            for namespace in ("catalog", "database", "schema"):
-                # SQLite's Agent database label is the file stem; its SQL
-                # namespace is always main (or an explicit ATTACH alias).
-                if connector.dialect == "sqlite" and namespace == "database":
-                    continue
-                expected = current.get(namespace)
-                if connector.dialect == "oracle" and namespace == "database":
-                    # Match both the adapter and Dosi: service_name wins over
-                    # the legacy database alias, including a chat selection
-                    # which still carries that alias in its runtime context.
-                    profile = self._extract_db_config(datasource) or {}
-                    expected = profile.get("service_name") or expected
-                if expected and actual.get(namespace) != expected:
-                    from datus.tools.sql_read_context import SqlReadContext
+        if bound is None:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")
+        actual = json.loads(bound.context_json)
+        dialect = connector.dialect
+        namespaces = (field.removesuffix("_name") for field in table_name_field_order(dialect)[:-1])
+        coordinates = {name: current.get(name) for name in namespaces}
+        if dialect == "sqlite":
+            # The selected file stem and SQLite's SQL namespace (main) differ.
+            coordinates.pop("database", None)
+        elif dialect == "oracle":
+            # The bound service is a connection target even for schema-only adapters.
+            profile = self._extract_db_config(datasource) or {}
+            coordinates["database"] = profile.get("service_name") or current.get("database")
+        elif dialect == "hana":
+            coordinates["database"] = current.get("database")  # Connection tenant.
 
-                    if names is None:
-                        names = SqlReadContext(connector, datasource)
-                    if names.canonical_name(str(actual.get(namespace) or "")) == names.canonical_name(expected):
-                        continue
-                    raise DatusException(
-                        ErrorCode.POLICY_DENIED,
-                        message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+        names = None
+        for namespace, expected in coordinates.items():
+            value = actual.get(namespace)
+            if not expected or value == expected:
+                continue
+            if dialect in {"duckdb", "hive", "trino", "mysql", "tidb", "spark"} and isinstance(value, str):
+                from datus.tools.sql_read_context import SqlReadContext
+
+                if names is None:
+                    names = SqlReadContext(
+                        connector, datasource, capture_metadata=dialect in {"mysql", "tidb", "spark"}
                     )
+                if names.canonical_name(value) == names.canonical_name(expected):
+                    continue
+            raise DatusException(
+                ErrorCode.POLICY_DENIED,
+                message=f"Dosi {namespace} does not match the policy metadata connection; switch the live connection and rebind",
+            )
         return bound
 
     def _runtime_unavailable_message(self) -> str:
@@ -1781,6 +1813,14 @@ class SemanticTools:
             return self._metric_list_result(runtime_metrics, total=None, offset=offset, limit=limit)
 
         except Exception as e:
+            if isinstance(e, NoSemanticModelFilesError) and _run_async(
+                to_thread(
+                    confirm_no_model_files,
+                    runtime.config.semantic_models_path,
+                    runtime.config.ontology_dir or str(self.agent_config.path_manager.ontology_dir),
+                )
+            ):
+                return self._metric_list_result([], total=0, offset=offset, limit=limit)
             logger.error(f"Error listing metrics: {e}")
             return FuncToolResult(
                 success=0,
@@ -2141,27 +2181,19 @@ class SemanticTools:
 
         Args:
             metrics: List of metric names to query
-            dimensions: Optional list of dimensions to group by, as `dataset.field`,
-                        from the datasets get_metric lists under `dimension_datasets`
-                        (get_dataset shows their fields). To group by the metric's time axis, use
-                        `metric_time`, with `time_granularity` for its grain.
-            time_start: Optional inclusive start of a half-open time range (ISO date YYYY-MM-DD)
-            time_end: Optional exclusive end of a half-open time range (ISO date YYYY-MM-DD)
-            time_granularity: Optional time granularity for aggregation ('day', 'week', 'month', 'quarter', 'year')
-            where: Optional SQL boolean expression (without the WHERE keyword). Each
-                   top-level AND condition runs where its columns exist: a condition on a
-                   selected metric (`revenue > 1000`) filters the result rows after
-                   aggregation, like HAVING; in a query with a window metric, a condition
-                   on group-by fields only also filters the result, so the kept rows keep
-                   the ranks and partition counts of the whole population; every other
-                   condition filters rows before aggregation.
-            context_filter: Optional SQL boolean expression every part of the query
-                   applies to its input rows before aggregation, where it can read
-                   the columns — the
-                   metrics, the rows a fixed value is computed over, the population
-                   a window ranks. `where="market = 'North'"` shows North's rank
-                   among all markets; `context_filter="market = 'North'"` ranks
-                   North's rows against each other.
+            dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
+                from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
+            time_start: Inclusive start of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_end: Exclusive end of the half-open date range filter (YYYY-MM-DD). Adds no time grouping.
+            time_granularity: Grain for each selected temporal dimension. A grain requires a temporal dimension in
+                dimensions. When requires_time_axis is true, group by the effective metric time axis at a supported
+                grain.
+            where: SQL boolean expression without WHERE. Each top-level AND condition is placed separately. Ordinary
+                source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
+                results after aggregation. In window queries, conditions on grouping fields alone filter results
+                after the window calculation, preserving ranks and partition counts.
+            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
+                query that can read its columns, including fixed values and window populations.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
@@ -2618,7 +2650,7 @@ class SemanticTools:
                 effective_issues = [issue for issue in issues_data if not _is_no_metrics_present_issue(issue)]
 
             effective_valid = validation_result.valid or (
-                scope == "semantic_model" and not _validation_has_errors(effective_issues)
+                _validation_has_errors(ignored_issues) and not _validation_has_errors(effective_issues)
             )
 
             if issues_data:
@@ -2669,7 +2701,7 @@ class SemanticTools:
             tool_result = FuncToolResult(
                 success=1 if effective_valid else 0,
                 result=result_payload,
-                error=None if effective_valid else _format_validation_error(compact_issues),
+                error=None if effective_valid else _format_validation_error(effective_issues),
             )
             if self.generation_evidence:
                 self.generation_evidence.record_validation_result(tool_result)

@@ -54,18 +54,29 @@ def test_nightly_notification_requires_verified_policy_release(exit_code, policy
 
 @pytest.mark.component
 @pytest.mark.parametrize(
-    "exit_code,policy_result,test_outcome,cleanup_outcome,expected",
+    "exit_code,policy_result,test_outcome,cleanup_outcome,warehouse_only,job_status,expected",
     [
-        ("0", "success", "success", "success", "PASSED"),
-        ("1", "success", "success", "success", "FAILED"),
-        ("", "success", "success", "success", "FAILED"),
-        *[("0", "success", outcome, "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
-        *[("0", "success", "success", outcome, "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
-        *[("0", outcome, "success", "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
+        ("0", "success", "success", "success", False, "success", "PASSED"),
+        ("1", "success", "success", "success", False, "success", "FAILED"),
+        ("", "success", "success", "success", False, "success", "FAILED"),
+        *[
+            ("0", "success", outcome, "success", False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        *[
+            ("0", "success", "success", outcome, False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        *[
+            ("0", outcome, "success", "success", False, "success", "FAILED")
+            for outcome in ("failure", "cancelled", "skipped", "")
+        ],
+        ("", "success", "skipped", "success", True, "success", "PASSED"),
+        ("", "success", "skipped", "success", True, "failure", "FAILED"),
     ],
 )
 def test_workflow_notification_requires_test_and_cleanup_step_success(
-    exit_code, policy_result, test_outcome, cleanup_outcome, expected
+    exit_code, policy_result, test_outcome, cleanup_outcome, warehouse_only, job_status, expected
 ):
     """Execute the deployed caller's status decision without sending a webhook."""
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/run-nightly.yml").read_text())
@@ -74,9 +85,13 @@ def test_workflow_notification_requires_test_and_cleanup_step_success(
     notification = next(step for step in steps if step["name"] == "Send Feishu notification")
     deployed_script = notification["with"]["script"]
     start = deployed_script.index("const policyResult =")
-    end = deployed_script.index("const today =", start)
+    end = deployed_script.index("const { payload,", start)
     status_script = textwrap.dedent(deployed_script[start:end])
     values = {
+        "job.status": job_status,
+        "steps.weekly.outputs.databricks": str(warehouse_only).lower(),
+        "steps.weekly.outputs.warehouse_only": str(warehouse_only).lower(),
+        "steps.databricks_tests.outcome": "success" if warehouse_only else "skipped",
         "steps.policy_release.outcome": policy_result,
         "steps.nightly_tests.outputs.test_exit_code": exit_code,
         "steps.nightly_tests.outcome": test_outcome,
@@ -189,7 +204,8 @@ console.log(message);
     assert "### Failure Classification" not in message
 
 
-def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path, partial):
     (tmp_path / "nightly-process-diagnostics.json").write_text(
         json.dumps(
             {
@@ -201,6 +217,7 @@ def test_nightly_feishu_report_includes_trace_diagnostics(tmp_path):
                     "failed_span_count": 1,
                     "avg_duration_seconds": 12.5,
                     "token_usage": {"total": 100},
+                    "token_usage_partial": partial,
                 }
             }
         ),
@@ -223,7 +240,127 @@ console.log(message);
     message = result.stdout
 
     assert (
-        "**Trace Diagnostics:** 3 expected/traced cases, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100, failed spans: 1."
+        "**Trace Diagnostics:** 3 expected/traced cases, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100"
+        + (" (partial)" if partial else "")
+        + ", failed spans: 1."
         in message
     )
     assert "**Trace Findings:** failed_span: 1, slow_span: 2." in message
+
+
+def _render_case_report(workspace, **overrides):
+    options = {
+        "workspace": str(workspace),
+        "warehouseOnly": False,
+        "warehouseSelected": False,
+        "warehouseResult": "skipped",
+        "nightlyOutcome": "success",
+        "status": "PASSED",
+        "runUrl": "https://example.test/actions/runs/1",
+        "artifactUrl": "https://example.test/artifacts/2",
+        "policyResult": "success",
+        "cleanupOutcome": "success",
+        **overrides,
+    }
+    module = str(REPO_ROOT / "ci/nightly-case-report.js")
+    script = (
+        f"const r = require({json.dumps(module)}); const opts = {json.dumps(options)}; "
+        "r.prepareReport(opts); console.log(JSON.stringify(r.publishReport(opts)));"
+    )
+    result = subprocess.run([_find_node_executable(), "-e", script], check=True, capture_output=True, text=True)
+    report = json.loads(result.stdout)
+    return report["payload"]["card"], report["githubSummary"], (workspace / "nightly-case-report.md").read_text()
+
+
+def test_case_report_joins_trace_usage_and_prioritizes_failures(tmp_path):
+    extra = [f"case-{i}-" + "用" * 100 for i in range(3000)]
+    suite = {
+        "name": "Agent tests",
+        "status": "failed",
+        "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:10Z",
+        "execution": {
+            "collected": [*extra, "zero", "no result", "bad"],
+            "outcomes": {**dict.fromkeys(extra, "passed"), "zero": "passed", "bad": "failed"},
+            "case_details": {"bad": {"duration_seconds": 2.5, "failure_reason": "call: expected A | B"}},
+        },
+    }
+    (tmp_path / "nightly-manifest.json").write_text(json.dumps({"suites": [suite]}))
+    refs = [
+        {"nodeid": "zero", "trace_id": "t0", "token_usage": {"total": 0}},
+        {"nodeid": "bad", "trace_id": "t1", "token_usage": {"input": 15, "output": 5}},
+        {"nodeid": "bad", "trace_id": "t1", "token_usage": {"input": 15, "output": 5}},
+        {"nodeid": "bad", "trace_id": "t2", "token_usage": {"total_tokens": 10, "total": 10}},
+        {"nodeid": "bad", "trace_id": "t3", "token_usage": {}},
+        {"nodeid": "bad", "trace_id": "t1", "recorded_tokens": None},
+        {"nodeid": "late missing", "trace_id": "t1", "recorded_tokens": None},
+    ]
+    (tmp_path / "nightly-trace-summary.jsonl").write_text(
+        "\n".join(json.dumps({**row, "suite": "Agent tests"}) for row in refs) + '\n{"partial":'
+    )
+    card, summary, full = _render_case_report(tmp_path, status="FAILED")
+    assert card["header"]["template"] == "red"
+    assert card["header"]["title"]["content"] == "Datus-agent Nightly: FAILED"
+    assert card["elements"][-1]["actions"][0]["url"].endswith("/actions/runs/1")
+    assert "30 (partial, 2/3004 cases measured)" in card["elements"][0]["text"]["content"]
+    assert "Duration: 10s" in card["elements"][0]["text"]["content"]
+    assert "bad | FAILED | 2.5s | 30 (partial) | call: expected A &#124; B" in summary
+    assert "no result | NO RESULT | Unavailable | Unavailable | No pytest outcome recorded" in summary
+    assert "zero | SUCCESS | Unavailable | 0 |" in full
+    assert extra[-1] in full and extra[-1] not in summary
+    assert len(summary.encode()) < 1024 * 1024 and "of 3004 cases" in summary
+    assert "https://example.test/artifacts/2" in summary
+
+
+@pytest.mark.parametrize("warehouse_only,cadence", [(True, "Weekly"), (False, "Nightly")])
+def test_databricks_is_included_only_for_selected_runs(tmp_path, warehouse_only, cadence):
+    folder = tmp_path / "test-results/databricks"
+    folder.mkdir(parents=True)
+    (folder / "agent.json").write_text(
+        json.dumps(
+            {
+                "collected": ["sql"],
+                "outcomes": {"sql": "passed"},
+                "duration_seconds": 3.75,
+                "case_details": {"sql": {"duration_seconds": 0.25}},
+            }
+        )
+    )
+    (tmp_path / "nightly-manifest.json").write_text(json.dumps({"suites": [{"name": "Daily", "status": "passed"}]}))
+    card, summary, full = _render_case_report(
+        tmp_path, warehouseOnly=warehouse_only, warehouseSelected=True, warehouseResult="success"
+    )
+    assert card["header"] == {
+        "template": "green",
+        "title": {"tag": "plain_text", "content": f"Datus-agent {cadence}: SUCCESS"},
+    }
+    assert "Databricks SQL Warehouse | SUCCESS | 3.75s | Unavailable | 1" in summary
+    assert "sql | SUCCESS | 0.25s | Unavailable" in full
+    assert ("Daily" in summary) is not warehouse_only
+    _, ordinary, _ = _render_case_report(tmp_path)
+    assert "Databricks SQL Warehouse" not in ordinary
+
+
+def test_interrupted_nightly_uses_partial_gate_checkpoint(tmp_path):
+    folder = tmp_path / "nightly-manifest.json.execution"
+    folder.mkdir()
+    (folder / "S.json").write_text(
+        json.dumps({"collected": ["a", "b"], "outcomes": {"a": "passed"}, "completed": False})
+    )
+    (tmp_path / "nightly-manifest.json").write_text(json.dumps({"suites": [{"name": "S"}]}))
+    _, summary, _ = _render_case_report(tmp_path, status="FAILED")
+    assert "| S | INTERRUPTED | Unavailable | Unavailable | 2 |" in summary
+    assert "| S | b | NO RESULT |" in summary
+    assert "| S | a | SUCCESS |" in summary
+
+
+def test_large_card_keeps_failed_groups_and_detail_link(tmp_path):
+    suites = [{"name": f"Suite {i} " + "測" * 60, "status": "passed"} for i in range(200)]
+    suites.append({"name": "Required check", "status": "failed"})
+    (tmp_path / "nightly-manifest.json").write_text(json.dumps({"suites": suites}))
+    card, _, full = _render_case_report(tmp_path, status="FAILED")
+    assert len(json.dumps(card, ensure_ascii=False).encode()) < 20_000
+    body = card["elements"][0]["text"]["content"]
+    assert "Required check" in body and "additional groups" in body
+    assert card["elements"][-1]["actions"][0]["url"].endswith("/actions/runs/1")
+    assert "Suite 199" in full

@@ -296,7 +296,11 @@ class TestCreateSemanticModelForTable:
                 self.input = None
 
             async def execute_stream(self, ahm):
-                yield SimpleNamespace(status=ActionStatus.SUCCESS, messages="ok")
+                yield SimpleNamespace(
+                    status=ActionStatus.SUCCESS,
+                    action_type="semantic_modeling_response",
+                    output={"success": True, "status": "generated"},
+                )
 
         with (
             patch(
@@ -417,7 +421,9 @@ class TestCreateSemanticModelForTable:
                     messages="Tool call: validate_semantic('{}...')",
                 )
                 yield SimpleNamespace(
-                    status=ActionStatus.SUCCESS, action_type="semantic_modeling_response", messages="ok"
+                    status=ActionStatus.SUCCESS,
+                    action_type="semantic_modeling_response",
+                    output={"success": True, "status": "generated"},
                 )
 
         with (
@@ -491,8 +497,13 @@ class TestCreateSemanticModelForTable:
                 self.input = None
 
             async def execute_stream(self, ahm):
-                for _ in range(3):
+                for _ in range(2):
                     yield SimpleNamespace(status=ActionStatus.SUCCESS, messages="step")
+                yield SimpleNamespace(
+                    status=ActionStatus.SUCCESS,
+                    action_type="semantic_modeling_response",
+                    output={"success": True, "status": "generated"},
+                )
 
         emit_count = []
         with (
@@ -531,7 +542,11 @@ class TestCreateSemanticModelForTable:
                 self.input = None
 
             async def execute_stream(self, ahm):
-                yield SimpleNamespace(status=ActionStatus.SUCCESS, messages="ok")
+                yield SimpleNamespace(
+                    status=ActionStatus.SUCCESS,
+                    action_type="semantic_modeling_response",
+                    output={"success": True, "status": "generated"},
+                )
 
         with (
             patch(
@@ -581,7 +596,11 @@ class TestCreateSemanticModelForTable:
                 self.input = None
 
             async def execute_stream(self, ahm):
-                yield SimpleNamespace(status=ActionStatus.SUCCESS, messages="ok")
+                yield SimpleNamespace(
+                    status=ActionStatus.SUCCESS,
+                    action_type="semantic_modeling_response",
+                    output={"success": True, "status": "generated"},
+                )
 
         with (
             patch(

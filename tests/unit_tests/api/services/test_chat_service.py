@@ -15,11 +15,35 @@ from datus.api.services.chat_service import (
     _DEFAULT_MAX_SESSION_PAGE_SIZE,
     _DEFAULT_SESSION_PAGE_SIZE,
     ChatService,
+    _actions_to_payloads,
 )
 from datus.api.services.chat_task_manager import ChatTask, ChatTaskManager
 from datus.models.session_manager import SessionManager
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.exceptions import ErrorCode
+
+
+def test_history_renders_deferred_completion_after_identical_compaction_summary():
+    text = "The sales model already covers these metrics."
+    actions = [
+        ActionHistory(
+            action_id=kind,
+            action_type=kind,
+            role=ActionRole.ASSISTANT,
+            status=ActionStatus.SUCCESS,
+            input={"_node_class": "semantic_modeling", "_defer_model_output": True},
+            output=output,
+        )
+        for kind, output in [
+            ("compact_summary", {"summary": text}),
+            ("semantic_modeling_response", {"response": text, "success": True}),
+        ]
+    ]
+    messages, _ = _actions_to_payloads(actions, 0)
+    assert [part.payload for message in messages for part in message.content] == [
+        {"content": text, "kind": "compact_summary", "summary_token": 0},
+        {"content": text},
+    ]
 
 
 @pytest.mark.asyncio
@@ -501,11 +525,21 @@ class TestChatServiceGetHistory:
         fake_sm.get_session_messages.return_value = raw_messages
         return patch("datus.api.services.chat_service.SessionManager", return_value=fake_sm)
 
-    def test_get_history_renders_assistant_actions(self, chat_svc):
+    @pytest.mark.parametrize("dialect", ["databricks", "sqlite"])
+    def test_get_history_renders_assistant_actions(self, chat_svc, monkeypatch, dialect):
         """Assistant actions convert to SSE payloads instead of erroring out."""
         raw = [{"role": "assistant", "actions": [self._assistant_response("a1", "hello")]}]
-        with self._patch_messages(raw):
+        source = chat_svc.agent_config.current_datasource
+        monkeypatch.setattr(chat_svc.agent_config.datasource_configs[source], "type", dialect)
+        coordinates = {"datasource": source, "catalog": "samples"}
+        with self._patch_messages(raw) as session_manager:
+            session_manager.return_value.load_session_meta.side_effect = lambda sid, key: (
+                json.dumps(coordinates) if key == "execution_context" else None
+            )
             result = chat_svc.get_history("sid")
+
+        expected = {**coordinates, "schema": ""} if dialect == "databricks" else coordinates
+        assert result.data.execution_context == expected
 
         assert result.success is True
         assert len(result.data.messages) == 1
@@ -731,6 +765,49 @@ class TestChatServiceGetHistorySubagent:
             ("call-tool-result", "task", 0, None),
             ("thinking", "The subagent finished.", 0, None),
         ]
+
+    def test_failed_subagent_replays_a_contextual_error_after_its_steps(self, chat_svc):
+        description = "Build the market asset model"
+        error = f"{description} failed. Could not prepare semantic model 'market_asset'."
+        self._write(
+            self._main_manager(chat_svc),
+            self.MAIN,
+            [
+                {"role": "user", "content": "Build the asset model"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_task1",
+                    "name": "task",
+                    "arguments": json.dumps(
+                        {"type": "semantic_modeling", "prompt": "Build it", "description": description}
+                    ),
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_task1",
+                    "output": json.dumps(
+                        {
+                            "success": 0,
+                            "error": error,
+                            "result": {"session_id": self.SUB, "task_description": description},
+                        }
+                    ),
+                },
+                self._assistant("The model could not be generated."),
+            ],
+        )
+        self._write(self._sub_manager(chat_svc), self.SUB, self._sub_run("Build it", "call_read1", "Validated."))
+
+        result = chat_svc.get_history(self.MAIN, user_id=self.USER)
+
+        assert result.success is True
+        parts = [part for message in result.data.messages for part in message.content]
+        notices = [part for part in parts if part.type == "error"]
+        assert [part.payload["content"] for part in notices] == [error]
+        preceding = parts[parts.index(notices[0]) - 1]
+        assert preceding.type == "call-tool-result"
+        assert preceding.payload["callToolId"] == "call_task1"
+        assert preceding.payload["error"] == error
 
     def test_nested_history_uses_saved_result_contents_from_the_parent_scope(self, chat_svc):
         main = self._main_manager(chat_svc)

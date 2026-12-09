@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from agents import FunctionTool
@@ -24,6 +24,7 @@ from datus.agent.agent_registry import resolve_configurable_agent
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
 from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers
+from datus.agent.node.semantic_modeling_agentic_node import is_generated_modeling_response
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
 from datus.agent.semantic_authoring_session import (
@@ -137,6 +138,12 @@ class AgentRuntimeHost:
 
 class ConfigurableAgenticNode(AgenticNode):
     """One standard AgenticNode loop, with optional per-instance business state."""
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
 
     result_class = ConfigurableNodeResult
 
@@ -253,6 +260,10 @@ class ConfigurableAgenticNode(AgenticNode):
         # Every model-visible capability is assembled once in prepare_turn.
         return None
 
+    def _prepare_turn_tools(self, ctx: StreamRunContext | None = None) -> None:
+        # The staged runtime owns tool assembly and semantic draft transitions.
+        return None
+
     def _system_prompt_template_name(self) -> str:
         return "configurable_system"
 
@@ -288,14 +299,10 @@ class ConfigurableAgenticNode(AgenticNode):
         return []
 
     def _make_filesystem_tool(self, **kwargs: Any) -> ScopedAgentFilesystem:
-        allowlist = self._resolve_filesystem_allowlist()
-        return ScopedAgentFilesystem(
+        return super()._make_filesystem_tool(
+            tool_cls=ScopedAgentFilesystem,
             execution_scope=self.execution_scope,
-            root_path=self._resolve_workspace_root(),
-            current_node=self.get_node_name(),
             strict=True,
-            path_allowlist=allowlist,
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(allowlist),
             **kwargs,
         )
 
@@ -326,6 +333,7 @@ class ConfigurableAgenticNode(AgenticNode):
         if self._uses_semantic_authoring:
             from datus.agent.node.semantic_authoring import authoring_prompt_snapshot_meta
 
+            meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
             meta.update(authoring_prompt_snapshot_meta(self.agent_config, "semantic_modeling"))
         meta["agent_definition_sha256"] = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
         return meta
@@ -351,7 +359,7 @@ class ConfigurableAgenticNode(AgenticNode):
             and collect_plugin_agents(self.agent_config, plugin.spec.name).get(plugin.spec.name) != plugin
         ):
             raise ValueError(f"Plugin agent {plugin.spec.name!r} is no longer enabled with this definition")
-        self._sync_plan_mode_state(ctx.user_input)
+        self._sync_plan_mode_state(ctx.user_input, tools_prepared=False)
         self.execution_scope.host_read_roots = ()
         if self.skill_manager is not None:
             self.skill_manager.loaded_skill_roots.clear()
@@ -381,6 +389,7 @@ class ConfigurableAgenticNode(AgenticNode):
                     raise TypeError("create_runtime must return a runtime object")
             self._runtime_initialized = True
         self._turn_context = {
+            "execution_mode": self.execution_mode,
             "agent_name": self.get_node_name(),
             "session_id": self.session_id,
             "input": ctx.user_input.model_dump(mode="json"),
@@ -442,7 +451,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.tools.append(tool)
         plugin = self.definition.plugin
         self.tools.extend(bind_plugin_tools(plugin.tool_definitions if plugin else [], self._prepared.tool_bindings))
-        if self.is_in_plan_mode():
+        if ctx.user_input.plan_mode:
             self._register_plan_mode_tools()
         names = [tool.name for tool in self.tools]
         if len(names) != len(set(names)):
@@ -472,6 +481,8 @@ class ConfigurableAgenticNode(AgenticNode):
 
             apply_proxy_tools(self, self.proxy_tool_patterns, channel=getattr(self, "_proxy_tool_channel", None))
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
+        self._sync_plan_mode_state(ctx.user_input)
 
     def _apply_semantic_plan_review(self) -> None:
         from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
@@ -524,6 +535,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.permission_hooks.sql_file_allowed = self.execution_scope.allows_file
 
     async def _authorize_host_tool(self, identity: str, arguments: dict[str, Any]) -> tuple[FunctionTool, ToolContext]:
+        self._filter_permission_denied_tools()
         self._ensure_tool_transformers()
         tool = next((item for item in self.tools if tool_definition(item).tool_id == identity), None)
         if tool is None or identity not in {tool_definition(item).tool_id for item in self._native_tools}:
@@ -578,7 +590,8 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _make_semantic_filesystem(self, **kwargs: Any) -> Any:
         session = self._semantic_authoring_session
-        return ScopedSemanticFilesystem(
+        return super()._make_filesystem_tool(
+            tool_cls=ScopedSemanticFilesystem,
             reference_scope=(
                 self.execution_scope
                 if self._semantic_draft is not None and not self._semantic_draft.published
@@ -590,13 +603,10 @@ class ConfigurableAgenticNode(AgenticNode):
                 else self.execution_scope
             ),
             root_path=str(self._authoring_root()),
-            current_node=self.get_node_name(),
             strict=True,
-            session_data_dir=self._resolve_session_data_dir(),
             osi_target_state=session.osi_target_state,
             generation_evidence=session.generation_evidence,
-            path_allowlist=self._resolve_filesystem_allowlist(),
-            path_allowlist_provider=lambda: self._with_loaded_skill_roots(self._resolve_filesystem_allowlist()),
+            path_allowlist_provider=self._resolve_filesystem_allowlist,
             **kwargs,
         )
 
@@ -646,12 +656,13 @@ class ConfigurableAgenticNode(AgenticNode):
         from datus.prompts.prompt_manager import get_prompt_manager
         from datus.utils.node_utils import build_datasource_prompt_context
 
-        self._ensure_interaction_channel()
+        self._ensure_tool_transformers()
         context = build_datasource_prompt_context(self.agent_config)
         context.update(
             native_tools=", ".join(tool.name for tool in self.tools),
             mcp_tools=", ".join(f"{item.connection_ref}.{name}" for item in self.spec.mcp for name in item.tools)
             or "None",
+            allow_conversational_response=self.execution_mode != "workflow",
             authoring_scope="full",
             semantic_model_dir=f"subject/semantic_models/{self.agent_config.current_datasource}",
             knowledge_base_dir="subject",
@@ -709,6 +720,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self._tool_transformers_applied = False
         self._filter_permission_denied_tools()
         self._apply_semantic_plan_review()
+        self._ensure_tool_transformers()
         return receipt
 
     def _tool_ids_allowed_by_profile(self, selected: list[str]) -> set[str]:
@@ -752,7 +764,12 @@ class ConfigurableAgenticNode(AgenticNode):
         session = self._get_semantic_authoring_session()
         if operation == "state":
             await self._authorize_host_tool(candidates[0], {})
-            return {"selected": session.osi_target_state.selected is not None, "changed": session._target_was_mutated()}
+            return {
+                "selected": session.osi_target_state.selected is not None,
+                "changed": session._target_was_mutated(),
+                "net_changed": self._has_net_semantic_changes(),
+                "pending_kb_reconcile": session.has_pending_kb_reconcile(),
+            }
         path = session.osi_target_state.selected_path
         if not path:
             raise RuntimeError(missing_semantic_target_guidance(self._tool_ids_allowed_by_profile(selected)))
@@ -832,6 +849,16 @@ class ConfigurableAgenticNode(AgenticNode):
             "output_instructions": self.spec.output.instructions,
         }
 
+    def _has_net_semantic_changes(self) -> bool:
+        session = self._semantic_authoring_session
+        if session is None:
+            return False
+        if self._semantic_draft is not None:
+            return not self._semantic_draft.published and self._semantic_draft.has_net_changes(
+                session.osi_target_state.selected_path
+            )
+        return session.has_net_changes()
+
     def _build_success_result(self, ctx: StreamRunContext) -> ConfigurableNodeResult:
         content = ctx.response_content
         response = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
@@ -853,8 +880,30 @@ class ConfigurableAgenticNode(AgenticNode):
                 # Keep the same object the base stream serializes after this hook.
                 result.__dict__.update(merged.__dict__)
                 result.__pydantic_extra__ = merged.__pydantic_extra__
+        if not result.success:
+            return
+        if self._semantic_draft is not None and self._semantic_draft.published:
+            if not self._semantic_draft_completed:
+                raise RuntimeError("Complete the published semantic bundle before returning success")
+            return
+
         session = self._semantic_authoring_session
-        if result.success and session is not None and session._target_was_mutated() and self._runtime is None:
+        if session is None:
+            return
+        state = session.osi_target_state
+        kb_delivery = session.has_pending_kb_reconcile() and (
+            getattr(result, "status", None) == "generated"
+            or (self._runtime is None and is_generated_modeling_response(result.response, self.execution_mode))
+        )
+        if not self._has_net_semantic_changes() and not kb_delivery:
+            if state.artifact_snapshot_path:
+                # The edits already restored the baseline. Release the snapshot
+                # and mutation markers without rewriting the file on close.
+                original = state.artifact_snapshot_content if state.artifact_snapshot_existed else None
+                state.record_artifact_rollback(original)
+            return
+
+        if self._runtime is None:
             await self._call_semantic_authoring("reconcile_artifact")
             completed = await self._call_semantic_authoring("complete")
             result.__pydantic_extra__ = {
@@ -862,20 +911,8 @@ class ConfigurableAgenticNode(AgenticNode):
                 "semantic_models": [completed["semantic_model_file"]],
                 "business_validation": completed["business_validation"],
             }
-        if (
-            result.success
-            and session is not None
-            and session._target_was_mutated()
-            and session.osi_target_state.artifact_snapshot_path
-        ):
+        elif state.artifact_snapshot_path or not session._reconciled_sha256:
             raise RuntimeError("Complete semantic authoring through the host before returning success")
-        if (
-            result.success
-            and self._semantic_draft is not None
-            and self._semantic_draft.published
-            and not self._semantic_draft_completed
-        ):
-            raise RuntimeError("Complete the published semantic bundle before returning success")
         if False:  # pragma: no cover - async generator protocol
             yield
 

@@ -13,10 +13,11 @@ API 服务与 `datus` CLI、`datus-mcp` MCP 服务共享同一套配置、知识
 
 ## 鉴权模型
 
-开源版本采用基于请求头的身份识别方案,无 token 概念。调用方通过 `X-Datus-User-Id` 请求头标识自己,值需匹配
-`^[A-Za-z0-9_-]+$`。未提供时请求落入默认未隔离的会话;提供时,该 user id 用于隔离各用户的会话与工具状态。
+启动服务前设置 `DATUS_API_TOKEN`，调用业务接口时通过 `X-Datus-API-Token` 请求头发送令牌。
+可选请求头 `X-Datus-User-Id` 用于区分已授权调用方的会话，取值需匹配 `^[A-Za-z0-9_-]+$`。
 
 ```
+X-Datus-API-Token: <token>
 X-Datus-User-Id: alice
 ```
 

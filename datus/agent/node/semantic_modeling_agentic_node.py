@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from functools import partial
 from typing import Any, Final, Iterable, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -17,7 +20,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.registry.contracts import tool_contract
+from datus.tools.registry.contracts import tool_contract, tool_definition
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
@@ -32,7 +35,7 @@ _SUPPORTED_SEMANTIC_MODELING_BLOCKERS: Final = (
 )
 _BLOCKER_DIAGNOSTIC_KEY: Final = "semantic_modeling_blocker_diagnostic"
 _SEMANTIC_MODELING_RESULT_RETRY_PROMPT: Final[str] = (
-    "Your semantic model changes have been preserved. Return one JSON object with status, blocker_code, "
+    "Review the current turn and its tool results. Return one JSON object with status, blocker_code, "
     "skip_reason, and output.\n"
     "Use status generated only when the requested authoring work is complete and validated. "
     "Use status skipped only with skip_reason no_semantic_change. Use status blocked only for unresolved "
@@ -45,9 +48,35 @@ _SEMANTIC_MODELING_RESULT_RETRY_PROMPT: Final[str] = (
 )
 
 
-def _outcome_validation_error(status: str | None, blocker_code: str | None, skip_reason: str | None) -> str | None:
-    if status not in _SUPPORTED_SEMANTIC_MODELING_STATUSES:
+def _parse_semantic_modeling_response(content: Any, execution_mode: str) -> dict:
+    """Recognize only a complete, standalone modeling result."""
+    payload = content
+    if isinstance(content, str):
+        if execution_mode == "workflow":
+            # Batch callers historically accepted a fenced standalone object.
+            fenced = re.fullmatch(r"```(?:json)?\s*\n(.*)\n```", content.strip(), re.DOTALL)
+            if fenced:
+                content = fenced.group(1)
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            payload = None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _outcome_validation_error(payload: dict) -> str | None:
+    status = payload.get("status")
+    blocker_code = payload.get("blocker_code")
+    skip_reason = payload.get("skip_reason")
+    if not isinstance(status, str) or status not in _SUPPORTED_SEMANTIC_MODELING_STATUSES:
         return "semantic_modeling must return a supported status."
+    output = payload.get("output")
+    if (
+        payload.keys() - {"status", "blocker_code", "skip_reason", "output"}
+        or not isinstance(output, str)
+        or not output.strip()
+    ):
+        return "semantic_modeling requires a result envelope with a non-empty text output and supported fields."
     if status == "blocked" and blocker_code not in _SUPPORTED_SEMANTIC_MODELING_BLOCKERS:
         return "status='blocked' requires a supported semantic-model blocker_code."
     if blocker_code is not None and status != "blocked":
@@ -59,6 +88,11 @@ def _outcome_validation_error(status: str | None, blocker_code: str | None, skip
     return None
 
 
+def is_generated_modeling_response(content: str, execution_mode: str) -> bool:
+    payload = _parse_semantic_modeling_response(content, execution_mode)
+    return payload.get("status") == "generated" and _outcome_validation_error(payload) is None
+
+
 class SemanticModelingResultRetryPolicy:
     """Retry once when the semantic-modeling outcome is invalid."""
 
@@ -68,16 +102,26 @@ class SemanticModelingResultRetryPolicy:
         self.node = node
 
     def reset(self, ctx: StreamRunContext) -> None:
-        return None
+        ctx.response_content = ""
+        ctx.last_successful_output = None
 
     def should_retry(self, ctx: StreamRunContext) -> bool:
-        response_content = self.node._response_content(ctx)
-        status, blocker_code, skip_reason, output = self.node._parse_semantic_modeling_response(response_content)
+        response_content = ctx.response_content
+        payload = _parse_semantic_modeling_response(response_content, self.node.execution_mode)
+        status = payload.get("status")
+        blocker_code = payload.get("blocker_code")
+        if self.node.execution_mode != "workflow":
+            if isinstance(response_content, str) and not response_content.strip():
+                return True
+            if not self.node.authoring_session.has_net_changes() or status in ("blocked", "skipped"):
+                return False
         if status == "blocked" and blocker_code not in _SUPPORTED_SEMANTIC_MODELING_BLOCKERS:
-            diagnostic = ": ".join(part for part in (blocker_code, output.strip()) if part)
+            diagnostic = ": ".join(
+                part.strip() for part in (blocker_code, payload.get("output")) if isinstance(part, str) and part.strip()
+            )
             if diagnostic:
                 ctx.extras.setdefault(_BLOCKER_DIAGNOSTIC_KEY, diagnostic)
-        return _outcome_validation_error(status, blocker_code, skip_reason) is not None
+        return _outcome_validation_error(payload) is not None
 
     def next_prompt(self, ctx: StreamRunContext) -> str:
         if diagnostic := ctx.extras.get(_BLOCKER_DIAGNOSTIC_KEY):
@@ -94,6 +138,7 @@ class SemanticModelingResultRetryPolicy:
 class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
     """Author Dosi datasets, metrics, or both against one selected model."""
 
+    defer_model_output = True
     NODE_NAME = "semantic_modeling"
     INCLUDE_OSI_CORE_SPEC = True
     result_class = SemanticModelingNodeResult
@@ -131,10 +176,13 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             authoring_scope=self.authoring_scope,
             target_state=self.osi_target_state,
             generation_evidence=self.generation_evidence,
+            missing_target_guidance=self._target_selection_guidance,
             chat_identity=lambda: (self.scope, self.session_subdir or self.session_id),
         )
         self.authoring_session.setup(
-            filesystem_factory=self._make_filesystem_tool,
+            filesystem_factory=partial(
+                self._make_filesystem_tool, plan_files=self.authoring_session.semantic_plan_file_tool
+            ),
             runtime_db_context=self._semantic_runtime_db_context,
             filesystem_root=self._resolve_workspace_root(),
         )
@@ -229,6 +277,16 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             semantic_model_file=semantic_model_file, semantic_model_name=semantic_model_name
         )
 
+    def _target_selection_guidance(self, *, for_mutation: bool = False) -> str:
+        from datus.agent.semantic_authoring_session import missing_semantic_target_guidance
+
+        tools = [tool for tool in self.tools if tool_definition(tool).category == "semantic_tools"]
+        if self.permission_manager is not None:
+            tools = self.permission_manager.filter_available_tools(tools, self.get_node_name(), "semantic_tools")
+        return missing_semantic_target_guidance(
+            {tool_definition(tool).tool_id for tool in tools}, for_mutation=for_mutation
+        )
+
     def _build_enhanced_message(
         self,
         user_input: SemanticNodeInput,
@@ -249,6 +307,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 "This run has full scope. Create or update datasets, fields, relationships, model metadata, and "
                 "metrics as required by the request."
             )
+        parts.append(self._target_selection_guidance(for_mutation=True))
         semantic_model_name = str(getattr(user_input, "semantic_model_name", "") or "").strip()
         semantic_model_file = str(getattr(user_input, "semantic_model_file", "") or "").strip()
         if semantic_model_name or semantic_model_file:
@@ -261,76 +320,64 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             parts.append("\n".join(hints))
         return AgenticNode._build_enhanced_message(self, user_input, parts)
 
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        meta["authoring_scope"] = self.authoring_scope
+        return meta
+
     def _prepare_template_context(self, user_input: SemanticNodeInput) -> dict:
         context = super()._prepare_template_context(user_input)
+        context["allow_conversational_response"] = self.execution_mode != "workflow"
         context["authoring_scope"] = self.authoring_scope
         return context
 
     def _get_retry_policy(self) -> SemanticModelingResultRetryPolicy:
         return SemanticModelingResultRetryPolicy(self)
 
-    @staticmethod
-    def _response_content(ctx: StreamRunContext) -> Any:
-        response_content = ctx.response_content
-        if not response_content and ctx.last_successful_output:
-            raw_output = ctx.last_successful_output.get("raw_output", "")
-            response_content = (
-                raw_output if isinstance(raw_output, dict) or raw_output else str(ctx.last_successful_output)
-            )
-        return response_content
-
-    @staticmethod
-    def _parse_semantic_modeling_response(content: Any) -> tuple[Optional[str], Optional[str], Optional[str], str]:
-        """Parse the unified node's small outcome envelope."""
-        payload = content if isinstance(content, dict) else None
-        if payload is None and isinstance(content, str) and content.strip():
-            from datus.utils.json_utils import strip_json_str
-
-            cleaned = strip_json_str(content)
-            if cleaned:
-                try:
-                    import json_repair
-
-                    parsed = json_repair.loads(cleaned)
-                    payload = parsed if isinstance(parsed, dict) else None
-                except Exception:
-                    payload = None
-        if payload is None:
-            return None, None, None, ""
-        status = payload.get("status")
-        blocker_code = payload.get("blocker_code")
-        skip_reason = payload.get("skip_reason")
-        output = payload.get("output")
-        return (
-            status.strip().lower() if isinstance(status, str) else None,
-            blocker_code.strip().lower() if isinstance(blocker_code, str) else None,
-            skip_reason.strip().lower() if isinstance(skip_reason, str) else None,
-            output if isinstance(output, str) else "",
-        )
-
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
-        response_content = self._response_content(ctx)
+        response_content = ctx.response_content
+        if isinstance(response_content, str) and not response_content.strip():
+            response_content = ""
 
-        status, blocker_code, skip_reason, extracted_output = self._parse_semantic_modeling_response(response_content)
-        if extracted_output:
-            response_content = extracted_output
-        if not isinstance(response_content, str):
-            response_content = str(response_content) if response_content else ""
-
-        if validation_error := _outcome_validation_error(status, blocker_code, skip_reason):
+        payload = _parse_semantic_modeling_response(response_content, self.execution_mode)
+        status = payload.get("status")
+        interactive = self.execution_mode != "workflow"
+        invalid = _outcome_validation_error(payload)
+        tokens_used = self._extract_total_tokens(ctx.get_run_actions()) if interactive else 0
+        changed = self.authoring_session.has_net_changes() if interactive else self._target_was_mutated()
+        delivery_target = self.osi_target_state.selected is not None and (
+            changed or self.authoring_session.has_pending_kb_reconcile()
+        )
+        if (
+            interactive
+            and response_content
+            and ((not changed and invalid) or (status == "generated" and not delivery_target))
+        ):
+            return SemanticModelingNodeResult(
+                success=True,
+                response=response_content if isinstance(response_content, str) else json.dumps(response_content),
+                tokens_used=tokens_used,
+                semantic_models=[],
+            )
+        if interactive and changed and (invalid or status != "generated"):
+            progress = payload.get("output") or response_content or "No final response was received."
+            error = f"Semantic model changes were not published. {progress}"
+            return SemanticModelingNodeResult(success=False, response=error, error=error, tokens_used=tokens_used)
+        if invalid:
             if diagnostic := ctx.extras.get(_BLOCKER_DIAGNOSTIC_KEY):
                 raise DatusException(ErrorCode.COMMON_VALIDATION_FAILED, message=diagnostic)
-            raise RuntimeError(validation_error)
+            raise RuntimeError(invalid)
 
+        response_content = payload["output"]
         self._enforce_authoring_scope()
 
         semantic_model_files: List[str] = []
         if status == "blocked":
-            if self._target_was_mutated():
+            if changed:
                 raise RuntimeError("semantic_modeling cannot return status='blocked' after changing the target.")
         elif status == "skipped":
-            if self._target_was_mutated():
+            if changed:
                 raise RuntimeError("semantic_modeling cannot return status='skipped' after changing the target.")
         else:
             semantic_model_files = [self._finalize_selected_osi_artifact()]
@@ -339,9 +386,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                     f"\n\nThe model was saved, but its plan outcome could not be recorded: {plan_error}."
                 )
 
-        tokens_used = 0
-        if self.execution_mode == "interactive":
-            tokens_used = self._extract_total_tokens(ctx.get_run_actions())
         return SemanticModelingNodeResult(
             success=status != "blocked",
             error=response_content if status == "blocked" else None,
@@ -349,8 +393,8 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             semantic_models=semantic_model_files,
             tokens_used=int(tokens_used),
             status=status,
-            blocker_code=blocker_code if status == "blocked" else None,
-            skip_reason=skip_reason if status == "skipped" else None,
+            blocker_code=payload.get("blocker_code"),
+            skip_reason=payload.get("skip_reason"),
             business_validation=self.generation_evidence.business_verification_summary(
                 self.osi_target_state.selected_path or ""
             ),

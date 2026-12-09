@@ -39,7 +39,10 @@ from datus.plugins.base import PluginCommand, PluginCommandArg, PluginManifest
 
 class TestSQLCompleterInit:
     def test_default_state(self):
-        c = SQLCompleter()
+        import datus.cli as cli
+
+        assert "SQLCompleter" in dir(cli)
+        c = cli.SQLCompleter()
         assert "SELECT" in c.keywords
         assert "COUNT" in c.functions
         assert "INT" in c.types
@@ -111,9 +114,7 @@ class TestSQLCompleterGetCompletions:
     def test_join_context_suggests_tables(self):
         c = SQLCompleter()
         c.update_tables({"users": ["id"], "orders": ["id"]})
-        # "FROM " with empty word_before_cursor means all tables should show
-        # Use "FROM u" to get "users" specifically
-        doc = Document("SELECT * FROM u", cursor_position=15)
+        doc = Document("SELECT * FROM orders JOIN u")
         completions = list(c.get_completions(doc))
         texts = [comp.text for comp in completions]
         assert "users" in texts

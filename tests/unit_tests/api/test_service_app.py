@@ -114,14 +114,14 @@ class TestDatusAPIServiceGenerateTaskId:
         # Format: client_YYYYMMDDHHmmss
         parts = task_id.split("_")
         assert len(parts) >= 2
-        assert len(parts[-1]) == 14  # timestamp length
+        assert len(parts[1]) == 14  # timestamp length
 
     def test_generate_task_id_unique(self):
         """_generate_task_id produces unique IDs for same client."""
         from datetime import datetime
 
         svc = DatusAPIService(argparse.Namespace())
-        timestamps = iter([datetime(2026, 1, 1, 0, 0, 0), datetime(2026, 1, 1, 0, 0, 1)])
+        timestamps = iter([datetime(2026, 1, 1, 0, 0, 0), datetime(2026, 1, 1, 0, 0, 0)])
 
         class _FakeDatetime:
             @classmethod

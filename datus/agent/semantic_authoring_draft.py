@@ -118,6 +118,17 @@ class SemanticAuthoringDraft:
             "datasource": self.scope.config.current_datasource,
         }
 
+    def has_net_changes(self, selected_path: str | Path | None) -> bool:
+        """Only the selected model can be edited through the host's draft tools."""
+        if not selected_path:
+            return False
+        path = Path(selected_path)
+        baseline = self.baseline.get(path.relative_to(self.root).as_posix())
+        try:
+            return path.read_bytes() != baseline
+        except FileNotFoundError:
+            return baseline is not None
+
     def _contents(self, files: dict[str, str]) -> dict[str, bytes]:
         contents = {name: (self.root / name).read_bytes() for name in self.baseline}
         # Newly planned semantic models are not present in the original snapshot.
@@ -358,6 +369,7 @@ class SemanticAuthoringDraft:
             self.path(name)
         with ExitStack() as stack:
             from datus.agent.node.semantic_authoring import require_unique_model_target
+            from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 
             stack.enter_context(ontology_bundle_lock(self.live_root / "subject/ontology", create=True))
             for name in sorted(set(self.baseline) | set(outputs)):
@@ -375,6 +387,9 @@ class SemanticAuthoringDraft:
                     creating=not model_path.is_file(),
                     model_directory=model_directory,
                 )
+                conflicts = DosiRuntime.datasource_identity_issues(model_directory, model_path, candidate=document)
+                if conflicts:
+                    raise ValueError(conflicts[0].message)
             current = {path.relative_to(self.live_root).as_posix(): path.read_bytes() for path in self._live_files()}
             if current != self.baseline:
                 raise ValueError("Artifact files changed since draft creation; start a new turn")

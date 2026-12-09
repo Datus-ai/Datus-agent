@@ -126,6 +126,38 @@ def report_tools(unbound_tools: ReportArtifactTools) -> ReportArtifactTools:
     return unbound_tools
 
 
+def test_sql_save_prepares_metadata_for_repeated_large_report_previews(report_tools, project_root, monkeypatch):
+    import hashlib
+
+    from datus.utils import artifact_preview
+
+    paths = []
+    for index in range(129):
+        result = report_tools.save_query(
+            name=f"q{index}",
+            sql=f"SELECT {index} AS value",
+            goal="Read a saved value",
+            hypothesis="The saved result matches the SQL value.",
+        )
+        assert result.success == 1, result.error
+        path = project_root / result.result["json_path"]
+        paths.append(path)
+        cached = json.loads((path.parent.parent / ".datus" / "preview" / path.name).read_text())
+        metadata = json.loads(cached["metadata"])
+        assert metadata["result_revision"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert metadata["row_count"] == 1
+        assert "rows" not in metadata
+
+    def fallback(*_args):
+        pytest.fail("Newly saved SQL queries must not parse full results during preview")
+
+    monkeypatch.setattr(artifact_preview, "_cached_metadata", fallback)
+    for _ in range(2):
+        for path in paths:
+            metadata = json.loads(artifact_preview.read_preview_file(path, f"queries/{path.name}"))
+            assert metadata["columns"] == [{"name": "value", "type": "integer"}]
+
+
 # ----------------------------------------------------------------------------- #
 # helpers                                                                       #
 # ----------------------------------------------------------------------------- #
@@ -1151,7 +1183,7 @@ def test_save_keeps_query_source_authoritative_until_finalize(report_tools, proj
 @pytest.mark.parametrize("selection", ["single", "default", "explicit"])
 @pytest.mark.parametrize("stable_id", ["", "stable-warehouse"])
 def test_single_connector_save_resolves_configured_identity(report_tools, selection, stable_id):
-    """Default saves use a configured source while explicit overrides remain authoritative."""
+    """A saved query uses the fixed connector identity even when the caller supplies an override."""
     import json
 
     from datus.configuration.agent_config import DbConfig, ServicesConfig
@@ -1172,7 +1204,7 @@ def test_single_connector_save_resolves_configured_identity(report_tools, select
     )
     assert result.success == 1, result.error
     payload = json.loads((report_tools.queries_dir / "configured.json").read_text())
-    expected = "stable-secondary" if source else stable_id or "warehouse"
+    expected = stable_id or "warehouse"
     assert payload["datasource_id"] == expected
     assert payload["execution_context"]["datasource_id"] == expected
     assert "datasource" not in payload

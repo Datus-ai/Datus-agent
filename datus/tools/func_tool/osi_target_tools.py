@@ -131,11 +131,13 @@ class OsiSemanticModelTargetState:
                 raise ValueError(f"Cannot read the planned OSI semantic model: {exc}") from exc
             if current_sha256 != self.artifact_sha256:
                 raise ValueError(
-                    "The planned OSI semantic model changed after planning. Plan the target again before writing."
+                    "The planned OSI semantic model changed after planning. "
+                    "Start a fresh turn, list existing models and plan the target again."
                 )
         elif requested.exists():
             raise ValueError(
-                "The planned OSI semantic-model path was created after planning. Plan the target again before writing."
+                "The planned OSI semantic-model path was created after planning. "
+                "Start a fresh turn, list existing models and plan the target again."
             )
         return planned
 
@@ -154,12 +156,11 @@ class OsiSemanticModelTargetState:
         except OSError as exc:
             raise ValueError(f"Cannot read the selected OSI semantic model: {exc}") from exc
         if current != self.artifact_sha256:
-            remediation = (
-                "Inspect the live inventory and bind it again before writing."
-                if self.mode == "bound"
-                else "Plan the target again before writing."
+            selection = "bind" if self.mode == "bound" else "plan"
+            raise ValueError(
+                "The selected OSI semantic model changed after selection. Start a fresh turn, "
+                f"list existing models and {selection} the target again before writing."
             )
-            raise ValueError(f"The selected OSI semantic model changed after selection. {remediation}")
 
     def record_planned_write(self) -> None:
         planned = self.planned

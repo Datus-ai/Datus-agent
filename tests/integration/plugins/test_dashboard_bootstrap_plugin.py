@@ -5,20 +5,30 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.util
+import io
 import json
 import os
+from contextlib import ExitStack, closing
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import yaml
+from datus_bi_core import ChartSpec, DashboardSpec, DatasetSpec
 from rich.console import Console
 
 from datus.cli.bootstrap_bi_picker import BootstrapBiPicker
+from datus.cli.bootstrap_bi_subagents import build_sub_agent_name
 from datus.configuration.agent_config_loader import load_agent_config
 from tests.conftest import TEST_CONF_DIR
-from tests.integration.tools.test_bi_dashboard import _create_adapter, _ensure_seed_dashboard
+from tests.integration.tools.test_bi_dashboard import (
+    _create_adapter,
+    _ensure_seed_dashboard,
+    _find_superset_database_id,
+)
 
 
 def _print_mode_tool_calls(stdout: str) -> list[dict]:
@@ -126,7 +136,7 @@ def _seed_dashboard(superset_url: str) -> tuple[int, str]:
         _ensure_seed_dashboard(adapter, item)
         dashboard_id = int(adapter.parse_dashboard_id(item["dashboard_url"]))
         dashboard = adapter.get_dashboard_info(dashboard_id)
-        assert dashboard is not None
+        assert int(dashboard.id) == dashboard_id
         return dashboard_id, dashboard.name
     finally:
         adapter.close()
@@ -278,3 +288,212 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
     assert dashboard_name in result.stdout
     assert not (workspace / "reference_sql").exists()
     assert not list(workspace.rglob("manifest.json"))
+
+
+@pytest.fixture
+def revenue_dashboard():
+    """One source chart, with the same physical PostgreSQL endpoint visible to Superset and the Linux runner."""
+    import psycopg2
+
+    url = os.environ.get("SUPERSET_URL", "http://127.0.0.1:8088").rstrip("/")
+    with (
+        closing(
+            psycopg2.connect(
+                host=os.environ.get("SUPERSET_POSTGRES_HOST", "127.0.0.1"),
+                port=os.environ.get("SUPERSET_POSTGRES_PORT", "5433"),
+                user="superset",
+                password="superset",
+                dbname="superset_examples",
+                connect_timeout=10,
+            )
+        ) as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "SELECT host(inet_server_addr()), inet_server_port(), SUM(revenue), SUM(orders) "
+            "FROM public.datus_nightly_bi_sales"
+        )
+        host, port, revenue, orders = cur.fetchone()
+    assert host and port and revenue is not None and orders is not None
+    config = load_agent_config(config=str(TEST_CONF_DIR / "agent.yml"), datasource="superset", reload=True, yes=True)
+    adapter = _create_adapter(
+        BootstrapBiPicker(config, Console()),
+        config,
+        {"platform": "superset", "dashboard_url": url, "api_base_url": url},
+    )
+    label = uuid4().hex[:10]
+    db_name = f"nightly_bootstrap_{label}"
+    title = f"Revenue Bootstrap {label}"
+    with ExitStack() as cleanup:
+        cleanup.callback(adapter.close)
+        db = adapter.register_database(
+            db_name, f"postgresql+psycopg2://superset:superset@{host}:{port}/superset_examples"
+        )
+        db_id = db.get("id") or _find_superset_database_id(adapter, db_name)
+        assert int(db_id) > 0
+        cleanup.callback(adapter._request_json, "DELETE", f"database/{db_id}")
+        dataset = adapter.create_dataset(
+            DatasetSpec(name="datus_nightly_bi_sales", database_id=db_id, db_schema="public")
+        )
+        cleanup.callback(adapter._request_json, "DELETE", f"dataset/{dataset.id}")
+        dashboard = adapter.create_dashboard(DashboardSpec(title=title))
+        cleanup.callback(adapter.delete_dashboard, dashboard.id)
+        chart = adapter.create_chart(
+            ChartSpec(
+                chart_type="table",
+                title="Revenue by region",
+                dataset_id=dataset.id,
+                metrics=["SUM(revenue)"],
+                dimensions=["region"],
+            )
+        )
+        cleanup.callback(adapter.delete_chart, chart.id)
+        adapter.add_chart_to_dashboard(dashboard.id, chart.id)
+        yield url, dashboard.id, title, host, port, revenue, orders
+
+
+def _publish_order_metric(config, subject_path: list[str]) -> str:
+    """Publish a second metric after bootstrap, independently of the dashboard and the LLM."""
+    from datus.storage.semantic_model.semantic_model_init import sync_semantic_yaml_tree
+
+    metric_name = "nightly_order_volume"
+    artifact = config.path_manager.semantic_model_path(config.current_datasource) / "order_volume.yml"
+    model = {
+        "version": "0.2.0.dev0",
+        "name": "order_volume",
+        "datasets": [
+            {
+                "name": "order_activity",
+                "source": "public.datus_nightly_bi_sales",
+                "fields": [
+                    {"name": "orders", "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "orders"}]}}
+                ],
+            }
+        ],
+        "metrics": [
+            {
+                "name": metric_name,
+                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "SUM(order_activity.orders)"}]},
+                "custom_extensions": [{"vendor_name": "DATUS", "data": json.dumps({"subject_path": subject_path})}],
+            }
+        ],
+    }
+    artifact.write_text(yaml.safe_dump(model, sort_keys=False), encoding="utf-8")
+    synced, message, count = sync_semantic_yaml_tree(config, str(artifact))
+    assert synced and count == 1, message
+    return metric_name
+
+
+def _query_metric_total(semantic, name: str) -> float:
+    from datus.utils.query_result_text import parse_query_result_text
+
+    result = semantic.query_metrics(metrics=[name])
+    assert result.success == 1, result.error
+    cached = semantic.get_cached_query_metrics_result(parse_query_result_text(result.result).result_id)
+    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
+    assert len(rows) == 1
+    return float(rows[0][name])
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(1200)
+def test_bootstrap_bi_shortcut_persists_queryable_agent_pair(
+    superset_plugin_source,
+    managed_plugin_runtime,
+    revenue_dashboard,
+    tmp_path,
+    monkeypatch,
+):
+    """Drive the documented REPL shortcut, then open its saved agent scopes in a fresh config."""
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.storage.metric import MetricRAG
+    from datus.storage.reference_sql import ReferenceSqlRAG
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+    from datus.utils.reference_paths import split_scope_reference
+
+    assert os.environ.get("DEEPSEEK_API_KEY"), "Confirmed bootstrap requires the live DeepSeek provider"
+    url, dashboard_id, title, host, port, expected_revenue, expected_orders = revenue_dashboard
+    managed_plugin_runtime.install(superset_plugin_source)
+    home = managed_plugin_runtime.home / ".datus"
+    workspace = tmp_path / "workspace"
+    config_file = workspace / "conf" / "agent.yml"
+    config_file.parent.mkdir(parents=True)
+    document = _llm_agent_document(home, workspace, url)
+    document["agent"]["services"]["datasources"]["superset"].update(host=host, port=str(port))
+    config_file.write_text(yaml.safe_dump(document, sort_keys=False))
+    override = workspace / ".datus" / "config.yml"
+    override.parent.mkdir()
+    override.write_text(yaml.safe_dump({"target": document["agent"]["target"], "default_datasource": "superset"}))
+    # Agent-invoked plugin commands use the same managed CLI and isolated store.
+    monkeypatch.setenv("PATH", f"{managed_plugin_runtime.datus_executable.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("DATUS_TUI", "0")
+    managed_plugin_runtime.run(
+        "--config",
+        str(config_file),
+        "--datasource",
+        "superset",
+        "--permission-mode",
+        "dangerous",
+        cwd=workspace,
+        timeout=1150,
+        stdin=(
+            f"/bootstrap-bi Use Superset profile local, dashboard ID {dashboard_id} ({title}), "
+            "and its only chart. Confirmed: run now through export, index its reference SQL, "
+            "create its total revenue metric and persist both dashboard subagents in this writable project. "
+            "Use the installed plugin for read-only connection evidence and do not build a visual dashboard.\n"
+        ),
+    )
+    monkeypatch.chdir(workspace)
+    saved = load_agent_config(config=str(config_file), datasource="superset", reload=True, force=True, yes=True)
+    name = build_sub_agent_name("superset", title)
+    pair = yaml.safe_load(config_file.read_text())["agent"]["agentic_nodes"]
+    expected = {name, f"{name}_attribution"}
+    assert expected <= pair.keys(), (
+        f"Missing dashboard nodes {sorted(expected - pair.keys())}; "
+        f"created nodes: {sorted(pair.keys() - document['agent']['agentic_nodes'].keys())}; "
+        f"export manifests: {len(list((workspace / 'reference_sql').rglob('manifest.json')))}; "
+        f"semantic models: {len(list((workspace / 'subject' / 'semantic_models').rglob('*.yml')))}"
+    )
+    assert pair[name]["node_class"] == "gen_sql"
+    assert pair[f"{name}_attribution"]["node_class"] == "gen_visual_report"
+    scope = pair[name]["scoped_context"]
+    assert scope == pair[f"{name}_attribution"]["scoped_context"]
+    assert scope["datasource"] == "superset"
+    assert "datus_nightly_bi_sales" in scope["tables"]
+    exported = list((workspace / "reference_sql").rglob("manifest.json"))
+    assert len(exported) == 1
+    manifest = json.loads(exported[0].read_text())
+    assert int(manifest["dashboard"]["id"]) == int(dashboard_id)
+    assert manifest["summary"] == {"total": 1, "succeeded": 1, "failed": 0}
+    query = manifest["queries"][0]
+    sql = (exported[0].parent / query["file"]).read_bytes()
+    assert hashlib.sha256(sql).hexdigest() == query["sha256"]
+
+    reference = ReferenceSqlRAG(saved, sub_agent_name=name)
+    sql_path = split_scope_reference(scope["sqls"], field="sqls")
+    assert len(sql_path) >= 2
+    entries = reference.search_all_reference_sql()
+    visible_paths = [[*row["subject_path"], row["name"]] for row in entries]
+    assert visible_paths == [sql_path], (
+        f"Saved SQL scope {scope['sqls']!r} exposes {visible_paths!r}. "
+        f"Indexed SQL paths: {[(r['subject_path'], r['name']) for r in ReferenceSqlRAG(saved).search_all_reference_sql()]}"
+    )
+    assert "datus_nightly_bi_sales" in entries[0]["sql"].lower()
+    metric_path = split_scope_reference(scope["metrics"], field="metrics")
+    assert len(metric_path) >= 2
+    # A directory with the selected metric's name must never grant its children to either agent.
+    other_name = _publish_order_metric(saved, subject_path=metric_path)
+    all_metrics = MetricRAG(saved).search_all_metrics()
+    assert [*metric_path, other_name] in [[*row["subject_path"], row["name"]] for row in all_metrics]
+    assert _query_metric_total(SemanticTools(saved), other_name) == pytest.approx(float(expected_orders))
+
+    for node_name in (name, f"{name}_attribution"):
+        metrics = MetricRAG(saved, sub_agent_name=node_name).search_all_metrics()
+        assert [[*row["subject_path"], row["name"]] for row in metrics] == [metric_path], node_name
+
+    attribution = create_interactive_node(f"{name}_attribution", saved).semantic_tools
+    assert _query_metric_total(attribution, metric_path[-1]) == pytest.approx(float(expected_revenue))
+    denied = attribution.query_metrics(metrics=[other_name])
+    assert denied.success == 0
+    assert "outside this agent's configured metric scope" in denied.error

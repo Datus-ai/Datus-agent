@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import argparse
+import copy
 import csv
 import os
 import time
@@ -10,13 +11,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from io import StringIO
 from typing import Any, AsyncGenerator, Dict, List
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from datus.agent.agent import Agent
 from datus.api.auth import load_auth_provider
+from datus.api.auth.access import configured_token, install_browser_access, require_api_token
 from datus.api.deps import init_deps
 from datus.api.services.background_drain import drain_background_tasks
 from datus.api.services.datus_service_cache import DatusServiceCache
@@ -96,7 +99,7 @@ class DatusAPIService:
     def _generate_task_id(self, client_id: str) -> str:
         """Generate task ID using client_id and timestamp."""
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        return f"{client_id}_{timestamp}"
+        return f"{client_id}_{timestamp}_{uuid4().hex}"
 
     def get_agent(self, datasource: str) -> Agent:
         """Get or create an agent for the specified datasource."""
@@ -104,9 +107,10 @@ class DatusAPIService:
             if not self.agent_config:
                 raise HTTPException(status_code=500, detail="Agent configuration not available")
 
-            self.agent_config.current_datasource = datasource
-            # Create agent instance
-            self.agents[datasource] = Agent(self.args, self.agent_config)
+            # Cached agents can run concurrently. Each owns its datasource selection.
+            config = copy.copy(self.agent_config)
+            config.current_datasource = datasource
+            self.agents[datasource] = Agent(self.args, config)
             logger.info(f"Created new agent for datasource: {datasource}")
 
         return self.agents[datasource]
@@ -168,9 +172,10 @@ class DatusAPIService:
             # Create SQL task
             sql_task = self._create_sql_task(request, task_id, agent)
 
-            # Execute workflow synchronously using isolated runner
+            # Synchronous agentic nodes drive their own event loop. Keep the
+            # runner in a worker and task-store operations on the request loop.
             runner = agent.create_workflow_runner()
-            result = runner.run(sql_task)
+            result = await run_in_threadpool(runner.run, sql_task)
             workflow = runner.workflow
             execution_time = time.time() - start_time
 
@@ -345,7 +350,8 @@ async def generate_sse_stream(req: RunWorkflowRequest, current_client: str):
         # Execute workflow with streaming
         sql_query = None
 
-        async for action in service.run_workflow_stream(req, current_client):
+        stream_request = req.model_copy(update={"task_id": task_id})
+        async for action in service.run_workflow_stream(stream_request, current_client):
             # Map different action types to SSE events
             if action.action_type == "sql_generation" and action.status == "success":
                 if action.output and "sql_query" in action.output:
@@ -434,6 +440,7 @@ async def lifespan(app: FastAPI):
     """Handle application lifecycle."""
     global service
     args = getattr(app.state, "agent_args", None)
+    app.state.api_token = configured_token()
     service = DatusAPIService(args)
 
     # Startup
@@ -489,16 +496,8 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
     )
     app.state.agent_args = agent_args
 
-    # Add CORS middleware
-    cors_origins_env = os.getenv("DATUS_CORS_ORIGINS", "*")
-    cors_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cors_origins,
-        allow_credentials=cors_origins != ["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    install_browser_access(app)
+    access = [Depends(require_api_token)]
 
     # Register new API v1 routes from plugin system (with lazy imports)
     _route_modules = [
@@ -523,7 +522,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
     for module_path, name in _route_modules:
         try:
             mod = importlib.import_module(module_path)
-            app.include_router(mod.router)
+            app.include_router(mod.router, dependencies=access)
         except ImportError:
             logger.info(f"{name} routes not available (module not found)")
         except Exception:
@@ -540,7 +539,11 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
         """Health check endpoint (no authentication required)."""
         return await service.health_check()
 
-    @app.post("/auth/token", response_model=TokenResponse, tags=["auth"])
+    @app.head("/api/v1/auth", status_code=204, tags=["auth"], dependencies=access)
+    async def check_api_token():
+        """Verify API access before opening the web chatbot."""
+
+    @app.post("/auth/token", response_model=TokenResponse, tags=["auth"], dependencies=access)
     async def authenticate(
         client_id: str = _form_client_id, client_secret: str = _form_client_secret, grant_type: str = _form_grant_type
     ) -> TokenResponse:
@@ -556,7 +559,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
         token_data = auth_service.generate_access_token(client_id)
         return TokenResponse(**token_data)
 
-    @app.post("/workflows/run", tags=["workflows"])
+    @app.post("/workflows/run", tags=["workflows"], dependencies=access)
     async def run_workflow(
         req: RunWorkflowRequest, request: Request, current_client: str = _depends_get_current_client
     ):
@@ -592,7 +595,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
             logger.error(f"Workflow execution error: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/workflows/feedback", response_model=FeedbackResponse, tags=["workflows"])
+    @app.post("/workflows/feedback", response_model=FeedbackResponse, tags=["workflows"], dependencies=access)
     async def record_feedback(req: FeedbackRequest, current_client: str = _depends_get_current_client):
         """Record user feedback for a task."""
         try:

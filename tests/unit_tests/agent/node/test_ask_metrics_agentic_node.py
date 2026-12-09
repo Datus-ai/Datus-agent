@@ -36,6 +36,7 @@ def test_real_query_node_keeps_the_interaction_channel_on_rebuild(
     )
     for _ in range(2):
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert sum(tool.name == "ask_user" for tool in captured_tools) == int(mode == "interactive")
@@ -58,6 +59,7 @@ def test_custom_delegation_preserves_parent_execution_and_profile(real_agent_con
     node = tool._create_node("custom_reader")
     assert node.execution_mode == mode
     assert node.permission_manager.active_profile == ("auto" if mode == "interactive" else "dangerous")
+    node._prepare_turn_tools()
     node._compose_hooks()
     assert sum(t.name == "ask_user" for t in node.tools) == int(mode == "interactive")
 
@@ -85,6 +87,7 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
     question = None
     await asyncio.sleep(0)
     try:
+        node._prepare_turn_tools()
         node._compose_hooks()
         question = asyncio.create_task(
             node.ask_user_tool.ask_user([{"question": "Continue reading?", "options": ["Proceed", "Cancel"]}])
@@ -309,7 +312,11 @@ class TestAskMetricsAgenticNode:
         assert "Call `get_dataset` for every dataset the query reads" in prompt
         assert "extra.time_dimension" not in prompt
         assert "extra.time_granularities" not in prompt
-        assert "advisory defaults, not an exhaustive allowlist" in prompt
+        assert "`time_start` and `time_end` only to filter the date range" in prompt
+        assert "For a total over the range, omit `time_granularity` unless the metric requires a time axis" in prompt
+        assert "requires_time_axis: true" in prompt
+        assert "business definition in `dimensions`, then pass `time_granularity`" in prompt
+        assert "as advisory defaults" in prompt
         assert "for Dosi validation" in prompt
         assert node.subject_tree_prompt_limit == 100
 
@@ -1249,3 +1256,20 @@ class TestUpdateContext:
 
         parent_update.assert_called_once()
         assert result["message"] == "parent called"
+
+
+def test_configured_project_skill_is_loadable(real_agent_config, mock_llm_create, tmp_path):
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    directory = tmp_path / "skills" / "guidance"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("---\nname: guidance\ndescription: Example\n---\nMetric guidance.")
+    real_agent_config.skills_config = SkillConfig(directories=[str(directory.parent)])
+    real_agent_config.agentic_nodes["reader"] = {"node_class": "ask_metrics", "skills": "guidance"}
+
+    node = create_interactive_node("reader", real_agent_config)
+    node._ensure_lazy_tools_mounted()
+    assert "load_skill" in {tool.name for tool in node.tools}
+    assert '<skill name="guidance">' in node._get_available_skills_context()
+    assert "Metric guidance." in node.skill_func_tool.load_skill("guidance").result

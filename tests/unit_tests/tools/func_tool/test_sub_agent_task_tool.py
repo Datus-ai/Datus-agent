@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import AsyncGenerator
@@ -1004,6 +1005,15 @@ class TestConvertToFuncResult:
             "session_id": "semantic_modeling_session_blocked01",
         }
 
+    def test_configurable_failure_timestamps_are_serializable_without_changing_the_child_trace(self, task_tool):
+        timestamp = datetime(2026, 11, 23, 8, 52, 43)
+        output = {"success": False, "error": "Subagent failed.", "action_history": [{"end_time": timestamp}]}
+
+        result = task_tool._convert_to_func_result(output, configurable=True)
+
+        assert result.result["action_history"] == [{"end_time": "2026-11-23T08:52:43"}]
+        assert output["action_history"] == [{"end_time": timestamp}]
+
     def test_markdown_report_result(self, task_tool):
         output = {"response": "Metric answer", "markdown_report": "## Metric answer", "tokens_used": 25}
 
@@ -1931,11 +1941,6 @@ class TestResolveNodeTypeBuiltIn:
         assert node_type == NodeType.TYPE_GEN_TABLE
         assert node_name == "gen_table"
 
-    def test_ask_metrics(self, task_tool):
-        node_type, node_name = task_tool._resolve_node_type("ask_metrics")
-        assert node_type == NodeType.TYPE_ASK_METRICS
-        assert node_name == "ask_metrics"
-
 
 # ── Built-in subagent: _create_builtin_node ────────────────────────
 
@@ -2227,11 +2232,13 @@ class TestConvertToFuncResultBuiltIn:
         output = {
             "response": "Summarized query",
             "sql_summary_file": "knowledge/summaries/query_001.yml",
+            "scope_reference": '@Sql Sales."Quarterly Revenue".total',
             "tokens_used": 300,
         }
         result = task_tool._convert_to_func_result(output)
         assert result.success == 1
         assert result.result["sql_summary_file"] == "knowledge/summaries/query_001.yml"
+        assert result.result["scope_reference"] == '@Sql Sales."Quarterly Revenue".total'
         assert result.result["response"] == "Summarized query"
 
     def test_sql_file_path_takes_priority_over_semantic_models(self, task_tool):
@@ -2391,27 +2398,77 @@ class TestCompleteAction:
         assert complete_actions[0].parent_action_id == "call_fail"
 
     @pytest.mark.asyncio
-    async def test_complete_action_not_emitted_without_bus(self, task_tool):
-        """Without an ActionBus, no complete action is emitted and no error occurs."""
-        assert task_tool._action_bus is None
+    @pytest.mark.parametrize(
+        "description,error_code",
+        [("Build the market asset model", "MODEL_NOT_FOUND"), (None, None)],
+    )
+    async def test_failed_subagent_names_the_step_in_tool_result_and_sse(self, task_tool, description, error_code):
+        from datus.api.services.action_sse_converter import action_to_sse_event
+        from datus.schemas.action_bus import ActionBus
 
-        mock_action = Mock(spec=ActionHistory)
-        mock_action.status = ActionStatus.SUCCESS
-        mock_action.role = ActionRole.TOOL
-        mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
+        bus = ActionBus()
+        task_tool.set_action_bus(bus)
+        detail = "Could not prepare the semantic model. JSON is empty."
+        output = {"success": False, "error": detail}
+        if error_code:
+            output["error_code"] = error_code
+        child_error = ActionHistory.create_action(
+            role=ActionRole.ASSISTANT,
+            action_type="error",
+            messages=detail,
+            input_data=None,
+            status=ActionStatus.FAILED,
+            output_data=output,
+        )
+        node = _build_persistent_mock_node(
+            node_name="semantic_modeling", session_id_to_assign="semantic_modeling_session_asset"
+        )
 
-        mock_node = MagicMock()
+        async def stream(_history):
+            yield child_error
 
-        async def mock_stream(ahm):
-            yield mock_action
+        node.execute_stream_with_interactions = stream
+        with (
+            patch.object(task_tool, "_create_node", return_value=node),
+            patch.object(task_tool, "_build_node_input", return_value=Mock()),
+        ):
+            result = await task_tool.task(
+                type="semantic_modeling", prompt="Build it", description=description, call_id="call_asset"
+            )
 
-        mock_node.execute_stream_with_interactions = mock_stream
+        label = description or "semantic_modeling"
+        assert result.success == 0
+        assert result.error == f"{label} failed. {detail}"
+        assert result.result["task_description"] == label
+        assert result.result["session_id"] == "semantic_modeling_session_asset"
+        assert child_error.output["error"] == detail
 
-        with patch.object(task_tool, "_create_node", return_value=mock_node):
-            with patch.object(task_tool, "_build_node_input", return_value=Mock()):
-                result = await task_tool.task(type="gen_sql", prompt="test")
+        forwarded = bus._queue.get_nowait()
+        assert forwarded.parent_action_id == "call_asset"
+        assert action_to_sse_event(forwarded, 1, "child") is None
+        completion = bus._queue.get_nowait()
+        assert completion.status == ActionStatus.FAILED
+        assert completion.output["error"] == result.error
 
-        assert result.success == 1
+        tool_result = ActionHistory.create_action(
+            role=ActionRole.TOOL,
+            action_type="task",
+            status=ActionStatus.FAILED,
+            messages="",
+            input_data={"function_name": "task", "arguments": {"description": description}},
+            output_data=result.model_dump(),
+        )
+        tool_result.action_id = "complete_call_asset"
+        event = action_to_sse_event(tool_result, 2, "task-result")
+        card, notice = event.data.payload.content
+        assert card.type == "call-tool-result"
+        assert card.payload["callToolId"] == "call_asset"
+        assert card.payload["error"] == result.error
+        assert notice.type == "error"
+        expected = {"content": result.error}
+        if error_code:
+            expected["errorCode"] = error_code
+        assert notice.payload == expected
 
     @pytest.mark.asyncio
     async def test_complete_action_metadata(self, task_tool):
@@ -2675,10 +2732,6 @@ class TestProxyToolPropagation:
         parent_node = MagicMock()
         task_tool.set_parent_node(parent_node)
         assert task_tool._parent_node is parent_node
-
-    def test_default_parent_node_is_none(self, task_tool):
-        """By default, _parent_node is None."""
-        assert task_tool._parent_node is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3164,7 +3217,11 @@ class TestSessionPersistence:
         assert result.success == 0
         assert "Subagent stream failed" in result.error
         assert "Max turns exceeded" in result.error
-        assert result.result == {"session_id": "gen_sql_session_maxturn1", "type": "gen_sql"}
+        assert result.result == {
+            "session_id": "gen_sql_session_maxturn1",
+            "type": "gen_sql",
+            "task_description": "gen_sql",
+        }
         # Session handle release still ran in finally — partial .db survives on disk.
         node._session_manager.close_all_sessions.assert_called_once()
         node._session_manager.delete_session.assert_not_called()

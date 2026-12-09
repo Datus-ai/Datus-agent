@@ -33,6 +33,8 @@ class GenDashboardAgenticNode(DeliverableAgenticNode):
     resolved by the validator registry and run through :class:`ValidationHook`.
     """
 
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+
     NODE_NAME: ClassVar[str] = "gen_dashboard"
     NODE_TYPE: ClassVar[str] = NodeType.TYPE_GEN_DASHBOARD
     ACTION_TYPE: ClassVar[str] = "gen_dashboard_response"

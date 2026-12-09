@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -123,6 +124,10 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
     assert report["executed"] == ([] if skip == "setup" else ["test_product.py::test_product"])
     assert report["exit_code"] == (1 if skip else 0)
     assert report["outcomes"] == {"test_product.py::test_product": "skipped" if skip else "passed"}
+    detail = report["case_details"]["test_product.py::test_product"]
+    assert detail["duration_seconds"] > 0
+    if skip:
+        assert "unavailable" in detail["skip_reason"]
 
 
 def test_nightly_preserves_checkout_packages_after_locked_sync():
@@ -239,9 +244,12 @@ def test_nightly_feishu_notification_drains_response_and_has_timeout():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     notification = workflow.split("- name: Send Feishu notification", maxsplit=1)[1]
 
-    assert "await new Promise((resolve) =>" in notification
-    assert "res.resume();" in notification
+    assert "await new Promise((resolve, reject)" in notification
+    assert "res.on('data'," in notification
     assert "res.on('end'" in notification
+    assert "JSON.parse(body)" in notification
+    assert "res.statusCode !== 200 || code !== 0" in notification
+    assert notification.count("https.request(") == 1
     assert "req.setTimeout(10_000" in notification
 
 
@@ -284,6 +292,39 @@ def test_nightly_installs_p0_plugins_only_through_managed_store():
     assert "./external/Datus-Plugins/datus-superset-plugin" not in install_block
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     assert "EXTERNAL_REPOS_ROOT" in next(line for line in script.splitlines() if line.startswith("export LOG_FILE"))
+
+
+@pytest.mark.parametrize(
+    ("schedule_key", "group", "base", "weekly", "only"),
+    [
+        ("nightly-2026-11-29", "", "", True, False),
+        ("nightly-2026-11-30", "", "", False, False),
+        ("", "", "", False, False),
+        ("", "Databricks SQL Warehouse", "", True, True),
+        ("nightly-2026-11-29", "Trino Adapter Tests", "", False, False),
+        ("nightly-2026-11-29", "Databricks SQL Warehouse", "main", False, False),
+    ],
+)
+def test_weekly_databricks_selection(tmp_path, schedule_key, group, base, weekly, only):
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["run-nightly"]["steps"]
+    selector = next(step["run"] for step in steps if step.get("id") == "weekly")
+    output = tmp_path / "outputs"
+    subprocess.run(
+        [sys.executable, "-c", selector],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "SCHEDULE_KEY": schedule_key,
+            "NIGHTLY_GROUP_FILTER": group,
+            "PRODUCT_TEST_BASE_REF": base,
+        },
+        check=True,
+        timeout=10,
+    )
+    assert output.read_text().splitlines() == [
+        f"databricks={str(weekly).lower()}",
+        f"warehouse_only={str(only).lower()}",
+    ]
 
 
 def test_nightly_consumes_policy_releases_without_native_build_jobs():
@@ -362,9 +403,26 @@ def test_nightly_runs_postgresql_storage_adapter_tests_from_checkout():
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
 
     assert 'STORAGE_ADAPTERS_ROOT="$(default_repo_root' in script
-    assert 'run_logged "PostgreSQL Storage Adapter Tests"' in script
+    assert 'run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env' in script
     assert 'uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests"' in script
     assert '"PostgreSQL Storage Adapter Tests"' in script.split("DOCKER_GROUPS=(", maxsplit=1)[1]
+
+
+@pytest.mark.parametrize(("run_id", "expected"), [("ci-run", "true"), ("", "false")])
+def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expected):
+    wrapper = _bash_function_source("run_postgresql_storage_tests")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            wrapper + "\n" + """run_postgresql_storage_tests bash -c 'echo "$TESTCONTAINERS_RYUK_DISABLED"; exit 7'""",
+        ],
+        env={**os.environ, "DATUS_TEST_RUN_ID": run_id, "TESTCONTAINERS_RYUK_DISABLED": "false"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 7
+    assert result.stdout.strip() == expected
 
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
@@ -406,24 +464,42 @@ def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
     assert "p0_plan" not in script
 
 
-@pytest.mark.parametrize("workers, expected", [(None, "2"), ("3", "3")])
-def test_nightly_unit_workers_are_bounded_on_every_runner(workers, expected):
-    command = next(
-        line for line in NIGHTLY_SCRIPT.read_text().splitlines() if line.startswith('run_logged "Full Unit Tests"')
+@pytest.mark.parametrize(
+    "group_filter, workers, expected_workers",
+    [("", None, "2"), ("^Full Unit Tests$", "3", "3")],
+)
+def test_nightly_unit_selection_and_worker_limit(group_filter, workers, expected_workers):
+    script = NIGHTLY_SCRIPT.read_text()
+    start = script.index("UNIT_TEST_TARGETS=(")
+    end = script.index("\n", script.index('run_logged "Full Unit Tests"', start))
+    command = "\n".join(
+        [_bash_function_source("should_run_group"), 'run_logged() { printf "%s\\n" "$@"; }', script[start:end]]
     )
-    env = {**os.environ, "UNIT_TEST_HOME": "/tmp/unit-home", "UNIT_TEST_PROJECT_ROOT": "/tmp/unit-workspace"}
+    env = {
+        **os.environ,
+        "UNIT_TEST_HOME": "/tmp/unit-home",
+        "UNIT_TEST_PROJECT_ROOT": "/tmp/unit-workspace",
+        "NIGHTLY_GROUP_FILTER": group_filter,
+    }
     env.pop("NIGHTLY_UNIT_WORKERS", None)
     if workers is not None:
         env["NIGHTLY_UNIT_WORKERS"] = workers
     result = subprocess.run(
-        ["bash", "-c", 'run_logged() { printf "%s\\n" "$@"; }; ' + command],
+        ["bash", "-eu", "-c", command],
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
     args = result.stdout.splitlines()
-    assert args[args.index("-n") + 1] == expected
+    assert args[args.index("-n") + 1] == expected_workers
+    assert "tests/unit_tests/" in args
+    if group_filter:
+        assert "--deselect" not in args
+    else:
+        assert args[args.index("--deselect") + 1] == (
+            "tests/unit_tests/tools/registry/test_capabilities.py::test_generated_catalog_matches_source"
+        )
 
 
 def test_nightly_filter_requires_a_matching_group():
@@ -504,13 +580,11 @@ def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_pat
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     command = next(line for line in script.splitlines() if line.startswith("run_") and f'"{group}"' in line)
     assert '"${NIGHTLY_OPTIONAL_CLOUD_IGNORES[@]}"' in command
-    declaration = next(line for line in script.splitlines() if line.startswith("NIGHTLY_OPTIONAL_CLOUD_IGNORES=("))
+    declaration = re.search(r"^NIGHTLY_OPTIONAL_CLOUD_IGNORES=\([^)]*\)", script, re.MULTILINE)[0]
     cloud_dir = tmp_path / "tests/integration/adapters"
     cloud_dir.mkdir(parents=True)
-    (cloud_dir / "test_snowflake_secrets.py").write_text(
-        "from tests.nightly_requirements import require_opt_in_env\n"
-        "require_opt_in_env('ADAPTERS_SNOWFLAKE_SECRETS', 'README.md')\n"
-    )
+    for module in ("test_snowflake_secrets.py", "test_databricks.py"):
+        shutil.copyfile(REPO_ROOT / "tests/integration/adapters" / module, cloud_dir / module)
     (tmp_path / "tests/integration/test_ready.py").write_text("def test_ready():\n    assert True\n")
     result = subprocess.run(
         [
@@ -716,3 +790,66 @@ printf 'status=%s test_exit_code=%s\n' "$status" "$test_exit_code"
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "binding,expected,port",
+    [("127.0.0.1:38301", 0, "38301"), ("127.0.0.1:0", 1, ""), ("0.0.0.0:38301", 1, ""), ("", 1, "")],
+)
+def test_trino_uses_only_its_compose_published_port(binding, expected, port):
+    harness = """
+set -eu
+TRINO_COMPOSE=trino.yml
+AIRFLOW_COMPOSE=airflow.yml
+TRINO_HOST_PORT=0
+log() { :; }
+compose_project_name() { echo current-project; }
+manifest_record_compose_project() { :; }
+docker_compose() {
+  [ "$*" = "-p current-project -f trino.yml port trino 8080" ]
+  [ "$TRINO_HOST_PORT" = "127.0.0.1:0" ]
+  printf '%s' "$BINDING"
+}
+""" + "\n".join(_bash_function_source(name) for name in ("compose_cmd", "resolve_trino_published_port"))
+    result = subprocess.run(
+        ["bash", "-c", harness + '\nresolve_trino_published_port\nprintf "%s" "$TRINO_PORT"'],
+        env={"PATH": os.defpath, "BINDING": binding},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == expected, result.stderr
+    assert result.stdout == port
+
+
+def test_trino_uses_auto_allocation_when_preferred_loopback_port_is_occupied():
+    import socket
+
+    harness = """
+set -eu
+test_exit_code=0
+NIGHTLY_FORCE_ADAPTER_ENV=1
+should_run_group() { return 0; }
+utc_now() { echo now; }
+log() { :; }
+compose_project_name() { echo current; }
+compose_host_port_specs() { :; }
+manifest_record_compose_project() { :; }
+manifest_record_suite() { :; }
+compose_down() { :; }
+check_compose_host_ports_available() { :; }
+compose_up() { printf 'selected:%s' "$TRINO_HOST_PORT"; return 1; }
+finish_compose_suite() { :; }
+LOG_FILE=/dev/null
+"""
+    harness += _bash_function_source("can_bind_host_port") + _bash_function_source("run_compose_suite")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = subprocess.run(
+            ["bash", "-c", harness + '\nrun_compose_suite "Trino Adapter Tests" trino.yml trino:300 -- true'],
+            env={"PATH": os.defpath, "TRINO_HOST_PORT": str(listener.getsockname()[1])},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    assert "selected:0" in result.stdout

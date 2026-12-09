@@ -128,7 +128,16 @@ def _build_tool_result_content(action: ActionHistory) -> List[IMessageContent]:
     if error_message:
         payload_data["error"] = error_message
 
-    return [IMessageContent(type="call-tool-result", payload=payload_data)]
+    contents = [IMessageContent(type="call-tool-result", payload=payload_data)]
+    result = result_payload.get("result")
+    if function_name == "task" and error_message and isinstance(result, dict) and result.get("task_description"):
+        # Keep the notice at the point of failure. The parent card gets the
+        # same result by callToolId, and history can replay both from the result.
+        notice = {"content": error_message}
+        if error_code := result.get("error_code"):
+            notice["errorCode"] = error_code
+        contents.append(IMessageContent(type="error", payload=notice))
+    return contents
 
 
 def _normalize_tool_result_payload(
@@ -388,6 +397,10 @@ def _build_response_content(action: ActionHistory) -> List[IMessageContent]:
         contents.append(_sql_response_content(sql, resolved=bool(action_output.get("sql_file_path"))))
 
     response = action_output.get("response") or action_output.get("content") or action_output.get("raw_output") or ""
+    if action.action_type == "semantic_modeling_response" and (
+        data.get("_defer_model_output") or "success" in action_output
+    ):
+        return [IMessageContent(type="markdown", payload={"content": response})] if response else []
     structured = _build_structured_response_content(response, _response_protocol(action), include_sql=not contents)
     if structured is not None:
         # Prefer the host's resolved SQL (which may have been loaded from a
@@ -578,6 +591,8 @@ def _build_interaction_result_content(action: ActionHistory) -> Optional[List[IM
     if not content:
         return None
     payload_data = {"content": content}
+    if timed_out_id := output.get("timed_out_interaction_id"):
+        payload_data["timedOutInteractionKey"] = timed_out_id
     return [IMessageContent(type="markdown", payload=payload_data)]
 
 
@@ -807,7 +822,8 @@ def action_to_sse_event(
         status = action.status
         source = action.input if isinstance(action.input, dict) else {}
         if source.get("_defer_model_output") is True and (
-            action.action_type == "thinking_delta" or _is_plain_assistant_response(action)
+            action.action_type in ("thinking_delta", "message", "response", "final_response")
+            and role == ActionRole.ASSISTANT
         ):
             return None
 
@@ -921,11 +937,24 @@ def action_to_sse_event(
             if not contents:
                 return None
         elif status == ActionStatus.FAILED:
+            if action.depth > 0 and source.get("_error_reported_by_task_result"):
+                return None
             contents = _build_error_content(action)
         else:
             contents = _build_thinking_content(action)
             if contents is None:
                 return None  # Skip empty content
+
+        if action.action_type == "semantic_modeling_response" and isinstance(action.output, dict):
+            for part in contents:
+                if part.type in ("markdown", "error"):
+                    part.payload.update(
+                        {
+                            key: action.output[key]
+                            for key in ("status", "semantic_models", "ontology_file", "mapping_files", "recovery")
+                            if action.output.get(key)
+                        }
+                    )
 
         sse_data = SSEMessageData(
             type=sse_type,

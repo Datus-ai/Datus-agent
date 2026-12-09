@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_CHAT_AGENT = "chat"
+SessionUsageRevision = tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]
 
 
 @dataclass(frozen=True)
@@ -1226,7 +1228,21 @@ class SessionManager:
             return None
         return row[0] if row else None
 
-    def get_detailed_usage(self, session_id: str) -> Dict[str, Any]:
+    def get_usage_revision(self, session_id: str) -> SessionUsageRevision:
+        """Identify changes to a session database, including uncheckpointed WAL writes."""
+        self._validate_session_id(session_id)
+        db_path = Path(self.session_dir, f"{session_id}.db")
+
+        def revision(path: Path) -> tuple[int, int, int] | None:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                return None
+            return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+        return revision(db_path), revision(db_path.with_suffix(".db-wal"))
+
+    def get_detailed_usage(self, session_id: str, *, wait_for_lock: bool = True) -> Dict[str, Any]:
         """Query turn_usage table and return aggregated + per-turn token usage.
 
         When a mid-turn ``running_turn_usage`` snapshot exists (populated by
@@ -1235,6 +1251,10 @@ class SessionManager:
         live view of the in-progress turn. The raw snapshot is also surfaced
         as the ``"running"`` field for callers that need to distinguish
         persisted turns from the in-flight delta.
+
+        A polling caller can opt out of SQLite's busy wait. Read errors then
+        propagate so the caller can keep its last value and try on the next
+        poll. A missing usage table still represents an empty history.
         """
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
@@ -1265,7 +1285,7 @@ class SessionManager:
         turns: List[Dict[str, Any]] = []
 
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, requests, input_tokens, output_tokens, "
@@ -1311,10 +1331,12 @@ class SessionManager:
                             "created_at": to_utc_iso(created_at),
                         }
                     )
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not wait_for_lock and not str(exc).startswith("no such table:"):
+                raise
             logger.debug(f"turn_usage table not found for session {session_id}")
 
-        running = self._read_running_turn_usage(db_path)
+        running = self._read_running_turn_usage(db_path, wait_for_lock=wait_for_lock)
         if running is not None:
             cumulative = running.get("cumulative") or {}
             total["requests"] += int(cumulative.get("requests", 0) or 0)
@@ -1403,11 +1425,11 @@ class SessionManager:
         except sqlite3.OperationalError as exc:
             logger.debug(f"clear_running_turn_usage failed for {session_id}: {exc}")
 
-    def _read_running_turn_usage(self, db_path: str) -> Optional[Dict[str, Any]]:
+    def _read_running_turn_usage(self, db_path: str, *, wait_for_lock: bool = True) -> Optional[Dict[str, Any]]:
         if not os.path.exists(db_path):
             return None
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, cumulative_json, context_length, updated_at "
@@ -1415,7 +1437,9 @@ class SessionManager:
                     (os.path.splitext(os.path.basename(db_path))[0],),
                 )
                 row = cursor.fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not wait_for_lock and not str(exc).startswith("no such table:"):
+                raise
             return None
         if not row:
             return None
@@ -1540,7 +1564,11 @@ class SessionManager:
                         parts = []
                         for part in record["parts"]:
                             payload = part.get("payload", {})
-                            if part.get("type") == "node-response" and isinstance(payload.get("content"), list):
+                            if (
+                                part.get("type") == "node-response"
+                                and not payload.get("deferred")
+                                and isinstance(payload.get("content"), list)
+                            ):
                                 content = merge_assistant_response(blocks, assistant_text, payload["content"])
                                 part = {**part, "payload": {**payload, "content": content}}
                             parts.append(part)
@@ -1765,6 +1793,15 @@ class SessionManager:
                 break
 
         if not last_assistant or not last_assistant.messages:
+            return None
+
+        provenance = last_assistant.input if isinstance(last_assistant.input, dict) else {}
+        if provenance.get("_defer_model_output") and isinstance(provenance.get("_response_content"), list):
+            current_assistant_group["content"] = "\n".join(
+                part["payload"]["content"]
+                for part in provenance["_response_content"]
+                if part.get("type") in ("markdown", "error")
+            )
             return None
 
         result_json = llm_result2json(last_assistant.messages)
@@ -2063,6 +2100,11 @@ class SessionManager:
                         if role == "assistant":
                             # Assistant message - aggregate consecutive ones
                             content_array = message_json.get("content", [])
+                            if isinstance(content_array, str) and any(
+                                part.get("type") == "node-response" and part.get("payload", {}).get("deferred")
+                                for part in content_map.get(row_id, [])
+                            ):
+                                content_array = [{"type": "text", "text": content_array}]
                             had_prior_assistant_text = any(
                                 action.role == ActionRole.ASSISTANT for action in current_actions
                             )
@@ -2143,6 +2185,7 @@ class SessionManager:
                                                 **thinking_action.input,
                                                 "_node_class": saved.get("node_class"),
                                                 "_response_content": saved.get("content"),
+                                                "_defer_model_output": saved.get("deferred", False),
                                             }
                                     current_actions.append(thinking_action)
 

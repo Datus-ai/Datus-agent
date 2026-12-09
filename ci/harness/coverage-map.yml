@@ -69,14 +69,14 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/cli/test_quickstart_smoke.py::test_quickstart_initializes_project_and_answers_after_reopen
+              - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatSmoke::test_quickstart_natural_language_question_answered_with_sql
             nodeids:
               - tests/integration/cli/test_quickstart_smoke.py
               - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatInitialization::test_chat_node_exposes_sql_tools_on_quickstart_datasource
               - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatSmoke::test_quickstart_natural_language_question_answered_with_sql
-            notes: >
-              Nightly smoke exercises the documented quickstart chat path (natural-language
-              question answered with real-LLM SQL generation on a local datasource). Full
-              guided tutorial replay remains tracked by the gap issue.
+            notes: Reopen a fresh initialized project and verify the answer against the bundled DuckDB dataset.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -109,21 +109,17 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: partial
+            status: covered
+            required_e2e:
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair
             nodeids:
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
               - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py::TestGenDashboardToolSetup
               - tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm
               - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
               - tests/integration/tools/test_bi_grafana.py
-            notes: >
-              The Superset product suite installs the managed plugin from source, verifies a real
-              dashboard SQL export manifest and checksums. The suite also creates a real dashboard
-              through GenDashboardAgenticNode, reloads its persisted resources, and compares
-              chart data with source-table aggregates. Full skill-driven bootstrap through
-              reference SQL, metrics and sub-agent persistence remains a coverage gap.
-              Compatibility orchestration retains fixed-result integration coverage.
-              See ci/cross-repo-harness.md.
+            notes: Exercise the REPL shortcut with Superset and verify the exported reference SQL, queryable metric, and persisted agent pair.
           weekly_benchmark:
             status: not_applicable
             notes: >
@@ -158,6 +154,10 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents
+              - tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_execute_stream_invokes_context_tools
             nodeids:
               - tests/integration/agent/test_semantic_modeling_agentic.py
               - tests/integration/agent/test_sql_summary_agentic.py
@@ -198,6 +198,10 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn
+              - tests/integration/agent/test_plan_mode_agentic.py::TestPlanModeAgentic::test_plan_mode_generates_and_executes_plan
             nodeids:
               - tests/integration/cli/test_cli_commands.py
               - tests/integration/cli/test_cli_textual.py
@@ -231,6 +235,16 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_resume_from_cursor
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_multi_turn_context
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_chatbot_subagent
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stop_running_chat
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_source_proxy_tool_result
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_ask_user_interaction
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_invalid_subagent_404
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_error_paths
             nodeids:
               - tests/integration/api/test_api_chat.py
               - tests/integration/api/test_chat_acceptance.py::test_http_running_session_consumes_queued_message_once
@@ -262,6 +276,9 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/regression/test_regression_web_e2e.py::TestWebE2E::test_chat_answers_with_executed_sql[chromium]
+              - tests/integration/api/test_api_chat.py::test_successful_chat_can_be_archived
             nodeids:
               - tests/integration/cli/test_web_chatbot.py
               - tests/regression/test_regression_web_e2e.py
@@ -271,7 +288,7 @@ flow_groups:
           - https://github.com/Datus-ai/Datus-agent/issues/910
 
       - id: chat_surface.im_gateway
-        title: IM Gateway for Slack, Feishu, and WeCom
+        title: IM Gateway
         priority: p1
         quality_sensitive: false
         docs:
@@ -298,11 +315,7 @@ flow_groups:
             status: not_applicable
           nightly:
             status: manual
-            notes: >
-              Scoped out of automated nightly: live Slack/Feishu/WeCom smoke needs real workspace/tenant
-              credentials and Socket Mode/WebSocket connections, classified as an external dependency.
-              Adapter parsing, rich-text rendering, and runtime routing are covered deterministically;
-              end-to-end channel delivery is validated by manual release QA.
+            notes: Slack and Feishu conversation round trips run on demand with dedicated bot and user accounts.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -322,6 +335,7 @@ flow_groups:
           - docs/configuration/datasources/bigquery.md
           - docs/configuration/datasources/clickhouse.md
           - docs/configuration/datasources/clickzetta.md
+          - docs/configuration/datasources/databricks.md
           - docs/configuration/datasources/doris.md
           - docs/configuration/datasources/duckdb.md
           - docs/configuration/datasources/dws.zh.md
@@ -331,6 +345,8 @@ flow_groups:
           - docs/configuration/datasources/hive.md
           - docs/configuration/datasources/hologres.md
           - docs/configuration/datasources/maxcompute.md
+          - docs/configuration/datasources/mongodb.md
+          - docs/configuration/datasources/mssql.md
           - docs/configuration/datasources/mysql.md
           - docs/configuration/datasources/oracle.md
           - docs/configuration/datasources/postgresql.md
@@ -360,6 +376,10 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/tools/test_mcp_server.py::TestDynamicModeHTTPStreamable::test_multi_datasource_isolation
+              - tests/integration/adapters/test_postgresql.py::test_read_query_rejects_dml
             nodeids:
               - tests/integration/adapters/test_postgresql.py
               - tests/integration/adapters/test_mysql.py
@@ -406,14 +426,18 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
             nodeids:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/api/test_api_chat.py
               - tests/integration/adapters/test_starrocks.py
             notes: >
               The managed-plugin test installs the real policy package and exercises fresh-process
               CLI discovery, SQL row filtering, semantic argument rewriting, API context validation,
-              deny behavior, and user-permission precedence without an LLM.
+              deny behavior, and user-permission precedence. A live DeepSeek HTTP chat must return only
+              the scoped store and its freshly seeded amount after submitting unfiltered SQL.
           weekly_benchmark:
             status: covered
             notes: Baisheng weekly benchmark can run against StarRocks with request-scoped market filters.
@@ -446,6 +470,18 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/adapters/test_postgresql.py::test_read_query_executes_select
+              - tests/integration/adapters/test_mysql.py::test_read_query_executes_select
+              - tests/integration/adapters/test_clickhouse.py::test_read_query_executes_select
+              - tests/integration/adapters/test_starrocks.py::test_read_query_executes_select
+              - tests/integration/adapters/test_doris.py::test_read_query_executes_select
+              - tests/integration/adapters/test_tidb.py::test_read_query_executes_select
+              - tests/integration/adapters/test_trino.py::test_read_query_executes_select
+              - tests/integration/adapters/test_greenplum.py::test_read_query_executes_select
+              - tests/integration/adapters/test_hive.py::test_read_query_executes_select
+              - tests/integration/adapters/test_spark.py::test_read_query_executes_select
+              - tests/integration/adapters/test_gaussdb.py::test_read_query_executes_select
             nodeids:
               - tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm
               - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
@@ -485,6 +521,8 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_execute_stream_invokes_context_tools
             nodeids:
               - tests/integration/tools/test_context_search.py
               - tests/integration/tools/test_context_injection.py
@@ -533,6 +571,13 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/storage/test_metadata_fts_live.py::test_bootstrap_search_incremental_and_project_isolation
+              - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[missing]
+              - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[legacy]
+              - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[version_mismatch]
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
             nodeids:
               - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
               - tests/integration/agent/test_semantic_modeling_agentic.py
@@ -586,6 +631,15 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_ask_metrics_agentic.py::TestAskMetricsAgentic::test_answers_metric_question_end_to_end
+              - tests/integration/agent/test_semantic_modeling_agentic.py::test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[open_p1_alerts_into_jfk]
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[delayed_flights_by_destination]
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[delayed_flights_by_origin]
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[unresolved_alerts_by_priority]
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[delayed_flights_by_destination_in_window]
+              - tests/integration/agent/test_ontology_analyst_agentic.py::test_answers_ontology_question[delayed_flights_with_alerts]
             nodeids:
               - tests/unit_tests/configuration/test_agent_config.py::TestDosiDbProfile::test_runtime_context_overlay_uses_generic_aliases
               - tests/unit_tests/tools/func_tool/test_semantic_tools.py::TestRuntimeDbContext::test_runtime_change_rebuilds_dosi_runtime
@@ -631,6 +685,9 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_sql_summary_agentic.py::TestSqlSummaryAgentic::test_execute_stream_with_complex_sql
+              - tests/integration/tools/test_reference_template.py::TestReferenceTemplateToolsNightly::test_render_reference_template
             nodeids:
               - tests/integration/agent/test_sql_summary_agentic.py
               - tests/integration/tools/test_reference_template.py
@@ -653,7 +710,7 @@ flow_groups:
           - Platform doc search tools
         contracts:
           - Local platform docs can be ingested, searched, and read back.
-          - GitHub and website sources remain represented as tracked gaps until covered.
+          - GitHub and website documentation can be ingested into the searchable store.
         coverage:
           pr_acceptance:
             status: partial
@@ -664,6 +721,10 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/storage/test_platform_doc_acceptance.py::test_local_platform_doc_pipeline_ingests_and_serves_nav_search_and_readback
+              - tests/integration/storage/test_platform_doc.py::TestGitHubFetcherIntegration::test_init_platform_docs_github_starrocks
+              - tests/integration/storage/test_platform_doc.py::TestWebFetcherIntegration::test_init_platform_docs_website
             nodeids:
               - tests/integration/storage/test_platform_doc.py
           weekly_benchmark:
@@ -688,7 +749,7 @@ flow_groups:
           - Agentic node registry
           - Skill creator subagent
         contracts:
-          - Core agentic nodes route tools, preserve state, and return structured outputs under fake-LLM harnesses.
+          - Core agentic nodes route tools, preserve state, and return verifiable SQL and analysis.
           - Skill creator and feedback flows remain callable from documented subagent paths.
         coverage:
           pr_acceptance:
@@ -706,10 +767,19 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: partial
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_core_live.py::test_question_is_answered_with_real_sql
+              - tests/integration/agent/test_core_live.py::test_followup_keeps_the_original_question
+              - tests/integration/agent/test_core_live.py::test_sql_node_returns_an_executable_query
+              - tests/integration/agent/test_core_live.py::test_compare_explains_incorrect_aggregate
+              - tests/integration/agent/test_core_live.py::test_explore_profiles_order_data
+              - tests/integration/agent/test_core_live.py::test_skill_creator_writes_loadable_project_skill
+              - tests/integration/agent/test_core_live.py::test_feedback_archives_confirmed_caller_memory
             nodeids:
               - tests/integration/agent/test_chat_agentic.py
               - tests/integration/agent/test_feedback_agentic.py
+            notes: Verify SQL, exploration, comparison, feedback persistence and generated skills against real outputs.
           weekly_benchmark:
             status: covered
             notes: SQL generation quality is covered by datus-benchmark scenario scoring.
@@ -735,7 +805,7 @@ flow_groups:
           - Gen table subagent
           - Visual report/dashboard subagents
         contracts:
-          - Product-output subagents create deterministic artifacts or tool requests under fake-LLM tests.
+          - Product-output subagents create executable jobs, queryable tables, reports and dashboards.
           - Real dashboard and scheduler paths are exercised in nightly with managed dependencies.
         coverage:
           pr_acceptance:
@@ -752,6 +822,16 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
+              - tests/integration/agent/test_gen_table_agentic.py::TestGenTableAgenticRealLLM::test_execute_stream_creates_table
+              - tests/integration/agent/test_gen_job_agentic.py::TestGenJobAgenticRealLLM::test_execute_stream_runs_single_db_etl
+              - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
+              - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
+              - tests/integration/agent/test_scheduler_agentic.py::TestSchedulerAgenticExecution::test_list_jobs
+              - tests/integration/agent/test_scheduler_agentic.py::test_chat_reads_live_airflow_version_through_plugin
+              - tests/integration/agent/test_core_live.py::test_job_transfers_rows_between_datasources
+              - tests/integration/tools/test_bi_grafana.py::TestGrafanaBIFuncTool::test_dashboard_crud_uses_real_grafana_adapter
             nodeids:
               - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py::TestGenDashboardToolSetup
               - tests/integration/agent/test_scheduler_agentic.py
@@ -764,12 +844,7 @@ flow_groups:
               - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
-            notes: >
-              Real-LLM smoke now covers gen_table (CTAS), gen_job (single-DB ETL on an isolated
-              SQLite copy), gen_visual_report, and gen_visual_dashboard in addition to the existing
-              scheduler/Grafana paths. Superset dashboard initialization is checked with a fake
-              model; its real-model workflow is a manual evaluation. gen_job cross-DB transfer
-              stays in the unit tier.
+            notes: Check persisted tables, cross-database transfers, visual artifacts, Superset dashboard data, and the Airflow service.
           weekly_benchmark:
             status: not_applicable
             notes: >
@@ -802,6 +877,8 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_custom_subagent_agentic.py::TestCustomSubagentRealLLM::test_custom_subagent_executes_query
             nodeids:
               - tests/integration/agent/test_custom_subagent_agentic.py
               - tests/integration/agent/test_custom_subagent_agentic.py::TestCustomSubagentResolution::test_factory_builds_gen_sql_node_for_custom_subagent
@@ -843,6 +920,10 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/tools/test_mcp_server.py::TestStaticModeHTTPStreamable::test_read_query
+              - tests/integration/tools/test_mcp_server.py::TestStaticModeSSE::test_read_query
+              - tests/integration/tools/test_mcp_server.py::TestStaticModeStdio::test_read_query
             nodeids:
               - tests/integration/tools/test_mcp_server.py
           weekly_benchmark:
@@ -882,15 +963,14 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/tools/test_skill_execution.py::TestRealLLMSkillExecution::test_agent_invokes_local_skill
             nodeids:
               - tests/integration/tools/test_skill.py
               - tests/integration/tools/test_skill_execution.py
               - tests/integration/tools/test_skill_execution.py::TestLocalSkillDiscoveryAndExecutionGate::test_skill_func_tool_exposes_load_skill
               - tests/integration/tools/test_skill_execution.py::TestRealLLMSkillExecution::test_agent_invokes_local_skill
-            notes: >
-              Local skill discovery, permission filtering, and real-LLM skill execution are covered.
-              Marketplace install/update/remove/publish requires the external Town Backend and is
-              classified as an external dependency, not a nightly gap.
+            notes: Exercise project-local skill loading through the real model.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -931,7 +1011,11 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
             nodeids:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
             notes: >
@@ -955,7 +1039,7 @@ flow_groups:
           - Memory filesystem tools
         contracts:
           - Memory load and inherited-memory overrides stay deterministic.
-          - Remember/forget/correct behaviors are tracked until full lifecycle coverage exists.
+          - New sessions observe saved and corrected memory, and stop recalling forgotten facts.
         coverage:
           pr_acceptance:
             status: partial
@@ -968,15 +1052,13 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_core_live.py::test_chat_remembers_corrects_and_forgets_across_sessions
             nodeids:
               - tests/integration/agent/test_auto_memory_agentic.py
               - tests/integration/agent/test_auto_memory_agentic.py::TestAutoMemoryLoadAndInherit::test_chat_node_loads_own_memory_into_prompt
               - tests/integration/agent/test_auto_memory_agentic.py::TestAutoMemoryRealLLM::test_loaded_memory_present_in_real_run
-            notes: >
-              Memory load, workspace isolation, and parent inheritance are covered, including a
-              real-LLM run that confirms loaded memory reaches the prompt. The LLM-driven
-              remember/forget/correct write lifecycle is scoped out: no such write tools exist yet
-              (memory filesystem tools are read-only); tracked for when the lifecycle ships.
+            notes: Start new chat sessions after writing, correcting and forgetting project memory.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -998,7 +1080,7 @@ flow_groups:
           - Node orchestration
         contracts:
           - Workflow graph execution and node routing stay compatible with documented configuration.
-          - Workflow API behavior is tracked until stronger integration coverage exists.
+          - HTTP clients can verify generated SQL and results in synchronous and streamed workflows.
         coverage:
           pr_acceptance:
             status: partial
@@ -1010,6 +1092,9 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/agent/test_workflow_orchestration.py::TestWorkflowOrchestrationRealLLM::test_gen_sql_agentic_workflow_completes
+              - tests/integration/api/test_api.py::test_workflow_http_result_matches_source
             nodeids:
               - tests/integration/agent/test_workflow_orchestration.py
               - tests/integration/agent/test_workflow_orchestration.py::TestWorkflowGraphAssembly::test_gen_sql_agentic_plan_is_multi_node
@@ -1032,7 +1117,7 @@ flow_groups:
         entrypoints:
           - VSCode extension
         contracts:
-          - Documented VSCode integration remains tracked as an external/editor surface.
+          - The installed Datus Studio extension can display objects from its configured Datus endpoint.
         coverage:
           pr_acceptance:
             status: external
@@ -1040,10 +1125,8 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: external
-            notes: >
-              Scoped out: the VSCode extension is a remote IDE front-end with no stable headless
-              automation path; tracked as an external editor surface rather than an automated flow.
+            status: manual
+            notes: Run the desktop extension E2E manually with the pinned VSIX.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1073,10 +1156,10 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: not_applicable
-            notes: >
-              Packaging is fully deterministic — no LLM call, no remote service, no network. The
-              unit tier builds real archives and re-opens them, so a nightly run would add no signal.
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_project_package_live.py::test_cli_exports_portable_project
+            notes: Run the public package command on an isolated project and inspect the exported archive.
           weekly_benchmark:
             status: not_applicable
         gaps: []
@@ -1103,11 +1186,8 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: external
-            notes: >
-              Live web_search/web_fetch require real provider credentials (Tavily / Anthropic / OpenAI
-              hosted) and network egress, classified as an external dependency. Provider-agnostic result
-              parsing, rendering, and tool wiring/permission exposure are covered deterministically.
+            status: manual
+            notes: Run the Tavily search and fetch E2E manually with a provisioned API key.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1133,12 +1213,11 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: partial
+            status: covered
+            required_e2e:
+              - tests/integration/tools/test_image_session_live.py::test_read_image_survives_session_reopen
             nodeids: []
-            notes: >
-              Real vision-model execution is excluded by the DeepSeek-only CI policy.
-              Local image processing and request/session round trips retain deterministic
-              coverage; live image interpretation is not claimed.
+            notes: Real filesystem image reading and SQLite session resume are required. Visual inference is outside the DeepSeek-only nightly scope.
           weekly_benchmark:
             status: not_applicable
         gaps:
@@ -1169,7 +1248,10 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: not_applicable
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_validation_hook_agentic.py::TestValidationHookRealLLM::test_created_table_is_collected_and_validated
+            notes: Require a successful real-model table creation and validation report.
           weekly_benchmark:
             status: not_applicable
         gaps: []
@@ -1198,8 +1280,10 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: external
-            notes: datus-benchmark weekly/manual workflow owns full benchmark execution.
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_benchmark_live.py::test_benchmark_and_eval_score_generated_sql
+            notes: Run benchmark and evaluation on an isolated SQLite task. Weekly runs own the full quality dataset.
           weekly_benchmark:
             status: covered
             notes: datus-benchmark weekly workflow runs the scenario-level benchmark.
@@ -1232,7 +1316,11 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
-            notes: Nightly sets the tracing environment and uploads trace-aware artifacts.
+            required_e2e:
+              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[braintrust]
+              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[otlp]
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
+            notes: Require a retrievable Langfuse observation for a passing required test and successful exports to Braintrust and the local OTLP receiver.
           weekly_benchmark:
             status: covered
             notes: datus-benchmark collects Langfuse trace summaries after PR #36.
@@ -1264,10 +1352,14 @@ flow_groups:
           merge_queue:
             status: not_applicable
           nightly:
-            status: partial
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_interactive_init.py::test_deepseek_connectivity
+              - tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge
+              - tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction
             nodeids:
               - tests/integration/models/test_deepseek_model.py
-            notes: CI runs live provider checks only for DeepSeek; other providers retain deterministic coverage only.
+            notes: The configured DeepSeek model must answer the per-run challenge through the production model factory.
           weekly_benchmark:
             status: covered
             notes: Weekly benchmark records model/target metadata for quality trend tracking.
@@ -1538,6 +1630,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/
@@ -1554,6 +1647,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/test_main.py
         - tests/unit_tests/tools/
@@ -1717,6 +1811,7 @@ execution:
       targets:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
     - id: datus-storage-rdb
@@ -1773,6 +1868,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
@@ -1809,6 +1905,7 @@ execution:
         - datus/tools/llms_tools/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
         - tests/unit_tests/tools/llms_tools/
     - id: datus-tools-output_tools
       paths: [datus/tools/output_tools/]
@@ -1831,6 +1928,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/test_tool_result_store.py
@@ -2185,6 +2283,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
         - tests/unit_tests/tools/
@@ -2285,6 +2384,8 @@ execution:
       paths:
         - datus/agent/node/feedback_agentic_node.py
       targets:
+        - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
+        - tests/unit_tests/agent/node/test_agentic_node_tool_lifecycle.py
         - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
         - tests/unit_tests/agent/node/test_feedback_agentic_node.py
         - tests/unit_tests/agent/node/test_node.py
@@ -2295,6 +2396,7 @@ execution:
         - tests/unit_tests/api/test_service.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_print_mode.py
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
       rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
         keep their broader owners.
     - id: leaf-agent-node-visual-artifact-dashboard-html-renderer
@@ -2424,6 +2526,7 @@ execution:
         - tests/unit_tests/cli/test_repl.py
         - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/
@@ -2830,7 +2933,7 @@ execution:
       live_targets: [tests/integration/agent/test_sql_summary_agentic.py]
     - id: init-skill
       paths: [datus/cli/init_commands.py, datus/cli/init_context.py, datus/resources/skills/init/, tests/integration/cli/test_init_live.py]
-      # Qwen-only init acceptance is outside the DeepSeek-only CI scope.
+      # The full nightly runs these in the dedicated DeepSeek init and capacity suite.
       live_targets: []
     - id: product-fixtures
       paths: [tests/helpers/, tests/integration/agent/test_core_live.py]

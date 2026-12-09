@@ -71,8 +71,34 @@ def _change_model(draft):
     return name, content
 
 
+def test_net_change_check_reads_only_the_selected_model(draft, monkeypatch):
+    related = draft.live_root / "subject/semantic_models/warehouse"
+    (related / "other.yaml").write_text("name: other\n")
+    workspace = SemanticAuthoringDraft(draft.scope)
+    try:
+        selected = workspace.root / "subject/semantic_models/warehouse/sales.yaml"
+        paths_read = []
+        read_bytes = Path.read_bytes
+
+        def record_read(path):
+            paths_read.append(path)
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", record_read)
+        assert not workspace.has_net_changes(None)
+        assert paths_read == []
+        assert not workspace.has_net_changes(selected)
+        assert paths_read == [selected]
+    finally:
+        workspace.close()
+
+
 def test_semantic_draft_stays_private_then_publishes_validated_json_bundle(draft):
     name, content = _change_model(draft)
+    assert draft.has_net_changes(draft.root / name)
+    (draft.root / name).write_bytes(draft.baseline[name])
+    assert not draft.has_net_changes(draft.root / name)
+    (draft.root / name).write_bytes(content)
     assert (draft.live_root / name).read_bytes() != content
     files = _files()
     checked = draft.inspect(files, "subject/ontology/Sales.mapping.json")
@@ -150,7 +176,11 @@ def test_model_only_publication_leaves_unmodified_inline_mapping_alone(draft):
         coordinated.close()
 
 
-def test_publication_rechecks_new_out_of_scope_json_model_names(draft):
+@pytest.mark.parametrize(
+    "collision,expected_error",
+    [("model", "model name conflicts"), ("metric", "duplicate_metric: 'shared_metric' conflicts")],
+)
+def test_publication_rechecks_new_out_of_scope_json_identities(draft, collision, expected_error):
     from datus.schemas.agent_models import ScopedContext
 
     name = "subject/semantic_models/warehouse/sales.yaml"
@@ -158,12 +188,25 @@ def test_publication_rechecks_new_out_of_scope_json_model_names(draft):
     coordinated = SemanticAuthoringDraft(draft.scope)
     try:
         name, content = _change_model(coordinated)
-        conflicting = draft.live_root / "subject/semantic_models/warehouse/hidden.json"
-        conflicting.write_text(json.dumps(yaml.safe_load(coordinated.baseline[name])))
-        with pytest.raises(ValueError, match="model name conflicts") as error:
-            coordinated.publish({}, name, digest(content))
+        document = yaml.safe_load(content)
+        document["metrics"] = [
+            {
+                "name": "shared_metric",
+                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(orders.id)"}]},
+            }
+        ]
+        candidate = yaml.safe_dump(document).encode()
+        (coordinated.root / name).write_bytes(candidate)
+
+        conflicting = draft.live_root / Path(name).with_name("hidden.json")
+        sibling = yaml.safe_load(coordinated.baseline[name]) if collision == "model" else {**document, "name": "other"}
+        conflicting.write_text(json.dumps(sibling))
+
+        with pytest.raises(ValueError, match=expected_error) as error:
+            coordinated.publish({}, name, digest(candidate))
         assert "hidden.json" not in str(error.value)
-        assert (draft.live_root / name).read_bytes() == coordinated.baseline[name]
+        assert (coordinated.live_root / name).read_bytes() == coordinated.baseline[name]
+        assert coordinated.published == {}
     finally:
         coordinated.close()
 

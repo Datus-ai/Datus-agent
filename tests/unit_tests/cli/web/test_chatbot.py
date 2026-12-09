@@ -73,7 +73,7 @@ class TestReadTemplate:
         html = _read_template()
         assert "DatusChatbot" in html
         assert "chatbot-root" in html
-        assert "{{ request_origin_json }}" in html
+        assert "window.location.href" in html
         assert "{{ user_name_json }}" in html
         assert "{{ chatbot_js }}" in html
         assert "{{ chatbot_css }}" in html
@@ -118,6 +118,22 @@ class TestCreateWebApp:
             app = create_web_app(args)
             assert app is mock_app
             mock_create_app.assert_called_once()
+
+    def test_dashboard_page_uses_operator_renderer(self, tmp_path):
+        from fastapi.testclient import TestClient
+
+        from datus.cli.web.chatbot import create_web_app
+
+        for name in ("index.umd.js", "index.css"):
+            (tmp_path / name).write_text("/* local renderer */")
+        app = create_web_app(argparse.Namespace(datasource="test", report_dist=str(tmp_path)))
+        client = TestClient(app, base_url="http://localhost")
+        response = client.get("/", params={"dashboard": "orders"})
+        assert response.status_code == 200
+        assert "Open dashboard" in response.text
+        assert 'src="artifact-assets/index.umd.js"' in response.text
+        assert client.get("/artifact-assets/index.umd.js").text == "/* local renderer */"
+        assert client.get("/api/v1/dashboard/detail?slug=orders").status_code == 401
 
     def test_mounts_chatbot_assets_when_dist_exists(self, tmp_path):
         """Static files should be mounted when dist directory exists."""
@@ -347,7 +363,7 @@ agent:
         "/chatbot-assets/datus-chatbot.umd.js"
     )
     assert "api-root" not in response.text
-    assert "http://testserver" in response.text
+    assert "window.location.href" in response.text
     assert 'Ada \\"Data\\"' in response.text
 
 
@@ -360,6 +376,10 @@ agent:
 @pytest.mark.usefixtures("isolated_logging")
 class TestRunWebInterface:
     """Tests for run_web_interface entry point."""
+
+    @pytest.fixture(autouse=True)
+    def configured_token(self, monkeypatch):
+        monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
 
     def test_calls_uvicorn_server(self):
         from datus.cli.web.chatbot import run_web_interface
@@ -476,7 +496,7 @@ class TestTemplateFile:
         assert "chatbot-root" in content
         assert "{{ chatbot_js }}" in content
         assert "{{ chatbot_css }}" in content
-        assert "{{ request_origin_json }}" in content
+        assert "window.location.href" in content
         assert "{{ user_name_json }}" in content
 
 

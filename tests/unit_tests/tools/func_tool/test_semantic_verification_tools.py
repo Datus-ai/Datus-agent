@@ -166,6 +166,131 @@ def test_query_and_full_result_errors_are_reported_without_numerical_passes(setu
     }[stage] in result["reason"]
 
 
+@pytest.mark.parametrize(
+    "mapping,value,missing",
+    [
+        ({"complaints.market": "market"}, "complaint_num", "complaints.market"),
+        ({"market": "complaints.market"}, "N", "N"),
+    ],
+)
+def test_reference_alias_error_reports_submitted_mapping(setup_verifier, mapping, value, missing):
+    result = setup_verifier.verifier.verify_semantic_outputs([check(reference_column=value, dimension_mapping=mapping)])
+    row = result.result["checks"][0]
+    assert row["status"] == "unverified"
+    assert f"missing columns: {missing}" in row["reason"]
+    assert "['market', 'complaint_num']" in row["reason"]
+    assert str(mapping) in row["reason"]
+
+
+@pytest.mark.parametrize("metric_empty,status", [(False, "failed"), (True, "unverified")])
+def test_empty_reference_keeps_comparison_outcome(setup_verifier, metric_empty, status):
+    state = setup_verifier
+    empty = "SELECT market, 1 AS complaint_num FROM tickets WHERE 0"
+    if metric_empty:
+        state.sql_by_metric["good"] = empty.replace("complaint_num", "good")
+    result = state.verifier.verify_semantic_outputs([check(reference_sql=empty)]).result["checks"][0]
+    assert result["status"] == status
+    assert "reference_sql returned []" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "dimension,mapped_key,columns,expected",
+    [
+        ("metric_time", "metric_time", ["other"], "No match"),
+        ("shop.market", "shop.market", ["shop.market", "market"], "Multiple matches"),
+        ("missing", "missing", ["market"], "No match"),
+        ("market", "good", ["market"], "No match"),
+    ],
+)
+def test_unresolved_metric_keys_show_query_and_returned_columns(
+    setup_verifier, dimension, mapped_key, columns, expected
+):
+    state = setup_verifier
+    state.sql_by_metric["good"] = "SELECT " + ", ".join(f'1 AS "{c}"' for c in [*columns, "good"])
+    request = check(
+        query={"dimensions": [dimension]},
+        dimension_mapping={"market": mapped_key},
+        reference_sql="SELECT 1 AS market, 1 AS complaint_num",
+    )
+    result = state.verifier.verify_semantic_outputs([request]).result["checks"][0]
+    assert result["status"] == "unverified"
+    assert result["reference_status"] == "not_run" and state.reads == []
+    assert expected in result["reason"]
+    assert f"query.dimensions: {[dimension]}" in result["reason"]
+    assert f"returned columns: {[*columns, 'good']}" in result["reason"]
+
+
+@pytest.mark.parametrize("mapping_value", ["metric_time", "metric_time__month"])
+def test_monthly_mapping_resolves_requested_or_returned_key(setup_verifier, mapping_value):
+    state = setup_verifier
+    state.sql_by_metric["good"] = "SELECT '2026-08-01' AS metric_time__month, 1 AS good"
+    request = check(
+        reference_sql="SELECT '2026-08' AS month, 1 AS n",
+        reference_column="n",
+        query={"dimensions": ["metric_time"], "time_granularity": "month"},
+        dimension_mapping={"month": mapping_value},
+    )
+    assert state.verifier.verify_semantic_outputs([request]).result["checks"][0]["status"] == "passed"
+
+
+def test_batch_summary_counts_checks_after_revision_and_groups_by_runtime_code(setup_verifier):
+    state = setup_verifier
+    original = state.semantic.query_metrics.side_effect
+    diagnostic = {
+        "code": "metric_time_conflict",
+        "required_dimensions": ["orders.day"],
+        "suggested_retry": {"dimensions": ["orders.day"]},
+    }
+
+    def query(**kwargs):
+        binding = kwargs["params"].get("region")
+        if binding == "changed":
+            state.artifact.write_text("name: edited")
+        elif binding:
+            return FuncToolResult(success=0, error="Conflicting axes", result=diagnostic)
+        return original(**kwargs)
+
+    state.semantic.query_metrics.side_effect = query
+    batch = state.verifier.verify_semantic_outputs(
+        [
+            check(),
+            check("bad"),
+            check(reference_sql=REFERENCE.replace("COUNT(t.id)", "COUNT(t.id) + 1")),
+            *(
+                check(query={"dimensions": ["complaints.market"], "params": {"region": region}})
+                for region in ["A", "B", "changed"]
+            ),
+        ]
+    )
+    assert batch.success == 1
+    summary = batch.result["summary"]
+    assert {k: summary[k] for k in ("total", "passed", "failed", "unverified")} == {
+        "total": 6,
+        "passed": 1,
+        "failed": 2,
+        "unverified": 3,
+    }
+    groups = {g["cause"]: (g["count"], g["metrics"]) for g in summary["common_reasons"]}
+    assert groups == {
+        "metric_time_conflict": (2, ["good"]),
+        "group_mismatch": (1, ["bad"]),
+        "value_mismatch": (1, ["good"]),
+        "artifact_revision": (1, ["good"]),
+    }
+    assert batch.result["checks"][3]["query_diagnostic"] == diagnostic
+
+
+def test_summary_bounds_metric_names_without_truncating_check_count(setup_verifier):
+    state = setup_verifier
+    metrics = [f"count_{index}" for index in range(7)]
+    for metric in metrics:
+        state.sql_by_metric[metric] = state.sql_by_metric["bad"].replace(" AS bad", f" AS {metric}")
+    batch = state.verifier.verify_semantic_outputs([check(metric) for metric in metrics])
+    (reason,) = batch.result["summary"]["common_reasons"]
+    assert reason["count"] == len(metrics)
+    assert reason["metrics"] == metrics[:5]
+
+
 def test_result_key_mapping_and_parameterized_output_aliases(setup_verifier):
     state = setup_verifier
     original = state.semantic.query_metrics.side_effect
@@ -230,17 +355,18 @@ def test_changes_during_execution_cannot_publish_current_success(setup_verifier,
 
 
 @pytest.mark.parametrize(
-    "expected,actual,reason",
+    "expected,actual,reason,cause",
     [
-        ([], [], "Empty"),
-        ([{"k": "A", "v": None}], [{"k": "A", "v": None}], "NULL"),
-        ([{"k": "A", "v": 1}, {"k": "A", "v": 1}], [{"k": "A", "v": 1}], "duplicate"),
-        ([{"k": "A", "v": 1}], [{"k": "A", "wrong": 1}], "missing columns"),
+        ([], [], "Empty", "empty_results"),
+        ([{"k": "A", "v": None}], [{"k": "A", "v": None}], "NULL", "all_null"),
+        ([{"k": "A", "v": 1}, {"k": "A", "v": 1}], [{"k": "A", "v": 1}], "duplicate", "duplicate_keys"),
+        ([{"k": "A", "v": 1}], [{"k": "A", "wrong": 1}], "missing columns", "missing_columns"),
     ],
 )
-def test_incomparable_results_are_not_passes(expected, actual, reason):
+def test_incomparable_results_are_not_passes(expected, actual, reason, cause):
     result = compare_output_rows(expected, actual, "v", "v", {"k": "k"})
     assert result["status"] == "unverified" and reason in result["reason"]
+    assert result["cause"] == cause
 
 
 def test_null_zero_extra_groups_and_decimal_tolerance_are_compared_explicitly():

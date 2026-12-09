@@ -50,6 +50,7 @@ def _mock_agent_config(**attrs) -> Mock:
     """
     config = Mock()
     config.sql_read_only = False
+    config.policy_context = {}
     # PolicyRuntime treats ``active_plugin_names`` as an optional AgentConfig
     # protocol method.  A bare Mock fabricates that method and returns another
     # Mock, which is not a valid iterable once an earlier test has populated
@@ -57,9 +58,34 @@ def _mock_agent_config(**attrs) -> Mock:
     # security switches above so this helper behaves like an AgentConfig with
     # no active plugins.
     config.active_plugin_names.return_value = set()
+    config.get_plugin_profile.return_value = {}
     for key, value in attrs.items():
         setattr(config, key, value)
     return config
+
+
+def test_accessible_db_types_use_configured_adapter_before_connector_fallback():
+    config = _mock_agent_config(current_datasource="sales")
+    configs = {"sales": DbConfig(type="sqlserver"), "warehouse": {"type": "greenplum"}}
+    config.current_db_configs.return_value = configs
+    manager = Mock(spec=DBManager)
+    connector = Mock(dialect="postgresql")
+    connector.get_type.return_value = "postgres"
+    manager.get_conn.return_value = connector
+    with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+        tool = DBFuncTool(manager, agent_config=config, default_datasource="warehouse")
+    assert tool.accessible_db_types == ("greenplum", "mssql")
+    del configs["warehouse"]
+    assert tool.accessible_db_types == ("postgresql", "mssql")
+
+
+def test_single_connector_without_get_type_uses_its_dialect():
+    connector = SimpleNamespace(dialect="ClickZetta")
+    config = _mock_agent_config(current_datasource="other")
+    with patch("datus.tools.func_tool.database.SchemaWithValueRAG"):
+        tool = DBFuncTool(connector, agent_config=config)
+    assert tool.accessible_db_types == ("clickzetta",)
+    config.current_db_configs.assert_not_called()
 
 
 class TestDBFuncToolCompressorModelName:
@@ -220,7 +246,7 @@ class TestExecuteDDLStatementValidation:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector)
+            return DBFuncTool(connector, default_datasource="warehouse")
 
     @pytest.mark.parametrize(
         "sql",
@@ -310,7 +336,7 @@ class TestDBFuncToolExecuteWrite:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector)
+            return DBFuncTool(connector, default_datasource="warehouse")
 
     def test_execute_write_insert_success(self):
         mock_connector = Mock()
@@ -2148,7 +2174,7 @@ class TestDBFuncToolExecuteSql:
         ):
             mock_rag.return_value.schema_store.table_size.return_value = 0
             mock_sem.return_value.get_size.return_value = 0
-            return DBFuncTool(connector, agent_config=agent_config)
+            return DBFuncTool(connector, agent_config=agent_config, default_datasource="warehouse")
 
     @pytest.mark.asyncio
     async def test_registered_sql_passes_the_override_to_the_selected_connector(self, monkeypatch):
@@ -2183,6 +2209,38 @@ class TestDBFuncToolExecuteSql:
         assert [result["success"] for result in results] == [1, 1], results
         connector.execute_query.assert_any_call("SELECT 2 AS n", result_format="list", query_timeout_seconds=7)
         connector.execute_query.assert_any_call(sql, result_format="list")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_code, connector_error, expect_timeout_guidance",
+        [
+            ("500002", "read timeout", True),
+            (None, "error_code=500002, error_message=Connection to database timed out: read timeout", True),
+            (None, "error_code=500006, error_message=Unknown column", False),
+        ],
+    )
+    async def test_registered_sql_explains_connection_timeout_recovery(
+        self, error_code, connector_error, expect_timeout_guidance
+    ):
+        from datus.schemas.node_models import ExecuteSQLResult
+
+        connector = Mock(dialect="sqlite", supports_query_timeout_override=False)
+        connector.get_databases.return_value = []
+        connector.execute_query.return_value = ExecuteSQLResult(
+            success=False, error=connector_error, error_code=error_code
+        )
+        db = self._make_tool(connector)
+        tool = db.to_function_tool(db.execute_sql)
+        sql = "SELECT 1"
+
+        result = await tool.on_invoke_tool(None, json.dumps({"sql": sql}))
+
+        assert result["success"] == 0
+        assert result["result"] is None
+        assert result["error"].startswith(connector_error)
+        assert ("resubmitting the same SQL" in result["error"]) is expect_timeout_guidance
+        assert ("result is unverified" in result["error"]) is expect_timeout_guidance
+        connector.execute_query.assert_called_once_with(sql, result_format="list")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3082,7 +3140,7 @@ class TestExecuteSqlWriteLaundering:
     unit test: the console path had the same hole and was fixed on its own.
     """
 
-    def _tool(self, connector, policy_context):
+    def _tool(self, connector, policy_context, *, default_datasource="warehouse"):
         with (
             patch("datus.tools.func_tool.database.SchemaWithValueRAG") as rag,
             patch("datus.tools.func_tool.database.SemanticDatasetRAG") as sem,
@@ -3096,7 +3154,7 @@ class TestExecuteSqlWriteLaundering:
             config = _mock_agent_config()
             config.active_model.return_value.model = "gpt-4o"
             config.policy_context = policy_context
-            tool = DBFuncTool(connector, agent_config=config)
+            tool = DBFuncTool(connector, agent_config=config, default_datasource=default_datasource)
         return tool
 
     def _connector(self):
@@ -3126,9 +3184,28 @@ class TestExecuteSqlWriteLaundering:
         result = tool.execute_sql(sql)
 
         assert result.success == 0
-        assert "row-level policies" in result.error
+        assert "no implementation is loaded" in result.error
         connector.execute_ddl.assert_not_called()
         connector.execute_insert.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "entry,sql,method",
+        [
+            ("execute_sql", "INSERT INTO mine SELECT * FROM orders", "execute_insert"),
+            ("execute_write", "INSERT INTO mine SELECT * FROM orders", "execute_insert"),
+            ("execute_ddl", "CREATE TABLE mine AS SELECT * FROM orders", "execute_ddl"),
+        ],
+    )
+    @pytest.mark.parametrize("fixed,allowed", [("protected", False), ("native", True), (None, False)])
+    def test_write_reads_respect_connector_binding(self, datasource_policy, entry, sql, method, fixed, allowed):
+        connector = self._connector()
+        tool = self._tool(connector, {"tenant": "west"}, default_datasource=fixed)
+        result = getattr(tool, entry)(sql, datasource="other")
+        assert result.success == int(allowed), result.error
+        if allowed:
+            getattr(connector, method).assert_called_once_with(sql)
+        else:
+            getattr(connector, method).assert_not_called()
 
     def test_a_plain_write_still_runs(self):
         """Enabling a policy must not turn the agent read-only."""
@@ -3792,6 +3869,8 @@ class TestHeaderRowNormalisation:
             result = tool.load_file_as_table(path="book.xlsx", range="A1:B2")
         assert result.success == 0
         assert "inspect_only=true" in result.error
+        assert "register" in result.error.lower()
+        assert "omit" in result.error.lower()
         load.assert_not_called()
 
 
@@ -3962,6 +4041,40 @@ def test_persisted_artifact_binding_keeps_original_database_after_the_turn_switc
     assert tool._get_connector("warehouse") is current
     tool.close()
     manager.close()
+
+
+@pytest.mark.parametrize("dialect, expected_db", [("trino", ""), ("postgresql", "sales")])
+def test_persisted_artifact_replays_legacy_trino_schema(dialect, expected_db, monkeypatch):
+    manager = DBManager({"warehouse": DbConfig(type=dialect, catalog="iceberg")})
+    # Capture the configuration at the adapter boundary after DBManager resolves the saved coordinates.
+    build = Mock(return_value=Mock())
+    monkeypatch.setattr(manager, "_build_conn", build)
+    tool = DBFuncTool.__new__(DBFuncTool)
+    tool._db_manager = manager
+    saved = {"datasource": "warehouse", "catalog": "iceberg", "database": "sales", "schema": "sales"}
+    try:
+        tool.connector_for_execution_context(saved)
+        config = build.call_args.args[0]
+        assert (config.catalog, config.database or "", config.schema) == ("iceberg", expected_db, "sales")
+    finally:
+        tool.close()
+        manager.close()
+
+
+@pytest.mark.parametrize("schema", ["finance", ""])
+def test_persisted_trino_artifact_rejects_ambiguous_database(schema, monkeypatch):
+    manager = DBManager({"warehouse": DbConfig(type="trino")})
+    build = Mock()
+    monkeypatch.setattr(manager, "_build_conn", build)
+    tool = DBFuncTool.__new__(DBFuncTool)
+    tool._db_manager = manager
+    try:
+        with pytest.raises(ValueError, match="saved Trino"):
+            tool.connector_for_execution_context({"datasource": "warehouse", "database": "sales", "schema": schema})
+        build.assert_not_called()
+    finally:
+        tool.close()
+        manager.close()
 
 
 class TestDatasourceIdentity:

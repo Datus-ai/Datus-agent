@@ -31,6 +31,7 @@ from datus.schemas.action_history import (
     ActionRole,
     ActionStatus,
 )
+from datus.tools.db_tools.capabilities import get_effective_capabilities
 from datus.tools.db_tools.db_manager import DBManager
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_seconds
@@ -41,7 +42,6 @@ from datus.utils.sql_utils import (
     SQLType,
     is_single_statement,
     parse_sql_type,
-    write_statement_reads_data,
 )
 from datus.utils.time_utils import now_utc_iso
 
@@ -367,6 +367,21 @@ class CLIService:
                         errorCode=ErrorCode.SQL_EXECUTION_ERROR,
                         errorMessage="SQL execution was cancelled",
                     )
+                if request.database_name and connector.dialect == "databricks":
+                    return Result(
+                        success=False,
+                        errorCode=ErrorCode.INVALID_PARAMETERS,
+                        errorMessage="Select a schema for this datasource",
+                    )
+                if request.catalog_name is not None or request.schema_name is not None:
+                    capabilities = get_effective_capabilities(connector, connector.dialect)
+                    if "schema" in capabilities and "database" not in capabilities:
+                        if request.database_name:
+                            raise ValueError("Select a schema for this datasource")
+                        config = self.agent_config.datasource_configs[datasource]
+                        scope = config.schema_execution_context(datasource, request.catalog_name, request.schema_name)
+                        with self.db_manager.acquire_conn(datasource, context=scope) as scoped:
+                            return self._execute_resolved_sql(request, task_id, policy_context, datasource, scoped)
                 return self._execute_resolved_sql(request, task_id, policy_context, datasource, connector)
             finally:
                 execution_lock.release()
@@ -433,24 +448,21 @@ class CLIService:
             sql_type = parse_sql_type(request.sql_query, connector.dialect)
             is_write = sql_type in _WRITE_SQL_TYPES and is_single_statement(request.sql_query)
 
-            from datus.tools.policy_runtime import PolicyRuntime
+            from datus.tools.policy_runtime import write_read_policy_error
 
-            if (
-                is_write
-                and write_statement_reads_data(request.sql_query, connector.dialect)
-                and (policy_context or PolicyRuntime(self.agent_config).requires_bound_read(policy_context))
-            ):
-                # A write can carry a read: `CREATE TABLE mine AS SELECT * FROM
-                # orders` copies the rows a policy just filtered into a table no
-                # policy covers. The plugin cannot help — it hooks reads only —
-                # so on a project that has policies at all, a write that embeds
-                # a query is refused here.
-                message = (
-                    "This project has row-level policies or column masking, so a write statement that "
-                    "reads from a query is not allowed here — it would copy filtered "
-                    "rows into a table no policy covers. Create views and derived "
-                    "tables on the database side instead."
-                )
+            message = None
+            if is_write:
+                try:
+                    message = write_read_policy_error(
+                        request.sql_query,
+                        dialect=connector.dialect,
+                        agent_config=self.agent_config,
+                        policy_context=policy_context,
+                        datasource=datasource,
+                    )
+                except DatusException as exc:
+                    message = str(exc)
+            if message:
                 # Every other exit from here closes the action it opened;
                 # returning without doing so leaves it PROCESSING forever
                 # and the refusal never reaches the history.

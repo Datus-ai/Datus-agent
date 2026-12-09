@@ -9,6 +9,7 @@ import asyncio
 import threading
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, AsyncGenerator, Callable, Dict, List, Optional
@@ -154,6 +155,7 @@ class PendingInteraction:
     action_type: str = "request_choice"
     input_data: Optional[dict] = None
     created_at: datetime = field(default_factory=datetime.now)
+    expiry: Optional[Future[None]] = None
 
 
 class InteractionCancelled(Exception):
@@ -285,11 +287,14 @@ class InteractionBroker:
         self._output_queue.put_nowait(action)
         logger.debug(f"InteractionBroker: send queued action_type={action_type}")
 
-    async def request(self, events: List["InteractionEvent"]) -> List[List[str]]:
+    async def request(
+        self, events: List["InteractionEvent"], *, timeout_seconds: float | None = None
+    ) -> List[List[str]]:
         """Request user input. Blocks until user responds.
 
         Args:
             events: One or more InteractionEvent objects.
+            timeout_seconds: Optional time allowed to answer after the prompt is queued.
 
         Returns:
             ``List[List[str]]`` — one inner list per event.
@@ -299,6 +304,7 @@ class InteractionBroker:
             InteractionCancelled: The question itself was cancelled — the broker
                 was closed, or the user dismissed it (ESC submits ``[[""]]``).
                 Callers turn this into a tool-level "cancelled" result.
+            TimeoutError: The answer deadline passed before an answer was accepted.
             asyncio.CancelledError: The whole run is being cancelled. Propagates
                 untouched so the task actually dies; see the handler below.
         """
@@ -354,6 +360,7 @@ class InteractionBroker:
             self._output_queue.put_nowait(action)
         logger.debug(f"InteractionBroker: request queued with action_id={action_id}")
 
+        deadline = loop.call_later(timeout_seconds, self._expire, action_id) if timeout_seconds is not None else None
         try:
             result = await future
             logger.debug(f"InteractionBroker: received response for action_id={action_id}: {result}")
@@ -380,6 +387,47 @@ class InteractionBroker:
             # an ordinary tool result, and the LLM would carry on to its next
             # action — after the caller was told the run had stopped.
             raise
+        finally:
+            if deadline is not None:
+                deadline.cancel()
+
+    def watch_expiry(self, action_id: str) -> Future[None]:
+        """Signal a local collector when its prompt expires or is already gone.
+
+        The collector can block consumption of the action stream, so notify it
+        on the same deadline that enqueues the timeout notice.
+        """
+        with self._lock:
+            pending = self._pending.get(action_id)
+            if pending is not None:
+                if pending.expiry is None:
+                    pending.expiry = Future()
+                return pending.expiry
+        expired: Future[None] = Future()
+        expired.set_result(None)
+        return expired
+
+    def _expire(self, action_id: str) -> None:
+        with self._lock:
+            pending = self._pending.pop(action_id, None)
+        if pending is None or pending.future.done():
+            return
+        pending.future.set_exception(TimeoutError("No response to the permission prompt"))
+        if pending.expiry is not None:
+            pending.expiry.set_result(None)
+        if not self._closed:
+            self._output_queue.put_nowait(
+                ActionHistory(
+                    action_id=str(uuid.uuid4()),
+                    role=ActionRole.INTERACTION,
+                    status=ActionStatus.SUCCESS,
+                    action_type=pending.action_type,
+                    output={
+                        "content": "The permission request expired before it was answered.",
+                        "timed_out_interaction_id": action_id,
+                    },
+                )
+            )
 
     async def fetch(self) -> AsyncGenerator[ActionHistory, None]:
         """Async generator that yields ActionHistory objects for interactions."""

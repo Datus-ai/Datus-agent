@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from datus.api.models.base_models import Result
+from datus.api.models.config_models import ErrorCode as ApiErrorCode
 from datus.api.models.dashboard_models import (
     ArtifactFile,
     DashboardDetail,
@@ -47,18 +48,13 @@ from datus.tools.func_tool.dashboard_artifact_tools import render_dashboard_temp
 from datus.tools.func_tool.report_artifact_tools import _normalize_value
 from datus.utils.artifact_files import iter_artifact_files
 from datus.utils.artifact_output import artifact_output_root
-from datus.utils.exceptions import ErrorCode
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
 logger = get_logger(__name__)
 
 _MAX_QUERY_ROWS = 100_000
-# 25 MB total bundle ceiling — guards the wire response from a runaway
-# dashboard that ships every probe SQL alongside its JSX.
-_MAX_BUNDLE_BYTES: int = 25 * 1024 * 1024
-_MAX_FILES: int = 200
-
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -294,27 +290,14 @@ class DashboardService:
             return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
 
         files: List[ArtifactFile] = []
-        total_bytes = 0
         app_jsx_seen = False
 
         for path in file_paths:
-            if len(files) >= _MAX_FILES:
-                logger.warning("Truncated artifact files at %d entries for %s", _MAX_FILES, dashboard_slug)
-                break
             try:
                 content = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
             except OSError as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, dashboard_slug, exc)
                 return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
-            total_bytes += len(content.encode("utf-8"))
-            if total_bytes > _MAX_BUNDLE_BYTES:
-                logger.warning(
-                    "Dashboard %s exceeded %d-byte bundle limit; truncating to %d files",
-                    dashboard_slug,
-                    _MAX_BUNDLE_BYTES,
-                    len(files),
-                )
-                break
             rel = path.relative_to(dashboard_dir).as_posix()
             files.append(ArtifactFile(path=rel, content=content))
             if rel == "render/app.jsx":
@@ -453,6 +436,9 @@ class DashboardService:
             payload, _ = await asyncio.to_thread(execute)
             return Result(success=True, data=SqlQueryResultEnvelope(**payload.model_dump()))
         except Exception as exc:
+            if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
+                logger.exception("Datasource is locked for metric query", query_name=query.name)
+                return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
             if getattr(exc, "code", None) in {ErrorCode.POLICY_DENIED, ErrorCode.POLICY_DENIED.code}:
                 code = "POLICY_DENIED"
             elif "METRIC_MODEL_SNAPSHOT_MISSING" in str(exc):
@@ -592,6 +578,8 @@ class DashboardService:
             )
         except Exception as exc:
             logger.exception("Failed to resolve datasource for %s/%s: %s", dashboard_slug, query_slug, exc)
+            if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
+                return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
             return Result(
                 success=False,
                 errorCode="DATASOURCE_UNAVAILABLE",

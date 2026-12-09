@@ -6,7 +6,7 @@
 Unit tests for CompareNode (non-agentic synchronous wrapper).
 
 CI-level: zero external deps, zero network, zero API keys.
-CompareAgenticNode and LLM calls are mocked.
+LLM calls are mocked.
 """
 
 from unittest.mock import MagicMock, patch
@@ -184,23 +184,22 @@ class TestUpdateContextCompareNode:
 
 
 class TestExecuteCompare:
-    def test_execute_compare_returns_result(self):
-        node = _make_node()
-        with patch("datus.agent.node.compare_node.CompareAgenticNode") as mock_cls:
-            mock_cls._prepare_prompt_components.return_value = (
-                "sys",
-                "user",
-                [{"role": "system", "content": "sys"}],
-            )
-            mock_cls._parse_comparison_output.return_value = {
-                "explanation": "Looks correct",
-                "suggest": "None",
-            }
-            result = node._execute_compare()
+    def test_execute_compare_returns_result(self, real_agent_config):
+        node = _make_node(real_agent_config)
+        node.input.sql_context.sql_return = ""
+
+        result = node._execute_compare()
 
         assert result.success is True
-        assert result.explanation == "Looks correct"
-        assert result.suggest == "None"
+        assert result.explanation == "The SQL matches expectations."
+        assert result.suggest == "No changes needed."
+        messages = node.model.generate_with_json_output.call_args.args[0]
+        assert messages[0]["role"] == "system"
+        assert (
+            "If execution results are missing, explain which conclusions still need verification."
+            in messages[0]["content"]
+        )
+        assert "SELECT SUM(sales) FROM orders" in messages[1]["content"]
 
     def test_execute_compare_raises_when_not_compare_input(self):
         node = _make_node()

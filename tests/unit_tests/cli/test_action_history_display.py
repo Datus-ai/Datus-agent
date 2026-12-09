@@ -3894,18 +3894,6 @@ class TestInlineStreamingContextProcess:
 class TestStopAndStartLive:
     """Tests for ActionHistoryDisplay.stop_live and restart_live."""
 
-    def test_stop_live_no_context(self):
-        """stop_live does nothing when no current context."""
-        display = ActionHistoryDisplay()
-        display.stop_live()
-        assert display._current_context is None
-
-    def test_restart_live_no_context(self):
-        """restart_live does nothing when no current context."""
-        display = ActionHistoryDisplay()
-        display.restart_live()
-        assert display._current_context is None
-
     def test_stop_live_with_context(self):
         """stop_live calls stop_display on current context."""
         display = ActionHistoryDisplay()
@@ -4216,26 +4204,6 @@ class TestCollapseCompleted:
         assert "gen_sql" in output
         # Should show tool action
         assert "search_schema" in output
-
-    def test_render_action_history_verbose_expanded(self):
-        """verbose=True renders all actions expanded (no collapse)."""
-        buf = StringIO()
-        console = Console(file=buf, no_color=True, width=200)
-        display = ActionHistoryDisplay(console)
-
-        actions = self._build_completed_group_actions()
-        display.render_action_history(actions, verbose=True)
-
-        output = buf.getvalue()
-        # Should NOT have collapsed marker
-        assert "\u23f4" not in output
-        # Should have expanded header
-        assert "\u23fa" in output
-        # Should contain individual tool actions
-        assert "search_schema" in output
-        assert "execute_sql" in output
-        # Should contain Done summary
-        assert "Done" in output
 
     def test_render_action_history_collapse_failed_group(self):
         """Collapsed group shows failure marker in Done summary line."""

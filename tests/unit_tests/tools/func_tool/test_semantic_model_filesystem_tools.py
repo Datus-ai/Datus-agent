@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -122,8 +123,34 @@ def test_edit_file_rejects_selected_model_rename_and_preserves_editability(ident
 @pytest.mark.parametrize(
     "name,parameter,objects",
     [
-        ("upsert_osi_metrics", "metrics_json", [_osi_metric("revenue", "SUM(orders.amount)")]),
-        ("upsert_osi_datasets", "datasets_json", [{"name": "orders", "source": "analytics.orders"}]),
+        (
+            "upsert_osi_metrics",
+            "metrics_json",
+            [{**_osi_metric("revenue", "SUM(orders.amount)"), "datatype": "Decimal", "ai_context": None}],
+        ),
+        (
+            "upsert_osi_datasets",
+            "datasets_json",
+            [
+                {
+                    "name": "orders",
+                    "source": "SELECT amount, id FROM analytics.orders",
+                    "description": None,
+                    "unique_keys": [["id", "amount"]],
+                    "ai_context": {"vendor_context": ["sales"]},
+                    "custom_extensions": [{"vendor_name": "Example", "data": "source note"}],
+                    "fields": [
+                        {
+                            "name": "amount",
+                            "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "amount"}]},
+                            "label": None,
+                            "datatype": None,
+                            "dimension": {"is_time": False},
+                        }
+                    ],
+                }
+            ],
+        ),
     ],
 )
 async def test_write_tool_schema_and_invocation_accept_structured_arrays(
@@ -131,11 +158,57 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
 ):
     tool, target, _, _ = identity_tool([])
     exposed = next(t for t in SemanticModelEditingTools(tool.workspace).available_tools() if t.name == name)
-    variants = exposed.params_json_schema["properties"][parameter]["anyOf"]
-    assert {v["type"] for v in variants} == {"array", "string"}
+    schema = exposed.params_json_schema
+    array_schema = schema["properties"][parameter]
+    assert array_schema["type"] == "array"
+    assert "anyOf" not in array_schema
+    item_ref = array_schema["items"]["$ref"]
+    item_schema = schema["$defs"][item_ref.removeprefix("#/$defs/")]
+    assert set(item_schema["required"]) == {"name", "source" if parameter == "datasets_json" else "expression"}
+    assert all(shape["additionalProperties"] is False for shape in schema["$defs"].values())
+    ext_ref = item_schema["properties"]["custom_extensions"]["items"]["$ref"]
+    assert schema["$defs"][ext_ref.removeprefix("#/$defs/")]["properties"]["data"]["type"] == "string"
     payload = json.dumps(objects) if encoded else objects
     result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
     assert result["success"] == 1, result
+    collection = parameter.removesuffix("_json")
+    stored = yaml.safe_load(target.read_bytes())[collection][0]
+    extensions = stored.pop("custom_extensions")
+    assert stored == {key: value for key, value in objects[0].items() if key != "custom_extensions"}
+    assert [ext for ext in extensions if ext["vendor_name"] != "DATUS"] == objects[0].get("custom_extensions", [])
+    before_retry = target.read_bytes()
+    retry = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
+    assert retry["result"]["unchanged"] == [stored["name"]]
+    assert target.read_bytes() == before_retry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameter,valid,invalid,path,error_type",
+    [
+        ("datasets_json", {"name": "a", "source": "a"}, {"action": "create"}, "action", "extra_forbidden"),
+        ("metrics_json", _osi_metric("a", "COUNT(*)"), {"reason": "requested"}, "reason", "extra_forbidden"),
+        (
+            "metrics_json",
+            _osi_metric("a", "COUNT(*)"),
+            {"custom_extensions": [{"vendor_name": "Example", "data": {}}]},
+            "custom_extensions.0.data",
+            "string_type",
+        ),
+    ],
+)
+async def test_invalid_later_upsert_item_preserves_file(identity_tool, parameter, valid, invalid, path, error_type):
+    tool, target, state, _ = identity_tool([])
+    before = target.read_bytes()
+    name = "upsert_osi_" + parameter.removesuffix("_json")
+    exposed = next(t for t in SemanticModelEditingTools(tool.workspace).available_tools() if t.name == name)
+    batch = [valid, {**valid, "name": "b", **invalid}]
+    result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: batch}))
+    assert result["success"] == 0
+    errors = [(error["parameter"], error["type"]) for error in result["result"]["argument_errors"]]
+    assert errors == [(f"{parameter}.1.{path}", error_type)]
+    assert target.read_bytes() == before
+    state.require_selected_revision(target)
 
 
 @pytest.mark.asyncio
@@ -203,7 +276,7 @@ async def test_runner_replays_rejected_encoded_content_and_executes_corrected_re
                 output = [ResponseFunctionToolCall(arguments=raw_args, call_id="bad", name=name, type="function_call")]
             elif self.turn == 2:
                 call = next(item for item in input if item.get("type") == "function_call")
-                assert json.loads(call["arguments"])[parameter] == rejected
+                assert json.loads(call["arguments"]) == {}
                 feedback = next(item for item in input if item.get("type") == "function_call_output")
                 assert "Duplicate JSON key 'name'" in feedback["output"]
                 assert target.read_bytes() == before
@@ -247,13 +320,14 @@ async def test_runner_replays_rejected_encoded_content_and_executes_corrected_re
         assert target.read_bytes() != before
         calls = [item for item in await session.get_items() if item.get("type") == "function_call"]
         assert len(calls) == 2
-        assert json.loads(calls[0]["arguments"])[parameter] == rejected
-        assert json.loads(calls[1]["arguments"])[parameter] == json.dumps(objects)
+        assert json.loads(calls[0]["arguments"]) == {}
+        assert json.loads(calls[1]["arguments"])[parameter] == objects
     finally:
         session.close()
 
 
-def test_metric_upsert_assigns_and_preserves_host_uid(identity_tool):
+@pytest.mark.asyncio
+async def test_metric_upsert_assigns_and_preserves_host_uid(identity_tool):
     from datus.tools.semantic_tools.metric_identity import metric_uid
 
     tool, target, state, _ = identity_tool([])
@@ -268,12 +342,143 @@ def test_metric_upsert_assigns_and_preserves_host_uid(identity_tool):
     assert target.read_bytes() == first_content
     metric["description"] = "Updated definition"
     metric["custom_extensions"] = [{"vendor_name": "DATUS", "data": '{"uid":"model-mistake","unit":"USD"}'}]
-    assert SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(str(target), json.dumps([metric])).success == 1
+    exposed = next(
+        t for t in SemanticModelEditingTools(tool.workspace).available_tools() if t.name == "upsert_osi_metrics"
+    )
+    result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), "metrics_json": [metric]}))
+    assert result["success"] == 1, result
     updated = yaml.safe_load(target.read_bytes())["metrics"][0]
     assert metric_uid(updated) == uid
     assert json.loads(updated["custom_extensions"][0]["data"])["unit"] == "USD"
     assert updated["description"] == "Updated definition"
     state.require_selected_revision(target)
+
+
+@pytest.mark.parametrize("operation", ["upsert", "edit"])
+def test_cross_file_metric_collision_rejects_the_candidate(identity_tool, operation):
+    tool, target, _, _ = identity_tool([])
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: target.parent),
+    )
+    original = target.read_text()
+    metric = _osi_metric("peer_revenue", "SUM(orders.amount)")
+    private_dir = target.parent / "nested"
+    private_dir.mkdir()
+    (private_dir / "private.yml").write_text(
+        yaml.safe_dump({**yaml.safe_load(original), "name": "peer", "metrics": [metric]})
+    )
+
+    if operation == "upsert":
+        result = SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(str(target), [metric])
+    else:
+        result = tool.edit_file(str(target), "metrics: []", yaml.safe_dump({"metrics": [metric]}).strip())
+
+    assert result.success == 0
+    assert result.result["written"] is False
+    assert f"duplicate_metric: {metric['name']!r} conflicts with another artifact in this datasource" in result.error
+    assert str(private_dir) not in result.error
+    assert "private.yml" not in result.error
+    assert target.read_text() == original
+
+
+def test_update_keeps_existing_metric_despite_unrelated_sibling_conflicts(identity_tool):
+    metric = _osi_metric("revenue", "SUM(orders.amount)")
+    tool, target, _, _ = identity_tool([metric])
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: target.parent),
+    )
+    sibling = {
+        **yaml.safe_load(target.read_text()),
+        "name": "peer",
+        "metrics": [_osi_metric("peer_revenue", "SUM(orders.amount)")],
+    }
+    for name in ("a.yml", "b.yml"):
+        (target.parent / name).write_text(yaml.safe_dump(sibling))
+
+    result = SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(
+        str(target), [{**metric, "description": "Updated definition"}]
+    )
+
+    assert result.success == 1
+    assert result.result["updated"] == ["revenue"]
+    assert yaml.safe_load(target.read_text())["metrics"][0]["description"] == "Updated definition"
+
+
+def test_first_dataset_upsert_rechecks_model_name_after_planning(tmp_path, osi_schema_validator):
+    directory = tmp_path / "subject/semantic_models/warehouse"
+    directory.mkdir(parents=True)
+    target = directory / "sales.yml"
+    state = _planned_state(target)
+    tool = SemanticModelFilesystemTools(
+        root_path=str(tmp_path),
+        current_node="semantic_modeling",
+        mutation_guard=state.require_planned_path,
+        osi_target_state=state,
+    )
+    tool.workspace.agent_config = SimpleNamespace(project_root=tmp_path, current_datasource="warehouse")
+    (directory / "private.yml").write_text("version: 0.2.0.dev0\nname: sales\ndatasets: []\n")
+
+    result = SemanticModelEditingTools(tool.workspace).upsert_osi_datasets(
+        str(target), [{"name": "orders", "source": "orders"}]
+    )
+
+    assert result.success == 0
+    assert result.result["written"] is False
+    assert "duplicate_semantic_model: 'sales' conflicts with another artifact in this datasource" in result.error
+    assert "private.yml" not in result.error
+    assert not target.exists()
+
+
+def test_identity_mutation_lock_resolves_target_alias(identity_tool, tmp_path):
+    tool, target, _, _ = identity_tool([])
+    directory = tmp_path / "models"
+    directory.mkdir()
+    actual_target = directory / target.name
+    target.rename(actual_target)
+    target.symlink_to(actual_target)
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: directory),
+    )
+
+    with tool.workspace.identity_mutation_lock(target) as locked_directory:
+        assert locked_directory == directory
+
+
+def test_cross_file_metric_writes_serialize_across_tool_instances(tmp_path, osi_schema_validator):
+    directory = tmp_path / "subject/semantic_models/warehouse"
+    directory.mkdir(parents=True)
+    targets = [directory / "sales.yml", directory / "summary.yml"]
+    for target in targets:
+        target.write_text(
+            yaml.safe_dump(
+                {"version": "0.2.0.dev0", "name": target.stem, "datasets": [{"name": "orders", "source": "orders"}]}
+            )
+        )
+    ready = threading.Barrier(2, timeout=5)
+
+    def upsert(target):
+        tool = SemanticModelFilesystemTools(
+            root_path=str(tmp_path),
+            current_node="semantic_modeling",
+            osi_target_state=_bound_state(target, name=target.stem),
+        )
+        tool.workspace.agent_config = SimpleNamespace(project_root=tmp_path, current_datasource="warehouse")
+        ready.wait()
+        return SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(
+            str(target), [_osi_metric("revenue", "SUM(orders.amount)")]
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(upsert, targets))
+
+    assert sorted(result.success for result in results) == [0, 1]
+    errors = [result.error for result in results if result.error]
+    assert len(errors) == 1 and "duplicate_metric" in errors[0]
+    metrics = [m["name"] for target in targets for m in yaml.safe_load(target.read_text()).get("metrics", [])]
+    assert metrics == ["revenue"]
 
 
 @pytest.mark.parametrize("replacement", [[], [{"vendor_name": "DATUS", "data": '{"uid":"model-mistake"}'}]])

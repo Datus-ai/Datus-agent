@@ -684,7 +684,7 @@ class TestArtifactContextBlock:
         # static conclusions to surface.
         assert "insights.json" not in block
         # Dashboard-specific rule about runtime data is present.
-        assert "no precomputed data" in block
+        assert "no precomputed result rows" in block
         # Template suffix shows .sql.j2 not .sql.
         assert ".sql.j2" in block
 
@@ -1321,7 +1321,7 @@ class TestArtifactContextBlockInlining:
             }
         ]
         node = _make_report_with_queries(real_agent_config, slug="no_ins_layout", queries=queries)
-        block = node._render_artifact_context_block()
+        block = node._get_system_prompt()
         # Section absent (already covered by the prior test, but locking
         # the precondition here keeps this test self-contained).
         assert "### Confirmed Findings" not in block
@@ -1330,9 +1330,8 @@ class TestArtifactContextBlockInlining:
         assert "├── insights.json" not in block
         # Loaded_list sentence absent — pin the exact substring used in
         # the layout intro paragraph.
-        assert "analysis/insights.json, " not in block, (
-            "layout intro advertised insights.json as already-loaded even though no insights section rendered"
-        )
+        assert "analysis/insights.json" not in block
+        assert "insight:" not in block
         # Rule 1 preamble dropped the "confirmed insights" mention.
         assert "confirmed insights" not in block
         # Rule 6's POSITIVE form is absent (the "authoritative findings
@@ -1371,10 +1370,16 @@ class TestArtifactContextBlockInlining:
                 }
             ],
         )
-        block = node._render_artifact_context_block()
+        block = node._get_system_prompt()
         # Layout entry IS present (annotated with "inlined above").
         layout_lines = [line for line in block.splitlines() if "insights.json" in line and "inlined above" in line]
         assert layout_lines, "insights.json should be in the layout tree when actually inlined"
+        assert "**Cross-reference insights**" in block
+        assert "insight:high_concentration_q3" in block
+        assert "**`jsx-path` explains" in block
+        assert "answer from the JSX" in block
+        assert "queries/<name>.json" in block
+        assert "presentation tier — DO NOT READ" not in block
 
     def test_missing_subject_refs_skips_section(self, real_agent_config):
         """No subject_refs.json ⇒ no "Subject Library Scope" heading."""
@@ -1912,6 +1917,47 @@ _NO_DB_WHITELIST = (
 
 
 class TestToolsWhitelist:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls, kind", [(AskDashboardAgenticNode, "dashboard"), (AskReportAgenticNode, "report")])
+    @pytest.mark.parametrize(
+        "tools, readers",
+        [
+            ("filesystem_tools.*", {"read_file", "read_image", "glob", "grep"}),
+            ("filesystem_tools.write_file", set()),
+        ],
+        ids=["wildcard", "explicit-write"],
+    )
+    async def test_disk_filesystem_never_grants_writes(
+        self, real_agent_config, mock_llm_create, cls, kind, tools, readers
+    ):
+        slug = "readonly_artifact"
+        root = _seed_artifact(real_agent_config.project_root, kind, slug)
+        _register_ask_agent_with_tools(
+            real_agent_config, name=f"ask_{kind}", kind=kind, slug=slug, tools=f"db_tools.*, {tools}"
+        )
+        node = cls(node_id=f"ask_{kind}", description="Read artifact", node_type="chat", agent_config=real_agent_config)
+        try:
+            node._prepare_turn_tools()
+            names = _tool_names(node)
+            assert "execute_sql" in names
+            assert names & {"read_file", "read_image", "glob", "grep"} == readers
+            assert names.isdisjoint({"write_file", "edit_file", "delete_file", "export_query"})
+
+            path = root / "analysis" / "intent.md"
+            original = path.read_text()
+            filesystem = node.filesystem_func_tool
+            for result in (
+                filesystem.write_file("new.md", "new content"),
+                filesystem.edit_file("analysis/intent.md", original, "changed"),
+                filesystem.delete_file("analysis/intent.md"),
+            ):
+                assert result.success == 0
+                assert "read-only" in result.error.lower()
+            assert path.read_text() == original
+            assert not (root / "new.md").exists()
+        finally:
+            await node.aclose()
+
     @pytest.mark.parametrize("make_node", [_make_ask_report_with_tools, _make_ask_dashboard_with_tools])
     @pytest.mark.parametrize(
         "tools,expected",
@@ -1930,6 +1976,7 @@ class TestToolsWhitelist:
 
         node = make_node(real_agent_config, tools)
         context = node.context_search_tools
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert "search_metrics" not in _tool_names(node)
 
@@ -1943,10 +1990,11 @@ class TestToolsWhitelist:
                 }
             ]
         )
+        node._prepare_turn_tools()
         node._get_session_system_prompt()
         assert node.context_search_tools is context
         assert context.has_metrics is True
-        assert _tool_names(node) == expected
+        assert _tool_names(node) == expected | {"ask_user"}
 
     """An ask_* agent's LLM tool surface is determined SOLELY by ``tools``.
 
@@ -1998,21 +2046,32 @@ class TestToolsWhitelist:
         assert "execute_sql" in rules
         assert "describe_table" not in rules, "rules must not mention a db tool the whitelist dropped"
 
-    def test_dashboard_rule6_gates_ad_hoc_sql_on_execute_sql_only(self, real_agent_config):
-        """Dashboard rule 6 must advertise ad-hoc ``execute_sql`` ONLY when that
-        tool is exposed. A whitelist that keeps just ``describe_table`` leaves DB
-        access nominally present, but the model has no way to run SQL — so the
-        rule must take its no-execution form instead of telling it to run SQL."""
+    def test_schema_only_dashboard_prompt_uses_templates_and_params(self, real_agent_config):
+        """Schema introspection cannot run queries or supply dashboard result rows."""
         node = _make_ask_dashboard_with_tools(real_agent_config, "db_tools.describe_table")
         names = _tool_names(node)
         assert "describe_table" in names
         assert "execute_sql" not in names
 
-        rules = node._render_behavioral_rules_section()
-        assert "ad-hoc SQL via `execute_sql`" not in rules, (
-            "dashboard rule 6 must not advertise execute_sql when it is not whitelisted"
-        )
-        assert "live SQL execution is not enabled" in rules
+        prompt = node._get_system_prompt()
+        assert "`describe_table(...)`" in prompt
+        assert "list_tables" not in prompt
+        assert "execute_sql" not in prompt
+        assert "treat it as a request to run the equivalent SQL" not in prompt
+        assert "presentation tier — DO NOT READ" in prompt
+        assert "answer from the JSX" not in prompt
+        assert "**`jsx-path` explains" not in prompt
+        assert "queries/<name>.json" not in prompt
+
+        rule1 = prompt.split("1. **Answer from the inlined context first**", 1)[1].split("\n2.", 1)[0]
+        rule6 = prompt.split("\n6. ", 1)[1].split("\n7.", 1)[0]
+        for rule in (rule1, rule6):
+            assert "sample rows" not in rule
+            assert "inlined sample data" not in rule
+            assert "no precomputed result rows" in rule
+        assert "live SQL execution is not enabled" in rule6
+        assert "user-controllable filters" in rule6
+        assert "flag anything that would need a live query" in rule6
 
     def test_filesystem_tools_require_whitelist(self, real_agent_config):
         """Filesystem tools are gated like every other group — present only
@@ -2127,7 +2186,7 @@ class TestPromptToolConsistency:
         # db tools are not callable -> never advertised nor instructed.
         assert "**Database tools**" not in prompt
         assert "execute_sql" not in prompt
-        assert "`describe_table` / `execute_sql`" not in prompt
+        assert "describe_table" not in prompt
         # rule 1's live-data path reflects that db tools are unavailable.
         assert "live database tools are not enabled" in prompt
         # semantic tools ARE exposed (whitelisted + built on demand) -> advertised.
@@ -2146,7 +2205,9 @@ class TestPromptToolConsistency:
         assert node._db_tools_exposed() is True
         prompt = node._get_system_prompt()
         assert "**Database tools**" in prompt
-        assert "`describe_table` / `execute_sql`" in prompt
+        assert "use `describe_table` for fresh schema" in prompt
+        assert "use `execute_sql` for live row counts" in prompt
+        assert "`list_tables(...)`" in prompt
 
     def test_behavioral_rules_gate_db_guidance(self, real_agent_config):
         """``_render_behavioral_rules_section`` swaps the live-data clause based
@@ -2158,9 +2219,9 @@ class TestPromptToolConsistency:
         assert "execute_sql" not in rules
         assert "live database tools are not enabled" in rules
 
-    def test_table_schemas_section_gates_describe_table_when_no_db(self, real_agent_config):
+    def test_prompt_gates_describe_table_when_only_execute_sql_is_exposed(self, real_agent_config):
         """The schema snapshot's ``describe_table`` refresh hint is dropped when
-        db tools aren't whitelisted — the snapshot becomes the sole source."""
+        only SQL execution is whitelisted."""
         from datus.agent.node.base_artifact_ask_agentic_node import INLINE_SCHEMA_COLS_PER_TABLE
 
         slug = "schema_nodb"
@@ -2185,20 +2246,47 @@ class TestPromptToolConsistency:
             name="ask_schema_nodb",
             kind="report",
             slug=slug,
-            tools="filesystem_tools.*,date_parsing_tools.*",
+            tools="db_tools.execute_sql",
             blob=blob,
         )
         node = AskReportAgenticNode(
             node_id="x", description="d", node_type="chat", agent_config=real_agent_config, node_name="ask_schema_nodb"
         )
-        section = node._render_table_schemas_section()
-        assert "orders" in section  # snapshot still rendered
-        assert "live schema tools are not enabled" in section
-        # No describe_table suggestion anywhere — not the intro, the error hint,
-        # nor the truncation hint — since the tool isn't callable.
-        assert "describe_table(" not in section
-        assert "more columns not shown in this snapshot" in section  # truncation hint, no-db form
-        assert "schema unavailable in the snapshot" in section  # error hint, no-db form
+        prompt = node._get_system_prompt()
+        assert "`execute_sql(sql, datasource?)`" in prompt
+        assert "describe_table" not in prompt
+        assert "list_tables" not in prompt
+        assert "queries/<name>.json" not in prompt
+        assert "orders" in prompt
+        assert "live schema tools are not enabled" in prompt
+        assert "more columns not shown in this snapshot" in prompt
+        assert "schema unavailable in the snapshot" in prompt
+
+    @pytest.mark.parametrize("tool_name", ["glob", "grep"])
+    def test_discovery_only_report_prompt_omits_file_reads(self, real_agent_config, tool_name):
+        """A sampled snapshot still cannot be read with discovery tools alone."""
+        slug = "discovery_only_report"
+        root = _seed_artifact(real_agent_config.project_root, "report", slug)
+        _seed_query_files(
+            root,
+            "report",
+            [{"slug": "q", "result": _basic_query_result("q", rows=[{"v": n} for n in range(30)]), "sql": "SELECT 1"}],
+        )
+        _register_ask_agent_with_tools(
+            real_agent_config, name=slug, kind="report", slug=slug, tools=f"filesystem_tools.{tool_name}"
+        )
+        node = AskReportAgenticNode(
+            node_id=slug, description="d", node_type="chat", agent_config=real_agent_config, node_name=slug
+        )
+        prompt = node._get_system_prompt()
+        assert ("glob('queries/*.json')" in prompt) is (tool_name == "glob")
+        assert ("grep(pattern" in prompt) is (tool_name == "grep")
+        assert "read_file(" not in prompt
+        assert "first 2 of 30" in prompt
+        assert "queries/<name>.json" not in prompt
+        assert "presentation tier — DO NOT READ" in prompt
+        assert "answer from the JSX" not in prompt
+        assert "**`jsx-path` explains" not in prompt
 
     def test_dashboard_rule6_gated_when_no_db(self, real_agent_config):
         """ask_dashboard rule 6 must not promise ad-hoc ``execute_sql`` when the
@@ -2297,25 +2385,24 @@ class TestChatDecoupling:
         node._get_system_prompt()
         assert "load_skill" in _tool_names(node)
 
-    def test_web_tools_not_reinjected_after_prompt_build(self, real_agent_config):
-        """web_search/web_fetch stay out across a prompt build when ``web_tool``
-        isn't whitelisted — the same lazy-injection / snapshot-replay leak as
-        bash and skills, on the unified web tool group."""
+    def test_web_tools_stay_unmounted_without_whitelist(self, real_agent_config):
+        """Turn preparation honors the web tool group whitelist."""
         node = _make_ask_report_with_tools(
             real_agent_config, "date_parsing_tools.*,filesystem_tools.*", name="ask_noweb", slug="noweb"
         )
-        node._get_system_prompt()  # runs the lazy web-tool re-injection path
+        node._prepare_turn_tools()
+        node._get_system_prompt()
         leaked = {"web_search", "web_fetch"} & _tool_names(node)
-        assert not leaked, f"web tools leaked via prompt-build lazy injection: {sorted(leaked)}"
+        assert not leaked, f"web tools outside the whitelist: {sorted(leaked)}"
         assert node._web_tool is None
         assert node._builtin_web_tools == {"web_search": False, "web_fetch": False}
 
     def test_web_tools_present_when_whitelisted(self, real_agent_config):
-        """Symmetric to bash/skills: ``web_tool.*`` lets the web group mount
-        through the prompt build (the base injector resolves the backends)."""
+        """Turn preparation resolves the backends for an allowed web group."""
         node = _make_ask_report_with_tools(
             real_agent_config, "web_tool.*,filesystem_tools.*", name="ask_web", slug="withweb"
         )
+        node._prepare_turn_tools()
         node._get_system_prompt()
         from datus.tools.func_tool.web_tool import WebTool
 
@@ -2405,6 +2492,7 @@ async def test_empty_artifact_readers_keep_only_the_session_channel(real_agent_c
     for _ in range(2):
         node._rebuild_tools()
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert [tool.name for tool in captured_tools] == ["ask_user"]

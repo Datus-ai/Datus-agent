@@ -310,6 +310,7 @@ class MidTurnCompactor(AgentHooks):
         self.history_pending: Optional[List[Dict[str, Any]]] = None
         self._output_tokens: Optional[int] = None
         self._capacity_pressure: Optional[int] = None
+        self._major_error_reason: Optional[str] = None
         self._max_failures = max(1, int(max_failures))
         self._warned_no_context_length = False
         self.reset()
@@ -403,6 +404,7 @@ class MidTurnCompactor(AgentHooks):
         capacity = self._capacity()
         available = capacity.input_limit(self._output_tokens) if capacity is not None else None
         self._capacity_pressure = None
+        self._major_error_reason = None
         try:
             measured = self._check(projected)
             if measured is not None and available is not None and measured > available:
@@ -423,7 +425,12 @@ class MidTurnCompactor(AgentHooks):
             self._capacity_pressure = None
         final = rewritten if rewritten is not None else projected
         # Independent of the soft compactor's switches and failure breaker.
-        self._check(final)
+        try:
+            self._check(final)
+        except ContextCapacityError as exc:
+            if self._major_error_reason:
+                exc.add_note(f"Major compaction failed before the final capacity check: {self._major_error_reason}")
+            raise
         return final if final is not view else None
 
     def anchor_turn(self, items: List[Any]) -> None:
@@ -601,6 +608,7 @@ class MidTurnCompactor(AgentHooks):
             return None
         mode = result.get("mode", "noop")
         success = bool(result.get("success", False))
+        self._major_error_reason = result.get("major_error_reason")
         failed = (not success) or bool(result.get("major_error"))
         if failed:
             self._record_failure()

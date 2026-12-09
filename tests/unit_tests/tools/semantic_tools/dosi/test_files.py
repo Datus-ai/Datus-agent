@@ -10,6 +10,7 @@ from datus.agent.node.semantic_authoring import inspect_osi_semantic_model_inven
 from datus.api.services.database_service import DatasourceService
 from datus.storage.semantic_model.artifact_file import artifact_revision
 from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.files import _file_config, file_engine
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
@@ -55,7 +56,9 @@ def project(tmp_path):
     return tmp_path, model, config
 
 
-@pytest.mark.parametrize("entry", ["inventory", "api_get", "read", "grep", "source", "edit", "runtime", "package"])
+@pytest.mark.parametrize(
+    "entry", ["inventory", "api_get", "read", "grep", "source", "edit", "rejected_edit", "runtime", "package"]
+)
 def test_first_entry_loads_and_exposes_the_current_file(project, entry):
     root, path, config = project
     relative = path.relative_to(root).as_posix()
@@ -89,6 +92,17 @@ def test_first_entry_loads_and_exposes_the_current_file(project, entry):
         metric["description"] = "Edited after file loading"
         author.write("revenue", yaml.safe_dump(metric))
         assert yaml.safe_load(author.read("revenue").text)["description"] == metric["description"]
+    elif entry == "rejected_edit":
+        tool = SemanticModelFilesystemTools(root_path=str(root), current_node="semantic_modeling")
+        result = tool.edit_file(relative, "SUM(orders.amount)", "ROW_NUMBER() OVER (ORDER BY orders.amount)")
+        assert result.success == 0
+        assert result.result["written"] is False
+        assert "window_in_metric" in result.error
+        assert "The requested edit was not applied." in result.error
+        assert (
+            yaml.safe_load(path.read_text())["metrics"][0]["expression"]
+            == yaml.safe_load(MODEL)["metrics"][0]["expression"]
+        )
     else:
         runtime = DosiRuntime(DosiConfig(semantic_models_path=str(path.parent)))
         assert runtime.initialize() == {}

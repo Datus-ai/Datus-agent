@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Iterator, List, Optional
 
 import yaml
 
@@ -57,9 +58,11 @@ def requests_semantic_authoring(selections: list[str]) -> bool:
     return any(name.rsplit(".", 1)[-1] in AUTHORING_TOOL_NAMES for name in selections)
 
 
-def missing_semantic_target_guidance(available_tools: set[str]) -> str:
+def missing_semantic_target_guidance(available_tools: set[str], *, for_mutation: bool = False) -> str:
     """Describe the available steps for selecting the turn's semantic model."""
     message = "No semantic model is selected for this turn."
+    if for_mutation:
+        message = "If this turn requires a mutation, select its target first."
     discovery = "list_existing_osi_semantic_models"
     if f"semantic_tools.{discovery}" not in available_tools:
         return f"{message} Model discovery is unavailable for this agent."
@@ -70,6 +73,14 @@ def missing_semantic_target_guidance(available_tools: set[str]) -> str:
     ]
     if not targets:
         return f"{message} No target-selection tool is available for this agent."
+    if for_mutation:
+        steps = {
+            "bind_osi_semantic_model_target": "bind a valid existing target with bind_osi_semantic_model_target",
+            "plan_osi_semantic_model_target": (
+                "plan a new or repairable target with plan_osi_semantic_model_target (planning selects the target)"
+            ),
+        }
+        return f"{message} Call {discovery}, then {' or '.join(steps[name] for name in targets)}."
     return f"{message} Call {discovery}, then select a target with {' or '.join(targets)}."
 
 
@@ -91,6 +102,7 @@ class SemanticAuthoringSession:
         target_state: OsiSemanticModelTargetState | None = None,
         generation_evidence: GenerationEvidence | None = None,
         path_allowed: Callable[[Path], bool] | None = None,
+        missing_target_guidance: Callable[[], str] | None = None,
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
     ) -> None:
         if authoring_scope not in {"datasets", "full"}:
@@ -101,6 +113,7 @@ class SemanticAuthoringSession:
         self.osi_target_state = target_state or OsiSemanticModelTargetState()
         self.generation_evidence = generation_evidence or GenerationEvidence()
         self.path_allowed = path_allowed
+        self._missing_target_guidance = missing_target_guidance
         self.osi_target_tools = OsiSemanticModelTargetTools(
             agent_config,
             target_state=self.osi_target_state,
@@ -120,6 +133,7 @@ class SemanticAuthoringSession:
             path_allowed=path_allowed,
             target_state=self.osi_target_state if chat_identity is not None else None,
             chat_identity=chat_identity,
+            missing_target_guidance=missing_target_guidance,
         )
         self._runtime_db_context: Callable[[], dict[str, Any]] = lambda: {}
         self._reconciled_sha256 = ""
@@ -182,6 +196,7 @@ class SemanticAuthoringSession:
                 mutation_callback=self.record_mutation,
             )
             self.semantic_model_workspace = self.filesystem_func_tool.workspace
+            self.semantic_model_workspace.agent_config = self.agent_config
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
@@ -239,6 +254,8 @@ class SemanticAuthoringSession:
     def mutation_guard(self, path: Path) -> None:
         if self._reconciled_sha256:
             raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
+        if self.osi_target_state.selected is None and self._missing_target_guidance is not None:
+            raise ValueError(self._missing_target_guidance())
         self.osi_target_state.require_selected_path(path)
 
     def record_mutation(self, path: str | Path | None = None) -> None:
@@ -391,6 +408,22 @@ class SemanticAuthoringSession:
             or state.artifact_snapshot_path
         )
 
+    def has_pending_kb_reconcile(self) -> bool:
+        """Metric touches can need KB cleanup even when the YAML already matches."""
+        return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
+
+    def has_net_changes(self) -> bool:
+        state = self.osi_target_state
+        if not state.artifact_snapshot_path:
+            # A metric touch may request KB reconciliation without any file write.
+            return False
+        path = Path(state.artifact_snapshot_path)
+        try:
+            content = path.read_bytes()
+        except FileNotFoundError:
+            return state.artifact_snapshot_existed
+        return not state.artifact_snapshot_existed or content != state.artifact_snapshot_content
+
     @staticmethod
     def _metric_definitions(content: bytes) -> list[Any]:
         if not content:
@@ -433,6 +466,8 @@ class SemanticAuthoringSession:
         if state.last_error_code:
             raise RuntimeError("The semantic-model target remains unresolved after a failed selection.")
         if selected is None:
+            if self._missing_target_guidance is not None:
+                raise RuntimeError(self._missing_target_guidance())
             raise RuntimeError("semantic_modeling must plan or bind one exact semantic-model target before completion.")
 
         semantic_model_file = str(selected.get("semantic_model_file") or "").strip()
@@ -475,69 +510,87 @@ class SemanticAuthoringSession:
 
     def prepare_artifact(self) -> dict[str, Any]:
         """Apply host-owned identities before binding evidence to the final bytes."""
-        self._enforce_authoring_scope()
-        self.snapshot()
-        _, resolved, _ = self._selected_osi_artifact()
-        if self._reconciled_sha256:
+        with self._finalization_step("prepare"):
+            self._enforce_authoring_scope()
+            self.snapshot()
+            _, resolved, _ = self._selected_osi_artifact()
+            if self._reconciled_sha256:
+                return self.snapshot()
+            metric_uids = self.semantic_model_workspace.ensure_metric_uids(resolved)
+            uid_sync_names = self.generation_tools.metric_names_needing_uid_sync(resolved, metric_uids)
+            if uid_sync_names:
+                self.osi_target_state.record_metric_touch(resolved, None, uid_sync_names)
+            if self.authoring_scope == "datasets":
+                self._scope_metric_baseline = Path(resolved).read_bytes()
             return self.snapshot()
-        metric_uids = self.semantic_model_workspace.ensure_metric_uids(resolved)
-        uid_sync_names = self.generation_tools.metric_names_needing_uid_sync(resolved, metric_uids)
-        if uid_sync_names:
-            self.osi_target_state.record_metric_touch(resolved, None, uid_sync_names)
-        if self.authoring_scope == "datasets":
-            self._scope_metric_baseline = Path(resolved).read_bytes()
-        return self.snapshot()
 
     def validate_artifact(self) -> dict[str, Any]:
         """Validate the current artifact, preserving touched-metric compile requirements."""
-        self._enforce_authoring_scope()
-        self.snapshot()
-        _, resolved, model_name = self._selected_osi_artifact()
-        metric_names = self.generation_tools.extract_osi_metric_names(resolved)
-        present_metrics, _ = self.osi_target_state.partition_touched_metrics(metric_names)
-        validation_scope = "all" if metric_names else "semantic_model"
+        with self._finalization_step("revalidate"):
+            self._enforce_authoring_scope()
+            self.snapshot()
+            _, resolved, model_name = self._selected_osi_artifact()
+            metric_names = self.generation_tools.extract_osi_metric_names(resolved)
+            present_metrics, _ = self.osi_target_state.partition_touched_metrics(metric_names)
+            validation_scope = "all" if metric_names else "semantic_model"
 
-        artifact_validated = self.generation_evidence.semantic_artifact_validation_passed(
-            model_name,
-            resolved,
-            required_scope=validation_scope,
-        )
-        metrics_compiled = self.generation_evidence.compiled_validation_passed(resolved, present_metrics)
-        if not artifact_validated or (present_metrics and not metrics_compiled):
-            if not getattr(self, "semantic_tools", None):
-                raise RuntimeError(
-                    "The selected semantic model needs validation, but validate_semantic is unavailable."
-                )
-            validation_result = self.semantic_tools.validate_semantic(
-                scope=validation_scope,
-                semantic_model_name=model_name,
-            )
-            self.generation_evidence.record_validation_result(validation_result)
-            if not self._tool_succeeded(validation_result):
-                raise RuntimeError(
-                    f"validate_semantic failed before reconciling the semantic model: {self._tool_error(validation_result)}"
-                )
-            if not self.generation_evidence.record_semantic_artifact_validation(
+            artifact_validated = self.generation_evidence.semantic_artifact_validation_passed(
                 model_name,
                 resolved,
-                validation_scope=validation_scope,
-            ):
-                raise RuntimeError("Cannot bind semantic validation evidence to the planned OSI artifact.")
-
-        if self.osi_target_state.touched_metric_names and not self.generation_evidence.compiled_validation_passed(
-            resolved,
-            present_metrics,
-        ):
-            raise RuntimeError(
-                "validate_semantic did not produce current engine compile evidence for every present touched metric."
+                required_scope=validation_scope,
             )
+            metrics_compiled = self.generation_evidence.compiled_validation_passed(resolved, present_metrics)
+            if not artifact_validated or (present_metrics and not metrics_compiled):
+                if not getattr(self, "semantic_tools", None):
+                    raise RuntimeError(
+                        "The selected semantic model needs validation, but validate_semantic is unavailable."
+                    )
+                validation_result = self.semantic_tools.validate_semantic(
+                    scope=validation_scope,
+                    semantic_model_name=model_name,
+                )
+                self.generation_evidence.record_validation_result(validation_result)
+                if not self._tool_succeeded(validation_result):
+                    raise RuntimeError(
+                        f"validate_semantic failed before reconciling the semantic model: {self._tool_error(validation_result)}"
+                    )
+                if not self.generation_evidence.record_semantic_artifact_validation(
+                    model_name,
+                    resolved,
+                    validation_scope=validation_scope,
+                ):
+                    raise RuntimeError("Cannot bind semantic validation evidence to the planned OSI artifact.")
 
-        return self.snapshot()
+            if self.osi_target_state.touched_metric_names and not self.generation_evidence.compiled_validation_passed(
+                resolved,
+                present_metrics,
+            ):
+                raise RuntimeError(
+                    "validate_semantic did not produce current engine compile evidence for every present touched metric."
+                )
+
+            return self.snapshot()
+
+    @contextmanager
+    def _finalization_step(self, step: str) -> Iterator[None]:
+        try:
+            yield
+        except Exception as exc:
+            model_name = (self.osi_target_state.selected or {}).get("semantic_model_name")
+            target = f"semantic model {model_name!r}" if model_name else "the semantic model"
+            message = f"Could not {step} {target}."
+            exc.execution_error_context = message
+            logger.exception(message)
+            raise
 
     def reconcile_artifact(self) -> dict[str, Any]:
         """Project a prepared, validated revision into the KB; retain its rollback checkpoint."""
         prepared = self.prepare_artifact()
         snapshot = self.validate_artifact()
+        with self._finalization_step("sync the knowledge base for"):
+            return self._reconcile_validated_artifact(prepared, snapshot)
+
+    def _reconcile_validated_artifact(self, prepared: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
         _, resolved, _ = self._selected_osi_artifact()
         revision = snapshot["artifact_sha256"]
         with semantic_artifact_lock(Path(resolved), load_before_lock=False):
@@ -564,11 +617,12 @@ class SemanticAuthoringSession:
 
     def complete(self) -> dict[str, Any]:
         """Release rollback state only after the exact current revision reached the KB."""
-        snapshot = self.snapshot()
-        if not self._reconciled_sha256 or snapshot["artifact_sha256"] != self._reconciled_sha256:
-            raise RuntimeError("The current semantic-model revision has not been reconciled to the KB.")
-        self.osi_target_state.clear_artifact_snapshot()
-        return snapshot
+        with self._finalization_step("complete finalization for"):
+            snapshot = self.snapshot()
+            if not self._reconciled_sha256 or snapshot["artifact_sha256"] != self._reconciled_sha256:
+                raise RuntimeError("The current semantic-model revision has not been reconciled to the KB.")
+            self.osi_target_state.clear_artifact_snapshot()
+            return snapshot
 
     def finalize(self) -> str:
         self.reconcile_artifact()

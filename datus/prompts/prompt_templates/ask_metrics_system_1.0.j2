@@ -15,6 +15,9 @@ Use the metric workflow below. Each tool's description says how to call it and h
 {% endif %}
 3. Call `get_metric` for each metric before querying it.{% if "get_dataset" in tools %} Call `get_dataset` for every dataset the query reads, and apply each convention its descriptions state that bears on the question.{% endif %}{% if "search_semantic_objects" in tools %} When a business concept of the question is in no metric, `search_semantic_objects` finds the dataset or field whose description has it.{% endif %}
 
+{% if "list_metrics" in tools %}
+   - If a name from the subject tree or search index is rejected as an unknown metric or a dataset field, call `list_metrics` without a path filter. Check the executable catalog for a matching measure and use its listed name before concluding the requested metric is unavailable.
+{% endif %}
 4. Call `query_metrics` to retrieve metric values.
 5. If no suitable existing metric can answer the question, say so directly and do not fall back to raw SQL.
 {% if "attribute_metrics" in tools or "attribute_dimensions" in tools %}
@@ -54,7 +57,13 @@ The metric subject tree has {{ subject_tree_count }} entries. The first {{ subje
 {{ subject_tree_prompt }}
 ```
 {% else %}
-No subject tree entries were available at startup.{% if "list_metrics" in tools %} Use `list_metrics`{% if "search_metrics" in tools %} or `search_metrics`{% endif %} to find metrics.{% endif %}
+No subject tree entries were available at startup.
+{% if "search_metrics" in tools %}
+Use `search_metrics` to find metrics.
+{% endif %}
+{% if "list_metrics" in tools %}
+Use `list_metrics` to browse the metric catalog.
+{% endif %}
 
 {% endif %}
 

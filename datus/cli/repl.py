@@ -195,7 +195,7 @@ _LEGACY_PREFIX_HINTS: dict[str, str] = {
 class DatusCLI:
     """Main REPL for the Datus CLI application."""
 
-    def __init__(self, args, interactive: bool = True):
+    def __init__(self, args, interactive: bool = True, *, reload_config: bool = False):
         """Initialize the CLI with the given arguments."""
         self.args = args
         self.interactive = interactive
@@ -229,7 +229,8 @@ class DatusCLI:
         self.default_agent = ""
 
         # Load agent config first so path-dependent helpers use the configured home.
-        self.agent_config = load_agent_config(create_if_missing=True, **vars(self.args))
+        config_args = vars(self.args) | ({"reload": True} if reload_config else {})
+        self.agent_config = load_agent_config(create_if_missing=True, **config_args)
         # Stash the ``--report-dist`` CLI flag as a runtime override on
         # agent_config so ``gen_visual_report`` can pick it up at HTML compile
         # time without threading args through every layer (AgentConfig is a
@@ -563,7 +564,7 @@ class DatusCLI:
         segments.
         """
         try:
-            state = self._status_bar_provider.current_state()
+            state = self._status_bar_provider.current_state(use_cached_usage=True)
             return state.to_formatted_tokens()
         except Exception as e:  # pragma: no cover - defensive
             logger.debug(f"status bar render failed: {e}")
@@ -796,6 +797,7 @@ class DatusCLI:
         mode_lexers = {InputMode.SQL: sql_lexer, InputMode.BASH: bash_lexer}
         self.tui_app = DatusApp(
             status_tokens_fn=self._status_tokens_for_tui,
+            refresh_status_usage=lambda: self._status_bar_provider.refresh_session_totals(),
             dispatch_fn=self._dispatch_command_text,
             completer=completer,
             history=self.history,

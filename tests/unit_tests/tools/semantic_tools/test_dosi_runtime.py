@@ -860,6 +860,62 @@ def test_where_needs_context_keeps_the_condition(fake_binding):
     assert "applies to t.customer_value" in payload.message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message,hint",
+    [
+        (
+            "the group-by contains 2 time dimensions; name the one the time range applies to",
+            "pass time_dimension (e.g. --time-dimension orders.order_date, or metric_time)",
+        ),
+        ("group_by has several time items; name time_range.dimension", None),
+    ],
+    ids=["legacy", "v2"],
+)
+async def test_query_time_range_error_guidance(make_runtime, monkeypatch, message, hint):
+    candidates = ["orders.order_date", "orders.ship_date"]
+
+    def fail(*args, **kwargs):
+        raise QueryError(message, code="time_range_needs_dimension", candidates=candidates, hint=hint)
+
+    monkeypatch.setattr(FakeEngine, "compile", fail)
+    with pytest.raises(SemanticValidationException) as exc:
+        await make_runtime().query_metrics(
+            ["revenue"], dimensions=candidates, time_start="2025-01-01", time_end="2025-02-01", dry_run=True
+        )
+
+    payload = exc.value.payload
+    assert payload.code == "time_range_needs_dimension"
+    assert payload.candidates == candidates
+    serialized = payload.model_dump_json()
+    assert "time_dimension" not in serialized
+    assert "--time-dimension" not in serialized
+    assert "time_range.dimension" not in serialized
+    assert payload.suggested_retry is None
+    assert "dimensions" in payload.message
+    assert "time_start" in payload.hint and "time_end" in payload.hint
+    assert "where" in payload.hint and "lookback" in payload.hint
+
+
+@pytest.mark.asyncio
+async def test_non_ambiguous_time_range_error_keeps_native_guidance(make_runtime, monkeypatch):
+    message = "time_range.dimension names orders.amount, which is not a time field"
+    candidates = ["orders.order_date", "orders.ship_date"]
+
+    def fail(*args, **kwargs):
+        raise QueryError(message, code="time_range_needs_dimension", candidates=candidates)
+
+    monkeypatch.setattr(FakeEngine, "compile", fail)
+    with pytest.raises(SemanticValidationException) as exc:
+        await make_runtime().query_metrics(["revenue"], dimensions=candidates, time_start="2025-01-01", dry_run=True)
+
+    payload = exc.value.payload
+    assert payload.code == "time_range_needs_dimension"
+    assert payload.candidates == candidates
+    assert message in payload.message
+    assert payload.hint is None
+
+
 @pytest.mark.parametrize("code", ["lod_dimension_not_grouped", "window_exclude_not_grouped"])
 def test_a_missing_required_dimension_becomes_a_concrete_retry(fake_binding, code):
     from datus.tools.semantic_tools.dosi.errors import validation_error_from_query_error
@@ -1047,23 +1103,51 @@ def test_time_range_with_no_reachable_time_dimension_uses_metric_time(make_runti
 
 
 @pytest.mark.asyncio
-async def test_time_granularity_without_time_dimension_is_structured(make_runtime):
-    runtime = make_runtime()
+@pytest.mark.parametrize(
+    "metrics,expected",
+    [
+        (["revenue"], ["orders.booked_on", "orders.shipped_on"]),
+        (["revenue", "order_count"], ["orders.booked_on"]),
+        (["running_revenue"], []),
+        (["revenue", "running_revenue"], []),
+    ],
+)
+async def test_time_granularity_without_time_dimension_is_structured(make_runtime, monkeypatch, metrics, expected):
+    metric_time_fields = {
+        "revenue": ["orders.booked_on", "orders.shipped_on"],
+        "order_count": ["orders.booked_on", "refunds.created_on"],
+        "running_revenue": [],
+    }
+    original = FakeEngine.dimensions
+
+    def dimensions(engine, metric=None):
+        if metric is None:
+            return original(engine)
+        return [{"name": name, "is_time": True} for name in metric_time_fields[metric]]
+
+    monkeypatch.setattr(FakeEngine, "dimensions", dimensions)
     with pytest.raises(SemanticValidationException) as exc:
-        await runtime.query_metrics(metrics=["revenue"], dimensions=["orders.status"], time_granularity="day")
+        await make_runtime().query_metrics(metrics=metrics, dimensions=["orders.status"], time_granularity="day")
     payload = exc.value.payload
     assert payload.code == "time_grain_required"
-    assert payload.required_dimensions[0] == "metric_time"
-    assert payload.suggested_retry == {
-        "metrics": ["revenue"],
-        "dimensions": ["orders.status", "metric_time"],
-        "time_granularity": "day",
-    }
+    assert payload.required_dimensions == expected
+    assert payload.suggested_retry is None
+    assert "time_granularity" in payload.message
+    assert "dimensions" in payload.message
 
 
 @pytest.mark.asyncio
-async def test_dry_run_returns_sql_contract(make_runtime):
-    runtime = make_runtime(db_config={"type": "postgresql"})
+@pytest.mark.parametrize(
+    "config,target",
+    [
+        ({"db_config": {"type": "postgresql"}}, "postgres"),
+        ({"db_config": {"type": "external_sql"}}, "external_sql"),
+        ({"dialect": "External_SQL"}, "external_sql"),
+    ],
+)
+async def test_dry_run_returns_sql_contract(make_runtime, fake_binding, config, target):
+    fake_binding.DIALECTS.append("external_sql")
+    runtime = make_runtime(**config)
     result = await runtime.query_metrics(metrics=["revenue"], dry_run=True)
     assert result.columns == ["sql"]
     assert result.data == [{"sql": "SELECT 1 AS compiled"}]
@@ -1072,8 +1156,7 @@ async def test_dry_run_returns_sql_contract(make_runtime):
     assert result.metadata["outputs"] == [{"name": "revenue", "type": "metric"}]
     engine = FakeEngine.instances[-1]
     (call,) = engine.compile_calls
-    # postgresql (Datus vocabulary) normalized to postgres (engine dialect)
-    assert call["dialect"] == "postgres"
+    assert call["dialect"] == target
     assert call["pretty"] is True
     assert not engine.execute_calls
 
@@ -1283,7 +1366,10 @@ def test_list_semantic_models_maps_datasets(make_runtime):
 
 
 @pytest.mark.asyncio
-async def test_validate_semantic_maps_issues(make_runtime, fake_binding):
+async def test_validate_semantic_maps_issues(tmp_path, fake_binding):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
     def failing_validate(text):
         return {
             "valid": False,
@@ -1301,19 +1387,40 @@ async def test_validate_semantic_maps_issues(make_runtime, fake_binding):
                     "location": "metrics[0]",
                     "message": "no such column",
                     "hint": "did you mean amount?",
-                }
+                },
+                {
+                    "code": "unknown_column",
+                    "location": "metrics[1]",
+                    "message": "unknown field total",
+                    "hint": "did you mean amount?",
+                },
+                {
+                    "code": "unknown_column",
+                    "location": "metrics[2]",
+                    "message": "unknown field area",
+                    "hint": "did you mean region?",
+                },
             ],
         }
 
     fake_binding.validate = failing_validate
-    runtime = make_runtime()
+    _write_model(tmp_path / "orders.yaml", "orders_model", ["orders"])
+    _write_model(tmp_path / "users.yaml", "users_model", ["users"])
+    runtime = DosiRuntime(DosiConfig(semantic_models_path=str(tmp_path)))
     result = await runtime.validate_semantic()
     assert result.valid is False
-    assert len(result.issues) == 2
+    assert len(result.issues) == 8
     assert result.issues[0].severity == "warning"
     assert result.issues[0].location == "<document>"
     assert "unknown_column" in result.issues[1].message
     assert "did you mean amount?" in result.issues[1].message
+    assert result.issues[2].location == "metrics[1]"
+    assert "unknown field total" in result.issues[2].message
+    assert "did you mean region?" in result.issues[3].message
+    assert sum(issue.message.count("did you mean amount?") for issue in result.issues) == 1
+    assert sum(issue.message.count("did you mean region?") for issue in result.issues) == 1
+    for filename in ("orders.yaml", "users.yaml"):
+        assert sum(f"[semantic_model_file={filename}]" in issue.message for issue in result.issues) == 4
 
 
 @pytest.mark.asyncio
@@ -1772,6 +1879,27 @@ async def test_targeted_validation_rejects_duplicate_metric_in_sibling_file(
     )
     assert unrelated.valid is True
     assert unrelated.issues == []
+
+
+@pytest.mark.asyncio
+async def test_pinned_validation_checks_live_nested_identity_without_compiling_siblings(make_runtime, model_file):
+    subdir = model_file.parent / "nested"
+    subdir.mkdir()
+    _write_model(model_file, "sales", ["revenue"])
+    _write_model(subdir / "unrelated.yaml", "other", ["orders_count"])
+    _write_model(subdir / "other.yaml", "other", ["orders_count"])
+    runtime = make_runtime(semantic_models_path=str(model_file.parent / ".." / model_file.parent.name))
+
+    initial = await runtime.validate_semantic()
+    assert initial.valid is True
+    assert set(initial.metadata["artifact_sha256"]) == {str(model_file.resolve())}
+
+    _write_model(subdir / "private.yaml", "private", ["revenue"])
+    result = await runtime.validate_semantic()
+    assert result.valid is False
+    assert len(result.issues) == 1
+    assert "duplicate_metric: 'revenue' conflicts with another artifact in this datasource" in result.issues[0].message
+    assert "private.yaml" not in result.issues[0].message
 
 
 # ---------------------------------------------------------------------------

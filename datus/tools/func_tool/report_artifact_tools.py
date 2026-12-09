@@ -26,6 +26,7 @@ real-world (~25 KB) reports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -64,6 +65,7 @@ from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.metric_artifact_tools import MetricArtifactToolsMixin, _arrow_column_type
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.artifact_output import artifact_output_root, current_artifact_slug_factory
+from datus.utils.artifact_preview import cache_verified_result_metadata
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -203,9 +205,10 @@ class _QueryResultTooLarge(ValueError):
     pass
 
 
-def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> str:
     """Write the existing wire format incrementally in the private staging directory."""
     encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=_normalize_value)
+    digest = hashlib.sha256()
     remaining = _MAX_QUERY_BYTES
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb", buffering=64 * 1024) as stream:
@@ -217,6 +220,8 @@ def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> None:
             if remaining < 0:
                 raise _QueryResultTooLarge
             stream.write(data)
+            digest.update(data)
+    return digest.hexdigest()
 
 
 def _normalized_query_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -670,7 +675,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         try:
             with staged_query_files(self.queries_dir, name, remove_suffixes=(".metric.json",)) as staging:
-                _write_staged_query_json(staging / json_path.name, payload)
+                revision = _write_staged_query_json(staging / json_path.name, payload)
                 brief_err = write_query_brief(
                     staging,
                     name=name,
@@ -692,6 +697,14 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
             )
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Failed to persist query files: {exc}")
+
+        metadata = {key: value for key, value in payload.items() if key != "rows"}
+        metadata["result_revision"] = revision
+        cache_verified_result_metadata(
+            json_path,
+            json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), default=_normalize_value),
+            revision,
+        )
 
         # Refresh recency; finalize derives sources from the saved query files.
         # Failure is a warning: log it without failing the

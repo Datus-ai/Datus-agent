@@ -1,6 +1,7 @@
 """Structured subagent results must render consistently live and on replay."""
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -305,7 +306,10 @@ async def test_chat_history_keeps_json_without_legacy_prompt_provenance(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("appended_version", ["0.9", "1.1"])
-async def test_modern_chat_prompt_ignores_legacy_examples_appended_to_snapshot(real_agent_config, appended_version):
+@pytest.mark.parametrize("frozen", [False, True], ids=["current", "pre-routing"])
+async def test_modern_chat_prompt_ignores_legacy_examples_appended_to_snapshot(
+    real_agent_config, appended_version, frozen
+):
     session_id = "chat_session_modern_prompt"
     storage = SessionManager(session_dir=real_agent_config.session_dir)
     session = storage.get_session(session_id)
@@ -317,7 +321,12 @@ async def test_modern_chat_prompt_ignores_legacy_examples_appended_to_snapshot(r
         ]
     )
     prompts = PromptManager(agent_config=real_agent_config)
-    prompt = prompts.render_template("chat_system", version="1.2")
+    if frozen:
+        # Stored render from 73842ea66. Changes to the shipped Jinja template must
+        # still recognize these bytes when historical metadata says 0.9.
+        prompt = (Path(__file__).parent / "fixtures/chat_system_1.2_pre_routing.txt").read_bytes().decode("utf-8")
+    else:
+        prompt = prompts.render_template("chat_system", version="1.2")
     prompt += "\n\n" + prompts.render_template("chat_system", version=appended_version)
     storage.save_system_prompt_snapshot(
         session_id, prompt, {"node_name": "chat", "system_prompt_template": "chat_system", "prompt_version": "0.9"}

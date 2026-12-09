@@ -136,3 +136,17 @@ def test_managed_plugin_runtime_clears_environment_on_timeout(monkeypatch, tmp_p
     )
     assert run_frame.f_locals["env"] == {}
     assert sentinel not in str(raised.value)
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["failed-login", "timed-out-login"])
+def test_sensitive_stdin_is_not_retained_in_child_diagnostics(tmp_path, timeout):
+    program = (
+        "import sys,time; value=sys.stdin.readline(); print(value, flush=True); "
+        "print(value, file=sys.stderr, flush=True); " + ("time.sleep(30)" if timeout else "sys.exit(9)")
+    )
+    password = "login-test-sentinel"
+    with pytest.raises(subprocess.TimeoutExpired if timeout else subprocess.CalledProcessError) as raised:
+        _runtime(tmp_path).run("-c", program, stdin=password + "\n", sensitive_stdin=True, timeout=1)
+    assert raised.value.stdout is None
+    assert raised.value.stderr is None
+    assert password not in "".join(traceback.format_exception(raised.value))

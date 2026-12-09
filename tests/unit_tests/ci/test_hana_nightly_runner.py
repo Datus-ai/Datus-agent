@@ -90,7 +90,7 @@ def _harness(command=None):
             'run_with_agent_home() { shift 2; "$@"; }',
             'sudo() { printf "sudo:%s\\n" "$*" >> "$LOG_FILE"; shift; if [[ "$1" == --preserve-env=* ]]; then shift; fi; "$@"; }',
             'uv() { shift; if [ "$1" = --no-sync ]; then shift; fi; if [ "$1" = pytest ]; then shift; "$PYTHON" "$OBSERVER" "$@"; else shift; "$PYTHON" "$@"; fi; }',
-            'compose_cmd() { printf "compose:%s:%s\\n" "$1" "$3" >> "$LOG_FILE"; if [ "$3" = down ] && [ "${FAIL_AT:-}" = cleanup ]; then return 6; fi; return 0; }',
+            'compose_cmd() { printf "compose:%s:%s\\n" "$1" "$3" >> "$LOG_FILE"; if [ "$3" = exec ]; then printf driver; fi; if [ "$3" = down ] && [ "${FAIL_AT:-}" = cleanup ]; then return 6; fi; return 0; }',
             'compose_up() { printf "up:%s\\n" "$2" >> "$LOG_FILE"; if [ "${FAIL_AT:-}" = up ]; then test_exit_code=5; return 5; fi; }',
             'compose_down() { compose_cmd "$2" "$1" down || true; }',
             'run_logged() { shift; "$@"; last_command_exit_code=$?; if [ "$last_command_exit_code" -ne 0 ]; then test_exit_code=$last_command_exit_code; fi; }',
@@ -322,3 +322,44 @@ def test_scheduled_group_runs_all_hana_agent_cases_after_other_compose_groups(tm
     assert "tests/integration/agent/test_hana_chat_agentic.py" in executed["args"]
     assert "--fail-on-skip" in executed["args"]
     assert source.index(command) > source.index('run_compose_suite "GaussDB Adapter Tests" ')
+
+
+@pytest.mark.parametrize(
+    "scenario,expected_events",
+    [
+        ("recovers", ["prepare", "ready", "probe", "pytest", "cleanup"]),
+        ("timeout_again", ["prepare", "ready", "probe", "cleanup"]),
+        ("wrong_result", ["prepare", "ready", "probe", "cleanup"]),
+        ("authentication", ["prepare", "ready", "cleanup"]),
+    ],
+)
+def test_hana_rechecks_only_a_timed_out_dedicated_user_query(tmp_path, scenario, expected_events):
+    env = _environment(tmp_path)
+    env["PROBE_SCENARIO"] = scenario
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(ROOT)])
+    scripts = Path(env["DB_ADAPTERS_ROOT"]) / "datus-hana/scripts"
+    ready = scripts / "wait_for_hana.py"
+    ready.write_text(
+        ready.read_text().replace(
+            "sys.exit(8 if os.environ.get('FAIL_AT')=='ready' else 0)",
+            "from datus_db_core import DatusDbException, ErrorCode\n"
+            "detail = 'authentication failed' if os.environ['PROBE_SCENARIO'] == 'authentication' else "
+            "'HANA connection failed (code=-10807): [89012] Socket recv timeout'\n"
+            "raise DatusDbException(ErrorCode.DB_CONNECTION_FAILED, message=detail)",
+        )
+    )
+    package = tmp_path / "datus_hana"
+    package.mkdir()
+    (package / "testing.py").write_text("import os\ndef config_from_env(): return os.environ['HANA_USER']")
+    (package / "__init__.py").write_text(
+        "import json, os\n"
+        "class HanaConnector:\n"
+        " def __init__(self, config): assert config == 'DATUS_TEST'\n"
+        " def test_connection(self):\n"
+        "  with open(os.environ['EVENTS'], 'a') as output: output.write(json.dumps({'event':'probe'})+'\\n')\n"
+        "  if os.environ['PROBE_SCENARIO'] == 'timeout_again': raise RuntimeError('persistent timeout')\n"
+        "  return os.environ['PROBE_SCENARIO'] == 'recovers'\n"
+    )
+    run = subprocess.run(["bash", "-c", _harness()], cwd=ROOT, env=env, text=True, capture_output=True, timeout=25)
+    assert run.returncode == (0 if scenario == "recovers" else 1), run.stdout + run.stderr
+    assert [json.loads(line)["event"] for line in Path(env["EVENTS"]).read_text().splitlines()] == expected_events

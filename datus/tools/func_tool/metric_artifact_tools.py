@@ -153,30 +153,30 @@ def execute_metric_artifact_query(
             detail = {**detail, "definition": match[1].get("detail", {})}
     values = {name: None for name in query.parameter_names()}
     values.update(params or {})
-    from datus.tools.policy_runtime import MetricReadDecision, PolicyRuntime
+    from datus.tools.policy_runtime import PolicyRuntime
     from datus.tools.read_observer import ReadObservation, notify_read
 
     # Match the SQL read path: an explicit empty context must not inherit tool privileges.
     effective_policy_context = db_tool.policy_context if policy_context is None else policy_context
     config = getattr(db_tool, "agent_config", None)
     policies = PolicyRuntime(config)
-    native_required = policies.has_bound_read_provider and policies.requires_bound_read(effective_policy_context)
+    datasource = binding["datasource"]
+    native_required = policies.has_bound_read_provider and policies.requires_bound_read(
+        effective_policy_context, datasource=datasource
+    )
     datasets = binding.get("datasets")
-    if (
-        not native_required
-        and policies.has_metric_policies
-        and (not isinstance(datasets, list) or not datasets or any(not isinstance(name, str) for name in datasets))
-    ):
-        raise DatusException(ErrorCode.POLICY_DENIED, message="Metric policy datasets could not be resolved")
+    resolved_datasets = (
+        set(datasets)
+        if isinstance(datasets, list) and datasets and all(isinstance(name, str) for name in datasets)
+        else None
+    )
     arguments = metric_query_arguments(query, values)
-    decision = (
-        MetricReadDecision(allowed=True, where=arguments.get("where"))
-        if native_required
-        else policies.before_metric_read(
-            datasets=set(datasets or []),
-            where=arguments.get("where"),
-            policy_context=effective_policy_context,
-        )
+    decision = policies.before_metric_read(
+        datasets=resolved_datasets,
+        where=arguments.get("where"),
+        policy_context=effective_policy_context,
+        datasource=datasource,
+        native_sql_execution=native_required,
     )
     if not decision.allowed:
         raise DatusException(ErrorCode.POLICY_DENIED, message=decision.reason or "Metric policy denied the query")
@@ -196,7 +196,6 @@ def execute_metric_artifact_query(
     sql = (compiled.metadata or {}).get("sql")
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError("metric engine returned no compiled SQL")
-    datasource = binding["datasource"]
     config = getattr(runtime, "config", None)
     db_config = getattr(config, "db_config", None)
     coordinates = saved.execution_context if saved else None
@@ -498,6 +497,10 @@ class MetricArtifactToolsMixin:
             with staged_query_files(self.queries_dir, name, remove_suffixes=(".sql", ".sql.j2")) as staging:
                 for filename, content in files.items():
                     _atomic_write_text(staging / filename, content + "\n")
+            if kind == "report":
+                from datus.utils.artifact_preview import cache_result_metadata
+
+                cache_result_metadata(self.queries_dir / f"{name}.json", files[f"{name}.json"] + "\n")
             artifact_dir = self.dashboard_dir if kind == "dashboard" else self.report_dir
             warning = touch_manifest_after_save(artifact_dir / "manifest.json", timestamp=payload.executed_at)
             return self.target.record_mutation(

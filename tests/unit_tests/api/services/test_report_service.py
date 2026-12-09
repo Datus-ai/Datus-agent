@@ -374,25 +374,136 @@ async def test_report_missing_app_jsx_reports_not_found(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("short_by", [0, 1])
-async def test_bundle_limit_counts_utf8_bytes_and_preserves_line_endings(tmp_path, monkeypatch, short_by):
-    from datus.api.services import report_service
-
-    report_dir = _write_report(tmp_path, render_files={"app.jsx": _SAMPLE_APP_JSX})
-    marker = "// currency: \u20ac\r\n"
-    optional = report_dir / "render" / "z.jsx"
-    optional.write_bytes(marker.encode("utf-8"))
-    files = report_service._iter_artifact_files(report_dir)
-    assert files[-1] == optional
-    byte_count = sum(p.stat().st_size for p in files)
-    monkeypatch.setattr(report_service, "_MAX_BUNDLE_BYTES", byte_count - short_by)
+async def test_online_detail_keeps_all_code_and_analysis_above_old_bundle_limits(tmp_path: Path):
+    """Large saved results cannot crowd the entry point or source metadata out."""
+    report = _write_report(tmp_path)
+    payload = {
+        "executed_at": "2026-11-30",
+        "row_count": 1,
+        "columns": [{"name": "value", "type": "string"}],
+        "rows": [{"value": "x" * (5 * 1024 * 1024)}],
+        "datasource_id": "source1",
+    }
+    for i in range(6):
+        (report / "queries" / f"large_{i}.json").write_text(json.dumps(payload))
+    for i in range(210):
+        (report / "render" / f"part_{i}.jsx").write_text("export default () => null")
+    (report / "analysis").mkdir()
+    (report / "analysis" / "suggested_questions.json").write_text('[{"question":"Why?"}]')
     result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")
-    assert result.success
-    contents = {f.path: f.content for f in result.data.files}
-    if short_by:
-        assert "render/z.jsx" not in contents
-    else:
-        assert contents["render/z.jsx"] == marker
+    assert result.success is True
+    files = {file.path: file.content for file in result.data.files}
+    assert "render/app.jsx" in files
+    assert "render/part_209.jsx" in files
+    assert json.loads(files["analysis/suggested_questions.json"])[0]["question"] == "Why?"
+    metadata = json.loads(files["queries/large_5.json"])
+    assert metadata["row_count"] == 1
+    assert metadata["datasource_id"] == "source1"
+    assert "rows" not in metadata
+    assert sum(len(content) for content in files.values()) < 100_000
+
+
+@pytest.mark.asyncio
+async def test_report_queries_use_saved_rows_and_full_publish_keeps_them(tmp_path: Path):
+    report = _write_report(
+        tmp_path,
+        queries={
+            "q.sql": "SELECT value",
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds1",
+                    "row_count": 1,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [{"value": 42}],
+                }
+            ),
+        },
+    )
+    service = ReportService()
+    detail = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    metadata = next(file for file in detail.data.files if file.path == "queries/q.json")
+    assert "rows" not in json.loads(metadata.content)
+    result = await service.run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q")
+    assert result.success is True
+    assert result.data["rows"] == [{"value": 42}]
+    assert result.data["sql"] == "SELECT value"
+    full = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001", include_query_results=True)
+    saved = next(file for file in full.data.files if file.path == "queries/q.json")
+    assert json.loads(saved.content)["rows"] == result.data["rows"]
+    (report / "queries" / "q.json").write_text(
+        json.dumps(
+            {
+                "executed_at": "2026-11-30",
+                "datasource_id": "ds1",
+                "row_count": 0,
+                "columns": [{"name": "value", "type": "integer"}],
+                "rows": [],
+            }
+        )
+    )
+    fresh = await service.get_detail(project_files_root=tmp_path, report_slug="demo_001")
+    assert (
+        json.loads(next(file for file in fresh.data.files if file.path == "queries/q.json").content)["row_count"] == 0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_slug", ["../outside", "q.json", "", "/etc/passwd"])
+async def test_query_rejects_path_inputs(tmp_path: Path, query_slug: str):
+    _write_report(tmp_path)
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug=query_slug)
+    assert not result.success
+
+
+@pytest.mark.asyncio
+async def test_query_cannot_read_a_symlink_outside_the_report(tmp_path: Path):
+    report = _write_report(tmp_path)
+    outside = tmp_path / "secret.json"
+    outside.write_text('{"secret":"must not be read"}')
+    (report / "queries" / "escape.json").symlink_to(outside)
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="escape")
+    assert not result.success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_sql", [None, "SELECT 42 AS value -- saved"])
+@pytest.mark.parametrize(
+    "metric, generated_sql",
+    [
+        ("null", None),
+        ("[]", None),
+        ('"corrupt"', None),
+        ("123", None),
+        ("false", None),
+        ("{broken", None),
+        ('{"generated_sql": ["invalid"]}', None),
+        ('{"generated_sql": "SELECT 42 AS value -- metric"}', "SELECT 42 AS value -- metric"),
+    ],
+)
+async def test_query_preserves_saved_rows_when_optional_metric_sql_is_invalid(
+    tmp_path, saved_sql, metric, generated_sql
+):
+    _write_report(
+        tmp_path,
+        queries={
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds1",
+                    "row_count": 1,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [{"value": 42}],
+                    "sql": saved_sql,
+                }
+            ),
+            "q.metric.json": metric,
+        },
+    )
+    result = await ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q")
+    assert result.success is True, result.errorMessage
+    assert result.data["rows"] == [{"value": 42}]
+    assert result.data["sql"] == (generated_sql or saved_sql)
 
 
 @pytest.mark.asyncio
@@ -406,13 +517,13 @@ async def test_report_reads_share_capacity_across_service_instances(tmp_path, mo
     load = ReportService._read_detail
     results = []
 
-    async def paused_load(root, slug):
+    async def paused_load(root, slug, include_query_results):
         nonlocal entered
         entered += 1
         if entered == 2:
             both_reading.set()
         await release.wait()
-        return await load(root, slug)
+        return await load(root, slug, include_query_results)
 
     async def read():
         result = await ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001")

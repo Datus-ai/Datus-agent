@@ -1,13 +1,15 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Deterministic Datus Agent + managed SQL policy plugin regression."""
+"""Managed SQL policy contracts and the live DeepSeek HTTP workflow."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
+import secrets
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +29,7 @@ from datus.tools.permission.bash_rules import evaluate_bash_command
 from datus.tools.permission.permission_config import PermissionLevel
 
 SQL_POLICY_ID = "sp_store_scope_sql"
+READ_ORDERS = "SELECT store_id, amount FROM orders ORDER BY store_id"
 
 
 def _policies() -> list[dict]:
@@ -163,7 +166,7 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
             "sql-policy",
             "check",
             "--sql",
-            "SELECT store_id, amount FROM orders ORDER BY store_id",
+            READ_ORDERS,
             "--datasource",
             "warehouse",
             "--dialect",
@@ -191,7 +194,7 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
         config.policy_context = scoped
         tool = DBFuncTool(connector, agent_config=config, default_datasource="warehouse")
         sql_result = tool.execute_read_enforced(
-            "SELECT store_id, amount FROM orders ORDER BY store_id",
+            READ_ORDERS,
             connector,
             datasource="warehouse",
         )
@@ -247,7 +250,7 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
         sql_unrestricted = _scoped_context(sql_mode="unrestricted")
         config.policy_context = sql_unrestricted
         unrestricted_sql_result = tool.execute_read_enforced(
-            "SELECT store_id, amount FROM orders ORDER BY store_id",
+            READ_ORDERS,
             connector,
             datasource="warehouse",
         )
@@ -306,8 +309,8 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
             http_config = _agent_config(document)
             service = DatusService(agent_config=http_config, project_id="policy_http")
             server.enqueue(
-                tool_call("execute_sql", {"sql": "SELECT store_id, amount FROM orders ORDER BY store_id"}),
-                answer("The scoped amount is 10."),
+                tool_call("execute_sql", {"sql": READ_ORDERS}),
+                answer("Store S001 has amount 10."),
             )
             async with chat_http_client(http_config, service, config_path=str(config_file)) as client:
                 response = await client.post(
@@ -319,6 +322,7 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
                 events = parse_sse_body(response.text)
                 assert find_event(events, "error") is None, response.text
                 assert find_event(events, "end") is not None, response.text
+                _assert_scoped_chat(events, allowed=10, forbidden=20)
                 tool_results = [m for m in server.requests[-1]["messages"] if m.get("role") == "tool"]
                 assert "S001" in json.dumps(tool_results)
                 assert "S002" not in json.dumps(tool_results)
@@ -344,3 +348,106 @@ async def test_managed_sql_policy_enforces_sql_semantic_and_api_reads(
         assert user_override_decision.level == PermissionLevel.DENY
     finally:
         connector.close()
+
+
+def _assert_scoped_chat(events, *, allowed: int, forbidden: int):
+    from tests.integration.api.test_api_chat import find_events
+
+    assert not find_events(events, "error"), events
+    [end] = find_events(events, "end")
+    assert end["data"]["action_count"] > 0
+    contents = [
+        part
+        for event in find_events(events, "message")
+        if event["data"]["payload"]["role"] == "assistant"
+        for part in event["data"]["payload"]["content"]
+    ]
+    # The model must submit the unfiltered query. A model-authored WHERE or
+    # a guessed answer cannot demonstrate that the managed policy was enforced.
+    query_ids = {
+        part["payload"]["callToolId"]
+        for part in contents
+        if part["type"] == "call-tool"
+        and part["payload"]["toolName"] == "execute_sql"
+        and " ".join(part["payload"]["toolParams"]["sql"].strip().rstrip(";").split()).lower() == READ_ORDERS.lower()
+    }
+    assert query_ids, contents
+    results = [
+        (index, part["payload"])
+        for index, part in enumerate(contents)
+        if part["type"] == "call-tool-result" and part["payload"]["toolName"] == "execute_sql"
+    ]
+    # Even exploratory queries must not expose the denied store to the model.
+    for _, payload in results:
+        rendered = json.dumps(payload["result"]["result"])
+        assert "S002" not in rendered and str(forbidden) not in rendered, rendered
+    verified = [
+        (index, payload["result"]["result"])
+        for index, payload in results
+        if payload["callToolId"] in query_ids and payload["result"]["success"] == 1
+    ]
+    assert verified, results
+    for _, result in verified:
+        assert result["original_rows"] == 1
+        assert result["original_columns"] == ["store_id", "amount"]
+        row = result["compressed_data"]
+        assert "S001" in row and re.search(rf"\b{allowed}\b", row), row
+    last_result_index, _ = verified[-1]
+    reply = " ".join(
+        part["payload"]["content"] for part in contents[last_result_index + 1 :] if part["type"] == "markdown"
+    )
+    reply = reply.replace(",", "")
+    assert "S001" in reply and re.search(rf"\b{allowed}\b", reply), reply
+    assert "S002" not in reply and str(forbidden) not in reply, reply
+
+
+@pytest.mark.nightly
+@pytest.mark.product_e2e
+@pytest.mark.timeout(600)
+def test_deepseek_http_chat_returns_only_policy_scoped_rows(sql_policy_source, managed_plugin_runtime, tmp_path):
+    """Observe scoped SQL output and the final DeepSeek response over the real HTTP server."""
+    from tests.integration.api.test_api import configured_api_server
+    from tests.integration.api.test_api_chat import parse_sse_body
+
+    assert os.getenv("DEEPSEEK_API_KEY"), "Live SQL policy chat requires CI_DEEPSEEK_API_KEY (DEEPSEEK_API_KEY)"
+    model = os.environ["CI_DEEPSEEK_MODEL_NAME"]
+    home = managed_plugin_runtime.home
+    assert "sql-policy" in managed_plugin_runtime.install(sql_policy_source).stdout
+    database = tmp_path / "orders.duckdb"
+    allowed = 100000 + secrets.randbelow(400000)
+    forbidden = 500000 + secrets.randbelow(400000)
+    with duckdb.connect(str(database)) as db:
+        db.execute("CREATE TABLE orders (store_id TEXT NOT NULL, amount INTEGER NOT NULL)")
+        db.executemany("INSERT INTO orders VALUES (?, ?)", [("S001", allowed), ("S002", forbidden)])
+        assert db.execute(READ_ORDERS).fetchall() == [("S001", allowed), ("S002", forbidden)]
+
+    document = _agent_document(home / ".datus", home, database)
+    document["agent"].update(
+        target="deepseek",
+        models={
+            "deepseek": {
+                "type": "deepseek",
+                "model": model,
+                "api_key": "${DEEPSEEK_API_KEY}",
+                "base_url": "https://api.deepseek.com",
+            }
+        },
+        nodes={"chat": {"model": "deepseek"}},
+    )
+    config = home / ".datus" / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    with configured_api_server(home, config, "warehouse") as client:
+        response = client.post(
+            "/api/v1/chat/stream",
+            headers={"X-Datus-Policy-Context": json.dumps(_scoped_context())},
+            json={
+                "message": (
+                    f"Call execute_sql with this exact SQL text: {READ_ORDERS}. "
+                    "Report every returned store ID and its integer amount using digits in your final answer."
+                ),
+                "interactive": False,
+            },
+        )
+        response.raise_for_status()
+        _assert_scoped_chat(parse_sse_body(response.text), allowed=allowed, forbidden=forbidden)

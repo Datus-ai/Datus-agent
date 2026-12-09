@@ -31,7 +31,12 @@ from datus.cli.cli_styles import (
     render_compact_progress_line,
     render_compact_summary_panel,
 )
-from datus.cli.execution_state import ExecutionInterrupted, PendingInputQueue, auto_submit_interaction
+from datus.cli.execution_state import (
+    ExecutionInterrupted,
+    InteractionBroker,
+    PendingInputQueue,
+    auto_submit_interaction,
+)
 from datus.cli.list_selector_app import ListItem, ListSelectorApp
 from datus.schemas.action_history import INTERRUPTED_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 from datus.schemas.node_models import SQLContext
@@ -836,7 +841,9 @@ class ChatCommands:
                 self.current_streaming_ctx = streaming_ctx
                 try:
                     with esc_cm as esc_guard, streaming_ctx:
-                        streaming_ctx.set_input_collector(self._make_input_collector(esc_guard))
+                        streaming_ctx.set_input_collector(
+                            self._make_input_collector(esc_guard, current_node.interaction_broker)
+                        )
                         try:
                             self.cli.run_on_bg_loop(
                                 run_chat_stream(),
@@ -1029,7 +1036,8 @@ class ChatCommands:
                     is_success = final_action.status == ActionStatus.SUCCESS
                     has_validation_report = bool(final_action.output.get("validation_report"))
 
-                    if is_success:
+                    semantic_response = final_action.action_type == "semantic_modeling_response"
+                    if is_success and not semantic_response:
                         sql = final_action.output.get("sql")
                         response = final_action.output.get("response")
 
@@ -1047,10 +1055,8 @@ class ChatCommands:
                     # itself gates downstream SQL / markdown rendering by status;
                     # ``skip_markdown_body`` is forwarded so the streaming
                     # context's already-flushed body does not get reprinted.
-                    if is_success or has_validation_report:
+                    if is_success or has_validation_report or semantic_response:
                         self._render_final_response(final_action, skip_markdown_body=streamed_body)
-
-                    if is_success or has_validation_report:
                         # Merge node_final_action back for history tracking.
                         # FAILED-with-validation_report turns are kept so
                         # Ctrl+O (``_full_screen_reprint``) can replay them;
@@ -1167,6 +1173,12 @@ class ChatCommands:
         if validation_report:
             self._display_validation_report(validation_report)
 
+        if final_action.action_type == "semantic_modeling_response":
+            if models := final_action.output.get("semantic_models"):
+                self._display_semantic_model(models)
+            if body := final_action.output.get("error") or final_action.output.get("response"):
+                self._display_markdown_response(body)
+            return
         if final_action.status != ActionStatus.SUCCESS:
             return
 
@@ -1336,7 +1348,7 @@ class ChatCommands:
             if (
                 action.role != ActionRole.ASSISTANT
                 or action.depth != 0
-                or action.status != ActionStatus.SUCCESS
+                or (action.status != ActionStatus.SUCCESS and action.action_type != "semantic_modeling_response")
                 or not action.action_type
             ):
                 continue
@@ -1524,7 +1536,7 @@ class ChatCommands:
             # Fallback to simple display
             self.console.print(f"\n[bold yellow]SQL Summary File:[/] {sql_summary_file}")
 
-    def _make_input_collector(self, esc_guard):
+    def _make_input_collector(self, esc_guard, broker: Optional[InteractionBroker] = None):
         """Create a synchronous input collector callback for INTERACTION actions.
 
         Returns ``List[List[str]]`` via :class:`InteractionApp`.
@@ -1542,7 +1554,10 @@ class ChatCommands:
                 with esc_guard.paused():
                     app = InteractionApp(events)
                     tui_app = getattr(self.cli, "tui_app", None)
-                    result = app.run(tui_app=tui_app)
+                    expiry = broker.watch_expiry(action.action_id) if broker is not None else None
+                    result = app.run(tui_app=tui_app, expiry=expiry)
+                    if expiry is not None and expiry.done():
+                        return None
                     return result.answers
             except Exception as e:
                 logger.error(f"Error collecting interaction input: {e}")
@@ -1751,7 +1766,7 @@ class ChatCommands:
                 self._render_final_response(final_action)
                 return
             output = final_action.output if isinstance(final_action.output, dict) else None
-            if output and output.get("validation_report"):
+            if output and (output.get("validation_report") or final_action.action_type == "semantic_modeling_response"):
                 self._render_final_response(final_action)
 
         if self.all_turn_actions:

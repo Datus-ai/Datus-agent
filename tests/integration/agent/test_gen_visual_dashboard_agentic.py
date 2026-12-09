@@ -47,17 +47,6 @@ def _make_node(agent_config, execution_mode="workflow"):
     )
 
 
-@pytest.fixture
-def dashboard_project_config(nightly_agent_config, tmp_path):
-    """nightly_agent_config with project_root redirected to a tmp workspace."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir(parents=True, exist_ok=True)
-    # ``project_root`` is a read-only property over ``_project_root``; repointing
-    # the backing field redirects all dashboard artifacts into the tmp workspace.
-    nightly_agent_config._project_root = workspace
-    return nightly_agent_config
-
-
 @pytest.mark.nightly
 class TestGenVisualDashboardAgenticInit:
     """Deterministic node-construction coverage (no LLM)."""
@@ -87,9 +76,9 @@ class TestGenVisualDashboardAgenticRealLLM:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(300)
-    async def test_execute_stream_builds_dashboard(self, dashboard_project_config):
+    async def test_execute_stream_builds_dashboard(self, bird_school_semantic_project):
         """LLM authors + validates a dashboard bundle; last action SUCCESS."""
-        node = _make_node(dashboard_project_config, execution_mode="workflow")
+        node = _make_node(bird_school_semantic_project, execution_mode="workflow")
         node.input = GenVisualDashboardNodeInput(
             user_message=(
                 "Build a small dashboard titled 'County Schools Overview'. Author one "

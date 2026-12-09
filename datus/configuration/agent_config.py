@@ -5,7 +5,7 @@
 import hashlib
 import os
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
@@ -14,9 +14,11 @@ from datus.configuration.logging_config import LoggingConfig
 from datus.configuration.project_config import PluginActivation
 from datus.observability.config import ObservabilityConfig
 from datus.schemas.base import BaseInput
+from datus.schemas.database_context import DatabaseExecutionContext
 from datus.storage.embedding_models import init_embedding_models
 from datus.storage.storage_cfg import check_storage_config, save_storage_config
-from datus.utils.config_utils import coerce_bool
+from datus.utils.config_utils import coerce_bool, resolve_env
+from datus.utils.config_utils import resolve_nested_value as _resolve_nested_value
 from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -277,6 +279,7 @@ class KbSearchConfig:
     """Knowledge-base retrieval mode shared by bootstrap and runtime search."""
 
     mode: str = "vector"
+    metric_exact_index: bool = False
 
     @classmethod
     def from_dict(cls, raw: Optional[Dict[str, Any]]) -> "KbSearchConfig":
@@ -292,7 +295,11 @@ class KbSearchConfig:
                     "your_value": mode,
                 },
             )
-        return cls(mode=mode)
+        return cls(mode=mode, metric_exact_index=str(raw.get("metric_exact_index")).strip().lower() == "true")
+
+
+def _is_databricks_warehouse(dialect: str, options: Mapping[str, Any]) -> bool:
+    return dialect == "databricks" and bool(options.get("warehouse_id") or options.get("http_path"))
 
 
 @dataclass
@@ -317,6 +324,21 @@ class DbConfig:
     default: bool = field(default=False, init=True)  # Whether this is the default database
     extra: Optional[Dict] = field(default=None, init=True)  # Adapter-specific fields stored here
 
+    @property
+    def is_databricks_warehouse(self) -> bool:
+        return _is_databricks_warehouse(self.type, self.extra or {})
+
+    def schema_execution_context(
+        self, datasource: str, catalog: Optional[str], schema: Optional[str]
+    ) -> DatabaseExecutionContext:
+        """Resolve a schema-root selection. Changing its catalog drops the configured schema."""
+        target = self.catalog if catalog is None else catalog
+        if schema is None:
+            schema = self.schema if target == self.catalog else ""
+        return DatabaseExecutionContext(
+            datasource=datasource, catalog=target or "", database=self.database or "", schema=schema or ""
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
         return {key: value for key, value in asdict(self).items() if key != "datasource_id"}
@@ -335,7 +357,9 @@ class DbConfig:
                 if v is not None and v != "" and k not in internal_fields:
                     extra_params[k] = _resolve_nested_value(v)
                 continue
-            if not v:
+            if k == "extra" and isinstance(v, dict):
+                params[k] = _resolve_nested_value(v)
+            elif not v:
                 params[k] = v
             else:
                 params[k] = resolve_env(str(v))
@@ -346,6 +370,14 @@ class DbConfig:
             params["extra"] = {**existing_extra, **extra_params}
 
         db_config = cls(**params)
+        if db_config.is_databricks_warehouse and db_config.extra:
+            schema_alias = db_config.extra.pop("schema_name", "")
+            extra_schema = db_config.extra.pop("schema", "")
+            extra_catalog = db_config.extra.pop("catalog", "")
+            if "schema" not in params:
+                db_config.schema = extra_schema or schema_alias
+            if "catalog" not in params:
+                db_config.catalog = extra_catalog
         if db_config.type in (DBType.SQLITE, DBType.DUCKDB):
             db_config.database = file_stem_from_uri(db_config.uri)
         return db_config
@@ -1576,7 +1608,9 @@ class AgentConfig:
                 plugin_bash_rules=self.plugin_bash_rules.get(self.active_profile_name),
             )
         except Exception as e:
-            # Fail closed: malformed ``permissions.rules`` almost always means the
+            # BashCommandRules handles an invalid confirmation timeout in
+            # isolation, so it does not reach this profile-wide fallback.
+            # Fail closed: malformed permission rules almost always mean the
             # user was trying to *tighten* an otherwise permissive profile. If
             # the selected profile is ``dangerous`` and we silently dropped the
             # overrides we'd hand the user an ALLOW-everything posture — the
@@ -1634,13 +1668,23 @@ class AgentConfig:
 
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]] = None, **kwargs: Any) -> None:
         """Pin a request/CLI scoped catalog/database/schema context for adapters."""
-        values: Dict[str, Any] = {}
-        if runtime_db_context:
-            values.update(runtime_db_context)
-        values.update({key: value for key, value in kwargs.items() if value is not None})
+        values = dict(runtime_db_context or {})
+        overrides = {key: value for key, value in kwargs.items() if value is not None}
+        for aliases in _RUNTIME_DB_CONTEXT_ALIASES.values():
+            if any(key in overrides for key in aliases):
+                for key in aliases:
+                    values.pop(key, None)
+        values.update(overrides)
 
-        from datus.schemas.database_context import DatabaseExecutionContext
-
+        # Pin the service-derived default before the snapshot turns omitted
+        # coordinates into empty strings. An explicit empty database clears it.
+        if all(values.get(key) is None for key in _RUNTIME_DB_CONTEXT_ALIASES["database"]):
+            cfg = self.services.datasources.get(values.get("datasource") or self.current_datasource)
+            if cfg and not cfg.database and not cfg.is_databricks_warehouse and (cfg.extra or {}).get("service_name"):
+                catalog_keys = _RUNTIME_DB_CONTEXT_ALIASES["catalog"]
+                catalog = _runtime_context_value(values, *catalog_keys)
+                if all(values.get(key) is None for key in catalog_keys) or catalog == cfg.catalog:
+                    values["database"] = cfg.extra["service_name"]
         self._runtime_db_context = DatabaseExecutionContext.from_mapping(values)
 
     def runtime_db_context(self) -> Dict[str, str]:
@@ -1679,7 +1723,7 @@ class AgentConfig:
         if cfg.path_pattern:
             files = get_files_from_glob_pattern(cfg.path_pattern, cfg.type)
             return files[0]["name"] if files else ""
-        return ""
+        return (cfg.extra or {}).get("service_name") or ""
 
     def default_scheduler_service(self) -> Optional[str]:
         defaults = [name for name, cfg in self.scheduler_services.items() if cfg.get("default")]
@@ -2230,7 +2274,9 @@ class AgentConfig:
         if kwargs.get("schema_linking_rate", ""):
             self.schema_linking_rate = kwargs["schema_linking_rate"]
         if kwargs.get("kb_search_mode", ""):
-            self.kb_search = KbSearchConfig.from_dict({"mode": kwargs["kb_search_mode"]})
+            self.kb_search = KbSearchConfig.from_dict(
+                {"mode": kwargs["kb_search_mode"], "metric_exact_index": self.kb_search.metric_exact_index}
+            )
             self.kb_search_mode = self.kb_search.mode
         if kwargs.get("plan", ""):
             self.workflow_plan = kwargs["plan"]
@@ -2246,20 +2292,27 @@ class AgentConfig:
             "database": kwargs.get("database") or kwargs.get("database_name"),
             "schema": kwargs.get("schema") or kwargs.get("db_schema") or kwargs.get("schema_name"),
         }
-        if any(value for key, value in runtime_db_context.items() if key != "datasource"):
+        clear_schema = (
+            kwargs.get("schema_name") == ""
+            and self.current_datasource
+            and self.current_db_config().is_databricks_warehouse
+        )
+        if clear_schema or any(value for key, value in runtime_db_context.items() if key != "datasource"):
             # CLI args are a partial override (argparse uses empty values for
             # absent flags), whereas set_runtime_db_context pins a complete
             # resolved snapshot. Fill omitted levels before pinning so they
             # cannot be mistaken for explicit API clears downstream.
             configured = self.current_db_config() if self.current_datasource else None
+            coordinates = ("catalog", "database", "schema")
             inherit_defaults = True
-            for coordinate in ("catalog", "database", "schema"):
+            for coordinate in coordinates:
                 default = (
                     self.default_database_name()
                     if coordinate == "database" and configured is not None
                     else getattr(configured, coordinate, "") or ""
                 )
-                runtime_db_context[coordinate] = runtime_db_context[coordinate] or (default if inherit_defaults else "")
+                inherit_value = inherit_defaults and not (clear_schema and coordinate == "schema")
+                runtime_db_context[coordinate] = runtime_db_context[coordinate] or (default if inherit_value else "")
                 inherit_defaults = inherit_defaults and runtime_db_context[coordinate] == default
             self.set_runtime_db_context(runtime_db_context)
         if kwargs.get("benchmark", ""):
@@ -2520,23 +2573,13 @@ class AgentConfig:
         )
 
     def _apply_reasoning_override(self, config: ModelConfig) -> ModelConfig:
-        """Project-level ``reasoning_effort`` wins over catalog/agent.yml values.
-
-        Returns the same ``ModelConfig`` with ``reasoning_effort`` replaced by
-        :attr:`_target_reasoning_effort` when it is set. When the override is
-        ``"off"``, ``enable_thinking`` is also cleared so the legacy bool does
-        not reawaken reasoning via the adapter's fallback. Mutating the object
-        in place keeps the cached ``agent.models[name]`` entry coherent with
-        the active target, which matches how ``/model`` already reuses that
-        same instance across calls.
-        """
+        """Apply the active target's override to a copy, preserving the base model for named lookups."""
         override = self._target_reasoning_effort
         if override is None:
             return config
-        config.reasoning_effort = override
-        if override == "off":
-            config.enable_thinking = False
-        return config
+        return replace(
+            config, reasoning_effort=override, enable_thinking=False if override == "off" else config.enable_thinking
+        )
 
     def set_active_reasoning_effort(self, effort: Optional[str], persist: bool = True) -> None:
         """Switch the runtime reasoning effort level.
@@ -2921,24 +2964,6 @@ class AgentConfig:
             self.plugin_services[plugin_name] = resolved_profiles
 
 
-def resolve_env(value: str) -> str:
-    if not value or not isinstance(value, str):
-        return value
-
-    import re
-
-    pattern = r"\${([^}]+)}"
-
-    def replace_env(match):
-        expr = match.group(1)
-        env_var, separator, default = expr.partition(":-")
-        if separator:
-            return os.getenv(env_var, default)
-        return os.getenv(env_var, f"<MISSING:{env_var}>")
-
-    return re.sub(pattern, replace_env, value)
-
-
 def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[str, Any]]:
     if not db_config:
         return None
@@ -2963,8 +2988,12 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
     schema_name = dosi_db_config.pop("schema_name", None)
     if "schema" not in dosi_db_config and schema_name:
         dosi_db_config["schema"] = schema_name
-    if dosi_db_config.get("type") == "oracle" and dosi_db_config.get("service_name"):
+    if dosi_db_config.get("service_name") and (
+        dosi_db_config.get("type") == "oracle" or "database" not in dosi_db_config
+    ):
         dosi_db_config["database"] = dosi_db_config["service_name"]
+    if _is_databricks_warehouse(dosi_db_config.get("type", ""), dosi_db_config) and dosi_db_config.get("database"):
+        raise ValueError("Use schema for the Databricks namespace below a catalog")
     return dosi_db_config
 
 
@@ -2998,19 +3027,14 @@ def _apply_runtime_db_context_to_dosi_profile(
         elif runtime_db_context and any(runtime_db_context.get(key) is not None for key in aliases):
             result.pop(canonical_key, None)
 
+    if _is_databricks_warehouse(result.get("type", ""), result):
+        if result.get("database"):
+            raise ValueError("Use schema for the Databricks namespace below a catalog")
+        if result.get("catalog") != (db_config or {}).get("catalog") and not any(
+            (runtime_db_context or {}).get(k) is not None for k in _RUNTIME_DB_CONTEXT_ALIASES["schema"]
+        ):
+            result.pop("schema", None)
     return result or db_config
-
-
-def _resolve_nested_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return resolve_env(value)
-    if isinstance(value, dict):
-        return {k: _resolve_nested_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_resolve_nested_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_resolve_nested_value(item) for item in value)
-    return value
 
 
 def _load_provider_configs(raw: Dict[str, Any]) -> Dict[str, ProviderConfig]:
@@ -3114,6 +3138,17 @@ def _persist_agentic_node_override(name: str, entry: Dict[str, Any]) -> None:
         logger.warning(f"Failed to persist agentic_node override `{name}`: {e}")
 
 
+def _load_reasoning_effort(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if raw is False:  # YAML 1.1 parses unquoted off as False.
+        return "off"
+    if isinstance(raw, str):
+        return raw.strip().lower() or None
+    logger.warning(f"Ignoring reasoning_effort of type {type(raw).__name__}; expected a string")
+    return None
+
+
 def load_model_config(data: dict) -> ModelConfig:
     max_retry = data.get("max_retry")
     retry_interval = data.get("retry_interval")
@@ -3127,6 +3162,7 @@ def load_model_config(data: dict) -> ModelConfig:
         model=resolve_env(data["model"]),
         save_llm_trace=data.get("save_llm_trace", False),
         enable_thinking=data.get("enable_thinking", False),
+        reasoning_effort=_load_reasoning_effort(data.get("reasoning_effort")),
         strict_json_schema=data.get("strict_json_schema", True),
         default_headers=data.get("default_headers"),
         max_retry=int(max_retry) if max_retry is not None else 3,
