@@ -17,7 +17,10 @@ from concurrent.futures import Future
 from unittest import mock
 
 import pytest
+from prompt_toolkit.data_structures import Point
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
+from datus.cli.execution_state import PendingInputQueue
 from datus.cli.input_modes import MODE_CHROME, InputMode
 from datus.cli.tui.app import (
     EXIT_SENTINEL,
@@ -51,6 +54,19 @@ def tui_app() -> DatusApp:
     app._test_dispatch_log = dispatch_log  # type: ignore[attr-defined]
     app._test_status_calls = status_calls  # type: ignore[attr-defined]
     return app
+
+
+@pytest.fixture
+def output_drag(tui_app: DatusApp, monkeypatch: pytest.MonkeyPatch) -> DatusApp:
+    """Leave an output drag in flight with edge autoscroll armed."""
+    monkeypatch.setattr(tui_app, "_output_viewport_rows", lambda: 4)
+    monkeypatch.setattr(tui_app, "_output_line_count_fn", lambda: 10)
+    tui_app._output_mouse_handler(MouseEvent(Point(x=2, y=6), MouseEventType.MOUSE_DOWN, MouseButton.LEFT, frozenset()))
+    tui_app._output_mouse_handler(MouseEvent(Point(x=5, y=7), MouseEventType.MOUSE_MOVE, MouseButton.LEFT, frozenset()))
+    tui_app._status_mouse_handler(MouseEvent(Point(x=2, y=0), MouseEventType.MOUSE_MOVE, MouseButton.LEFT, frozenset()))
+    # Simulate more output arriving while the viewport is frozen.
+    monkeypatch.setattr(tui_app, "_output_line_count_fn", lambda: 12)
+    return tui_app
 
 
 class TestTuiEnabled:
@@ -87,21 +103,32 @@ class TestDatusAppState:
         assert isinstance(tui_app.agent_running, threading.Event)
         assert tui_app.agent_running.is_set() is False
 
-    def test_submit_blank_input_is_rejected(self, tui_app: DatusApp) -> None:
+    def test_submit_blank_input_is_rejected(self, output_drag: DatusApp) -> None:
+        tui_app = output_drag
         future = tui_app.submit_user_input("   \n  ")
         assert future is None
         # Blank input must not flip the running flag or reach dispatch_fn.
         assert tui_app.agent_running.is_set() is False
         assert tui_app._test_dispatch_log == []
+        assert tui_app._get_output_scroll(tui_app._output_window) == 6
+        assert tui_app._selection.dragging is True
+        assert tui_app._selection.is_empty() is False
+        assert tui_app._selection_autoscroll.is_active() is True
 
-    def test_submit_while_running_is_swallowed(self, tui_app: DatusApp) -> None:
+    def test_submit_while_running_is_swallowed(self, output_drag: DatusApp) -> None:
+        tui_app = output_drag
         tui_app.agent_running.set()
         future = tui_app.submit_user_input("SELECT 1")
         assert future is None
         # Dispatch must not run when the agent is already busy.
         assert tui_app._test_dispatch_log == []
+        assert tui_app._get_output_scroll(tui_app._output_window) == 6
+        assert tui_app._selection.dragging is True
+        assert tui_app._selection.is_empty() is False
+        assert tui_app._selection_autoscroll.is_active() is True
 
-    def test_submit_without_loop_runs_synchronously(self, tui_app: DatusApp) -> None:
+    def test_submit_without_loop_runs_synchronously(self, output_drag: DatusApp) -> None:
+        tui_app = output_drag
         # With no event loop bound, the app should execute the dispatcher
         # inline so tests (and startup-time invocations) can exercise the
         # same wiring without spinning up an Application.
@@ -109,6 +136,25 @@ class TestDatusAppState:
         assert tui_app._test_dispatch_log == ["SELECT 1"]
         # The inline path must not leave the flag stuck on.
         assert tui_app.agent_running.is_set() is False
+        assert tui_app._get_output_scroll(tui_app._output_window) == 8
+        assert tui_app._selection.dragging is False
+        assert tui_app._selection.is_empty() is True
+        assert tui_app._selection_autoscroll.is_active() is False
+
+    def test_enqueue_pending_input_resumes_following(self, output_drag: DatusApp) -> None:
+        tui_app = output_drag
+        queue = PendingInputQueue()
+        tui_app._pending_input_provider = lambda: queue
+        tui_app.agent_running.set()
+        tui_app.input_buffer.text = "  follow-up  "
+
+        assert tui_app._enqueue_pending_input(tui_app.input_buffer, tui_app.application) is True
+        assert queue.snapshot() == ["follow-up"]
+        assert tui_app.input_buffer.text == ""
+        assert tui_app._get_output_scroll(tui_app._output_window) == 8
+        assert tui_app._selection.dragging is False
+        assert tui_app._selection.is_empty() is True
+        assert tui_app._selection_autoscroll.is_active() is False
 
 
 class TestOnDispatchDone:
