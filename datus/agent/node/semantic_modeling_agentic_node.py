@@ -347,8 +347,11 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         context = super()._prepare_template_context(user_input)
         context["allow_conversational_response"] = self.execution_mode != "workflow"
         context["authoring_scope"] = self.authoring_scope
-        context["has_semantic_delivery_tool"] = SEMANTIC_DELIVERY_TOOL in self._visible_tool_names()
-        context["semantic_delivery_required"] = self._delivery_denied()
+        delivery_denied = self._delivery_denied()
+        context["has_semantic_delivery_tool"] = (
+            SEMANTIC_DELIVERY_TOOL in self._visible_tool_names() and not delivery_denied
+        )
+        context["semantic_delivery_required"] = delivery_denied
         return context
 
     def _get_retry_policy(self) -> NoRetryPolicy:

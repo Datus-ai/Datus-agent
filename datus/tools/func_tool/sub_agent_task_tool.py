@@ -175,7 +175,8 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "ordinary data questions do not require creating new definitions. "
         "Prefer this owner when a request may need metric prerequisites or spans both artifact kinds. "
         "It always inspects the active datasource's existing semantic models first, reuses the unique suitable "
-        "target, interprets the supplied SQL and request directly, and validates it before Host reconciliation. "
+        "target unless the request explicitly asks for a separate new model with a proposed name, interprets "
+        "the supplied SQL and request directly, and validates it before Host reconciliation. "
         "Preserve table names, pasted SQL, or an explicitly named workspace SQL file path in the delegated prompt. "
         "Returns JSON with {response, semantic_models, status, tokens_used}."
     ),
