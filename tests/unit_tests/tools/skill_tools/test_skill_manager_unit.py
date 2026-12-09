@@ -321,6 +321,14 @@ class TestGenerateSkillsXml:
         assert "<available_skills>" in xml
         assert "test-skill" in xml
         assert "native tool directly" in xml
+        guidance, hard_rules, _ = xml.partition("HARD RULES for skill references:")
+        assert hard_rules
+        assert "Unless the node's instructions specify an earlier prerequisite step" in guidance
+        assert "check the descriptions in `<available_skills>` before calling tools" in guidance
+        assert (
+            'call `load_skill(skill_name="<skill_name>")` and wait for the result before calling tools for that workflow'
+            in guidance
+        )
 
     def test_generate_xml_empty_is_explicit(self):
         """With no visible skills, the XML must still be emitted and state the
@@ -337,6 +345,8 @@ class TestGenerateSkillsXml:
         assert "</available_skills>" in xml
         # Must explicitly mark the block as empty.
         assert "(none)" in xml
+        assert "Do NOT call ``load_skill()``" in xml
+        assert "wait for the result before calling tools for that workflow" not in xml
         # Must warn that subagent names are NOT skill names.
         assert "subagent" in xml.lower() and "not" in xml.lower()
 
