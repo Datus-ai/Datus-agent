@@ -27,6 +27,7 @@ from datus.multi_round_benchmark import (
     build_status_matrix,
     classify_task_status,
     export_summary_excel,
+    multi_benchmark,
     override_round_paths,
     resolve_task_ids,
     sanitize_group_name,
@@ -34,6 +35,16 @@ from datus.multi_round_benchmark import (
 )
 
 pytestmark = pytest.mark.ci
+
+
+def test_agent_entrypoint_keeps_benchmark_export():
+    from datus.main import multi_benchmark as exported_multi_benchmark
+
+    star_imports = {}
+    exec("from datus.main import *", star_imports)
+
+    assert exported_multi_benchmark is multi_benchmark
+    assert star_imports["multi_benchmark"] is multi_benchmark
 
 
 # ---------------------------------------------------------------------------
