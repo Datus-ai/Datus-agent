@@ -13,6 +13,7 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
+from datus.tools.permission.live_profile import LivePermissionProfile, guard_approval
 from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel, PermissionRule
 from datus.tools.permission.profiles import get_profile
 
@@ -92,6 +93,7 @@ class PermissionManager:
         self.global_config = self._copy_config(global_config) if global_config else PermissionConfig()
         self.node_overrides = node_overrides or {}
         self.active_profile = active_profile
+        self.live_profile: LivePermissionProfile | None = None
         self._permission_callback: Optional[Callable[[str, str, Dict[str, Any]], Awaitable[bool]]] = None
 
         # Serializes mutations of the runtime permission state
@@ -374,8 +376,11 @@ class PermissionManager:
             tool_name: Name of the tool
         """
         cache_key = f"{tool_category}.{tool_name}"
-        with self._state_lock:
-            self._session_approvals[cache_key] = True
+        with guard_approval(self.live_profile) as current:
+            if not current:
+                return
+            with self._state_lock:
+                self._session_approvals[cache_key] = True
         logger.debug(f"Session approval granted for {cache_key}")
 
     def clear_session_approvals(self) -> None:
@@ -420,12 +425,16 @@ class PermissionManager:
         Returns True when the pattern was persisted to disk; False when the
         write failed (read-only checkout, etc.) — the in-memory grant still
         applies, so callers may degrade to a session-level approval message.
+        A retired permission gate skips both the grant and the write.
         """
-        with self._state_lock:
-            self._install_bash_allow(pattern)
-            if pattern not in self._persistent_bash_allows:
-                self._persistent_bash_allows.append(pattern)
-            self._project_bash_grants.add(pattern)
+        with guard_approval(self.live_profile) as current:
+            if not current:
+                return False
+            with self._state_lock:
+                self._install_bash_allow(pattern)
+                if pattern not in self._persistent_bash_allows:
+                    self._persistent_bash_allows.append(pattern)
+                self._project_bash_grants.add(pattern)
 
         try:
             from datus.configuration.project_config import append_project_bash_allow
@@ -459,9 +468,14 @@ class PermissionManager:
         Returns True when the kind was persisted to disk; False when the
         write failed (read-only checkout, etc.) — the in-memory grant still
         applies, so callers may degrade to a session-level approval message.
+        A retired permission gate skips both the grant and the write.
         """
         kind = kind.strip().lower()
-        self._project_sql_grants.add(kind)
+        with guard_approval(self.live_profile) as current:
+            if not current:
+                return False
+            with self._state_lock:
+                self._project_sql_grants.add(kind)
 
         try:
             from datus.configuration.project_config import append_project_sql_allow
