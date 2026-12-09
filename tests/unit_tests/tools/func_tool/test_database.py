@@ -2744,6 +2744,11 @@ class TestDBFuncToolExecuteSql:
         readonly = tool.to_function_tool(tool.execute_sql)
         assert not {"min_rows", "max_rows"} & readonly.params_json_schema["properties"].keys()
         assert "INSERT" not in readonly.description and "read-only" in readonly.description
+        for description in (writable.description, readonly.description):
+            description = " ".join(description.lower().split())
+            assert "compressed query rows" in description
+            assert "when available, prefer `list_tables` or `describe_table`" in description
+            assert "table lists and full column metadata over metadata sql or system catalogs" in description
         tool.read_query = Mock(return_value=FuncToolResult(result=[{"n": 1}]))
         rejected = await readonly.on_invoke_tool(None, '{"sql":"SELECT 1", "max_rows":10}')
         assert rejected["success"] == 0

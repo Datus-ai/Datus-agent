@@ -1502,13 +1502,29 @@ class TestDBFuncToolIntegration:
         assert result.success == 1
         assert result.result["metadata"][0]["sample_rows"] == [{"id": "1", "total": "10"}]
 
-    def test_tool_transformation_integration(self, db_func_tool):
-        """Test that tools can be transformed properly."""
-        # Test that a method can be transformed
-        tool = db_func_tool.to_function_tool(db_func_tool.list_tables)
+    @pytest.mark.parametrize(
+        ("tool_name", "guidance"),
+        [
+            (
+                "list_tables",
+                ("tables, views, and materialized views", "200 per page", "`snapshot_id`", "`offset`", "SHOW TABLES"),
+            ),
+            (
+                "describe_table",
+                ("all columns", "semantic model metadata", "without SQL preview compression", "DESCRIBE"),
+            ),
+        ],
+    )
+    def test_tool_transformation_integration(self, db_func_tool, tool_name, guidance):
+        """Check the model-visible schema and discovery guidance for each tool."""
+        tool = db_func_tool.to_function_tool(getattr(db_func_tool, tool_name))
 
-        assert tool.name == "list_tables"
-        assert hasattr(tool, "description")
+        assert tool.name == tool_name
+        description = " ".join(tool.description.split())
+        assert "within scope" in description
+        assert "Prefer this over" in description and "system-catalog queries" in description
+        for fragment in guidance:
+            assert fragment in description
         assert hasattr(tool, "params_json_schema")
 
         # Verify the schema is a dict and doesn't contain 'self'.
