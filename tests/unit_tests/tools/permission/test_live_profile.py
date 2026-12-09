@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import aclosing
 from types import SimpleNamespace
 
 import pytest
@@ -100,7 +101,8 @@ async def test_explicit_ask_survives_switch_instead_of_blanket_approval():
     await asyncio.wait_for(gate, 1)
 
 
-def test_failed_switch_restores_every_manager_and_existing_session_grants():
+@pytest.mark.asyncio
+async def test_failed_switch_restores_every_manager_and_existing_session_grants():
     from unittest.mock import patch
 
     live, parent, _, _, _ = setup_gate()
@@ -109,7 +111,7 @@ def test_failed_switch_restores_every_manager_and_existing_session_grants():
     for manager in (parent, child):
         manager.approve_for_session("semantic_tools", "upsert_osi_metrics")
     configs = {manager: manager.global_config for manager in (parent, child)}
-    changed = live.changed
+    generation, notification = live.watch()
     original = child.switch_profile
 
     def fail_after_rebuild(*args, **kwargs):
@@ -121,8 +123,126 @@ def test_failed_switch_restores_every_manager_and_existing_session_grants():
             live.switch("dangerous")
 
     assert live.profile == "normal"
-    assert live.changed is changed and not changed.is_set()
+    assert live.generation == generation
+    assert not notification.done()
+    live.unwatch(notification)
     for manager in (parent, child):
         assert manager.active_profile == "normal"
         assert manager.global_config is configs[manager]
         assert manager._session_approvals
+
+
+@pytest.mark.asyncio
+async def test_switch_wakes_watchers_on_multiple_event_loops():
+    live, _, _, _, _ = setup_gate()
+    generation, local = live.watch()
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+
+    async def wait_on_other_loop():
+        remote_generation, notification = live.watch()
+        loop.call_soon_threadsafe(ready.set)
+        await asyncio.wait_for(notification, 2)
+        return remote_generation
+
+    remote = asyncio.create_task(asyncio.to_thread(lambda: asyncio.run(wait_on_other_loop(), debug=True)))
+    await asyncio.wait_for(ready.wait(), 2)
+    await asyncio.to_thread(live.switch, "dangerous")
+
+    await asyncio.wait_for(local, 2)
+    assert await remote == generation
+    next_generation, next_notification = live.watch()
+    assert next_generation == generation + 1
+    assert not next_notification.done()
+    live.unwatch(next_notification)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_during_gate_cleanup_rechecks_allow(monkeypatch):
+    live, _, broker, hooks, ctx = setup_gate("dangerous")
+    original_gather = asyncio.gather
+
+    async def downgrade_during_cleanup(*args, **kwargs):
+        monkeypatch.setattr(asyncio, "gather", original_gather)
+        live.switch("normal")
+        return await original_gather(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "gather", downgrade_during_cleanup)
+    gate = asyncio.create_task(hooks.on_tool_start(ctx, None, SimpleNamespace(name="upsert_osi_metrics")))
+    async with aclosing(broker.fetch()) as actions:
+        prompt = await asyncio.wait_for(anext(actions), 1)
+        assert prompt is not None and broker.is_pending(prompt.action_id)
+        assert not gate.done()
+        await broker.submit(prompt.action_id, [["y"]])
+    await asyncio.wait_for(gate, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_before_grant", [False, True], ids=["current", "retired"])
+@pytest.mark.parametrize(
+    ("category", "tool_name", "arguments", "choice"),
+    [
+        ("bash_tools", "bash", {"command": "make test"}, "a"),
+        ("bash_tools", "bash", {"command": "make test"}, "p"),
+        ("db_tools", "execute_sql", {"sql": "DELETE FROM t"}, "p"),
+    ],
+)
+async def test_prompt_grants_require_current_profile(
+    tmp_path, monkeypatch, category, tool_name, arguments, choice, switch_before_grant
+):
+    live, manager, broker, _, _ = setup_gate()
+    hooks = PermissionHooks(broker, manager, "chat", ToolRegistry({tool_name: category}), project_root=str(tmp_path))
+    original_request = broker.request
+
+    async def switch_after_answer(*args, **kwargs):
+        answer = await original_request(*args, **kwargs)
+        # Commit after the answer is delivered but before the gate can write it.
+        if switch_before_grant:
+            live.switch("dangerous")
+        return answer
+
+    monkeypatch.setattr(broker, "request", switch_after_answer)
+    ctx = SimpleNamespace(tool_arguments=json.dumps(arguments))
+    gate = asyncio.create_task(hooks.on_tool_start(ctx, None, SimpleNamespace(name=tool_name)))
+    async with aclosing(broker.fetch()) as actions:
+        prompt = await asyncio.wait_for(anext(actions), 1)
+        assert await broker.submit(prompt.action_id, [[choice]])
+    await asyncio.wait_for(gate, 1)
+
+    assert bool(manager._session_approvals) is not switch_before_grant
+    live.switch("auto")
+
+    project_grant = choice == "p" and not switch_before_grant
+    assert not manager._session_approvals
+    assert manager.has_project_bash_grant("make test:*") is (project_grant and category == "bash_tools")
+    assert manager.has_project_sql_grant("delete") is (project_grant and category == "db_tools")
+    assert (tmp_path / ".datus" / "config.yml").exists() is project_grant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_before_submit", [False, True], ids=["after-submit", "before-submit"])
+async def test_cancelled_broker_request_resolves_expiry_even_after_submission(cancel_before_submit, caplog):
+    broker = InteractionBroker()
+    request = asyncio.create_task(broker.request([InteractionEvent(content="Allow?", choices={"y": "Yes"})]))
+    async with aclosing(broker.fetch()) as actions:
+        prompt = await asyncio.wait_for(anext(actions), 1)
+        expiry = broker.watch_expiry(prompt.action_id)
+        if cancel_before_submit:
+            request.cancel("permission_mode_changed")
+        submitted = await broker.submit(prompt.action_id, [["y"]])
+        if not cancel_before_submit:
+            request.cancel("permission_mode_changed")
+        with pytest.raises(asyncio.CancelledError, match="permission_mode_changed"):
+            await request
+        broker.close()
+        published = [action async for action in actions]
+
+    assert expiry.done() and expiry.result() is None
+    assert submitted is not cancel_before_submit
+    expected_outputs = [] if cancel_before_submit else [{"user_choice": [["y"]]}]
+    expected_outputs.append({"resolution": "permission_mode_changed"})
+    assert [action.output for action in published] == expected_outputs
+    assert published[-1].action_id == prompt.action_id
+    assert not any(
+        record.exc_info and isinstance(record.exc_info[1], asyncio.InvalidStateError) for record in caplog.records
+    )

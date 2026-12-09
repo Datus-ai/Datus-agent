@@ -36,6 +36,7 @@ from rich.text import Text
 
 if TYPE_CHECKING:
     from datus.agent.workflow_runner import WorkflowRunner
+    from datus.tools.permission.permission_config import PermissionConfig
 
 from datus_db_core import BaseSqlConnector
 
@@ -247,6 +248,7 @@ class DatusCLI:
         # Active permission profile name. Initialized from agent_config;
         # mutated by /permission. StatusBarProvider reads this for display.
         self.active_profile: str = getattr(self.agent_config, "active_profile_name", "normal")
+        self._permission_profile_snapshot: tuple[str, PermissionConfig | None] | None = None
 
         # Bind the process-wide path-manager ContextVar once so implicit callers
         # (e.g. ``get_path_manager()`` inside storage init) resolve against the
@@ -2387,8 +2389,13 @@ class DatusCLI:
 
     def _switch_permission_profile(self, choice: str, *, confirm_dangerous: bool, announce: bool) -> None:
         """Apply *choice* to config and the live node's permission manager."""
-        from datus.tools.permission.permission_config import PermissionConfig
-        from datus.tools.permission.profiles import PROFILE_NAMES, build_effective_config, get_profile
+        from datus.tools.permission.live_profile import LivePermissionProfile
+        from datus.tools.permission.profiles import (
+            PROFILE_NAMES,
+            build_effective_config,
+            build_user_overrides,
+            get_profile,
+        )
 
         current = getattr(self.agent_config, "active_profile_name", self.active_profile)
 
@@ -2414,8 +2421,10 @@ class DatusCLI:
         raw_permissions = getattr(self.agent_config, "_raw_permissions", {}) or {}
         raw_user = {k: v for k, v in raw_permissions.items() if k != "profile"}
         plugin_rules_map = getattr(self.agent_config, "plugin_bash_rules", {}) or {}
+        failed_closed = False
         try:
             new_effective = build_effective_config(choice, raw_user, plugin_bash_rules=plugin_rules_map.get(choice))
+            user_rules_cfg = build_user_overrides(choice, raw_user)
         except Exception as e:
             # Mirror startup: if ``permissions.rules`` can't be parsed, refuse
             # to install a permissive profile base that would silently drop
@@ -2429,41 +2438,32 @@ class DatusCLI:
             )
             choice = "normal"
             new_effective = get_profile("normal")
-
-        # Reconstruct the user_rules_cfg for switch_profile (it takes a
-        # separable override, not a pre-merged config).
-        user_rules_cfg: Optional[PermissionConfig] = None
-        if raw_user:
-            if "default" not in raw_user and "default_permission" not in raw_user:
-                base = get_profile(choice)
-                dp = base.default_permission
-                raw_user = {
-                    **raw_user,
-                    "default_permission": dp.value if hasattr(dp, "value") else dp,
-                }
-            try:
-                user_rules_cfg = PermissionConfig.from_dict(raw_user)
-            except Exception as e:
-                logger.warning(f"Malformed user rules for {choice!r}: {e}. Applying profile base only.")
-                user_rules_cfg = None
+            user_rules_cfg = None
+            failed_closed = True
 
         # Apply the runtime switch FIRST. If ``switch_profile`` raises
         # (unknown profile, malformed override, etc.) the config still
         # reports the *old* profile so the status bar and PermissionManager
         # stay consistent instead of publishing a half-applied state.
         prior_approvals = 0
-        current_node = getattr(self.chat_commands, "current_node", None)
-        if current_node is not None and hasattr(current_node, "permission_manager"):
-            prior_approvals = len(getattr(current_node.permission_manager, "_session_approvals", {}))
-            try:
-                current_node.permission_manager.switch_profile(choice, user_overrides=user_rules_cfg)
-            except Exception as e:
-                print_error(self.console, f"Profile switch failed: {e}")
-                return
-
-        self.agent_config.permissions_config = new_effective
-        self.agent_config.active_profile_name = choice
-        self.active_profile = choice
+        chat = self.chat_commands
+        try:
+            with chat._permission_profile_lock:
+                manager = getattr(getattr(chat, "current_node", None), "permission_manager", None)
+                if manager is not None:
+                    prior_approvals = len(getattr(manager, "_session_approvals", {}))
+                    live = getattr(manager, "live_profile", None)
+                    if isinstance(live, LivePermissionProfile):
+                        live.switch(choice, user_overrides=user_rules_cfg, force=failed_closed)
+                    else:
+                        manager.switch_profile(choice, user_overrides=user_rules_cfg)
+                self.agent_config.permissions_config = new_effective
+                self.agent_config.active_profile_name = choice
+                self.active_profile = choice
+                self._permission_profile_snapshot = (choice, user_rules_cfg)
+        except Exception as e:
+            print_error(self.console, f"Profile switch failed: {e}")
+            return
         # Drop the CLI-owned PermissionManager built lazily for manual SQL/bash
         # before any chat node existed — it captured the *old* profile + session
         # approvals, so the next manual execution must rebuild it on the new

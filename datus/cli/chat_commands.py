@@ -40,6 +40,8 @@ from datus.cli.execution_state import (
 from datus.cli.list_selector_app import ListItem, ListSelectorApp
 from datus.schemas.action_history import INTERRUPTED_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 from datus.schemas.node_models import SQLContext
+from datus.tools.permission.live_profile import LivePermissionProfile
+from datus.tools.permission.permission_manager import PermissionManager
 from datus.utils.loggings import get_logger
 from datus.utils.terminal_utils import EscapeGuard, interrupt_on_escape
 from datus.utils.time_utils import format_local_time
@@ -122,7 +124,20 @@ class ChatCommands:
 
     @current_node.setter
     def current_node(self, node):
-        previous = getattr(self, "_current_node", None)
+        with self._permission_profile_lock:
+            previous = self.current_node
+            manager = getattr(node, "permission_manager", None)
+            if previous is not node and isinstance(manager, PermissionManager):
+                live = manager.live_profile
+                if live is None:
+                    live = LivePermissionProfile(self.cli.agent_config, manager.active_profile)
+                policy = getattr(self.cli, "_permission_profile_snapshot", None)
+                if policy is not None:
+                    profile, overrides = policy
+                    # The node may have read an older config with the same profile name.
+                    live.switch(profile, user_overrides=overrides, force=True)
+                live.register(manager)
+            self._current_node = node
         if previous is not None and previous is not node:
             from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 
@@ -133,7 +148,6 @@ class ChatCommands:
                     run_async(previous.aclose())
                 except Exception:
                     logger.exception("Failed to release configurable agent runtime on switch")
-        self._current_node = node
 
     def __init__(self, cli_instance: "DatusCLI"):
         """Initialize with reference to the CLI instance for shared resources."""
@@ -141,6 +155,7 @@ class ChatCommands:
         self.console = cli_instance.console
 
         # Chat state management - unified node management
+        self._permission_profile_lock = threading.Lock()
         self.current_node: ChatAgenticNode | None = None  # Can be ChatAgenticNode or GenSQLAgenticNode
         self.current_subagent_name: str | None = None  # Track current subagent name
         # Serializes every ``current_node`` check-create-publish sequence.
