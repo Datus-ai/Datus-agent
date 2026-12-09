@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import re
 from contextlib import closing
 from pathlib import Path
 from typing import Optional
@@ -20,10 +21,11 @@ from datus.tools.db_tools.query_spool import (
     check_cancelled,
 )
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.policy_runtime import PolicyRuntime
+from datus.tools.policy_runtime import PolicyRuntime, SqlReadDecision
 from datus.tools.read_observer import ReadObservation, notify_read
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.bounded_tool_output import bounded_text, error_summary
+from datus.utils.constants import SQLType
 from datus.utils.project_files import MAX_SQL_FILE_BYTES, ProjectFiles
 from datus.utils.sql_utils import looks_like_sql_file_ref
 
@@ -40,7 +42,21 @@ class BulkQueryTools:
             return files.read_sql(value.strip(), MAX_SQL_FILE_BYTES)
         return value, "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-    def _bulk_failure(self, exc, *, file_scope=None, **state) -> FuncToolResult:
+    def _bulk_failure(self, error, *, file_scope=None, error_code=None, prefix="", **state) -> FuncToolResult:
+        message = str(error or "Database operation failed")
+        if not isinstance(error_code, (str, int)):
+            error_code = getattr(error, "error_code", None)
+        if not isinstance(error_code, (str, int)):
+            error_code = getattr(getattr(error, "code", None), "code", None)
+        if not error_code:
+            match = re.match(r"error_code=(\d+),", message)
+            if match:
+                error_code = match[1]
+            elif isinstance(error, Exception):
+                error_code = type(error).__name__
+            else:
+                error_code = f"{state.get('stage', 'bulk_query').upper()}_FAILED"
+        message = prefix + message
         diagnostic = None
         owned_scope = None
         try:
@@ -49,7 +65,7 @@ class BulkQueryTools:
             with file_scope.directory("exports/.diagnostics", create=True) as directory:
                 name = uuid4().hex + ".txt.gz"
                 with directory.open(name, "xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb") as output:
-                    output.write(bounded_text(exc, 16 * 1024 * 1024).encode("utf-8"))
+                    output.write(bounded_text(message, 16 * 1024 * 1024).encode("utf-8"))
                 directory.verify_current()
                 diagnostic = str((directory.path / name).relative_to(file_scope.root))
         except Exception:
@@ -59,9 +75,9 @@ class BulkQueryTools:
                 owned_scope.close()
         return FuncToolResult(
             success=0,
-            error=error_summary(exc),
+            error=error_summary(message),
             result={
-                "error_code": type(exc).__name__,
+                "error_code": error_code,
                 "diagnostic_ref": diagnostic,
                 "diagnostic_encoding": "gzip",
                 "complete": False,
@@ -69,7 +85,9 @@ class BulkQueryTools:
             },
         )
 
-    def _stage_bulk_query(self, sql: str, connector, datasource: Optional[str], spool: QuerySpool) -> dict:
+    def _prepare_bulk_read(
+        self, sql: str, connector, datasource: Optional[str]
+    ) -> tuple[str, SQLType, PolicyRuntime, SqlReadDecision, dict]:
         guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
         if guard_error is not None:
             raise PermissionError(guard_error.error)
@@ -77,7 +95,6 @@ class BulkQueryTools:
         if invalid:
             raise ValueError(invalid.error)
         runtime = PolicyRuntime(self.agent_config)
-        streaming = getattr(connector, "supports_streaming_read", False) is True and runtime.supports_streaming_results
         observation = dict(
             agent_config=self.agent_config,
             policy_context=self.policy_context,
@@ -101,7 +118,7 @@ class BulkQueryTools:
             guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
             if guard_error is not None:
                 raise PermissionError(guard_error.error)
-        invalid, _ = self._validate_read_sql(sql, connector)
+        invalid, sql_type = self._validate_read_sql(sql, connector)
         if invalid:
             raise ValueError(invalid.error)
         if sql != original_sql:
@@ -119,7 +136,13 @@ class BulkQueryTools:
                 )
 
             if windows(original_sql) != windows(sql):
-                raise PermissionError("Read policy changed query row limits; a complete export is unavailable")
+                raise PermissionError("Read policy changed query row limits; a complete read is unavailable")
+        return sql, sql_type, runtime, decision, observation
+
+    def _stage_bulk_query(self, sql: str, connector, datasource: Optional[str], spool: QuerySpool) -> dict:
+        original_sql = sql
+        sql, _, runtime, decision, observation = self._prepare_bulk_read(sql, connector, datasource)
+        streaming = getattr(connector, "supports_streaming_read", False) is True and runtime.supports_streaming_results
         if decision.verify_context is not None:
             decision.verify_context()
         applied = set(decision.applied_policies)

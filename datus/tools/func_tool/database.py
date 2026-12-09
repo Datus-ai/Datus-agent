@@ -57,6 +57,7 @@ from datus.tools.db_tools.datasource_quality import QualityChecker, summarize
 from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
 from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, trans_to_function_tool, write_back_tool_args
 from datus.tools.func_tool.bulk_query_tools import BulkQueryTools
+from datus.tools.read_observer import ReadObservation, notify_read
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.compress_utils import DataCompressor
 from datus.utils.config_utils import coerce_bool
@@ -4307,52 +4308,46 @@ class DBFuncTool(BulkQueryTools):
 
     def _create_transfer_target_table(self, target_conn: Any, target_table: str, df: Any) -> FuncToolResult:
         if not hasattr(target_conn, "execute_ddl"):
-            return FuncToolResult(success=0, error="Target datasource connector does not support DDL operations")
+            raise TypeError("Target datasource connector does not support DDL operations")
 
         columns = list(df.columns)
         if not columns:
-            return FuncToolResult(
-                success=0, error="Cannot create target table because the source query returned no columns"
-            )
+            raise ValueError("Cannot create target table because the source query returned no columns")
 
         dialect = str(getattr(target_conn, "dialect", "") or "").lower()
         operations = get_dialect_operations(connector=target_conn)
         seen_columns = set()
         column_defs = []
-        try:
-            for column in columns:
-                column_key = str(column).casefold()
-                if column_key in seen_columns:
-                    return FuncToolResult(
-                        success=0,
-                        error=f"Cannot create target table because source query returned duplicate column '{column}'",
-                    )
-                seen_columns.add(column_key)
-                quoted_column = (
-                    operations.quote_identifier(column)
-                    if operations is not None
-                    else self._quote_column_identifier(column, dialect)
+        for column in columns:
+            column_key = str(column).casefold()
+            if column_key in seen_columns:
+                raise ValueError(
+                    f"Cannot create target table because source query returned duplicate column '{column}'"
                 )
-                column_type = (
-                    operations.infer_transfer_type(df[column])
-                    if operations is not None
-                    else self._infer_transfer_column_type(df[column], dialect)
-                )
-                column_defs.append(f"  {quoted_column} {column_type}")
-        except Exception as e:
-            return FuncToolResult(success=0, error=f"Failed to infer target table schema: {str(e)}")
+            seen_columns.add(column_key)
+            quoted_column = (
+                operations.quote_identifier(column)
+                if operations is not None
+                else self._quote_column_identifier(column, dialect)
+            )
+            column_type = (
+                operations.infer_transfer_type(df[column])
+                if operations is not None
+                else self._infer_transfer_column_type(df[column], dialect)
+            )
+            column_defs.append(f"  {quoted_column} {column_type}")
 
         create_sql = f"CREATE TABLE {target_table} (\n" + ",\n".join(column_defs) + "\n)"
-        try:
-            create_result = target_conn.execute_ddl(create_sql)
-            if not create_result.success:
-                return FuncToolResult(success=0, error=f"Failed to create target table: {create_result.error}")
-            if hasattr(target_conn, "connection") and hasattr(target_conn.connection, "commit"):
-                target_conn.connection.commit()
-        except Exception as e:
-            return FuncToolResult(success=0, error=f"Failed to create target table: {str(e)}")
+        create_result = target_conn.execute_ddl(create_sql)
+        if not create_result.success:
+            return self._bulk_failure(
+                create_result.error,
+                error_code=getattr(create_result, "error_code", None),
+                stage="target_prepare",
+                prefix="Failed to create target table: ",
+            )
 
-        return FuncToolResult(result={"sql": create_sql})
+        return FuncToolResult()
 
     @tool_contract(access="write", direct_call=False)
     @connection_scope
@@ -4364,6 +4359,7 @@ class DBFuncTool(BulkQueryTools):
         target_datasource: Optional[str] = "",
         mode: str = "replace",
         batch_size: int = 5000,
+        timeout: Optional[int] = None,
     ) -> FuncToolResult:
         """Transfer query results using the existing datasource write paths.
 
@@ -4372,25 +4368,21 @@ class DBFuncTool(BulkQueryTools):
         Returns bounded metadata and short error summaries without echoing
         full SQL or query result sets.
         For a file deliverable, use export_query instead.
+
+        Args:
+            timeout: Optional source SELECT execution timeout in seconds. Requires
+                adapter support. Driver and network read timeouts apply independently.
         """
         from datus.utils.bounded_tool_output import bound_data_tool_result
 
         try:
             result = self._transfer_query_result(
-                source_sql, source_datasource, target_table, target_datasource, mode, batch_size
+                source_sql, source_datasource, target_table, target_datasource, mode, batch_size, timeout
             )
         except Exception as exc:
-            result = self._bulk_failure(exc)
-        else:
-            if not result.success:
-                result = self._bulk_failure(
-                    RuntimeError(result.error or "Transfer failed"),
-                    **(result.result if isinstance(result.result, dict) else {}),
-                )
-            elif isinstance(result.result, dict):
-                result.result.pop("source_sql", None)
-                result.result.pop("target_table_create_sql", None)
-                result.result["source_sql_sha256"] = hashlib.sha256(source_sql.encode("utf-8")).hexdigest()
+            result = self._bulk_failure(exc, stage="validation")
+        if result.success and isinstance(result.result, dict):
+            result.result["source_sql_sha256"] = hashlib.sha256(source_sql.encode("utf-8")).hexdigest()
         return FuncToolResult.model_validate(bound_data_tool_result(result.model_dump(mode="json")))
 
     def _transfer_query_result(
@@ -4401,6 +4393,7 @@ class DBFuncTool(BulkQueryTools):
         target_datasource: Optional[str] = "",
         mode: str = "replace",
         batch_size: int = 5000,
+        timeout: Optional[int] = None,
     ) -> FuncToolResult:
         """
         Transfer query results from a source datasource to a target table in another datasource.
@@ -4416,149 +4409,152 @@ class DBFuncTool(BulkQueryTools):
             mode: Transfer mode - 'replace' (TRUNCATE + INSERT, creating the target table if missing)
                   or 'append' (INSERT only).
             batch_size: Number of rows per INSERT batch.
+            timeout: Optional source SELECT execution timeout in seconds on supporting
+                     adapters. Driver and network read timeouts apply independently.
 
         Returns:
             FuncToolResult with transfer metadata on success.
         """
-        # ``source_sql`` is validated as read-only below, but the transfer WRITES
-        # to ``target_datasource`` — CREATE TABLE / TRUNCATE / INSERT — without
-        # ever going through ``execute_sql``. gen_job mounts this method as a
-        # tool directly, so without this gate a hardened deployment would still
-        # expose a cross-datasource write.
+        import pyarrow as pa
+
+        from datus.utils.sql_utils import is_single_select_statement
+
+        if timeout is not None:
+            maximum = _sql_tool_max_timeout()
+            if type(timeout) is not int or not 1 <= timeout <= maximum:
+                return self._bulk_failure(
+                    f"timeout must be an integer from 1 to {maximum} seconds.", stage="validation"
+                )
+
         refusal = self._refuse_write_if_read_only("transfer_query_result", datasource=target_datasource)
         if refusal:
-            return refusal
+            return self._bulk_failure(refusal.error, stage="validation")
 
-        # Validate batch_size
         if (
             isinstance(batch_size, bool)
             or not isinstance(batch_size, int)
             or not 1 <= batch_size <= self._TRANSFER_MAX_BATCH_ROWS
         ):
-            return FuncToolResult(
-                success=0, error=f"batch_size must be a positive integer between 1 and {self._TRANSFER_MAX_BATCH_ROWS}."
+            return self._bulk_failure(
+                f"batch_size must be a positive integer between 1 and {self._TRANSFER_MAX_BATCH_ROWS}.",
+                stage="validation",
             )
-
-        # Validate target_table identifier
-        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$", target_table):
-            return FuncToolResult(
-                success=0,
-                error=f"Invalid target_table identifier: '{target_table}'. "
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*", target_table):
+            return self._bulk_failure(
+                f"Invalid target_table identifier: '{target_table}'. "
                 "Only alphanumeric characters, underscores, and dots are allowed.",
+                stage="validation",
             )
-
-        # Validate mode
         if mode not in ("replace", "append"):
-            return FuncToolResult(
-                success=0,
-                error=f"Invalid mode '{mode}'. Supported modes: 'replace', 'append'.",
+            return self._bulk_failure(
+                f"Invalid mode '{mode}'. Supported modes: 'replace', 'append'.", stage="validation"
             )
 
-        # Validate source_sql: must be a single read-only statement
-        from datus.utils.sql_utils import _first_statement, parse_sql_type, strip_sql_comments
-
-        cleaned_sql = strip_sql_comments(source_sql).strip().rstrip(";").strip()
-        if not cleaned_sql:
-            return FuncToolResult(success=0, error="source_sql is empty.")
-        if _first_statement(cleaned_sql) != cleaned_sql:
-            return FuncToolResult(
-                success=0,
-                error="Multi-statement source_sql is not allowed. Please submit one SELECT query.",
-            )
-        sql_type = parse_sql_type(cleaned_sql, "")
-        if sql_type not in (SQLType.SELECT, SQLType.METADATA_SHOW):
-            return FuncToolResult(
-                success=0,
-                error=f"source_sql must be a SELECT query, got {sql_type.value.upper()}. "
-                "Only read-only queries are allowed as transfer source.",
-            )
-
-        # Get connectors — both must be available; do NOT fall back to a different datasource
         try:
             source_conn = self._get_connector(source_datasource)
-        except Exception as e:
-            return FuncToolResult(
-                success=0,
-                error=f"Source datasource '{source_datasource}' is not available: {str(e)}. "
-                "Check that the adapter is installed and the connection config is correct. "
-                "Do NOT fall back to a different source datasource.",
+        except Exception as exc:
+            return self._bulk_failure(
+                exc, stage="validation", prefix=f"Source datasource '{source_datasource}' is not available: "
             )
+        effective_source = self._resolve_policy_datasource(source_datasource, connector=source_conn)
+        if self._db_manager is None and source_datasource and source_datasource != effective_source:
+            raise ValueError("Cannot select another source datasource from a fixed connector")
+
+        sql, sql_type, runtime, decision, observation = self._prepare_bulk_read(
+            source_sql, source_conn, effective_source
+        )
+        if sql_type not in (SQLType.SELECT, SQLType.METADATA_SHOW):
+            raise ValueError("source_sql must be a SELECT or read-only metadata query.")
+        if timeout is not None:
+            if getattr(source_conn, "supports_query_timeout_override", False) is not True or not callable(
+                getattr(source_conn, "execute_query", None)
+            ):
+                raise ValueError("Source datasource does not support a per-query timeout.")
+            if not is_single_select_statement(sql, source_conn.dialect):
+                raise ValueError("timeout requires a single source SELECT statement.")
+
         try:
             target_conn = self._get_connector(target_datasource)
-        except Exception as e:
-            return FuncToolResult(
-                success=0,
-                error=f"Target datasource '{target_datasource}' is not available: {str(e)}. "
-                "Check that the adapter is installed and the connection config is correct. "
-                "Do NOT fall back to a different target datasource — STOP and report this error to the user.",
+        except Exception as exc:
+            return self._bulk_failure(
+                exc, stage="target_prepare", prefix=f"Target datasource '{target_datasource}' is not available: "
             )
+        effective_target = self._resolve_policy_datasource(target_datasource, connector=target_conn)
+        if self._db_manager is None and target_datasource and target_datasource != effective_target:
+            raise ValueError("Cannot select another target datasource from a fixed connector")
+        if self._check_sql_table_scope(f"INSERT INTO {target_table} VALUES (NULL)", target_conn):
+            raise ValueError(f"Target table is outside scoped context: {target_table}")
 
-        source_operations = get_dialect_operations(connector=source_conn)
-        target_operations = get_dialect_operations(connector=target_conn)
-
-        # Authoritative source row count — wrap the user's source_sql in a COUNT
-        # subquery so reconciliation does not need to re-run anything later.
-        # One extra query is cheap on OLTP engines and still acceptable on
-        # warehouse engines; see ValidationHook design doc §5.4.
-        source_row_count: Optional[int] = None
+        verify_context = decision.verify_context
         try:
-            if hasattr(source_conn, "execute_query"):
-                count_sql = (
-                    source_operations.render_count(cleaned_sql, "__datus_src")
-                    if source_operations is not None
-                    else f"SELECT COUNT(*) AS __datus_count FROM ({cleaned_sql}) AS __datus_src"
-                )
-                count_result = source_conn.execute_query(count_sql)
-                if count_result.success and count_result.sql_return:
-                    # execute_query returns a list of rows; first row, first col is the count
-                    first_row = count_result.sql_return[0]
-                    if isinstance(first_row, dict):
-                        source_row_count = int(next(iter(first_row.values())))
-                    else:
-                        source_row_count = int(first_row[0])
-        except Exception as e:
-            logger.debug("Source row count pre-check failed (non-fatal): %s", e)
-
-        # Execute source query
-        try:
-            if not hasattr(source_conn, "execute_pandas"):
-                return FuncToolResult(
-                    success=0,
-                    error="Source datasource connector does not support pandas execution.",
-                )
-            source_result = source_conn.execute_pandas(source_sql)
+            if verify_context is not None:
+                verify_context()
+            use_arrow = runtime.has_result_hooks
+            execute_query = getattr(source_conn, "execute_query", None)
+            fetched_arrow = use_arrow and callable(execute_query)
+            if timeout is not None or fetched_arrow:
+                options = {} if timeout is None else {"query_timeout_seconds": timeout}
+                source_result = execute_query(sql, result_format="arrow" if use_arrow else "pandas", **options)
+            else:
+                execute_pandas = getattr(source_conn, "execute_pandas", None)
+                if not callable(execute_pandas):
+                    raise TypeError("Source datasource connector does not support pandas execution.")
+                source_result = execute_pandas(sql)
             if not source_result.success:
-                return FuncToolResult(success=0, error=f"Source query failed: {source_result.error}")
-            df = source_result.sql_return
-        except Exception as e:
-            return FuncToolResult(success=0, error=f"Source query execution failed: {str(e)}")
+                return self._bulk_failure(
+                    source_result.error,
+                    error_code=getattr(source_result, "error_code", None),
+                    stage="source_read",
+                    prefix="Source query failed: ",
+                )
 
-        # Check row limit
-        row_count = len(df)
-        # If the wrapped COUNT(*) pre-check could not run (unsupported
-        # subquery on some engines, connector shape mismatch), the full
-        # source result is still materialized in ``df`` — use its row
-        # count as the authoritative ``source_row_count`` so Layer A's
-        # parity check remains meaningful instead of being skipped.
-        if source_row_count is None:
-            source_row_count = row_count
-        if row_count > self._TRANSFER_MAX_ROWS:
-            return FuncToolResult(
-                success=0,
-                error=f"Result set has {row_count:,} rows, exceeding the {self._TRANSFER_MAX_ROWS:,} row limit. "
-                "Please add WHERE conditions to transfer in smaller batches.",
+            data = source_result.sql_return
+            self._check_transfer_row_limit(len(data))
+            applied = set(decision.applied_policies)
+            if use_arrow:
+                table = data if fetched_arrow else pa.Table.from_pandas(data, preserve_index=False)
+                if not isinstance(table, pa.Table):
+                    raise TypeError("Source query must return an Arrow table")
+                authorized = runtime.after_read_result(
+                    table,
+                    sql=sql,
+                    datasource=effective_source,
+                    dialect=source_conn.dialect,
+                    policy_context=self.policy_context,
+                )
+                if not authorized.allowed:
+                    raise PermissionError(authorized.reason or "Policy denied the query result")
+                table = authorized.result
+                if not isinstance(table, pa.Table):
+                    raise TypeError("Result policies must return an Arrow table")
+                self._check_transfer_row_limit(table.num_rows)
+                data = table.to_pandas(integer_object_nulls=True)
+                applied.update(authorized.applied_policies)
+            df = data
+            if verify_context is not None:
+                verify_context()
+            source_row_count = len(df)
+            notify_read(
+                ReadObservation(
+                    phase="after_sql",
+                    sql=sql,
+                    applied_policy_ids=tuple(sorted(applied)),
+                    **observation,
+                )
             )
-
+        except Exception as exc:
+            return self._bulk_failure(exc, stage="source_read")
         # Keep the existing conversion and writer selection. Validate generated
         # INSERT sizes before replace can clear any existing target rows.
-        normalized_df = df.where(df.notna(), other=None)
-        normalized_df = normalized_df.astype(object).where(normalized_df.notna(), other=None)
-        dialect = str(getattr(target_conn, "dialect", "") or "").lower()
         try:
+            target_operations = get_dialect_operations(connector=target_conn)
+            normalized_df = df.where(df.notna(), other=None)
+            normalized_df = normalized_df.astype(object).where(normalized_df.notna(), other=None)
+            dialect = str(getattr(target_conn, "dialect", "") or "").lower()
             if target_operations is None:
                 for _ in self._transfer_insert_batches(normalized_df, target_table, dialect, batch_size):
                     pass
-            elif row_count:
+            elif source_row_count:
                 # The registered bound writer uses this quoted-column/named-bind
                 # template. Row values are parameters, not part of the SQL text.
                 columns = ", ".join(target_operations.quote_identifier(column) for column in normalized_df.columns)
@@ -4570,136 +4566,104 @@ class DBFuncTool(BulkQueryTools):
                         "Use fewer or shorter source column aliases."
                     )
         except Exception as exc:
-            return FuncToolResult(success=0, error=str(exc))
+            return self._bulk_failure(exc, stage="target_prepare")
 
-        # TRUNCATE for replace mode BEFORE empty check - mode="replace" must clear old data.
-        # If the target table does not exist yet, create it from the source result schema so
-        # first-time transfers do not require a separate hand-written DDL step.
+        if verify_context is not None:
+            try:
+                verify_context()
+            except Exception as exc:
+                return self._bulk_failure(exc, stage="source_read")
+
+        # Replace clears the target even when the authorized result is empty.
         target_table_created = False
-        target_table_create_sql = None
         if mode == "replace":
+            target_missing = False
             try:
                 truncate_result = target_conn.execute_ddl(f"TRUNCATE TABLE {target_table}")
+            except Exception as exc:
+                if not self._is_missing_target_table_error(exc):
+                    return self._bulk_failure(exc, stage="target_prepare", prefix="Failed to truncate target table: ")
+                target_missing = True
+            else:
                 if not truncate_result.success:
-                    if self._is_missing_target_table_error(truncate_result.error):
-                        create_result = self._create_transfer_target_table(target_conn, target_table, df)
-                        if not create_result.success:
-                            return create_result
-                        target_table_created = True
-                        target_table_create_sql = create_result.result["sql"]
-                    else:
-                        return FuncToolResult(
-                            success=0,
-                            error=f"Failed to truncate target table: {truncate_result.error}",
-                        )
-            except Exception as e:
-                if self._is_missing_target_table_error(e):
+                    target_missing = self._is_missing_target_table_error(truncate_result.error)
+                if not truncate_result.success and not target_missing:
+                    return self._bulk_failure(
+                        truncate_result.error,
+                        error_code=getattr(truncate_result, "error_code", None),
+                        stage="target_prepare",
+                        prefix="Failed to truncate target table: ",
+                    )
+            if target_missing:
+                try:
                     create_result = self._create_transfer_target_table(target_conn, target_table, df)
                     if not create_result.success:
                         return create_result
                     target_table_created = True
-                    target_table_create_sql = create_result.result["sql"]
-                else:
-                    return FuncToolResult(success=0, error=f"Failed to truncate target table: {str(e)}")
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="target_prepare", prefix="Failed to create target table: ")
+                try:
+                    if hasattr(target_conn, "connection") and hasattr(target_conn.connection, "commit"):
+                        target_conn.connection.commit()
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="commit", prefix="Failed to commit target table creation: ")
 
-        # Handle empty result (after truncate so replace mode still clears old data)
-        if row_count == 0:
-            logger.debug(f"Source query returned 0 rows, nothing to transfer to {target_table}")
+        rows_written = 0
+        stage = "target_write"
+        if source_row_count:
+            try:
+                if target_operations is not None:
+                    rows_written = int(
+                        target_operations.write_dataframe(target_conn, target_table, normalized_df, batch_size)
+                    )
+                else:
+                    for insert_sql, batch_rows in self._transfer_insert_batches(
+                        normalized_df, target_table, dialect, batch_size
+                    ):
+                        result = target_conn.execute_insert(insert_sql)
+                        if not result.success:
+                            return self._bulk_failure(
+                                result.error,
+                                error_code=getattr(result, "error_code", None),
+                                stage=stage,
+                                prefix=f"Transfer failed after writing {rows_written} rows: ",
+                            )
+                        rows_written += batch_rows
+
+                    stage = "commit"
+                    if hasattr(target_conn, "connection") and hasattr(target_conn.connection, "commit"):
+                        target_conn.connection.commit()
+            except Exception as exc:
+                return self._bulk_failure(
+                    exc, stage=stage, prefix=f"Transfer failed after writing {rows_written} rows: "
+                )
+
+        message = "Transfer completed successfully"
+        if not source_row_count:
             if target_table_created:
                 message = "Transfer completed (empty result set - target table created)"
             elif mode == "replace":
                 message = "Transfer completed (empty result set - target table truncated)"
             else:
                 message = "Transfer completed (empty result set)"
-            return FuncToolResult(
-                result={
-                    "message": message,
-                    "source_sql": source_sql,
-                    "source_datasource": source_datasource,
-                    "target_table": target_table,
-                    "target_datasource": target_datasource or self._default_datasource,
-                    "mode": mode,
-                    "rows_transferred": 0,
-                    "target_table_created": target_table_created,
-                    "target_table_create_sql": target_table_create_sql,
-                    # Leave as None when the pre-count failed; 0 is a legitimate
-                    # verified value (empty source). See _build_transfer_target.
-                    "source_row_count": source_row_count,
-                    "source_row_count_verified": source_row_count is not None,
-                    "transferred_row_count": 0,
-                    "batch_size": batch_size,
-                    "deliverable_target": self._build_transfer_target(
-                        source_datasource=source_datasource,
-                        target_datasource=target_datasource or self._default_datasource,
-                        target_table=target_table,
-                        source_row_count=source_row_count,
-                        transferred_row_count=0,
-                        target_active_database=self._active_database_of(target_conn),
-                    ),
-                }
-            )
-
-        df = normalized_df
-        rows_written = 0
-        try:
-            if target_operations is not None:
-                rows_written = int(
-                    target_operations.write_dataframe(
-                        target_conn,
-                        target_table,
-                        df,
-                        batch_size,
-                    )
-                )
-            else:
-                for insert_sql, batch_rows in self._transfer_insert_batches(df, target_table, dialect, batch_size):
-                    result = target_conn.execute_insert(insert_sql)
-                    if not result.success:
-                        return FuncToolResult(
-                            success=0,
-                            error=f"Transfer failed after writing {rows_written} rows: {result.error}",
-                        )
-                    rows_written += batch_rows
-
-                # Commit the transaction to release locks (critical for SQLAlchemy-based connectors)
-                if hasattr(target_conn, "connection") and hasattr(target_conn.connection, "commit"):
-                    target_conn.connection.commit()
-
-        except Exception as e:
-            return FuncToolResult(
-                success=0,
-                error=f"Transfer failed after writing {rows_written} rows: {str(e)}",
-            )
-
-        logger.debug(f"Transferred {rows_written} rows to {target_table} (mode={mode})")
-        if source_row_count is None:
-            # Pre-count failed silently (logged at debug above). Do NOT
-            # backfill with rows_written — that would make Layer A's
-            # transfer-parity invariant trivially pass and defeat the point
-            # of verifying source vs target row counts. Leave as None so
-            # ``_run_row_count_parity`` skips instead of faking equality.
-            logger.warning(
-                "Transfer parity check will be skipped — source row pre-count was unavailable for transfer to %s",
-                target_table,
-            )
+        source_name = effective_source or ""
+        target_name = effective_target or self._default_datasource
         return FuncToolResult(
             result={
-                "message": "Transfer completed successfully",
-                "source_sql": source_sql,
-                "source_datasource": source_datasource,
+                "message": message,
+                "source_datasource": source_name,
                 "target_table": target_table,
-                "target_datasource": target_datasource or self._default_datasource,
+                "target_datasource": target_name,
                 "mode": mode,
                 "rows_transferred": rows_written,
                 "target_table_created": target_table_created,
-                "target_table_create_sql": target_table_create_sql,
                 "source_row_count": source_row_count,
-                "source_row_count_verified": source_row_count is not None,
+                "source_row_count_verified": True,
                 "transferred_row_count": rows_written,
                 "batch_size": batch_size,
                 "deliverable_target": self._build_transfer_target(
-                    source_datasource=source_datasource,
-                    target_datasource=target_datasource or self._default_datasource,
+                    source_datasource=source_name,
+                    target_datasource=target_name,
                     target_table=target_table,
                     source_row_count=source_row_count,
                     transferred_row_count=rows_written,
@@ -4708,21 +4672,23 @@ class DBFuncTool(BulkQueryTools):
             }
         )
 
+    def _check_transfer_row_limit(self, row_count: int) -> None:
+        if row_count > self._TRANSFER_MAX_ROWS:
+            raise ValueError(
+                f"Result set has {row_count:,} rows, exceeding the {self._TRANSFER_MAX_ROWS:,} row limit. "
+                "Please add WHERE conditions to transfer in smaller batches."
+            )
+
     @staticmethod
     def _build_transfer_target(
         source_datasource: str,
         target_datasource: str,
         target_table: str,
-        source_row_count: Optional[int],
+        source_row_count: int,
         transferred_row_count: int,
         target_active_database: str = "",
     ) -> Dict[str, Any]:
         """Construct the ``deliverable_target`` payload for a transfer call.
-
-        ``source_row_count=None`` signals "could not verify" (pre-count SQL
-        failed). ``model_dump(exclude_none=True)`` drops it from the payload
-        so ``_run_row_count_parity`` treats the check as skipped instead of
-        trivially equal to ``transferred_row_count``.
 
         ``TableTarget.database`` gets the *physical* database the transfer
         wrote into — taken from the parsed ``target_table`` identifier when
