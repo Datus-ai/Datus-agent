@@ -1674,6 +1674,42 @@ class TestTransferQueryResult:
         assert "JSONB" not in create_sql
         assert "BYTEA" not in create_sql
 
+    def test_duckdb_transfer_preserves_pandas_values_and_types(self):
+        from datetime import date, datetime, time
+        from decimal import Decimal
+
+        import pandas as pd
+
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+        values = (Decimal("99.125"), date(2026, 1, 2), datetime(2026, 1, 2, 3, 4), time(3, 4))
+        columns = ["amount", "day", "ts", "clock", "raw", "payload", "items", "all null"]
+        frame = pd.DataFrame([(*values, b"abc", {"key": 7}, [1, 2], None)], columns=columns)
+        target = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        try:
+            tool = self._make_multi_tool(self._make_source_connector(frame), target)
+            result = tool.transfer_query_result("SELECT * FROM users", "source_db", "orders", "target_db")
+
+            assert result.success == 1, result.error
+            assert result.result["rows_transferred"] == 1
+            with target.exclusive_connection() as connection:
+                assert [column[1] for column in connection.execute("DESCRIBE orders").fetchall()] == [
+                    "DECIMAL(18,3)",
+                    "DATE",
+                    "TIMESTAMP",
+                    "TIME",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                ]
+                assert connection.execute("SELECT * FROM orders").fetchall() == [
+                    (*values, "b'abc'", "{'key': 7}", "[1, 2]", None)
+                ]
+        finally:
+            target.close()
+
     def test_transfer_replace_creates_missing_target_for_empty_result(self):
         import pandas as pd
 
@@ -1811,6 +1847,7 @@ class TestTransferQueryResult:
         target.execute_ddl.assert_not_called()
         insert.assert_not_called()
 
+    @pytest.mark.parametrize("native_target", [False, True], ids=["legacy", "duckdb"])
     @pytest.mark.parametrize(
         "fail_at, expected_timeline",
         [
@@ -1819,17 +1856,33 @@ class TestTransferQueryResult:
             (3, ["verify", "fetch", "verify", "mask", "verify"]),
         ],
     )
-    def test_transfer_verifies_bound_context_before_mutation(self, fail_at, expected_timeline, monkeypatch):
+    def test_transfer_verifies_bound_context_before_mutation(
+        self, fail_at, expected_timeline, native_target, monkeypatch
+    ):
         import pandas as pd
         import pyarrow as pa
 
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
         from datus.tools.policy_runtime import PolicyRuntime
         from datus.utils.exceptions import ErrorCode
 
         source = self._make_source_connector(pd.DataFrame({"id": [1]}))
-        target, insert = self._make_target_connector()
+        if native_target:
+            target = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        else:
+            target, insert = self._make_target_connector()
         tool = self._make_multi_tool(source, target)
         timeline = []
+
+        if native_target:
+            exclusive_connection = target.exclusive_connection
+
+            def acquire_target():
+                timeline.append("target_lock")
+                return exclusive_connection()
+
+            monkeypatch.setattr(target, "exclusive_connection", acquire_target)
 
         def fetch(*args, **kwargs):
             timeline.append("fetch")
@@ -1858,8 +1911,11 @@ class TestTransferQueryResult:
         assert result.result["error_code"] == ErrorCode.POLICY_DENIED.code
         assert timeline == expected_timeline
         assert source.execute_query.call_count == int(fail_at > 1)
-        target.execute_ddl.assert_not_called()
-        insert.assert_not_called()
+        if native_target:
+            target.close()
+        else:
+            target.execute_ddl.assert_not_called()
+            insert.assert_not_called()
 
     @pytest.mark.parametrize("timeout", [True, "12", 1.5, 0, 901])
     def test_transfer_rejects_invalid_timeout_before_routing(self, timeout, monkeypatch):
