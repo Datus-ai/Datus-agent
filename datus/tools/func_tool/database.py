@@ -4516,6 +4516,8 @@ class DBFuncTool(BulkQueryTools):
 
             data = source_result.sql_return
             self._check_transfer_row_limit(len(data))
+            if verify_context is not None:
+                verify_context()
             applied = set(decision.applied_policies)
             if use_arrow:
                 table = data if fetched_arrow else pa.Table.from_pandas(data, preserve_index=False)
@@ -4536,8 +4538,6 @@ class DBFuncTool(BulkQueryTools):
                 self._check_transfer_row_limit(table.num_rows)
                 data = table if builtin_duckdb else table.to_pandas(integer_object_nulls=True)
                 applied.update(authorized.applied_policies)
-            if verify_context is not None:
-                verify_context()
             source_row_count = len(data)
             notify_read(
                 ReadObservation(
