@@ -1045,6 +1045,7 @@ flow_groups:
             status: partial
             nodeids:
               - tests/integration/agent/test_core_acceptance.py::test_memory_written_in_one_session_is_loaded_in_another
+              - tests/integration/agent/test_memory_tool_acceptance.py::test_read_memory_reports_empty_state_before_first_save
               - tests/unit_tests/utils/test_memory_loader.py
               - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
               - tests/unit_tests/tools/func_tool/test_memory_filesystem_tools.py
@@ -1499,6 +1500,11 @@ execution:
         - datus/utils/mcp_execution.py
       targets:
         - tests/integration/tools/test_mcp_acceptance.py
+    - id: memory-tools
+      paths:
+        - datus/tools/func_tool/memory_tools.py
+      targets:
+        - tests/integration/agent/test_memory_tool_acceptance.py
   unit_rules:
     - id: bulk-query-tools
       paths: [datus/tools/func_tool/bulk_query_tools.py]

@@ -112,6 +112,7 @@ class MemoryFuncTool(BaseTool):
         preserve the text and line endings used by edit_memory. For a truncated
         line, choose a unique substring from the returned excerpt. Pass the
         returned next_start_line to continue with the same query.
+        Missing or empty memory returns a successful empty page with a message.
 
         Args:
             query: Case-sensitive substring to find within a line. Leave empty to list lines in order.
@@ -121,6 +122,10 @@ class MemoryFuncTool(BaseTool):
             return FuncToolResult(success=0, error="start_line must be at least 1")
         try:
             memory = read_memory_raw(self._root_path, self._memory_node, strict=True)
+            if not memory.strip():
+                return FuncToolResult(
+                    result={"message": "No memory entries are stored yet.", "lines": [], "next_start_line": None}
+                )
             lines = []
             remaining_bytes = _READ_PAGE_BYTES
             next_start_line = None

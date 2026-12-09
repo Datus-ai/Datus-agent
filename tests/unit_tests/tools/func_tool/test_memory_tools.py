@@ -71,14 +71,22 @@ class TestReadMemory:
         assert recovered["success"] == 1
         assert read_memory_raw(str(tmp_path), "chat") == "- Fiscal calendar: weekly\n- Keep this preference"
 
-    def test_reading_empty_memory_does_not_create_a_file_or_use_another_owner(self, tool, tmp_path):
+    @pytest.mark.parametrize("memory_text", [None, "", " \n"], ids=["missing", "empty", "blank"])
+    def test_reading_empty_memory_does_not_create_a_file_or_use_another_owner(self, tool, tmp_path, memory_text):
         other_owner = MemoryFuncTool(root_path=str(tmp_path), memory_node="custom")
         assert other_owner.add_memory("another agent's memory").success == 1
+        if memory_text is not None:
+            write_memory_raw(str(tmp_path), "chat", memory_text)
 
         page = tool.read_memory()
 
-        assert page.result == {"lines": [], "next_start_line": None}
-        assert not get_memory_file_path(str(tmp_path), "chat").exists()
+        assert page.success == 1
+        assert page.result == {
+            "message": "No memory entries are stored yet.",
+            "lines": [],
+            "next_start_line": None,
+        }
+        assert get_memory_file_path(str(tmp_path), "chat").exists() == (memory_text is not None)
 
     def test_read_pages_keep_line_numbers_and_original_text(self, tool):
         entries = [f" - fact {index}  \n" for index in range(1, 15)]
