@@ -195,7 +195,7 @@ _LEGACY_PREFIX_HINTS: dict[str, str] = {
 class DatusCLI:
     """Main REPL for the Datus CLI application."""
 
-    def __init__(self, args, interactive: bool = True):
+    def __init__(self, args, interactive: bool = True, *, reload_config: bool = False):
         """Initialize the CLI with the given arguments."""
         self.args = args
         self.interactive = interactive
@@ -229,7 +229,8 @@ class DatusCLI:
         self.default_agent = ""
 
         # Load agent config first so path-dependent helpers use the configured home.
-        self.agent_config = load_agent_config(create_if_missing=True, **vars(self.args))
+        config_args = vars(self.args) | ({"reload": True} if reload_config else {})
+        self.agent_config = load_agent_config(create_if_missing=True, **config_args)
         # Stash the ``--report-dist`` CLI flag as a runtime override on
         # agent_config so ``gen_visual_report`` can pick it up at HTML compile
         # time without threading args through every layer (AgentConfig is a

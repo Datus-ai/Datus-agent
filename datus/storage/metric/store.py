@@ -20,7 +20,7 @@ from datus.storage.subject_tree.store import BaseSubjectEmbeddingStore, base_sch
 from datus.storage.vector.metric_lookup import (
     create_postgres_metric_indexes,
     metric_lookup_expression,
-    postgres_metric_lookup_where,
+    postgres_metric_lookup_ids,
     postgres_vector_table,
 )
 from datus.utils.loggings import get_logger
@@ -457,11 +457,14 @@ class MetricStorage(BaseSubjectEmbeddingStore):
 
         results = []
         for where in self._subject_search_conditions(subject_path, "name", extra_conditions):
-            if pg_table is None:
-                rows = self._search_all(where=where)
-            else:
-                pg_where = postgres_metric_lookup_where(where, query_keys, _METRIC_LOOKUP_MAX_QUERY_LENGTH)
-                rows = self._search_all(where=pg_where)
+            if pg_table is not None:
+                ids = postgres_metric_lookup_ids(pg_table, where, query_keys, _METRIC_LOOKUP_MAX_QUERY_LENGTH)
+                if len(ids) > 2:
+                    return None
+                if not ids:
+                    continue
+                where = and_(where, in_("id", ids))
+            rows = self._search_all(where=where)
             results.extend(row for row in rows.to_pylist() if metric_matches_exact_query(row, query_keys))
         # A storage index may change the order of equal matches. Use the
         # unindexed query for those ties, before resolving any subject paths.

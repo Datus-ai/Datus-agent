@@ -4,16 +4,21 @@
 
 """Datus observability integration layer."""
 
-from datus.observability.manager import (
-    configure_observability,
-    get_observability_manager,
-    get_trace_reference,
-    shutdown_observability,
-)
-
 __all__ = [
     "configure_observability",
     "get_observability_manager",
     "get_trace_reference",
     "shutdown_observability",
 ]
+
+
+def __getattr__(name: str):
+    if name in __all__:
+        from datus.observability import manager
+
+        return getattr(manager, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

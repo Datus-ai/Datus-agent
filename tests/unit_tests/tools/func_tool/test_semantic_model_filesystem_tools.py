@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -351,6 +352,133 @@ async def test_metric_upsert_assigns_and_preserves_host_uid(identity_tool):
     assert json.loads(updated["custom_extensions"][0]["data"])["unit"] == "USD"
     assert updated["description"] == "Updated definition"
     state.require_selected_revision(target)
+
+
+@pytest.mark.parametrize("operation", ["upsert", "edit"])
+def test_cross_file_metric_collision_rejects_the_candidate(identity_tool, operation):
+    tool, target, _, _ = identity_tool([])
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: target.parent),
+    )
+    original = target.read_text()
+    metric = _osi_metric("peer_revenue", "SUM(orders.amount)")
+    private_dir = target.parent / "nested"
+    private_dir.mkdir()
+    (private_dir / "private.yml").write_text(
+        yaml.safe_dump({**yaml.safe_load(original), "name": "peer", "metrics": [metric]})
+    )
+
+    if operation == "upsert":
+        result = SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(str(target), [metric])
+    else:
+        result = tool.edit_file(str(target), "metrics: []", yaml.safe_dump({"metrics": [metric]}).strip())
+
+    assert result.success == 0
+    assert result.result["written"] is False
+    assert f"duplicate_metric: {metric['name']!r} conflicts with another artifact in this datasource" in result.error
+    assert str(private_dir) not in result.error
+    assert "private.yml" not in result.error
+    assert target.read_text() == original
+
+
+def test_update_keeps_existing_metric_despite_unrelated_sibling_conflicts(identity_tool):
+    metric = _osi_metric("revenue", "SUM(orders.amount)")
+    tool, target, _, _ = identity_tool([metric])
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: target.parent),
+    )
+    sibling = {
+        **yaml.safe_load(target.read_text()),
+        "name": "peer",
+        "metrics": [_osi_metric("peer_revenue", "SUM(orders.amount)")],
+    }
+    for name in ("a.yml", "b.yml"):
+        (target.parent / name).write_text(yaml.safe_dump(sibling))
+
+    result = SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(
+        str(target), [{**metric, "description": "Updated definition"}]
+    )
+
+    assert result.success == 1
+    assert result.result["updated"] == ["revenue"]
+    assert yaml.safe_load(target.read_text())["metrics"][0]["description"] == "Updated definition"
+
+
+def test_first_dataset_upsert_rechecks_model_name_after_planning(tmp_path, osi_schema_validator):
+    directory = tmp_path / "subject/semantic_models/warehouse"
+    directory.mkdir(parents=True)
+    target = directory / "sales.yml"
+    state = _planned_state(target)
+    tool = SemanticModelFilesystemTools(
+        root_path=str(tmp_path),
+        current_node="semantic_modeling",
+        mutation_guard=state.require_planned_path,
+        osi_target_state=state,
+    )
+    tool.workspace.agent_config = SimpleNamespace(project_root=tmp_path, current_datasource="warehouse")
+    (directory / "private.yml").write_text("version: 0.2.0.dev0\nname: sales\ndatasets: []\n")
+
+    result = SemanticModelEditingTools(tool.workspace).upsert_osi_datasets(
+        str(target), [{"name": "orders", "source": "orders"}]
+    )
+
+    assert result.success == 0
+    assert result.result["written"] is False
+    assert "duplicate_semantic_model: 'sales' conflicts with another artifact in this datasource" in result.error
+    assert "private.yml" not in result.error
+    assert not target.exists()
+
+
+def test_identity_mutation_lock_resolves_target_alias(identity_tool, tmp_path):
+    tool, target, _, _ = identity_tool([])
+    directory = tmp_path / "models"
+    directory.mkdir()
+    actual_target = directory / target.name
+    target.rename(actual_target)
+    target.symlink_to(actual_target)
+    tool.workspace.agent_config = SimpleNamespace(
+        current_datasource="warehouse",
+        path_manager=SimpleNamespace(semantic_model_path=lambda _: directory),
+    )
+
+    with tool.workspace.identity_mutation_lock(target) as locked_directory:
+        assert locked_directory == directory
+
+
+def test_cross_file_metric_writes_serialize_across_tool_instances(tmp_path, osi_schema_validator):
+    directory = tmp_path / "subject/semantic_models/warehouse"
+    directory.mkdir(parents=True)
+    targets = [directory / "sales.yml", directory / "summary.yml"]
+    for target in targets:
+        target.write_text(
+            yaml.safe_dump(
+                {"version": "0.2.0.dev0", "name": target.stem, "datasets": [{"name": "orders", "source": "orders"}]}
+            )
+        )
+    ready = threading.Barrier(2, timeout=5)
+
+    def upsert(target):
+        tool = SemanticModelFilesystemTools(
+            root_path=str(tmp_path),
+            current_node="semantic_modeling",
+            osi_target_state=_bound_state(target, name=target.stem),
+        )
+        tool.workspace.agent_config = SimpleNamespace(project_root=tmp_path, current_datasource="warehouse")
+        ready.wait()
+        return SemanticModelEditingTools(tool.workspace).upsert_osi_metrics(
+            str(target), [_osi_metric("revenue", "SUM(orders.amount)")]
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(upsert, targets))
+
+    assert sorted(result.success for result in results) == [0, 1]
+    errors = [result.error for result in results if result.error]
+    assert len(errors) == 1 and "duplicate_metric" in errors[0]
+    metrics = [m["name"] for target in targets for m in yaml.safe_load(target.read_text()).get("metrics", [])]
+    assert metrics == ["revenue"]
 
 
 @pytest.mark.parametrize("replacement", [[], [{"vendor_name": "DATUS", "data": '{"uid":"model-mistake"}'}]])

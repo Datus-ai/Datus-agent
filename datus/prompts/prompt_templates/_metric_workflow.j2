@@ -16,7 +16,7 @@
 {% if "get_metric" in tools %}
 - Prefer `get_metric` and `query_metrics` after a direct subject-tree match.
 {% endif %}
-- Treat the grains on `get_metric`'s `time` line as advisory defaults, not an exhaustive allowlist. When the user explicitly requests a grain, pass it to `query_metrics` for Dosi validation. If no grain is requested, prefer the advertised default and omit unnecessary `time_granularity`. Split metrics only after Dosi reports an incompatibility.
+- Use `time_start` and `time_end` only to filter the date range. For a total over the range, omit `time_granularity` unless the metric requires a time axis (`requires_time_axis: true`). For results bucketed by time (or when the metric requires a time axis), select the time dimension that matches the business definition in `dimensions`, then pass `time_granularity`. Treat the grains on `get_metric`'s `time` line as advisory defaults and pass the requested grain for Dosi validation. Split metrics only after Dosi reports an incompatibility.
 - Use only tools present in your available tool list.
 - Infer concrete time ranges from the current date and supplied context.
 - Use the `Current date` from the runtime context as the reference date for relative or year-omitted time expressions.

@@ -34,7 +34,7 @@ pytestmark = pytest.mark.ci
 @pytest.fixture(autouse=True)
 def isolate_worker_environment():
     # main() exports worker configuration; it must not leak into other tests.
-    with patch.dict(os.environ):
+    with patch.dict(os.environ, {"DATUS_API_TOKEN": "test-api-token"}):
         yield
 
 
@@ -50,7 +50,7 @@ class TestAPIArgumentParser:
             os.environ.pop("DATUS_OUTPUT_DIR", None)
             os.environ.pop("DATUS_LOG_LEVEL", None)
             args = _build_parser().parse_args([])
-        assert args.host == "0.0.0.0"
+        assert args.host == "127.0.0.1"
         assert args.port == 8000
         assert args.workers == 1
         assert args.reload is False
@@ -410,7 +410,7 @@ class TestMainDispatch:
         assert os.environ.get("DATUS_DATASOURCE") == "test_main_ns"
         assert os.environ.get("DATUS_CONFIG") == "/tmp/agent.yml"
         assert captured == {
-            "host": "0.0.0.0",
+            "host": "127.0.0.1",
             "datasource": "test_main_ns",
             "source": "web",
             "interactive": False,

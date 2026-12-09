@@ -17,7 +17,8 @@ from datus.schemas.base import BaseInput
 from datus.schemas.database_context import DatabaseExecutionContext
 from datus.storage.embedding_models import init_embedding_models
 from datus.storage.storage_cfg import check_storage_config, save_storage_config
-from datus.utils.config_utils import coerce_bool
+from datus.utils.config_utils import coerce_bool, resolve_env
+from datus.utils.config_utils import resolve_nested_value as _resolve_nested_value
 from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -2963,24 +2964,6 @@ class AgentConfig:
             self.plugin_services[plugin_name] = resolved_profiles
 
 
-def resolve_env(value: str) -> str:
-    if not value or not isinstance(value, str):
-        return value
-
-    import re
-
-    pattern = r"\${([^}]+)}"
-
-    def replace_env(match):
-        expr = match.group(1)
-        env_var, separator, default = expr.partition(":-")
-        if separator:
-            return os.getenv(env_var, default)
-        return os.getenv(env_var, f"<MISSING:{env_var}>")
-
-    return re.sub(pattern, replace_env, value)
-
-
 def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[str, Any]]:
     if not db_config:
         return None
@@ -3052,18 +3035,6 @@ def _apply_runtime_db_context_to_dosi_profile(
         ):
             result.pop("schema", None)
     return result or db_config
-
-
-def _resolve_nested_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return resolve_env(value)
-    if isinstance(value, dict):
-        return {k: _resolve_nested_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_resolve_nested_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_resolve_nested_value(item) for item in value)
-    return value
 
 
 def _load_provider_configs(raw: Dict[str, Any]) -> Dict[str, ProviderConfig]:

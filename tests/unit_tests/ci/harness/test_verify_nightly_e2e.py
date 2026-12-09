@@ -40,6 +40,25 @@ def test_accepts_successful_exact_variant_and_observation():
     assert verify(COVERAGE, manifest(), TRACE) == []
 
 
+def test_completed_mixed_suite_preserves_individual_outcomes():
+    report = manifest()
+    suite = report["suites"][0]
+    suite["status"] = "failed"
+    execution = suite["execution"]
+    sibling = "tests/integration/sample.py::test_sibling"
+    execution["collected"].append(sibling)
+    execution["executed"].append(sibling)
+    execution["outcomes"][sibling] = "failed"
+    execution["exit_code"] = 1
+    assert verify(COVERAGE, report, TRACE) == []
+    coverage = {
+        "flow_groups": {"chat": {"flows": [{"id": "chat", "coverage": {"nightly": {"required_e2e": [CASE, sibling]}}}]}}
+    }
+    assert verify(coverage, report, TRACE) == [f"chat: missing successful execution: {sibling}"]
+    execution["exit_code"] = 2
+    assert any(CASE in error for error in verify(COVERAGE, report, TRACE))
+
+
 def test_manual_gateway_flow_needs_no_nightly_evidence():
     gateway = {"id": "chat_surface.im_gateway", "coverage": {"nightly": {"status": "manual"}}}
     coverage = {"flow_groups": {"chat": {"flows": [FLOW, gateway]}}}

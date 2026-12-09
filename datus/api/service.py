@@ -14,12 +14,12 @@ from typing import Any, AsyncGenerator, Dict, List
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from datus.agent.agent import Agent
 from datus.api.auth import load_auth_provider
+from datus.api.auth.access import configured_token, install_browser_access, require_api_token
 from datus.api.deps import init_deps
 from datus.api.services.background_drain import drain_background_tasks
 from datus.api.services.datus_service_cache import DatusServiceCache
@@ -440,6 +440,7 @@ async def lifespan(app: FastAPI):
     """Handle application lifecycle."""
     global service
     args = getattr(app.state, "agent_args", None)
+    app.state.api_token = configured_token()
     service = DatusAPIService(args)
 
     # Startup
@@ -495,16 +496,8 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
     )
     app.state.agent_args = agent_args
 
-    # Add CORS middleware
-    cors_origins_env = os.getenv("DATUS_CORS_ORIGINS", "*")
-    cors_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cors_origins,
-        allow_credentials=cors_origins != ["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    install_browser_access(app)
+    access = [Depends(require_api_token)]
 
     # Register new API v1 routes from plugin system (with lazy imports)
     _route_modules = [
@@ -529,7 +522,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
     for module_path, name in _route_modules:
         try:
             mod = importlib.import_module(module_path)
-            app.include_router(mod.router)
+            app.include_router(mod.router, dependencies=access)
         except ImportError:
             logger.info(f"{name} routes not available (module not found)")
         except Exception:
@@ -546,7 +539,11 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
         """Health check endpoint (no authentication required)."""
         return await service.health_check()
 
-    @app.post("/auth/token", response_model=TokenResponse, tags=["auth"])
+    @app.head("/api/v1/auth", status_code=204, tags=["auth"], dependencies=access)
+    async def check_api_token():
+        """Verify API access before opening the web chatbot."""
+
+    @app.post("/auth/token", response_model=TokenResponse, tags=["auth"], dependencies=access)
     async def authenticate(
         client_id: str = _form_client_id, client_secret: str = _form_client_secret, grant_type: str = _form_grant_type
     ) -> TokenResponse:
@@ -562,7 +559,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
         token_data = auth_service.generate_access_token(client_id)
         return TokenResponse(**token_data)
 
-    @app.post("/workflows/run", tags=["workflows"])
+    @app.post("/workflows/run", tags=["workflows"], dependencies=access)
     async def run_workflow(
         req: RunWorkflowRequest, request: Request, current_client: str = _depends_get_current_client
     ):
@@ -598,7 +595,7 @@ def create_app(agent_args: argparse.Namespace) -> FastAPI:
             logger.error(f"Workflow execution error: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    @app.post("/workflows/feedback", response_model=FeedbackResponse, tags=["workflows"])
+    @app.post("/workflows/feedback", response_model=FeedbackResponse, tags=["workflows"], dependencies=access)
     async def record_feedback(req: FeedbackRequest, current_client: str = _depends_get_current_client):
         """Record user feedback for a task."""
         try:

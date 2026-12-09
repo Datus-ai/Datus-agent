@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import csv
 import json
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -129,6 +130,7 @@ async def chat_http_client(
         debug=False,
     )
     app = create_app(agent_args)
+    app.state.api_token = secrets.token_urlsafe(32)
 
     mod = _svc_mod()
     saved = mod.service
@@ -159,7 +161,12 @@ async def chat_http_client(
         )
         await cache.get_or_create("default", _factory)
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", timeout=120.0) as c:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            headers={"X-Datus-API-Token": app.state.api_token},
+            timeout=120.0,
+        ) as c:
             yield c
     finally:
         mod.service = saved

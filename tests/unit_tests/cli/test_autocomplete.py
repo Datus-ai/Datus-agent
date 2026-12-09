@@ -39,7 +39,10 @@ from datus.plugins.base import PluginCommand, PluginCommandArg, PluginManifest
 
 class TestSQLCompleterInit:
     def test_default_state(self):
-        c = SQLCompleter()
+        import datus.cli as cli
+
+        assert "SQLCompleter" in dir(cli)
+        c = cli.SQLCompleter()
         assert "SELECT" in c.keywords
         assert "COUNT" in c.functions
         assert "INT" in c.types
