@@ -34,14 +34,74 @@ def tool(tmp_path):
 
 class TestSurface:
     def test_tool_names(self):
-        assert MemoryFuncTool.all_tools_name() == ["add_memory", "edit_memory"]
+        assert MemoryFuncTool.all_tools_name() == ["add_memory", "edit_memory", "read_memory"]
 
-    def test_available_tools_exposes_two(self, tool):
+    def test_available_tools_exposes_memory_operations(self, tool):
         names = {t.name for t in tool.available_tools()}
-        assert names == {"add_memory", "edit_memory"}
+        assert names == {"add_memory", "edit_memory", "read_memory"}
 
     def test_memory_node_property(self, tool):
         assert tool.memory_node == "chat"
+
+
+class TestReadMemory:
+    @pytest.mark.asyncio
+    async def test_edit_can_recover_from_another_sessions_write(self, tool, tmp_path):
+        stale_entry = "- Fiscal calendar: monthly"
+        current_entry = "- Fiscal calendar: quarterly"
+        assert tool.add_memory(stale_entry + "\n- Keep this preference").success == 1
+        other_session = MemoryFuncTool(root_path=str(tmp_path), memory_node="chat")
+        assert other_session.edit_memory(stale_entry, current_entry).success == 1
+        registered = {item.name: item.on_invoke_tool for item in tool.available_tools()}
+
+        failed = await registered["edit_memory"](
+            None, json.dumps({"old_string": stale_entry, "new_string": "- Fiscal calendar: weekly"})
+        )
+
+        assert failed["success"] == 0
+        assert "read_memory" in failed["error"]
+        assert read_memory_raw(str(tmp_path), "chat") == current_entry + "\n- Keep this preference"
+        page = await registered["read_memory"](None, json.dumps({"query": "Fiscal calendar"}))
+        assert page["success"] == 1
+        assert page["result"]["lines"] == [{"line_number": 1, "text": current_entry + "\n", "truncated": False}]
+        recovered = await registered["edit_memory"](
+            None,
+            json.dumps({"old_string": page["result"]["lines"][0]["text"], "new_string": "- Fiscal calendar: weekly\n"}),
+        )
+        assert recovered["success"] == 1
+        assert read_memory_raw(str(tmp_path), "chat") == "- Fiscal calendar: weekly\n- Keep this preference"
+
+    def test_reading_empty_memory_does_not_create_a_file_or_use_another_owner(self, tool, tmp_path):
+        other_owner = MemoryFuncTool(root_path=str(tmp_path), memory_node="custom")
+        assert other_owner.add_memory("another agent's memory").success == 1
+
+        page = tool.read_memory()
+
+        assert page.result == {"lines": [], "next_start_line": None}
+        assert not get_memory_file_path(str(tmp_path), "chat").exists()
+
+    def test_read_pages_keep_line_numbers_and_original_text(self, tool):
+        entries = [f" - fact {index}  \n" for index in range(1, 15)]
+        assert tool.add_memory("".join(entries) + "last entry").success == 1
+
+        first = tool.read_memory("fact", start_line=4)
+        second = tool.read_memory("fact", start_line=first.result["next_start_line"])
+
+        assert [line["line_number"] for line in first.result["lines"] + second.result["lines"]] == list(range(4, 15))
+        assert [line["text"] for line in first.result["lines"] + second.result["lines"]] == entries[3:]
+        assert second.result["next_start_line"] is None
+
+    def test_long_read_is_bounded_and_contains_the_selected_text(self, tool):
+        entry = "记" * 3000 + "calendar marker" + "忆" * 2000
+        assert tool.add_memory(entry + "\nnext entry").success == 1
+
+        page = tool.read_memory("calendar marker")
+
+        line = page.result["lines"][0]
+        assert line["truncated"] is True
+        assert "calendar marker" in line["text"] and line["text"] in entry
+        assert len(line["text"].encode("utf-8")) <= 4000
+        assert len(page.result["lines"]) == 1
 
 
 class TestAddMemory:
