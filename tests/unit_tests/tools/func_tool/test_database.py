@@ -1811,8 +1811,15 @@ class TestTransferQueryResult:
         target.execute_ddl.assert_not_called()
         insert.assert_not_called()
 
-    @pytest.mark.parametrize("fail_at", [1, 2, 3])
-    def test_transfer_verifies_bound_context_before_mutation(self, fail_at, monkeypatch):
+    @pytest.mark.parametrize(
+        "fail_at, expected_timeline",
+        [
+            (1, ["verify"]),
+            (2, ["verify", "fetch", "verify"]),
+            (3, ["verify", "fetch", "verify", "mask", "verify"]),
+        ],
+    )
+    def test_transfer_verifies_bound_context_before_mutation(self, fail_at, expected_timeline, monkeypatch):
         import pandas as pd
         import pyarrow as pa
 
@@ -1820,10 +1827,15 @@ class TestTransferQueryResult:
         from datus.utils.exceptions import ErrorCode
 
         source = self._make_source_connector(pd.DataFrame({"id": [1]}))
-        source.execute_query.return_value = SimpleNamespace(success=True, sql_return=pa.table({"id": [1]}))
         target, insert = self._make_target_connector()
         tool = self._make_multi_tool(source, target)
         timeline = []
+
+        def fetch(*args, **kwargs):
+            timeline.append("fetch")
+            return SimpleNamespace(success=True, sql_return=pa.table({"id": [1]}))
+
+        source.execute_query.side_effect = fetch
 
         def verify():
             timeline.append("verify")
@@ -1844,7 +1856,7 @@ class TestTransferQueryResult:
         assert result.success == 0
         assert result.result["stage"] == "source_read"
         assert result.result["error_code"] == ErrorCode.POLICY_DENIED.code
-        assert timeline == ["verify", "mask", "verify", "verify"][: 1 if fail_at == 1 else fail_at + 1]
+        assert timeline == expected_timeline
         assert source.execute_query.call_count == int(fail_at > 1)
         target.execute_ddl.assert_not_called()
         insert.assert_not_called()

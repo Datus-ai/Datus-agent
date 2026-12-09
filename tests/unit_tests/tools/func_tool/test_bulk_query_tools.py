@@ -3,7 +3,7 @@
 import gzip
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pandas as pd
 import pyarrow as pa
@@ -654,12 +654,20 @@ def test_read_only_agent_can_export_but_cannot_transfer(routed_environment):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_result_policy_masking_and_observation_apply_to_export(environment, monkeypatch, streaming):
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_result_policy_masking_and_observation_apply_to_export(environment, monkeypatch, streaming, rewrite):
     tool, source, _, root = environment
     monkeypatch.setattr(source, "supports_streaming_read", streaming)
+    validate = Mock(wraps=tool._validate_read_sql)
+    monkeypatch.setattr(tool, "_validate_read_sql", validate)
+    original_sql = "SELECT 'private' AS secret FROM range(3)"
+    rewritten_sql = "SELECT 'rewritten' AS secret FROM range(3)"
     runtime = PolicyRuntime(None)
 
     class Mask:
+        def before_sql_read(self, sql, **kwargs):
+            return SimpleNamespace(allowed=True, sql=rewritten_sql if rewrite else sql)
+
         def after_read_batch(self, table, **kwargs):
             return SimpleNamespace(
                 allowed=True, result=table.set_column(0, "secret", pa.array(["masked"] * table.num_rows))
@@ -669,8 +677,12 @@ def test_result_policy_masking_and_observation_apply_to_export(environment, monk
     monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
     observations = []
     with observe_reads(observations.append):
-        result = tool.export_query("SELECT 'private' AS secret FROM range(3)", "masked.parquet")
+        result = tool.export_query(original_sql, "masked.parquet")
     assert result.success == 1, result.error
+    expected_validation = [call(original_sql, source)]
+    if rewrite:
+        expected_validation.append(call(rewritten_sql, source))
+    assert validate.call_args_list == expected_validation
     assert pq.read_table(root / "masked.parquet").to_pylist() == [{"secret": "masked"}] * 3
     assert [item.phase for item in observations] == ["before_sql", "after_sql"]
 

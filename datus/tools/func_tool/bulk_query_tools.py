@@ -91,7 +91,7 @@ class BulkQueryTools:
         guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
         if guard_error is not None:
             raise PermissionError(guard_error.error)
-        invalid, _ = self._validate_read_sql(sql, connector)
+        invalid, sql_type = self._validate_read_sql(sql, connector)
         if invalid:
             raise ValueError(invalid.error)
         runtime = PolicyRuntime(self.agent_config)
@@ -118,10 +118,10 @@ class BulkQueryTools:
             guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
             if guard_error is not None:
                 raise PermissionError(guard_error.error)
-        invalid, sql_type = self._validate_read_sql(sql, connector)
-        if invalid:
-            raise ValueError(invalid.error)
-        if sql != original_sql:
+            invalid, sql_type = self._validate_read_sql(sql, connector)
+            if invalid:
+                raise ValueError(invalid.error)
+
             from collections import Counter
 
             import sqlglot
