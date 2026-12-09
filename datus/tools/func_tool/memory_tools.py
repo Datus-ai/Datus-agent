@@ -4,10 +4,9 @@
 
 """Dedicated persistent-memory tool.
 
-Appends and edits a node's single ``MEMORY.md`` file
-(``{workspace_root}/.datus/memory/{node}/MEMORY.md``) through serialized mutations.
-Results report the file size, never its content, so a large memory file does not
-grow the conversation on every write.
+Reads a node's single ``MEMORY.md`` file
+(``{workspace_root}/.datus/memory/{node}/MEMORY.md``) and serializes its mutations.
+Successful writes report the file size. The read operation returns bounded excerpts.
 """
 
 from __future__ import annotations
@@ -33,9 +32,16 @@ from datus.utils.memory_loader import (
 
 logger = get_logger(__name__)
 
+_READ_PAGE_LINES = 10
+_READ_PAGE_BYTES = 4_000
+_EDIT_RETRY_HINT = (
+    "If available, call read_memory with a short keyword from the entry to check current memory, "
+    "then copy exact text from the matching entry and retry once."
+)
+
 
 class MemoryFuncTool(BaseTool):
-    """Append to or edit a single node's persistent ``MEMORY.md``.
+    """Read or edit a single node's persistent ``MEMORY.md``.
 
     The tool is bound to exactly one ``memory_node`` (the memory owner): ``chat``
     for the chat node, the subagent's own name for custom subagents, or the
@@ -47,7 +53,7 @@ class MemoryFuncTool(BaseTool):
     permission_category: str = "memory_tools"
 
     tool_name = "memory"
-    tool_description = "Append to or edit the agent's persistent MEMORY.md (20 KB soft limit, 25 KB hard limit)."
+    tool_description = "Read or edit the agent's persistent MEMORY.md (20 KB soft limit, 25 KB hard limit)."
 
     def __init__(self, *, root_path: str, memory_node: str, **kwargs):
         """
@@ -74,11 +80,12 @@ class MemoryFuncTool(BaseTool):
         return [
             trans_to_function_tool(self.add_memory),
             trans_to_function_tool(self.edit_memory),
+            trans_to_function_tool(self.read_memory),
         ]
 
     @staticmethod
     def all_tools_name() -> List[str]:
-        return ["add_memory", "edit_memory"]
+        return ["add_memory", "edit_memory", "read_memory"]
 
     # ----------------------------------------------------------------- helpers
 
@@ -95,6 +102,50 @@ class MemoryFuncTool(BaseTool):
         return result
 
     # ------------------------------------------------------------------- tools
+
+    @tool_contract(access="restricted", direct_call=False)
+    def read_memory(self, query: str = "", start_line: int = 1) -> FuncToolResult:
+        """Read exact text from the current persistent memory for an edit.
+
+        Search for a short, stable phrase from the entry if the system prompt
+        snapshot is stale. Broaden the search if it returns nothing. Results
+        preserve the text and line endings used by edit_memory. For a truncated
+        line, choose a unique substring from the returned excerpt. Pass the
+        returned next_start_line to continue with the same query.
+        Missing or empty memory returns a successful empty page with a message.
+
+        Args:
+            query: Case-sensitive substring to find within a line. Leave empty to list lines in order.
+            start_line: First line to check, numbered from 1.
+        """
+        if start_line < 1:
+            return FuncToolResult(success=0, error="start_line must be at least 1")
+        try:
+            memory = read_memory_raw(self._root_path, self._memory_node, strict=True)
+            if not memory.strip():
+                return FuncToolResult(
+                    result={"message": "No memory entries are stored yet.", "lines": [], "next_start_line": None}
+                )
+            lines = []
+            remaining_bytes = _READ_PAGE_BYTES
+            next_start_line = None
+            for number, line in enumerate(memory.splitlines(keepends=True)[start_line - 1 :], start=start_line):
+                offset = line.find(query)
+                if offset < 0:
+                    continue
+                size = len(line.encode("utf-8"))
+                if len(lines) == _READ_PAGE_LINES or (lines and size > remaining_bytes):
+                    next_start_line = number
+                    break
+                truncated = size > remaining_bytes
+                if truncated:
+                    line = line[offset:].encode("utf-8")[:remaining_bytes].decode("utf-8", errors="ignore")
+                lines.append({"line_number": number, "text": line, "truncated": truncated})
+                remaining_bytes -= len(line.encode("utf-8"))
+            return FuncToolResult(result={"lines": lines, "next_start_line": next_start_line})
+        except (OSError, UnicodeError) as exc:
+            logger.error(f"MemoryFuncTool.read_memory failed for node '{self._memory_node}': {exc}")
+            return FuncToolResult(success=0, error=str(exc))
 
     @tool_contract(access="restricted", direct_call=False)
     def add_memory(self, content: str) -> FuncToolResult:
@@ -139,6 +190,7 @@ class MemoryFuncTool(BaseTool):
         exactly once in the current file; pass an empty ``new_string`` to delete
         the matched text. When deleting complete lines, the final line can be
         copied with its displayed newline even if the file ends without one.
+        If an exact match fails, check current memory with read_memory when available.
 
         Args:
             old_string: Exact existing text to find. Must match exactly once.
@@ -168,12 +220,14 @@ class MemoryFuncTool(BaseTool):
                         # overlapping multiline one, makes the requested deletion ambiguous.
                         if old_string in existing:
                             return FuncToolResult(
-                                success=0, error="old_string must match exactly once. Provide more surrounding context."
+                                success=0,
+                                error="old_string must match exactly once. Provide more surrounding context. "
+                                f"{_EDIT_RETRY_HINT}",
                             )
                         match_content += "\n"
                 new_content, error = apply_single_replacement(match_content, old_string, new_string)
                 if error is not None:
-                    return FuncToolResult(success=0, error=error)
+                    return FuncToolResult(success=0, error=f"{error}\n{_EDIT_RETRY_HINT}")
                 current = len(existing.encode("utf-8"))
                 projected = len(new_content.encode("utf-8"))
                 # A hand-edited file may already be over the limit; let edits shrink it.

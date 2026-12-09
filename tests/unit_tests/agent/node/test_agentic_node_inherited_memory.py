@@ -190,8 +190,7 @@ class TestInheritedMemoryInjection:
 
 @pytest.mark.ci
 class TestMemoryToolMounting:
-    """The new rule: main agents mount add_memory/edit_memory (built-in → shared
-    'chat'); sub-agents never mount them."""
+    """Main agents mount tools for their own memory. Sub-agents inherit prompt context."""
 
     def test_builtin_main_agent_mounts_memory_tool_bound_to_chat(self, real_agent_config, mock_llm_create):
         from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
@@ -209,7 +208,7 @@ class TestMemoryToolMounting:
 
         assert node.memory_func_tool.memory_node == "chat"
         tool_names = {t.name for t in node.tools}
-        assert {"add_memory", "edit_memory"}.issubset(tool_names)
+        assert {"add_memory", "edit_memory", "read_memory"}.issubset(tool_names)
 
     def test_subagent_does_not_mount_memory_tool(self, real_agent_config, mock_llm_create):
         from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
@@ -230,6 +229,7 @@ class TestMemoryToolMounting:
         tool_names = {t.name for t in node.tools}
         assert "add_memory" not in tool_names
         assert "edit_memory" not in tool_names
+        assert "read_memory" not in tool_names
 
     def test_custom_main_agent_mounts_memory_tool_bound_to_own_name(self, real_agent_config, mock_llm_create):
         from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
