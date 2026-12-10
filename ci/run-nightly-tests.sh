@@ -847,6 +847,29 @@ collect_nightly_trace_diagnostics() {
   fi
 }
 
+# Refuse to recursively delete a configured evidence directory that could hold
+# unrelated files: relative or ".." paths, "/", and the home, repository or
+# workspace roots or any of their ancestors.
+validate_process_evidence_dir() {
+  local target="${1%/}" protected
+  case "$target" in
+    "" | /) echo "Refusing to clean process evidence directory: '${1}'" >&2; return 1 ;;
+    /*) ;;
+    *) echo "Refusing to clean relative process evidence directory: $1" >&2; return 1 ;;
+  esac
+  case "/${target}/" in
+    */../* | */./*) echo "Refusing to clean process evidence directory with '.' or '..': $1" >&2; return 1 ;;
+  esac
+  for protected in "${HOME:-}" "${REPO_ROOT:-}" "${WORKSPACE_ROOT:-}"; do
+    protected="${protected%/}"
+    [ -n "$protected" ] || continue
+    if [ "$protected" = "$target" ] || [[ "$protected" == "$target"/* ]]; then
+      echo "Refusing to clean process evidence directory that contains $protected: $1" >&2
+      return 1
+    fi
+  done
+}
+
 collect_nightly_process_evaluation() {
   if [ "$NIGHTLY_PROCESS_EVALUATION_FINALIZED" = "1" ]; then
     return 0
@@ -2239,6 +2262,7 @@ NIGHTLY_STARTED_AT="$(utc_now)"
 export NIGHTLY_STARTED_AT
 rm -f "$NIGHTLY_TRACE_REFERENCES_FILE" "$NIGHTLY_TRACE_SUMMARY_FILE" "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
   "$NIGHTLY_PROCESS_EVALUATION_FILE" "$NIGHTLY_PROCESS_SUMMARY_FILE"
+validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR" || exit 1
 rm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"
 
 prepare_nightly_case_scope || exit 1

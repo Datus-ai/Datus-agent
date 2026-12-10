@@ -287,6 +287,7 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     trace_expected = trace_observed = missing_expected = 0
     recorded_tokens = []
     seen_traces = set()
+    usage_traces = set()
 
     for row in rows:
         status = str(row.get("trace_fetch_status") or "unknown")
@@ -312,6 +313,12 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             durations.append(float(duration))
         for key, value in (row.get("finding_type_counts") or {}).items():
             finding_type_counts[str(key)] += int(value or 0)
+        # Rerun attempts can share a trace; count its usage once.
+        usage_key = row.get("trace_id")
+        if usage_key and usage_key in usage_traces:
+            continue
+        if usage_key:
+            usage_traces.add(usage_key)
         for key, value in (row.get("token_usage") or {}).items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 token_usage[str(key)] += int(value)

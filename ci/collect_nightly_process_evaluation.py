@@ -68,8 +68,14 @@ def main(argv: list[str] | None = None) -> int:
         summary = build_summary(rows)
         for history in args.history_summary:
             previous = _load_json(Path(history))
-            if previous:
+            if previous is None:
+                print(f"WARNING: skipping unreadable history summary: {history}", file=sys.stderr)
+                continue
+            try:
                 summary = merge_summaries(summary, previous)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                # A malformed history must not drop the current night's artifacts.
+                print(f"WARNING: skipping invalid history summary {history}: {exc!r}", file=sys.stderr)
         write_jsonl(Path(args.output_jsonl), rows)
         write_json(Path(args.summary_json), summary)
     except Exception as exc:  # noqa: BLE001 - process diagnostics are non-blocking.

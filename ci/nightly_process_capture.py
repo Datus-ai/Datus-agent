@@ -21,6 +21,7 @@ import re
 import tempfile
 import warnings
 from collections.abc import Callable
+from contextlib import aclosing
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -92,26 +93,42 @@ def classify_error(text: str) -> str:
 
 
 def normalize_sql(sql: str) -> str:
-    """Conservatively normalize SQL: collapse whitespace outside literals and drop trailing semicolons."""
+    """Conservatively normalize SQL: collapse whitespace outside literals and drop trailing semicolons.
+
+    A ``--`` line comment keeps its terminating newline, so text that follows the
+    comment is never folded into it.
+    """
 
     output: list[str] = []
     quote: str | None = None
+    in_line_comment = False
     pending_space = False
-    for char in sql.strip():
+    text = sql.strip()
+    for index, char in enumerate(text):
         if quote:
             output.append(char)
             if char == quote:
                 quote = None
             continue
+        if in_line_comment:
+            if char == "\n":
+                output.append("\n")
+                in_line_comment = False
+                pending_space = False
+            else:
+                output.append(char)
+            continue
         if char.isspace():
             pending_space = True
             continue
-        if pending_space and output:
+        if pending_space and output and output[-1] != "\n":
             output.append(" ")
         pending_space = False
         output.append(char)
         if char in {"'", '"', "`"}:
             quote = char
+        elif char == "-" and text[index + 1 : index + 2] == "-":
+            in_line_comment = True
     return "".join(output).rstrip("; ")
 
 
@@ -579,12 +596,9 @@ def install() -> Callable[[], None]:
     @functools.wraps(original_stream_response)
     async def stream_response(model, *args, **kwargs):
         stash_input(model, args, kwargs)
-        stream = original_stream_response(model, *args, **kwargs)
-        try:
+        async with aclosing(original_stream_response(model, *args, **kwargs)) as stream:
             async for event in stream:
                 yield event
-        finally:
-            await stream.aclose()
 
     original_stream = AgenticNode.execute_stream
 
@@ -592,8 +606,10 @@ def install() -> Callable[[], None]:
     async def execute_stream(node, *args, **kwargs):
         attempt = current_attempt()
         if attempt is None or not attempt.process_enabled:
-            async for action in original_stream(node, *args, **kwargs):
-                yield action
+            # aclosing awaits the node's own cleanup when the consumer closes early.
+            async with aclosing(original_stream(node, *args, **kwargs)) as stream:
+                async for action in stream:
+                    yield action
             return
         try:
             name = node.get_node_name()
@@ -603,9 +619,10 @@ def install() -> Callable[[], None]:
         token = _NODE_RUN.set(number)
         status = "error"
         try:
-            async for action in original_stream(node, *args, **kwargs):
-                attempt.record_action(action)
-                yield action
+            async with aclosing(original_stream(node, *args, **kwargs)) as stream:
+                async for action in stream:
+                    attempt.record_action(action)
+                    yield action
             result = getattr(node, "result", None)
             status = "success" if getattr(result, "success", False) else "failed"
         finally:

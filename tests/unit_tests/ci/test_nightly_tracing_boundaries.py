@@ -208,3 +208,37 @@ def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tm
         body = script[script.index(runner) :]
         body = body[: body.index("\n}\n")]
         assert 'DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR="${NIGHTLY_PROCESS_EVIDENCE_DIR:-}"' in body
+
+
+@pytest.mark.parametrize(
+    ("target", "allowed"),
+    [
+        ("/repo/nightly-process-evidence", True),
+        ("/tmp/run/process-evidence/", True),
+        ("/", False),
+        ("", False),
+        ("relative/evidence", False),
+        ("/repo/../etc", False),
+        ("/repo/./evidence", False),
+        ("/repo", False),
+        ("/repo/", False),
+        ("/home", False),
+        ("/home/runner", False),
+        ("/work", False),
+    ],
+)
+def test_process_evidence_cleanup_refuses_protected_paths(target, allowed):
+    script = _nightly_script_text()
+    function = script[script.index("validate_process_evidence_dir() {") :]
+    function = function[: function.index("\n}\n") + 3]
+    result = subprocess.run(
+        ["bash", "-c", f'{function}\nvalidate_process_evidence_dir "$1"', "harness", target],
+        env={"PATH": os.environ["PATH"], "HOME": "/home/runner", "REPO_ROOT": "/repo", "WORKSPACE_ROOT": "/work"},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is allowed, result.stderr
+    assert (
+        'validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR" || exit 1\nrm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"'
+        in script
+    )

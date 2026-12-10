@@ -161,3 +161,37 @@ def test_cli_is_non_blocking_and_writes_both_artifacts(tmp_path):
     assert len(output.read_text().splitlines()) == 1
     assert json.loads(summary.read_text())["totals"]["attempt_count"] == 1
     assert main(["--evidence-dir", str(tmp_path / "none"), "--output-jsonl", "/", "--summary-json", "/"]) == 0
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"fingerprints": [{}]}, {"totals": {"attempt_count": "many"}}, {"suites": []}],
+    ids=["fingerprint_keys", "non_numeric_count", "wrong_shape"],
+)
+def test_invalid_history_is_skipped_while_valid_history_and_current_artifacts_are_kept(tmp_path, invalid):
+    write_attempts(tmp_path / "evidence", attempt_record())
+    valid = build_summary(build_rows(load_attempts(tmp_path / "evidence"), []))
+    valid["run_ids"] = ["run-0"]
+    (tmp_path / "valid.json").write_text(json.dumps(valid))
+    (tmp_path / "invalid.json").write_text(json.dumps(invalid))
+    output, summary = tmp_path / "rows.jsonl", tmp_path / "summary.json"
+
+    main(
+        [
+            "--evidence-dir",
+            str(tmp_path / "evidence"),
+            "--output-jsonl",
+            str(output),
+            "--summary-json",
+            str(summary),
+            "--history-summary",
+            str(tmp_path / "invalid.json"),
+            "--history-summary",
+            str(tmp_path / "valid.json"),
+        ]
+    )
+
+    assert len(output.read_text().splitlines()) == 1
+    merged = json.loads(summary.read_text())
+    assert merged["run_ids"] == ["run-0", "run-1"]
+    assert merged["totals"]["attempt_count"] == 2

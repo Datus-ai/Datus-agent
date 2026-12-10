@@ -347,3 +347,42 @@ async def test_sdk_model_requests_record_fed_results_and_emitted_calls(installed
     assert record["fed"] == {"call-1"} and record["batch"] == 1
     assert list(attempt._batch_by_call) == ["call-2"]
     assert "_datus_process_fed" not in vars(model)
+
+
+def test_line_comment_boundary_keeps_queries_distinct():
+    with_newline = normalize_sql("SELECT missing -- note\nFROM t")
+    folded = normalize_sql("SELECT missing -- note FROM t")
+
+    assert with_newline != folded
+    assert normalize_sql("SELECT  missing -- note\n   FROM   t") == with_newline
+    assert normalize_sql("SELECT '--not a comment'  FROM t") == "SELECT '--not a comment' FROM t"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("process_enabled", [True, False])
+async def test_closing_the_wrapper_early_awaits_the_node_stream_cleanup(monkeypatch, process_enabled):
+    from datus.agent.node.agentic_node import AgenticNode
+
+    cleaned = []
+
+    async def fake_stream(node, *args, **kwargs):
+        try:
+            yield tool_action("call-1", "processing", tool="list_tables")
+            yield tool_action("complete_call-1", "success", tool="list_tables")
+        finally:
+            await asyncio.sleep(0)
+            cleaned.append(True)
+
+    monkeypatch.setattr(AgenticNode, "execute_stream", fake_stream)
+    uninstall = capture.install()
+    attempt = AttemptCapture(key(), process_enabled=process_enabled)
+    token = attempt.bind()
+    try:
+        stream = AgenticNode.execute_stream(SimpleNamespace(get_node_name=lambda: "chat", result=None))
+        await stream.__anext__()
+        await stream.aclose()
+    finally:
+        attempt.unbind(token)
+        uninstall()
+
+    assert cleaned == [True]
