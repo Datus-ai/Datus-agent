@@ -849,25 +849,36 @@ collect_nightly_trace_diagnostics() {
 
 # Refuse to recursively delete a configured evidence directory that could hold
 # unrelated files: relative or ".." paths, "/", and the home, repository or
-# workspace roots or any of their ancestors.
+# workspace roots or any of their ancestors. Paths are compared after resolving
+# symlinks and repeated separators; on success the resolved path is printed and
+# must be the one that is deleted.
+canonical_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
 validate_process_evidence_dir() {
-  local target="${1%/}" protected
-  case "$target" in
-    "" | /) echo "Refusing to clean process evidence directory: '${1}'" >&2; return 1 ;;
+  local target protected
+  case "$1" in
     /*) ;;
-    *) echo "Refusing to clean relative process evidence directory: $1" >&2; return 1 ;;
+    *) echo "Refusing to clean relative process evidence directory: '${1}'" >&2; return 1 ;;
   esac
-  case "/${target}/" in
+  case "/${1}/" in
     */../* | */./*) echo "Refusing to clean process evidence directory with '.' or '..': $1" >&2; return 1 ;;
   esac
+  target="$(canonical_path "$1")" || return 1
+  if [ "$target" = "/" ]; then
+    echo "Refusing to clean process evidence directory: $1" >&2
+    return 1
+  fi
   for protected in "${HOME:-}" "${REPO_ROOT:-}" "${WORKSPACE_ROOT:-}"; do
-    protected="${protected%/}"
     [ -n "$protected" ] || continue
+    protected="$(canonical_path "$protected")" || return 1
     if [ "$protected" = "$target" ] || [[ "$protected" == "$target"/* ]]; then
       echo "Refusing to clean process evidence directory that contains $protected: $1" >&2
       return 1
     fi
   done
+  printf '%s\n' "$target"
 }
 
 collect_nightly_process_evaluation() {
@@ -2262,7 +2273,8 @@ NIGHTLY_STARTED_AT="$(utc_now)"
 export NIGHTLY_STARTED_AT
 rm -f "$NIGHTLY_TRACE_REFERENCES_FILE" "$NIGHTLY_TRACE_SUMMARY_FILE" "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
   "$NIGHTLY_PROCESS_EVALUATION_FILE" "$NIGHTLY_PROCESS_SUMMARY_FILE"
-validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR" || exit 1
+NIGHTLY_PROCESS_EVIDENCE_DIR="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR")" || exit 1
+export NIGHTLY_PROCESS_EVIDENCE_DIR
 rm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"
 
 prepare_nightly_case_scope || exit 1

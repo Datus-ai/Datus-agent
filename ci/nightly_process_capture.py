@@ -95,40 +95,51 @@ def classify_error(text: str) -> str:
 def normalize_sql(sql: str) -> str:
     """Conservatively normalize SQL: collapse whitespace outside literals and drop trailing semicolons.
 
-    A ``--`` line comment keeps its terminating newline, so text that follows the
-    comment is never folded into it.
+    Comments are copied verbatim and never open quote state. A ``--`` line
+    comment keeps its terminating newline, so text after it is never folded
+    into the comment.
     """
 
     output: list[str] = []
     quote: str | None = None
-    in_line_comment = False
+    comment: str | None = None  # "line" or "block"
     pending_space = False
     text = sql.strip()
-    for index, char in enumerate(text):
+    index = 0
+    while index < len(text):
+        char = text[index]
+        pair = text[index : index + 2]
         if quote:
             output.append(char)
             if char == quote:
                 quote = None
-            continue
-        if in_line_comment:
+        elif comment == "line":
+            output.append(char)
             if char == "\n":
-                output.append("\n")
-                in_line_comment = False
+                comment = None
                 pending_space = False
-            else:
-                output.append(char)
-            continue
-        if char.isspace():
+        elif comment == "block":
+            if pair == "*/":
+                output.append(pair)
+                comment = None
+                index += 2
+                continue
+            output.append(char)
+        elif char.isspace():
             pending_space = True
-            continue
-        if pending_space and output and output[-1] != "\n":
-            output.append(" ")
-        pending_space = False
-        output.append(char)
-        if char in {"'", '"', "`"}:
-            quote = char
-        elif char == "-" and text[index + 1 : index + 2] == "-":
-            in_line_comment = True
+        else:
+            if pending_space and output and output[-1] != "\n":
+                output.append(" ")
+            pending_space = False
+            if pair in {"--", "/*"}:
+                output.append(pair)
+                comment = "line" if pair == "--" else "block"
+                index += 2
+                continue
+            output.append(char)
+            if char in {"'", '"', "`"}:
+                quote = char
+        index += 1
     return "".join(output).rstrip("; ")
 
 

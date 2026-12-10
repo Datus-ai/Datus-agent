@@ -240,9 +240,52 @@ def fingerprints(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def validate_summary(summary: Any) -> None:
+    """Reject a history summary whose counts or fingerprints have the wrong types."""
+
+    if not isinstance(summary, dict):
+        raise ValueError("summary must be an object")
+    _check_counts(summary.get("totals", {}), "totals")
+    suites = summary.get("suites", {})
+    if not isinstance(suites, dict):
+        raise ValueError("suites must be an object")
+    for name, values in suites.items():
+        _check_counts(values, f"suites.{name}")
+    if not _is_string_list(summary.get("run_ids", [])):
+        raise ValueError("run_ids must be a list of strings")
+    fingerprints = summary.get("fingerprints", [])
+    if not isinstance(fingerprints, list):
+        raise ValueError("fingerprints must be a list")
+    for item in fingerprints:
+        if (
+            not isinstance(item, dict)
+            or not all(isinstance(item.get(key), str) for key in ("nodeid", "finding_type", "tool", "error_category"))
+            or not _is_count(item.get("count"))
+            or not _is_string_list(item.get("run_ids", []))
+        ):
+            raise ValueError(f"invalid fingerprint: {item!r}")
+
+
+def _check_counts(value: Any, path: str) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _check_counts(item, f"{path}.{key}")
+    elif value is not None and not _is_count(value):
+        raise ValueError(f"{path} must be a non-negative number, got {value!r}")
+
+
+def _is_count(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _is_string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 def merge_summaries(current: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
     """Add an earlier summary into the current one (cross-day aggregation)."""
 
+    validate_summary(previous)
     merged = dict(current)
     merged["run_ids"] = sorted(set(current.get("run_ids", [])) | set(previous.get("run_ids", [])))
     merged["totals"] = _add(current.get("totals", {}), previous.get("totals", {}))

@@ -213,32 +213,44 @@ def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tm
 @pytest.mark.parametrize(
     ("target", "allowed"),
     [
-        ("/repo/nightly-process-evidence", True),
-        ("/tmp/run/process-evidence/", True),
+        ("{repo}/nightly-process-evidence", True),
+        ("{repo}//nightly-process-evidence/", True),
+        ("{other}/process-evidence", True),
         ("/", False),
         ("", False),
         ("relative/evidence", False),
-        ("/repo/../etc", False),
-        ("/repo/./evidence", False),
-        ("/repo", False),
-        ("/repo/", False),
-        ("/home", False),
-        ("/home/runner", False),
-        ("/work", False),
+        ("{repo}/../etc", False),
+        ("{repo}/./evidence", False),
+        ("{repo}", False),
+        ("{repo}/", False),
+        ("{root}//home//runner", False),
+        ("{root}/home", False),
+        ("{root}/work", False),
+        ("{link}", False),
+        ("{link}/runner", False),
     ],
 )
-def test_process_evidence_cleanup_refuses_protected_paths(target, allowed):
+def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allowed):
+    home, repo, work, other = (tmp_path / "home" / "runner", tmp_path / "repo", tmp_path / "work", tmp_path / "other")
+    for directory in (home, repo, work, other):
+        directory.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "home")
+    target = target.format(root=tmp_path, repo=repo, other=other, link=tmp_path / "link")
     script = _nightly_script_text()
-    function = script[script.index("validate_process_evidence_dir() {") :]
-    function = function[: function.index("\n}\n") + 3]
+    start = script.index("canonical_path() {")
+    functions = script[start : script.index("collect_nightly_process_evaluation() {")]
     result = subprocess.run(
-        ["bash", "-c", f'{function}\nvalidate_process_evidence_dir "$1"', "harness", target],
-        env={"PATH": os.environ["PATH"], "HOME": "/home/runner", "REPO_ROOT": "/repo", "WORKSPACE_ROOT": "/work"},
+        ["bash", "-c", f'{functions}\nvalidate_process_evidence_dir "$1"', "harness", target],
+        env={"PATH": os.environ["PATH"], "HOME": str(home), "REPO_ROOT": str(repo), "WORKSPACE_ROOT": str(work)},
         capture_output=True,
         text=True,
     )
+
     assert (result.returncode == 0) is allowed, result.stderr
+    if allowed:
+        # The resolved identity is what gets deleted.
+        assert result.stdout.strip() == os.path.realpath(target)
     assert (
-        'validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR" || exit 1\nrm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"'
+        'NIGHTLY_PROCESS_EVIDENCE_DIR="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR")" || exit 1'
         in script
     )

@@ -165,8 +165,26 @@ def test_cli_is_non_blocking_and_writes_both_artifacts(tmp_path):
 
 @pytest.mark.parametrize(
     "invalid",
-    [{"fingerprints": [{}]}, {"totals": {"attempt_count": "many"}}, {"suites": []}],
-    ids=["fingerprint_keys", "non_numeric_count", "wrong_shape"],
+    [
+        {"fingerprints": [{}]},
+        {"totals": {"attempt_count": "many"}},
+        {"totals": {"attempt_count": True}},
+        {"totals": {"trace": {"observed_count": -1}}},
+        {"suites": []},
+        {"suites": {"S": {"attempt_count": False}}},
+        {"run_ids": "run-9"},
+        {"fingerprints": [{"nodeid": "n", "finding_type": "f", "tool": "t", "error_category": "c", "count": True}]},
+    ],
+    ids=[
+        "fingerprint_keys",
+        "non_numeric_count",
+        "bool_count",
+        "negative_count",
+        "wrong_shape",
+        "bool_suite_count",
+        "run_ids_string",
+        "bool_fingerprint_count",
+    ],
 )
 def test_invalid_history_is_skipped_while_valid_history_and_current_artifacts_are_kept(tmp_path, invalid):
     write_attempts(tmp_path / "evidence", attempt_record())

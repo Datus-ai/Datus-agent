@@ -358,6 +358,12 @@ def test_line_comment_boundary_keeps_queries_distinct():
     assert normalize_sql("SELECT '--not a comment'  FROM t") == "SELECT '--not a comment' FROM t"
 
 
+def test_quotes_inside_block_comments_do_not_hide_literal_changes():
+    assert normalize_sql("SELECT /* ' */ 'a  b' FROM t") != normalize_sql("SELECT /* ' */ 'a b' FROM t")
+    assert normalize_sql("SELECT /* x */   1  FROM t") == "SELECT /* x */ 1 FROM t"
+    assert normalize_sql("SELECT 1 /* -- ' */  FROM  t") == "SELECT 1 /* -- ' */ FROM t"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("process_enabled", [True, False])
 async def test_closing_the_wrapper_early_awaits_the_node_stream_cleanup(monkeypatch, process_enabled):
