@@ -83,6 +83,19 @@ class TestMCPServiceAddRemoveServer:
         result = svc.add_server(request)
         assert result.success is True
 
+    def test_add_server_masks_header_values_in_response_only(self, real_agent_config):
+        service = MCPService(agent_config=real_agent_config)
+        headers = {"Authorization": "Bearer ${MCP_TEST_TOKEN}"}
+        request = AddServerInput(name="remote", type="http", url="https://example.org/mcp", headers=headers)
+
+        result = service.add_server(request)
+
+        assert result.success is True
+        assert result.data["server"]["headers"] == dict.fromkeys(headers, "[REDACTED]")
+        assert service.manager.get_server_config("remote").headers == headers
+        persisted = json.loads(service.manager.config_path.read_text(encoding="utf-8"))
+        assert persisted["mcpServers"]["remote"]["headers"] == headers
+
     def test_remove_server(self, real_agent_config):
         """remove_server removes a server config."""
         svc = MCPService(agent_config=real_agent_config)

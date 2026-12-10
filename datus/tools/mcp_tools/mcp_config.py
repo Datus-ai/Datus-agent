@@ -139,6 +139,13 @@ class MCPServerConfig(BaseModel):
     class Config:
         use_enum_values = True
 
+    def to_management_view(self) -> Dict[str, Any]:
+        """Report config metadata without exposing header values to API or CLI clients."""
+        data = self.model_dump()
+        if data.get("headers"):
+            data["headers"] = dict.fromkeys(data["headers"], "[REDACTED]")
+        return data
+
     @field_validator("type", mode="before")
     @classmethod
     def validate_type(cls, v):

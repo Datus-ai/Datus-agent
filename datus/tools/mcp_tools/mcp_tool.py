@@ -74,11 +74,8 @@ class MCPTool(BaseTool):
 
             success, message = self.manager.add_server(server_config)
 
-            result_data = {}
-            if success:
-                result_data.update(server_config.model_dump())
-
-            return BaseToolExecResult(success=success, message=message, result=result_data if success else None)
+            result = server_config.to_management_view() if success else None
+            return BaseToolExecResult(success=success, message=message, result=result)
 
         except Exception as e:
             logger.error(f"Error in add_server: {e}")
@@ -122,11 +119,7 @@ class MCPTool(BaseTool):
         try:
             servers = self.manager.list_servers(server_type=server_type)
 
-            # Convert to dict format for result
-            server_list = []
-            for server in servers:
-                server_dict = server.model_dump()
-                server_list.append(server_dict)
+            server_list = [server.to_management_view() for server in servers]
 
             return BaseToolExecResult(
                 success=True,
@@ -155,7 +148,7 @@ class MCPTool(BaseTool):
             if not config:
                 return BaseToolExecResult(success=False, message=f"Server '{name}' not found")
 
-            server_dict = config.model_dump()
+            server_dict = config.to_management_view()
 
             return BaseToolExecResult(success=True, message=f"Retrieved config for server '{name}'", result=server_dict)
 

@@ -53,13 +53,7 @@ class MCPService:
         try:
             mcp_server_type = MCPServerType(server_type) if server_type else None
             servers = self.manager.list_servers(server_type=mcp_server_type)
-            servers_data = []
-            for server in servers:
-                data = server.model_dump()
-                if data.get("headers"):
-                    # Mask all values, including credentials carried in custom headers.
-                    data["headers"] = dict.fromkeys(data["headers"], "[REDACTED]")
-                servers_data.append(data)
+            servers_data = [server.to_management_view() for server in servers]
             return Result(success=True, data={"servers": servers_data, "total": len(servers_data)})
         except ValueError:
             return Result(success=False, errorMessage=f"Invalid server type: {server_type}")
@@ -76,7 +70,7 @@ class MCPService:
 
             success, message = self.manager.add_server(server_config)
             if success:
-                return Result(success=True, data={"server": server_config.model_dump(), "message": message})
+                return Result(success=True, data={"server": server_config.to_management_view(), "message": message})
             return Result(success=False, errorMessage=message)
         except Exception as e:
             logger.error(f"Error adding server: {e}")

@@ -43,7 +43,7 @@ async def list_servers(
     "/servers",
     response_model=Result[Dict[str, Any]],
     summary="Add MCP Server",
-    description="Add a new MCP server configuration",
+    description="Add an MCP server configuration. The response shows header names but redacts values.",
 )
 async def add_server(
     server_config: AddServerInput,

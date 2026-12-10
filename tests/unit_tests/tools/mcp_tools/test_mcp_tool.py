@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from datus.tools.mcp_tools.mcp_config import ToolFilterConfig
+from datus.tools.mcp_tools.mcp_config import HTTPServerConfig, STDIOServerConfig, ToolFilterConfig
 from datus.tools.mcp_tools.mcp_tool import MCPTool, _parse_header_from_parts, parse_command_string
 from datus.utils.exceptions import DatusException, ErrorCode
 
@@ -162,6 +162,17 @@ class TestMCPToolAddServer:
         result = tool.add_server(name="srv", type="stdio", command="python")
         assert result.success is True
 
+    def test_add_server_masks_header_values_in_response_only(self, tmp_path):
+        tool = _make_mcp_tool(tmp_path)
+        tool.manager.add_server.return_value = (True, "Added")
+        headers = {"Authorization": "Bearer ${MCP_TEST_TOKEN}"}
+
+        result = tool.add_server(name="srv", type="http", url="https://example.org/mcp", headers=headers)
+
+        assert result.success is True
+        assert result.result["headers"] == dict.fromkeys(headers, "[REDACTED]")
+        assert tool.manager.add_server.call_args.args[0].headers == headers
+
     def test_add_server_failure(self, tmp_path):
         tool = _make_mcp_tool(tmp_path)
         tool.manager.add_server.return_value = (False, "Server 'srv' already exists")
@@ -212,12 +223,14 @@ class TestMCPToolListServers:
 
     def test_list_servers_with_data(self, tmp_path):
         tool = _make_mcp_tool(tmp_path)
-        mock_srv = MagicMock()
-        mock_srv.model_dump.return_value = {"name": "srv", "type": "stdio"}
-        tool.manager.list_servers.return_value = [mock_srv]
+        headers = {"Authorization": "Bearer fixture-legacy", "X-Custom": "fixture-custom"}
+        server = HTTPServerConfig(name="srv", url="https://example.org/mcp", headers=headers)
+        tool.manager.list_servers.return_value = [server]
         result = tool.list_servers()
         assert result.success is True
         assert result.result["total_count"] == 1
+        assert result.result["servers"][0]["headers"] == dict.fromkeys(headers, "[REDACTED]")
+        assert server.headers == headers
 
     def test_list_servers_with_type_filter(self, tmp_path):
         tool = _make_mcp_tool(tmp_path)
@@ -235,12 +248,22 @@ class TestMCPToolListServers:
 class TestMCPToolGetServer:
     def test_get_server_found(self, tmp_path):
         tool = _make_mcp_tool(tmp_path)
-        mock_cfg = MagicMock()
-        mock_cfg.model_dump.return_value = {"name": "srv", "type": "stdio"}
-        tool.manager.get_server_config.return_value = mock_cfg
+        tool.manager.get_server_config.return_value = STDIOServerConfig(name="srv", command="python")
         result = tool.get_server("srv")
         assert result.success is True
         assert result.result["name"] == "srv"
+
+    def test_get_server_masks_header_values_without_changing_config(self, tmp_path):
+        tool = _make_mcp_tool(tmp_path)
+        headers = {"X-Api-Key": "fixture-legacy"}
+        server = HTTPServerConfig(name="srv", url="https://example.org/mcp", headers=headers)
+        tool.manager.get_server_config.return_value = server
+
+        result = tool.get_server("srv")
+
+        assert result.success is True
+        assert result.result["headers"] == dict.fromkeys(headers, "[REDACTED]")
+        assert server.headers == headers
 
     def test_get_server_not_found(self, tmp_path):
         tool = _make_mcp_tool(tmp_path)
