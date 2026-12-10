@@ -174,6 +174,25 @@ class TestTurnStatsCollector:
         assert tools[("execute_sql", "subagent")].failed == 1
         assert tools[("describe_table", "subagent")].success == 1
 
+    def test_child_completion_with_same_call_id_does_not_finalize_parent_task(self):
+        collector = TurnStatsCollector(_resolver)
+        for action in (
+            _start("t1", "task", arguments={"type": "gen_sql"}),
+            _start("t1", "execute_sql", depth=1, parent="t1", at=1),
+            _complete("t1", "execute_sql", ok=False, depth=1, parent="t1", start=1, end=2),
+            _start("t2", "execute_sql", depth=1, parent="t1", at=3),
+            _complete("t2", "execute_sql", depth=1, parent="t1", start=3, end=4),
+            _complete("t1", "task", end=5),
+        ):
+            collector.observe(action)
+
+        subagents, tools = collector.finalize("completed", 5000)
+
+        [sub] = subagents
+        assert (sub.calls, sub.success, sub.failed, sub.tool_calls, sub.duration_ms) == (1, 1, 0, 2, 5000)
+        sql = _by_tool(tools)[("execute_sql", "subagent")]
+        assert (sql.calls, sql.success, sql.failed) == (2, 1, 1)
+
     def test_failed_task_counts_as_failed_subagent(self):
         collector = TurnStatsCollector(_resolver)
         collector.observe(_start("t1", "task", arguments={"type": "gen_visual_report"}))

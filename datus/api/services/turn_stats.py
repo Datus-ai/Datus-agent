@@ -191,6 +191,8 @@ class TurnStatsCollector:
         else:
             stat.success += 1
 
+        if action.depth or action.action_type != TASK_TOOL_NAME:
+            return
         task = self._pending_tasks.pop(call_id, None)
         if task:
             root, kind, task_start = task
