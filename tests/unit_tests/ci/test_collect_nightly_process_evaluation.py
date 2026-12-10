@@ -216,3 +216,10 @@ def test_invalid_history_is_skipped_while_valid_history_and_current_artifacts_ar
     merged = json.loads(summary.read_text())
     assert merged["run_ids"] == ["run-0", "run-1"]
     assert merged["totals"]["attempt_count"] == 2
+
+
+def test_empty_evidence_setting_never_reads_the_current_directory(tmp_path, monkeypatch):
+    write_attempts(tmp_path, attempt_record())
+    monkeypatch.chdir(tmp_path)
+
+    assert load_attempts("") == []

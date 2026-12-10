@@ -19,11 +19,17 @@ import json
 import os
 import tempfile
 import warnings
+from contextvars import Token
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+from ci.collect_nightly_trace_summary import attempt_number
+
+if TYPE_CHECKING:
+    from ci.nightly_process_capture import AttemptCapture
 
 DEFAULT_PROCESS_SCOPE = (
     "tests/integration/agent/test_core_live.py",
@@ -33,10 +39,20 @@ DEFAULT_PROCESS_SCOPE = (
 _uninstall = None
 
 
+# Outputs that tests must not resolve against their own (changed) working directory.
+_OUTPUT_PATH_VARIABLES = (
+    "DATUS_NIGHTLY_TRACE_REFERENCES_FILE",
+    "DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR",
+    "DATUS_NIGHTLY_BI_EVIDENCE_DIR",
+)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global _uninstall
     if not _capture_enabled() or _uninstall is not None:
         return
+    # Tests may chdir into temporary projects; pin outputs to the invocation directory.
+    _resolve_output_paths(Path(config.invocation_params.dir))
     try:
         from ci.nightly_process_capture import install
 
@@ -56,19 +72,25 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 def pytest_runtest_setup(item: pytest.Item):
     item.stash[_trace_before_key] = _current_trace_metadata()
     if _uninstall is not None:
-        from ci.nightly_process_capture import AttemptCapture
+        from ci.nightly_process_capture import observe
 
-        process_dir = os.environ.get("DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR", "")
-        attempt = AttemptCapture(
-            _attempt_key(item),
-            process_enabled=bool(process_dir) and _in_process_scope(item.nodeid),
-            output_dir=Path(process_dir) if process_dir else None,
-        )
-        attempt.trace_expected = _truthy(os.environ.get("DATUS_NIGHTLY_TRACE_EXPECTED", ""))
-        # Bound in the parent context before fixtures and the test body create child tasks.
-        item.stash[_attempt_key_stash] = (attempt, attempt.bind())
-        attempt.checkpoint()
+        observe(lambda: _start_attempt(item))
     yield
+
+
+def _start_attempt(item: pytest.Item) -> None:
+    from ci.nightly_process_capture import AttemptCapture
+
+    process_dir = os.environ.get("DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR", "")
+    attempt = AttemptCapture(
+        _attempt_key(item),
+        process_enabled=bool(process_dir) and _in_process_scope(item.nodeid),
+        output_dir=Path(process_dir) if process_dir else None,
+    )
+    attempt.trace_expected = _truthy(os.environ.get("DATUS_NIGHTLY_TRACE_EXPECTED", ""))
+    # Bound in the parent context before fixtures and the test body create child tasks.
+    item.stash[_attempt_key_stash] = (attempt, attempt.bind())
+    attempt.checkpoint()
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -132,30 +154,33 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
         _append_jsonl(Path(output_file), {**row, **reference})
 
 
-def _close_attempt(item: pytest.Item, report: pytest.TestReport):
-    stored = item.stash.get(_attempt_key_stash, None)
-    if stored is None:
-        return None
-    attempt, token = stored
-    attempt.close(outcome=report.outcome, duration_seconds=getattr(report, "duration", None))
-    attempt.unbind(token)
-    return attempt
+def _close_attempt(item: pytest.Item, report: pytest.TestReport) -> AttemptCapture | None:
+    return _finish_attempt(item, report.outcome, getattr(report, "duration", None))
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
     # Setup failures and skips never produce a call report; still finalize them.
+    _finish_attempt(item, "not_run", None)
+
+
+def _finish_attempt(item: pytest.Item, outcome: str, duration: float | None) -> AttemptCapture | None:
+    """Close and unbind the attempt once; later calls return it unchanged."""
+
     stored = item.stash.get(_attempt_key_stash, None)
     if stored is None:
-        return
+        return None
     attempt, token = stored
     if not attempt.closed:
-        attempt.close(outcome="not_run", duration_seconds=None)
+        from ci.nightly_process_capture import observe
+
+        observe(lambda: attempt.close(outcome=outcome, duration_seconds=duration))
         attempt.unbind(token)
+    return attempt
 
 
 _bi_case_key: pytest.StashKey[dict] = pytest.StashKey()
-_attempt_key_stash: pytest.StashKey[tuple[Any, Any]] = pytest.StashKey()
+_attempt_key_stash: pytest.StashKey[tuple[AttemptCapture, Token[AttemptCapture | None]]] = pytest.StashKey()
 
 
 @pytest.fixture(autouse=True)
@@ -222,8 +247,14 @@ def _attempt_key(item: pytest.Item) -> dict[str, Any]:
 
 def _execution_count(item: Any) -> int:
     # pytest-rerunfailures increments this for each retry of the same item.
-    count = getattr(item, "execution_count", None)
-    return count if isinstance(count, int) and count > 0 else 1
+    return attempt_number(getattr(item, "execution_count", None))
+
+
+def _resolve_output_paths(base: Path) -> None:
+    for variable in _OUTPUT_PATH_VARIABLES:
+        value = os.environ.get(variable, "")
+        if value and not Path(value).is_absolute():
+            os.environ[variable] = str(base / value)
 
 
 def _worker() -> str:

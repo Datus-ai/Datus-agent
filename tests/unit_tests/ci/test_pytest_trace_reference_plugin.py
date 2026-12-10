@@ -74,8 +74,9 @@ def nightly_run(tmp_path_factory):
         "DATUS_NIGHTLY_RUN_ID": "run-7",
         "DATUS_NIGHTLY_SUITE_NAME": "Core Real Model Tests",
         "DATUS_NIGHTLY_TRACE_EXPECTED": "1",
-        "DATUS_NIGHTLY_TRACE_REFERENCES_FILE": str(references),
-        "DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR": str(evidence),
+        # Relative on purpose: the inner test chdirs before its trace is written.
+        "DATUS_NIGHTLY_TRACE_REFERENCES_FILE": "out/references.jsonl",
+        "DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR": "out/process",
         "DATUS_NIGHTLY_PROCESS_SCOPE": "test_inner.py",
     }
     env.pop("PYTEST_ADDOPTS", None)

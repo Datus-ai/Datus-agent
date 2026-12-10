@@ -886,6 +886,10 @@ collect_nightly_process_evaluation() {
     return 0
   fi
   NIGHTLY_PROCESS_EVALUATION_FINALIZED=1
+  if [ -z "${NIGHTLY_PROCESS_EVIDENCE_DIR:-}" ]; then
+    log "Process evaluation skipped: no process evidence directory."
+    return 0
+  fi
 
   local python_cmd=(python3)
   if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
@@ -2273,9 +2277,16 @@ NIGHTLY_STARTED_AT="$(utc_now)"
 export NIGHTLY_STARTED_AT
 rm -f "$NIGHTLY_TRACE_REFERENCES_FILE" "$NIGHTLY_TRACE_SUMMARY_FILE" "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
   "$NIGHTLY_PROCESS_EVALUATION_FILE" "$NIGHTLY_PROCESS_SUMMARY_FILE"
-NIGHTLY_PROCESS_EVIDENCE_DIR="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR")" || exit 1
+# Process evidence is diagnostic: an unsafe directory disables it instead of
+# stopping the nightly run.
+if validated_process_evidence_dir="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR")"; then
+  NIGHTLY_PROCESS_EVIDENCE_DIR="$validated_process_evidence_dir"
+  rm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"
+else
+  log "WARNING: process evidence disabled; refusing to use NIGHTLY_PROCESS_EVIDENCE_DIR=$NIGHTLY_PROCESS_EVIDENCE_DIR"
+  NIGHTLY_PROCESS_EVIDENCE_DIR=""
+fi
 export NIGHTLY_PROCESS_EVIDENCE_DIR
-rm -rf "$NIGHTLY_PROCESS_EVIDENCE_DIR"
 
 prepare_nightly_case_scope || exit 1
 manifest_init

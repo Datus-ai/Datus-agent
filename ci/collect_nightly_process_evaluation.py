@@ -23,6 +23,7 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ci.collect_nightly_trace_summary import load_jsonl, write_json, write_jsonl  # noqa: E402
 from ci.nightly_process_judge import (  # noqa: E402
     DETERMINISTIC_ERROR_CATEGORIES,
     FINDING_TYPES,
@@ -62,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         rows = build_rows(
-            load_attempts(Path(args.evidence_dir)),
+            load_attempts(args.evidence_dir),
             load_trace_rows(Path(args.trace_summary_jsonl)) if args.trace_summary_jsonl else [],
         )
         summary = build_summary(rows)
@@ -85,9 +86,11 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def load_attempts(directory: Path) -> list[dict[str, Any]]:
-    if not directory.is_dir():
+def load_attempts(directory: Path | str) -> list[dict[str, Any]]:
+    # An empty setting means process evidence is disabled, never "current directory".
+    if not str(directory) or not Path(directory).is_dir():
         return []
+    directory = Path(directory)
     attempts = []
     for path in sorted(directory.glob("*.json")):
         payload = _load_json(path)
@@ -97,17 +100,7 @@ def load_attempts(directory: Path) -> list[dict[str, Any]]:
 
 
 def load_trace_rows(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    rows = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+    return load_jsonl(path) if path.is_file() else []
 
 
 def build_rows(attempts: list[dict[str, Any]], trace_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -337,18 +330,6 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
-
-
-def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
-
-
-def write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

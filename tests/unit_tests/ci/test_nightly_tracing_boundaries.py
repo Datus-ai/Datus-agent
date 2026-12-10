@@ -247,10 +247,39 @@ def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allo
     )
 
     assert (result.returncode == 0) is allowed, result.stderr
-    if allowed:
-        # The resolved identity is what gets deleted.
-        assert result.stdout.strip() == os.path.realpath(target)
-    assert (
-        'NIGHTLY_PROCESS_EVIDENCE_DIR="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_DIR")" || exit 1'
-        in script
+    # On success the resolved identity is printed, and that is what gets deleted.
+    assert result.stdout.strip() == (os.path.realpath(target) if allowed else "")
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_unsafe_process_evidence_dir_disables_evidence_without_stopping_the_run(tmp_path, protected):
+    repo = tmp_path / "repo"
+    evidence = repo / ("" if protected else "nightly-process-evidence")
+    (evidence / "stale").mkdir(parents=True)
+    script = _nightly_script_text()
+    functions = script[script.index("canonical_path() {") : script.index("collect_nightly_process_evaluation() {")]
+    startup = script[script.index("# Process evidence is diagnostic") :]
+    startup = startup[: startup.index("export NIGHTLY_PROCESS_EVIDENCE_DIR\n")]
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -u\nlog() {{ echo "$*"; }}\n{functions}\n{startup}\nprintf "dir=%s\\n" "$NIGHTLY_PROCESS_EVIDENCE_DIR"',
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path / "home"),
+            "REPO_ROOT": str(repo),
+            "WORKSPACE_ROOT": str(tmp_path / "work"),
+            "NIGHTLY_PROCESS_EVIDENCE_DIR": str(evidence),
+        },
+        capture_output=True,
+        text=True,
     )
+
+    assert result.returncode == 0, result.stderr
+    expected_dir = "" if protected else os.path.realpath(evidence)
+    assert f"dir={expected_dir}\n" in result.stdout
+    assert ("process evidence disabled" in result.stdout) is protected
+    # A refused directory is left untouched; an accepted one is cleaned.
+    assert (evidence / "stale").is_dir() is protected

@@ -239,6 +239,7 @@ def test_token_usage_counts_a_trace_shared_by_rerun_attempts_once():
     summary = summarize_rows(dedupe_trace_refs(rows))
 
     assert summary["case_count"] == 3
+    assert summary["unique_case_count"] == 2
     assert summary["token_usage"] == {"total_tokens": 15}
 
 

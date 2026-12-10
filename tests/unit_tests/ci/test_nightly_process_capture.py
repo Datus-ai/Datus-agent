@@ -99,6 +99,12 @@ def test_error_text_maps_to_fixed_categories(message, category):
         ("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", "inline_write"),
         ("SELECT 1; DROP TABLE t", "inline_write"),
         ("CREATE TABLE t AS SELECT 1", "inline_write"),
+        ("SELECT * INTO new_t FROM t", "inline_write"),
+        ("WITH x AS (SELECT 1) SELECT * INTO new_t FROM x", "inline_write"),
+        ("PRAGMA foreign_keys = OFF", "inline_write"),
+        ("PRAGMA schema.journal_mode=WAL", "inline_write"),
+        ("SELECT 'into' AS word FROM t", "inline_read"),
+        ("SELECT a = 1 FROM t", "inline_read"),
         ("sql/session_1/query.sql", "file_ref"),
         ("", "missing"),
         (None, "missing"),
@@ -392,3 +398,59 @@ async def test_closing_the_wrapper_early_awaits_the_node_stream_cleanup(monkeypa
         uninstall()
 
     assert cleaned == [True]
+
+
+def test_error_categories_match_the_judge():
+    from ci.nightly_process_judge import DETERMINISTIC_ERROR_CATEGORIES, TRANSIENT_ERROR_CATEGORIES
+
+    produced = {category for category, _ in capture._ERROR_PATTERNS}
+    assert produced == DETERMINISTIC_ERROR_CATEGORIES | TRANSIENT_ERROR_CATEGORIES
+
+
+class ExplodingAttempt(AttemptCapture):
+    def __getattribute__(self, name):
+        if name in {"start_node_run", "record_action", "finish_node_run", "on_model_call", "add_trace_reference"}:
+            raise RuntimeError(f"capture bug in {name}")
+        return super().__getattribute__(name)
+
+
+@pytest.mark.asyncio
+async def test_capture_failures_never_reach_the_node_stream_or_model_call(monkeypatch):
+    from datus.agent.node.agentic_node import AgenticNode
+    from datus.observability.manager import ObservabilityManager
+    from datus.observability.model_call import ModelCall
+
+    async def fake_stream(node, *args, **kwargs):
+        with ModelCall(model="deepseek-chat", model_impl="litellm", protocol="chat_completions"):
+            ObservabilityManager()._trace_reference_from_span(sampled_span())
+        yield tool_action("call-1", "processing")
+        yield tool_action("complete_call-1", "success")
+        node.result = SimpleNamespace(success=True)
+
+    monkeypatch.setattr(AgenticNode, "execute_stream", fake_stream)
+    monkeypatch.setattr(capture, "_REPORTED_FAILURES", set())
+    uninstall = capture.install()
+    attempt = ExplodingAttempt(key(), process_enabled=True)
+    token = attempt.bind()
+    try:
+        node = SimpleNamespace(get_node_name=lambda: "chat", result=None)
+        with pytest.warns(RuntimeWarning, match="capture failed and was skipped"):
+            actions = [action async for action in AgenticNode.execute_stream(node)]
+    finally:
+        attempt.unbind(token)
+        uninstall()
+
+    assert [action.action_id for action in actions] == ["call-1", "complete_call-1"]
+    assert node.result.success is True
+
+
+def test_snapshot_failure_skips_the_checkpoint_instead_of_raising(tmp_path, monkeypatch):
+    attempt = AttemptCapture(key(), process_enabled=True, output_dir=tmp_path)
+    monkeypatch.setattr(attempt, "snapshot", lambda: 1 / 0)
+    monkeypatch.setattr(capture, "_REPORTED_FAILURES", set())
+
+    with pytest.warns(RuntimeWarning):
+        attempt.close(outcome="passed", duration_seconds=None)
+
+    assert list(tmp_path.iterdir()) == []
+    assert attempt.closed is True

@@ -178,9 +178,9 @@ For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map
 - `trace_reference_captured`: a valid trace ID was recorded.
 - `trace_observed`: Langfuse returned observations for that trace.
 
-Rows from pytest-rerunfailures retries are kept per `attempt`. Token totals still count each trace ID once.
+Rows from pytest-rerunfailures retries are kept per `attempt`, so `case_count` counts attempt rows and `unique_case_count` counts distinct cases. Token totals still count each trace ID once.
 
-Process evaluation runs only in Nightly or when explicitly enabled. It never fails a run and makes no extra model calls. Cases matching `DATUS_NIGHTLY_PROCESS_SCOPE` are evaluated. The default scope is the 9 cases in `tests/integration/agent/test_core_live.py` and the Superset dashboard node suite. For each attempt, the plugin atomically replaces one JSON file in `nightly-process-evidence/`. The file key combines the run, suite, nodeid, worker and attempt. A limited number of checkpoints keep partial evidence when a thread timeout stops the run. `ci/collect_nightly_process_evaluation.py` runs before temporary directories are removed. It writes:
+Process evaluation runs only in Nightly or when explicitly enabled. It never fails a run and makes no extra model calls: every capture error is reported once as a warning and skipped, and an unsafe `NIGHTLY_PROCESS_EVIDENCE_DIR` disables process evidence instead of stopping the run. Cases matching `DATUS_NIGHTLY_PROCESS_SCOPE` are evaluated. The default scope covers every case in `tests/integration/agent/test_core_live.py` and the Superset dashboard node suite (`tests/integration/agent/test_gen_dashboard_agentic.py`), matched by nodeid prefix. For each attempt, the plugin atomically replaces one JSON file in `nightly-process-evidence/`. The file key combines the run, suite, nodeid, worker and attempt. A limited number of checkpoints keep partial evidence when a thread timeout stops the run. `ci/collect_nightly_process_evaluation.py` runs before temporary directories are removed. It writes:
 
 - `nightly-process-evaluation.jsonl`: one row per attempt.
 - `nightly-process-evaluation-summary.json`: an additive summary. Merge earlier summaries with `--history-summary` to build a multi-day view.

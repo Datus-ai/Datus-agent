@@ -116,14 +116,15 @@ def dedupe_trace_refs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         suite = str(row.get("suite") or "")
         nodeid = str(row.get("nodeid") or "")
         trace_id = str(row.get("trace_id") or "")
-        key = (suite, nodeid, _attempt_number(row), trace_id)
+        key = (suite, nodeid, attempt_number(row.get("attempt")), trace_id)
         selected[key] = row
     return [selected[key] for key in sorted(selected)]
 
 
-def _attempt_number(row: dict[str, Any]) -> int:
-    attempt = row.get("attempt")
-    return attempt if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0 else 1
+def attempt_number(value: Any) -> int:
+    """Normalize a pytest attempt counter; missing or invalid values mean the first attempt."""
+
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
 
 
 def default_time_bounds(from_start_time: str, to_start_time: str) -> tuple[str, str]:
@@ -327,7 +328,9 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         token_usage.update(usage)
 
     return {
+        # One row per attempt and trace reference; reruns are counted separately.
         "case_count": len(rows),
+        "unique_case_count": len({(row.get("suite"), row.get("nodeid")) for row in rows}),
         "recorded_tokens": sum(recorded_tokens) if recorded_tokens else None,
         "token_usage_partial": any(
             row.get("token_usage_partial") or row.get("recorded_tokens") is None for row in rows
@@ -366,7 +369,7 @@ def _base_trace_row(ref: dict[str, Any]) -> dict[str, Any]:
         "nodeid": ref.get("nodeid"),
         "outcome": ref.get("outcome"),
         "pytest_duration_seconds": ref.get("duration_seconds"),
-        "attempt": _attempt_number(ref),
+        "attempt": attempt_number(ref.get("attempt")),
         "worker": ref.get("worker"),
         "trace_expected": bool(ref.get("trace_expected")),
         "trace_reference_captured": bool(ref.get("trace_id")),

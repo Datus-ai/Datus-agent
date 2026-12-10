@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from ci.nightly_process_judge import SCHEMA_VERSION, SQL_TOOLS, evaluate_attempt
+from ci.nightly_process_judge import INLINE_READ, SCHEMA_VERSION, SQL_TOOLS, evaluate_attempt
 
 MAX_STEPS = 500
 MAX_TRACE_REFERENCES = 64
@@ -77,10 +77,12 @@ _ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 _READ_PREFIX = re.compile(r"^\s*\(*\s*(select|with|show|describe|desc|explain|pragma|values)\b", re.IGNORECASE)
+# ``into`` covers SELECT ... INTO new_table; a PRAGMA assignment changes settings.
 _WRITE_KEYWORD = re.compile(
-    r"\b(insert|update|delete|merge|create|drop|alter|truncate|replace|grant|revoke|copy|attach|vacuum)\b",
+    r"\b(insert|update|delete|merge|create|drop|alter|truncate|replace|grant|revoke|copy|attach|detach|vacuum|into)\b",
     re.IGNORECASE,
 )
+_PRAGMA_ASSIGNMENT = re.compile(r"^\s*pragma\b[^=]*=", re.IGNORECASE)
 
 
 def classify_error(text: str) -> str:
@@ -152,9 +154,15 @@ def sql_scope(sql: Any) -> str:
     if text.lower().endswith(".sql") and not any(char.isspace() for char in text):
         return "file_ref"
     body = _strip_comments(text).rstrip("; ")
-    if ";" in body or not _READ_PREFIX.match(body) or _WRITE_KEYWORD.search(_strip_literals(body)):
+    unquoted = _strip_literals(body)
+    if (
+        ";" in body
+        or not _READ_PREFIX.match(body)
+        or _WRITE_KEYWORD.search(unquoted)
+        or _PRAGMA_ASSIGNMENT.match(unquoted)
+    ):
         return "inline_write"
-    return "inline_read"
+    return INLINE_READ
 
 
 def tool_result_ids(value: Any, depth: int = 0) -> set[str]:
@@ -250,10 +258,7 @@ class AttemptCapture:
 
     @staticmethod
     def unbind(token: Any) -> None:
-        try:
-            _ATTEMPT.reset(token)
-        except ValueError:
-            _ATTEMPT.set(None)
+        _reset(_ATTEMPT, token)
 
     # Trace references ------------------------------------------------------
 
@@ -387,7 +392,7 @@ class AttemptCapture:
         step["sql_scope"] = scope
         target = (str(arguments.get("datasource") or ""), str(arguments.get("database") or ""))
         step["target"] = self._targets.setdefault(target, len(self._targets) + 1)
-        if scope == "inline_read":
+        if scope == INLINE_READ:
             step["input"] = self._inputs.setdefault(normalize_sql(sql), len(self._inputs) + 1)
 
     # Snapshots ---------------------------------------------------------------
@@ -455,7 +460,9 @@ class AttemptCapture:
         if not force and self.checkpoints >= self.max_checkpoints:
             return
         self.checkpoints += 1
-        write_json_atomic(self.path(), self.snapshot())
+        snapshot = observe(self.snapshot)
+        if snapshot is not None:
+            write_json_atomic(self.path(), snapshot)
 
     def close(self, *, outcome: str | None, duration_seconds: float | None) -> None:
         if self.closed:
@@ -507,8 +514,49 @@ def _strip_literals(sql: str) -> str:
 # Runtime patches -------------------------------------------------------------
 
 
+def observe(action: Callable[[], Any]) -> Any:
+    """Run observation code; any failure is reported once and never reaches the caller."""
+
+    try:
+        return action()
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never change test or product behavior.
+        kind = type(exc).__name__
+        if kind not in _REPORTED_FAILURES:
+            _REPORTED_FAILURES.add(kind)
+            warnings.warn(f"Nightly process capture failed and was skipped: {exc!r}", RuntimeWarning, stacklevel=2)
+        return None
+
+
+_REPORTED_FAILURES: set[str] = set()
+
+
+def _reset(variable: ContextVar[Any], token: Any) -> None:
+    try:
+        variable.reset(token)
+    except ValueError:
+        # Generators can be finalized in another context; clear instead.
+        variable.set(None)
+
+
+def _tool_call_ids(items: Any) -> list[str]:
+    call_ids = []
+    for item in items if isinstance(items, (list, tuple)) else ():
+        if hasattr(item, "model_dump") and not isinstance(item, dict):
+            item = item.model_dump()
+        if isinstance(item, dict) and item.get("type") in {"function_call", "tool_use"}:
+            call_id = item.get("call_id") or item.get("id")
+            if isinstance(call_id, str):
+                call_ids.append(call_id)
+    return call_ids
+
+
 def install() -> Callable[[], None]:
-    """Patch observation points once per pytest process; return an undo callable."""
+    """Patch observation points once per pytest process; return an undo callable.
+
+    Every wrapper calls the original first-class behavior unchanged and runs its
+    observation through :func:`observe`, so capture errors never reach the node
+    stream, the model call or pytest.
+    """
 
     from datus.agent.node.agentic_node import AgenticNode
     from datus.models.observed_model import _ObservedModel
@@ -521,14 +569,22 @@ def install() -> Callable[[], None]:
         originals.append((owner, name, owner.__dict__[name]))
         setattr(owner, name, replacement)
 
+    def process_attempt() -> AttemptCapture | None:
+        attempt = current_attempt()
+        return attempt if attempt is not None and attempt.process_enabled else None
+
     original_reference = ObservabilityManager._trace_reference_from_span
 
     @functools.wraps(original_reference)
     def trace_reference(manager, *args, **kwargs):
         ref = original_reference(manager, *args, **kwargs)
-        attempt = current_attempt()
-        if ref is not None and attempt is not None:
-            attempt.add_trace_reference(ref.to_metadata())
+
+        def record() -> None:
+            attempt = current_attempt()
+            if ref is not None and attempt is not None:
+                attempt.add_trace_reference(ref.to_metadata())
+
+        observe(record)
         return ref
 
     original_enter = ModelCall.__enter__
@@ -536,9 +592,13 @@ def install() -> Callable[[], None]:
     @functools.wraps(original_enter)
     def enter(call):
         result = original_enter(call)
-        attempt = current_attempt()
-        if attempt is not None:
-            attempt.on_model_call(call.model_call_id, set(getattr(call, "_datus_process_fed", ()) or ()))
+
+        def record() -> None:
+            attempt = current_attempt()
+            if attempt is not None:
+                attempt.on_model_call(call.model_call_id, set(getattr(call, "_datus_process_fed", ()) or ()))
+
+        observe(record)
         return result
 
     original_request = ModelCall.request
@@ -546,10 +606,14 @@ def install() -> Callable[[], None]:
     @functools.wraps(original_request)
     def request(call, params, *args, **kwargs):
         result = original_request(call, params, *args, **kwargs)
-        attempt = current_attempt()
-        if attempt is not None and attempt.process_enabled and hasattr(params, "get"):
-            fed = tool_result_ids({key: params.get(key) for key in ("messages", "input")})
-            attempt.on_model_request(call.model_call_id, fed)
+
+        def record() -> None:
+            attempt = process_attempt()
+            if attempt is not None and hasattr(params, "get"):
+                fed = tool_result_ids({key: params.get(key) for key in ("messages", "input")})
+                attempt.on_model_request(call.model_call_id, fed)
+
+        observe(record)
         return result
 
     original_tool_calls = ModelCall.record_tool_calls
@@ -557,17 +621,13 @@ def install() -> Callable[[], None]:
     @functools.wraps(original_tool_calls)
     def record_tool_calls(call, items, *args, **kwargs):
         result = original_tool_calls(call, items, *args, **kwargs)
-        attempt = current_attempt()
-        if attempt is not None and attempt.process_enabled and isinstance(items, (list, tuple)):
-            call_ids = []
-            for item in items:
-                if hasattr(item, "model_dump") and not isinstance(item, dict):
-                    item = item.model_dump()
-                if isinstance(item, dict) and item.get("type") in {"function_call", "tool_use"}:
-                    call_id = item.get("call_id") or item.get("id")
-                    if isinstance(call_id, str):
-                        call_ids.append(call_id)
-            attempt.on_model_tool_calls(call.model_call_id, call_ids)
+
+        def record() -> None:
+            attempt = process_attempt()
+            if attempt is not None:
+                attempt.on_model_tool_calls(call.model_call_id, _tool_call_ids(items))
+
+        observe(record)
         return result
 
     original_new_call = _ObservedModel._new_call
@@ -575,25 +635,24 @@ def install() -> Callable[[], None]:
     @functools.wraps(original_new_call)
     def new_call(model):
         call = original_new_call(model)
-        try:
+
+        def record() -> None:
             fed = vars(model).pop("_datus_process_fed", None)
             if fed:
                 call._datus_process_fed = fed
-        except Exception:  # noqa: BLE001 - observation must not break the model call.
-            pass
+
+        observe(record)
         return call
 
     def stash_input(model, args: tuple, kwargs: dict) -> None:
         # The SDK passes (system_instructions, input, ...); _new_call runs before
         # the first await, so the stashed value cannot leak to another request.
-        attempt = current_attempt()
-        if attempt is None or not attempt.process_enabled:
-            return
-        try:
-            payload = kwargs.get("input", args[1] if len(args) > 1 else None)
-            vars(model)["_datus_process_fed"] = tool_result_ids(payload if isinstance(payload, list) else [])
-        except Exception:  # noqa: BLE001 - observation must not break the model call.
-            pass
+        def record() -> None:
+            if process_attempt() is not None:
+                payload = kwargs.get("input", args[1] if len(args) > 1 else None)
+                vars(model)["_datus_process_fed"] = tool_result_ids(payload if isinstance(payload, list) else [])
+
+        observe(record)
 
     original_get_response = _ObservedModel.get_response
 
@@ -615,33 +674,22 @@ def install() -> Callable[[], None]:
 
     @functools.wraps(original_stream)
     async def execute_stream(node, *args, **kwargs):
-        attempt = current_attempt()
-        if attempt is None or not attempt.process_enabled:
+        attempt = process_attempt()
+        number = observe(lambda: attempt.start_node_run(_node_name(node))) if attempt is not None else None
+        token = _NODE_RUN.set(number) if number is not None else None
+        status = "error"
+        try:
             # aclosing awaits the node's own cleanup when the consumer closes early.
             async with aclosing(original_stream(node, *args, **kwargs)) as stream:
                 async for action in stream:
+                    if number is not None:
+                        observe(functools.partial(attempt.record_action, action))
                     yield action
-            return
-        try:
-            name = node.get_node_name()
-        except Exception:  # noqa: BLE001 - observation must not change node behavior.
-            name = type(node).__name__
-        number = attempt.start_node_run(str(name))
-        token = _NODE_RUN.set(number)
-        status = "error"
-        try:
-            async with aclosing(original_stream(node, *args, **kwargs)) as stream:
-                async for action in stream:
-                    attempt.record_action(action)
-                    yield action
-            result = getattr(node, "result", None)
-            status = "success" if getattr(result, "success", False) else "failed"
+            status = "success" if getattr(getattr(node, "result", None), "success", False) else "failed"
         finally:
-            attempt.finish_node_run(number, status)
-            try:
-                _NODE_RUN.reset(token)
-            except ValueError:
-                _NODE_RUN.set(None)
+            if number is not None:
+                observe(lambda: attempt.finish_node_run(number, status))
+                _reset(_NODE_RUN, token)
 
     patch(ObservabilityManager, "_trace_reference_from_span", trace_reference)
     patch(ModelCall, "__enter__", enter)
@@ -657,3 +705,10 @@ def install() -> Callable[[], None]:
             setattr(owner, name, original)
 
     return uninstall
+
+
+def _node_name(node: Any) -> str:
+    try:
+        return str(node.get_node_name())
+    except Exception:  # noqa: BLE001 - observation must not change node behavior.
+        return type(node).__name__

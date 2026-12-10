@@ -221,3 +221,20 @@ def test_counts_cover_out_of_scope_tools_without_judging_them():
     assert result["counts"]["out_of_scope_tool_counts"] == {"write_file": 2}
     assert result["counts"]["inline_read_sql_step_count"] == 1
     assert result["findings"] == []
+
+
+@pytest.mark.parametrize("applicable", [True, False])
+def test_every_branch_returns_the_same_structure(applicable):
+    result = evaluate_attempt(attempt([sql_step(1, batch=1)], applicable=applicable))
+
+    assert set(result) == {"capture_completeness", "not_applicable_reason", "findings", "finding_type_counts", "counts"}
+    assert set(result["counts"]) == {
+        "step_count",
+        "sql_step_count",
+        "inline_read_sql_step_count",
+        "failed_step_count",
+        "failed_sql_step_count",
+        "error_category_counts",
+        "out_of_scope_tool_counts",
+        "exempt",
+    }

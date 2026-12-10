@@ -96,7 +96,8 @@ def evaluate_attempt(attempt: dict[str, Any]) -> dict[str, Any]:
     """Return capture completeness, findings and counts for one attempt."""
 
     steps = sorted(_steps(attempt), key=lambda step: step["step"])
-    counts = _counts(steps)
+    # Every branch returns the same keys, including an empty ``exempt`` map.
+    counts = {**_counts(steps), "exempt": {}}
     if not attempt.get("applicable"):
         return {
             "capture_completeness": NOT_APPLICABLE,
