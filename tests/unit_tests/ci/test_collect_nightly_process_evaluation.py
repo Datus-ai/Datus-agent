@@ -193,7 +193,8 @@ def test_invalid_history_is_skipped_while_valid_history_and_current_artifacts_ar
     valid = build_summary(build_rows(load_attempts(tmp_path / "evidence"), []))
     valid["run_ids"] = ["run-0"]
     (tmp_path / "valid.json").write_text(json.dumps(valid))
-    (tmp_path / "invalid.json").write_text(json.dumps(invalid))
+    # The whole invalid file is skipped: none of its run IDs may leak into the merge.
+    (tmp_path / "invalid.json").write_text(json.dumps({"run_ids": ["run-bad"], **invalid}))
     output, summary = tmp_path / "rows.jsonl", tmp_path / "summary.json"
 
     main(
