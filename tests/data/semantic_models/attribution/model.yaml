@@ -53,9 +53,7 @@ metrics:
   - name: net
     description: Two-term additive metric
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(ledger.x) - SUM(ledger.y)
+      sql: SUM(ledger.x) - SUM(ledger.y)
 
   - name: avg_x
     description: Ratio metric produced by AVG desugaring
@@ -67,9 +65,7 @@ metrics:
   - name: xy
     description: Product of two aggregate factors
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(ledger.x) * SUM(ledger.y)
+      sql: SUM(ledger.x) * SUM(ledger.y)
 
   - name: unique_categories
     description: Distinct count, split only by the field it counts

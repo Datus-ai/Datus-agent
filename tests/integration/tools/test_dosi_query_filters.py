@@ -508,7 +508,7 @@ def test_published_dashboard_keeps_distinct_native_models(query_tool, monkeypatc
     model["name"] = "double_scores"
     model["metrics"] = [model["metrics"][0]]
     model["metrics"][0]["name"] = "score_double"
-    model["metrics"][0]["expression"]["dialects"][0]["expression"] = "2 * SUM(scores.score)"
+    model["metrics"][0]["expression"] = {"sql": "2 * SUM(scores.score)"}
     second_path = model_path.with_name("double.yaml")
     second_path.write_text(yaml.safe_dump(second), encoding="utf-8")
     monkeypatch.setattr(
@@ -596,7 +596,7 @@ async def test_dashboard_preview_uses_project_model_and_published_query_uses_fro
         sample_row_count=2,
         saved_at=query.captured_at,
     )
-    document["metrics"][0]["expression"]["dialects"][0]["expression"] = "2 * SUM(scores.score)"
+    document["metrics"][0]["expression"] = {"sql": "2 * SUM(scores.score)"}
     updated = yaml.safe_dump(document, sort_keys=False)
     model.write_text(updated)
     db = DBFuncTool(agent_config=config, read_only=True)
