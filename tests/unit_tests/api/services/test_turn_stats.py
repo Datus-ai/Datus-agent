@@ -87,11 +87,67 @@ class TestTurnStatsCollector:
         collector.observe(_start("c1", "read_file"))
         collector.observe(_start("c1", "read_file"))
         collector.observe(_complete("c1", "read_file"))
+        collector.observe(_complete("c1", "read_file"))
+        collector.observe(_start("c1", "read_file"))
 
         _, tools = collector.finalize("completed", 10)
 
         assert len(tools) == 1
         assert tools[0].calls == 1
+        assert tools[0].attempts.first.success == 1
+        assert tools[0].attempts.second.success == 0
+
+    def test_recovery_tracks_second_call_after_first_failure(self):
+        collector = TurnStatsCollector(_resolver)
+        for action in (
+            _start("edit-1", "edit_memory"),
+            _complete("edit-1", "edit_memory", ok=False),
+            _start("read", "read_memory", at=2),
+            _complete("read", "read_memory", start=2, end=3),
+            _start("edit-2", "edit_memory", at=4),
+            _complete("edit-2", "edit_memory", start=4, end=5),
+            _start("edit-3", "edit_memory", at=6),
+            _complete("edit-3", "edit_memory", start=6, end=7),
+        ):
+            collector.observe(action)
+
+        _, tools = collector.finalize("completed", 8000)
+        edit = _by_tool(tools)[("edit_memory", "main")]
+        assert (edit.calls, edit.success, edit.failed) == (3, 2, 1)
+        assert edit.attempts.first.failed == 1
+        assert edit.attempts.second.success == 1
+        assert edit.attempts.after_first_failure.success == 1
+
+    def test_subagent_branches_use_start_order_and_keep_interruptions(self):
+        collector = TurnStatsCollector(_resolver)
+        for action in (
+            _start("c1", "execute_sql", depth=1, parent="task-a"),
+            _start("c1", "execute_sql", depth=1, parent="task-b"),
+            _start("a2", "execute_sql", depth=1, parent="task-a"),
+            _complete("a2", "execute_sql", depth=1, parent="task-a"),
+            _complete("c1", "execute_sql", ok=False, depth=1, parent="task-a"),
+            _complete("c1", "execute_sql", ok=False, depth=1, parent="task-b"),
+            _start("b2", "execute_sql", depth=1, parent="task-b"),
+        ):
+            collector.observe(action)
+
+        _, tools = collector.finalize("cancelled", 1000)
+        attempts = tools[0].attempts
+        assert attempts.first.failed == 2
+        assert attempts.second.success == 1
+        assert attempts.second.interrupted == 1
+        assert attempts.after_first_failure.success == 0
+        assert attempts.after_first_failure.interrupted == 1
+
+    def test_unpaired_result_keeps_totals_and_excludes_unknown_sequence(self):
+        collector = TurnStatsCollector(_resolver)
+        collector.observe(_complete("missing-start", "read_file"))
+        collector.observe(_start("normal", "read_file"))
+        collector.observe(_complete("normal", "read_file"))
+
+        _, tools = collector.finalize("completed", 1000)
+        assert tools[0].success == 2
+        assert tools[0].attempts is None
 
     def test_dispatched_subagent_reports_root_type_and_nested_tools(self):
         collector = TurnStatsCollector(_resolver)
@@ -117,6 +173,25 @@ class TestTurnStatsCollector:
         assert tools[("task", "main")].success == 1
         assert tools[("execute_sql", "subagent")].failed == 1
         assert tools[("describe_table", "subagent")].success == 1
+
+    def test_child_completion_with_same_call_id_does_not_finalize_parent_task(self):
+        collector = TurnStatsCollector(_resolver)
+        for action in (
+            _start("t1", "task", arguments={"type": "gen_sql"}),
+            _start("t1", "execute_sql", depth=1, parent="t1", at=1),
+            _complete("t1", "execute_sql", ok=False, depth=1, parent="t1", start=1, end=2),
+            _start("t2", "execute_sql", depth=1, parent="t1", at=3),
+            _complete("t2", "execute_sql", depth=1, parent="t1", start=3, end=4),
+            _complete("t1", "task", end=5),
+        ):
+            collector.observe(action)
+
+        subagents, tools = collector.finalize("completed", 5000)
+
+        [sub] = subagents
+        assert (sub.calls, sub.success, sub.failed, sub.tool_calls, sub.duration_ms) == (1, 1, 0, 2, 5000)
+        sql = _by_tool(tools)[("execute_sql", "subagent")]
+        assert (sql.calls, sql.success, sql.failed) == (2, 1, 1)
 
     def test_failed_task_counts_as_failed_subagent(self):
         collector = TurnStatsCollector(_resolver)

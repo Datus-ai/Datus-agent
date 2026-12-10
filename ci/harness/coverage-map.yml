@@ -1503,6 +1503,9 @@ execution:
         - tests/integration/tools/test_mcp_acceptance.py
     - id: memory-tools
       paths:
+        - datus/api/__init__.py
+        - datus/api/services/__init__.py
+        - datus/api/services/turn_stats.py
         - datus/tools/func_tool/memory_tools.py
       targets:
         - tests/integration/agent/test_memory_tool_acceptance.py

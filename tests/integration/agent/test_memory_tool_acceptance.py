@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from tests.helpers.product_acceptance import answer, tool_call
 from tests.integration.agent.test_core_acceptance import product as product
 from tests.integration.agent.test_core_acceptance import run_chat
@@ -83,7 +84,7 @@ async def test_stale_memory_edit_reads_current_text_and_retries(product):
         retry_with_returned_text,
         answer("Saved the weekly cadence."),
     )
-    await run_chat(config, "Please update the cadence to weekly.", node=reader)
+    _, actions = await run_chat(config, "Please update the cadence to weekly.", node=reader)
 
     prompt = next(
         message["content"] for message in server.requests[request_index]["messages"] if message.get("role") == "system"
@@ -92,3 +93,13 @@ async def test_stale_memory_edit_reads_current_text_and_retries(product):
     assert current_entry not in prompt
     assert _tool_result(server.requests[-1], "call_retry")["success"] == 1
     assert memory.read_text(encoding="utf-8") == updated_entry + other_entry
+
+    collector = TurnStatsCollector(lambda name: resolve_subagent(config, name))
+    for action in actions:
+        collector.observe(action)
+    _, tools = collector.finalize("completed", 0)
+    edit = next(tool for tool in tools if tool.name == "edit_memory")
+    assert (edit.calls, edit.failed, edit.success) == (2, 1, 1)
+    assert edit.attempts.first.failed == 1
+    assert edit.attempts.second.success == 1
+    assert edit.attempts.after_first_failure.success == 1
