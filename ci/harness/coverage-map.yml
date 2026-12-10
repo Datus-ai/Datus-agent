@@ -2804,6 +2804,7 @@ execution:
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:
+        - tests/integration/agent/test_project_decision_tools.py
         - tests/unit_tests/agent/node/test_decision_analysis_agentic_node.py
     - id: sql-policy-host
       paths:
