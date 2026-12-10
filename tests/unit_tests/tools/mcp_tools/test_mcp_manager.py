@@ -4,6 +4,8 @@
 """Unit tests for datus/tools/mcp_tools/mcp_manager.py"""
 
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +16,7 @@ from datus.configuration.agent_config import ServicesConfig
 from datus.tools.mcp_tools.mcp_config import (
     HTTPServerConfig,
     MCPConfig,
+    MCPServerConfig,
     MCPServerType,
     SSEServerConfig,
     STDIOServerConfig,
@@ -194,6 +197,92 @@ class TestMCPManagerPersistence:
         manager2 = _make_manager(tmp_path)
         assert "persist-srv" in manager2.config.servers
 
+    @pytest.mark.parametrize("transport", ["sse", "http"])
+    def test_header_references_survive_reload_and_resolve_only_for_connection(self, tmp_path, monkeypatch, transport):
+        monkeypatch.setenv("MCP_TEST_TOKEN", "initial-test-value")
+        header = "Bearer ${MCP_TEST_TOKEN}"
+        headers = {"Authorization": header, "Content-Type": "application/json"}
+        server = MCPServerConfig.from_config_format(
+            "remote", {"type": transport, "url": "https://example.org", "headers": headers}
+        )
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(server)[0]
+        manager = _make_manager(tmp_path)
+        assert manager.set_tool_filter("remote", ToolFilterConfig())[0]
+        stored = manager.config_path.read_text()
+        assert json.loads(stored)["mcpServers"]["remote"]["headers"] == headers
+        assert "initial-test-value" not in stored
+        monkeypatch.setenv("MCP_TEST_TOKEN", "rotated-test-value")
+        instance, _ = manager._create_server_instance(manager.get_server_config("remote"))
+        assert instance.params["headers"]["Authorization"] == "Bearer rotated-test-value"
+
+    def test_mixed_case_public_media_types_survive_filter_edit(self, tmp_path):
+        headers = {"cOnTeNt-TyPe": "Application/JSON", "Accept": "Application/JSON, Text/Event-Stream"}
+        manager = _make_manager(tmp_path)
+        server = HTTPServerConfig(name="remote", url="https://example.org", headers=headers)
+        assert manager.add_server(server)[0]
+        manager = _make_manager(tmp_path)
+        assert manager.set_tool_filter("remote", ToolFilterConfig())[0]
+        assert json.loads(manager.config_path.read_text())["mcpServers"]["remote"]["headers"] == headers
+
+    @pytest.mark.parametrize("value", ["literal-test-value", "${MISSING:-literal-test-value}"])
+    def test_refuse_persisting_literal_headers(self, tmp_path, value):
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(STDIOServerConfig(name="existing", command="python"))[0]
+        original = manager.config_path.read_bytes()
+        server = HTTPServerConfig(name="remote", url="https://example.org", headers={"X-Custom": value})
+        success, error = manager.add_server(server)
+        assert not success
+        assert "environment references" in error
+        assert "literal-test-value" not in error
+        assert manager.config_path.read_bytes() == original
+        assert manager.get_server_config("remote") is None
+
+    def test_legacy_headers_are_readable_but_never_copied_by_a_save(self, tmp_path):
+        manager = _make_manager(tmp_path)
+        original = json.dumps(
+            {"mcpServers": {"old": {"type": "sse", "url": "https://example.org", "headers": {"X-Key": "legacy-value"}}}}
+        )
+        manager.config_path.write_text(original)
+        manager = _make_manager(tmp_path)
+        assert manager.get_server_config("old").headers == {"X-Key": "legacy-value"}
+        assert not manager.set_tool_filter("old", ToolFilterConfig())[0]
+        assert manager.config_path.read_text() == original
+        assert manager.get_server_config("old").tool_filter is None
+        assert manager.remove_server("old")[0]
+        assert "legacy-value" not in manager.config_path.read_text()
+
+    @pytest.mark.parametrize("operation", ["add", "remove", "filter"])
+    def test_failed_file_replacement_preserves_disk_and_live_config(self, tmp_path, operation):
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(STDIOServerConfig(name="existing", command="python"))[0]
+        old_bytes = manager.config_path.read_bytes()
+        old_config = manager.config.to_config_format()
+        old_files = set(manager.config_path.parent.iterdir())
+
+        with patch("datus.storage.semantic_model.artifact_file.os.replace", side_effect=PermissionError("denied")):
+            if operation == "add":
+                success, _ = manager.add_server(STDIOServerConfig(name="new", command="python"))
+            elif operation == "remove":
+                success, _ = manager.remove_server("existing")
+            else:
+                success, _ = manager.set_tool_filter("existing", ToolFilterConfig(allowed_tool_names=["read"]))
+
+        assert not success
+        assert manager.config.to_config_format() == old_config
+        assert manager.config_path.read_bytes() == old_bytes
+        assert set(manager.config_path.parent.iterdir()) == old_files
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permission bits")
+    def test_config_is_owner_only_after_creation_and_replacement(self, tmp_path):
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(STDIOServerConfig(name="existing", command="python"))[0]
+        assert stat.S_IMODE(manager.config_path.stat().st_mode) == 0o600
+
+        manager.config_path.chmod(0o644)
+        assert manager.set_tool_filter("existing", ToolFilterConfig(allowed_tool_names=["read"]))[0]
+        assert stat.S_IMODE(manager.config_path.stat().st_mode) == 0o600
+
     def test_load_config_file_missing(self, tmp_path):
         manager = _make_manager(tmp_path)
         # Remove config file
@@ -218,7 +307,7 @@ class TestMCPManagerPersistence:
 
     def test_save_config_failure(self, tmp_path):
         manager = _make_manager(tmp_path)
-        with patch("builtins.open", side_effect=PermissionError("denied")):
+        with patch("datus.tools.mcp_tools.mcp_manager.atomic_write_text", side_effect=PermissionError("denied")):
             result = manager.save_config()
         assert result is False
 
