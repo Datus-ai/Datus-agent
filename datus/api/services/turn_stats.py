@@ -14,6 +14,7 @@ reported as ``interrupted`` instead of silently vanishing.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -21,7 +22,9 @@ from datus.api.hooks.turn_stats_hooks import (
     SubagentCallStat,
     SubagentEntry,
     SubagentKind,
+    ToolAttemptStats,
     ToolCaller,
+    ToolCallOutcome,
     ToolCallStat,
     TurnStatus,
 )
@@ -35,6 +38,17 @@ _COMPLETE_PREFIX = "complete_"
 _EXTRA_BUILTIN_AGENTS = frozenset({"explore", "ask_report", "ask_dashboard"})
 
 SubagentResolver = Callable[[str], Tuple[str, SubagentKind]]
+_ToolSequence = Tuple[str, ToolCaller, Optional[str]]
+_ToolInvocationKey = Tuple[Optional[str], str]
+
+
+@dataclass
+class _ToolInvocation:
+    name: str
+    caller: ToolCaller
+    start: datetime
+    outcome: ToolCallOutcome = "interrupted"
+    after_first_failure: bool = False
 
 
 def resolve_subagent(agent_config: Any, name_or_id: str) -> Tuple[str, SubagentKind]:
@@ -101,8 +115,11 @@ class TurnStatsCollector:
         self._top_level_caller: ToolCaller = top_level_caller
         self._tools: Dict[Tuple[str, ToolCaller], ToolCallStat] = {}
         self._subagents: Dict[Tuple[str, SubagentKind, SubagentEntry], SubagentCallStat] = {}
-        # call_id -> (tool name, caller, start time)
-        self._pending_tools: Dict[str, Tuple[str, ToolCaller, datetime]] = {}
+        self._pending_tools: Dict[_ToolInvocationKey, _ToolInvocation] = {}
+        self._completed_tools: set[_ToolInvocationKey] = set()
+        # Store only the first two invocations per tool and execution branch.
+        self._sequences: Dict[_ToolSequence, List[_ToolInvocation]] = {}
+        self._unknown_sequences: set[_ToolSequence] = set()
         # task() call_id -> (root type, kind, start time)
         self._pending_tasks: Dict[str, Tuple[str, SubagentKind, datetime]] = {}
         # task() call_id -> tools its subagent started
@@ -121,12 +138,20 @@ class TurnStatsCollector:
 
     def _on_start(self, action: ActionHistory) -> None:
         call_id = action.action_id
-        if call_id in self._pending_tools:
+        key = (self._branch(action), call_id)
+        if key in self._pending_tools or key in self._completed_tools:
             return
 
         top_level = not action.depth
         caller: ToolCaller = self._top_level_caller if top_level else "subagent"
-        self._pending_tools[call_id] = (action.action_type, caller, action.start_time)
+        invocation = _ToolInvocation(action.action_type, caller, action.start_time)
+        self._pending_tools[key] = invocation
+        sequence = self._sequence(action, caller)
+        if sequence is not None:
+            attempts = self._sequences.setdefault(sequence, [])
+            if len(attempts) < 2:
+                invocation.after_first_failure = bool(attempts and attempts[0].outcome == "failed")
+                attempts.append(invocation)
         if top_level:
             self._top_level_tool_calls += 1
         elif action.parent_action_id in self._task_tool_calls:
@@ -140,11 +165,23 @@ class TurnStatsCollector:
                 self._task_tool_calls[call_id] = 0
 
     def _on_complete(self, action: ActionHistory, call_id: str) -> None:
-        pending = self._pending_tools.pop(call_id, None)
-        caller: ToolCaller = pending[1] if pending else ("subagent" if action.depth else self._top_level_caller)
-        start = pending[2] if pending else action.start_time
+        key = (self._branch(action), call_id)
+        if key in self._completed_tools:
+            return
+        self._completed_tools.add(key)
+        pending = self._pending_tools.pop(key, None)
+        caller: ToolCaller = pending.caller if pending else ("subagent" if action.depth else self._top_level_caller)
+        start = pending.start if pending else action.start_time
         failed = action.status == ActionStatus.FAILED
         duration = _elapsed_ms(start, action.end_time)
+
+        if pending:
+            pending.outcome = "failed" if failed else "success"
+        else:
+            # An unpaired result still counts in totals, but its ordinal is unknown.
+            sequence = self._sequence(action, caller)
+            if sequence is not None:
+                self._unknown_sequences.add(sequence)
 
         stat = self._tool(action.action_type, caller)
         stat.calls += 1
@@ -178,11 +215,11 @@ class TurnStatsCollector:
         chatting with directly, recorded as one invocation of that subagent.
         """
         now = datetime.now()
-        for name, caller, start in self._pending_tools.values():
-            stat = self._tool(name, caller)
+        for invocation in self._pending_tools.values():
+            stat = self._tool(invocation.name, invocation.caller)
             stat.calls += 1
             stat.interrupted += 1
-            stat.duration_ms += _elapsed_ms(start, now)
+            stat.duration_ms += _elapsed_ms(invocation.start, now)
         self._pending_tools.clear()
 
         for call_id, (root, kind, start) in self._pending_tasks.items():
@@ -206,10 +243,35 @@ class TurnStatsCollector:
             else:
                 sub.interrupted += 1
 
+        for (name, caller, parent), attempts in self._sequences.items():
+            if (name, caller, parent) in self._unknown_sequences:
+                continue
+            stat = self._tool(name, caller)
+            if stat.attempts is None:
+                stat.attempts = ToolAttemptStats()
+            stat.attempts.first.record(attempts[0].outcome)
+            if len(attempts) > 1:
+                second = attempts[1]
+                stat.attempts.second.record(second.outcome)
+                if second.after_first_failure:
+                    stat.attempts.after_first_failure.record(second.outcome)
+        self._sequences.clear()
+
         # Looked up at the end: subagent nodes register their tools as they run.
         for stat in self._tools.values():
             stat.group = known_tool_category(stat.name) or ""
         return list(self._subagents.values()), list(self._tools.values())
+
+    @staticmethod
+    def _branch(action: ActionHistory) -> Optional[str]:
+        return action.parent_action_id if action.depth else None
+
+    @staticmethod
+    def _sequence(action: ActionHistory, caller: ToolCaller) -> Optional[_ToolSequence]:
+        branch = TurnStatsCollector._branch(action)
+        if action.depth and not branch:
+            return None
+        return (action.action_type, caller, branch)
 
     def _tool(self, name: str, caller: ToolCaller) -> ToolCallStat:
         key = (name, caller)

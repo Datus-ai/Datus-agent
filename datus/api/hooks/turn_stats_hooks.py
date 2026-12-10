@@ -25,6 +25,7 @@ TurnStatus = Literal["completed", "error", "cancelled"]
 SubagentKind = Literal["builtin", "custom"]
 SubagentEntry = Literal["dispatch", "direct"]
 ToolCaller = Literal["main", "subagent"]
+ToolCallOutcome = Literal["success", "failed", "interrupted"]
 
 
 @dataclass
@@ -49,6 +50,28 @@ class SubagentCallStat:
 
 
 @dataclass
+class ToolAttemptCounts:
+    success: int = 0
+    failed: int = 0
+    interrupted: int = 0
+
+    def record(self, outcome: ToolCallOutcome) -> None:
+        if outcome == "success":
+            self.success += 1
+        elif outcome == "failed":
+            self.failed += 1
+        else:
+            self.interrupted += 1
+
+
+@dataclass
+class ToolAttemptStats:
+    first: ToolAttemptCounts = field(default_factory=ToolAttemptCounts)
+    second: ToolAttemptCounts = field(default_factory=ToolAttemptCounts)
+    after_first_failure: ToolAttemptCounts = field(default_factory=ToolAttemptCounts)
+
+
+@dataclass
 class ToolCallStat:
     """Calls of one tool within a turn, split by who made them.
 
@@ -66,6 +89,7 @@ class ToolCallStat:
     failed: int = 0
     interrupted: int = 0
     duration_ms: int = 0
+    attempts: Optional[ToolAttemptStats] = None
 
 
 @dataclass
