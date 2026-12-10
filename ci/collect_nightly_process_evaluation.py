@@ -270,7 +270,7 @@ def _check_counts(value: Any, path: str) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             _check_counts(item, f"{path}.{key}")
-    elif value is not None and not _is_count(value):
+    elif not _is_count(value):
         raise ValueError(f"{path} must be a non-negative number, got {value!r}")
 
 
