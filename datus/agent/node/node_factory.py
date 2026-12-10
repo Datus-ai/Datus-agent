@@ -105,12 +105,12 @@ def create_interactive_node(
         node_class_type = _resolve_node_class_type(subagent_name, agent_config)
         validate_node_class(node_class_type, subagent_name)
 
-        if node_class_type == "decision_analysis":
+        if (node_class_type or subagent_name) == "decision_analysis":
             from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
 
             return DecisionAnalysisAgenticNode(
                 node_id=node_id if node_id is not None else f"{subagent_name}{node_id_suffix}",
-                description="Decision analysis for the task's selected semantic assets",
+                description="Author a project decision file",
                 agent_config=agent_config,
                 node_name=subagent_name,
                 execution_mode=execution_mode,

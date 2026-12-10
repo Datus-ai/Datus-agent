@@ -755,12 +755,6 @@ flow_groups:
           pr_acceptance:
             status: partial
             nodeids:
-              - tests/integration/agent/test_core_acceptance.py::test_formal_decision_waits_for_the_bound_user_interaction
-              - tests/integration/agent/test_core_acceptance.py::test_effect_review_queries_subject_and_control_and_replies_in_chat
-              - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
-              - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
-              - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
-              - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
               - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
               - tests/integration/agent/test_core_acceptance.py::test_multiturn_retains_question_and_tool_results
               - tests/integration/agent/test_core_acceptance.py::test_tool_error_can_be_corrected
@@ -2803,20 +2797,14 @@ execution:
         - tests/unit_tests/utils/test_metric_artifact_models.py
       rationale: Retain report/dashboard finalization, insight snapshots, artifact tools and API query consumers.
   impact_rules:
-    - id: decision-analysis
+    - id: project-decision-files
       paths:
         - datus/resources/skills/dosi-decision/
-        - datus/tools/func_tool/decision_run_tools.py
+        - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
         - datus/tools/func_tool/decision_authoring_tools.py
-        - datus/tools/func_tool/decision_metric_tools.py
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:
-        - tests/integration/agent/test_core_acceptance.py::test_formal_decision_waits_for_the_bound_user_interaction
-        - tests/integration/agent/test_core_acceptance.py::test_effect_review_queries_subject_and_control_and_replies_in_chat
-        - tests/integration/agent/test_core_acceptance.py::test_decision_authoring_uses_scoped_uids_and_returns_published_card
-        - tests/integration/agent/test_core_acceptance.py::test_decision_node_loads_its_packaged_language_reference_on_demand
-        - tests/integration/agent/test_core_acceptance.py::test_decision_exploration_tools_resolve_frozen_metrics_and_protect_inputs
-        - tests/integration/agent/test_core_acceptance.py::test_decision_task_reopens_frozen_model_with_selected_connection
+        - tests/unit_tests/agent/node/test_decision_analysis_agentic_node.py
     - id: sql-policy-host
       paths:
         - datus/plugins/
