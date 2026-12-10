@@ -467,8 +467,8 @@ class SessionManager:
             session_id: Session ID to delete
         """
         self._validate_session_id(session_id)
-        # Remove from in-memory cache if present
-        self._sessions.pop(session_id, None)
+        # Remove from in-memory cache if present, closing its connections before the files go.
+        self._close_sdk_session(self._sessions.pop(session_id, None))
 
         # Delete the database file and SQLite WAL/SHM files if they exist on disk
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
@@ -605,7 +605,7 @@ class SessionManager:
         # for all writes. Avoids two concurrent connections on the same file and
         # is substantially faster for long histories.
         new_db_path = os.path.join(self.session_dir, f"{new_session_id}.db")
-        DatusSQLiteSession(session_id=new_session_id, db_path=new_db_path, create_tables=True)
+        self._close_sdk_session(DatusSQLiteSession(session_id=new_session_id, db_path=new_db_path, create_tables=True))
 
         with sqlite3.connect(new_db_path, timeout=5.0) as new_conn:
             new_conn.execute(
@@ -2340,10 +2340,25 @@ class SessionManager:
         success_action._indexed_child_session_id = indexed_child_session_id
         current_actions.append(success_action)
 
+    @staticmethod
+    def _close_sdk_session(session: Any) -> None:
+        """Close the SQLite connections a cached SDK session holds.
+
+        For a file database the SDK opens one connection per worker thread that
+        touches the session and keeps every one of them until ``close()``.
+        Dropping the object does not release them while anything still
+        references it, so each discarded session must be closed explicitly.
+        """
+        close = getattr(session, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            logger.warning("Failed to close session %s", getattr(session, "session_id", None), exc_info=True)
+
     def close_all_sessions(self) -> None:
-        """Close all active sessions."""
+        """Close all cached sessions and release their SQLite connections."""
         for session_id in list(self._sessions.keys()):
-            self._sessions.pop(session_id)
-            # SQLiteSession doesn't have an explicit close method,
-            # but removing it from our dict should handle cleanup
+            self._close_sdk_session(self._sessions.pop(session_id))
             logger.debug(f"Closed session: {session_id}")

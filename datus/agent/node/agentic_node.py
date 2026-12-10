@@ -483,6 +483,11 @@ class AgenticNode(Node):
         """
         self.scope = scope
         self.session_subdir = session_subdir
+        # The constructor may already have opened the session at the old location;
+        # release its connections rather than orphaning them with the manager.
+        previous_manager = getattr(self, "_session_manager", None)
+        if previous_manager is not None:
+            previous_manager.close_all_sessions()
         self._session_manager = None
         self._session = None
         self._archive = None
