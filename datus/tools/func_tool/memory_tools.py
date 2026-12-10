@@ -79,7 +79,10 @@ class MemoryFuncTool(BaseTool):
 
         return [
             trans_to_function_tool(self.add_memory),
-            trans_to_function_tool(self.edit_memory),
+            trans_to_function_tool(
+                self.edit_memory,
+                argument_example={"old_string": "- Report cadence: monthly", "new_string": "- Report cadence: weekly"},
+            ),
             trans_to_function_tool(self.read_memory),
         ]
 
