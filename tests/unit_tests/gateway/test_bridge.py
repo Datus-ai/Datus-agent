@@ -19,6 +19,9 @@ from datus.api.models.cli_models import (
     SSEMessageData,
     SSEMessagePayload,
 )
+from datus.api.services.chat_task_manager import ChatTask, ChatTaskManager
+from datus.gateway.adapters.feishu import FeishuAdapter
+from datus.gateway.adapters.wecom import WeComAdapter
 from datus.gateway.bridge import _MAX_BOT_MSG_MAP, ChannelBridge
 from datus.gateway.channel.base import ChannelAdapter
 from datus.gateway.models import (
@@ -1512,6 +1515,86 @@ class TestStreamIdAndFinalize:
         task_manager = MagicMock()
         bridge = ChannelBridge(agent_config, task_manager)
         return bridge, adapter, task_manager
+
+    @pytest.mark.parametrize("adapter_class", [FeishuAdapter, WeComAdapter])
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_batches_streaming_deltas_and_flushes_before_finalize(self, tmp_path, adapter_class, monkeypatch):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
+        agent_config = MagicMock(session_dir=str(tmp_path / "sessions"))
+        manager = ChatTaskManager()
+        task = ChatTask("stream-test", None)
+        manager.start_chat = AsyncMock(return_value=task)
+        bridge = ChannelBridge(agent_config, manager)
+        adapter = adapter_class("ch1", {}, bridge)
+        adapter.add_reaction = AsyncMock()
+        adapter.remove_reaction = AsyncMock()
+        replies = asyncio.Queue()
+        adapter.finalize_stream = AsyncMock(side_effect=lambda stream_id: replies.put_nowait(None))
+
+        async def record(message):
+            replies.put_nowait(message)
+
+        adapter.send_message = AsyncMock(side_effect=record)
+
+        batch_waiting = asyncio.Event()
+        wait_for = task.condition.wait_for
+
+        async def signal_batch_wait(predicate):
+            batch_waiting.set()
+            return await wait_for(predicate)
+
+        monkeypatch.setattr(task.condition, "wait_for", signal_batch_wait)
+
+        async def push(event):
+            async with task.condition:
+                task.events.append(event)
+                task.condition.notify_all()
+
+        handler = asyncio.create_task(bridge.handle_message(_make_inbound("q"), adapter))
+        try:
+            await push(_make_sse_thinking("first"))
+            assert (await replies.get()).text == "first"
+
+            await push(_make_sse_thinking(" second"))
+            await batch_waiting.wait()
+            await push(_make_sse_thinking(" third"))
+            await asyncio.sleep(0)
+            await push(_make_sse_thinking(" fourth"))
+            now += 0.19
+            await asyncio.sleep(0)
+            assert replies.empty()
+            now += 0.02
+            assert (await replies.get()).text == " second third fourth"
+            adapter.finalize_stream.assert_not_awaited()
+
+            batch_waiting.clear()
+            await push(_make_sse_thinking(" tail"))
+            await batch_waiting.wait()
+            await push(_make_sse_sql("SELECT 1"))
+            assert (await replies.get()).text == " tail"
+            sql = await replies.get()
+            assert (sql.text, sql.sql) == ("\n\n", "SELECT 1")
+
+            await push(_make_sse_thinking(" next"))
+            assert (await replies.get()).text == "\n\n next"
+            batch_waiting.clear()
+            await push(_make_sse_thinking(" final"))
+            await batch_waiting.wait()
+            async with task.condition:
+                task.status = "completed"
+                task.condition.notify_all()
+            await handler
+        finally:
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
+
+        assert replies.get_nowait().text == " final"
+        assert replies.get_nowait() is None
+        assert replies.empty()
+        adapter.finalize_stream.assert_awaited_once_with("ch1_msg1")
 
     @pytest.mark.asyncio
     async def test_stream_id_set_on_outbound(self, setup):

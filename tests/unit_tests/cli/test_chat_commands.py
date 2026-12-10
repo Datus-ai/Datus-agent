@@ -4011,13 +4011,33 @@ class TestMakeInputCollector:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_expired_embedded_prompt_releases_streaming_display(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("resolution", ["timeout", "permission_mode_changed"])
+    async def test_retired_embedded_prompt_releases_streaming_display(
+        self, real_agent_config, mock_llm_create, monkeypatch, resolution
+    ):
         from datus.cli.action_display import ActionHistoryDisplay, InlineStreamingContext
         from datus.cli.execution_state import InteractionBroker
+        from datus.cli.repl import DatusCLI
         from datus.schemas.interaction_event import InteractionEvent
+        from datus.tools.permission.permission_hooks import PermissionHooks
+        from datus.tools.registry.tool_registry import ToolRegistry
 
+        real_agent_config.permissions_config = real_agent_config._init_permissions_config({"profile": "auto"})
         chat_cmd, console = self._make(real_agent_config)
-        broker = InteractionBroker()
+        chat_cmd.cli.active_profile = "auto"
+        chat_cmd.cli.chat_commands = chat_cmd
+        if resolution == "permission_mode_changed":
+            node = chat_cmd.get_or_create_node()
+            broker = node.interaction_broker
+            tool = SimpleNamespace(name="execute_sql")
+            hooks = PermissionHooks(broker, node.permission_manager, "chat", ToolRegistry({tool.name: "db_tools"}))
+            arguments = json.dumps({"sql": "DELETE FROM t"})
+            gate = hooks.on_tool_start(SimpleNamespace(tool_arguments=arguments), None, tool)
+        else:
+            broker = InteractionBroker()
+            gate = broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
+        submit = MagicMock(wraps=broker.submit)
+        monkeypatch.setattr(broker, "submit", submit)
         loop = asyncio.get_running_loop()
         mounted = asyncio.Event()
         forced_exit = False
@@ -4037,9 +4057,7 @@ class TestMakeInputCollector:
             return asyncio.run_coroutine_threadsafe(wait_for_input(), loop).result(timeout=2)
 
         chat_cmd.cli.tui_app = SimpleNamespace(_loop=loop, run_wizard=run_wizard)
-        request = asyncio.create_task(
-            broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
-        )
+        request = asyncio.create_task(gate)
         async with aclosing(broker.fetch()) as actions:
             prompt = await anext(actions)
             rendered = [prompt]
@@ -4049,16 +4067,29 @@ class TestMakeInputCollector:
             display_task = asyncio.create_task(asyncio.to_thread(ctx._process_actions))
 
             await asyncio.wait_for(mounted.wait(), 1)
-            broker._expire(prompt.action_id)
-            with pytest.raises(TimeoutError):
-                await request
-            rendered.append(await anext(actions))
+            if resolution == "permission_mode_changed":
+                await asyncio.to_thread(DatusCLI._cycle_permission_mode, chat_cmd.cli)
+                await asyncio.wait_for(request, 2)
+            else:
+                broker._expire(prompt.action_id)
+                with pytest.raises(TimeoutError):
+                    await request
+            retirement = await asyncio.wait_for(anext(actions), 1)
+            rendered.append(retirement)
             broker.emit_user_insert("Next action")
             rendered.append(await anext(actions))
             await display_task
             ctx._process_actions()
 
         assert not forced_exit
+        assert not broker.is_pending(prompt.action_id)
+        submit.assert_not_called()
+        expected = (
+            {"resolution": "permission_mode_changed"}
+            if resolution == "permission_mode_changed"
+            else {"timed_out_interaction_id": prompt.action_id}
+        )
+        assert retirement.output.items() >= expected.items()
         assert "Next action" in console.file.getvalue()
 
 

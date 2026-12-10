@@ -1045,6 +1045,8 @@ flow_groups:
             status: partial
             nodeids:
               - tests/integration/agent/test_core_acceptance.py::test_memory_written_in_one_session_is_loaded_in_another
+              - tests/integration/agent/test_memory_tool_acceptance.py::test_read_memory_reports_empty_state_before_first_save
+              - tests/integration/agent/test_memory_tool_acceptance.py::test_stale_memory_edit_reads_current_text_and_retries
               - tests/unit_tests/utils/test_memory_loader.py
               - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
               - tests/unit_tests/tools/func_tool/test_memory_filesystem_tools.py
@@ -1436,6 +1438,7 @@ execution:
         - datus/utils/constants.py
         - datus/utils/exceptions.py
         - datus/tools/db_tools/
+        - datus/tools/func_tool/bulk_query_tools.py
         - datus/tools/func_tool/database.py
         - datus/tools/registry/
         - datus/utils/mcp_decorators.py
@@ -1498,6 +1501,14 @@ execution:
         - datus/utils/mcp_execution.py
       targets:
         - tests/integration/tools/test_mcp_acceptance.py
+    - id: memory-tools
+      paths:
+        - datus/api/__init__.py
+        - datus/api/services/__init__.py
+        - datus/api/services/turn_stats.py
+        - datus/tools/func_tool/memory_tools.py
+      targets:
+        - tests/integration/agent/test_memory_tool_acceptance.py
   unit_rules:
     - id: bulk-query-tools
       paths: [datus/tools/func_tool/bulk_query_tools.py]
@@ -1684,6 +1695,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/configuration/
         - tests/unit_tests/gateway/adapters/test_wecom.py
+        - tests/unit_tests/gateway/test_bridge.py
         - tests/unit_tests/models/
         - tests/unit_tests/tools/
     - id: datus-api-utils
@@ -2218,6 +2230,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/gateway/adapters/test_wecom.py
+        - tests/unit_tests/gateway/test_bridge.py
         - tests/unit_tests/models/test_base.py
     - id: skill-payloads
       paths:

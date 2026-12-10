@@ -312,6 +312,8 @@ class TestMultiClickApp:
         assert captured_clipboard == ["alpha"]
         assert "Copied to clipboard" in tui_app._hint_text
         assert tui_app._selection.dragging is False
+        tui_app._output_buffer.write("third line\nnew output\n")
+        assert tui_app._get_output_scroll(tui_app._output_window) == 0
 
     def test_output_triple_click_copies_line(self, tui_app: DatusApp, captured_clipboard: list[str]):
         for _ in range(2):

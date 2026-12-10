@@ -37,6 +37,8 @@ logger = get_logger(__name__)
 # Content types that should be streamed back to the IM channel
 _STREAMABLE_TYPES = {"markdown", "code", "thinking", "error", "call-tool", "call-tool-result"}
 
+_STREAM_DELTA_BATCH_INTERVAL = 0.2
+
 # Maximum number of bot message IDs to track
 _MAX_BOT_MSG_MAP = 10000
 
@@ -50,8 +52,8 @@ _CHAT_CLEANUP_TIMEOUT = 5.0
 class ChannelBridge:
     """Converts InboundMessage -> ChatTaskManager -> OutboundMessage.
 
-    Each SSE event is forwarded to the IM channel as it arrives, giving
-    the user real-time feedback (thinking, tool calls, results, etc.).
+    Streams thinking, tool calls, and results to the IM channel as they arrive,
+    batching intermediate text deltas for adapters that opt in.
     """
 
     def __init__(self, agent_config: AgentConfig, task_manager: ChatTaskManager) -> None:
@@ -221,16 +223,20 @@ class ChannelBridge:
 
         verbose = self.get_verbose(msg, channel_config)
         stream_id = f"{msg.channel_id}_{msg.message_id}"
+        stream_enabled = adapter.supports_streaming and (not channel_config or channel_config.stream_response)
         # Per-request pending tool calls to avoid cross-message contamination
         pending_tool_calls: Dict[str, dict] = {}
         # Track LLM message_id changes within a single stream to insert separators
         last_message_id: Optional[str] = None
 
         try:
-            # Stream each SSE event to the IM channel as it arrives
             any_sent = task is None  # Busy path already sent a reply
             if task is not None:
-                async for event in self._task_manager.consume_events(task):
+                if stream_enabled and adapter.batch_stream_deltas:
+                    events = self._task_manager.consume_events(task, delta_batch_interval=_STREAM_DELTA_BATCH_INTERVAL)
+                else:
+                    events = self._task_manager.consume_events(task)
+                async for event in events:
                     if event.event == "error":
                         error_text = ""
                         if hasattr(event.data, "error"):
@@ -247,9 +253,6 @@ class ChannelBridge:
                     elif event.event == "message":
                         outbound = self._event_to_outbound(event.data, msg, verbose, pending_tool_calls)
                         if outbound:
-                            stream_enabled = adapter.supports_streaming and (
-                                not channel_config or channel_config.stream_response
-                            )
                             is_update = getattr(event.data, "type", None) == SSEDataType.UPDATE_MESSAGE
                             if stream_enabled:
                                 if is_update:

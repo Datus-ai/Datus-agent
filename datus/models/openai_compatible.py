@@ -1670,15 +1670,18 @@ class OpenAICompatibleModel(LLMBaseModel):
                                     f"Orphan tool result: call_id={call_id}, stored={list(temp_tool_calls.keys())[:3]}"
                                 )
 
-                                # Yield result anyway
+                                # Keep the completion format so consumers can count the result
+                                # even though the original tool name and start order are unknown.
+                                orphan_id = call_id or f"orphan_{uuid.uuid4().hex[:8]}"
+                                tool_failed = _detect_tool_failure(output_content)
                                 orphan_action = ActionHistory(
-                                    action_id=call_id or f"orphan_{uuid.uuid4().hex[:8]}",
+                                    action_id=f"complete_{orphan_id}",
                                     role=ActionRole.TOOL,
                                     messages="Tool call (orphan)",
                                     action_type="tool_result",
                                     input={"function_name": "unknown"},
-                                    output={"success": True, "raw_output": output_content},
-                                    status=ActionStatus.SUCCESS,
+                                    output={"success": not tool_failed, "raw_output": output_content},
+                                    status=ActionStatus.FAILED if tool_failed else ActionStatus.SUCCESS,
                                 )
                                 orphan_action.end_time = datetime.now()
 

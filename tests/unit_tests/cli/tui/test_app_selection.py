@@ -13,6 +13,8 @@ needs a TTY).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
@@ -87,13 +89,110 @@ def test_mouse_up_with_text_writes_to_clipboard(tui_app: DatusApp, captured_clip
     # Selection is preserved post-release so the highlight stays visible.
     rng = tui_app._selection.range()
     assert ((rng[0].line, rng[0].column), (rng[1].line, rng[1].column)) == ((0, 0), (0, 5))
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._output_at_bottom is False
+    assert tui_app._get_output_scroll(tui_app._output_window) == 0
 
 
 def test_mouse_up_with_empty_selection_does_not_write_clipboard(tui_app: DatusApp, captured_clipboard: list[str]):
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=0, y=0))
+    tui_app._output_buffer.write("last line\n")
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=3))
+    tui_app._output_buffer.write("output during press\n")
     # Release without moving = empty selection.
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=0, y=0))
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=3))
     assert captured_clipboard == []
+    assert tui_app._get_output_scroll(tui_app._output_window) == 2
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 3
+
+
+@pytest.mark.parametrize("clicks", [2, 3])
+@pytest.mark.parametrize("blank_line", ["", "    "], ids=["empty", "padding"])
+def test_multiclick_on_blank_output_keeps_following(
+    tui_app: DatusApp, captured_clipboard: list[str], clicks: int, blank_line: str
+) -> None:
+    tui_app._output_buffer.write(blank_line + "\n")
+    for _ in range(clicks):
+        tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=3))
+        tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=3))
+    assert captured_clipboard == []
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 2
+
+
+def test_double_click_without_output_buffer_keeps_following(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffer = TUIOutputBuffer()
+    buffer.write("alpha\nbeta\ngamma\n")
+    tui_app = DatusApp(
+        status_tokens_fn=lambda: [],
+        dispatch_fn=lambda _text: None,
+        output_line_count_fn=buffer.line_count,
+        output_tokens_fn=buffer.tokens,
+    )
+    monkeypatch.setattr(tui_app, "_output_viewport_rows", lambda: 3)
+    for _ in range(2):
+        tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=1))
+        tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=1))
+    buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 1
+
+
+@pytest.mark.parametrize(
+    ("overflow_during_drag", "expected_offset"),
+    [(False, 1), (True, 0)],
+    ids=["already-overflowing", "grows-during-drag"],
+)
+def test_empty_release_preserves_scroll_up_during_drag(
+    tui_app: DatusApp, overflow_during_drag: bool, expected_offset: int
+) -> None:
+    extra_output = "fourth line\nfifth line\n"
+    if not overflow_during_drag:
+        tui_app._output_buffer.write(extra_output)
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=2))
+    if overflow_during_drag:
+        tui_app._output_buffer.write(extra_output)
+    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=2, y=2, button=MouseButton.NONE))
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=2))
+    assert tui_app._get_output_scroll(tui_app._output_window) == expected_offset
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._output_at_bottom is False
+    assert tui_app._get_output_scroll(tui_app._output_window) == expected_offset
+
+
+@pytest.mark.parametrize("scroll_method", ["wheel", "jump"])
+def test_empty_release_resumes_following_after_scrolling_to_bottom(tui_app: DatusApp, scroll_method: str) -> None:
+    tui_app._output_buffer.write("fourth line\nfifth line\n")
+    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=2, y=3, button=MouseButton.NONE))
+    assert tui_app._get_output_scroll(tui_app._output_window) == 1
+
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=2, y=3))
+    if scroll_method == "wheel":
+        tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_DOWN, x=2, y=3, button=MouseButton.NONE))
+    else:
+        tui_app._set_output_scroll_offset(100)
+
+    tui_app._output_buffer.write("output during press\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 2
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=2, y=3))
+    assert tui_app._get_output_scroll(tui_app._output_window) == 3
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 4
+
+
+def test_copy_still_pauses_following_after_scrolling_down_during_drag(
+    tui_app: DatusApp, captured_clipboard: list[str]
+) -> None:
+    tui_app._output_buffer.write("fourth line\nfifth line\n")
+    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=0, y=3, button=MouseButton.NONE))
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_DOWN, x=0, y=3))
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_MOVE, x=6, y=3))
+    tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_DOWN, x=6, y=3, button=MouseButton.NONE))
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 2
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=6, y=3))
+    assert captured_clipboard == ["fourth"]
+    assert tui_app._output_at_bottom is False
+    assert tui_app._get_output_scroll(tui_app._output_window) == 2
 
 
 def test_mouse_up_shows_copied_hint(tui_app: DatusApp, captured_clipboard: list[str]):
@@ -151,24 +250,21 @@ def test_scrollbar_drag_follows_mouse_jitter_off_gutter(tui_app: DatusApp, monke
     for _ in range(20):
         tui_app._output_buffer.write("line\n")
     monkeypatch.setattr(tui_app, "_output_viewport_rows", lambda: 10)
-    tui_app._output_at_bottom = False
-    tui_app._output_scroll_offset = 0
+    monkeypatch.setattr(tui_app._output_window, "render_info", SimpleNamespace(vertical_scroll=0))
 
     # Start drag on the scrollbar at row 0 (top).
     tui_app._scrollbar_controller.handle_event(_click(MouseEventType.MOUSE_DOWN, x=0, y=0))
     assert tui_app._scrollbar_controller.dragging is True
 
-    # Jitter into the output pane mid-drag: position.y arrives as the
-    # buffer line index (vertical_scroll + viewport row). Forwarding
-    # should translate it back and update the scroll offset.
-    vertical_scroll = tui_app._get_output_scroll(tui_app._output_window)
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_MOVE, x=0, y=vertical_scroll + 9))
-    # max_scroll = total(23) - viewport(10) = 13. Row 9 → 9 / 9 * 13 = 13.
-    assert tui_app._output_scroll_offset == 13
-
-    # Releasing inside the output pane must end the drag.
-    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=0, y=vertical_scroll + 9))
+    # Both events use the same rendered frame. Row 8 moves the viewport
+    # to offset 12, then release at row 9 must take it to the bottom (13).
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_MOVE, x=0, y=8))
+    assert tui_app._get_output_scroll(tui_app._output_window) == 12
+    tui_app._output_mouse_handler(_click(MouseEventType.MOUSE_UP, x=0, y=9))
     assert tui_app._scrollbar_controller.dragging is False
+    assert tui_app._get_output_scroll(tui_app._output_window) == 13
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 14
 
 
 def test_scrollbar_drag_release_on_status_bar_ends_drag(tui_app: DatusApp, monkeypatch: pytest.MonkeyPatch):
@@ -182,6 +278,9 @@ def test_scrollbar_drag_release_on_status_bar_ends_drag(tui_app: DatusApp, monke
     assert tui_app._scrollbar_controller.dragging is True
     tui_app._status_mouse_handler(_click(MouseEventType.MOUSE_UP, x=0, y=0))
     assert tui_app._scrollbar_controller.dragging is False
+    assert tui_app._output_at_bottom is True
+    tui_app._output_buffer.write("new output\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 14
 
 
 def test_drag_at_bottom_row_does_not_trigger_autoscroll(tui_app: DatusApp):
@@ -298,6 +397,14 @@ def test_scroll_wheel_still_works(tui_app: DatusApp):
     tui_app._output_mouse_handler(_click(MouseEventType.SCROLL_UP, x=0, y=0, button=MouseButton.NONE))
     # Wheel-up disengages sticky-bottom.
     assert tui_app._output_at_bottom is False
+
+
+def test_scroll_up_when_output_fits_keeps_following(tui_app: DatusApp, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tui_app, "_output_viewport_rows", lambda: 4)
+    tui_app._scroll_output_up(1)
+    assert tui_app._output_at_bottom is True
+    tui_app._output_buffer.write("fourth line\nfifth line\n")
+    assert tui_app._get_output_scroll(tui_app._output_window) == 1
 
 
 def test_set_output_scroll_offset_disengages_then_reengages_sticky_bottom(tui_app: DatusApp):

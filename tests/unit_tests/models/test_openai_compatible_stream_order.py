@@ -281,6 +281,23 @@ class TestStreamActionOrdering:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", ["call_orphan", None])
+    async def test_orphan_tool_result_counts_once_without_attempt_order(self, call_id):
+        from datus.api.services.turn_stats import TurnStatsCollector
+
+        event = _make_tool_output_event(call_id=call_id, output={"success": 0, "error": "Tool failed"})
+        events = [event, event] if call_id else [event]
+        actions = await _collect_actions(events)
+        collector = TurnStatsCollector(lambda name: (name, "builtin"))
+        for action in actions:
+            collector.observe(action)
+
+        _, tools = collector.finalize("completed", 100)
+        [tool] = tools
+        assert (tool.name, tool.calls, tool.success, tool.failed) == ("tool_result", 1, 0, 1)
+        assert tool.attempts is None
+
+    @pytest.mark.asyncio
     async def test_no_message_yields_processing_then_success(self):
         """SDK order: tool_call_item -> tool_call_output (no message).
         Expected yield: PROCESSING -> SUCCESS.

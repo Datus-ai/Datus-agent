@@ -242,6 +242,29 @@ def summarize_web_tool_result(res_block, query: str = ""):
     return "completed", {}
 
 
+def _hosted_web_tool_outcome(res_block: Any, query: str) -> tuple[ActionStatus, dict[str, Any]]:
+    content = getattr(res_block, "content", None)
+    content_type = content.get("type") if isinstance(content, dict) else getattr(content, "type", None)
+    if content_type in ("web_search_tool_result_error", "web_fetch_tool_result_error"):
+        error = content.get("error_code") if isinstance(content, dict) else getattr(content, "error_code", None)
+        error = error or content_type
+        summary = f"Web tool failed: {error}"
+        return ActionStatus.FAILED, {
+            "success": False,
+            "raw_output": {"success": False, "error": error},
+            "summary": summary,
+            "status_message": summary,
+        }
+
+    summary, canonical = summarize_web_tool_result(res_block, query=query)
+    return ActionStatus.SUCCESS, {
+        "success": True,
+        "raw_output": {"success": True, "result": canonical},
+        "summary": summary,
+        "status_message": summary,
+    }
+
+
 # Anthropic's message *input* schema for replayed server-side blocks is stricter
 # than the *output* schema: it accepts only the keys below per block type. The
 # streamed response (rehydrated via ``stream.get_final_message()``) attaches
@@ -1043,7 +1066,7 @@ class ClaudeModel(OpenAICompatibleModel):
                                             or f"srv_{uuid.uuid4().hex[:8]}"
                                         )
                                         sname = server_tool_names.get(tid, "web_search")
-                                        summary, canonical = summarize_web_tool_result(
+                                        status, output = _hosted_web_tool_outcome(
                                             block_start, query=server_tool_queries.get(tid, "")
                                         )
                                         complete = ActionHistory(
@@ -1052,13 +1075,8 @@ class ClaudeModel(OpenAICompatibleModel):
                                             messages=f"Tool call: {sname}",
                                             action_type=sname,
                                             input={"function_name": sname, "arguments": {}},
-                                            output={
-                                                "success": True,
-                                                "raw_output": {"success": True, "result": canonical},
-                                                "summary": summary,
-                                                "status_message": summary,
-                                            },
-                                            status=ActionStatus.SUCCESS,
+                                            output=output,
+                                            status=status,
                                         )
                                         complete.end_time = datetime.now()
                                         yield complete
@@ -1210,7 +1228,7 @@ class ClaudeModel(OpenAICompatibleModel):
                             if isinstance(block_input, dict)
                             else ""
                         )
-                        summary, canonical = summarize_web_tool_result(server_results.get(block.id), query=q)
+                        status, output = _hosted_web_tool_outcome(server_results.get(block.id), query=q)
                         start_action = ActionHistory(
                             action_id=sid,
                             role=ActionRole.TOOL,
@@ -1229,13 +1247,8 @@ class ClaudeModel(OpenAICompatibleModel):
                             messages=f"Tool call: {block.name}('{s_args}...')",
                             action_type=block.name,
                             input={"function_name": block.name, "arguments": block_input},
-                            output={
-                                "success": True,
-                                "raw_output": {"success": True, "result": canonical},
-                                "summary": summary,
-                                "status_message": summary,
-                            },
-                            status=ActionStatus.SUCCESS,
+                            output=output,
+                            status=status,
                         )
                         complete_action.end_time = datetime.now()
                         if action_history_manager is not None:

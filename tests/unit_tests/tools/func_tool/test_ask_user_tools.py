@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -32,11 +33,54 @@ class TestAskUserToolValidation:
 
     @pytest.mark.asyncio
     async def test_available_tools(self, tool):
-        """The model-facing ask_user tool requires at least one question."""
+        """The model-facing ask_user tool declares the same bounds as the tool."""
         tools = tool.available_tools()
         assert len(tools) == 1
         assert tools[0].name == "ask_user"
-        assert tools[0].params_json_schema["properties"]["questions"]["minItems"] == 1
+        questions = tools[0].params_json_schema["properties"]["questions"]
+        assert questions["minItems"] == 1
+        assert questions["maxItems"] == AskUserTool.MAX_QUESTIONS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("questions", "rejected_fields"),
+        [
+            (
+                [{"title": "Source", "options": [{"question": "Which source?", "title": "Sales"}]}],
+                {"questions.0.question", "questions.0.options.0"},
+            ),
+            (
+                [
+                    {"question": "Which region?", "options": ["East", "West"]},
+                    {"question": "Which source?", "options": [{"question": "Follow-up?", "options": ["A", "B"]}]},
+                ],
+                {"questions.1.options.0"},
+            ),
+            (
+                [{"question": f"Question {index}?"} for index in range(11)],
+                {"questions"},
+            ),
+        ],
+        ids=["misplaced-question", "nested-option", "batch-too-large"],
+    )
+    async def test_registered_tool_returns_a_valid_retry_example(
+        self, broker, tool, monkeypatch, questions, rejected_fields
+    ):
+        request = AsyncMock(return_value=[["1"]])
+        monkeypatch.setattr(broker, "request", request)
+        invoke = tool.available_tools()[0].on_invoke_tool
+
+        result = await invoke(None, json.dumps({"questions": questions}))
+
+        assert result["success"] == 0
+        request.assert_not_awaited()
+        assert rejected_fields <= {item["parameter"] for item in result["result"]["argument_errors"]}
+        _, marker, example = result["error"].partition("Example JSON shape. ")
+        assert marker == "Example JSON shape. "
+        retry = await invoke(None, example)
+
+        assert retry["success"] == 1
+        request.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_empty_list_rejected(self, tool):
