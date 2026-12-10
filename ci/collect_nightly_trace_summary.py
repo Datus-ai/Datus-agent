@@ -313,15 +313,18 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             durations.append(float(duration))
         for key, value in (row.get("finding_type_counts") or {}).items():
             finding_type_counts[str(key)] += int(value or 0)
-        # Rerun attempts can share a trace; count its usage once.
+        # Rerun attempts can share a trace; count the first available usage once.
+        usage = {
+            str(key): int(value)
+            for key, value in (row.get("token_usage") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
         usage_key = row.get("trace_id")
-        if usage_key and usage_key in usage_traces:
+        if not usage or (usage_key and usage_key in usage_traces):
             continue
         if usage_key:
             usage_traces.add(usage_key)
-        for key, value in (row.get("token_usage") or {}).items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                token_usage[str(key)] += int(value)
+        token_usage.update(usage)
 
     return {
         "case_count": len(rows),

@@ -240,3 +240,13 @@ def test_token_usage_counts_a_trace_shared_by_rerun_attempts_once():
 
     assert summary["case_count"] == 3
     assert summary["token_usage"] == {"total_tokens": 15}
+
+
+def test_token_usage_uses_the_first_successful_fetch_of_a_shared_trace():
+    from ci.collect_nightly_trace_summary import build_missing_row
+
+    failed = build_missing_row({"suite": "S", "nodeid": "n", "attempt": 1, "trace_id": "t"}, "api_error", "boom")
+    fetched = {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "token_usage": {"total_tokens": 10}}
+
+    for rows in ([failed, fetched], [fetched, failed], [fetched, dict(fetched, attempt=3)]):
+        assert summarize_rows(rows)["token_usage"] == {"total_tokens": 10}
