@@ -43,6 +43,46 @@ class TestSurface:
     def test_memory_node_property(self, tool):
         assert tool.memory_node == "chat"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "error_detail"),
+        [
+            ('{"old_string":"before","new_string":"after"', "Malformed JSON arguments"),
+            ('{"old_string":"before","old_string":"other","new_string":"after"}', "Duplicate JSON key 'old_string'"),
+        ],
+    )
+    async def test_edit_argument_errors_include_the_registered_json_example(
+        self, tool, tmp_path, arguments, error_detail
+    ):
+        assert tool.add_memory("before").success == 1
+        edit = next(item for item in tool.available_tools() if item.name == "edit_memory")
+
+        failed = await edit.on_invoke_tool(None, arguments)
+
+        assert failed["success"] == 0
+        assert error_detail in failed["error"]
+        assert read_memory_raw(str(tmp_path), "chat") == "before"
+        example_json = edit.description.splitlines()[-1]
+        assert failed["error"].endswith(example_json)
+        pairs = json.loads(example_json, object_pairs_hook=list)
+        assert sorted(key for key, _ in pairs) == ["new_string", "old_string"]
+        assert all(isinstance(value, str) for _, value in pairs)
+
+        retry = dict(pairs)
+        retry.update(old_string="before", new_string="after")
+        recovered = await edit.on_invoke_tool(None, json.dumps(retry))
+        assert recovered["success"] == 1
+        assert read_memory_raw(str(tmp_path), "chat") == "after"
+
+    @pytest.mark.asyncio
+    async def test_add_memory_keeps_its_generic_argument_error(self, tool):
+        add = next(item for item in tool.available_tools() if item.name == "add_memory")
+
+        failed = await add.on_invoke_tool(None, '{"content":"before"')
+
+        assert failed["success"] == 0
+        assert failed["error"].endswith("Retry the tool with one complete JSON object.")
+
 
 class TestReadMemory:
     @pytest.mark.asyncio

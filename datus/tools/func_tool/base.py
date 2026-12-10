@@ -293,6 +293,7 @@ def trans_to_function_tool(
     *,
     strict_mode: Optional[bool] = None,
     excluded_params: Optional[Iterable[str]] = None,
+    argument_example: Optional[dict[str, Any]] = None,
 ) -> FunctionTool:
     """
     Transfer a bound method to a function tool.
@@ -306,6 +307,7 @@ def trans_to_function_tool(
             on methods that accept binding names validated by the tool itself.
         excluded_params: Optional parameter names to remove from the exposed JSON schema.
             Use this for dialect-specific parameters that the current tool instance does not support.
+        argument_example: Optional example shown in the tool description and JSON parsing errors.
     """
     definition = definition_from_callable(bound_method)
     if strict_mode is None:
@@ -313,6 +315,12 @@ def trans_to_function_tool(
     tool_template = function_tool(bound_method, strict_mode=strict_mode)
     argument_schema = function_schema(bound_method, strict_json_schema=False)
     excluded_param_set = set(excluded_params or [])
+    description = tool_template.description
+    example_hint = ""
+    if argument_example is not None:
+        example_json = json.dumps(argument_example, ensure_ascii=False, separators=(",", ":"))
+        example_hint = f"Example arguments (use values for the current task):\n{example_json}"
+        description = f"{description}\n\nSend one JSON object with each key exactly once.\n{example_hint}"
 
     corrected_schema = json.loads(json.dumps(tool_template.params_json_schema))
     params_to_remove = {"self", *excluded_param_set}
@@ -338,6 +346,8 @@ def trans_to_function_tool(
             )
             write_back_tool_args(tool_ctx, canonical_json)
             if error:
+                if example_hint:
+                    error = f"{error}\n{example_hint}"
                 return {"success": 0, "error": error, "result": None}
 
             # Call sync or async bound methods transparently
@@ -523,7 +533,7 @@ def trans_to_function_tool(
     final_tool = registered_function_tool(
         definition=definition,
         name=tool_template.name,
-        description=tool_template.description,
+        description=description,
         params_json_schema=corrected_schema,
         on_invoke_tool=async_invoker,  # <--- Assign the async function
         strict_json_schema=strict_mode,
