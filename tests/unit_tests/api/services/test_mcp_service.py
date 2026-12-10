@@ -1,5 +1,6 @@
 """Tests for datus.api.services.mcp_service — MCP tool management."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,32 @@ class TestMCPServiceListServers:
         svc = MCPService(agent_config=real_agent_config)
         result = svc.list_servers()
         assert isinstance(result.data, dict)
+
+    @pytest.mark.parametrize("source", ["file", "host"])
+    def test_list_masks_header_values_without_changing_connection_config(self, real_agent_config, source):
+        headers = {"Authorization": "Bearer fixture-secret", "X-Custom": "fixture-custom"}
+        servers = {"remote": {"type": "http", "url": "https://example.org/mcp", "headers": headers}}
+        config_path = Path(real_agent_config.home) / "conf" / ".mcp.json"
+        if source == "file":
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            config_path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        else:
+            real_agent_config.services.mcp_servers = servers
+
+        service = MCPService(agent_config=real_agent_config)
+        result = service.list_servers(server_type="http")
+
+        assert result.success is True
+        assert result.data["total"] == 1
+        listed_server = result.data["servers"][0]
+        assert listed_server["name"] == "remote"
+        assert listed_server["headers"].keys() == headers.keys()
+        assert not set(headers.values()).intersection(listed_server["headers"].values())
+        assert service.manager.get_server_config("remote").headers == headers
+        if source == "file":
+            assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"] == servers
+        else:
+            assert not config_path.exists()
 
 
 class TestMCPServiceAddRemoveServer:

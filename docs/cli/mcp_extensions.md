@@ -178,6 +178,7 @@ MCP configurations support environment variable expansion:
 
 - Environment variables containing secrets are handled securely
 - Local HTTP/SSE credentials and custom header values must be environment references such as `${MCP_AUTH}`, `Bearer ${MCP_TOKEN}`, or `Basic ${MCP_CREDENTIAL}`. Datus expands them when opening the connection. To migrate an existing literal header, put its complete value in the environment, then replace the value in `.mcp.json` with `${MCP_AUTH}` before saving other changes. Rotate any credentials previously exposed through backups or shared files.
+- `GET /api/v1/mcp/servers` lists header names but redacts their values, including for legacy configs. Use the original environment reference when configuring the server; the redacted response is not a configuration backup.
 - Local stdio servers run with user permissions
 - Remote connections use secure protocols (HTTPS/WSS)
 

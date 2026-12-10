@@ -22,7 +22,11 @@ Claude Desktop, Claude Code, and other MCP-compatible clients.
 pip install datus-agent
 ```
 
-Standalone HTTP and SSE servers bind to loopback and require a bearer token on every request, including SSE messages and health checks. Set a secret in the server and client environments before starting them. For a local session you can generate one with `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"`. The client sends `Authorization: Bearer <token>`. Use HTTPS when exposing the service beyond loopback. Network SQL runs under the read-only policy. Local stdio follows the configured database policy. Applications that mount an ASGI app directly supply their own authentication.
+By default, standalone HTTP and SSE servers bind to loopback and require a bearer token on every request, including SSE messages and health checks. Set `DATUS_MCP_TOKEN` for the server (for example, `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"`) and configure the client to send `Authorization: Bearer <token>`.
+
+For local development, run `datus-mcp --dynamic --local-dev`. If `DATUS_MCP_TOKEN` is unset, requests can omit `Authorization`. This mode only binds to `127.0.0.1` or `::1`, checks Host and Origin, and must not be exposed through a proxy or tunnel. If a token is set, it is still required.
+
+For deployments, use HTTPS and read-only database credentials. The network MCP SQL policy is an application-level check, not a replacement for database permissions; development does not require a separate read-only account. Local stdio follows the configured database policy. ASGI app factories do not add authentication: the embedding host must protect all routes, including the SSE message endpoint, before exposing them.
 
 - Start the MCP server:
 
@@ -334,4 +338,5 @@ Common Options:
   --host               Host to bind for HTTP transports (default: 127.0.0.1)
   --port, -p           Port to bind for HTTP transports (default: 8000)
   --debug              Enable debug logging
+  --local-dev          Allow tokenless HTTP/SSE on loopback only
 ```

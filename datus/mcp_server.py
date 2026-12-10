@@ -140,14 +140,15 @@ assert PlatformDocSearchTool  # Ensure imported and decorator ran
 assert FilesystemFuncTool  # Ensure imported and decorator ran
 
 
+_LOCAL_DEV_BIND_HOSTS = {"127.0.0.1", "::1"}
+_LOCAL_DEV_BIND_ERROR = "--local-dev requires a loopback bind address (127.0.0.1 or ::1)."
+
+
 class _StandaloneMCPAuth:
     """Authenticate the entire standalone HTTP/SSE app, including follow-up requests."""
 
-    def __init__(self, app: ASGIApp):
+    def __init__(self, app: ASGIApp, token: str):
         self.app = app
-        token = os.environ.get("DATUS_MCP_TOKEN", "").strip()
-        if not token:
-            raise RuntimeError("Set DATUS_MCP_TOKEN before starting datus-mcp over HTTP or SSE.")
         self.token = token.encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -160,6 +161,23 @@ class _StandaloneMCPAuth:
                 )
                 return
         await self.app(scope, receive, send)
+
+
+def _standalone_mcp_app(app: ASGIApp, host: str, local_dev: bool) -> ASGIApp:
+    if local_dev:
+        if host not in _LOCAL_DEV_BIND_HOSTS:
+            raise ValueError(_LOCAL_DEV_BIND_ERROR)
+        from datus.api.auth.access import BrowserAccessMiddleware
+
+        app = BrowserAccessMiddleware(app, hosts={"localhost", "127.0.0.1", "[::1]"}, origins=[])
+
+    token = os.environ.get("DATUS_MCP_TOKEN", "").strip()
+    if token:
+        return _StandaloneMCPAuth(app, token)
+    if not local_dev:
+        raise RuntimeError("Set DATUS_MCP_TOKEN before starting datus-mcp over HTTP or SSE.")
+    logger.warning("Running local development MCP without authentication. Do not proxy or expose this server.")
+    return app
 
 
 # ============================================================================
@@ -1406,6 +1424,8 @@ class DatusMCPServer:
         transport: Literal["stdio", "sse", "http"] = "http",
         host: str = "127.0.0.1",
         port: int = 8000,
+        *,
+        local_dev: bool = False,
     ):
         """
         Start the MCP server.
@@ -1417,17 +1437,18 @@ class DatusMCPServer:
                 - "stdio": Standard input/output (for Claude Desktop)
             host: Host to bind for HTTP transports (default: 127.0.0.1)
             port: Port to bind for HTTP transports (default: 8000)
+            local_dev: Allow tokenless HTTP/SSE development on loopback only.
         """
         logger.info(f"Starting Datus MCP Server (datasource={self.datasource}, transport={transport})")
 
         if transport == "http":
-            self._run_http_server(self.get_streamable_http_app(), host, port, "/mcp")
+            self._run_http_server(self.get_streamable_http_app(), host, port, "/mcp", local_dev=local_dev)
         elif transport == "sse":
-            self._run_http_server(self.get_sse_app(), host, port, "/sse")
+            self._run_http_server(self.get_sse_app(), host, port, "/sse", local_dev=local_dev)
         elif transport == "stdio":
             self.mcp.run(transport="stdio")
 
-    def _run_http_server(self, app, host: str, port: int, path: str):
+    def _run_http_server(self, app: ASGIApp, host: str, port: int, path: str, *, local_dev: bool = False):
         """Run the ASGI app with uvicorn."""
         import uvicorn
 
@@ -1439,9 +1460,10 @@ class DatusMCPServer:
         print(f"{'=' * 60}\n")
 
         config = uvicorn.Config(
-            _StandaloneMCPAuth(app),
+            _standalone_mcp_app(app, host, local_dev),
             host=host,
             port=port,
+            proxy_headers=not local_dev,
             log_level=logging.getLevelName(logging.getLogger().level).lower(),
             log_config=None,
         )
@@ -1452,13 +1474,17 @@ class DatusMCPServer:
         """
         Get the SSE ASGI application for integration with other frameworks.
 
-        This allows mounting the MCP server in an existing FastAPI/Starlette app:
+        This factory does not authenticate requests. The host must protect both
+        the SSE stream and its message endpoint before exposing the app.
+
+        Example mounting in FastAPI/Starlette:
 
             from fastapi import FastAPI
             from datus.mcp_server import create_server
 
             app = FastAPI()
             mcp_server = create_server(datasource="demo")
+            # Install host authentication for all routes on this mount before serving.
             app.mount("/sse", mcp_server.get_sse_app())
 
         Returns:
@@ -1471,13 +1497,17 @@ class DatusMCPServer:
         """
         Get the Streamable HTTP ASGI application for integration with other frameworks.
 
-        This allows mounting the MCP server in an existing FastAPI/Starlette app:
+        This factory does not authenticate requests. Protect the mount with
+        the host application's authentication before exposing it:
+
+        Example mounting in FastAPI/Starlette:
 
             from fastapi import FastAPI
             from datus.mcp_server import create_server
 
             app = FastAPI()
             mcp_server = create_server(datasource="demo")
+            # Install host authentication for all routes on this mount before serving.
             app.mount("/mcp", mcp_server.get_streamable_http_app())
 
         Returns:
@@ -1521,7 +1551,8 @@ def create_dynamic_app(
     """
     Create a Starlette application with dynamic datasource/subagent routing.
 
-    The embedding host authenticates requests to this ASGI app.
+    This factory does not authenticate requests. The embedding host must do
+    so before exposing the app, including the SSE message endpoint.
 
     This function creates an ASGI app that:
     1. Loads all available datasources from configuration at startup
@@ -1558,6 +1589,8 @@ def run_dynamic_server(
     debug: bool = False,
     max_cache_size: Optional[int] = 64,
     transport: Literal["http", "sse"] = "http",
+    *,
+    local_dev: bool = False,
 ):
     """
     Run the dynamic MCP server with uvicorn.
@@ -1569,6 +1602,7 @@ def run_dynamic_server(
         debug: Enable debug mode
         max_cache_size: Maximum ToolContext cache size (LRU). Default 64, 0 for unlimited.
         transport: Transport type - "http" for streamable HTTP (default), "sse" for SSE
+        local_dev: Allow tokenless HTTP/SSE development on loopback only.
     """
     import uvicorn
 
@@ -1590,9 +1624,10 @@ def run_dynamic_server(
     print(f"{'=' * 60}\n")
 
     config = uvicorn.Config(
-        _StandaloneMCPAuth(app),
+        _standalone_mcp_app(app, host, local_dev),
         host=host,
         port=port,
+        proxy_headers=not local_dev,
         log_level=logging.getLevelName(logging.getLogger().level).lower(),
         log_config=None,
     )
@@ -1710,6 +1745,11 @@ HTTP Client Usage:
     )
     add_logging_arguments(parser)
     parser.add_argument(
+        "--local-dev",
+        action="store_true",
+        help="Allow HTTP/SSE without a token on loopback only. Never expose or proxy this mode.",
+    )
+    parser.add_argument(
         "--max-cache-size",
         type=int,
         default=64,
@@ -1717,6 +1757,11 @@ HTTP Client Usage:
     )
 
     args = parser.parse_args()
+    if args.local_dev:
+        if args.transport == "stdio":
+            parser.error("--local-dev applies only to HTTP and SSE transports.")
+        if args.host not in _LOCAL_DEV_BIND_HOSTS:
+            parser.error(_LOCAL_DEV_BIND_ERROR)
 
     # For stdio transport, disable console logging to avoid polluting the
     # JSONRPC channel (stdout must contain only JSONRPC messages).
@@ -1735,6 +1780,7 @@ HTTP Client Usage:
             debug=args.debug,
             max_cache_size=args.max_cache_size,
             transport=args.transport,
+            local_dev=args.local_dev,
         )
     else:
         # Static mode: run single-datasource server
@@ -1743,7 +1789,7 @@ HTTP Client Usage:
             sub_agent=args.sub_agent,
             config_path=args.config,
         )
-        server.run(transport=args.transport, host=args.host, port=args.port)
+        server.run(transport=args.transport, host=args.host, port=args.port, local_dev=args.local_dev)
 
 
 if __name__ == "__main__":

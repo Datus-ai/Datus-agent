@@ -53,7 +53,13 @@ class MCPService:
         try:
             mcp_server_type = MCPServerType(server_type) if server_type else None
             servers = self.manager.list_servers(server_type=mcp_server_type)
-            servers_data = [s.model_dump() for s in servers]
+            servers_data = []
+            for server in servers:
+                data = server.model_dump()
+                if data.get("headers"):
+                    # Mask all values, including credentials carried in custom headers.
+                    data["headers"] = dict.fromkeys(data["headers"], "[REDACTED]")
+                servers_data.append(data)
             return Result(success=True, data={"servers": servers_data, "total": len(servers_data)})
         except ValueError:
             return Result(success=False, errorMessage=f"Invalid server type: {server_type}")

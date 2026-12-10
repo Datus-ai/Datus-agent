@@ -180,7 +180,7 @@ def test_network_mcp_sql_is_read_only(mode, real_agent_config, context_manager):
 
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_standalone_network_server_requires_bearer_on_every_request(monkeypatch, dynamic, transport):
+def test_standalone_network_auth_and_loopback_development(monkeypatch, dynamic, transport):
     import uvicorn
     from starlette.responses import PlainTextResponse
     from starlette.testclient import TestClient
@@ -195,7 +195,8 @@ def test_standalone_network_server_requires_bearer_on_every_request(monkeypatch,
     server.mcp = MagicMock()
     server.mcp.streamable_http_app.return_value = server.mcp.sse_app.return_value = inner
     args = ["--dynamic"] if dynamic else ["--datasource", "demo"]
-    monkeypatch.setattr("sys.argv", ["datus-mcp", "--debug", "--transport", transport, *args])
+    argv = ["datus-mcp", "--debug", "--transport", transport, *args]
+    monkeypatch.setattr("sys.argv", argv)
     with (
         patch("datus.mcp_server.configure_entrypoint_logging"),
         patch("datus.mcp_server.create_dynamic_app", return_value=inner),
@@ -214,6 +215,26 @@ def test_standalone_network_server_requires_bearer_on_every_request(monkeypatch,
         monkeypatch.delenv("DATUS_MCP_TOKEN")
         with pytest.raises(RuntimeError, match="DATUS_MCP_TOKEN"):
             main()
+
+        monkeypatch.setattr("sys.argv", [*argv, "--local-dev"])
+        main()
+        assert uvicorn_config.call_args.kwargs["proxy_headers"] is False
+        client = TestClient(uvicorn_config.call_args.args[0], base_url="http://127.0.0.1:8000")
+        assert client.post("/mcp").text == "accepted"
+        assert client.post("/messages/").text == "accepted"
+        assert client.post("/mcp", headers={"Host": "untrusted.example"}).status_code == 400
+        assert client.post("/mcp", headers={"Origin": "https://untrusted.example"}).status_code == 403
+
+        monkeypatch.setenv("DATUS_MCP_TOKEN", "unit-test-token")
+        main()
+        client = TestClient(uvicorn_config.call_args.args[0], base_url="http://127.0.0.1:8000")
+        assert client.post("/mcp").status_code == 401
+        assert client.post("/mcp", headers={"Authorization": "Bearer unit-test-token"}).text == "accepted"
+
+        monkeypatch.setattr("sys.argv", [*argv, "--local-dev", "--host", "0.0.0.0"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
 
 
 def test_stdio_uses_existing_database_policy_without_network_token(monkeypatch, real_agent_config):

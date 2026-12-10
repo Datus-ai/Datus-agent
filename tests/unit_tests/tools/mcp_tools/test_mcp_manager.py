@@ -4,6 +4,8 @@
 """Unit tests for datus/tools/mcp_tools/mcp_manager.py"""
 
 import json
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -249,6 +251,37 @@ class TestMCPManagerPersistence:
         assert manager.get_server_config("old").tool_filter is None
         assert manager.remove_server("old")[0]
         assert "legacy-value" not in manager.config_path.read_text()
+
+    @pytest.mark.parametrize("operation", ["add", "remove", "filter"])
+    def test_failed_file_replacement_preserves_disk_and_live_config(self, tmp_path, operation):
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(STDIOServerConfig(name="existing", command="python"))[0]
+        old_bytes = manager.config_path.read_bytes()
+        old_config = manager.config.to_config_format()
+        old_files = set(manager.config_path.parent.iterdir())
+
+        with patch("datus.storage.semantic_model.artifact_file.os.replace", side_effect=PermissionError("denied")):
+            if operation == "add":
+                success, _ = manager.add_server(STDIOServerConfig(name="new", command="python"))
+            elif operation == "remove":
+                success, _ = manager.remove_server("existing")
+            else:
+                success, _ = manager.set_tool_filter("existing", ToolFilterConfig(allowed_tool_names=["read"]))
+
+        assert not success
+        assert manager.config.to_config_format() == old_config
+        assert manager.config_path.read_bytes() == old_bytes
+        assert set(manager.config_path.parent.iterdir()) == old_files
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX file permission bits")
+    def test_config_is_owner_only_after_creation_and_replacement(self, tmp_path):
+        manager = _make_manager(tmp_path)
+        assert manager.add_server(STDIOServerConfig(name="existing", command="python"))[0]
+        assert stat.S_IMODE(manager.config_path.stat().st_mode) == 0o600
+
+        manager.config_path.chmod(0o644)
+        assert manager.set_tool_filter("existing", ToolFilterConfig(allowed_tool_names=["read"]))[0]
+        assert stat.S_IMODE(manager.config_path.stat().st_mode) == 0o600
 
     def test_load_config_file_missing(self, tmp_path):
         manager = _make_manager(tmp_path)

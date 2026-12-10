@@ -178,6 +178,7 @@ MCP 配置支持环境变量展开：
 
 - 含密钥的环境变量会安全处理
 - 本地 HTTP/SSE 凭据及自定义 Header 值必须引用环境变量，例如 `${MCP_AUTH}`、`Bearer ${MCP_TOKEN}` 或 `Basic ${MCP_CREDENTIAL}`。Datus 建立连接时才展开引用。如旧配置含明文值，请先将完整值放入环境变量，并在 `.mcp.json` 中替换为 `${MCP_AUTH}`，然后再保存其他配置变更。如凭据曾通过备份或共享文件暴露，请轮换凭据。
+- `GET /api/v1/mcp/servers` 只显示 Header 名称，值会脱敏，旧配置也一样。配置服务时请使用原有环境变量引用，不要把脱敏响应当作配置备份。
 - 本地 stdio 服务器以用户权限运行
 - 远程连接采用安全协议（HTTPS/WSS）
 

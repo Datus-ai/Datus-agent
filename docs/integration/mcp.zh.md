@@ -22,7 +22,11 @@ Claude Desktop、Claude Code 及其他 MCP 兼容客户端集成。
 pip install datus-agent
 ```
 
-独立 HTTP 和 SSE 服务默认监听回环地址，所有请求（包括 SSE 消息和健康检查）都需要令牌。启动前在服务端和客户端环境配置同一密钥。本地会话可用 `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"` 生成。客户端发送 `Authorization: Bearer <token>`。对外提供服务时请使用 HTTPS。网络模式下 SQL 执行受只读策略约束，本地 stdio 遵循已有数据库策略。直接挂载 ASGI 应用的宿主自行提供认证。
+独立 HTTP 和 SSE 服务默认监听回环地址，所有请求（包括 SSE 消息和健康检查）都需要令牌。服务端配置 `DATUS_MCP_TOKEN`（如 `export DATUS_MCP_TOKEN="$(openssl rand -hex 32)"`），客户端发送 `Authorization: Bearer <token>`。
+
+本地开发可运行 `datus-mcp --dynamic --local-dev`。若未设置 `DATUS_MCP_TOKEN`，请求可以不带 `Authorization`。此模式只能绑定 `127.0.0.1` 或 `::1`，会检查 Host 和 Origin，不得通过代理或隧道对外开放。若已配置令牌，请求仍须携带它。
+
+部署时请使用 HTTPS 和数据库只读账号。网络 MCP 的 SQL 只读策略是应用层检查，不能替代数据库权限；本地开发无需单独配置只读账号。本地 stdio 遵循已有数据库策略。ASGI 工厂不添加认证，宿主在对外提供服务前必须保护所有路由，包括 SSE 消息端点。
 
 - 启动 MCP 服务：
 
@@ -318,4 +322,5 @@ datus-mcp --help
   --host               HTTP 传输绑定地址（默认：127.0.0.1）
   --port, -p           HTTP 传输绑定端口（默认：8000）
   --debug              启用调试日志
+  --local-dev          仅在回环地址允许 HTTP/SSE 不带令牌
 ```
