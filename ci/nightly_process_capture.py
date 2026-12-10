@@ -82,7 +82,25 @@ _WRITE_KEYWORD = re.compile(
     r"\b(insert|update|delete|merge|create|drop|alter|truncate|replace|grant|revoke|copy|attach|detach|vacuum|into)\b",
     re.IGNORECASE,
 )
-_PRAGMA_ASSIGNMENT = re.compile(r"^\s*pragma\b[^=]*=", re.IGNORECASE)
+# Only introspection PRAGMAs are reads. Any other PRAGMA, and any assignment
+# (``= value`` or ``(value)`` on a setting), may change state.
+_PRAGMA = re.compile(r"^\s*pragma\s+(?:\w+\.)?(\w+)\s*(\(|=)?", re.IGNORECASE)
+_READ_ONLY_PRAGMAS = frozenset(
+    {
+        "collation_list",
+        "database_list",
+        "foreign_key_list",
+        "function_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "module_list",
+        "pragma_list",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+    }
+)
 
 
 def classify_error(text: str) -> str:
@@ -155,14 +173,16 @@ def sql_scope(sql: Any) -> str:
         return "file_ref"
     body = _strip_comments(text).rstrip("; ")
     unquoted = _strip_literals(body)
-    if (
-        ";" in body
-        or not _READ_PREFIX.match(body)
-        or _WRITE_KEYWORD.search(unquoted)
-        or _PRAGMA_ASSIGNMENT.match(unquoted)
-    ):
+    if ";" in body or not _READ_PREFIX.match(body) or _WRITE_KEYWORD.search(unquoted) or _writes_pragma(unquoted):
         return "inline_write"
     return INLINE_READ
+
+
+def _writes_pragma(sql: str) -> bool:
+    if not re.match(r"^\s*pragma\b", sql, re.IGNORECASE):
+        return False
+    match = _PRAGMA.match(sql)
+    return match is None or match.group(1).lower() not in _READ_ONLY_PRAGMAS or match.group(2) == "="
 
 
 def tool_result_ids(value: Any, depth: int = 0) -> set[str]:
@@ -523,7 +543,10 @@ def observe(action: Callable[[], Any]) -> Any:
         kind = type(exc).__name__
         if kind not in _REPORTED_FAILURES:
             _REPORTED_FAILURES.add(kind)
-            warnings.warn(f"Nightly process capture failed and was skipped: {exc!r}", RuntimeWarning, stacklevel=2)
+            try:
+                warnings.warn(f"Nightly process capture failed and was skipped: {exc!r}", RuntimeWarning, stacklevel=2)
+            except Exception:  # noqa: BLE001 - "-W error" must not turn the report into a failure.
+                pass
         return None
 
 

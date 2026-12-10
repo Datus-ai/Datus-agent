@@ -103,6 +103,11 @@ def test_error_text_maps_to_fixed_categories(message, category):
         ("WITH x AS (SELECT 1) SELECT * INTO new_t FROM x", "inline_write"),
         ("PRAGMA foreign_keys = OFF", "inline_write"),
         ("PRAGMA schema.journal_mode=WAL", "inline_write"),
+        ("PRAGMA foreign_keys(OFF)", "inline_write"),
+        ("PRAGMA main.foreign_keys (0)", "inline_write"),
+        ("PRAGMA foreign_keys", "inline_write"),
+        ("PRAGMA main.index_list(orders)", "inline_read"),
+        ("pragma table_xinfo('orders')", "inline_read"),
         ("SELECT 'into' AS word FROM t", "inline_read"),
         ("SELECT a = 1 FROM t", "inline_read"),
         ("sql/session_1/query.sql", "file_ref"),
@@ -454,3 +459,16 @@ def test_snapshot_failure_skips_the_checkpoint_instead_of_raising(tmp_path, monk
 
     assert list(tmp_path.iterdir()) == []
     assert attempt.closed is True
+
+
+def test_capture_failure_is_contained_even_when_warnings_are_errors(monkeypatch):
+    import warnings
+
+    monkeypatch.setattr(capture, "_REPORTED_FAILURES", set())
+
+    def broken():
+        raise RuntimeError("capture bug")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert capture.observe(broken) is None
