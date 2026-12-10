@@ -112,6 +112,7 @@ def contract(monkeypatch):
             {"capability": "D-PARAM", "use_when": "Vary a bounded input."},
         ],
         "examples": {"rolling": {"v": "7.3", "window": {"count": 3}, "params": [{"name": "n"}]}},
+        "expression_language": {"rules": ["a / b is a true quotient."], "functions": ["ABS(x) -> x"]},
     }
     monkeypatch.setattr(engine, "datus_authoring_contract", lambda: copy.deepcopy(value))
     monkeypatch.setattr(engine, "datus_extension_version", lambda: "7.3")
@@ -137,8 +138,10 @@ def test_directory_covers_every_capability_and_points_to_native_rules(contract):
     assert overview["carriers"] == contract["carriers"]
     assert overview["envelope"] == contract["envelope"]
     assert overview["authoring_guidance"] == contract["authoring_guidance"]
+    assert overview["expression_language"] == contract["expression_language"]
     for row in overview["capabilities"]:
         details = yaml.safe_load(documents[row["reference"]])
+        assert "expression_language" not in details
         assert details["capabilities"] == [c for c in contract["capabilities"] if c["key"] == row["key"]]
         assert details["carriers"]["metric"][row["key"]] == contract["carriers"]["metric"][row["key"]]
         assert details["examples"] == contract["examples"]

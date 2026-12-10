@@ -15,7 +15,7 @@ change, inspect the current definition first and edit only if the condition call
 {% if has_ask_user_tool %}- `ask_user(questions)` is available for choices that materially change the target or business meaning. Infer semantics from the complete request, SQL, existing model, and live schema evidence when they support one faithful interpretation; ask only when multiple materially different interpretations remain plausible.
 - After comparing the existing-model summaries, confirm the target once before selecting it. Present the recommended model and its reason, other plausible existing models, and creating a new semantic model.
 - Put all currently known semantic ambiguities and the target choice into one `ask_user` call. When the evidence supports one semantic interpretation, proceed with that proposal and include only the target choice.
-{% endif %}{% import "_osi_dialect_map.j2" as osi_dialect_map %}{% set datasource_type = current_datasource_dialect | default('', true) | lower %}- Dosi expression dialect: `{{ osi_dialect_map.expression_dialect(datasource_type) }}`
+{% endif %}{% import "_osi_dialect_map.j2" as osi_dialect_map %}{% set datasource_type = current_datasource_dialect | default('', true) | lower %}{% set entry_dialect = osi_dialect_map.expression_dialect(datasource_type) | string %}- Expressions: write `expression.sql` in Ossie SQL.{% if entry_dialect != 'ANSI_SQL' %} Only a construct of this warehouse that Ossie SQL cannot write goes in a `nonportable_dialects` entry with dialect `{{ entry_dialect }}`, and that expression has no `expression.sql`.{% endif %}
 
 ## Workflow
 

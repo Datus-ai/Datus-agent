@@ -25,7 +25,13 @@ def test_semantic_modeling_template_maps_dialect_to_engine_enum(datasource_diale
         kind_subdir="subject/semantic_models/warehouse",
         has_ask_user_tool=False,
     )
-    assert f"Dosi expression dialect: `{expected_dialect}`" in text
+    assert "write `expression.sql` in Ossie SQL" in text
+    if expected_dialect == "ANSI_SQL":
+        # Planner v2 sends an ANSI_SQL entry to any warehouse as written: a
+        # type with no dialect of its own writes expression.sql only.
+        assert "nonportable_dialects" not in text
+    else:
+        assert f"`nonportable_dialects` entry with dialect `{expected_dialect}`" in text
     assert 'scope="all"' in text
     assert 'scope="semantic_model"' in text
     assert "<required_skill>" in text

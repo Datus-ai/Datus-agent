@@ -94,10 +94,13 @@ def _capability_spec(contract: dict[str, Any], capability: str) -> dict[str, Any
     """Select complete native rules and resolve their schema references."""
     supported = {row["key"] for row in contract["capabilities"]}
     selected = {capability}
+    # The expression language is in the overview the prompt carries and in
+    # datus.yaml; a capability file would repeat it for every capability.
     details = {
         key: value
         for key, value in contract.items()
-        if key not in {"capabilities", "carriers", "definitions", "examples", "authoring_guidance"}
+        if key
+        not in {"capabilities", "carriers", "definitions", "examples", "authoring_guidance", "expression_language"}
     }
     details["contract_digest"] = datus_extension_authoring_spec_digest()
     details["capabilities"] = [row for row in contract["capabilities"] if row["key"] in selected]

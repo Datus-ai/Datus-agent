@@ -64,7 +64,9 @@ def test_portable_compose_uses_sql_and_preserves_vendor_variant():
 
 def test_updates_transitive_dependents_and_retains_metadata():
     doc = model()
-    doc["metrics"][0]["expression"]["dialects"][0]["expression"] = "SUM(orders.amount) * 3"
+    # An ANSI_SQL entry goes to the warehouse as written, so a metric's entry
+    # is one aggregate call (planner v2); the change sits in its argument.
+    doc["metrics"][0]["expression"]["dialects"][0]["expression"] = "SUM(orders.amount * 3)"
     result = prepare_metric_definitions(yaml.safe_dump(doc), ["revenue"])
     assert result["valid"], result["validation"]
     assert {patch["name"] for patch in result["patches"]} == {"aov", "double_aov"}
