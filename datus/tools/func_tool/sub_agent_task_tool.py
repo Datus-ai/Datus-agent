@@ -119,6 +119,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "Prompt: provide the question directly. "
         "Returns JSON with {response, markdown_report, tokens_used}."
     ),
+    "decision_analysis": "Create or revise a decision rule file for sample evaluation in the project IDE.",
     "gen_visual_report": (
         "Produce a visualizable report artifact under "
         "<project_root>/reports/<id>/ (render/*.jsx + queries/<slug>.sql/.json). "
@@ -423,7 +424,7 @@ class SubAgentTaskTool:
         from datus.agent.agent_registry import resolve_configurable_agent
 
         configurable = resolve_configurable_agent(subagent_type, self.agent_config) is not None
-        if subagent_type in SYS_SUB_AGENTS and not configurable:
+        if subagent_type in SYS_SUB_AGENTS and subagent_type != "decision_analysis" and not configurable:
             node = self._create_builtin_node(subagent_type, session_id=session_id)
         else:
             node_type, node_name = self._resolve_node_type(subagent_type)
@@ -660,6 +661,7 @@ class SubAgentTaskTool:
 
         # Built-in system subagents (SYS_SUB_AGENTS)
         builtin_type_map = {
+            "decision_analysis": (NodeType.TYPE_DECISION_ANALYSIS, "decision_analysis"),
             "semantic_modeling": (NodeType.TYPE_SEMANTIC, "semantic_modeling"),
             "gen_sql_summary": (NodeType.TYPE_SQL_SUMMARY, "gen_sql_summary"),
             "ask_metrics": (NodeType.TYPE_ASK_METRICS, "ask_metrics"),
@@ -1069,10 +1071,9 @@ class SubAgentTaskTool:
         from datus.agent.agent_registry import resolve_configurable_agent
 
         child_class = child_dict.get("node_class") or child_dict.get("type")
-        if (
-            child_class == NodeType.TYPE_DECISION_ANALYSIS
-            or resolve_configurable_agent(subagent_type, self.agent_config) is not None
-        ):
+        if (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS or resolve_configurable_agent(
+            subagent_type, self.agent_config
+        ) is not None:
             from datus.agent.node.configurable_scope import legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)

@@ -2,7 +2,7 @@
 
 ## A complete definition
 
-In this example the frozen model has an `items` dataset keyed by `id` and a numeric metric named `stock`. The rule flags items below the confirmed inventory floor. It also declares the maximum acceptable share of flagged items.
+In this example the project model has an `items` dataset keyed by `id` and a numeric metric named `stock`. The rule flags items below the confirmed inventory floor. It also declares the maximum acceptable share of flagged items.
 
 ```decision
 decision stock_check for items
@@ -12,7 +12,7 @@ decision stock_check for items
   expect LOW.share <= 0.25
 ```
 
-The contract uses subject `items`, outcome keys `LOW` and `OK`, thresholds `{"floor": 10}` and expects `["LOW.share <= 0.25"]`. The caller supplies the real model and metric UIDs. This example assumes stock is known. If missing stock requires investigation, add an explicit missing-data outcome before the threshold branch and include it in the contract.
+This example assumes stock is known. If missing stock requires investigation, add an explicit missing-data outcome before the threshold branch and include it in the contract.
 
 ## Definition order and outcomes
 
@@ -39,6 +39,6 @@ A read at subject grain returns a scalar per subject. `group_by: []` returns a c
 
 Use `=`, `!=`, `and`, `or` and `is null` in conditions. A null comparison falls through to the next branch. Division by zero produces null. Use `coalesce` only when the business meaning of missing data supports the replacement. Use a value-level `if … then … else …` to guard an expression whose inputs may be invalid.
 
-## Run expectations and later effects
+## Sample expectations
 
-`LOW.count` counts subjects assigned to LOW. `LOW.share` gives their fraction of the population. `LOW.avg(units)` averages a value over that outcome and `all.rate(units > 0)` measures a fraction over all subjects. A decision's `expect` can check these statistics as of the decision day. A question about improvement *after* taking an action belongs in the effect review, with its success metric, comparison group and observation window.
+`LOW.count` counts subjects assigned to LOW. `LOW.share` gives their fraction of the population. `LOW.avg(units)` averages a value over that outcome and `all.rate(units > 0)` measures a fraction over all subjects. A decision's `expect` can check these statistics as of the decision day.

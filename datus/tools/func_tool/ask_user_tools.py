@@ -207,16 +207,6 @@ class AskUserTool:
             logger.error(f"AskUserTool: unexpected error: {e}")
             return FuncToolResult(success=0, error=f"Failed to ask user: {e}")
 
-    async def confirm(self, *, action_id: str, question: str, title: str, accept: str, cancel: str) -> bool:
-        """Ask one host-authored confirmation question with a durable interaction ID."""
-        event = InteractionEvent(
-            title=title, content=question, content_type="text", choices={"confirm": accept, "cancel": cancel}
-        )
-        try:
-            return await self._broker.request([event], action_id=action_id) == [["confirm"]]
-        except InteractionCancelled:
-            return False
-
     def available_tools(self):
         """Return list of FunctionTool instances for this tool group."""
         return [trans_to_function_tool(self.ask_user)]

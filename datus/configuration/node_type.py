@@ -109,7 +109,7 @@ class NodeType:
         TYPE_ANALYTICS_EXPLORER: "Read-only analytics with shared context",
         TYPE_ANALYTICS_BUILDER: "Analytics and file-based deliverables",
         TYPE_CHAT: "Conversational AI interactions with tool calling",
-        TYPE_DECISION_ANALYSIS: "Analyze a business decision using the task's selected semantic assets",
+        TYPE_DECISION_ANALYSIS: "Author and revise a project decision file",
         TYPE_CONFIGURABLE: "Configured behavior with explicit tools, skills, MCP and resources",
         TYPE_GEN_SQL: "SQL generation with conversational AI and tool calling",
         TYPE_SEMANTIC: "Semantic model generation with conversational AI",
