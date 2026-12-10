@@ -191,3 +191,40 @@ def test_token_summary_preserves_incomplete_and_zero_measurements():
     summary = summarize_rows([zero, measured, measured])
     assert summary["recorded_tokens"] == 20
     assert summary["token_usage_partial"]
+
+
+def test_dedupe_keeps_each_rerun_attempt_while_tokens_count_each_trace_once():
+    rows = [
+        {"suite": "S", "nodeid": "n", "attempt": 1, "trace_id": "t", "outcome": "failed", "recorded_tokens": 10},
+        {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "outcome": "passed", "recorded_tokens": 10},
+        {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "outcome": "passed", "recorded_tokens": 10},
+    ]
+
+    deduped = dedupe_trace_refs(rows)
+
+    assert [(row["attempt"], row["outcome"]) for row in deduped] == [(1, "failed"), (2, "passed")]
+    assert summarize_rows(deduped)["recorded_tokens"] == 10
+
+
+def test_trace_status_separates_expected_captured_and_observed():
+    from ci.collect_nightly_trace_summary import build_missing_row, summarize_trace
+
+    expected_missing = build_missing_row(
+        {"suite": "S", "nodeid": "a", "trace_expected": True}, "missing_trace_reference"
+    )
+    unfetched = build_missing_row({"suite": "S", "nodeid": "b", "trace_id": "t1"}, "no_credentials")
+    observed = summarize_trace(
+        {"suite": "S", "nodeid": "c", "trace_id": "t2", "trace_expected": True, "attempt": 2},
+        [{"id": "g", "type": "GENERATION"}],
+        base_url="https://langfuse.test",
+        project_id="",
+        slow_span_threshold_seconds=30.0,
+    )
+
+    assert (expected_missing["trace_reference_captured"], expected_missing["trace_observed"]) == (False, False)
+    assert (unfetched["trace_reference_captured"], unfetched["trace_observed"]) == (True, False)
+    assert (observed["trace_reference_captured"], observed["trace_observed"], observed["attempt"]) == (True, True, 2)
+    summary = summarize_rows([expected_missing, unfetched, observed])
+    assert summary["trace_expected_count"] == 2
+    assert summary["expected_trace_missing_count"] == 1
+    assert summary["trace_observed_count"] == 1

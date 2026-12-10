@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -174,3 +175,36 @@ def test_trace_reference_jsonl_write_is_warn_only(monkeypatch, tmp_path):
         _append_jsonl(output, {"trace_id": "trace-1"})
 
     assert not output.exists()
+
+
+def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tmp_path):
+    script = _nightly_script_text()
+    function = script[script.index("nightly_absolute_path() {") :]
+    function = function[: function.index("\n}\n") + 3]
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"REPO_ROOT=/repo\n{function}\nnightly_absolute_path rel.jsonl; nightly_absolute_path /abs.jsonl",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["/repo/rel.jsonl", "/abs.jsonl"]
+    for variable in (
+        "NIGHTLY_TRACE_REFERENCES_FILE",
+        "NIGHTLY_PROCESS_EVIDENCE_DIR",
+        "NIGHTLY_PROCESS_EVALUATION_FILE",
+        "NIGHTLY_PROCESS_SUMMARY_FILE",
+        "DATUS_NIGHTLY_BI_EVIDENCE_DIR",
+    ):
+        assert f'{variable}="$(nightly_absolute_path "${variable}")"' in script
+
+    cleanup = script[script.index("cleanup_all() {") :]
+    cleanup = cleanup[: cleanup.index("\n}\n")]
+    assert cleanup.index("collect_nightly_process_evaluation") < cleanup.index('rm -rf "$NIGHTLY_PYTEST_BASETEMP"')
+    for runner in ("run_logged_unfiltered() {", "run_logged_warn_only_unfiltered() {"):
+        body = script[script.index(runner) :]
+        body = body[: body.index("\n}\n")]
+        assert 'DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR="${NIGHTLY_PROCESS_EVIDENCE_DIR:-}"' in body
