@@ -410,6 +410,12 @@ With the new provider-level configuration, you only need to set credentials. All
           # Token is auto-detected or entered via /model
     ```
 
+    Datus resolves detected credentials at runtime without copying them into
+    `agent.yml`. For a long-lived credential, run `claude setup-token` and set
+    `CLAUDE_CODE_OAUTH_TOKEN` or paste the token in `/model`. Datus does not refresh
+    tokens. If an older setup saved an expired copy under `api_key`, remove that
+    value to allow runtime detection or replace it with a fresh setup token.
+
 === "Codex (ChatGPT Plus/Pro)"
 
     ```yaml

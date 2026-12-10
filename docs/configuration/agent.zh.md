@@ -345,6 +345,8 @@ claude_subscription:
   auth_type: subscription
 ```
 
+Datus 在运行时读取自动检测到的令牌，不会把它复制到 `agent.yml`。如需长期使用，请运行 `claude setup-token`，并设置 `CLAUDE_CODE_OAUTH_TOKEN` 或在 `/model` 中粘贴令牌。Datus 不会刷新令牌。如果旧配置的 `api_key` 保存了过期副本，可以删除该值以恢复自动检测，或换成新令牌。
+
 === "Codex"
 ```yaml
 codex:
