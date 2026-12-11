@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/release_notes/">
       
       
         <link rel="prev" href="../vscode_extension/introduction/">
@@ -16,9 +16,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -55,13 +55,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/release_notes/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/release_notes/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/release_notes/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/release_notes/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4970,6 +4964,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#047" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.4.7
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#046" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5391,6 +5396,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#047" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.4.7
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#046" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5792,6 +5808,25 @@
 
 <h1 id="release-notes">Release notes<a class="headerlink" href="#release-notes" title="Permanent link">&para;</a></h1>
 <h2 id="04">0.4<a class="headerlink" href="#04" title="Permanent link">&para;</a></h2>
+<h3 id="047">0.4.7<a class="headerlink" href="#047" title="Permanent link">&para;</a></h3>
+<p><strong>New Features</strong></p>
+<ul>
+<li><strong>Databricks SQL, SQL Server, and MongoDB Datasources</strong> - Databricks supports SQL Warehouses and Unity Catalog. SQL Server connects through ODBC Driver 18. MongoDB supports collection discovery and read-only SQL queries against a single collection. All three adapters are available on PyPI as version 0.1.0 (<a href="https://pypi.org/project/datus-databricks/0.1.0/">datus-databricks</a>, <a href="https://pypi.org/project/datus-mssql/0.1.0/">datus-mssql</a>, <a href="https://pypi.org/project/datus-mongodb/0.1.0/">datus-mongodb</a>). (<a href="https://github.com/Datus-ai/datus-db-adapters/pull/210">Databricks PR</a>, <a href="https://github.com/Datus-ai/datus-db-adapters/pull/211">SQL Server PR</a>, <a href="https://github.com/Datus-ai/datus-db-adapters/pull/204">MongoDB PR</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1733">Docs PR</a>) See the <a href="https://docs.datus.ai/dev/configuration/datasources/databricks/">Databricks</a>, <a href="https://docs.datus.ai/dev/configuration/datasources/mssql/">SQL Server</a>, and <a href="https://docs.datus.ai/dev/configuration/datasources/mongodb/">MongoDB</a> guides.</li>
+</ul>
+<p><strong>Enhancements</strong></p>
+<ul>
+<li><strong>Semantic Modeling Upgrades to Ossie 0.3 and Dosi 0.2.3</strong> - New models use portable <code>expression.sql</code> by default. Existing 0.2 models remain readable and can migrate on save. Dosi generates expressions for supported <code>filter</code> and <code>compose</code> derived metrics that can be flattened, reducing mismatches between manually written formulas and expressions. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1666">#1666</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1765">#1765</a>) See <a href="https://docs.datus.ai/dev/subagent/semantic_modeling/">Semantic Modeling</a>.</li>
+<li><strong>Conversational Follow-ups and Per-Model Delivery in Semantic Modeling</strong> - Ask about metric definitions or discuss a proposal in the same session. When changes are made, the Agent submits the validated draft through a dedicated tool. The diff for each turn shows only the model files changed in that turn. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1724">#1724</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1732">#1732</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1763">#1763</a>)</li>
+<li><strong>SQL Dialects and Access Policies Follow the Selected Datasource</strong> - The Agent selects the corresponding SQL dialect skill when the datasource changes. SQL and semantic queries use the policy for the active connection, and dedicated tools make it easier to inspect table schemas and browse the catalog. Explorer reads, renames, and deletes subject tree entries in their owning datasource, protecting entries with the same path in other datasources. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1713">#1713</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1720">#1720</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1717">#1717</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1725">#1725</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1776">#1776</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1781">#1781</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1783">#1783</a>)</li>
+<li><strong>Source Query Timeouts and Atomic DuckDB Writes for Cross-Database Transfers</strong> - <code>transfer_query_result</code> supports source query timeouts, enforces source read policies, and reports which stage failed. DuckDB writes run in a native transaction, so a failed transfer rolls back the entire write and prevents the target table from being emptied or partially populated. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1767">#1767</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1768">#1768</a>)</li>
+<li><strong>Lower Startup, Streaming, and Catalog Overhead</strong> - The CLI does less work on cold start. Feishu and WeCom send the first text chunk immediately and batch subsequent updates. The Knowledge Base can use an exact metric search index. With a database selected, StarRocks tries <code>SHOW FULL TABLES</code> first as of adapter version 0.1.16. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1761">CLI #1761</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1758">Gateway #1758</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1752">Metric Index #1752</a>, <a href="https://github.com/Datus-ai/datus-db-adapters/pull/231">StarRocks #231</a>, <a href="https://pypi.org/project/datus-starrocks/0.1.16/">PyPI</a>)</li>
+</ul>
+<p><strong>Bug Fixes</strong></p>
+<ul>
+<li><strong>Token Authentication for Standalone API, Web, and Network MCP Services</strong> - Update your configuration when upgrading. <code>datus-api</code> and <code>datus --web</code> require <code>DATUS_API_TOKEN</code>. By default, standalone MCP over HTTP/SSE binds to loopback and requires bearer authentication with <code>DATUS_MCP_TOKEN</code>. Requests can omit the token only when <code>--local-dev</code> is enabled, the server binds to loopback, and <code>DATUS_MCP_TOKEN</code> is unset. SQL over network MCP is read-only. Replace plaintext credentials in existing <code>.mcp.json</code> files with environment variable references. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1721">#1721</a>, <a href="https://github.com/Datus-ai/Datus-agent/pull/1760">#1760</a>) See <a href="https://docs.datus.ai/dev/API/deployment/">API Deployment</a>, <a href="https://docs.datus.ai/dev/integration/mcp/">MCP</a>, and <a href="https://docs.datus.ai/dev/cli/mcp_extensions/">MCP Extensions</a>.</li>
+<li><strong>Active CLI Subagents Follow Permission Changes Immediately</strong> - Pending permission prompts are reevaluated under the selected profile, so they do not remain stuck after a switch. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1772">#1772</a>)</li>
+<li><strong>Fix Leaked SQLite Session Connections</strong> - The Agent closes released SQLite connections when subagents finish and when sessions move or are deleted, reducing the number of open file handles and memory usage over time. Report previews also limit memory use under concurrent reads. (<a href="https://github.com/Datus-ai/Datus-agent/pull/1769">#1769</a>)</li>
+</ul>
 <h3 id="046">0.4.6<a class="headerlink" href="#046" title="Permanent link">&para;</a></h3>
 <p><strong>New Features</strong></p>
 <ul>
