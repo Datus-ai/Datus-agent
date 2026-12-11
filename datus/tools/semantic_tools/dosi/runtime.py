@@ -40,6 +40,7 @@ from datus.tools.semantic_tools.dosi.engine import (
 from datus.tools.semantic_tools.dosi.errors import (
     SemanticValidationException,
     raise_mapped,
+    validation_error_from_query_error,
 )
 from datus.tools.semantic_tools.dosi.model import (
     document_model_names,
@@ -488,6 +489,7 @@ class DosiRuntime:
         handles, metric_to_path, _ = self._catalog()
         path = metric_to_path.get(metric_name)
         if path is None:
+            self._raise_for_unavailable_metrics([metric_name])
             candidates = ", ".join(sorted(metric_to_path))
             raise SemanticValidationException(
                 SemanticValidationError(
@@ -1390,16 +1392,20 @@ class DosiRuntime:
         Only inspect failed models on a catalog miss. Raw declarations identify
         the affected metrics; they never make an invalid model queryable. Using
         the live handles also picks up repaired files and dependency changes.
+        A loaded model leaves a metric that does not compile out of its
+        catalog; asked for that metric by name, Dosi says why.
         """
         _, handles = self._registry.snapshot()
         affected: set[str] = set()
         errors: Dict[str, str] = {}
+        loaded: List[tuple[str, Any]] = []
         for model_path, handle in handles:
             try:
-                handle.get()
+                engine = handle.get()
             except SemanticCoreException as exc:
                 error = str(exc)
             else:
+                loaded.append((model_path, engine))
                 continue
             try:
                 document = load_document(model_path)
@@ -1433,6 +1439,25 @@ class DosiRuntime:
                     detail={"model_errors": errors},
                 )
             )
+        query_error = getattr(load_binding(), "QueryError", None) if loaded else None
+        for name in dict.fromkeys(metrics):
+            for model_path, engine in loaded:
+                try:
+                    engine.metric(name)
+                except Exception as exc:  # noqa: BLE001 - only a better reason: the unknown-metric error still stands
+                    if query_error is None or not isinstance(exc, query_error) or exc.code == "unknown_metric":
+                        continue
+                    payload = validation_error_from_query_error(exc, requested_metrics=[name])
+                    raise SemanticValidationException(
+                        payload.model_copy(
+                            update={
+                                "message": f"{model_path}: {payload.message}",
+                                "hint": payload.hint or "Repair the metric definition and retry.",
+                                "detail": {**(payload.detail or {}), "model_path": model_path},
+                            }
+                        )
+                    ) from exc
+                break
 
     @staticmethod
     def _field_names_among(names: List[str], handles: tuple[tuple[str, EngineHandle], ...]) -> List[str]:
