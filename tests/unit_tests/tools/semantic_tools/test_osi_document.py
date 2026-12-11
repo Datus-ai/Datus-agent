@@ -73,7 +73,7 @@ def test_load_osi_document_does_not_scan_sibling_artifacts(tmp_path):
     assert document.metrics == []
 
 
-@pytest.mark.parametrize("uid", [123, False, "a" * 23, "a" * 25, "1" + "a" * 23, "A" + "a" * 23, "a" * 23 + "-"])
+@pytest.mark.parametrize("uid", [123, False, "a" * 19, "a" * 25, "1" + "a" * 23, "A" + "a" * 23, "a" * 23 + "-"])
 def test_load_osi_document_rejects_invalid_metric_uid(tmp_path, uid):
     model = tmp_path / "sales.yml"
     model.write_text(
@@ -92,8 +92,33 @@ def test_load_osi_document_rejects_invalid_metric_uid(tmp_path, uid):
         )
     )
 
-    with pytest.raises(ValueError, match="revenue: uid must be a 24-character CUID2"):
+    with pytest.raises(ValueError, match="revenue: uid must be a 20-24 character CUID2"):
         load_osi_document(str(model), "sales")
+
+
+@pytest.mark.parametrize("length", [20, 22, 23])
+def test_load_osi_document_preserves_short_metric_uid(tmp_path, length):
+    uid = "tz4a98xxat96iws9zmbrgj3a"[:length]
+    model = tmp_path / "sales.yml"
+    model.write_text(
+        json.dumps(
+            {
+                "version": "0.2.0.dev0",
+                "name": "sales",
+                "datasets": [{"name": "orders", "source": "orders", "fields": []}],
+                "metrics": [
+                    {
+                        "name": "revenue",
+                        "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(*)"}]},
+                        "custom_extensions": [{"vendor_name": "DATUS", "data": json.dumps({"uid": uid})}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert load_osi_document(str(model), "sales").metrics[0].uid == uid
 
 
 @pytest.mark.parametrize("payload", [{}, {"uid": None}, {"uid": ""}])
@@ -118,9 +143,10 @@ def test_load_osi_document_preserves_missing_legacy_identity(tmp_path, payload):
     assert model.read_bytes() == original
 
 
-def test_load_osi_document_rejects_duplicate_metric_uids(tmp_path):
+@pytest.mark.parametrize("length", [22, 24])
+def test_load_osi_document_rejects_duplicate_metric_uids(tmp_path, length):
     model = tmp_path / "sales.yml"
-    uids = ("tz4a98xxat96iws9zmbrgj3a", "tz4a98xxat96iws9zmbrgj3a")
+    uid = "tz4a98xxat96iws9zmbrgj3a"[:length]
     model.write_text(
         json.dumps(
             {
@@ -129,7 +155,7 @@ def test_load_osi_document_rejects_duplicate_metric_uids(tmp_path):
                 "datasets": [],
                 "metrics": [
                     {"name": name, "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"uid": uid}}]}
-                    for name, uid in zip(("revenue", "order_count"), uids)
+                    for name in ("revenue", "order_count")
                 ],
             }
         )

@@ -116,9 +116,10 @@ class TestAvailableTools:
         assert len(tools) == 4
 
 
-def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp_path):
+@pytest.mark.parametrize("length", [22, 24])
+def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp_path, length):
     target = tmp_path / "sales.yml"
-    uid = "tz4a98xxat96iws9zmbrgj3a"
+    uid = "tz4a98xxat96iws9zmbrgj3a"[:length]
     target.write_text(
         json.dumps(
             {
@@ -161,9 +162,9 @@ def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp
 @pytest.mark.parametrize(
     ("uids", "error"),
     [
-        ([123], "revenue: uid must be a 24-character CUID2"),
-        ([False], "revenue: uid must be a 24-character CUID2"),
-        (["bad-uid"], "revenue: uid must be a 24-character CUID2"),
+        ([123], "revenue: uid must be a 20-24 character CUID2"),
+        ([False], "revenue: uid must be a 20-24 character CUID2"),
+        (["bad-uid"], "revenue: uid must be a 20-24 character CUID2"),
         (
             ["tz4a98xxat96iws9zmbrgj3a", "tz4a98xxat96iws9zmbrgj3a"],
             "Duplicate metric uid tz4a98xxat96iws9zmbrgj3a: revenue and order_count",
