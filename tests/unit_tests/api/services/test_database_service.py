@@ -410,9 +410,9 @@ class TestSemanticLayerServiceBranches:
         agent_lock_attempted = threading.Event()
 
         @contextmanager
-        def observed_agent_lock(path):
+        def observed_agent_lock(path, **kwargs):
             agent_lock_attempted.set()
-            with semantic_artifact_lock(path):
+            with semantic_artifact_lock(path, **kwargs):
                 yield
 
         def mutate_from_agent():

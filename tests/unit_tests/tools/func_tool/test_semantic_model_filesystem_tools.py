@@ -164,7 +164,8 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
     assert "anyOf" not in array_schema
     item_ref = array_schema["items"]["$ref"]
     item_schema = schema["$defs"][item_ref.removeprefix("#/$defs/")]
-    assert set(item_schema["required"]) == {"name", "source" if parameter == "datasets_json" else "expression"}
+    expected_required = {"name", "source"} if parameter == "datasets_json" else {"name"}
+    assert set(item_schema["required"]) == expected_required
     assert all(shape["additionalProperties"] is False for shape in schema["$defs"].values())
     ext_ref = item_schema["properties"]["nonportable_extensions"]["items"]["$ref"]
     assert schema["$defs"][ext_ref.removeprefix("#/$defs/")]["properties"]["data"]["type"] == "object"
