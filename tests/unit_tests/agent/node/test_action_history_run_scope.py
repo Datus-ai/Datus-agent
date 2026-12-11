@@ -343,6 +343,7 @@ async def test_prior_authorization_and_benchmark_consumers_keep_their_data():
 def _cross_run_metric_selection(node_class, rows):
     # Use the real cache and its scope validation without initializing a Dosi runtime.
     semantic = SemanticTools.__new__(SemanticTools)
+    semantic._runtime_db_context_provider = lambda: {"datasource": "orders"}
     semantic.agent_config = None
     semantic._query_metrics_result_cache = OrderedDict()
     semantic._evicted_query_metrics_scopes = OrderedDict()

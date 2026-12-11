@@ -111,6 +111,7 @@ def semantic_tools():
         mock_config.current_db_config.return_value = None
         mock_config.path_manager.semantic_model_path.return_value = "/tmp/models"
         tool = SemanticTools(agent_config=mock_config)
+        tool.metric_rag.datasource_id = mock_config.current_datasource
         return tool
 
 
@@ -1270,6 +1271,7 @@ def semantic_tools_with_runtime():
         config.current_db_config.return_value = None
         config.path_manager.semantic_model_path.return_value = "/tmp/models"
         tool = SemanticTools(agent_config=config)
+        tool.metric_rag.datasource_id = config.current_datasource
         mock_runtime = Mock()
         tool._runtime = mock_runtime
         return tool, mock_runtime
@@ -3036,6 +3038,50 @@ def test_explicit_current_datasource_uses_turn_runtime(semantic_tools, monkeypat
     assert default.success and "current orders" in default.result
     assert tool.get_dataset("orders", datasource="turn_source") == default
     assert not tool.get_dataset("orders", datasource=tool.agent_config.current_datasource).success
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_ungrouped_metric_paths_follow_the_turn_datasource(semantic_tools, monkeypatch, explicit):
+    tool = semantic_tools
+    tool.sub_agent_name = "analyst"
+    tool.agent_config.sub_agent_config.return_value = {"scoped_context": {"metrics": "Sales.*"}}
+    tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Sales", "Primary"]}]
+    secondary = Mock()
+    secondary.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Sales", "Secondary"]}]
+    reader_factory = Mock(return_value=secondary)
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", reader_factory)
+    runtime = Mock(list_metrics=AsyncMock(return_value=[SimpleNamespace(name="orders")]))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    tool.set_runtime_db_context({"datasource": "secondary"})
+    result = tool.list_metrics(datasource="secondary" if explicit else None)
+    assert result.success == 1, result.error
+    assert "Sales / Secondary" in result.result
+    reader_factory.assert_called_once_with(tool.agent_config, "analyst", datasource_id="secondary")
+
+
+@pytest.mark.parametrize(
+    "method, args",
+    [("query_metrics", {"metrics": ["orders"]}), ("select_records", {"from_concept": "sales", "fields": ["orders"]})],
+)
+def test_ungrouped_pages_remain_bound_to_the_executing_datasource(semantic_tools, monkeypatch, method, args):
+    tool = semantic_tools
+    source = tool.agent_config.current_datasource
+
+    async def execute(**kwargs):
+        tool.set_runtime_db_context({"datasource": "next"})
+        return SimpleNamespace(columns=["orders"], data=[{"orders": 8}, {"orders": 13}], metadata={})
+
+    runtime = Mock(select=AsyncMock(side_effect=execute), query_metrics=AsyncMock(side_effect=execute))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    call = getattr(tool, method)
+    result = call(**args)
+    assert result.success == 1, result.error
+    key = _text(result).result_id
+    assert tool.get_query_metrics_result(key, datasource="next").success == 0
+    assert call(result_id=key, page_size=1).success == 0
+    tool.set_runtime_db_context({"datasource": source})
+    page = tool.get_query_metrics_result(key, offset=1, limit=1, datasource=source)
+    assert page.success == 1 and page.result["csv"].splitlines() == ["orders", "13"]
 
 
 def test_empty_group_denies_explicit_current_datasource(grouped_tool):
