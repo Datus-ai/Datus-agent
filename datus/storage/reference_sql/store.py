@@ -494,6 +494,7 @@ class ReferenceSqlRAG:
             "sqls",
             fail_closed=True,
             resolve_exact_sql=self.reference_sql_storage.resolve_exact_sql_scope,
+            datasource=self.datasource_id,
         )
 
     def _sub_agent_conditions(self) -> List:

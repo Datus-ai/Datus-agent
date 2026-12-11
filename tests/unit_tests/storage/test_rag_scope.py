@@ -327,3 +327,39 @@ def test_grouped_rag_filter_accepts_explicit_wildcard():
     config.current_datasource = "mysql"
     result = _build_sub_agent_filter(config, "ask", _mock_storage(), "tables")
     assert "table_name LIKE '%'" in build_where(result)
+
+
+@pytest.mark.ci
+def test_grouped_subject_filter_keeps_wildcards_and_empty_types_source_local():
+    config = _mock_agent_config(
+        {
+            "ask": {
+                "scoped_context": {
+                    "datasource": "a",
+                    "subjects_by_datasource": {
+                        "a": [{"kind": "metric", "path": ["Pizza"], "include_descendants": True}],
+                        "b": [{"kind": "metric", "path": ["Pizza", "Gold"], "include_descendants": True}],
+                    },
+                }
+            },
+        }
+    )
+    config.current_datasource = "a"
+    storage = _mock_storage(has_subject_tree=True)
+    storage.subject_tree.get_tree_structure.return_value = {
+        "Pizza": {
+            "node_id": 100,
+            "children": {
+                "Gold": {"node_id": 101},
+                "Sales": {"node_id": 102},
+            },
+        },
+    }
+
+    a_filter = build_where(_build_sub_agent_filter(config, "ask", storage, "metrics", datasource="a"))
+    b_filter = build_where(_build_sub_agent_filter(config, "ask", storage, "metrics", datasource="b"))
+    sql_filter = build_where(_build_sub_agent_filter(config, "ask", storage, "sqls", datasource="b"))
+
+    assert "subject_node_id = 102" in a_filter
+    assert "subject_node_id = 101" in b_filter and "102" not in b_filter
+    assert sql_filter is not None and "-1" in sql_filter and "-2" in sql_filter

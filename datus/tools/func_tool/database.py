@@ -293,7 +293,12 @@ class DBFuncTool(BulkQueryTools):
             if scope is not None and scope.tables_by_datasource is not None and scope.datasource:
                 from copy import copy
 
-                default_datasource = default_datasource or scope.datasource
+                default_datasource = default_datasource or (
+                    agent_config.current_datasource
+                    if scope.subjects_by_datasource is not None
+                    and agent_config.current_datasource in scope.tables_by_datasource
+                    else scope.datasource
+                )
                 if default_datasource not in scope.tables_by_datasource:
                     raise DatusException(
                         ErrorCode.COMMON_VALIDATION_FAILED,
@@ -354,14 +359,17 @@ class DBFuncTool(BulkQueryTools):
         self._field_order = self._determine_field_order()
         self._scoped_patterns = self._load_scoped_patterns(scoped_tables)
         self._tables_by_datasource = None
+        self._explicit_subject_sources = False
         if sub_agent_name:
             sub_config = self._load_sub_agent_config(sub_agent_name)
             if sub_config and sub_config.scoped_context:
                 self._tables_by_datasource = sub_config.scoped_context.tables_by_datasource
+                self._explicit_subject_sources = sub_config.scoped_context.subjects_by_datasource is not None
         if self._tables_by_datasource is not None:
             self._require_scoped_datasource(self._default_datasource)
             self._datasources = [name for name in self._datasources if name in self._tables_by_datasource]
-            self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
+            if not self._explicit_subject_sources or self._tables_by_datasource[self._default_datasource]:
+                self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
         self._additional_scoped_patterns = (
             self._load_scoped_patterns(additional_scoped_tables) if additional_scoped_tables else []
         )
@@ -831,6 +839,11 @@ class DBFuncTool(BulkQueryTools):
         # the connector to the database (selects the file for a glob datasource).
         ds = datasource or self._default_datasource
         self._require_scoped_datasource(ds)
+        scopes = getattr(self, "_tables_by_datasource", None)
+        if getattr(self, "_explicit_subject_sources", False) and scopes is not None and not scopes[ds]:
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message=f"No tables are selected in datasource '{ds}'."
+            )
         db = database or (self._default_database if ds == self._default_datasource else "")
         key = (ds, db)
 

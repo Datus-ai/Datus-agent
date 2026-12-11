@@ -773,15 +773,48 @@ class SemanticTools:
 
     MODEL_FREE_READS_VERSION = 1
 
-    def _has_metric_scope(self) -> bool:
-        if not getattr(self, "_enforce_metric_scope", False) or not self.sub_agent_name:
-            return False
+    def _subagent_scope_config(self):
         from datus.schemas.agent_models import SubAgentConfig
 
+        if not getattr(self, "sub_agent_name", None):
+            return None
         raw = self.agent_config.sub_agent_config(self.sub_agent_name)
-        config = SubAgentConfig.model_validate(raw) if raw else None
-        metrics = config.scoped_context.metrics if config and config.scoped_context else None
+        return SubAgentConfig.model_validate(raw) if raw else None
+
+    def _for_datasource(self, datasource: str):
+        """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
+        from copy import copy
+
+        config = self._subagent_scope_config()
+        scope = config.scoped_context if config else None
+        if scope is None or scope.subjects_by_datasource is None or datasource not in scope.subjects_by_datasource:
+            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+        if datasource == (self._runtime_db_context().get("datasource") or self.agent_config.current_datasource):
+            return self
+        routed = copy(self)
+        routed._runtime_db_context_provider = None
+        routed._semantic_model_path_provider = None
+        routed._semantic_metric_names_provider = None
+        routed._warehouse_dry_run_provider = None
+        routed._metric_scope_key = None
+        routed.set_runtime_db_context({"datasource": datasource})
+        return routed
+
+    def _has_metric_scope(self) -> bool:
+        config = self._subagent_scope_config()
+        scope = config.scoped_context if config else None
+        grouped = scope.subjects_by_datasource if scope else None
+        if grouped is None and not getattr(self, "_enforce_metric_scope", False):
+            return False
+        metrics = scope.metrics if scope else None
         datasource = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
+        if grouped is not None:
+            if datasource not in grouped:
+                raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+            metrics = (
+                tuple(item.model_dump_json() for item in grouped[datasource]),
+                (scope.legacy_subjects_by_datasource or {}).get(datasource),
+            )
         key = (datasource, metrics, config.scoped_kb_path if config else None)
         if getattr(self, "_metric_scope_key", None) != key:
             # RAG filters are constructed once; do not reuse a formerly unscoped
@@ -864,7 +897,7 @@ class SemanticTools:
 
     def _query_cache_scope(self, native_scope: Optional[str]) -> Optional[str]:
         """Bind chat's cached rows to the current policy, routing and metric scope."""
-        if not getattr(self, "_enforce_metric_scope", False):
+        if not getattr(self, "_enforce_metric_scope", False) and not self._has_metric_scope():
             return native_scope
         from datus_storage_base.conditions import build_where
 
@@ -962,7 +995,9 @@ class SemanticTools:
     # rows through their structured output path instead of mounting another tool.
     @mcp_tool()
     @tool_contract(access="read", direct_call=True, companion_of="semantic_tools.query_metrics")
-    def get_query_metrics_result(self, result_id: str, offset: int = 0, limit: int = 500) -> FuncToolResult:
+    def get_query_metrics_result(
+        self, result_id: str, offset: int = 0, limit: int = 500, datasource: Optional[str] = None
+    ) -> FuncToolResult:
         """
         Read the full rows behind a ``query_metrics`` or ``select_records`` result, one page at a time.
 
@@ -974,6 +1009,7 @@ class SemanticTools:
         Args:
             result_id: The ``result_id`` an earlier ``query_metrics`` or ``select_records`` call returned.
             offset: Index of the first row to return, 0-based.
+            datasource: The data source used for the original metric query.
             limit: Maximum number of rows to return, at most 1000. A page is also
                 cut to fewer rows when its CSV would pass about 1,000,000
                 characters; ``returned`` says how many came back, so continue
@@ -984,6 +1020,11 @@ class SemanticTools:
             "row_count" (rows in the whole result), "offset", "returned", "has_more"},
             with "execution_info" when the warehouse provides diagnostics.
         """
+        if datasource:
+            try:
+                return self._for_datasource(datasource).get_query_metrics_result(result_id, offset, limit)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         result_id = str(result_id or "").strip()
         cached = self.get_cached_query_metrics_result(result_id)
         if cached is None:
@@ -1749,6 +1790,7 @@ class SemanticTools:
         path: Optional[List[str]] = None,
         limit: int = _LIST_METRICS_DEFAULT_LIMIT,
         offset: int = 0,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         List executable metrics, using the knowledge base for subject paths.
@@ -1762,8 +1804,14 @@ class SemanticTools:
         Args:
             path: Optional subject tree path filter (e.g., ["Finance", "Revenue"])
             limit: Maximum number of metrics to return
+            datasource: Selected data source. Omit to use the current data source.
             offset: Number of metrics to skip
         """
+        if datasource:
+            try:
+                return self._for_datasource(datasource).list_metrics(path=path, limit=limit, offset=offset)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         # Normalize null values and stringified numbers from LLM
         path = _normalize_optional_path(path)
         limit = _normalize_pagination_bound(limit, default=_LIST_METRICS_DEFAULT_LIMIT, minimum=1)
@@ -1910,6 +1958,7 @@ class SemanticTools:
         self,
         name: str,
         path: Optional[List[str]] = None,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Get one metric's definition and what a query of it can use. One metric
@@ -1950,8 +1999,14 @@ class SemanticTools:
 
         Args:
             name: Exact metric name from the selected model or metric catalog.
+            datasource: Selected data source. Omit to use the current data source.
             path: Optional subject tree path (e.g., ["Finance", "Revenue"])
         """
+        if datasource:
+            try:
+                return self._for_datasource(datasource).get_metric(name=name, path=path)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         name = str(normalize_null(name) or "").strip()
         path = _normalize_optional_path(path)
         logger.debug(f"get_metric called: name={name}, path={path}")
@@ -2119,9 +2174,13 @@ class SemanticTools:
         page_size: Optional[int] = None,
         offset: int = 0,
         result_id: Optional[str] = None,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Query metrics data (requires runtime).
+        Pass datasource to query a selected source; otherwise use the current source.
+        Use the same datasource when continuing a result.
+
 
         Return complete metric results by default. Do not pass limit just to
         preview data, reduce output size, or be conservative. Full rows are
@@ -2227,6 +2286,26 @@ class SemanticTools:
         Returns:
             FuncToolResult with the result text, or the compiled SQL of a dry run
         """
+        if datasource:
+            try:
+                return self._for_datasource(datasource).query_metrics(
+                    metrics=metrics,
+                    dimensions=dimensions,
+                    time_start=time_start,
+                    time_end=time_end,
+                    time_granularity=time_granularity,
+                    where=where,
+                    limit=limit,
+                    order_by=order_by,
+                    params=params,
+                    dry_run=dry_run,
+                    context_filter=context_filter,
+                    page_size=page_size,
+                    offset=offset,
+                    result_id=result_id,
+                )
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         try:
             if result_id:
                 if any(
@@ -2253,12 +2332,12 @@ class SemanticTools:
         except (ValueError, TypeError) as exc:
             return FuncToolResult(success=0, error=str(exc))
         authorized_scope = None
-        if self._enforce_metric_scope:
-            try:
+        try:
+            if self._enforce_metric_scope or self._has_metric_scope():
                 authorized_scope = self._query_cache_scope(self._policy_cache_scope())
-            except Exception as exc:
-                logger.warning("Could not capture configured metric scope: %s", exc)
-                return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
+        except Exception as exc:
+            logger.warning("Could not capture configured metric scope: %s", exc)
+            return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
         scope_error = self._check_metric_scope(_normalize_name_list(metrics))
         if scope_error is not None:
             return scope_error
@@ -2282,6 +2361,11 @@ class SemanticTools:
         """Host-only handoff: compile business SQL for the enforced SQL boundary."""
         if arguments.get("dry_run") is not True:
             raise ValueError("external SQL execution requires compile-only dry_run")
+        config = self._subagent_scope_config()
+        if config and config.scoped_context and config.scoped_context.subjects_by_datasource is not None:
+            scope_error = self._check_metric_scope(_normalize_name_list(arguments.get("metrics")))
+            if scope_error is not None:
+                return scope_error
         return self._query_metrics(**arguments, external_sql_execution=True)
 
     def _query_metrics(

@@ -93,8 +93,25 @@ class ContextSearchTools:
         self.has_semantic_objects = self.semantic_rag.get_size() > 0
         self.has_reference_templates = self.reference_template_store.get_reference_template_size() > 0
 
+    def _grouped_context(self):
+        if not self.sub_agent_name:
+            return None
+        raw = self.agent_config.sub_agent_config(self.sub_agent_name)
+        context = SubAgentConfig.model_validate(raw).scoped_context if raw else None
+        return context if context and context.subjects_by_datasource is not None else None
+
+    def _require_subject_datasource(self, datasource: str) -> None:
+        context = self._grouped_context()
+        if context is None or datasource not in context.subjects_by_datasource:
+            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+
     @property
     def has_metrics(self) -> bool:
+        context = self._grouped_context()
+        if context is not None:
+            return any(
+                item.kind == "metric" for entries in context.subjects_by_datasource.values() for item in entries
+            ) or any((context.legacy_subjects_by_datasource or {}).values())
         try:
             return self.metric_rag.get_metrics_size() > 0
         except Exception as exc:
@@ -103,6 +120,11 @@ class ContextSearchTools:
 
     @property
     def has_reference_sql(self) -> bool:
+        context = self._grouped_context()
+        if context is not None:
+            return any(
+                item.kind == "reference_sql" for entries in context.subjects_by_datasource.values() for item in entries
+            ) or any((context.legacy_subjects_by_datasource or {}).values())
         try:
             return self.reference_sql_store.get_reference_sql_size() > 0
         except Exception as exc:
@@ -205,7 +227,7 @@ class ContextSearchTools:
 
     @mcp_tool()
     @tool_contract(access="read", direct_call=True)
-    def list_subject_tree(self) -> FuncToolResult:
+    def list_subject_tree(self, datasource: Optional[str] = None) -> FuncToolResult:
         """
         Get the domain-layer taxonomy from subject_tree store.
         Use this when a knowledge lookup needs an unknown subject path.
@@ -226,13 +248,24 @@ class ContextSearchTools:
             ...
         }
 
-        Note that the hierarchy of this subject_tree is indeterminate
+        Note that the hierarchy of this subject_tree is indeterminate.
+        Pass datasource to list the subjects selected from another scoped source.
         """
         try:
             # Collect entries from the new subject-path index (decoupled from the metric/sql payload tables).
-            metrics_entries = self._collect_metrics_entries()
-            sql_entries = self._collect_sql_entries()
-            template_entries = self._collect_template_entries()
+            if datasource:
+                self._require_subject_datasource(datasource)
+                metrics_entries = MetricRAG(self.agent_config, self.sub_agent_name, datasource).search_all_metrics(
+                    select_fields=["name"]
+                )
+                sql_entries = ReferenceSqlRAG(
+                    self.agent_config, self.sub_agent_name, datasource
+                ).search_all_reference_sql(select_fields=["name"])
+                template_entries = []
+            else:
+                metrics_entries = self._collect_metrics_entries()
+                sql_entries = self._collect_sql_entries()
+                template_entries = self._collect_template_entries()
             enriched_tree = {}
 
             _fill_subject_tree(enriched_tree, metrics_entries, "metrics")
@@ -285,6 +318,7 @@ class ContextSearchTools:
         query_text: str,
         subject_path: Optional[List[str]] = None,
         top_n: int = 5,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Search for business metrics and KPIs using natural language queries.
@@ -294,6 +328,8 @@ class ContextSearchTools:
             subject_path: Optional subject hierarchy path (e.g., ['Finance', 'Revenue', 'Q1'])
             top_n: Maximum number of results to return (default 5)
 
+            datasource: Selected data source. Omit to use the current data source.
+
         Returns:
             Matching metrics with their stored name, subject_path and scope_reference. Copy scope_reference
             into scoped_context.metrics for a selected metric. A null reference cannot be used for exact scope.
@@ -301,7 +337,11 @@ class ContextSearchTools:
         # Normalize null values from LLM
         subject_path = normalize_null(subject_path)
         try:
-            metrics = self.metric_rag.search_metrics(
+            store = self.metric_rag
+            if datasource:
+                self._require_subject_datasource(datasource)
+                store = MetricRAG(self.agent_config, self.sub_agent_name, datasource)
+            metrics = store.search_metrics(
                 query_text=query_text,
                 subject_path=subject_path,
                 top_n=top_n,
@@ -327,7 +367,11 @@ class ContextSearchTools:
     @mcp_tool(availability_check="has_reference_sql")
     @tool_contract(access="read", direct_call=True)
     def search_reference_sql(
-        self, query_text: str, subject_path: Optional[List[str]] = None, top_n: int = 5
+        self,
+        query_text: str,
+        subject_path: Optional[List[str]] = None,
+        top_n: int = 5,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Search for reference SQL queries using natural language queries.
@@ -339,6 +383,8 @@ class ContextSearchTools:
             subject_path: Optional subject hierarchy path (e.g., ['Finance', 'Revenue', 'Q1'])
             top_n: The number of top results to return (default 5).
 
+            datasource: Selected data source. Omit to use the current data source.
+
         Returns:
             FuncToolResult with list of matching entries, each containing:
                 - 'name': Reference SQL name
@@ -349,7 +395,11 @@ class ContextSearchTools:
         # Normalize null values from LLM
         subject_path = normalize_null(subject_path)
         try:
-            result = self.reference_sql_store.search_reference_sql(
+            store = self.reference_sql_store
+            if datasource:
+                self._require_subject_datasource(datasource)
+                store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
+            result = store.search_reference_sql(
                 query_text=query_text,
                 subject_path=subject_path,
                 top_n=top_n,
@@ -362,13 +412,17 @@ class ContextSearchTools:
 
     @mcp_tool(availability_check="has_reference_sql")
     @tool_contract(access="read", direct_call=True)
-    def get_reference_sql(self, subject_path: List[str], name: str = "") -> FuncToolResult:
+    def get_reference_sql(
+        self, subject_path: List[str], name: str = "", datasource: Optional[str] = None
+    ) -> FuncToolResult:
         """
         Get reference SQL detail by exact subject path and name.
 
         Args:
             subject_path: Subject hierarchy path (e.g., ['Finance', 'Revenue', 'Q1'])
             name: The exact name of the reference SQL intent.
+
+            datasource: Selected data source. Omit to use the current data source.
 
         Returns:
             FuncToolResult with a single matching entry containing:
@@ -381,7 +435,11 @@ class ContextSearchTools:
         # Normalize null values from LLM
         name = normalize_null(name) or ""
         try:
-            result = self.reference_sql_store.get_reference_sql_detail(
+            store = self.reference_sql_store
+            if datasource:
+                self._require_subject_datasource(datasource)
+                store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
+            result = store.get_reference_sql_detail(
                 subject_path=subject_path, name=name, selected_fields=["name", "sql", "summary", "tags"]
             )
             if len(result) > 0:

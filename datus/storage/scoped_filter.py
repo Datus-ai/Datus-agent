@@ -22,6 +22,39 @@ from datus.utils.sql_utils import parse_table_name_parts
 logger = get_logger(__name__)
 
 
+def build_selected_subject_filter(selections, subject_tree, resolve_exact_sql=None) -> Optional[Node]:
+    """Match literal path components and a typed leaf against one source's tree."""
+    tree = subject_tree.get_tree_structure()
+    conditions = []
+    for selection in selections:
+        parts = selection.path if selection.include_descendants else selection.path[:-1]
+        nodes = tree
+        node = None
+        for part in parts:
+            node = nodes.get(part)
+            if node is None:
+                break
+            nodes = node.get("children", {})
+        if node is None:
+            continue
+
+        if selection.include_descendants:
+            ids = []
+            pending = [node]
+            while pending:
+                child = pending.pop()
+                ids.append(child["node_id"])
+                pending.extend(child.get("children", {}).values())
+            conditions.append(_build_id_condition(ids))
+        else:
+            condition = and_(eq("subject_node_id", node["node_id"]), eq("name", selection.path[-1]))
+            if selection.kind == "reference_sql" and resolve_exact_sql is not None:
+                condition = resolve_exact_sql(condition, ".".join(selection.path))
+            conditions.append(condition)
+
+    return or_(*conditions) if conditions else None
+
+
 class ScopedFilterBuilder:
     """Build LanceDB WHERE filters from ScopedContext attributes."""
 

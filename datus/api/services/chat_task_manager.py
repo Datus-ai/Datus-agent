@@ -714,10 +714,15 @@ class ChatTaskManager:
         # bound warehouse. Unscoped agents keep normal per-turn selection.
         bound_datasource = _subagent_datasource(agent_config, sub_agent_id)
         if bound_datasource:
-            if datasource != bound_datasource:
+            scope = _subagent_scope(agent_config, sub_agent_id) or {}
+            grouped = scope.get("subjects_by_datasource")
+            target = bound_datasource
+            if grouped is not None and request.datasource in grouped:
+                target = request.datasource
+            if datasource != target:
                 request.catalog = request.database = request.db_schema = None
-            datasource = bound_datasource
-            request.datasource = bound_datasource
+            datasource = target
+            request.datasource = target
         if datasource:
             if datasource not in agent_config.services.datasources:
                 raise ValueError(f"Datasource {datasource!r} is not bound to this project; select a valid datasource")
