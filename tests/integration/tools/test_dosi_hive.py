@@ -48,7 +48,6 @@ def _model():
             ("order_count", "COUNT(orders.order_id)"),
             ("revenue", "SUM(orders.amount)"),
             ("unique_customers", "COUNT(DISTINCT orders.customer_id)"),
-            ("avg_order_value", "SUM(orders.amount) / COUNT(orders.order_id)"),
             ("min_label", "MIN(orders.label)"),
             ("max_label", "MAX(orders.label)"),
             ("customer_count", "COUNT(customers.customer_id)"),
@@ -58,6 +57,8 @@ def _model():
             ("scaled_hours", "SUM(2 * DATEDIFF('hour', clock.started_at, clock.ended_at) + 1)"),
         )
     ]
+    # A ratio of two aggregates is Ossie SQL: a dialect entry of a metric is one aggregate call.
+    metrics.append({"name": "avg_order_value", "expression": {"sql": "SUM(orders.amount) / COUNT(orders.order_id)"}})
     metrics.append(
         {
             "name": "running_revenue",

@@ -368,6 +368,9 @@ class InteractionBroker:
         except asyncio.CancelledError as exc:
             with self._lock:
                 self._pending.pop(action_id, None)
+                expiry = pending.expiry
+            if expiry is not None and not expiry.done():
+                expiry.set_result(None)
             if exc.args == ("permission_mode_changed",) and not self._closed:
                 self._output_queue.put_nowait(
                     ActionHistory(
@@ -487,10 +490,9 @@ class InteractionBroker:
 
             self._pending.pop(action_id, None)
 
-        if not pending.future.done():
-            pending.future.get_loop().call_soon_threadsafe(pending.future.set_result, answers)
-            logger.debug(f"InteractionBroker: submitted response for action_id={action_id}")
-
+        future = pending.future
+        if future.done():
+            return False
         if not self._closed:
             success_action = ActionHistory(
                 action_id=action_id,
@@ -502,6 +504,18 @@ class InteractionBroker:
                 output={"user_choice": answers},
             )
             self._output_queue.put_nowait(success_action)
+
+        loop = future.get_loop()
+        if loop is asyncio.get_running_loop():
+            future.set_result(answers)
+        else:
+
+            def deliver() -> None:
+                if not future.done():
+                    future.set_result(answers)
+
+            loop.call_soon_threadsafe(deliver)
+        logger.debug(f"InteractionBroker: submitted response for action_id={action_id}")
 
         return True
 

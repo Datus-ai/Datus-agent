@@ -1622,10 +1622,10 @@ class DBFuncTool(BulkQueryTools):
             self._configure_sql_tool_timeout(tool, supports_override=self._supports_sql_tool_timeout())
         if read_query:
             tool.description = (
-                "Execute one read-only SQL statement (SELECT, SHOW, DESCRIBE or EXPLAIN). "
-                "Accepts SQL text or a readable .sql file containing one statement. "
-                "Returns compressed query rows; success=0 includes the query error. "
-                "Use datasource and database only to select the connection."
+                "Execute one read-only SQL statement (SELECT, SHOW, DESCRIBE, or EXPLAIN) from SQL text or a readable "
+                "`.sql` file. Returns compressed query rows (`success=0` includes the error), so when available, "
+                "prefer `list_tables` or `describe_table` for table lists and full column metadata over metadata SQL "
+                "or system catalogs. `datasource` and `database` only select the connection."
             )
         return tool
 
@@ -2043,19 +2043,27 @@ class DBFuncTool(BulkQueryTools):
         Use this when you need to discover what databases are available before querying.
         For finding specific tables by description, use search_table instead.
 
+        A paginated `result` has the shape `{"items": [{"name": str}, ...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of database names.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
+
         Args:
             catalog: Optional catalog to scope the lookup (dialect dependent).
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_sys: Set True to include system databases; defaults to False.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result as a list of database names ordered by the connector. On failure success=0 with
-            an explanatory error message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {"catalog": catalog, "datasource": datasource, "include_sys": include_sys}
         try:
@@ -2118,19 +2126,28 @@ class DBFuncTool(BulkQueryTools):
         Use this to explore schema structure when working with databases that have multiple schemas
         (e.g., PostgreSQL, Snowflake).
 
+        A paginated `result` has the shape `{"items": [{"name": str}, ...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of schema names.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
+
         Args:
             catalog: Optional catalog filter. Leave blank to rely on connector defaults.
             database: Optional database filter. Leave blank to rely on connector defaults.
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_sys: Set True to include system schemas; defaults to False.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result holding the schema name list. On failure success=0 with an explanatory message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {"catalog": catalog, "database": database, "datasource": datasource, "include_sys": include_sys}
         try:
@@ -2174,7 +2191,22 @@ class DBFuncTool(BulkQueryTools):
         snapshot_id: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        Return table-like objects (tables, views, materialized views) visible to the connector.
+        List visible tables, views, and materialized views within scope.
+        Prefer this over SHOW TABLES or system-catalog queries.
+
+        A paginated `result` has the shape `{"items": [...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Each item is `{"type": "table|view|materialized_view", "qualified_name": str}`.
+        `qualified_name` is `[db.][schema.]table`, prefixing only the levels the caller omitted.
+        For example, pass `database` and omit `schema_name` to get resolved `schema.table` names.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of these items.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
 
         Args:
             catalog: Optional catalog filter.
@@ -2182,17 +2214,12 @@ class DBFuncTool(BulkQueryTools):
             schema_name: Optional schema filter.
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_views: When True (default) also include views and materialized views.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result=[{"type": "table|view|materialized_view", "qualified_name": str}, ...].
-            ``qualified_name`` is ``[db.][schema.]table``, prefixing only the levels the caller did not pass
-            (e.g. pass ``database`` but not ``schema`` and each entry carries its resolved ``schema.table``).
-            On failure success=0 with an explanatory error message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {
             "catalog": catalog,
@@ -2264,8 +2291,9 @@ class DBFuncTool(BulkQueryTools):
         semantic_model: Optional[str] = "",
     ) -> FuncToolResult:
         """
-        Fetch detailed column metadata, enriched with Semantic Model information.
-        Use this tool to understand the table schema and business meanings.
+        Fetch all columns reported by the connector for a known table within scope (names, types, comments,
+        and semantic model metadata when available) without SQL preview compression.
+        Prefer this over DESCRIBE or system-catalog queries.
 
         Args:
             table_name: Table identifier to describe.
@@ -3265,22 +3293,10 @@ class DBFuncTool(BulkQueryTools):
         max_rows: Optional[int] = None,
     ) -> FuncToolResult:
         """
-        Execute a single SQL statement against the current database connection.
-
-        This is the unified entry point for running SQL. The statement type is
-        detected automatically and routed accordingly:
-
-        * Read-only (SELECT, SHOW/DESCRIBE, EXPLAIN) — returns result rows; runs
-          without confirmation.
-        * DML (INSERT, UPDATE, DELETE) — modifies data and returns write metadata.
-        * Any other statement — DDL (CREATE/ALTER/DROP TABLE/VIEW, CREATE/DROP
-          SCHEMA or DATABASE, CTAS), plus TRUNCATE, MERGE, GRANT, etc. — runs
-          generically and returns execution metadata.
-
-        CAUTION: Everything except a read-only query modifies the database and
-        requires user confirmation. Prefer a read-only SELECT for inspection, and
-        only run a write/DDL statement when the task explicitly requires it.
-        Multi-statement scripts are rejected — submit one statement per call.
+        Execute one SQL statement per call. Read-only queries (SELECT, SHOW/DESCRIBE, EXPLAIN) return compressed
+        query rows. Writes, including DML (INSERT, UPDATE, DELETE) and DDL, require user confirmation and should
+        run only when the task explicitly requires them. When available, prefer `list_tables` or `describe_table`
+        for table lists and full column metadata over metadata SQL or system catalogs.
 
         Args:
             sql: A single SQL statement, or a ``.sql`` file path
@@ -4306,10 +4322,7 @@ class DBFuncTool(BulkQueryTools):
 
         return choose("TEXT", duckdb="VARCHAR")
 
-    def _create_transfer_target_table(self, target_conn: Any, target_table: str, df: Any) -> FuncToolResult:
-        if not hasattr(target_conn, "execute_ddl"):
-            raise TypeError("Target datasource connector does not support DDL operations")
-
+    def _transfer_target_create_sql(self, target_conn: Any, target_table: str, df: Any) -> str:
         columns = list(df.columns)
         if not columns:
             raise ValueError("Cannot create target table because the source query returned no columns")
@@ -4337,7 +4350,13 @@ class DBFuncTool(BulkQueryTools):
             )
             column_defs.append(f"  {quoted_column} {column_type}")
 
-        create_sql = f"CREATE TABLE {target_table} (\n" + ",\n".join(column_defs) + "\n)"
+        return f"CREATE TABLE {target_table} (\n" + ",\n".join(column_defs) + "\n)"
+
+    def _create_transfer_target_table(self, target_conn: Any, target_table: str, df: Any) -> FuncToolResult:
+        if not hasattr(target_conn, "execute_ddl"):
+            raise TypeError("Target datasource connector does not support DDL operations")
+
+        create_sql = self._transfer_target_create_sql(target_conn, target_table, df)
         create_result = target_conn.execute_ddl(create_sql)
         if not create_result.success:
             return self._bulk_failure(
@@ -4361,10 +4380,11 @@ class DBFuncTool(BulkQueryTools):
         batch_size: int = 5000,
         timeout: Optional[int] = None,
     ) -> FuncToolResult:
-        """Transfer query results using the existing datasource write paths.
+        """Transfer query results into a target table.
 
         Keeps replace/append behavior and the existing one-million-row limit.
-        batch_size must be 1..10000; generated INSERTs must fit within 1 MiB.
+        batch_size must be 1..10000. The 1 MiB INSERT limit applies to SQL-literal batches, which native DuckDB bypasses.
+        Native DuckDB transfers use a single transaction and register the input as a relation.
         Returns bounded metadata and short error summaries without echoing
         full SQL or query result sets.
         For a file deliverable, use export_query instead.
@@ -4398,8 +4418,8 @@ class DBFuncTool(BulkQueryTools):
         """
         Transfer query results from a source datasource to a target table in another datasource.
 
-        Executes source_sql on source_datasource, fetches the result as a DataFrame,
-        and batch-inserts into target_table on target_datasource.
+        Executes source_sql on source_datasource and writes the authorized results
+        into target_table on target_datasource.
 
         Args:
             source_sql: SQL query to execute on the source datasource.
@@ -4408,7 +4428,7 @@ class DBFuncTool(BulkQueryTools):
             target_datasource: Target datasource name. Uses default datasource if empty.
             mode: Transfer mode - 'replace' (TRUNCATE + INSERT, creating the target table if missing)
                   or 'append' (INSERT only).
-            batch_size: Number of rows per INSERT batch.
+            batch_size: Number of rows per batch for the batched SQL writer.
             timeout: Optional source SELECT execution timeout in seconds on supporting
                      adapters. Driver and network read timeouts apply independently.
 
@@ -4417,6 +4437,7 @@ class DBFuncTool(BulkQueryTools):
         """
         import pyarrow as pa
 
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector, DuckDBTransferError
         from datus.utils.sql_utils import is_single_select_statement
 
         if timeout is not None:
@@ -4485,6 +4506,7 @@ class DBFuncTool(BulkQueryTools):
         if self._check_sql_table_scope(f"INSERT INTO {target_table} VALUES (NULL)", target_conn):
             raise ValueError(f"Target table is outside scoped context: {target_table}")
 
+        builtin_duckdb = isinstance(target_conn, DuckdbConnector)
         verify_context = decision.verify_context
         try:
             if verify_context is not None:
@@ -4530,10 +4552,9 @@ class DBFuncTool(BulkQueryTools):
                 if not isinstance(table, pa.Table):
                     raise TypeError("Result policies must return an Arrow table")
                 self._check_transfer_row_limit(table.num_rows)
-                data = table.to_pandas(integer_object_nulls=True)
+                data = table if builtin_duckdb else table.to_pandas(integer_object_nulls=True)
                 applied.update(authorized.applied_policies)
-            df = data
-            source_row_count = len(df)
+            source_row_count = len(data)
             notify_read(
                 ReadObservation(
                     phase="after_sql",
@@ -4544,6 +4565,49 @@ class DBFuncTool(BulkQueryTools):
             )
         except Exception as exc:
             return self._bulk_failure(exc, stage="source_read")
+
+        if builtin_duckdb:
+            if verify_context is not None:
+                try:
+                    verify_context()
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="source_read")
+
+            def before_native_write(quoted_target: str) -> None:
+                if self._check_sql_table_scope(f"INSERT INTO {quoted_target} VALUES (NULL)", target_conn):
+                    raise ValueError(f"Target table is outside scoped context: {target_table}")
+
+            try:
+                native_result = target_conn.write_transfer_table(
+                    target_table,
+                    data,
+                    mode,
+                    lambda name, frame: self._transfer_target_create_sql(target_conn, name, frame),
+                    before_native_write,
+                )
+            except DuckDBTransferError as exc:
+                return self._bulk_failure(exc.error, stage=exc.stage)
+            if native_result is not None:
+                return self._transfer_success(
+                    target_conn,
+                    target_table,
+                    mode,
+                    batch_size,
+                    effective_source,
+                    effective_target,
+                    source_row_count,
+                    native_result.rows_written,
+                    native_result.create_sql is not None,
+                    native_result.create_sql,
+                    resolved_target=native_result.resolved_target,
+                )
+            if use_arrow:
+                try:
+                    data = data.to_pandas(integer_object_nulls=True)
+                except Exception as exc:
+                    return self._bulk_failure(exc, stage="source_read")
+
+        df = data
         # Keep the existing conversion and writer selection. Validate generated
         # INSERT sizes before replace can clear any existing target rows.
         try:
@@ -4638,6 +4702,32 @@ class DBFuncTool(BulkQueryTools):
                     exc, stage=stage, prefix=f"Transfer failed after writing {rows_written} rows: "
                 )
 
+        return self._transfer_success(
+            target_conn,
+            target_table,
+            mode,
+            batch_size,
+            effective_source,
+            effective_target,
+            source_row_count,
+            rows_written,
+            target_table_created,
+        )
+
+    def _transfer_success(
+        self,
+        target_conn: BaseSqlConnector,
+        target_table: str,
+        mode: str,
+        batch_size: int,
+        effective_source: str | None,
+        effective_target: str | None,
+        source_row_count: int,
+        rows_written: int,
+        target_table_created: bool,
+        target_table_create_sql: str | None = None,
+        resolved_target: tuple[str, str, str] | None = None,
+    ) -> FuncToolResult:
         message = "Transfer completed successfully"
         if not source_row_count:
             if target_table_created:
@@ -4657,6 +4747,7 @@ class DBFuncTool(BulkQueryTools):
                 "mode": mode,
                 "rows_transferred": rows_written,
                 "target_table_created": target_table_created,
+                **({"target_table_create_sql": target_table_create_sql} if target_table_create_sql is not None else {}),
                 "source_row_count": source_row_count,
                 "source_row_count_verified": True,
                 "transferred_row_count": rows_written,
@@ -4667,7 +4758,8 @@ class DBFuncTool(BulkQueryTools):
                     target_table=target_table,
                     source_row_count=source_row_count,
                     transferred_row_count=rows_written,
-                    target_active_database=self._active_database_of(target_conn),
+                    target_active_database=self._active_database_of(target_conn) if resolved_target is None else "",
+                    resolved_target=resolved_target,
                 ),
             }
         )
@@ -4687,11 +4779,13 @@ class DBFuncTool(BulkQueryTools):
         source_row_count: int,
         transferred_row_count: int,
         target_active_database: str = "",
+        resolved_target: tuple[str, str, str] | None = None,
     ) -> Dict[str, Any]:
         """Construct the ``deliverable_target`` payload for a transfer call.
 
         ``TableTarget.database`` gets the *physical* database the transfer
-        wrote into — taken from the parsed ``target_table`` identifier when
+        wrote into — taken from the bound target when available, from the parsed
+        ``target_table`` identifier when
         it carries a ``db.schema.table`` qualifier, otherwise from the
         target connector's active namespace (``target_active_database``).
         It is left empty when neither is available: the datasource key is a
@@ -4701,11 +4795,13 @@ class DBFuncTool(BulkQueryTools):
         from datus.utils.sql_utils import parse_table_name_parts
         from datus.validation.report import DBRef, TableTarget, TransferTarget
 
-        parts = parse_table_name_parts(target_table)
-        parsed_db = parts.get("database_name") or parts.get("catalog_name") or None
-        schema = parts.get("schema_name") or None
-        table = parts.get("table_name") or target_table
-        effective_database = parsed_db or target_active_database or ""
+        if resolved_target is not None:
+            effective_database, schema, table = resolved_target
+        else:
+            parts = parse_table_name_parts(target_table)
+            effective_database = parts.get("database_name") or parts.get("catalog_name") or target_active_database or ""
+            schema = parts.get("schema_name") or None
+            table = parts.get("table_name") or target_table
 
         tgt = TransferTarget(
             source=DBRef(name=source_datasource),

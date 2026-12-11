@@ -8,9 +8,21 @@ Injects stub picker callables onto the CLI stub so we exercise handler
 logic without spinning up prompt_toolkit.
 """
 
+import asyncio
+import json
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
+from datus.cli.chat_commands import ChatCommands
+from datus.cli.repl import DatusCLI
+from datus.tools.permission.permission_config import PermissionLevel
+from datus.tools.permission.permission_hooks import PermissionHooks
 from datus.tools.permission.permission_manager import PermissionManager
+from datus.tools.permission.profiles import get_profile
+from datus.tools.registry.tool_registry import ToolRegistry
 
 
 class _FakeCLI:
@@ -376,34 +388,142 @@ def test_run_profile_picker_embeds_in_tui_when_loop_active(monkeypatch):
     assert getattr(factory, "__name__", "") == "build_embedded_panel"
 
 
-def test_profile_malformed_rules_fails_closed_to_normal():
+@pytest.mark.parametrize("initial_profile", ["auto", "normal"])
+def test_profile_malformed_rules_fails_closed_to_normal(initial_profile):
     """``/permission dangerous`` with a broken rules list must refuse to apply.
 
     Mirrors startup's fail-closed: expanding permissions while silently
     dropping restrictive user overrides is the worst-case outcome.
     """
-    from datus.cli.repl import DatusCLI
+    from datus.tools.permission.profiles import build_effective_config
 
-    # Start on ``auto``, user rules in ``_raw_permissions`` are malformed
-    # (a non-string pattern), so ``build_effective_config`` raises.
-    from datus.configuration.agent_config import AgentConfig
-
-    agent_config = AgentConfig.__new__(AgentConfig)
-    agent_config.active_profile_name = "auto"
+    agent_config = _make_agent_config(initial_profile)
+    raw = {"rules": [{"tool": "semantic_tools", "pattern": "upsert_osi_metrics", "permission": "allow"}]}
+    agent_config.permissions_config = build_effective_config(initial_profile, raw)
     agent_config._raw_permissions = {
-        "profile": "auto",
+        "profile": initial_profile,
         "rules": [{"tool": "db_tools", "pattern": "x", "permission": "not_a_valid_level"}],
     }
-    agent_config.permissions_config = None  # overwritten below
 
-    manager = PermissionManager(active_profile="auto")
+    manager = PermissionManager(global_config=agent_config.permissions_config, active_profile=initial_profile)
     cli = _FakeCLI(manager, agent_config, profile_responses=["dangerous"], confirm_responses=[True])
+    cli.chat_commands = ChatCommands(cli)
+    cli.chat_commands.current_node = SimpleNamespace(permission_manager=manager)
+    stale_config = agent_config.permissions_config
 
     DatusCLI._cmd_profile(cli, "")
 
-    # Fail-closed: we don't land on ``dangerous`` — we land on ``normal``.
-    assert cli.active_profile == "normal"
-    assert agent_config.active_profile_name == "normal"
+    assert cli.active_profile == agent_config.active_profile_name == manager.active_profile == "normal"
+    assert manager.check_permission("semantic_tools", "upsert_osi_metrics", "chat") == PermissionLevel.ASK
+    late_child = PermissionManager(global_config=get_profile("dangerous"), active_profile="dangerous")
+    manager.live_profile.register(late_child)
+    assert late_child.active_profile == "normal"
+    assert late_child.check_permission("semantic_tools", "upsert_osi_metrics", "chat") == PermissionLevel.ASK
+    stale_child = PermissionManager(global_config=stale_config, active_profile=initial_profile)
+    manager.live_profile.register(stale_child)
+    assert stale_child.check_permission("semantic_tools", "upsert_osi_metrics", "chat") == PermissionLevel.ASK
+
+
+def _make_chat_cli(config):
+    cli = DatusCLI.__new__(DatusCLI)
+    cli.agent_config = config
+    cli.active_profile = config.active_profile_name
+    cli.scope = None
+    cli.console = MagicMock()
+    cli.chat_commands = ChatCommands(cli)
+    return cli
+
+
+@pytest.mark.asyncio
+async def test_ctrl_p_switches_running_child_gate_and_future_children(real_agent_config, mock_llm_create):
+    real_agent_config.permissions_config = real_agent_config._init_permissions_config({"profile": "normal"})
+    cli = _make_chat_cli(real_agent_config)
+    parent = cli.chat_commands.get_or_create_node()
+    task_tool = parent.sub_agent_task_tool
+    child = task_tool._create_node("explore")
+    manager = child.permission_manager
+    broker = child.interaction_broker
+    tool = SimpleNamespace(name="upsert_osi_metrics")
+    hooks = PermissionHooks(broker, manager, "explore", ToolRegistry({tool.name: "semantic_tools"}))
+    ctx = SimpleNamespace(tool_arguments=json.dumps({"path": "subject/semantic_models/fitness.yml"}))
+
+    first = asyncio.create_task(hooks.on_tool_start(ctx, None, tool))
+    prompt = await asyncio.wait_for(broker._output_queue.get(), 1)
+    assert broker.is_pending(prompt.action_id)
+
+    await asyncio.to_thread(cli._cycle_permission_mode)  # normal -> auto
+    await asyncio.to_thread(cli._cycle_permission_mode)  # auto -> dangerous
+    await asyncio.wait_for(first, 1)
+    assert parent.permission_manager.active_profile == manager.active_profile == "dangerous"
+    assert not broker.is_pending(prompt.action_id)
+    assert task_tool._create_node("explore").permission_manager.active_profile == "dangerous"
+
+    await asyncio.to_thread(cli._cycle_permission_mode)  # dangerous -> normal
+    assert parent.permission_manager.active_profile == manager.active_profile == "normal"
+    second = asyncio.create_task(hooks.on_tool_start(ctx, None, tool))
+    while True:
+        new_prompt = await asyncio.wait_for(broker._output_queue.get(), 1)
+        if broker.is_pending(new_prompt.action_id):
+            break
+    assert not second.done()
+    await broker.submit(new_prompt.action_id, [["y"]])
+    await asyncio.wait_for(second, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_node_publication_reconciles_concurrent_ctrl_p(
+    real_agent_config, mock_llm_create, monkeypatch, malformed
+):
+    raw = {"rules": [{"tool": "semantic_tools", "pattern": "upsert_osi_metrics", "permission": "allow"}]}
+    real_agent_config.permissions_config = real_agent_config._init_permissions_config({"profile": "normal", **raw})
+    cli = _make_chat_cli(real_agent_config)
+    construction_paused = Event()
+    resume_construction = Event()
+    original_create = cli.chat_commands._create_new_node
+
+    def pause_after_policy_read(*args, **kwargs):
+        node = original_create(*args, **kwargs)
+        construction_paused.set()
+        assert resume_construction.wait(5)
+        return node
+
+    monkeypatch.setattr(cli.chat_commands, "_create_new_node", pause_after_policy_read)
+    build = asyncio.create_task(asyncio.to_thread(cli.chat_commands.get_or_create_node))
+    try:
+        assert await asyncio.to_thread(construction_paused.wait, 5)
+        if malformed:
+            real_agent_config._raw_permissions = {"rules": [{"permission": "invalid"}]}
+        await asyncio.wait_for(asyncio.to_thread(cli._cycle_permission_mode), 2)
+    finally:
+        resume_construction.set()
+    node = await asyncio.wait_for(build, 5)
+
+    assert cli.chat_commands.current_node is node
+    assert cli.active_profile == node.permission_manager.active_profile == ("normal" if malformed else "auto")
+    assert node.permission_manager.check_permission("semantic_tools", "upsert_osi_metrics", "chat") == (
+        PermissionLevel.ASK if malformed else PermissionLevel.ALLOW
+    )
+
+
+def test_failed_live_switch_keeps_displayed_profile_and_managers(real_agent_config, mock_llm_create, monkeypatch):
+    real_agent_config.permissions_config = real_agent_config._init_permissions_config({"profile": "normal"})
+    cli = _make_chat_cli(real_agent_config)
+    parent = cli.chat_commands.get_or_create_node()
+    child = parent.sub_agent_task_tool._create_node("explore")
+    old_config = real_agent_config.permissions_config
+    original_switch = child.permission_manager.switch_profile
+
+    def fail_after_rebuild(*args, **kwargs):
+        original_switch(*args, **kwargs)
+        raise RuntimeError("broken plugin")
+
+    monkeypatch.setattr(child.permission_manager, "switch_profile", fail_after_rebuild)
+    cli._cycle_permission_mode()
+
+    assert cli.active_profile == real_agent_config.active_profile_name == "normal"
+    assert real_agent_config.permissions_config is old_config
+    assert parent.permission_manager.active_profile == child.permission_manager.active_profile == "normal"
 
 
 def test_profile_picker_returns_none_is_noop():
@@ -429,3 +549,59 @@ def test_profile_unknown_selection_is_noop():
 
     # Unknown profile name hits the guard, prints error, doesn't switch.
     assert cli.active_profile == "normal"
+
+
+def test_replaced_agent_config_does_not_replay_old_profile_snapshot():
+    """Replacing ``cli.agent_config`` (e.g. after reloading ``agent.yml``) must not replay stale overrides."""
+    from types import SimpleNamespace
+
+    from datus.cli.chat_commands import ChatCommands
+    from datus.cli.repl import DatusCLI
+    from datus.tools.permission.permission_config import PermissionLevel
+
+    # Direction 1: normal -> dangerous on old config, then reload stricter normal config.
+    old_config = _make_agent_config("normal")
+    cli = _FakeCLI(PermissionManager(active_profile="normal"), old_config, profile_responses=[])
+    cli.chat_commands = ChatCommands(cli)
+    cli.chat_commands.current_node = SimpleNamespace(permission_manager=PermissionManager(active_profile="normal"))
+
+    DatusCLI._switch_permission_profile(cli, "dangerous", confirm_dangerous=False, announce=False)
+    assert cli._permission_profile_snapshot == (old_config, "dangerous", None)
+
+    fresh_config = _make_agent_config("normal")
+    fresh_config._raw_permissions = {
+        "profile": "normal",
+        "rules": [{"tool": "db_tools", "pattern": "execute_sql", "permission": "deny"}],
+    }
+    fresh_config.permissions_config = fresh_config._init_permissions_config(fresh_config._raw_permissions)
+    cli.agent_config = fresh_config
+
+    fresh_manager = PermissionManager(global_config=fresh_config.permissions_config, active_profile="normal")
+    cli.chat_commands.current_node = SimpleNamespace(permission_manager=fresh_manager)
+
+    assert fresh_manager.active_profile == "normal"
+    assert cli.active_profile == "normal"
+    assert cli._permission_profile_snapshot is None
+    assert fresh_manager.check_permission("db_tools", "execute_sql", "chat") == PermissionLevel.DENY
+
+    # Direction 2: dangerous -> normal on old config, then reload dangerous config.
+    old_dangerous = _make_agent_config("dangerous")
+    cli_rev = _FakeCLI(PermissionManager(active_profile="dangerous"), old_dangerous, profile_responses=[])
+    cli_rev.chat_commands = ChatCommands(cli_rev)
+    cli_rev.chat_commands.current_node = SimpleNamespace(
+        permission_manager=PermissionManager(active_profile="dangerous")
+    )
+
+    DatusCLI._switch_permission_profile(cli_rev, "normal", confirm_dangerous=False, announce=False)
+    assert cli_rev.active_profile == "normal"
+
+    reloaded_dangerous = _make_agent_config("dangerous")
+    cli_rev.agent_config = reloaded_dangerous
+    reloaded_manager = PermissionManager(
+        global_config=reloaded_dangerous.permissions_config, active_profile="dangerous"
+    )
+    cli_rev.chat_commands.current_node = SimpleNamespace(permission_manager=reloaded_manager)
+
+    assert reloaded_manager.active_profile == "dangerous"
+    assert cli_rev.active_profile == "dangerous"
+    assert cli_rev._permission_profile_snapshot is None

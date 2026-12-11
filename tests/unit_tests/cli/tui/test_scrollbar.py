@@ -119,13 +119,24 @@ def test_drag_without_prior_press_is_ignored():
     assert ctl.dragging is False
 
 
-def test_mouse_up_clears_drag_flag():
+def test_mouse_up_applies_last_track_row_and_clears_drag_flag():
     state = {"offset": 0}
     ctl = _make_controller(total=100, viewport=20, scroll_state=state)
     ctl.handle_event(_mouse(MouseEventType.MOUSE_DOWN, y=5))
     assert ctl.dragging is True
-    ctl.handle_event(_mouse(MouseEventType.MOUSE_UP, y=5))
+    ctl.handle_event(_mouse(MouseEventType.MOUSE_MOVE, y=18))
+    assert 0 < state["offset"] < 80
+    ctl.handle_event(_mouse(MouseEventType.MOUSE_UP, y=19, button=MouseButton.NONE))
     assert ctl.dragging is False
+    assert state["offset"] == 80
+
+
+def test_mouse_up_without_drag_does_not_scroll():
+    state = {"offset": 5}
+    ctl = _make_controller(total=100, viewport=20, scroll_state=state)
+    ctl.handle_event(_mouse(MouseEventType.MOUSE_UP, y=19, button=MouseButton.NONE))
+    assert ctl.dragging is False
+    assert state == {"offset": 5}
 
 
 def test_wheel_events_on_scrollbar_adjust_offset():

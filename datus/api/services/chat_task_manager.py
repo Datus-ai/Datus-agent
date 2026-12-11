@@ -407,6 +407,32 @@ def _merge_delta_run(run: list[SSEEvent]) -> SSEEvent:
     )
 
 
+async def _wait_for_delta_batch(task: "ChatTask", cursor: int, message_id: str, deadline: float) -> None:
+    """With the task condition held, wait for deltas belonging to the active message."""
+    first = task.events[cursor]
+    if task.status != "running" or not _is_thinking_delta(first) or _delta_message_id(first) != message_id:
+        return
+
+    checked = cursor + 1
+
+    def batch_is_ready() -> bool:
+        nonlocal checked
+        if task.status != "running":
+            return True
+        while checked < len(task.events):
+            event = task.events[checked]
+            if not _is_thinking_delta(event) or _delta_message_id(event) != message_id:
+                return True
+            checked += 1
+        return False
+
+    try:
+        async with asyncio.timeout_at(deadline):
+            await task.condition.wait_for(batch_is_ready)
+    except TimeoutError:
+        pass
+
+
 def _fill_database_context(
     agent_config: Optional[AgentConfig],
     catalog: Optional[str] = None,
@@ -814,18 +840,25 @@ class ChatTaskManager:
         self._purge_expired_completed()
         return self._tasks.get(session_id) or self._completed_tasks.get(session_id)
 
-    async def consume_events(self, task: ChatTask, start_from: Optional[int] = None) -> AsyncGenerator[SSEEvent, None]:
+    async def consume_events(
+        self, task: ChatTask, start_from: Optional[int] = None, *, delta_batch_interval: float = 0.0
+    ) -> AsyncGenerator[SSEEvent, None]:
         """Yield events from *task*'s buffer.
 
         If *start_from* is ``None``, resume from the last recorded
         ``consumer_offset`` — but back up by one event so the client
         can safely re-process the last event it may not have fully handled.
+        Opted-in consumers can wait briefly for more deltas after emitting
+        one, but message boundaries and task completion flush immediately.
         """
         if start_from is not None:
             cursor = start_from
         else:
             cursor = max(task.consumer_offset - 1, 0)
 
+        loop = asyncio.get_running_loop()
+        batch_message_id: str | None = None
+        next_delta_at = 0.0
         while True:
             ping_event = None
             async with task.condition:
@@ -841,6 +874,8 @@ class ChatTaskManager:
                                 timestamp=now_utc_iso(),
                             )
                             break  # exit inner loop so ping can be yielded
+                if batch_message_id is not None and cursor < len(task.events) and loop.time() < next_delta_at:
+                    await _wait_for_delta_batch(task, cursor, batch_message_id, next_delta_at)
                 new_events = task.events[cursor:]
                 is_done = task.status != "running"
 
@@ -850,6 +885,13 @@ class ChatTaskManager:
 
             coalesced = _coalesce_deltas(new_events)
             for event in coalesced:
+                if delta_batch_interval:
+                    message_id = _delta_message_id(event) if _is_thinking_delta(event) else None
+                    if message_id is not None and _has_visible_content(event):
+                        batch_message_id = message_id
+                        next_delta_at = loop.time() + delta_batch_interval
+                    elif message_id != batch_message_id:
+                        batch_message_id = None
                 yield event
             cursor += len(new_events)
             task.consumer_offset = cursor

@@ -78,6 +78,8 @@ class FeishuAdapter(ChannelAdapter):
     encryption, heartbeat, and reconnection.
     """
 
+    batch_stream_deltas = True
+
     @property
     def supports_streaming(self) -> bool:
         return True

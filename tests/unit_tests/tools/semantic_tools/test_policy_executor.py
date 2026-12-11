@@ -4,7 +4,6 @@
 """Real local Dosi/SQL execution with fake host policy decisions; no external services."""
 
 import asyncio
-import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,7 +12,6 @@ import pytest
 
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
-from datus.tools.semantic_tools.models import AttributionRequest, AttributionWindow
 from datus.tools.semantic_tools.policy_executor import PolicyMetricExecutor
 from datus.utils.exceptions import DatusException
 
@@ -81,17 +79,6 @@ def execution(tmp_path, monkeypatch):
     return config, PolicyMetricExecutor(config, DosiRuntime.from_agent_config(config)), model
 
 
-def attribution():
-    """Build an attribution request comparing adjacent daily periods."""
-    return AttributionRequest(
-        metric="revenue",
-        dimensions=["orders.region"],
-        time_dimension="metric_time",
-        baseline=AttributionWindow(start="2026-11-02", end="2026-11-03"),
-        current=AttributionWindow(start="2026-11-03", end="2026-11-04"),
-    )
-
-
 def native_request(**extra):
     """Dosi's request for ``attribute_metrics`` / ``attribute_dimensions``, adjacent daily periods."""
     return {
@@ -103,9 +90,7 @@ def native_request(**extra):
 
 
 async def attribute_by(executor, method, region):
-    """One attribution through the executor, by the shipped method or one of the two tools."""
-    if method == "attribute":
-        return await executor.attribute(attribution(), policy_context={"region": region})
+    """One attribution through the executor, by either of the two tools."""
     request = native_request(dimensions=["orders.region"]) if method == "attribute_dimensions" else native_request()
     return await getattr(executor, method)(request, policy_context={"region": region})
 
@@ -182,9 +167,6 @@ async def test_query_and_attribution_share_scope_and_do_not_mutate_shared_model(
         )
         assert len(result.data) == 1
         assert result.data[0]["revenue"] == expected
-        explained = await executor.attribute(attribution(), policy_context={"region": region})
-        assert explained.total_change.current_value == expected
-        assert explained.total_change.baseline_value == baseline
         by_formula = await attribute_by(executor, "attribute_metrics", region)
         assert by_formula["status"] == "complete"
         assert (by_formula["tree"]["baseline"], by_formula["tree"]["current"]) == (baseline, expected)
@@ -207,7 +189,7 @@ async def test_query_denial_never_returns_rows(execution, monkeypatch, denied):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["attribute", "attribute_metrics", "attribute_dimensions"])
+@pytest.mark.parametrize("method", ["attribute_metrics", "attribute_dimensions"])
 @pytest.mark.parametrize("denied", ["context", "metric", "sql"])
 async def test_attribution_denial_never_returns_evidence(execution, monkeypatch, denied, method):
     """Each supported attribution policy stage fails closed when denied."""
@@ -230,18 +212,6 @@ async def test_the_request_where_goes_through_the_metric_policy(execution, monke
     metric_calls = [kwargs for stage, kwargs in calls if stage == "metric"]
     assert metric_calls[0]["where"] == "orders.amount > 150"
     assert (result["tree"]["baseline"], result["tree"]["current"]) == (100, 200)
-
-
-@pytest.mark.asyncio
-async def test_the_shipped_method_is_deprecated(execution, monkeypatch):
-    _, executor, _ = execution
-    install_policy(monkeypatch, kind="metric")
-    # The request models warn too; build the request first so only the executor's warning is checked.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        request = attribution()
-    with pytest.warns(DeprecationWarning, match="PolicyMetricExecutor.attribute is deprecated"):
-        await executor.attribute(request, policy_context={"region": "west"})
 
 
 @pytest.mark.parametrize(
@@ -283,7 +253,7 @@ async def test_dry_run_and_missing_dataset_are_denied_before_execution(execution
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["query", "attribute", "attribute_metrics"])
+@pytest.mark.parametrize("operation", ["query", "attribute_metrics", "attribute_dimensions"])
 @pytest.mark.parametrize("selection", ["datasource", "database", "default_database"])
 async def test_policy_reads_use_runtime_connection_scope(execution, tmp_path, monkeypatch, operation, selection):
     """Native execution, SQL-policy evaluation and connectors use the same selected scope."""
@@ -320,12 +290,8 @@ async def test_policy_reads_use_runtime_connection_scope(execution, tmp_path, mo
             "revenue", policy_context={"region": "west"}, time_start="2026-11-03", time_end="2026-11-04"
         )
         assert result.data[0]["revenue"] == 8
-    elif operation == "attribute":
-        result = await executor.attribute(attribution(), policy_context={"region": "west"})
-        assert result.total_change.current_value == 8
-        assert result.total_change.baseline_value == 10
     else:
-        result = await executor.attribute_metrics(native_request(), policy_context={"region": "west"})
+        result = await attribute_by(executor, operation, "west")
         assert (result["tree"]["baseline"], result["tree"]["current"]) == (10, 8)
     assert connectors and set(connectors) == {("warehouse", "local")}
     sql_calls = [kwargs for stage, kwargs in calls if stage == "sql"]

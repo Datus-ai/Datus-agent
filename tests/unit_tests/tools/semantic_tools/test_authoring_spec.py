@@ -63,15 +63,15 @@ def test_native_authoring_errors_explain_complete_object_repairs():
 
     document = yaml.safe_load(_advanced_model("STARROCKS"))
     metrics = document["metrics"]
-    metrics[2]["expression"]["dialects"][0]["expression"] = "SUM(orders.amount)"
+    metrics[2]["expression"]["sql"] = "SUM(orders.amount)"
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     mismatch = next(e for e in result["compile_errors"] if e["code"] == "derive_expression_mismatch")
     assert "same upsert_osi_metrics batch with expression omitted" in mismatch["hint"]
     second_ratio = copy.deepcopy(metrics[2])
     second_ratio["name"] = "another_ratio"
-    second_ratio["expression"]["dialects"][0]["expression"] = "COUNT(DISTINCT orders.order_id)"
+    second_ratio["expression"]["sql"] = "COUNT(DISTINCT orders.order_id)"
     metrics.append(second_ratio)
-    metrics[3]["expression"]["dialects"][0]["expression"] = "RANK() OVER (ORDER BY SUM(orders.amount))"
+    metrics[3]["expression"]["sql"] = "RANK() OVER (ORDER BY SUM(orders.amount))"
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     window = next(e for e in result["compile_errors"] if e["code"] == "window_in_metric")
     assert "capability-window.yaml" in window["hint"]
@@ -112,6 +112,7 @@ def contract(monkeypatch):
             {"capability": "D-PARAM", "use_when": "Vary a bounded input."},
         ],
         "examples": {"rolling": {"v": "7.3", "window": {"count": 3}, "params": [{"name": "n"}]}},
+        "expression_language": {"rules": ["a / b is a true quotient."], "functions": ["ABS(x) -> x"]},
     }
     monkeypatch.setattr(engine, "datus_authoring_contract", lambda: copy.deepcopy(value))
     monkeypatch.setattr(engine, "datus_extension_version", lambda: "7.3")
@@ -120,6 +121,17 @@ def contract(monkeypatch):
         authoring_spec, "datus_extension_authoring_spec_text", lambda: yaml.safe_dump(value, sort_keys=False)
     )
     return value
+
+
+def test_vendored_core_spec_is_the_ossie_shape_dosi_reads():
+    """The spec Dosi 0.2.3 tracks: nonportable_dialects and relationship cardinality."""
+    documents = [document for document in yaml.safe_load_all(authoring_spec.authoring_spec_text("DUCKDB")) if document]
+    shapes = {key: value for document in documents for key, value in document.items()}
+    assert shapes["version"] == "0.3.0.dev0"
+    assert shapes["cardinalities"] == ["ManyToOne", "OneToOne", "OneToMany"]
+    assert "cardinality" in shapes["relationships"][0]
+    for expression in (shapes["fields"][0]["expression"], shapes["metrics"][0]["expression"]):
+        assert set(expression) == {"sql", "nonportable_dialects"}
 
 
 def test_compact_core_preserves_every_shape_and_enum():
@@ -137,8 +149,10 @@ def test_directory_covers_every_capability_and_points_to_native_rules(contract):
     assert overview["carriers"] == contract["carriers"]
     assert overview["envelope"] == contract["envelope"]
     assert overview["authoring_guidance"] == contract["authoring_guidance"]
+    assert overview["expression_language"] == contract["expression_language"]
     for row in overview["capabilities"]:
         details = yaml.safe_load(documents[row["reference"]])
+        assert "expression_language" not in details
         assert details["capabilities"] == [c for c in contract["capabilities"] if c["key"] == row["key"]]
         assert details["carriers"]["metric"][row["key"]] == contract["carriers"]["metric"][row["key"]]
         assert details["examples"] == contract["examples"]

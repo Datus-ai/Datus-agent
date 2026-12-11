@@ -535,21 +535,21 @@ class PermissionHooks(AgentHooks):
         if not isinstance(live, LivePermissionProfile):
             return await self._check_tool_start(context, agent, tool)
         while True:
-            changed = live.changed
-            check = asyncio.create_task(self._check_tool_start(context, agent, tool))
-            notification = asyncio.create_task(changed.wait())
+            generation, notification = live.watch()
+            with live.bind_gate(generation):
+                check = asyncio.create_task(self._check_tool_start(context, agent, tool))
             try:
-                done, _ = await asyncio.wait((check, notification), return_when=asyncio.FIRST_COMPLETED)
-                if check in done and not changed.is_set():
-                    return await check
-                # Only the permission gate is restarted, never the tool itself.
-                check.cancel("permission_mode_changed")
-                await asyncio.gather(check, return_exceptions=True)
+                await asyncio.wait((check, notification), return_when=asyncio.FIRST_COMPLETED)
             finally:
-                for pending in (check, notification):
-                    if not pending.done():
-                        pending.cancel()
-                await asyncio.gather(check, notification, return_exceptions=True)
+                live.unwatch(notification)
+                if not check.done():
+                    if live.generation != generation:
+                        check.cancel("permission_mode_changed")
+                    else:
+                        check.cancel()
+                await asyncio.gather(check, return_exceptions=True)
+            if live.generation == generation:
+                return check.result()
 
     async def _check_tool_start(self, context, agent, tool) -> None:
         """Intercept ALL tool calls for permission checking.

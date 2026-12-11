@@ -29,7 +29,7 @@ APPLY_FILTER_QUERY = Query(True, description="Whether to apply tool filtering")
     "/servers",
     response_model=Result[Dict[str, Any]],
     summary="List MCP Servers",
-    description="List all MCP servers with optional filtering by type",
+    description="List MCP servers with optional filtering by type. Header names are shown; values are redacted.",
 )
 async def list_servers(
     svc: ServiceDep,
@@ -43,7 +43,7 @@ async def list_servers(
     "/servers",
     response_model=Result[Dict[str, Any]],
     summary="Add MCP Server",
-    description="Add a new MCP server configuration",
+    description="Add an MCP server configuration. The response shows header names but redacts values.",
 )
 async def add_server(
     server_config: AddServerInput,

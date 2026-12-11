@@ -60,7 +60,7 @@ subject/semantic_models/duckdb_demo/bank_failures.yml
 下面的 dataset 来自 Datus `duckdb-demo.duckdb` 示例数据库上的真实生成结果，展示了 Dosi 当前使用的 OSI 结构：
 
 ```yaml
-version: 0.2.0.dev0
+version: 0.3.0.dev0
 name: bank_failures
 datasets:
   - name: bank_failures
@@ -70,37 +70,29 @@ datasets:
     fields:
       - name: bank
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Bank
+          sql: Bank
         description: 倒闭银行名称
       - name: state
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: State
+          sql: State
         description: 银行所在州（美国州代码）
       - name: date
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Date
+          sql: Date
         dimension:
           is_time: true
         description: 银行倒闭日期
-        custom_extensions:
+        nonportable_extensions:
           - vendor_name: DATUS
-            data: '{"v":"1.4","time_granularity":"day"}'
+            data: {"v":"1.4","time_granularity":"day"}
       - name: assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: '"Assets ($mil.)"'
+          sql: '"Assets ($mil.)"'
         label: Assets ($mil.)
         description: 倒闭时资产总额（百万美元）
-    custom_extensions:
+    nonportable_extensions:
       - vendor_name: DATUS
-        data: '{"v":"1.4","time_dimension":"date"}'
+        data: {"v":"1.4","time_dimension":"date"}
 relationships: []
 metrics: []
 ```
@@ -109,7 +101,7 @@ metrics: []
 
 - 模型直接定义在根节点，包含 `version`、`name` 和 `datasets`。
 - 物理 dataset 的 `source` 使用带限定的表名。只有查询结果本身是稳定业务 dataset 时，才使用可复用查询作为 source。
-- 表达式使用 `expression.dialects[]`，dialect 应与当前 datasource 匹配，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE` 或 `STARROCKS`。
+- 表达式写在 `expression.sql` 中，使用 Ossie SQL，在各种数据库上写法一样。只有 Ossie SQL 写不出的数据库专有写法，才放进 `expression.nonportable_dialects[]` 条目，并标上当前 datasource 的方言，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE` 或 `STARROCKS`；这样的表达式不再写 `sql`。
 - `primary_key` 和 `unique_keys` 只记录经过确认的键；Datus 不会根据列名或单条查询臆测主键。
 - 时间 field 使用 `dimension.is_time: true`，源数据粒度由 DATUS `time_granularity` extension 表达。
 - Relationship 属于 semantic model，而不是某个 dataset。`from_columns` 与 `to_columns` 按位置配对，目标列必须是完整且经过确认的键。
@@ -126,24 +118,24 @@ relationships:
     to: customers
     from_columns: [customer_id]
     to_columns: [customer_id]
-    custom_extensions:
+    nonportable_extensions:
       - vendor_name: DATUS
-        data: '{"v":"1.4","join_type":"left"}'
+        data: {"v":"1.4","join_type":"left"}
 ```
 
 `from` 通常是多的一侧，`to` 是一的一侧。使用复合键时，两侧需要按相同顺序列出全部组成列。
 
 ## DATUS extension
 
-`custom_extensions` 是 OSI 为厂商行为预留的扩展机制。DATUS entry 在保持文档符合 OSI 的同时，增加 Dosi 使用的执行或展示提示。
+`nonportable_extensions` 是 OSI 为厂商行为预留的扩展机制。DATUS entry 在保持文档符合 OSI 的同时，增加 Dosi 使用的执行或展示提示。
 
 ```yaml
-custom_extensions:
+nonportable_extensions:
   - vendor_name: DATUS
-    data: '{"v":"1.4","time_dimension":"date"}'
+    data: {"v":"1.4","time_dimension":"date"}
 ```
 
-`data` 是 JSON 字符串，不是嵌套 YAML 对象。`semantic_modeling` 会写入已安装 engine 所需的 extension 版本，因此应保留生成的版本值。
+`data` 必须是对象，不能是 JSON 编码的字符串。可以像上面那样写在一行，也可以写成多行缩进的 YAML 对象，两种写法是同一个对象。`semantic_modeling` 会写入已安装 engine 所需的 extension 版本，因此应保留生成的版本值。
 
 常见的语义模型 extension 包括：
 

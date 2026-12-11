@@ -19,6 +19,9 @@ from datus.tools.func_tool._visual_artifact_helpers import (
     utc_now_iso,
 )
 from datus.tools.func_tool.base import FuncToolResult
+from datus.utils.loggings import get_logger
+
+logger = get_logger(__name__)
 
 
 def studio_edit_targets(message: str, kind: str) -> list[str]:
@@ -77,6 +80,7 @@ class VisualArtifactTarget:
             if self.requested_slug or self.slug:
                 return FuncToolResult(success=0, error="This turn already targets an artifact")
             if not ARTIFACT_SLUG_RE.fullmatch(slug):
+                logger.warning("Invalid %s slug for artifact creation: %.160r (length=%d)", self.kind, slug, len(slug))
                 return FuncToolResult(success=0, error=f"slug must match {ARTIFACT_SLUG_RE.pattern}")
             try:
                 if factory is not None:
@@ -103,7 +107,12 @@ class VisualArtifactTarget:
                     with artifact_write_lock(directory):
                         if directory.exists():
                             return FuncToolResult(
-                                success=0, error=f"{relative} already exists. Use its slug to edit it."
+                                success=0,
+                                error=(
+                                    f"{relative} already exists. To create a new {self.kind}, run "
+                                    f"glob('{self.kind}s/*/manifest.json'), choose an unused slug, and retry. "
+                                    f"To edit this {self.kind}, use its existing slug."
+                                ),
                             )
                         staged.rename(directory)
             except OSError as exc:

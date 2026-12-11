@@ -265,6 +265,8 @@ class DatusApp:
         # MOUSE_UP and :class:`BufferedOutputControl` consults it to
         # paint a reverse-video highlight on the selected rows.
         self._selection = TranscriptSelection()
+        # An empty release resumes following if the drag started at or scrolled to the bottom.
+        self._selection_was_at_bottom: bool = False
         # Direction-state for "drag past the viewport edge → keep
         # extending the selection while auto-scrolling". The actual
         # ticking loop lives in :meth:`_selection_autoscroll_loop`.
@@ -699,6 +701,7 @@ class DatusApp:
         if not stripped:
             return False
         queue.push(stripped)
+        self._resume_output_for_input()
         buffer.reset()
         if app is not None:
             app.invalidate()
@@ -982,26 +985,33 @@ class DatusApp:
         return Point(x=0, y=max(0, min(total - 1, scroll)))
 
     def _scroll_output_up(self, rows: int) -> None:
-        """Shift viewport up by ``rows``; disengage sticky-bottom."""
+        """Shift the viewport up by ``rows`` when output overflows."""
+        max_off = self._output_max_scroll()
+        if max_off <= 0:
+            return
+        self._selection_was_at_bottom = False
         rows = max(1, rows)
         if self._output_at_bottom:
             # Snapshot the current bottom-anchored position so the
             # very first wheel-up tick moves visible content
             # immediately (otherwise we'd start from a stale 0 offset
             # and the user would feel a pause before the jump).
-            self._output_scroll_offset = self._output_max_scroll()
+            self._output_scroll_offset = max_off
             self._output_at_bottom = False
         self._output_scroll_offset = max(0, self._output_scroll_offset - rows)
 
     def _scroll_output_down(self, rows: int) -> None:
-        """Shift viewport down by ``rows``; re-engage sticky-bottom on overshoot."""
+        """Shift the viewport down; resume following at the bottom outside a drag."""
         rows = max(1, rows)
         if self._output_at_bottom:
             return  # already at bottom; nothing to do
         max_off = self._output_max_scroll()
         new_off = self._output_scroll_offset + rows
         if new_off >= max_off:
-            self._output_at_bottom = True
+            if self._selection.dragging:
+                self._selection_was_at_bottom = True
+            else:
+                self._output_at_bottom = True
             self._output_scroll_offset = max_off
         else:
             self._output_scroll_offset = new_off
@@ -1018,6 +1028,9 @@ class DatusApp:
         max_off = self._output_max_scroll()
         offset = max(0, min(int(offset), max_off))
         self._output_scroll_offset = offset
+        if self._selection.dragging:
+            self._selection_was_at_bottom = offset >= max_off
+            return
         self._output_at_bottom = offset >= max_off and max_off > 0
         # Special case: when content fits the viewport (max_off == 0) we
         # stay in sticky-bottom mode by default so new output continues
@@ -1094,6 +1107,7 @@ class DatusApp:
                 clicks = self._output_click_tracker.register(point.line, point.column)
                 self._clear_other_selections(keep="output")
                 self._selection_autoscroll.disarm()
+                self._selection_was_at_bottom = self._output_at_bottom
                 # Disengage sticky-bottom so output growth doesn't yank
                 # the rows out from under the dragging pointer.
                 if self._output_at_bottom:
@@ -1140,20 +1154,17 @@ class DatusApp:
         :meth:`_finalize_output_selection` handles copy + repaint exactly
         like a drag release would.
         """
-        if self._output_buffer is None:
-            return
-        snap = self._output_buffer.snapshot()
-        fragments = snap.get_line(point.line) if 0 <= point.line < snap.total else []
-        text = fragment_plain_text(fragments)
-        if whole_line:
-            bounds = (0, len(text)) if text else None
-        else:
-            bounds = word_bounds_at(text, point.column)
+        bounds = None
+        if self._output_buffer is not None:
+            snap = self._output_buffer.snapshot()
+            fragments = snap.get_line(point.line) if 0 <= point.line < snap.total else []
+            text = fragment_plain_text(fragments)
+            bounds = (0, len(text)) if whole_line else word_bounds_at(text, point.column)
         if bounds is None or bounds[0] >= bounds[1]:
             self._selection.clear()
-            return
-        self._selection.begin(SelectionPoint(line=point.line, column=bounds[0]))
-        self._selection.update_head(SelectionPoint(line=point.line, column=bounds[1]))
+        else:
+            self._selection.begin(SelectionPoint(line=point.line, column=bounds[0]))
+            self._selection.update_head(SelectionPoint(line=point.line, column=bounds[1]))
         self._finalize_output_selection()
 
     def _selection_point_from_event(self, event: MouseEvent) -> Optional[SelectionPoint]:
@@ -1298,6 +1309,7 @@ class DatusApp:
         if keep != "output":
             self._selection.clear()
             self._selection_autoscroll.disarm()
+            self._selection_was_at_bottom = False
         for name, region in self._selection_regions.items():
             if name != keep:
                 region.selection.clear()
@@ -1309,9 +1321,23 @@ class DatusApp:
         """Close out the scrollback drag; copy the covered text if any."""
         self._selection.finish()
         self._selection_autoscroll.disarm()
+        text = ""
         if not self._selection.is_empty() and self._output_buffer is not None:
-            self._copy_selection_text(extract_selection_text(self._output_buffer, self._selection))
+            text = extract_selection_text(self._output_buffer, self._selection)
+        if text:
+            self._copy_selection_text(text)
+        elif self._selection_was_at_bottom:
+            self._output_at_bottom = True
+        self._selection_was_at_bottom = False
         self._app.invalidate()
+
+    def _resume_output_for_input(self) -> None:
+        """Follow new output after accepting input and cancel any unfinished drag."""
+        if self._selection.dragging:
+            self._selection.clear()
+        self._selection_autoscroll.disarm()
+        self._selection_was_at_bottom = False
+        self._output_at_bottom = True
 
     def _region_mouse_dispatch(self, region: SelectableRegion, event: MouseEvent):  # noqa: ANN201
         """Route a pane's mouse event through the cross-region drag rules.
@@ -1441,7 +1467,7 @@ class DatusApp:
         """Send ``event`` to :class:`ScrollbarController` from a non-gutter window.
 
         ``event.position.y`` arriving via the output pane is the UIContent
-        line index, so subtracting ``vertical_scroll`` recovers the row
+        line index, so subtracting the rendered scroll offset recovers the row
         within the shared viewport — which equals the row index in the
         scrollbar's own 1-col content. For events from the status bar
         (always 1 row tall, sitting *below* the gutter) pass
@@ -1455,7 +1481,11 @@ class DatusApp:
         elif row_override == "top":
             row = 0
         else:
-            vertical_scroll = self._get_output_scroll(self._output_window)
+            # Mouse coordinates still refer to the last frame if a redraw is pending.
+            render_info = self._output_window.render_info
+            vertical_scroll = (
+                render_info.vertical_scroll if render_info is not None else self._get_output_scroll(self._output_window)
+            )
             row = max(0, min(viewport - 1, int(event.position.y) - vertical_scroll))
         forwarded = MouseEvent(
             position=Point(x=0, y=row),
@@ -2091,6 +2121,7 @@ class DatusApp:
             if self._agent_running.is_set():
                 return None
             self._agent_running.set()
+        self._resume_output_for_input()
         if self._loop is None:
             # Application has not started yet — run synchronously.
             try:
@@ -2183,7 +2214,7 @@ class DatusApp:
         and updates the selection head to follow the new bottom/top
         edge, so the highlight extends as if the cursor stayed pinned
         to the off-screen mouse position. Auto-disarms once the viewport
-        hits the top (offset=0) or bottom (sticky-bottom re-engaged).
+        hits the top or bottom of the current output.
         """
         try:
             while True:
@@ -2204,13 +2235,11 @@ class DatusApp:
                     self._scroll_output_up(1)
                     new_row = self._get_output_scroll(self._output_window)
                 else:
-                    if self._output_at_bottom:
-                        # Sticky-bottom: no further content below.
-                        self._selection_autoscroll.disarm()
-                        continue
                     self._scroll_output_down(1)
                     viewport = max(1, self._output_viewport_rows())
                     new_row = self._get_output_scroll(self._output_window) + viewport - 1
+                    if self._output_scroll_offset >= self._output_max_scroll():
+                        self._selection_autoscroll.disarm()
                 total = int(self._output_line_count_fn())
                 if total > 0:
                     new_row = max(0, min(new_row, total - 1))

@@ -52,6 +52,8 @@ class WeComAdapter(ChannelAdapter):
     simultaneous conversations cannot accidentally reply to each other's req_id.
     """
 
+    batch_stream_deltas = True
+
     def __init__(self, channel_id, config, bridge, channel_config=None):
         super().__init__(channel_id, config, bridge, channel_config)
         self._bot_id = config.get("bot_id", "")

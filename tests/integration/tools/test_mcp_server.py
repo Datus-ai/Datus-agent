@@ -27,6 +27,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 import pytest_asyncio
 import uvicorn
@@ -36,7 +37,7 @@ from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamablehttp_client
 from sse_starlette.sse import AppStatus
 
-from datus.mcp_server import DatusMCPServer, create_dynamic_app, create_server
+from datus.mcp_server import DatusMCPServer, _standalone_mcp_app, create_dynamic_app, create_server
 from datus.utils.loggings import get_logger
 from tests.helpers.mcp_stdio import StdioTestServer
 
@@ -89,7 +90,7 @@ async def start_uvicorn(app, port: int) -> tuple:
 
     config = uvicorn.Config(
         app=app,
-        host="127.0.0.1",
+        host="127.0.0.1",  # audit-noqa: hardcoded_localhost (in-process server on an ephemeral port)
         port=port,
         log_level="warning",
         timeout_graceful_shutdown=5,
@@ -159,12 +160,63 @@ async def mcp_http_session(url: str):
 
 
 @asynccontextmanager
-async def mcp_sse_session(url: str):
+async def mcp_sse_session(url: str, headers: dict[str, str] | None = None):
     """Context manager that yields an initialized MCP ClientSession over SSE."""
-    async with sse_client(url=url) as (read, write):
+    async with sse_client(url=url, headers=headers) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             yield session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_standalone_loopback_development_connects_without_authorization(transport, monkeypatch):
+    monkeypatch.delenv("DATUS_MCP_TOKEN", raising=False)
+    port = find_free_port()
+    host = "127.0.0.1"  # audit-noqa: hardcoded_localhost (loopback is part of the local-dev contract)
+    app = create_dynamic_app(config_path=CONFIG_PATH, transport=transport)
+    server, task = await start_uvicorn(_standalone_mcp_app(app, host, local_dev=True), port)
+    connect, path = (mcp_http_session, "mcp") if transport == "http" else (mcp_sse_session, "sse")
+    try:
+        async with asyncio.timeout(10), connect(f"http://{host}:{port}/{path}/ssb_sqlite") as session:
+            tools = await session.list_tools()
+            assert DYNAMIC_EXPECTED_TOOLS <= {tool.name for tool in tools.tools}
+    finally:
+        await stop_uvicorn(server, task)
+
+
+@pytest.mark.asyncio
+async def test_standalone_sse_requires_bearer_on_message_endpoint(monkeypatch):
+    token = "test-mcp-token"
+    monkeypatch.setenv("DATUS_MCP_TOKEN", token)
+    auth = {"Authorization": f"Bearer {token}"}
+    port = find_free_port()
+    host = "127.0.0.1"  # audit-noqa: hardcoded_localhost (in-process server on an ephemeral port)
+    base_url = f"http://{host}:{port}"
+    sse_path = "/sse/ssb_sqlite"
+    app = create_dynamic_app(config_path=CONFIG_PATH, transport="sse")
+    server, task = await start_uvicorn(_standalone_mcp_app(app, host, local_dev=False), port)
+    try:
+        async with asyncio.timeout(10), httpx.AsyncClient(base_url=base_url) as client:
+            # Discover the live message endpoint from the authenticated stream.
+            async with client.stream("GET", sse_path, headers=auth) as stream:
+                stream.raise_for_status()
+                lines = stream.aiter_lines()
+                assert await anext(lines) == "event: endpoint"
+                data = await anext(lines)
+                assert data.startswith("data: ")
+                message_path = data.removeprefix("data: ")
+                for headers in ({}, {"Authorization": "Bearer incorrect"}):
+                    response = await client.post(message_path, headers=headers)
+                    assert response.status_code == 401
+                    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+        # SDK initialization and tool listing both send authenticated follow-up POSTs.
+        async with asyncio.timeout(10), mcp_sse_session(base_url + sse_path, headers=auth) as session:
+            tools = await session.list_tools()
+            assert DYNAMIC_EXPECTED_TOOLS <= {tool.name for tool in tools.tools}
+    finally:
+        await stop_uvicorn(server, task)
 
 
 def parse_tool_result(result) -> dict:

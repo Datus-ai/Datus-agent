@@ -145,7 +145,7 @@ def bound_editor(tmp_path, request):
     from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 
     document = {
-        "version": getattr(request, "param", None) or load_binding().SPEC_VERSION,
+        "version": getattr(request, "param", None) or "0.3.0.dev0",
         "name": "sales",
         "datasets": [
             {
@@ -192,7 +192,12 @@ def _datus_extension(**payload):
 
 
 def _derived_metric(name, **derive):
-    return {"name": name, "custom_extensions": _datus_extension(derive=derive)}
+    return {
+        "name": name,
+        "nonportable_extensions": [
+            {"vendor_name": "DATUS", "data": {"v": datus_extension_version(), "derive": derive}}
+        ],
+    }
 
 
 @pytest.fixture
@@ -234,15 +239,12 @@ async def test_upsert_materializes_same_batch_filter_and_compose(bound_editor, m
     validation = materializing_binding.validate(original.decode())
     assert validation["valid"], validation
     persisted = yaml.safe_load(original)
+    assert persisted["version"] == "0.3.0.dev0"
     metrics = {metric["name"]: metric for metric in persisted["metrics"]}
     filtered_sql = "SUM(CASE WHEN orders.amount > 0 THEN orders.amount END)"
     for name, expected_sql in {"positive": filtered_sql, "double_positive": f"{filtered_sql} * 2"}.items():
         expression = metrics[name]["expression"]
-        expected = (
-            {"sql": expected_sql}
-            if document["version"] == "0.3.0.dev0" and dialect == "ANSI_SQL"
-            else _expression(expected_sql, dialect)
-        )
+        expected = {"sql": expected_sql} if dialect == "ANSI_SQL" else _expression(expected_sql, dialect)
         assert expression == expected
 
     retry = await tool.on_invoke_tool(None, args)
@@ -250,11 +252,10 @@ async def test_upsert_materializes_same_batch_filter_and_compose(bound_editor, m
     assert retry["result"]["unchanged"] == ["double_positive", "positive", "gross"]
     assert target.read_bytes() == original
 
-    extension_key = "nonportable_extensions" if document["version"] == "0.3.0.dev0" else "custom_extensions"
-    persisted_uids = {}
-    for name in ("double_positive", "positive", "gross"):
-        data = metrics[name][extension_key][0]["data"]
-        persisted_uids[name] = (json.loads(data) if isinstance(data, str) else data)["uid"]
+    persisted_uids = {
+        name: metrics[name]["nonportable_extensions"][0]["data"]["uid"]
+        for name in ("double_positive", "positive", "gross")
+    }
     assert set(prepare_metric_uids(persisted)) == metrics.keys() - persisted_uids.keys()
     assert {name: metric_uid(metrics[name]) for name in persisted_uids} == persisted_uids
     assert len({metric_uid(metric) for metric in metrics.values()} - {""}) == len(metrics)
@@ -432,7 +433,8 @@ def test_malformed_objects_never_mutate_the_bound_model(bound_editor, method, pa
     ],
 )
 @pytest.mark.parametrize(
-    "content", [b"[]\n", b"name: sales\n", b"datasets: wrong\nmetrics: wrong\n", b"[unclosed", b"\xff"]
+    "content",
+    [b"[]\n", b"name: sales\n", b"version: 0.3.0.dev0\ndatasets: wrong\nmetrics: wrong\n", b"[unclosed", b"\xff"],
 )
 def test_corrupt_models_are_preserved_for_repair(bound_editor, method, parameter, payload, content):
     """Invalid existing documents must not be silently replaced by a valid batch."""

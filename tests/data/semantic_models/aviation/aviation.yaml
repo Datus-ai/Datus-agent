@@ -504,9 +504,7 @@ metrics:
   - name: pct_flights_with_open_alert
     description: Share of flights with an OPEN alert, in percent (cross-dataset ratio at flight grain)
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: 100.0 * COUNT(DISTINCT CASE WHEN flight_alerts.status = 'OPEN' THEN flight_alerts.flight_id END) / COUNT(flights.flight_id)
+      sql: 100.0 * COUNT(DISTINCT CASE WHEN flight_alerts.status = 'OPEN' THEN flight_alerts.flight_id END) / COUNT(flights.flight_id)
   # --- sensor_readings grain ---
   - name: reading_count
     description: Sensor readings

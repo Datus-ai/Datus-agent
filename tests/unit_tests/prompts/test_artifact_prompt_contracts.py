@@ -121,8 +121,8 @@ def visual_node_factory(request, real_agent_config, mock_llm_create):
     kind = node_cls.ARTIFACT_KIND
     name = f"gen_visual_{kind}"
 
-    def make_node(requested_slug: str | None, tool_config: str):
-        real_agent_config.agentic_nodes[name]["tools"] = f"db_tools.*,{tool_config}"
+    def make_node(requested_slug: str | None, tool_config: str, db_tools: str = "db_tools.*"):
+        real_agent_config.agentic_nodes[name]["tools"] = f"{db_tools},{tool_config}"
         node = node_cls(node_id=name, description=name, node_type=name, agent_config=real_agent_config, node_name=name)
         node._prepare_artifacts(input_cls(user_message="Show school counts", **{f"{kind}_slug": requested_slug}))
         node._prepare_turn_tools()
@@ -163,6 +163,44 @@ def test_visual_artifact_prompt_tracks_mounted_metric_search(visual_node_factory
     assert ("search_metrics" in prompt) is exposed
     assert ("`search_metrics` — find metrics by keyword." in prompt) is exposed
     assert ("`search_metrics(query_text, subject_path)`" in prompt) is exposed
+
+
+@pytest.mark.parametrize(
+    ("db_tools", "schema_tools"),
+    [
+        ("db_tools.*", {"list_tables", "describe_table"}),
+        ("db_tools.execute_sql", set()),
+        ("db_tools.execute_sql,db_tools.list_tables", {"list_tables"}),
+        ("db_tools.execute_sql,db_tools.describe_table", {"describe_table"}),
+    ],
+    ids=["full", "sql-only", "sql-and-list", "sql-and-describe"],
+)
+def test_visual_artifact_prompt_tracks_mounted_schema_tools(visual_node_factory, db_tools, schema_tools):
+    make_node, _, _ = visual_node_factory
+    node = make_node(None, "semantic_tools.*,context_search_tools.*", db_tools=db_tools)
+    schema_names = {"list_tables", "describe_table"}
+    assert {tool.name for tool in node.tools} & schema_names == schema_tools
+
+    prompt = node._get_session_system_prompt()
+    database_tools = prompt.split("**Database Tools:**", 1)[1].split("\n**", 1)[0]
+    workflow = prompt.split("## Workflow", 1)[1]
+    discovery, probe_and_save = workflow.split("\n5. **Discover context", 1)[1].split("\n6. **Probe**", 1)
+    probe = probe_and_save.split("\n7. ", 1)[0]
+    for section in (prompt, database_tools, discovery):
+        assert {name for name in schema_names if f"`{name}`" in section} == schema_tools
+    rule_nine = re.search(r"^9\. \*\*Metrics are the source of truth.*$", prompt, re.MULTILINE)
+    assert {name for name in schema_names if rule_nine and f"`{name}`" in rule_nine[0]} == (
+        schema_tools if node.ARTIFACT_KIND == "dashboard" else set()
+    )
+
+    assert "metrics FIRST" in discovery
+    assert "when no metric or reference SQL fits" in discovery
+    assert "`fallback_reason`" in discovery
+    assert "`candidate_metrics`" in discovery
+    assert "`execute_sql`" in probe and "size the data" in probe
+    assert all(name not in probe for name in schema_names)
+    assert "confirm tables and columns exist" not in probe
+    assert "**Probe unit conventions too**" in probe
 
 
 def test_visual_artifact_chart_card_examples_pass_render_validation():
