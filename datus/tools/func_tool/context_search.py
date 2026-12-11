@@ -100,10 +100,16 @@ class ContextSearchTools:
         context = SubAgentConfig.model_validate(raw).scoped_context if raw else None
         return context if context and context.subjects_by_datasource is not None else None
 
-    def _require_subject_datasource(self, datasource: str) -> None:
+    def _needs_subject_routing(self, datasource: Optional[str]) -> bool:
+        """Use the bound readers for the default lookup, including its reference templates."""
+        if not datasource:
+            return False
         context = self._grouped_context()
+        if context is None and datasource == self.metric_rag.datasource_id:
+            return False
         if context is None or datasource not in context.subjects_by_datasource:
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+        return True
 
     @property
     def has_metrics(self) -> bool:
@@ -253,8 +259,7 @@ class ContextSearchTools:
         """
         try:
             # Collect entries from the new subject-path index (decoupled from the metric/sql payload tables).
-            if datasource:
-                self._require_subject_datasource(datasource)
+            if self._needs_subject_routing(datasource):
                 metrics_entries = MetricRAG(self.agent_config, self.sub_agent_name, datasource).search_all_metrics(
                     select_fields=["name"]
                 )
@@ -338,8 +343,7 @@ class ContextSearchTools:
         subject_path = normalize_null(subject_path)
         try:
             store = self.metric_rag
-            if datasource:
-                self._require_subject_datasource(datasource)
+            if self._needs_subject_routing(datasource):
                 store = MetricRAG(self.agent_config, self.sub_agent_name, datasource)
             metrics = store.search_metrics(
                 query_text=query_text,
@@ -396,8 +400,7 @@ class ContextSearchTools:
         subject_path = normalize_null(subject_path)
         try:
             store = self.reference_sql_store
-            if datasource:
-                self._require_subject_datasource(datasource)
+            if self._needs_subject_routing(datasource):
                 store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
             result = store.search_reference_sql(
                 query_text=query_text,
@@ -436,8 +439,7 @@ class ContextSearchTools:
         name = normalize_null(name) or ""
         try:
             store = self.reference_sql_store
-            if datasource:
-                self._require_subject_datasource(datasource)
+            if self._needs_subject_routing(datasource):
                 store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
             result = store.get_reference_sql_detail(
                 subject_path=subject_path, name=name, selected_fields=["name", "sql", "summary", "tags"]

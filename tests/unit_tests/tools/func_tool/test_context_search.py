@@ -291,6 +291,46 @@ class TestSearchSemanticObjects:
         assert "vector search error" in result.error
 
 
+@pytest.mark.parametrize(
+    "method, arguments",
+    [
+        ("list_subject_tree", {}),
+        ("search_metrics", {"query_text": "sales"}),
+        ("search_reference_sql", {"query_text": "sales"}),
+        ("get_reference_sql", {"subject_path": ["Sales"], "name": "orders"}),
+    ],
+)
+def test_explicit_current_datasource_uses_bound_subject_readers(build_tools, method, arguments):
+    entry = {"subject_path": ["Sales"], "name": "orders"}
+    tools, metrics, _, _ = build_tools(
+        metric_cfg={"entries": [entry], "search_return": [entry]},
+        sql_cfg={"search_return": [entry], "detail_return": [entry]},
+        template_cfg={"entries": [{"subject_path": ["Ops"], "name": "forecast"}]},
+        sub_agent_name="chat",
+    )
+    metrics.datasource_id = "warehouse"
+    call = getattr(tools, method)
+    default = call(**arguments)
+    assert default.success and default.result
+    assert call(**arguments, datasource="warehouse") == default
+    assert not call(**arguments, datasource="other").success
+
+    tools.agent_config.sub_agent_config.return_value = {"scoped_context": {"subjects_by_datasource": {}}}
+    assert not call(**arguments, datasource="warehouse").success
+
+
+def test_grouped_metric_search_reads_the_selected_datasource(build_tools):
+    tools, _, _, _ = build_tools(sub_agent_name="analyst")
+    tools.agent_config.sub_agent_config.return_value = {
+        "scoped_context": {"subjects_by_datasource": {"sales": [{"kind": "metric", "path": ["Sales", "orders"]}]}}
+    }
+    with patch("datus.tools.func_tool.context_search.MetricRAG") as reader:
+        reader.return_value.search_metrics.return_value = [{"subject_path": ["Sales"], "name": "orders"}]
+        result = tools.search_metrics("orders", datasource="sales")
+    reader.assert_called_once_with(tools.agent_config, "analyst", "sales")
+    assert result.success == 1 and [entry["name"] for entry in result.result] == ["orders"]
+
+
 class TestListSubjectTree:
     def test_empty_stores_return_empty_tree(self, build_tools):
         tools, _, _, _ = build_tools()

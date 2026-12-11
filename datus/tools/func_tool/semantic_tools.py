@@ -793,9 +793,12 @@ class SemanticTools:
         from copy import copy
 
         grouped = self._grouped_subjects()
+        is_current = datasource == self._query_datasource()
+        if grouped is None and is_current:
+            return self
         if grouped is None or datasource not in grouped or datasource not in self.agent_config.services.datasources:
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        if datasource == self._query_datasource():
+        if is_current:
             return self
         routed = copy(self)
         routed._runtime_db_context_provider = None

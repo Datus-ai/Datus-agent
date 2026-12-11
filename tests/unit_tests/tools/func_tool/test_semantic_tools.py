@@ -3027,6 +3027,24 @@ def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool
     assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
 
 
+def test_explicit_current_datasource_uses_turn_runtime(semantic_tools, monkeypatch):
+    tool = semantic_tools
+    tool.set_runtime_db_context({"datasource": "turn_source"})
+    runtime = Mock(describe_dataset=AsyncMock(return_value={"description": "current orders"}))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    default = tool.get_dataset("orders")
+    assert default.success and "current orders" in default.result
+    assert tool.get_dataset("orders", datasource="turn_source") == default
+    assert not tool.get_dataset("orders", datasource=tool.agent_config.current_datasource).success
+
+
+def test_empty_group_denies_explicit_current_datasource(grouped_tool):
+    tool, scope = grouped_tool
+    scope.subjects_by_datasource.clear()
+    result = tool.get_dataset("orders", datasource="ns1")
+    assert not result.success and "outside the subject scope" in result.error
+
+
 def test_get_dataset_uses_the_selected_datasource_runtime(grouped_tool, monkeypatch):
     tool, _ = grouped_tool
     runtimes = {
