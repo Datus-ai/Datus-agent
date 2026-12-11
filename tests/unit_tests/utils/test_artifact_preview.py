@@ -2,10 +2,16 @@
 # Licensed under the Apache License, Version 2.0.
 """Preview summaries preserve provenance without reopening committed result rows."""
 
+import hashlib
 import json
 from pathlib import Path
 
-from datus.utils.artifact_preview import cache_result_metadata, read_preview_file, result_metadata
+from datus.utils.artifact_preview import (
+    cache_result_metadata,
+    cache_verified_result_metadata,
+    read_preview_file,
+    result_metadata,
+)
 
 
 def test_cached_summary_skips_large_result_reads_and_invalidates_on_edit(tmp_path: Path, monkeypatch):
@@ -45,3 +51,14 @@ def test_only_result_json_is_projected(tmp_path: Path):
     path.write_text(content)
     assert read_preview_file(path, "render/settings.json") == content
     assert read_preview_file(path, "queries/sales.params.json") == content
+
+
+def test_superseded_query_cannot_publish_a_stale_summary(tmp_path):
+    path = tmp_path / "queries" / "report.json"
+    path.parent.mkdir()
+    previous = '{"rows":[1]}'
+    current = '{"rows":[2]}'
+    path.write_text(current, encoding="utf-8")
+    cache_verified_result_metadata(path, result_metadata(previous), hashlib.sha256(previous.encode()).hexdigest())
+    assert not (tmp_path / ".datus" / "preview" / path.name).exists()
+    assert read_preview_file(path, "queries/report.json") == result_metadata(current)

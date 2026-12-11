@@ -55,6 +55,11 @@ def _metadata_path(path: Path) -> Path:
 
 def cache_result_metadata(path: Path, content: str) -> None:
     """Write a disposable summary after the authoritative result is committed."""
+    cache_verified_result_metadata(path, result_metadata(content), hashlib.sha256(content.encode("utf-8")).hexdigest())
+
+
+def cache_verified_result_metadata(path: Path, metadata: str, revision: str) -> None:
+    """Publish the summary only if the committed file still matches its source bytes."""
     target = _metadata_path(path)
     temporary = None
     try:
@@ -64,9 +69,11 @@ def cache_result_metadata(path: Path, content: str) -> None:
         fingerprint = _fingerprint(path)
         # A concurrent writer may already have replaced our result. Never attach
         # our metadata to somebody else's file identity.
-        if path.read_bytes() != content.encode("utf-8") or _fingerprint(path) != fingerprint:
+        with path.open("rb") as stream:
+            committed_revision = hashlib.file_digest(stream, "sha256").hexdigest()
+        if committed_revision != revision or _fingerprint(path) != fingerprint:
             return
-        payload = json.dumps({"fingerprint": fingerprint, "metadata": result_metadata(content)})
+        payload = json.dumps({"fingerprint": fingerprint, "metadata": metadata})
         fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".metadata-")
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(payload)

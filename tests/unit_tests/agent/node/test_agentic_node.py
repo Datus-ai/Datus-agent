@@ -11,6 +11,7 @@ Uses _ConcreteAgenticNode (minimal concrete subclass) and patches LLM + sessions
 
 import asyncio
 import os
+import sqlite3
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, List, Optional
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -171,6 +172,65 @@ class TestExecuteAgenticNode:
 
 
 class TestSessionArchiveFilesystem:
+    @pytest.mark.asyncio
+    async def test_aclose_waits_for_the_session_lock_off_the_event_loop(self, real_agent_config, tmp_path):
+        """Closing a node whose session lock is busy must not stall other coroutines."""
+        import threading
+        import time
+
+        real_agent_config.session_dir = str(tmp_path / "custom_sessions")
+        node = _make_node(real_agent_config, session_id="busy", _archive=None)
+        node.db_func_tool = None
+        session = node.session_manager.get_session("busy")
+        node._session = session
+        await session.add_items([{"role": "user", "content": "hello"}])
+        connections = list(session._connections)
+        lock_held, release = threading.Event(), threading.Event()
+
+        def hold_session_lock():
+            with session._lock:
+                lock_held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_session_lock)
+        holder.start()
+        assert lock_held.wait(5)
+
+        closing = asyncio.create_task(node.aclose())
+        started = time.monotonic()
+        await asyncio.sleep(0.01)
+        tick = time.monotonic() - started
+        release.set()
+        await closing
+        holder.join(5)
+
+        assert tick < 0.5
+        assert node._session is None
+        assert node._session_manager is None
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_relocation_closes_sessions_opened_at_the_old_location(self, real_agent_config, tmp_path):
+        """Relocating a subagent closes what its constructor opened instead of orphaning it."""
+        from datus.utils.async_utils import run_async
+
+        real_agent_config.session_dir = str(tmp_path / "custom_sessions")
+        node = _make_node(real_agent_config, session_id="current", _archive=None)
+        old_manager = node.session_manager
+        session = old_manager.get_session("current")
+        run_async(session.add_items([{"role": "user", "content": "restored"}]))
+        connections = list(session._connections)
+        assert connections
+
+        node.relocate_session(scope="tenant", session_subdir="parent")
+
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        assert old_manager._sessions == {}
+        assert node._session_manager is not old_manager
+
     def test_relocation_refreshes_mounted_archive_read_permissions(self, real_agent_config, tmp_path):
         """Moving a subagent revokes the old anchor and grants only its new archive."""
         from pathlib import Path
