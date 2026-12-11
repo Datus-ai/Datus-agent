@@ -577,7 +577,7 @@ wheels = [
 
 [[package]]
 name = "datus-agent"
-version = "0.4.6"
+version = "0.4.7"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -675,7 +675,7 @@ requires-dist = [
     { name = "charset-normalizer", specifier = ">=3.4.2" },
     { name = "cuid2", specifier = ">=2.0.1,<3" },
     { name = "datus-bi-core", specifier = ">=0.1.2" },
-    { name = "datus-db-core", specifier = ">=0.1.12" },
+    { name = "datus-db-core", specifier = ">=0.1.13" },
     { name = "datus-scheduler-core", specifier = ">=0.1.1" },
     { name = "datus-storage-base", specifier = ">=0.1.8,<0.2.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
@@ -770,15 +770,15 @@ wheels = [
 
 [[package]]
 name = "datus-db-core"
-version = "0.1.12"
+version = "0.1.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "sqlglot" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e0/10/fc3e9a64b070429841888d138ef8126a204ef6215970bcaff0580820cbe5/datus_db_core-0.1.12.tar.gz", hash = "sha256:93fd57aef13d1b281341e81b8aca79633af5f6c0c04eb91956632a8bbdae051a", size = 59001, upload-time = "2026-11-26T09:25:33.78Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/49/7b8ba7d6b0fb191dcb8179bbd969335ac6a3131560e306ece217cf770c80/datus_db_core-0.1.13.tar.gz", hash = "sha256:7366c4fd663fab3703fa61f0675427f64680757c857eade72406b7e743f04e06", size = 59289, upload-time = "2026-12-04T04:56:59.031Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/e8/8f8724305ba6dfa4bb29436661468a79bb6f25d4bf701111e94f90b2674e/datus_db_core-0.1.12-py3-none-any.whl", hash = "sha256:1ae2c42f5c0882f9c81ddc2ef206100c55dc78b6ccc883265a53599cd52b2ed5", size = 45928, upload-time = "2026-11-26T09:25:32.73Z" },
+    { url = "https://files.pythonhosted.org/packages/80/35/d5169d5e42ee9b13903165e5046bb65724d3542c2203274fd082d93e7b98/datus_db_core-0.1.13-py3-none-any.whl", hash = "sha256:6e555b482332e23d3cf11b09f45fb4e0da6feb0764f311e958c17be183f2579b", size = 46079, upload-time = "2026-12-04T04:56:58.198Z" },
 ]
 
 [[package]]
