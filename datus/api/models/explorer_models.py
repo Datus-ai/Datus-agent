@@ -49,6 +49,7 @@ class SubjectNode(BaseModel):
     name: str = Field(..., description="Node name")
     type: Optional[SubjectNodeType] = Field(None, description="Node type")
     subject_path: List[str] = Field(default_factory=list, description="Full path from root")
+    datasource_id: Optional[str] = Field(None, description="Data source owning the subject node")
     children: Optional[List["SubjectNode"]] = Field(None, description="Child nodes")
 
 
@@ -60,6 +61,7 @@ class SubjectListData(BaseModel):
     """Subject list data."""
 
     subjects: List[SubjectNode]
+    datasource_id: Optional[str] = Field(None, description="Data source used to read the tree")
 
 
 # ========== Create Operations ==========
@@ -68,6 +70,7 @@ class SubjectListData(BaseModel):
 class CreateDirectoryInput(BaseModel):
     """Create directory input."""
 
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Parent path where directory will be created")
 
 
@@ -85,6 +88,7 @@ class RenameSubjectInput(BaseModel):
     """Rename/move subject input."""
 
     type: SubjectNodeType = Field(..., description="Type of subject to rename")
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Current path of the subject")
     new_subject_path: List[str] = Field(..., description="New path for the subject")
 
@@ -93,6 +97,7 @@ class DeleteSubjectInput(BaseModel):
     """Delete subject input."""
 
     type: SubjectNodeType = Field(..., description="Type of subject to delete")
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Path of the subject to delete")
 
 
@@ -133,6 +138,7 @@ class MetricInfo(BaseModel):
 class EditMetricInput(BaseModel):
     """Edit metric input."""
 
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Path to the metric")
     yaml: str = Field(..., description="Updated YAML content")
 
@@ -140,6 +146,7 @@ class EditMetricInput(BaseModel):
 class MetricPreviewInput(BaseModel):
     """Preview a saved metric by compiling it to SQL (dry-run)."""
 
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Path to the saved metric; the leaf is the metric name")
     catalog: Optional[str] = Field(None, description="Current catalog context")
     database: Optional[str] = Field(None, description="Current database context")
@@ -259,12 +266,14 @@ class ReferenceSQLInfo(BaseModel):
 class ReferenceSQLInput(ReferenceSQLInfo):
     """Create reference SQL input."""
 
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Parent path where reference SQL will be created")
 
 
 class SubjectPathInput(BaseModel):
     """Subject path input."""
 
+    datasource_id: Optional[str] = Field(None, min_length=1, description="Project data source name")
     subject_path: List[str] = Field(..., description="Subject path name")
     catalog: Optional[str] = Field(None, description="Current catalog context")
     database: Optional[str] = Field(None, description="Current database context")

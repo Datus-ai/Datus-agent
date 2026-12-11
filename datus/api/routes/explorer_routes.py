@@ -2,7 +2,9 @@
 API routes for Explorer endpoints.
 """
 
-from fastapi import APIRouter
+from typing import Annotated, Optional
+
+from fastapi import APIRouter, HTTPException, Query
 
 from datus.api.deps import AppContextDep, ServiceDep, SubAgentDep
 from datus.api.models.base_models import Result
@@ -23,8 +25,24 @@ from datus.api.models.explorer_models import (
     SubjectListData,
     SubjectPathInput,
 )
+from datus.api.services.datus_service import DatusService
+from datus.api.services.explorer_service import ExplorerService
 
 router = APIRouter(prefix="/api/v1", tags=["explorer"])
+
+
+def _subject_explorer(
+    svc: DatusService, datasource_id: Optional[str], sub_agent: Optional[str] = None
+) -> ExplorerService:
+    if datasource_id is None:
+        return svc.explorer_for(sub_agent) if sub_agent else svc.explorer
+
+    config = svc.agent_config
+    if datasource_id not in config.datasource_configs or (
+        sub_agent is not None and datasource_id != config.current_datasource
+    ):
+        raise HTTPException(status_code=400, detail="Data source is unavailable for this subject request")
+    return svc.explorer_for(sub_agent, datasource_id=datasource_id)
 
 
 # ========== Subject Endpoints ==========
@@ -39,9 +57,10 @@ router = APIRouter(prefix="/api/v1", tags=["explorer"])
 async def get_subject_list(
     svc: ServiceDep,
     sub_agent: SubAgentDep,
+    datasource_id: Annotated[Optional[str], Query(min_length=1)] = None,
 ) -> Result[SubjectListData]:
     """Get subject tree."""
-    return await svc.explorer_for(sub_agent).get_subject_list()
+    return await _subject_explorer(svc, datasource_id, sub_agent).get_subject_list()
 
 
 @router.post(
@@ -55,7 +74,7 @@ async def create_directory(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Create directory."""
-    return await svc.explorer.create_directory(request)
+    return await _subject_explorer(svc, request.datasource_id).create_directory(request)
 
 
 @router.post(
@@ -69,7 +88,7 @@ async def rename_subject(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Rename/move subject."""
-    return await svc.explorer.rename_subject(request)
+    return await _subject_explorer(svc, request.datasource_id).rename_subject(request)
 
 
 @router.delete(
@@ -83,7 +102,7 @@ async def delete_subject(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Delete subject."""
-    return await svc.explorer.delete_subject(request)
+    return await _subject_explorer(svc, request.datasource_id).delete_subject(request)
 
 
 @router.post(
@@ -115,7 +134,7 @@ async def get_metric(
     sub_agent: SubAgentDep,
 ) -> Result[MetricInfo]:
     """Get metric info."""
-    return await svc.explorer_for(sub_agent).get_metric(request.subject_path)
+    return await _subject_explorer(svc, request.datasource_id, sub_agent).get_metric(request.subject_path)
 
 
 @router.post(
@@ -130,7 +149,7 @@ async def get_metric_dimensions(
     sub_agent: SubAgentDep,
 ) -> Result[MetricDimensionsData]:
     """List a metric's queryable dimensions."""
-    return await svc.explorer_for(sub_agent).get_metric_dimensions(request)
+    return await _subject_explorer(svc, request.datasource_id, sub_agent).get_metric_dimensions(request)
 
 
 @router.post(
@@ -149,7 +168,9 @@ async def preview_metric(
     # The compiled SQL is handed straight to the result panel, which runs it —
     # so a metric row policy has to narrow it here, while the datasets it
     # matches on are still known. Nothing downstream can put it back.
-    return await svc.explorer_for(sub_agent).preview_metric(request, policy_context=ctx.policy_context)
+    return await _subject_explorer(svc, request.datasource_id, sub_agent).preview_metric(
+        request, policy_context=ctx.policy_context
+    )
 
 
 @router.post(
@@ -164,7 +185,7 @@ async def get_reference_sql(
     sub_agent: SubAgentDep,
 ) -> Result[ReferenceSQLInfo]:
     """Get reference SQL."""
-    return await svc.explorer_for(sub_agent).get_reference_sql(request.subject_path)
+    return await _subject_explorer(svc, request.datasource_id, sub_agent).get_reference_sql(request.subject_path)
 
 
 @router.post(
@@ -178,7 +199,7 @@ async def create_reference_sql(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Create reference SQL."""
-    return await svc.explorer.create_reference_sql(request)
+    return await _subject_explorer(svc, request.datasource_id).create_reference_sql(request)
 
 
 @router.post(
@@ -192,7 +213,7 @@ async def edit_reference_sql(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Edit reference SQL."""
-    return await svc.explorer.edit_reference_sql(request)
+    return await _subject_explorer(svc, request.datasource_id).edit_reference_sql(request)
 
 
 @router.post(
@@ -206,7 +227,7 @@ async def create_metric(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Create metric from YAML."""
-    return await svc.explorer.create_metric(request)
+    return await _subject_explorer(svc, request.datasource_id).create_metric(request)
 
 
 @router.post(
@@ -220,7 +241,7 @@ async def edit_metric(
     svc: ServiceDep,
 ) -> Result[dict]:
     """Edit metric YAML."""
-    return await svc.explorer.edit_metric(request)
+    return await _subject_explorer(svc, request.datasource_id).edit_metric(request)
 
 
 @router.post(
