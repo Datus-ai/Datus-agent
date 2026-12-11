@@ -44,10 +44,7 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         "description": "A09 fixed order data",
         "source": "main.orders",
         "primary_key": ["id"],
-        "fields": [
-            {"name": name, "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": name}]}}
-            for name in ("id", "customer_id", "amount")
-        ],
+        "fields": [{"name": name, "expression": {"sql": name}} for name in ("id", "customer_id", "amount")],
     }
     offset = len(model_server.requests)
     model_server.enqueue(
