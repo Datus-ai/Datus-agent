@@ -193,9 +193,9 @@ The principal fields are:
 | Field | `name`, `expression`; optional `dimension`, `label`, descriptions and extensions | A source column or expression; dimension policy controls grouping availability |
 | Relationship | `name`, `from`, `to`, `from_columns`, `to_columns` | An equi-join; column arrays pair by position |
 | Metric | `name`, `expression`; optional descriptions, `ai_context`, and extensions | A reusable aggregate calculation |
-| Expression | `dialects` containing `dialect` and `expression` | One or more SQL-dialect implementations |
+| Expression | `sql`, or `nonportable_dialects` containing `dialect` and `expression` | Ossie SQL, the same on every warehouse; a dialect entry only for what Ossie SQL cannot write |
 
-Use the dialect tag for the active datasource, for example `DUCKDB`, `POSTGRESQL`, `SNOWFLAKE`, `STARROCKS`, `DORIS`, `MYSQL`, `CLICKHOUSE`, `TRINO`, `REDSHIFT`, `HOLOGRES`, `GAUSSDB`, or `ORACLE`.
+Write expressions in `expression.sql`. Only a construct that Ossie SQL cannot write goes in a `nonportable_dialects` entry, tagged with the active datasource's dialect, for example `DUCKDB`, `POSTGRESQL`, `SNOWFLAKE`, `STARROCKS`, `DORIS`, `MYSQL`, `CLICKHOUSE`, `TRINO`, `REDSHIFT`, `HOLOGRES`, `GAUSSDB`, or `ORACLE`; that expression then has no `sql`. Dosi sends a dialect entry to the warehouse as written, so a metric's entry must be a single aggregate call.
 
 ### Complete example
 
@@ -212,21 +212,15 @@ datasets:
     fields:
       - name: bank
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Bank
+          sql: Bank
         description: Name of the failed bank.
       - name: state
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: State
+          sql: State
         description: US state code for the bank.
       - name: date
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Date
+          sql: Date
         dimension:
           is_time: true
         description: Date of the bank failure.
@@ -235,9 +229,7 @@ datasets:
             data: {"v":"1.4","time_granularity":"day"}
       - name: assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: '"Assets ($mil.)"'
+          sql: '"Assets ($mil.)"'
         label: Assets ($mil.)
         description: Bank assets at failure, in millions of US dollars.
     nonportable_extensions:
@@ -248,9 +240,7 @@ relationships: []
 metrics:
   - name: bank_failure_count
     expression:
-      dialects:
-        - dialect: DUCKDB
-          expression: COUNT(*)
+      sql: COUNT(*)
     description: Number of bank failure events.
     ai_context:
       instructions: Use date as business time; group by state or time granularity when requested.
@@ -260,9 +250,7 @@ metrics:
 
   - name: failed_assets_million
     expression:
-      dialects:
-        - dialect: DUCKDB
-          expression: SUM(bank_failures.assets_million)
+      sql: SUM(bank_failures.assets_million)
     description: Total assets of failed banks, in millions of US dollars.
     ai_context:
       instructions: Use date as business time and sum assets at failure.
@@ -285,7 +273,7 @@ nonportable_extensions:
 
 Important rules:
 
-- `data` is a JSON **string**, not a nested YAML object.
+- `data` is an object, not a JSON-encoded string.
 - Put at most one DATUS entry on an OSI object.
 - The generated payload carries the engine's current extension version. Let `semantic_modeling` stamp it instead of hardcoding a version in automation.
 - Put each key on its supported object: `time_dimension` on a dataset or metric, `time_granularity` on a time field, `join_type` on a relationship, and metric behavior on a metric.

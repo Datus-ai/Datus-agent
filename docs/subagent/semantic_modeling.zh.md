@@ -193,9 +193,9 @@ Authoring skill 默认注入紧凑的 OSI 结构与完整的 DATUS 能力目录�
 | Field | `name`、`expression`；可选 `dimension`、`label`、说明和 extension | 来源列或表达式，维度策略决定能否参与分组 |
 | Relationship | `name`、`from`、`to`、`from_columns`、`to_columns` | 等值关联；两组列按位置配对 |
 | Metric | `name`、`expression`；可选说明、`ai_context` 和 extension | 可复用的聚合度量 |
-| Expression | 包含 `dialect` 和 `expression` 的 `dialects` | 一种或多种 SQL 方言实现 |
+| Expression | `sql`，或包含 `dialect` 和 `expression` 的 `nonportable_dialects` | Ossie SQL，在各种数据库上写法一样；方言条目只用于 Ossie SQL 写不出的写法 |
 
-表达式应使用当前 datasource 对应的方言标签，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE`、`STARROCKS`、`DORIS`、`MYSQL`、`CLICKHOUSE`、`TRINO`、`REDSHIFT`、`HOLOGRES`、`GAUSSDB` 或 `ORACLE`。
+表达式写在 `expression.sql` 中。只有 Ossie SQL 写不出的写法，才放进 `nonportable_dialects` 条目，并标上当前 datasource 的方言，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE`、`STARROCKS`、`DORIS`、`MYSQL`、`CLICKHOUSE`、`TRINO`、`REDSHIFT`、`HOLOGRES`、`GAUSSDB` 或 `ORACLE`；这样的表达式不再写 `sql`。Dosi 会把方言条目原样发给数据库，所以指标的条目只能是单个聚合调用。
 
 ### 完整示例
 
@@ -212,21 +212,15 @@ datasets:
     fields:
       - name: bank
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Bank
+          sql: Bank
         description: 倒闭银行名称
       - name: state
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: State
+          sql: State
         description: 银行所在州（美国州代码）
       - name: date
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Date
+          sql: Date
         dimension:
           is_time: true
         description: 银行倒闭日期
@@ -235,9 +229,7 @@ datasets:
             data: {"v":"1.4","time_granularity":"day"}
       - name: assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: '"Assets ($mil.)"'
+          sql: '"Assets ($mil.)"'
         label: Assets ($mil.)
         description: 倒闭时资产总额（百万美元）
     nonportable_extensions:
@@ -248,9 +240,7 @@ relationships: []
 metrics:
   - name: bank_failure_count
     expression:
-      dialects:
-        - dialect: DUCKDB
-          expression: COUNT(*)
+      sql: COUNT(*)
     description: 倒闭银行数量，即银行倒闭事件的记录数。
     ai_context:
       instructions: 按 date 作为业务时间，统计倒闭事件条数；可按 state 或时间粒度分组。
@@ -260,9 +250,7 @@ metrics:
 
   - name: failed_assets_million
     expression:
-      dialects:
-        - dialect: DUCKDB
-          expression: SUM(bank_failures.assets_million)
+      sql: SUM(bank_failures.assets_million)
     description: 倒闭银行资产总额（单位：百万美元）。
     ai_context:
       instructions: 按 date 作为业务时间，对倒闭时资产求和；单位是百万美元。
@@ -285,7 +273,7 @@ nonportable_extensions:
 
 使用时需要注意：
 
-- `data` 是 JSON **字符串**，不是嵌套 YAML 对象。
+- `data` 是对象，不能是 JSON 编码的字符串。
 - 一个 OSI 对象最多放一个 DATUS entry。
 - 生成的 payload 会携带当前 engine 的 extension 版本。自动化流程应由 `semantic_modeling` 写入版本，不要自行固定。
 - 每个 key 只能写在允许的对象上：dataset 或 metric 使用 `time_dimension`，时间 field 使用 `time_granularity`，relationship 使用 `join_type`，metric 计算行为写在 metric 上。

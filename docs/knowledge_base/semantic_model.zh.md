@@ -70,21 +70,15 @@ datasets:
     fields:
       - name: bank
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Bank
+          sql: Bank
         description: 倒闭银行名称
       - name: state
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: State
+          sql: State
         description: 银行所在州（美国州代码）
       - name: date
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Date
+          sql: Date
         dimension:
           is_time: true
         description: 银行倒闭日期
@@ -93,9 +87,7 @@ datasets:
             data: {"v":"1.4","time_granularity":"day"}
       - name: assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: '"Assets ($mil.)"'
+          sql: '"Assets ($mil.)"'
         label: Assets ($mil.)
         description: 倒闭时资产总额（百万美元）
     nonportable_extensions:
@@ -109,7 +101,7 @@ metrics: []
 
 - 模型直接定义在根节点，包含 `version`、`name` 和 `datasets`。
 - 物理 dataset 的 `source` 使用带限定的表名。只有查询结果本身是稳定业务 dataset 时，才使用可复用查询作为 source。
-- 表达式使用 `expression.dialects[]`，dialect 应与当前 datasource 匹配，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE` 或 `STARROCKS`。
+- 表达式写在 `expression.sql` 中，使用 Ossie SQL，在各种数据库上写法一样。只有 Ossie SQL 写不出的数据库专有写法，才放进 `expression.nonportable_dialects[]` 条目，并标上当前 datasource 的方言，例如 `DUCKDB`、`POSTGRESQL`、`SNOWFLAKE` 或 `STARROCKS`；这样的表达式不再写 `sql`。
 - `primary_key` 和 `unique_keys` 只记录经过确认的键；Datus 不会根据列名或单条查询臆测主键。
 - 时间 field 使用 `dimension.is_time: true`，源数据粒度由 DATUS `time_granularity` extension 表达。
 - Relationship 属于 semantic model，而不是某个 dataset。`from_columns` 与 `to_columns` 按位置配对，目标列必须是完整且经过确认的键。

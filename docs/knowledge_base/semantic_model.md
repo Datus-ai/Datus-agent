@@ -70,21 +70,15 @@ datasets:
     fields:
       - name: bank
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Bank
+          sql: Bank
         description: Name of the failed bank
       - name: state
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: State
+          sql: State
         description: US state code for the failed bank
       - name: date
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: Date
+          sql: Date
         dimension:
           is_time: true
         description: Bank failure date
@@ -93,9 +87,7 @@ datasets:
             data: {"v":"1.4","time_granularity":"day"}
       - name: assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: '"Assets ($mil.)"'
+          sql: '"Assets ($mil.)"'
         label: Assets ($mil.)
         description: Assets at failure, in millions of US dollars
     nonportable_extensions:
@@ -109,7 +101,7 @@ Important rules:
 
 - The model is defined at the root, with `version`, `name`, and `datasets`.
 - A physical dataset uses a qualified table name in `source`. A reusable query may be used only when the query result itself is a stable business dataset.
-- Expressions use `expression.dialects[]`. Use the dialect selected for the active datasource, such as `DUCKDB`, `POSTGRESQL`, `SNOWFLAKE`, or `STARROCKS`.
+- Expressions are written in `expression.sql`, in Ossie SQL, which reads the same on every warehouse. Only a construct of the warehouse that Ossie SQL cannot write goes in an `expression.nonportable_dialects[]` entry tagged with the active datasource's dialect, such as `DUCKDB`, `POSTGRESQL`, `SNOWFLAKE`, or `STARROCKS`; that expression then has no `sql`.
 - `primary_key` and `unique_keys` describe verified keys. Datus does not infer a key from a column name or a single query.
 - A time field uses `dimension.is_time: true`; its stored grain is carried by the DATUS `time_granularity` extension.
 - Relationships belong to the semantic model, not to an individual dataset. Their `from_columns` and `to_columns` lists are positionally paired, and the target columns must be a complete verified key.

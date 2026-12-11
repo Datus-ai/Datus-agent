@@ -52,9 +52,7 @@ datus --datasource duckdb_demo
     metrics:
       - name: bank_failure_count
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: COUNT(*)
+          sql: COUNT(*)
         description: 倒闭银行数量，即银行倒闭事件的记录数。
         ai_context:
           instructions: 按 date 作为业务时间，统计倒闭事件条数；可按 state 或时间粒度分组。
@@ -64,9 +62,7 @@ datus --datasource duckdb_demo
 
       - name: failed_assets_million
         expression:
-          dialects:
-            - dialect: DUCKDB
-              expression: SUM(bank_failures.assets_million)
+          sql: SUM(bank_failures.assets_million)
         description: 倒闭银行资产总额（单位：百万美元）。
         ai_context:
           instructions: 按 date 作为业务时间，对倒闭时资产求和；单位是百万美元。
@@ -75,7 +71,7 @@ datus --datasource duckdb_demo
             data: {"v":"1.4","time_dimension":"bank_failures.date","subject_path":["banking","bank_failures","assets"],"unit":"USD million"}
 ```
 
-指标和字段都可以用 `expression.sql` 编写通用 SQL，也可以用 `expression.dialects[]` 指定方言。字段应带 dataset 限定，例如 `SUM(bank_failures.assets_million)`。`COUNT(*)` 这类聚合无法根据限定字段判断所属 dataset，因此在 DATUS extension 中显式提供 `dataset`。
+指标和字段的表达式都写在 `expression.sql` 中。`expression.nonportable_dialects[]` 条目只用于 Ossie SQL 写不出的数据库专有写法。Dosi 会把这种条目原样发给数据库，所以指标的条目只能是单个聚合调用。字段应带 dataset 限定，例如 `SUM(bank_failures.assets_million)`。`COUNT(*)` 这类聚合无法根据限定字段判断所属 dataset，因此在 DATUS extension 中显式提供 `dataset`。
 
 不要把 `dataset`、`time_dimension`、`subject_path`、`unit` 或 window 设置写在 metric 顶层。这些属于 Datus 行为，应放入 metric 的 DATUS `nonportable_extensions` entry。
 
