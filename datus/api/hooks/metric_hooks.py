@@ -18,8 +18,8 @@ class MetricRetrievalEvent:
     """One metric search and the metrics it returned.
 
     ``metrics`` carries ``{"id", "name", "uid"}`` per hit; ``uid`` is the
-    metric's DATUS extension identity (a 24-character CUID2). Legacy records
-    may have an empty uid until semantic modeling fills and synchronizes it.
+    metric's DATUS extension identity. New UIDs are 24-character CUID2s.
+    Legacy records may carry a shorter UID or an empty UID.
     """
 
     query_text: str
