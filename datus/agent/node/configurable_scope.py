@@ -52,6 +52,7 @@ class ConfigurableScope:
         self.config = copy(caller_config)
         self.config.services = copy(caller_config.services)
         self._available = caller_config.services.datasources
+        self._validate_table_selections(self.declared)
         requested = self._sources(self.declared)
         unknown = set(requested) - set(self._available)
         if unknown:
@@ -59,6 +60,7 @@ class ConfigurableScope:
         raw = caller_config.sub_agent_config(spec.name) or {}
         raw = legacy_scope_config(raw)
         inherited = ScopedContext.model_validate(raw.get("scoped_context") or {})
+        self._validate_table_selections(inherited)
         if inherited.tables_by_datasource is not None or inherited.datasource:
             requested = [name for name in requested if name in self._sources(inherited)]
         self._base_sources = tuple(requested)
@@ -70,14 +72,7 @@ class ConfigurableScope:
                 setattr(self._base, field, self._intersect_filter(getattr(inherited, field), selected, field))
         if self.declared.tables_by_datasource is not None or inherited.tables_by_datasource is not None:
             self._base.tables_by_datasource = {
-                name: self._intersect_filter(
-                    (inherited.tables_by_datasource or {}).get(name, inherited.tables),
-                    (self.declared.tables_by_datasource or {}).get(name, self.declared.tables),
-                    "tables",
-                    name,
-                )
-                or "*"
-                for name in requested
+                name: self._intersect_tables(inherited, self.declared, name) for name in requested
             }
         self._base.datasource = self.declared.datasource or caller_config.current_datasource if requested else ""
         if requested and self._base.datasource not in requested:
@@ -112,10 +107,27 @@ class ConfigurableScope:
     @staticmethod
     def _sources(scope: ScopedContext) -> list[str]:
         if scope.tables_by_datasource is not None:
-            if any(not ConfigurableScope._tokens(pattern) for pattern in scope.tables_by_datasource.values()):
-                ConfigurableScope._invalid("Each scoped_context.tables_by_datasource entry requires a table selection.")
             return list(scope.tables_by_datasource)
         return [scope.datasource] if scope.datasource else []
+
+    def _validate_table_selections(self, scope: ScopedContext) -> None:
+        subjects = scope.subjects_by_datasource or {}
+        for name, tables in (scope.tables_by_datasource or {}).items():
+            if not self._tokens(tables) and name not in subjects:
+                self._invalid("Each scoped_context.tables_by_datasource entry requires a table selection.")
+
+    def _table_scope(self, scope: ScopedContext, source: str) -> str | None:
+        """Return an empty string for denied tables and None for an unspecified filter."""
+        grouped = scope.tables_by_datasource or {}
+        if source in grouped:
+            return grouped[source] if self._tokens(grouped[source]) else ""
+        return scope.tables if self._tokens(scope.tables) else None
+
+    def _intersect_tables(self, inherited: ScopedContext, declared: ScopedContext, source: str) -> str:
+        parent, selected = self._table_scope(inherited, source), self._table_scope(declared, source)
+        if parent == "" or selected == "":
+            return ""
+        return self._intersect_filter(parent, selected, "tables", source) or "*"
 
     @staticmethod
     def _tokens(value: str | None) -> list[str]:
@@ -256,22 +268,22 @@ class ConfigurableScope:
                     )
             if "tables" in scope.model_fields_set and self.effective.tables_by_datasource is not None:
                 self.effective.tables_by_datasource = {
-                    name: self._narrow_filter(pattern, scope.tables, "tables", name)
+                    name: "" if not pattern else self._narrow_filter(pattern, scope.tables, "tables", name)
                     for name, pattern in self.effective.tables_by_datasource.items()
                     if scope.tables_by_datasource is None or name in scope.tables_by_datasource
                 }
             if scope.tables_by_datasource is not None:
                 if not set(scope.tables_by_datasource).issubset(self._base_sources):
                     self._invalid("Runtime scoped_context exceeds the declared datasource set.")
-                self.effective.tables_by_datasource = {
-                    name: self._narrow_filter(
-                        (self.effective.tables_by_datasource or {}).get(name, self.effective.tables),
-                        pattern,
-                        "tables",
-                        name,
+                tables_by_datasource = {}
+                for name, pattern in scope.tables_by_datasource.items():
+                    parent = self._table_scope(self.effective, name)
+                    tables_by_datasource[name] = (
+                        ""
+                        if parent == "" or not self._tokens(pattern)
+                        else self._narrow_filter(parent, pattern, "tables", name)
                     )
-                    for name, pattern in scope.tables_by_datasource.items()
-                }
+                self.effective.tables_by_datasource = tables_by_datasource
             if scope.datasource:
                 if scope.datasource not in self._base_sources:
                     self._invalid("Runtime scoped_context.datasource exceeds the declared datasource set.")
@@ -289,6 +301,7 @@ class ConfigurableScope:
             if self._base.subjects_by_datasource is None and scope.subjects_by_datasource is not None:
                 self._invalid("Runtime grouped subjects require a declared grouped subject scope.")
             self._apply_grouped_subjects(self.effective, scope, list(self.datasources))
+        self._validate_table_selections(self.effective)
         self.config.services.datasources = {name: self._available[name] for name in self.datasources}
         self.config._current_datasource = self.effective.datasource or ""
         self.config.db_type = getattr(self._available.get(self.config.current_datasource), "type", "")

@@ -18,6 +18,8 @@ from datetime import datetime
 from functools import lru_cache
 from typing import Any, AsyncGenerator, Callable, Dict, List, Literal, Optional
 
+from pydantic import ValidationError
+
 from datus.agent.node.agentic_node import AgenticNode
 from datus.api.hooks.turn_stats_hooks import TurnStatsEvent, get_turn_stats_hook
 from datus.api.models.cli_models import (
@@ -49,6 +51,7 @@ from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
+from datus.schemas.agent_models import SubjectSelection
 from datus.schemas.at_context import AtContextInput
 from datus.schemas.node_models import Metric, ReferenceSql, TableSchema
 from datus.storage.scoped_filter import legacy_subject_allows_hint
@@ -126,7 +129,16 @@ def _subject_hint_filter(
     if (grouped is None and not legacy) or (grouped is not None and legacy == ""):
         return lambda *_: True
     kind = "metric" if field == "metrics" else "reference_sql"
-    selections = [item for item in (grouped or {}).get(datasource, []) if item["kind"] == kind]
+    selections = []
+    raw_selections = (grouped or {}).get(datasource)
+    if isinstance(raw_selections, list):
+        for raw in raw_selections:
+            try:
+                selection = SubjectSelection.model_validate(raw)
+            except ValidationError:
+                continue
+            if selection.kind == kind:
+                selections.append(selection)
 
     @lru_cache(maxsize=None)
     def subject_matcher() -> Optional[Callable[[List[str], bool], List[int]]]:
@@ -145,8 +157,8 @@ def _subject_hint_filter(
 
     def permits(subject_path: List[str], name: str) -> bool:
         for item in selections:
-            path = item["path"]
-            if item.get("include_descendants"):
+            path = item.path
+            if item.include_descendants:
                 if subject_path[: len(path)] == path:
                     return True
             elif [*subject_path, name] == path:

@@ -4104,7 +4104,7 @@ def test_scoped_at_hints_preserve_permitted_names_without_loading_metric_runtime
         "scoped_context": {
             "subjects_by_datasource": {
                 source: [
-                    {"kind": "metric", "path": ["Finance", "Revenue"]},
+                    {"kind": "metric", "path": ["Finance", "Revenue"], "include_descendants": "false"},
                     {"kind": "reference_sql", "path": ["Finance"], "include_descendants": True},
                 ],
                 "other": [{"kind": "metric", "path": ["Finance", "Cost"]}],
@@ -4119,7 +4119,7 @@ def test_scoped_at_hints_preserve_permitted_names_without_loading_metric_runtime
         _, metrics, sqls, hints = ChatTaskManager()._resolve_at_context(
             real_agent_config,
             None,
-            ["Finance/Revenue", "Finance/Cost", "Private/Revenue"],
+            ["Finance/Revenue", "Finance/Revenue/Private", "Finance/Cost", "Private/Revenue"],
             ["Finance/report", "Private/report"],
             sub_agent_name="analytics",
         )

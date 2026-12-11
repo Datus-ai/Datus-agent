@@ -1657,7 +1657,17 @@ class SubAgentWizard:
                 previous.legacy_subjects_by_datasource,
             )
         ):
-            self._grouped_scope_edit = ScopedContext(**scoped_context).as_lists() != previous.as_lists()
+
+            def _comparison_scope(tables, metrics, sqls):
+                return ScopedContext(
+                    tables=", ".join(_normalize_table_entries(self._split_comma_tokens(tables))),
+                    metrics=", ".join(_normalize_reference_entries(self._split_comma_tokens(metrics), field="metrics")),
+                    sqls=", ".join(_normalize_reference_entries(self._split_comma_tokens(sqls), field="sqls")),
+                ).as_lists()
+
+            self._grouped_scope_edit = _comparison_scope(
+                table_entries, metric_entries, sql_entries
+            ) != _comparison_scope(previous.tables, previous.metrics, previous.sqls)
         elif scoped_context:
             self.data.scoped_context = ScopedContext(**scoped_context)
         else:

@@ -145,12 +145,51 @@ def test_grouped_caller_scope_is_intersected_without_mutating_shared_config(real
 def test_empty_grouped_table_selection_is_not_a_wildcard(real_agent_config):
     with pytest.raises(DatusException, match="requires a table selection"):
         _scope(real_agent_config, {"tables_by_datasource": {"california_schools": ""}})
+    scope = _scope(real_agent_config, {"tables_by_datasource": {"california_schools": "*"}})
+    with pytest.raises(DatusException, match="requires a table selection"):
+        scope.prepare(ScopedContext(tables_by_datasource={"california_schools": ""}))
 
     real_agent_config.agentic_nodes["research"] = {
         "scoped_context": {"tables_by_datasource": {"california_schools": ""}}
     }
     with pytest.raises(DatusException, match="requires a table selection"):
         _scope(real_agent_config, {"datasource": "california_schools"})
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_grouped_subject_source_with_no_tables_stays_deny_all(real_agent_config, inherited):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["warehouse"] = replace(real_agent_config.services.datasources[primary])
+    blocked = {primary: "", "warehouse": "schools"}
+    declared = {
+        "tables_by_datasource": blocked,
+        "subjects_by_datasource": {primary: [], "warehouse": []},
+    }
+    if inherited:
+        real_agent_config.agentic_nodes["research"] = {"scoped_context": declared}
+        declared = {"tables_by_datasource": {primary: "*", "warehouse": "*"}}
+    scope = _scope(real_agent_config, declared)
+    assert scope.effective.tables_by_datasource == blocked
+
+    for override in (
+        ScopedContext(tables="schools"),
+        ScopedContext(tables_by_datasource={primary: "*", "warehouse": "schools"}),
+    ):
+        scope.prepare(override)
+        assert scope.effective.tables_by_datasource == blocked
+        with scope.activate():
+            tools = DBFuncTool.create_dynamic(scope.config, sub_agent_name="research")
+            try:
+                denied = tools.execute_sql("SELECT COUNT(*) FROM schools")
+                assert not denied.success and "No tables are selected" in denied.error
+                assert tools.execute_sql("SELECT COUNT(*) FROM schools", datasource="warehouse").success
+            finally:
+                tools.close()
+
+    scope.prepare(ScopedContext(tables_by_datasource={primary: "", "warehouse": ""}))
+    assert scope.effective.tables_by_datasource == {primary: "", "warehouse": ""}
+    with pytest.raises(DatusException, match="requires a table selection"):
+        scope.prepare(ScopedContext(subjects_by_datasource={"warehouse": []}))
 
 
 def test_delegated_configurable_child_intersects_parent_tables_and_files(real_agent_config):
