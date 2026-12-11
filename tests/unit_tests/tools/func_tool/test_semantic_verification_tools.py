@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -402,6 +403,20 @@ def test_numeric_tolerances_do_not_depend_on_connector_result_type(expected, act
         relative_tolerance=Decimal(relative),
     )
     assert result["status"] == status
+
+
+def test_planner_v2_result_types_compare_with_connector_rows():
+    # Planner v2 returns a time bucket as a date, a decimal as Decimal and a
+    # boolean as bool; reference rows from a connector hold text, floats and 0/1.
+    result = compare_output_rows(
+        [{"month": "2026-08", "day": "2026-08-31", "flag": 1, "v": 0.97}],
+        [{"metric_time__month": date(2026, 8, 1), "d": date(2026, 8, 31), "f": True, "m": Decimal("0.970")}],
+        "v",
+        "m",
+        {"month": "metric_time__month", "day": "d", "flag": "f"},
+        time_dimensions={"month": "month"},
+    )
+    assert result["status"] == "passed"
 
 
 def test_explicit_time_key_normalization():

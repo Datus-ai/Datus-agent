@@ -153,19 +153,9 @@ def _orders_dataset() -> dict:
         "source": "main.orders",
         "primary_key": ["order_id"],
         "fields": [
-            {
-                "name": "order_id",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "order_id"}]},
-            },
-            {
-                "name": "region",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "region"}]},
-                "dimension": {},
-            },
-            {
-                "name": "amount",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "amount"}]},
-            },
+            {"name": "order_id", "expression": {"sql": "order_id"}},
+            {"name": "region", "expression": {"sql": "region"}, "dimension": {}},
+            {"name": "amount", "expression": {"sql": "amount"}},
         ],
     }
 
@@ -174,16 +164,11 @@ def _revenue_metric() -> dict:
     return {
         "name": "revenue",
         "description": "Total order revenue",
-        "expression": {
-            "dialects": [{"dialect": "ANSI_SQL", "expression": "SUM(orders.amount)"}],
-        },
-        "custom_extensions": [
+        "expression": {"sql": "SUM(orders.amount)"},
+        "nonportable_extensions": [
             {
                 "vendor_name": "DATUS",
-                "data": json.dumps(
-                    {"v": "1.4", "dataset": "orders", "subject_path": ["sales", "orders"]},
-                    separators=(",", ":"),
-                ),
+                "data": {"v": "1.4", "dataset": "orders", "subject_path": ["sales", "orders"]},
             }
         ],
     }

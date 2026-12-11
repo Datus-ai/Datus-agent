@@ -48,11 +48,11 @@ class Runtime:
         path = selected["semantic_model_file"]
         await self.call("upsert_osi_datasets", {"path": path, "datasets_json": [{
             "name": "schools", "source": "main.schools", "description": self.config.get("description", "Schools"),
-            "fields": [{"name": "CDSCode", "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "CDSCode"}]}}]
+            "fields": [{"name": "CDSCode", "expression": {"sql": "CDSCode"}}]
         }]})
         await self.call("upsert_osi_metrics", {"path": path, "metrics_json": [{
-            "name": "school_count", "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(*)"}]},
-            "custom_extensions": [{"vendor_name": "DATUS", "data": '{"v":"1.4","dataset":"schools","subject_path":["schools"]}'}]
+            "name": "school_count", "expression": {"sql": "COUNT(*)"},
+            "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"v": "1.4", "dataset": "schools", "subject_path": ["schools"]}}]
         }]})
         return {"context": {"selected": path}}
 
@@ -408,7 +408,7 @@ async def test_deleting_an_absent_metric_reconciles_only_on_delivery(
     real_agent_config.permissions_config = get_profile("dangerous")
     model = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "schools.yml"
     model.parent.mkdir(parents=True, exist_ok=True)
-    original = b"""version: 0.2.0.dev0
+    original = b"""version: 0.3.0.dev0
 name: schools
 datasets:
   - name: schools
@@ -638,17 +638,17 @@ def test_identical_metric_upsert_invalidates_skipped_delivery(real_agent_config,
     model.parent.mkdir(parents=True, exist_ok=True)
     metric = {
         "name": "school_count",
-        "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "COUNT(*)"}]},
-        "custom_extensions": [{"vendor_name": "DATUS", "data": json.dumps({"uid": "a" * 24})}],
+        "expression": {"sql": "COUNT(*)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"uid": "a" * 24}}],
     }
     dataset = {
         "name": "schools",
         "source": "main.schools",
-        "fields": [{"name": "CDSCode", "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "CDSCode"}]}}],
+        "fields": [{"name": "CDSCode", "expression": {"sql": "CDSCode"}}],
     }
     model.write_text(
         yaml.safe_dump(
-            {"version": "0.2.0.dev0", "name": "schools", "datasets": [dataset], "metrics": [metric]}, sort_keys=False
+            {"version": "0.3.0.dev0", "name": "schools", "datasets": [dataset], "metrics": [metric]}, sort_keys=False
         )
     )
     original = model.read_bytes()
