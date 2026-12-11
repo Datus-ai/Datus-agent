@@ -3998,6 +3998,71 @@ class TestDirectSubagentDatasource:
             await manager.start_chat(real_agent_config, StreamChatInput(message="query"), sub_agent_id="custom")
         run.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("still_allowed", [True, False])
+    async def test_resumed_grouped_subagent_keeps_a_selected_datasource(
+        self, real_agent_config, monkeypatch, still_allowed
+    ):
+        import copy
+        import json
+
+        from datus.api.models.cli_models import StreamChatInput
+
+        primary = real_agent_config.current_datasource
+        secondary = copy.deepcopy(real_agent_config.current_db_config())
+        secondary.type, secondary.uri = "postgresql", ""
+        secondary.database, secondary.schema, secondary.catalog = "default_db", "public", ""
+        real_agent_config.services.datasources["secondary"] = secondary
+        real_agent_config.agentic_nodes["custom"] = {
+            "id": "custom-id",
+            "scoped_context": {
+                "datasource": primary,
+                "subjects_by_datasource": {primary: [], **({"secondary": []} if still_allowed else {})},
+            },
+        }
+        sessions = MagicMock()
+        sessions.load_session_meta.return_value = json.dumps(
+            {"datasource": "secondary", "database": "selected_db", "schema": "reporting"}
+        )
+        manager = ChatTaskManager()
+        monkeypatch.setattr(manager, "_session_manager", lambda *args: sessions)
+        run = AsyncMock()
+        monkeypatch.setattr(manager, "_run_loop", run)
+
+        request = StreamChatInput(message="Follow up", session_id="existing")
+        task = await manager.start_chat(real_agent_config, request, sub_agent_id="custom-id")
+        await task.asyncio_task
+        assert request.datasource == ("secondary" if still_allowed else primary)
+        assert (request.database, request.db_schema) == (
+            ("selected_db", "reporting")
+            if still_allowed
+            else (real_agent_config.default_database_name(primary), real_agent_config.current_db_config().schema or "")
+        )
+
+
+def test_scoped_at_context_uses_subagent_filters_for_metrics_and_sql(real_agent_config, monkeypatch):
+    from datus.storage.metric import store as metric_store
+    from datus.storage.reference_sql import store as sql_store
+
+    source = real_agent_config.current_datasource
+    real_agent_config.agentic_nodes["analytics"] = {
+        "id": "custom-id",
+        "scoped_context": {"subjects_by_datasource": {source: []}},
+    }
+    metric_rag = MagicMock()
+    metric_rag.return_value.get_metrics_detail.return_value = []
+    sql_rag = MagicMock()
+    sql_rag.return_value.get_reference_sql_detail.return_value = []
+    monkeypatch.setattr(metric_store, "MetricRAG", metric_rag)
+    monkeypatch.setattr(sql_store, "ReferenceSqlRAG", sql_rag)
+
+    result = ChatTaskManager()._resolve_at_context(
+        real_agent_config, None, ["Pizza/Sales/revenue"], ["Pizza/Sales/query"], sub_agent_name="analytics"
+    )
+    assert result == ([], [], [], [])
+    metric_rag.assert_called_once_with(real_agent_config, sub_agent_name="analytics")
+    sql_rag.assert_called_once_with(real_agent_config, sub_agent_name="analytics")
+
 
 @pytest.mark.parametrize("session_id", [None, "explicit-session", ""])
 def test_host_node_factory_delegates_or_fails_closed(real_agent_config, monkeypatch, session_id):

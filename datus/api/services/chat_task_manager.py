@@ -85,20 +85,25 @@ def _release_stamp() -> Optional[str]:
 logger = get_logger(__name__)
 
 
-def _subagent_scope(agent_config: AgentConfig, name_or_id: Optional[str]) -> dict | None:
+def _subagent_name(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
     if not name_or_id:
         return None
     for name, entry in (agent_config.agentic_nodes or {}).items():
         entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
         if name == name_or_id or entry_id == name_or_id:
-            config = agent_config.sub_agent_config(name)
-            scope = (
-                config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
-            )
-            if isinstance(scope, dict):
-                return scope
-            return scope.model_dump() if hasattr(scope, "model_dump") else {}
+            return name
     return None
+
+
+def _subagent_scope(agent_config: AgentConfig, name_or_id: Optional[str]) -> dict | None:
+    name = _subagent_name(agent_config, name_or_id)
+    if name is None:
+        return None
+    config = agent_config.sub_agent_config(name)
+    scope = config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
+    if isinstance(scope, dict):
+        return scope
+    return scope.model_dump() if hasattr(scope, "model_dump") else {}
 
 
 def _subagent_datasource(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
@@ -717,8 +722,8 @@ class ChatTaskManager:
             scope = _subagent_scope(agent_config, sub_agent_id) or {}
             grouped = scope.get("subjects_by_datasource")
             target = bound_datasource
-            if grouped is not None and request.datasource in grouped:
-                target = request.datasource
+            if grouped is not None and datasource in grouped and datasource in agent_config.services.datasources:
+                target = datasource
             if datasource != target:
                 request.catalog = request.database = request.db_schema = None
             datasource = target
@@ -1173,6 +1178,7 @@ class ChatTaskManager:
                 request.metric_paths,
                 request.sql_paths,
                 request.knowledge_paths,
+                sub_agent_name=_subagent_name(agent_config, sub_agent_id),
             )
 
             # 4. Build typed input and assign to node
@@ -2155,6 +2161,8 @@ class ChatTaskManager:
         metric_paths: Optional[List[str]],
         sql_paths: Optional[List[str]],
         knowledge_paths: Optional[List[str]] = None,
+        *,
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[TableSchema], List[Metric], List[ReferenceSql], List[Dict[str, Any]]]:
         """Resolve @-reference paths to typed objects (+ look-up hints).
 
@@ -2180,8 +2188,8 @@ class ChatTaskManager:
             getattr(agent_config, "current_datasource", None),
         )
         tables = self._resolve_table_paths(agent_config, table_paths)
-        metrics, metric_hints = self._resolve_metric_paths(agent_config, metric_paths)
-        sqls, sql_hints = self._resolve_sql_paths(agent_config, sql_paths)
+        metrics, metric_hints = self._resolve_metric_paths(agent_config, metric_paths, sub_agent_name)
+        sqls, sql_hints = self._resolve_sql_paths(agent_config, sql_paths, sub_agent_name)
         hints = metric_hints + sql_hints + self._knowledge_hints(knowledge_paths)
         logger.info(
             "AT-CONTEXT resolved: tables=%s metrics=%s sqls=%s hints=%s",
@@ -2237,18 +2245,23 @@ class ChatTaskManager:
         return tables
 
     def _resolve_metric_paths(
-        self, agent_config: AgentConfig, metric_paths: Optional[List[str]]
+        self,
+        agent_config: AgentConfig,
+        metric_paths: Optional[List[str]],
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[Metric], List[Dict[str, Any]]]:
         metrics: List[Metric] = []
         hints: List[Dict[str, Any]] = []
         if not metric_paths:
             return metrics, hints
+        scope = _subagent_scope(agent_config, sub_agent_name) or {}
+        allow_hints = scope.get("subjects_by_datasource") is None and not scope.get("metrics")
         try:
             from datus.storage.metric.store import MetricRAG
 
-            rag = MetricRAG(agent_config)
+            rag = MetricRAG(agent_config, sub_agent_name=sub_agent_name)
         except Exception as exc:
-            logger.warning("MetricRAG unavailable; emitting @Metric look-up hints: %s", exc)
+            logger.warning("MetricRAG unavailable for @Metric references: %s", exc)
             rag = None
         for path in metric_paths:
             subject_path, name = self._split_subject_path(path)
@@ -2263,25 +2276,31 @@ class ChatTaskManager:
                     metric.subject_path = subject_path
                     metrics.append(metric)
                     continue
-                logger.warning("Unresolved @Metric path '%s'; emitting look-up hint", path)
+                logger.warning("Unresolved @Metric path '%s'", path)
             except Exception as e:
-                logger.warning("Failed to resolve metric path '%s': %s; emitting look-up hint", path, e)
-            hints.append({"kind": "metric", "name": name, "subject_path": subject_path})
+                logger.warning("Failed to resolve metric path '%s': %s", path, e)
+            if allow_hints:
+                hints.append({"kind": "metric", "name": name, "subject_path": subject_path})
         return metrics, hints
 
     def _resolve_sql_paths(
-        self, agent_config: AgentConfig, sql_paths: Optional[List[str]]
+        self,
+        agent_config: AgentConfig,
+        sql_paths: Optional[List[str]],
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[ReferenceSql], List[Dict[str, Any]]]:
         sqls: List[ReferenceSql] = []
         hints: List[Dict[str, Any]] = []
         if not sql_paths:
             return sqls, hints
+        scope = _subagent_scope(agent_config, sub_agent_name) or {}
+        allow_hints = scope.get("subjects_by_datasource") is None and not scope.get("sqls")
         try:
             from datus.storage.reference_sql.store import ReferenceSqlRAG
 
-            store = ReferenceSqlRAG(agent_config)
+            store = ReferenceSqlRAG(agent_config, sub_agent_name=sub_agent_name)
         except Exception as exc:
-            logger.warning("ReferenceSqlRAG unavailable; emitting @Sql look-up hints: %s", exc)
+            logger.warning("ReferenceSqlRAG unavailable for @Sql references: %s", exc)
             store = None
         for path in sql_paths:
             subject_path, name = self._split_subject_path(path)
@@ -2294,8 +2313,9 @@ class ChatTaskManager:
                     ref.subject_path = subject_path
                     sqls.append(ref)
                     continue
-                logger.warning("Unresolved @Sql path '%s'; emitting look-up hint", path)
+                logger.warning("Unresolved @Sql path '%s'", path)
             except Exception as e:
-                logger.warning("Failed to resolve sql path '%s': %s; emitting look-up hint", path, e)
-            hints.append({"kind": "reference_sql", "name": name, "subject_path": subject_path})
+                logger.warning("Failed to resolve sql path '%s': %s", path, e)
+            if allow_hints:
+                hints.append({"kind": "reference_sql", "name": name, "subject_path": subject_path})
         return sqls, hints
