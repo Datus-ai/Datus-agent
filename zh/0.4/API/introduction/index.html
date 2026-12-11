@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/0.4/API/introduction/">
       
       
         <link rel="prev" href="../../workflow/api/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/0.4/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/0.4/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/0.4/API/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/0.4/API/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/0.4/API/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/0.4/API/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3511,6 +3505,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4157,6 +4157,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5097,7 +5181,7 @@
 
 
   
-    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.6/docs/API/introduction.zh.md" title="编辑此页" class="md-content__button md-icon" rel="edit">
+    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.7/docs/API/introduction.zh.md" title="编辑此页" class="md-content__button md-icon" rel="edit">
       
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
     </a>
@@ -5132,9 +5216,10 @@
 </tbody>
 </table>
 <h2 id="_1">鉴权模型<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
-<p>开源版本采用基于请求头的身份识别方案,无 token 概念。调用方通过 <code>X-Datus-User-Id</code> 请求头标识自己,值需匹配
-<code>^[A-Za-z0-9_-]+$</code>。未提供时请求落入默认未隔离的会话;提供时,该 user id 用于隔离各用户的会话与工具状态。</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-User-Id: alice
+<p>启动服务前设置 <code>DATUS_API_TOKEN</code>，调用业务接口时通过 <code>X-Datus-API-Token</code> 请求头发送令牌。
+可选请求头 <code>X-Datus-User-Id</code> 用于区分已授权调用方的会话，取值需匹配 <code>^[A-Za-z0-9_-]+$</code>。</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-API-Token: &lt;token&gt;
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>X-Datus-User-Id: alice
 </span></code></pre></div>
 <p>Datasource 隔离由 <code>--datasource</code> CLI 参数(或 <code>DATUS_DATASOURCE</code> 环境变量)单独控制,决定加载 <code>agent.yml</code>
 中的哪个 datasource 的数据库与知识库。</p>

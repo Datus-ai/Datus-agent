@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/0.4/API/deployment/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/0.4/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/0.4/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/0.4/API/deployment/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/0.4/API/deployment/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/0.4/API/deployment/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/0.4/API/deployment/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3572,6 +3566,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4218,6 +4218,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5219,7 +5303,7 @@
 
 
   
-    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.6/docs/API/deployment.zh.md" title="编辑此页" class="md-content__button md-icon" rel="edit">
+    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.7/docs/API/deployment.zh.md" title="编辑此页" class="md-content__button md-icon" rel="edit">
       
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
     </a>
@@ -5235,10 +5319,11 @@
 <p><code>datus-api</code> 控制台脚本会自动注册。</p>
 <h2 id="_2">启动<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
 <h3 id="_3">前台启动（默认）<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>datus-api<span class="w"> </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="c1"># 或通过 uv 运行</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>uv<span class="w"> </span>run<span class="w"> </span>datus-api<span class="w"> </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">DATUS_API_TOKEN</span><span class="o">=</span><span class="s2">"</span><span class="k">$(</span>python<span class="w"> </span>-c<span class="w"> </span><span class="s1">'import secrets; print(secrets.token_urlsafe(32))'</span><span class="k">)</span><span class="s2">"</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>datus-api<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c1"># 或通过 uv 运行</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>uv<span class="w"> </span>run<span class="w"> </span>datus-api<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
 </span></code></pre></div>
 <h3 id="_4">后台守护进程模式<a class="headerlink" href="#_4" title="Permanent link">&para;</a></h3>
 <p>以守护进程方式在后台运行 API 服务：</p>
@@ -5368,13 +5453,28 @@
 <td>默认 <code>INFO</code></td>
 </tr>
 <tr>
+<td><code>DATUS_API_TOKEN</code></td>
+<td>—</td>
+<td>必填，服务端与授权客户端共享的管理令牌</td>
+</tr>
+<tr>
+<td><code>DATUS_ALLOWED_HOSTS</code></td>
+<td>—</td>
+<td>允许的额外主机名，以逗号分隔。默认允许 <code>localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code></td>
+</tr>
+<tr>
 <td><code>DATUS_CORS_ORIGINS</code></td>
 <td>—</td>
-<td>逗号分隔来源,默认 <code>*</code></td>
+<td>允许跨域访问的完整来源，以逗号分隔。默认只允许同源</td>
 </tr>
 </tbody>
 </table>
-<p><code>DATUS_CORS_ORIGINS</code> 非 <code>*</code> 时,CORS 中间件会启用 <code>allow_credentials=true</code>。</p>
+<p>启动服务前设置令牌。调用方通过 <code>X-Datus-API-Token</code> 请求头发送该令牌，持有者可以读取配置和管理工具。
+<code>datus --web</code> 使用相同的环境变量，在打开的页面输入令牌即可。页面刷新后需要重新输入。
+使用反向代理时，将客户端请求的主机名加入 <code>DATUS_ALLOWED_HOSTS</code>，通过 HTTPS 传输令牌。
+独立前端还需配置完整来源，例如 <code>DATUS_CORS_ORIGINS=https://studio.example.com</code>。</p>
+<p>代理终止 TLS 时，请保留公网 <code>Host</code>，覆盖客户端传入的 <code>X-Forwarded-Proto</code> 为 <code>https</code>，并用 Uvicorn 的 <code>FORWARDED_ALLOW_IPS</code> 指定可信代理的地址。如果上游仍看到 HTTP，在 <code>DATUS_CORS_ORIGINS</code> 中列出浏览器使用的完整 HTTPS 来源，例如 <code>https://agent.example.com</code>（非默认端口也要写出）。仅配置主机名可以通过登录 HEAD 检查，但带 Origin 的 POST 仍会被拒绝。</p>
+<p>从导出的 <code>index.html</code> 点击 <strong>Open live dashboard</strong>，在 <code>datus --web</code> 页面输入令牌。服务从当前项目读取该仪表盘并执行实时查询。旧导出也可以直接打开 <code>http://localhost:8501/?dashboard=&lt;slug&gt;</code>。离线部署可通过 <code>--report-dist</code> 指定可信的渲染器包目录，通过 <code>--chatbot-dist</code> 提供本地 React 运行时。</p>
 <h2 id="_6">配置文件解析优先级<a class="headerlink" href="#_6" title="Permanent link">&para;</a></h2>
 <p><code>datus-api</code> 按以下顺序解析 agent 配置文件:</p>
 <ol>
@@ -5419,14 +5519,16 @@
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>curl<span class="w"> </span>http://127.0.0.1:8000/health
 </span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
 </span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="c1"># 3. 列出 catalog(以用户 alice 身份)</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="s1">'http://127.0.0.1:8000/api/v1/catalog/list'</span>
-</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>
-</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="c1"># 4. 流式 chat</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>curl<span class="w"> </span>-N<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:8000/api/v1/chat/stream<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"message": "上周新增用户数是多少?"}'</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s2">"X-Datus-API-Token: </span><span class="nv">$DATUS_API_TOKEN</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">  </span><span class="s1">'http://127.0.0.1:8000/api/v1/catalog/list'</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a><span class="c1"># 4. 流式 chat</span>
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>curl<span class="w"> </span>-N<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:8000/api/v1/chat/stream<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"X-Datus-API-Token: </span><span class="nv">$DATUS_API_TOKEN</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"message": "上周新增用户数是多少?"}'</span>
 </span></code></pre></div>
 <h2 id="_8">生产部署提示<a class="headerlink" href="#_8" title="Permanent link">&para;</a></h2>
 <ul>
