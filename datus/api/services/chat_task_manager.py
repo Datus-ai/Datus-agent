@@ -721,9 +721,14 @@ class ChatTaskManager:
         if bound_datasource:
             scope = _subagent_scope(agent_config, sub_agent_id) or {}
             grouped = scope.get("subjects_by_datasource")
-            target = bound_datasource
-            if grouped is not None and datasource in grouped and datasource in agent_config.services.datasources:
-                target = datasource
+            target = next(
+                (
+                    candidate
+                    for candidate in (request.datasource, previous.get("datasource"))
+                    if grouped is not None and candidate in grouped and candidate in agent_config.services.datasources
+                ),
+                bound_datasource,
+            )
             if datasource != target:
                 request.catalog = request.database = request.db_schema = None
             datasource = target

@@ -3999,6 +3999,38 @@ class TestDirectSubagentDatasource:
         run.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("explicit_project_default", [False, True])
+    async def test_grouped_first_turn_prefers_subagent_default(
+        self, real_agent_config, monkeypatch, explicit_project_default
+    ):
+        import copy
+
+        from datus.api.models.cli_models import StreamChatInput
+
+        project_default = real_agent_config.current_datasource
+        other = copy.deepcopy(real_agent_config.current_db_config())
+        other.type, other.uri = "postgresql", ""
+        other.database, other.schema, other.catalog = "analyst_db", "reporting", ""
+        real_agent_config.services.datasources["analyst_source"] = other
+        real_agent_config.agentic_nodes["custom"] = {
+            "scoped_context": {
+                "datasource": "analyst_source",
+                "subjects_by_datasource": {project_default: [], "analyst_source": []},
+            },
+        }
+        manager = ChatTaskManager()
+        monkeypatch.setattr(manager, "_run_loop", AsyncMock())
+        request = StreamChatInput(
+            message="First turn", datasource=project_default if explicit_project_default else None
+        )
+        task = await manager.start_chat(real_agent_config, request, sub_agent_id="custom")
+        await task.asyncio_task
+
+        assert request.datasource == (project_default if explicit_project_default else "analyst_source")
+        if not explicit_project_default:
+            assert (request.database, request.db_schema) == ("analyst_db", "reporting")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("still_allowed", [True, False])
     async def test_resumed_grouped_subagent_keeps_a_selected_datasource(
         self, real_agent_config, monkeypatch, still_allowed
