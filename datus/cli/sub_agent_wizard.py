@@ -98,6 +98,7 @@ class SubAgentWizard:
         self.step = 0
         self.done = False
         self.error_dialog = None
+        self._grouped_scope_edit = False
 
         # Preview updates are suspended during initialization until edit-state is applied
         self._suspend_preview_updates = True
@@ -1502,6 +1503,9 @@ class SubAgentWizard:
             if not (self.data.tools and self.data.tools.strip()) and not (self.data.mcp and self.data.mcp.strip()):
                 self._show_error_dialog("At least one tool (native or MCP) must be selected.")
                 return False
+        if self.step in (2, 3) and self._grouped_scope_edit:
+            self._show_error_dialog("Edit grouped datasource selections in the agent configuration.")
+            return False
         return True
 
     def _refocus_step_element(self):
@@ -1644,7 +1648,17 @@ class SubAgentWizard:
         if sqls:
             scoped_context["sqls"] = ", ".join(sqls)
 
-        if scoped_context:
+        previous = self.data.scoped_context
+        if previous is not None and any(
+            value is not None
+            for value in (
+                previous.tables_by_datasource,
+                previous.subjects_by_datasource,
+                previous.legacy_subjects_by_datasource,
+            )
+        ):
+            self._grouped_scope_edit = ScopedContext(**scoped_context).as_lists() != previous.as_lists()
+        elif scoped_context:
             self.data.scoped_context = ScopedContext(**scoped_context)
         else:
             self.data.scoped_context = None
@@ -1663,14 +1677,7 @@ class SubAgentWizard:
             "mcp": self.data.mcp,
             "rules": list(self.data.rules or []),
         }
-        scoped = {}
-        if sc:
-            if sc.tables:
-                scoped["tables"] = sc.tables
-            if sc.metrics:
-                scoped["metrics"] = sc.metrics
-            if sc.sqls:
-                scoped["sqls"] = sc.sqls
+        scoped = sc.model_dump(exclude_none=True, exclude_defaults=True) if sc else {}
         if scoped:
             res["scoped_context"] = scoped
         return res

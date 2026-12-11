@@ -63,6 +63,7 @@ class ConfigurableScope:
             requested = [name for name in requested if name in self._sources(inherited)]
         self._base_sources = tuple(requested)
         self._base = inherited.model_copy(deep=True)
+        self._apply_grouped_subjects(self._base, self.declared, requested)
         for field in ("tables", "metrics", "sqls"):
             selected = getattr(self.declared, field)
             if selected is not None:
@@ -119,6 +120,56 @@ class ConfigurableScope:
     @staticmethod
     def _tokens(value: str | None) -> list[str]:
         return [token.strip() for token in (value or "").replace("\n", ",").split(",") if token.strip()]
+
+    def _apply_grouped_subjects(self, base: ScopedContext, override: ScopedContext, sources: list[str]) -> None:
+        previous = base.subjects_by_datasource
+        requested = override.subjects_by_datasource
+        if previous is None and requested is None:
+            if override.legacy_subjects_by_datasource is not None:
+                self._invalid("Legacy grouped subjects require scoped_context.subjects_by_datasource.")
+            return
+        if (
+            override.metrics is not None
+            or override.sqls is not None
+            or (previous is None and (base.metrics or base.sqls))
+        ):
+            self._invalid("Use grouped subject selections to narrow a grouped metric or SQL scope.")
+        if requested is not None and not set(requested).issubset(sources):
+            self._invalid("Grouped subject selections exceed the declared datasource set.")
+        if requested is not None and previous is not None:
+            for source, selections in requested.items():
+                if source not in previous or not all(
+                    any(
+                        parent.kind == child.kind
+                        and (
+                            (
+                                parent.include_descendants
+                                and child.path[: len(parent.path)] == parent.path
+                                and (child.include_descendants or len(child.path) > len(parent.path))
+                            )
+                            or (
+                                not parent.include_descendants
+                                and parent.path == child.path
+                                and not child.include_descendants
+                            )
+                        )
+                        for parent in previous[source]
+                    )
+                    for child in selections
+                ):
+                    self._invalid("Grouped subject selections must narrow the existing scope.")
+        selected = requested if requested is not None else previous
+        base.subjects_by_datasource = {source: items for source, items in selected.items() if source in sources}
+        legacy = override.legacy_subjects_by_datasource
+        if legacy is None:
+            legacy = (base.legacy_subjects_by_datasource or {}) if requested is None else {}
+        elif previous is not None and any(
+            (base.legacy_subjects_by_datasource or {}).get(source) != value for source, value in legacy.items()
+        ):
+            self._invalid("Changing grouped legacy subject patterns is not supported.")
+        base.legacy_subjects_by_datasource = {
+            source: value for source, value in legacy.items() if source in base.subjects_by_datasource
+        }
 
     def _narrow_filter(self, parent: str | None, selected: str | None, field: str, source: str = "") -> str | None:
         if selected is None:
@@ -234,6 +285,10 @@ class ConfigurableScope:
         elif self.effective.datasource not in selected:
             self._invalid("The default datasource must be included in scoped_context.tables_by_datasource.")
         self.datasources = tuple(name for name in selected if name in self._base_sources)
+        if scope is not None:
+            if self._base.subjects_by_datasource is None and scope.subjects_by_datasource is not None:
+                self._invalid("Runtime grouped subjects require a declared grouped subject scope.")
+            self._apply_grouped_subjects(self.effective, scope, list(self.datasources))
         self.config.services.datasources = {name: self._available[name] for name in self.datasources}
         self.config._current_datasource = self.effective.datasource or ""
         self.config.db_type = getattr(self._available.get(self.config.current_datasource), "type", "")

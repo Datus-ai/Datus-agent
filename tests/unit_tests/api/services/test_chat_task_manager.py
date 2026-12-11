@@ -4096,6 +4096,66 @@ def test_scoped_at_context_uses_subagent_filters_for_metrics_and_sql(real_agent_
     sql_rag.assert_called_once_with(real_agent_config, sub_agent_name="analytics")
 
 
+def test_scoped_at_hints_preserve_permitted_names_without_loading_metric_runtime(real_agent_config):
+    from datus.agent.node.agentic_node import AgenticNode
+
+    source = real_agent_config.current_datasource
+    real_agent_config.agentic_nodes["analytics"] = {
+        "scoped_context": {
+            "subjects_by_datasource": {
+                source: [
+                    {"kind": "metric", "path": ["Finance", "Revenue"]},
+                    {"kind": "reference_sql", "path": ["Finance"], "include_descendants": True},
+                ],
+                "other": [{"kind": "metric", "path": ["Finance", "Cost"]}],
+            }
+        }
+    }
+    with (
+        patch("datus.storage.metric.store.MetricRAG", side_effect=RuntimeError("metric store down")),
+        patch("datus.storage.reference_sql.store.ReferenceSqlRAG") as sql_rag,
+    ):
+        sql_rag.return_value.get_reference_sql_detail.return_value = []
+        _, metrics, sqls, hints = ChatTaskManager()._resolve_at_context(
+            real_agent_config,
+            None,
+            ["Finance/Revenue", "Finance/Cost", "Private/Revenue"],
+            ["Finance/report", "Private/report"],
+            sub_agent_name="analytics",
+        )
+    assert metrics == sqls == []
+    assert hints == [
+        {"kind": "metric", "name": "Revenue", "subject_path": ["Finance"]},
+        {"kind": "reference_sql", "name": "report", "subject_path": ["Finance"]},
+    ]
+    rendered = AgenticNode._render_context_hint_part(hints)
+    assert 'Metric "Revenue" (subject_path:' in rendered
+    assert "get_metric(" not in rendered
+
+
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_legacy_hint_uses_directory_precedence_for_unprefixed_selectors(real_agent_config, directory_exists):
+    from datus.storage.subject_tree.store import SubjectTreeStore
+
+    subject_tree = {"Finance": {"node_id": 1, "children": {}}, "Other": {"node_id": 3}}
+    if directory_exists:
+        subject_tree["Finance"]["children"]["Revenue"] = {"node_id": 2}
+    real_agent_config.agentic_nodes["analytics"] = {"scoped_context": {"metrics": "Finance.Rev*"}}
+    with (
+        patch("datus.storage.metric.store.MetricRAG", side_effect=RuntimeError("metric store down")),
+        patch("datus.storage.registry.get_subject_tree_store") as tree,
+    ):
+        tree.return_value.snapshot_matcher.return_value = lambda path, descendant: SubjectTreeStore._match_tree(
+            subject_tree, path, descendant
+        )
+        _, hints = ChatTaskManager()._resolve_metric_paths(
+            real_agent_config,
+            ["Finance/Revenue", "Finance/Revenue/Actual", "Other/Revenue", "Finance/RevMissing/Actual"],
+            "analytics",
+        )
+    assert [hint["name"] for hint in hints] == (["Actual"] if directory_exists else ["Revenue"])
+
+
 @pytest.mark.parametrize("session_id", [None, "explicit-session", ""])
 def test_host_node_factory_delegates_or_fails_closed(real_agent_config, monkeypatch, session_id):
     """Host dispatch and fallback share the effective session and fail closed."""

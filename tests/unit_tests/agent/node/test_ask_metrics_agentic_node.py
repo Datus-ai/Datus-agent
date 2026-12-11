@@ -1124,7 +1124,9 @@ class TestUpdateContext:
         result = node.update_context(workflow)
 
         assert result["success"] is True
-        node.semantic_tools.get_cached_query_metrics_result.assert_called_once_with("query_metrics:1")
+        node.semantic_tools.get_cached_query_metrics_result.assert_called_once_with(
+            "query_metrics:1", use_query_datasource=True
+        )
         ctx = workflow.context.sql_contexts[0]
         assert "2025-02-01,2" in ctx.sql_return
         assert "omitted" not in ctx.sql_return

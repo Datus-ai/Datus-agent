@@ -30,6 +30,39 @@ def _filesystem(scope):
     return ScopedAgentFilesystem(execution_scope=scope, root_path=str(scope.root), strict=True)
 
 
+def test_grouped_subject_selections_are_preserved_and_narrowed_for_rag(real_agent_config):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["secondary"] = real_agent_config.current_db_config()
+    scope = _scope(
+        real_agent_config,
+        {
+            "datasource": primary,
+            "tables_by_datasource": {primary: "*", "secondary": "*"},
+            "subjects_by_datasource": {
+                primary: [{"kind": "metric", "path": ["Finance"], "include_descendants": True}],
+                "secondary": [],
+            },
+        },
+    )
+    assert set(scope.effective.subjects_by_datasource) == {primary, "secondary"}
+    selection = {"kind": "metric", "path": ["Finance", "Revenue"]}
+    scope.prepare(
+        ScopedContext(
+            tables_by_datasource={primary: "*"},
+            subjects_by_datasource={primary: [selection]},
+        )
+    )
+    with scope.activate():
+        config = scope.config.sub_agent_config("research")
+        assert config["scoped_context"]["subjects_by_datasource"] == {
+            primary: [{**selection, "include_descendants": False}]
+        }
+    with pytest.raises(DatusException, match="must narrow"):
+        scope.prepare(ScopedContext(subjects_by_datasource={primary: [{"kind": "metric", "path": ["Finance"]}]}))
+    with pytest.raises(DatusException, match="Use grouped subject selections"):
+        scope.prepare(ScopedContext(metrics="Finance.Cost"))
+
+
 def test_omitted_scope_denies_business_data_and_project_files(real_agent_config):
     scope = _scope(real_agent_config)
     root = Path(real_agent_config.project_root)

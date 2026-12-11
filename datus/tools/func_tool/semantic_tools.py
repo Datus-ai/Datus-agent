@@ -781,15 +781,21 @@ class SemanticTools:
         raw = self.agent_config.sub_agent_config(self.sub_agent_name)
         return SubAgentConfig.model_validate(raw) if raw else None
 
+    def _grouped_subjects(self):
+        config = self._subagent_scope_config()
+        return config.scoped_context.subjects_by_datasource if config and config.scoped_context else None
+
+    def _query_datasource(self):
+        return self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
+
     def _for_datasource(self, datasource: str):
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
         from copy import copy
 
-        config = self._subagent_scope_config()
-        scope = config.scoped_context if config else None
-        if scope is None or scope.subjects_by_datasource is None or datasource not in scope.subjects_by_datasource:
+        grouped = self._grouped_subjects()
+        if grouped is None or datasource not in grouped or datasource not in self.agent_config.services.datasources:
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        if datasource == (self._runtime_db_context().get("datasource") or self.agent_config.current_datasource):
+        if datasource == self._query_datasource():
             return self
         routed = copy(self)
         routed._runtime_db_context_provider = None
@@ -897,20 +903,28 @@ class SemanticTools:
             return "unprotected"
         return hashlib.sha256((bound.snapshot_json + bound.context_json).encode()).hexdigest()
 
-    def _query_cache_scope(self, native_scope: Optional[str]) -> Optional[str]:
+    def _query_cache_scope(self, native_scope: Optional[str], *, metric_result: bool = True) -> Optional[str]:
         """Bind chat's cached rows to the current policy, routing and metric scope."""
-        if not getattr(self, "_enforce_metric_scope", False) and not self._has_metric_scope():
+        grouped = self._grouped_subjects()
+        metric_scope = metric_result and (getattr(self, "_enforce_metric_scope", False) or grouped is not None)
+        if grouped is None and not metric_scope:
             return native_scope
-        from datus_storage_base.conditions import build_where
-
-        self._has_metric_scope()
-        condition = self.metric_rag._sub_agent_filter
+        datasource = self._query_datasource() if grouped is not None else None
+        if grouped is not None and (
+            datasource not in grouped or datasource not in self.agent_config.services.datasources
+        ):
+            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
         identity = [
             native_scope,
+            datasource,
             self._runtime_db_context(),
-            self._metric_scope_key,
-            build_where(condition) if condition is not None else "",
         ]
+        if metric_scope:
+            from datus_storage_base.conditions import build_where
+
+            self._has_metric_scope()
+            condition = self.metric_rag._sub_agent_filter
+            identity.extend((self._metric_scope_key, build_where(condition) if condition is not None else ""))
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def _cache_query_metrics_result(
@@ -929,7 +943,8 @@ class SemanticTools:
             return None
 
         scope = self._query_cache_scope(
-            metadata["_policy_scope"] if metadata and "_policy_scope" in metadata else self._policy_cache_scope()
+            metadata["_policy_scope"] if metadata and "_policy_scope" in metadata else self._policy_cache_scope(),
+            metric_result=metric_names is not None,
         )
         if authorized_scope is not None and scope != authorized_scope:
             raise ValueError("Configured metric scope changed while the query was running; retry in the current scope.")
@@ -940,7 +955,8 @@ class SemanticTools:
         cache_key = f"query_metrics:{secrets.token_urlsafe(12)}"
         self._query_metrics_result_cache[cache_key] = {
             "policy_scope": authorized_scope if authorized_scope is not None else scope,
-            "metric_names": tuple(metric_names or ()),
+            "metric_names": tuple(metric_names) if metric_names is not None else None,
+            "datasource": self._query_datasource() if self._grouped_subjects() is not None else None,
             "columns": list(columns),
             "csv": full_csv,
             "row_count": self._query_data_row_count(data),
@@ -958,32 +974,44 @@ class SemanticTools:
             self._evicted_query_metrics_scopes[evicted_id] = {
                 "policy_scope": evicted["policy_scope"],
                 "metric_names": evicted["metric_names"],
+                "datasource": evicted["datasource"],
             }
         while len(self._evicted_query_metrics_scopes) > self.MAX_QUERY_METRICS_RESULT_CACHE_SIZE:
             self._evicted_query_metrics_scopes.popitem(last=False)
         return cache_key
 
-    def _cached_query_scope_is_current(self, cached: Mapping[str, Any]) -> bool:
+    def _cached_query_scope_is_current(self, cached: Mapping[str, Any], *, use_query_datasource: bool = False) -> bool:
         try:
-            if cached.get("policy_scope", "unprotected") != self._query_cache_scope(self._policy_cache_scope()):
+            datasource = cached.get("datasource")
+            if datasource:
+                if use_query_datasource:
+                    return self._for_datasource(datasource)._cached_query_scope_is_current(cached)
+                if datasource != self._query_datasource():
+                    return False
+            metric_names = cached.get("metric_names")
+            if cached.get("policy_scope", "unprotected") != self._query_cache_scope(
+                self._policy_cache_scope(), metric_result=metric_names is not None
+            ):
                 return False
-            if self._has_metric_scope():
-                names = list(cached.get("metric_names") or ())
+            if metric_names is not None and self._has_metric_scope():
+                names = list(metric_names)
                 return bool(names) and self._check_metric_scope(names) is None
             return True
         except (DatusException, ValueError):
             return False
 
-    def can_use_query_metrics_preview(self, cache_key: str) -> bool:
-        """Permit an evicted preview only while its original metrics remain allowed."""
+    def can_use_query_metrics_preview(self, cache_key: str, *, use_query_datasource: bool = False) -> bool:
+        """Permit an evicted preview only while its original scope remains valid."""
         scope = self._evicted_query_metrics_scopes.get(cache_key)
-        return scope is not None and self._cached_query_scope_is_current(scope)
+        return scope is not None and self._cached_query_scope_is_current(
+            scope, use_query_datasource=use_query_datasource
+        )
 
-    def get_cached_query_metrics_result(self, cache_key: str) -> Optional[dict]:
+    def get_cached_query_metrics_result(self, cache_key: str, *, use_query_datasource: bool = False) -> Optional[dict]:
         cached = self._query_metrics_result_cache.get(cache_key)
         if cached is None:
             return None
-        if not self._cached_query_scope_is_current(cached):
+        if not self._cached_query_scope_is_current(cached, use_query_datasource=use_query_datasource):
             return None
         return cached
 
@@ -2081,7 +2109,7 @@ class SemanticTools:
 
     @mcp_tool()
     @tool_contract(access="read", direct_call=True)
-    def get_dataset(self, name: str) -> FuncToolResult:
+    def get_dataset(self, name: str, datasource: Optional[str] = None) -> FuncToolResult:
         """
         Get one dataset's fields and their definitions. Read every dataset a
         query reads — each in the metrics' ``datasets``, each you group or
@@ -2111,7 +2139,13 @@ class SemanticTools:
         Args:
             name: Dataset name, as a metric's ``datasets`` /
                 ``dimension_datasets`` or a field's ``dataset.field`` names it
+            datasource: The selected source, as used for get_metric. Defaults to the current source.
         """
+        if datasource:
+            try:
+                return self._for_datasource(datasource).get_dataset(name)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         name = str(normalize_null(name) or "").strip()
         runtime, error = self._require_runtime("get_dataset")
         if error:
@@ -2335,7 +2369,7 @@ class SemanticTools:
             return FuncToolResult(success=0, error=str(exc))
         authorized_scope = None
         try:
-            if self._enforce_metric_scope or self._has_metric_scope():
+            if self._enforce_metric_scope or self._grouped_subjects() is not None:
                 authorized_scope = self._query_cache_scope(self._policy_cache_scope())
         except Exception as exc:
             logger.warning("Could not capture configured metric scope: %s", exc)
@@ -2445,18 +2479,17 @@ class SemanticTools:
             execution_context = self._query_execution_context(runtime)
             compile_or_query = runtime.compile_for_sql_execution if external_sql_execution else runtime.query_metrics
             result = _run_async(compile_or_query(**runtime_query_kwargs))
-            if authorized_scope is not None and self._query_cache_scope(self._policy_cache_scope()) != authorized_scope:
-                return FuncToolResult(
-                    success=0,
-                    error="Configured metric scope changed while the query was running; retry in the current scope.",
-                )
-            scope_error = self._check_metric_scope(metrics)
+            scope_error = self._query_scope_error(metrics, authorized_scope)
             if scope_error is not None:
                 return scope_error
             if not dry_run:
                 metadata = dict(result.metadata or {})
+                notes = self._query_hints(runtime, runtime_query_kwargs, result)
+                scope_error = self._query_scope_error(metrics, authorized_scope)
+                if scope_error is not None:
+                    return scope_error
                 if result_page_size is not None:
-                    metadata["page_notes"] = self._query_hints(runtime, runtime_query_kwargs, result)
+                    metadata["page_notes"] = notes
                     metadata["execution_context"] = execution_context
                     cached_id = self._cache_query_metrics_result(
                         result.columns, result.data, metadata, authorized_scope=authorized_scope, metric_names=metrics
@@ -2475,7 +2508,7 @@ class SemanticTools:
                         list(result.columns),
                         result.data,
                         warnings=metadata.get("warnings"),
-                        notes=self._query_hints(runtime, runtime_query_kwargs, result),
+                        notes=notes,
                         outputs=metadata.get("outputs"),
                         execution_info=metadata.get("execution_info"),
                     ),
@@ -2557,6 +2590,14 @@ class SemanticTools:
                 error=f"Failed to query metrics: {str(e)}",
                 result={"execution_info": e.execution_info} if getattr(e, "execution_info", None) else None,
             )
+
+    def _query_scope_error(self, metrics: List[str], authorized_scope: Optional[str]) -> Optional[FuncToolResult]:
+        if authorized_scope is not None and self._query_cache_scope(self._policy_cache_scope()) != authorized_scope:
+            return FuncToolResult(
+                success=0,
+                error="Configured metric scope changed while the query was running; retry in the current scope.",
+            )
+        return self._check_metric_scope(metrics)
 
     def _query_hints(
         self,

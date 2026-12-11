@@ -435,7 +435,7 @@ class AskMetricsAgenticNode(AgenticNode):
         if (
             self.semantic_tools
             and hasattr(self.semantic_tools, "get_cached_query_metrics_result")
-            and self.semantic_tools.get_cached_query_metrics_result(result_id) is None
+            and self.semantic_tools.get_cached_query_metrics_result(result_id, use_query_datasource=True) is None
         ):
             return FuncToolResult(success=0, error=f"Unknown query_metrics result_id: {result_id}")
 
@@ -654,7 +654,9 @@ class AskMetricsAgenticNode(AgenticNode):
                 # A selected result can belong to an earlier invocation. Keep
                 # its trace out of this result and recheck cache authorization.
                 if self.semantic_tools and hasattr(self.semantic_tools, "get_cached_query_metrics_result"):
-                    cached_result = self.semantic_tools.get_cached_query_metrics_result(selected_result_id)
+                    cached_result = self.semantic_tools.get_cached_query_metrics_result(
+                        selected_result_id, use_query_datasource=True
+                    )
                 if not isinstance(cached_result, dict) or not cached_result.get("csv"):
                     logger.warning("Selected query_metrics result_id was not found: %s", selected_result_id)
                     return {
@@ -675,9 +677,13 @@ class AskMetricsAgenticNode(AgenticNode):
                 and self.semantic_tools
                 and hasattr(self.semantic_tools, "get_cached_query_metrics_result")
             ):
-                cached_result = self.semantic_tools.get_cached_query_metrics_result(parsed.result_id)
+                cached_result = self.semantic_tools.get_cached_query_metrics_result(
+                    parsed.result_id, use_query_datasource=True
+                )
                 if cached_result is None and hasattr(self.semantic_tools, "can_use_query_metrics_preview"):
-                    if not self.semantic_tools.can_use_query_metrics_preview(parsed.result_id):
+                    if not self.semantic_tools.can_use_query_metrics_preview(
+                        parsed.result_id, use_query_datasource=True
+                    ):
                         return {"success": False, "message": "query_metrics result policy scope cannot be verified"}
             sql_query = ""
             if isinstance(cached_result, dict) and cached_result.get("csv"):
