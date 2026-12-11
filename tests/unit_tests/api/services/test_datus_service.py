@@ -1,7 +1,10 @@
 """Tests for datus.api.services.datus_service — per-project service facade."""
 
 import pytest
+from fastapi import HTTPException
 
+from datus.api.models.explorer_models import DeleteSubjectInput, SubjectNodeType
+from datus.api.routes.explorer_routes import delete_subject, get_subject_list
 from datus.api.services.chat_service import ChatService
 from datus.api.services.chat_task_manager import ChatTaskManager
 from datus.api.services.cli_service import CLIService
@@ -445,3 +448,45 @@ def test_isolated_artifact_fingerprint_tracks_effective_nodes(real_agent_config,
     after = DatusService.compute_fingerprint(changed)
     assert after != before
     assert after == DatusService.compute_fingerprint(copy.deepcopy(changed))
+
+
+@pytest.mark.asyncio
+async def test_subject_routes_preserve_the_listed_datasource(real_agent_config):
+    primary = real_agent_config.current_datasource
+    secondary = "secondary"
+    real_agent_config.services.datasources[secondary] = real_agent_config.services.datasources[primary]
+    svc = DatusService(agent_config=real_agent_config, project_id="p1")
+    path = ["Operations", "Alerts"]
+
+    primary_tree = svc.explorer.subject_tree_store
+    primary_node_id = primary_tree.find_or_create_path(path)
+    secondary_tree = svc.explorer_for(datasource_id=secondary).subject_tree_store
+    secondary_tree.find_or_create_path(path)
+
+    listed = await get_subject_list(svc, None, datasource_id=secondary)
+    assert listed.success is True
+    node = listed.data.subjects[0].children[0]
+    assert node.subject_path == path
+    assert node.datasource_id == secondary
+
+    result = await delete_subject(
+        DeleteSubjectInput(
+            type=SubjectNodeType.DIRECTORY, subject_path=node.subject_path, datasource_id=node.datasource_id
+        ),
+        svc,
+    )
+
+    assert result.success is True
+    assert secondary_tree.get_node_by_path(path) is None
+    assert primary_tree.get_node_by_path(path)["node_id"] == primary_node_id
+    assert svc.agent_config.current_datasource == primary
+
+
+@pytest.mark.asyncio
+async def test_subject_list_rejects_a_datasource_outside_the_project(real_agent_config):
+    svc = DatusService(agent_config=real_agent_config, project_id="p1")
+
+    with pytest.raises(HTTPException) as error:
+        await get_subject_list(svc, None, datasource_id="not-bound")
+
+    assert error.value.status_code == 400
