@@ -50,14 +50,21 @@ async def close_in_worker_thread(close: Callable[[], Any]) -> Any:
     """Run a blocking ``close`` off the event loop and let it finish even if the caller is cancelled.
 
     SQLite session closes wait for the session's file lock, which a worker
-    thread can hold for the duration of a busy write.
+    thread can hold for the duration of a busy write. Callers release their
+    sessions before closing them, so a close that never ran could not be
+    retried: cancellations, however many, are deferred until the close is done.
     """
     task = asyncio.ensure_future(asyncio.to_thread(close))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+    cancelled = False
+    while not task.done():
+        try:
+            # ``wait`` neither cancels ``task`` nor raises its exception.
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+    return task.result()
 
 
 if TYPE_CHECKING:

@@ -36,6 +36,7 @@ from agents.extensions.memory import AdvancedSQLiteSession
 
 from datus.models.session_manager import (
     SessionManager,
+    close_in_worker_thread,
     extract_agent_from_session_id,
     session_matches_agent,
 )
@@ -287,6 +288,30 @@ def _open_connections_from_worker_threads(session, count: int = 8) -> list:
     connections = list(session._connections)
     assert connections
     return connections
+
+
+@pytest.mark.asyncio
+async def test_close_in_worker_thread_runs_a_queued_close_after_repeated_cancellation(monkeypatch):
+    """A close still queued for a worker thread runs even if the caller is cancelled twice."""
+    release = asyncio.Event()
+    ran = []
+
+    async def queued_to_thread(func):
+        await release.wait()  # the executor is busy; this close waits its turn
+        return func()
+
+    monkeypatch.setattr(asyncio, "to_thread", queued_to_thread)
+    waiter = asyncio.create_task(close_in_worker_thread(lambda: ran.append("closed")))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert ran == ["closed"]
 
 
 @pytest.fixture
