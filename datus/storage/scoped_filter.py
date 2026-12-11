@@ -11,6 +11,8 @@ apply a scope filter at query time against the shared global storage.
 
 from __future__ import annotations
 
+import re
+from glob import escape
 from typing import Callable, List, Optional
 
 from datus_storage_base.conditions import Node, and_, eq, like, or_
@@ -20,6 +22,69 @@ from datus.utils.reference_paths import EXACT_SCOPE_PREFIX, split_reference_path
 from datus.utils.sql_utils import parse_table_name_parts
 
 logger = get_logger(__name__)
+
+
+def legacy_subject_allows_hint(
+    patterns: str,
+    *,
+    field: str,
+    subject_path: List[str],
+    name: str,
+    match: Callable[[List[str], bool], Optional[List[int]]],
+) -> bool:
+    """Check a reference's address without loading its metric or SQL definition."""
+    path = [*subject_path, name]
+    for token in _split_csv(patterns):
+        if token.startswith(tuple(EXACT_SCOPE_PREFIX.values())):
+            if split_scope_reference(token, field=field) == path:
+                return True
+            continue
+        parts = split_reference_path(token.replace("/", "."))
+        if not parts or not subject_path:
+            continue
+        allowed_ids = match(parts, True)
+        if allowed_ids is None:
+            continue
+        if not allowed_ids and len(parts) > 1:
+            leaf = re.escape(parts[-1].strip()).replace(r"\*", ".*")
+            if re.fullmatch(leaf, name, flags=re.DOTALL):
+                allowed_ids = match(parts[:-1], False)
+        if allowed_ids and set(allowed_ids).intersection(match([escape(part) for part in subject_path], False) or []):
+            return True
+    return False
+
+
+def build_selected_subject_filter(selections, subject_tree, resolve_exact_sql=None) -> Optional[Node]:
+    """Match literal path components and a typed leaf against one source's tree."""
+    tree = subject_tree.get_tree_structure()
+    conditions = []
+    for selection in selections:
+        parts = selection.path if selection.include_descendants else selection.path[:-1]
+        nodes = tree
+        node = None
+        for part in parts:
+            node = nodes.get(part)
+            if node is None:
+                break
+            nodes = node.get("children", {})
+        if node is None:
+            continue
+
+        if selection.include_descendants:
+            ids = []
+            pending = [node]
+            while pending:
+                child = pending.pop()
+                ids.append(child["node_id"])
+                pending.extend(child.get("children", {}).values())
+            conditions.append(_build_id_condition(ids))
+        else:
+            condition = and_(eq("subject_node_id", node["node_id"]), eq("name", selection.path[-1]))
+            if selection.kind == "reference_sql" and resolve_exact_sql is not None:
+                condition = resolve_exact_sql(condition, ".".join(selection.path))
+            conditions.append(condition)
+
+    return or_(*conditions) if conditions else None
 
 
 class ScopedFilterBuilder:

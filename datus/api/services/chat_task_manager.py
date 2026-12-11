@@ -15,7 +15,10 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, AsyncGenerator, Callable, Dict, List, Literal, Optional
+
+from pydantic import ValidationError
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.api.hooks.turn_stats_hooks import TurnStatsEvent, get_turn_stats_hook
@@ -48,8 +51,10 @@ from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
+from datus.schemas.agent_models import SubjectSelection
 from datus.schemas.at_context import AtContextInput
 from datus.schemas.node_models import Metric, ReferenceSql, TableSchema
+from datus.storage.scoped_filter import legacy_subject_allows_hint
 from datus.tools.proxy.proxy_tool import apply_proxy_tools
 from datus.utils.artifact_output import session_user_scope
 from datus.utils.catalog_scope import catalog_scope_matches, catalog_scope_tokens
@@ -85,26 +90,84 @@ def _release_stamp() -> Optional[str]:
 logger = get_logger(__name__)
 
 
-def _subagent_scope(agent_config: AgentConfig, name_or_id: Optional[str]) -> dict | None:
+def _subagent_name(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
     if not name_or_id:
         return None
     for name, entry in (agent_config.agentic_nodes or {}).items():
         entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
         if name == name_or_id or entry_id == name_or_id:
-            config = agent_config.sub_agent_config(name)
-            scope = (
-                config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
-            )
-            if isinstance(scope, dict):
-                return scope
-            return scope.model_dump() if hasattr(scope, "model_dump") else {}
+            return name
     return None
+
+
+def _subagent_scope(agent_config: AgentConfig, name_or_id: Optional[str]) -> dict | None:
+    name = _subagent_name(agent_config, name_or_id)
+    if name is None:
+        return None
+    config = agent_config.sub_agent_config(name)
+    scope = config.get("scoped_context") if isinstance(config, dict) else getattr(config, "scoped_context", None)
+    if isinstance(scope, dict):
+        return scope
+    return scope.model_dump() if hasattr(scope, "model_dump") else {}
 
 
 def _subagent_datasource(agent_config: AgentConfig, name_or_id: Optional[str]) -> Optional[str]:
     scope = _subagent_scope(agent_config, name_or_id) or {}
     datasource = scope.get("datasource")
     return datasource if isinstance(datasource, str) and datasource else None
+
+
+def _subject_hint_filter(
+    agent_config: AgentConfig, sub_agent_name: Optional[str], field: Literal["metrics", "sqls"]
+) -> Callable[[List[str], str], bool]:
+    scope = _subagent_scope(agent_config, sub_agent_name) or {}
+    grouped = scope.get("subjects_by_datasource")
+    datasource = agent_config.current_datasource
+    if grouped is not None and datasource not in grouped:
+        return lambda *_: False
+    legacy = scope.get(field) if grouped is None else (scope.get("legacy_subjects_by_datasource") or {}).get(datasource)
+    if (grouped is None and not legacy) or (grouped is not None and legacy == ""):
+        return lambda *_: True
+    kind = "metric" if field == "metrics" else "reference_sql"
+    selections = []
+    raw_selections = (grouped or {}).get(datasource)
+    if isinstance(raw_selections, list):
+        for raw in raw_selections:
+            try:
+                selection = SubjectSelection.model_validate(raw)
+            except ValidationError:
+                continue
+            if selection.kind == kind:
+                selections.append(selection)
+
+    @lru_cache(maxsize=None)
+    def subject_matcher() -> Optional[Callable[[List[str], bool], List[int]]]:
+        from datus.storage.registry import get_subject_tree_store
+
+        try:
+            tree = get_subject_tree_store(project=agent_config.project_name, datasource_id=datasource)
+            return tree.snapshot_matcher()
+        except Exception as exc:
+            logger.debug("Unable to load the subject tree for legacy reference hints: %s", exc)
+            return None
+
+    def match(parts: List[str], descendant: bool) -> Optional[List[int]]:
+        matcher = subject_matcher()
+        return matcher(parts, descendant) if matcher is not None else None
+
+    def permits(subject_path: List[str], name: str) -> bool:
+        for item in selections:
+            path = item.path
+            if item.include_descendants:
+                if subject_path[: len(path)] == path:
+                    return True
+            elif [*subject_path, name] == path:
+                return True
+        return bool(legacy) and legacy_subject_allows_hint(
+            legacy, field=field, subject_path=subject_path, name=name, match=match
+        )
+
+    return permits
 
 
 def _scoped_table_paths(
@@ -714,10 +777,20 @@ class ChatTaskManager:
         # bound warehouse. Unscoped agents keep normal per-turn selection.
         bound_datasource = _subagent_datasource(agent_config, sub_agent_id)
         if bound_datasource:
-            if datasource != bound_datasource:
+            scope = _subagent_scope(agent_config, sub_agent_id) or {}
+            grouped = scope.get("subjects_by_datasource")
+            target = next(
+                (
+                    candidate
+                    for candidate in (request.datasource, previous.get("datasource"))
+                    if grouped is not None and candidate in grouped and candidate in agent_config.services.datasources
+                ),
+                bound_datasource,
+            )
+            if datasource != target:
                 request.catalog = request.database = request.db_schema = None
-            datasource = bound_datasource
-            request.datasource = bound_datasource
+            datasource = target
+            request.datasource = target
         if datasource:
             if datasource not in agent_config.services.datasources:
                 raise ValueError(f"Datasource {datasource!r} is not bound to this project; select a valid datasource")
@@ -1168,6 +1241,7 @@ class ChatTaskManager:
                 request.metric_paths,
                 request.sql_paths,
                 request.knowledge_paths,
+                sub_agent_name=_subagent_name(agent_config, sub_agent_id),
             )
 
             # 4. Build typed input and assign to node
@@ -2150,6 +2224,8 @@ class ChatTaskManager:
         metric_paths: Optional[List[str]],
         sql_paths: Optional[List[str]],
         knowledge_paths: Optional[List[str]] = None,
+        *,
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[TableSchema], List[Metric], List[ReferenceSql], List[Dict[str, Any]]]:
         """Resolve @-reference paths to typed objects (+ look-up hints).
 
@@ -2159,10 +2235,8 @@ class ChatTaskManager:
         vector search, which is empty until the KB is vectorised (and is slated
         for removal).
 
-        Anything that can't be pre-loaded (a metric/sql that didn't resolve, and
-        every @Knowledge ref, which has no store loader) becomes a ``hint`` —
-        ``{kind, name, subject_path}`` — so the prompt can still name it
-        instead of dropping it and forcing a blind search.
+        Unresolved references inside the active scope become name and path hints.
+        A metric hint does not load the metric runtime.
         """
         logger.info(
             "AT-CONTEXT resolving: table_paths=%s metric_paths=%s sql_paths=%s knowledge_paths=%s "
@@ -2175,8 +2249,8 @@ class ChatTaskManager:
             getattr(agent_config, "current_datasource", None),
         )
         tables = self._resolve_table_paths(agent_config, table_paths)
-        metrics, metric_hints = self._resolve_metric_paths(agent_config, metric_paths)
-        sqls, sql_hints = self._resolve_sql_paths(agent_config, sql_paths)
+        metrics, metric_hints = self._resolve_metric_paths(agent_config, metric_paths, sub_agent_name)
+        sqls, sql_hints = self._resolve_sql_paths(agent_config, sql_paths, sub_agent_name)
         hints = metric_hints + sql_hints + self._knowledge_hints(knowledge_paths)
         logger.info(
             "AT-CONTEXT resolved: tables=%s metrics=%s sqls=%s hints=%s",
@@ -2232,18 +2306,22 @@ class ChatTaskManager:
         return tables
 
     def _resolve_metric_paths(
-        self, agent_config: AgentConfig, metric_paths: Optional[List[str]]
+        self,
+        agent_config: AgentConfig,
+        metric_paths: Optional[List[str]],
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[Metric], List[Dict[str, Any]]]:
         metrics: List[Metric] = []
         hints: List[Dict[str, Any]] = []
         if not metric_paths:
             return metrics, hints
+        allow_hint = _subject_hint_filter(agent_config, sub_agent_name, "metrics")
         try:
             from datus.storage.metric.store import MetricRAG
 
-            rag = MetricRAG(agent_config)
+            rag = MetricRAG(agent_config, sub_agent_name=sub_agent_name)
         except Exception as exc:
-            logger.warning("MetricRAG unavailable; emitting @Metric look-up hints: %s", exc)
+            logger.warning("MetricRAG unavailable for @Metric references: %s", exc)
             rag = None
         for path in metric_paths:
             subject_path, name = self._split_subject_path(path)
@@ -2258,25 +2336,30 @@ class ChatTaskManager:
                     metric.subject_path = subject_path
                     metrics.append(metric)
                     continue
-                logger.warning("Unresolved @Metric path '%s'; emitting look-up hint", path)
+                logger.warning("Unresolved @Metric path '%s'", path)
             except Exception as e:
-                logger.warning("Failed to resolve metric path '%s': %s; emitting look-up hint", path, e)
-            hints.append({"kind": "metric", "name": name, "subject_path": subject_path})
+                logger.warning("Failed to resolve metric path '%s': %s", path, e)
+            if allow_hint(subject_path, name):
+                hints.append({"kind": "metric", "name": name, "subject_path": subject_path})
         return metrics, hints
 
     def _resolve_sql_paths(
-        self, agent_config: AgentConfig, sql_paths: Optional[List[str]]
+        self,
+        agent_config: AgentConfig,
+        sql_paths: Optional[List[str]],
+        sub_agent_name: Optional[str] = None,
     ) -> tuple[List[ReferenceSql], List[Dict[str, Any]]]:
         sqls: List[ReferenceSql] = []
         hints: List[Dict[str, Any]] = []
         if not sql_paths:
             return sqls, hints
+        allow_hint = _subject_hint_filter(agent_config, sub_agent_name, "sqls")
         try:
             from datus.storage.reference_sql.store import ReferenceSqlRAG
 
-            store = ReferenceSqlRAG(agent_config)
+            store = ReferenceSqlRAG(agent_config, sub_agent_name=sub_agent_name)
         except Exception as exc:
-            logger.warning("ReferenceSqlRAG unavailable; emitting @Sql look-up hints: %s", exc)
+            logger.warning("ReferenceSqlRAG unavailable for @Sql references: %s", exc)
             store = None
         for path in sql_paths:
             subject_path, name = self._split_subject_path(path)
@@ -2289,8 +2372,9 @@ class ChatTaskManager:
                     ref.subject_path = subject_path
                     sqls.append(ref)
                     continue
-                logger.warning("Unresolved @Sql path '%s'; emitting look-up hint", path)
+                logger.warning("Unresolved @Sql path '%s'", path)
             except Exception as e:
-                logger.warning("Failed to resolve sql path '%s': %s; emitting look-up hint", path, e)
-            hints.append({"kind": "reference_sql", "name": name, "subject_path": subject_path})
+                logger.warning("Failed to resolve sql path '%s': %s", path, e)
+            if allow_hint(subject_path, name):
+                hints.append({"kind": "reference_sql", "name": name, "subject_path": subject_path})
         return sqls, hints
