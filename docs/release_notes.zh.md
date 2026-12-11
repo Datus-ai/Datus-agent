@@ -18,7 +18,7 @@
 
 **Bug 修复**
 
-- **独立 API、Web 和网络 MCP 启用令牌认证，升级时需要更新配置。** `datus-api` 和 `datus --web` 需要配置 `DATUS_API_TOKEN`。独立 MCP 的 HTTP/SSE 默认监听本机，使用 `DATUS_MCP_TOKEN` 做 Bearer 认证，网络 SQL 只读。已有 `.mcp.json` 中的明文凭据需改成环境变量引用。（[#1721](https://github.com/Datus-ai/Datus-agent/pull/1721)、[#1760](https://github.com/Datus-ai/Datus-agent/pull/1760)）文档见 [API 部署](https://docs.datus.ai/zh/dev/API/deployment/)、[MCP](https://docs.datus.ai/zh/dev/integration/mcp/) 和 [MCP 扩展](https://docs.datus.ai/zh/dev/cli/mcp_extensions/)。
+- **独立 API、Web 和网络 MCP 启用令牌认证，升级时需要更新配置。** `datus-api` 和 `datus --web` 需要配置 `DATUS_API_TOKEN`。独立 MCP 的 HTTP/SSE 默认监听回环地址，并要求使用 `DATUS_MCP_TOKEN` 进行 Bearer 认证。仅在启用 `--local-dev`、绑定回环地址且未配置 `DATUS_MCP_TOKEN` 时，请求才可以省略令牌。网络 MCP 的 SQL 只读。已有 `.mcp.json` 中的明文凭据需改成环境变量引用。（[#1721](https://github.com/Datus-ai/Datus-agent/pull/1721)、[#1760](https://github.com/Datus-ai/Datus-agent/pull/1760)）文档见 [API 部署](https://docs.datus.ai/zh/dev/API/deployment/)、[MCP](https://docs.datus.ai/zh/dev/integration/mcp/) 和 [MCP 扩展](https://docs.datus.ai/zh/dev/cli/mcp_extensions/)。
 - **CLI 在运行中切换权限时，活跃子代理会立即跟随。** 正在等待的授权提示也会按新模式重新判断，避免切换后仍卡在旧提示上。（[#1772](https://github.com/Datus-ai/Datus-agent/pull/1772)）
 - **修复 SQLite 会话连接泄漏。** 子代理结束以及会话迁移或删除时，Agent 会关闭已释放的 SQLite 连接，减少长时间运行时累积的文件句柄和内存占用。报表预览也限制了并发读取的内存占用。（[#1769](https://github.com/Datus-ai/Datus-agent/pull/1769)）
 
