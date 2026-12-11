@@ -2,6 +2,26 @@
 
 ## 0.4
 
+### 0.4.7
+
+**新功能**
+
+- **新增 Databricks SQL、SQL Server 和 MongoDB 数据源。** Databricks 支持 SQL Warehouse 和 Unity Catalog，SQL Server 通过 ODBC Driver 18 连接，MongoDB 支持集合发现和单集合只读 SQL。三个适配器均已在 PyPI 发布 0.1.0 版（[datus-databricks](https://pypi.org/project/datus-databricks/0.1.0/)、[datus-mssql](https://pypi.org/project/datus-mssql/0.1.0/)、[datus-mongodb](https://pypi.org/project/datus-mongodb/0.1.0/)）。（[Databricks PR](https://github.com/Datus-ai/datus-db-adapters/pull/210)、[SQL Server PR](https://github.com/Datus-ai/datus-db-adapters/pull/211)、[MongoDB PR](https://github.com/Datus-ai/datus-db-adapters/pull/204)、[文档 PR](https://github.com/Datus-ai/Datus-agent/pull/1733)）文档见 [Databricks](https://docs.datus.ai/zh/dev/configuration/datasources/databricks/)、[SQL Server](https://docs.datus.ai/zh/dev/configuration/datasources/mssql/)、[MongoDB](https://docs.datus.ai/zh/dev/configuration/datasources/mongodb/)。
+
+**增强**
+
+- **语义建模升级到 Ossie 0.3 和 Dosi 0.2.3。** 新模型默认使用可移植的 `expression.sql`，旧版 0.2 模型仍可读取，并支持在保存时迁移。对于可展开的 `filter` 和 `compose` 派生指标，Dosi 可根据定义生成表达式，减少手写两份公式造成的不一致。（[#1666](https://github.com/Datus-ai/Datus-agent/pull/1666)、[#1765](https://github.com/Datus-ai/Datus-agent/pull/1765)）文档见 [语义建模](https://docs.datus.ai/zh/dev/subagent/semantic_modeling/)。
+- **语义建模支持自然追问和逐模型交付。** 用户可以在同一会话里追问指标定义或讨论方案。有实际修改时，Agent 通过专用工具提交已验证的草稿，本轮差异只展示本轮实际修改的模型文件。（[#1724](https://github.com/Datus-ai/Datus-agent/pull/1724)、[#1732](https://github.com/Datus-ai/Datus-agent/pull/1732)、[#1763](https://github.com/Datus-ai/Datus-agent/pull/1763)）
+- **多数据源查询按实际连接使用 SQL 方言和访问策略。** 切换数据源时，Agent 会选用对应的 SQL 方言技能。SQL 查询和语义查询按实际连接选择策略，Agent 也能更可靠地使用专用工具查看表结构、翻阅目录。Explorer 按条目所属数据源读取、重命名和删除主题树条目，避免误操作其他数据源中的同路径条目。（[#1713](https://github.com/Datus-ai/Datus-agent/pull/1713)、[#1720](https://github.com/Datus-ai/Datus-agent/pull/1720)、[#1717](https://github.com/Datus-ai/Datus-agent/pull/1717)、[#1725](https://github.com/Datus-ai/Datus-agent/pull/1725)、[#1776](https://github.com/Datus-ai/Datus-agent/pull/1776)、[#1781](https://github.com/Datus-ai/Datus-agent/pull/1781)、[#1783](https://github.com/Datus-ai/Datus-agent/pull/1783)）
+- **跨库传输支持源查询超时，写入 DuckDB 可整批回滚。** `transfer_query_result` 对源端查询应用访问策略，失败时指出具体阶段。写入 DuckDB 使用原生事务，中途失败可回滚整次写入，避免目标表被清空或只写入部分数据。（[#1767](https://github.com/Datus-ai/Datus-agent/pull/1767)、[#1768](https://github.com/Datus-ai/Datus-agent/pull/1768)）
+- **减少启动、流式推送和查询目录的开销。** CLI 减少冷启动时的加载工作，飞书和企业微信会立即发送首段文字并合并后续更新。知识库可开启精确指标索引。StarRocks 在指定数据库时优先使用 `SHOW FULL TABLES`，已随适配器 0.1.16 发布。（[CLI #1761](https://github.com/Datus-ai/Datus-agent/pull/1761)、[消息网关 #1758](https://github.com/Datus-ai/Datus-agent/pull/1758)、[指标索引 #1752](https://github.com/Datus-ai/Datus-agent/pull/1752)、[StarRocks #231](https://github.com/Datus-ai/datus-db-adapters/pull/231)、[PyPI](https://pypi.org/project/datus-starrocks/0.1.16/)）
+
+**Bug 修复**
+
+- **独立 API、Web 和网络 MCP 启用令牌认证，升级时需要更新配置。** `datus-api` 和 `datus --web` 需要配置 `DATUS_API_TOKEN`。独立 MCP 的 HTTP/SSE 默认监听本机，使用 `DATUS_MCP_TOKEN` 做 Bearer 认证，网络 SQL 只读。已有 `.mcp.json` 中的明文凭据需改成环境变量引用。（[#1721](https://github.com/Datus-ai/Datus-agent/pull/1721)、[#1760](https://github.com/Datus-ai/Datus-agent/pull/1760)）文档见 [API 部署](https://docs.datus.ai/zh/dev/API/deployment/)、[MCP](https://docs.datus.ai/zh/dev/integration/mcp/) 和 [MCP 扩展](https://docs.datus.ai/zh/dev/cli/mcp_extensions/)。
+- **CLI 在运行中切换权限时，活跃子代理会立即跟随。** 正在等待的授权提示也会按新模式重新判断，避免切换后仍卡在旧提示上。（[#1772](https://github.com/Datus-ai/Datus-agent/pull/1772)）
+- **修复 SQLite 会话连接泄漏。** 子代理结束以及会话迁移或删除时，Agent 会关闭已释放的 SQLite 连接，减少长时间运行时累积的文件句柄和内存占用。报表预览也限制了并发读取的内存占用。（[#1769](https://github.com/Datus-ai/Datus-agent/pull/1769)）
+
 ### 0.4.6
 
 **新功能**
