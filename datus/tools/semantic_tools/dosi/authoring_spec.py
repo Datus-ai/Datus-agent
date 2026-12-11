@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import re
 from importlib import resources
 from typing import Any
 from urllib.parse import quote
@@ -15,12 +14,8 @@ import yaml
 
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
-_SPEC_RESOURCE = "osi-core-0.2.0.dev0.spec.yaml"
+_SPEC_RESOURCE = "osi-core-0.3.0.dev0.spec.yaml"
 _SPEC_TITLE_MARKER = "# Apache Ossie - Core Metadata Spec"
-_DIALECTS_BLOCK_RE = re.compile(
-    r"(# Supported expression language dialects\ndialects:\n)"
-    r'(?:  - "[^"]+"[^\n]*\n)+',
-)
 
 _NATIVE_NOTES = """\
 
@@ -28,8 +23,8 @@ _NATIVE_NOTES = """\
 # Dosi native authoring notes
 # - Keep one model per file, with version, name and datasets at the root; Dosi does not merge model
 #   fragments before validation or execution.
-# - Every expression dialect must be `{dialect}` for this datasource.
-# - Dosi execution metadata belongs in vendor_name: DATUS custom_extensions.
+# - Write portable expressions in expression.sql. For warehouse-specific SQL, use dialect `{dialect}`.
+# - Dosi execution metadata belongs in vendor_name: DATUS nonportable_extensions.
 #   Use the active DATUS extension authoring specification for supported keys.
 # - The native Dosi parser/compiler is authoritative after every mutation.
 """
@@ -42,18 +37,7 @@ def authoring_spec_text(dialect: str) -> str:
     title_at = raw.find(_SPEC_TITLE_MARKER)
     if title_at >= 0:
         raw = raw[title_at:]
-    replacement = (
-        "# Supported expression language dialects\n"
-        "dialects:\n"
-        f'  - "{dialect}"              # the only dialect executed in this deployment\n'
-    )
-    rendered, substitutions = _DIALECTS_BLOCK_RE.subn(replacement, raw, count=1)
-    if substitutions != 1:
-        raise SemanticCoreException(
-            "the vendored OSI core spec no longer exposes a recognizable "
-            f"dialects block; re-check {_SPEC_RESOURCE!r} after updating it"
-        )
-    return rendered + _NATIVE_NOTES.format(dialect=dialect)
+    return raw + _NATIVE_NOTES.format(dialect=dialect)
 
 
 def datus_extension_authoring_spec_text(dialect: str = "<osi_dialect>") -> str:
@@ -110,10 +94,13 @@ def _capability_spec(contract: dict[str, Any], capability: str) -> dict[str, Any
     """Select complete native rules and resolve their schema references."""
     supported = {row["key"] for row in contract["capabilities"]}
     selected = {capability}
+    # The expression language is in the overview the prompt carries and in
+    # datus.yaml; a capability file would repeat it for every capability.
     details = {
         key: value
         for key, value in contract.items()
-        if key not in {"capabilities", "carriers", "definitions", "examples", "authoring_guidance"}
+        if key
+        not in {"capabilities", "carriers", "definitions", "examples", "authoring_guidance", "expression_language"}
     }
     details["contract_digest"] = datus_extension_authoring_spec_digest()
     details["capabilities"] = [row for row in contract["capabilities"] if row["key"] in selected]

@@ -649,6 +649,7 @@ flow_groups:
               - tests/integration/api/test_semantic_session_acceptance.py::test_http_semantic_generation_finishes_and_releases_session
               - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
               - tests/integration/tools/test_dosi_ontology.py
+              - tests/integration/tools/test_dosi_query_filters.py::test_standalone_published_metric_uses_frozen_model_after_studio_model_changes
             notes: >
               The semantic modeling suite owns a deterministic author-validate-reconcile-query test and one
               real-LLM authoring smoke. PostgreSQL semantic projection is verified separately at

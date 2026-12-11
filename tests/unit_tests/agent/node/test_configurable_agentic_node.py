@@ -896,7 +896,7 @@ def create_runtime(config, host):
     relative = f"subject/semantic_models/{datasource}/schools.yml"
     model = Path(real_agent_config.project_root) / relative
     model.parent.mkdir(parents=True, exist_ok=True)
-    baseline = b"""version: 0.2.0.dev0
+    baseline = b"""version: 0.3.0.dev0
 name: schools
 description: Original description
 datasets:

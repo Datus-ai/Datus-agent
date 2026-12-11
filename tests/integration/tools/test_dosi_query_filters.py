@@ -338,11 +338,13 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
 
 @pytest.mark.parametrize("product", ["p2", "no_matching_product"])
 @pytest.mark.parametrize("root_model", [False, True])
-@pytest.mark.parametrize("snapshot_format", ["short", "full", "named", "inline"])
+@pytest.mark.parametrize("snapshot_format", ["short", "full", "named", "inline", "legacy"])
 def test_standalone_published_metric_uses_frozen_model_after_studio_model_changes(
     query_tool, monkeypatch, tmp_path, product, root_model, snapshot_format
 ):
     """An artifact-only viewer has no Studio files or subject index."""
+    import hashlib
+
     from datus.api.models.base_models import Result
     from datus.api.services.dashboard_service import DashboardService
     from datus.schemas.metric_artifact_query import MetricQueryFile
@@ -391,6 +393,18 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
         recipe = MetricQueryFile.model_validate(
             {**recipe.model_dump(), "schema_version": "1.0", "model_snapshot_path": None}
         )
+    if snapshot_format == "legacy":
+        # Published before Dosi 0.2.3: the frozen model is still in the 0.2 format.
+        legacy = MODEL_PATH.read_text(encoding="utf-8")
+        recipe = MetricQueryFile.model_validate(
+            {
+                **recipe.model_dump(),
+                "schema_version": "1.0",
+                "model_snapshot_path": None,
+                "model_snapshot": legacy,
+                "model_revision": hashlib.sha256(legacy.encode("utf-8")).hexdigest(),
+            }
+        )
     if root_model:
         recipe = recipe.model_copy(update={"model_path": "model.yaml"})
     meta = (tools.queries_dir / "scores.params.json").read_text(encoding="utf-8")
@@ -402,7 +416,11 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
             where=f"scores.product = '{product}'",
         ),
     )
-    Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"]).unlink()
+    studio_model = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
+    # The Studio model as published. Dosi upgraded this copy of the 0.2 fixture
+    # in place the first time it loaded it, before the recipe was saved.
+    published_model = studio_model.read_text(encoding="utf-8")
+    studio_model.unlink()
     # The publication's artifact-only root is empty, and the live model is gone.
     viewer = AgentConfig(
         nodes={"semantic": NodeConfig(model="mock", input=None)},
@@ -440,7 +458,9 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
     assert result.data.source == {"kind": "metric", "metric": ref}
     assert [column.name for column in result.data.columns] == ["product", "score_total"]
     assert result.data.row_count == len(direct)
-    assert recipe.model_snapshot == MODEL_PATH.read_text(encoding="utf-8")
+    assert recipe.model_snapshot == (
+        MODEL_PATH.read_text(encoding="utf-8") if snapshot_format == "legacy" else published_model
+    )
 
 
 @pytest.mark.parametrize("dimensions", [["scores.product"], PRODUCT_ITEM])
@@ -508,7 +528,7 @@ def test_published_dashboard_keeps_distinct_native_models(query_tool, monkeypatc
     model["name"] = "double_scores"
     model["metrics"] = [model["metrics"][0]]
     model["metrics"][0]["name"] = "score_double"
-    model["metrics"][0]["expression"]["dialects"][0]["expression"] = "2 * SUM(scores.score)"
+    model["metrics"][0]["expression"] = {"sql": "2 * SUM(scores.score)"}
     second_path = model_path.with_name("double.yaml")
     second_path.write_text(yaml.safe_dump(second), encoding="utf-8")
     monkeypatch.setattr(
@@ -596,7 +616,7 @@ async def test_dashboard_preview_uses_project_model_and_published_query_uses_fro
         sample_row_count=2,
         saved_at=query.captured_at,
     )
-    document["metrics"][0]["expression"]["dialects"][0]["expression"] = "2 * SUM(scores.score)"
+    document["metrics"][0]["expression"] = {"sql": "2 * SUM(scores.score)"}
     updated = yaml.safe_dump(document, sort_keys=False)
     model.write_text(updated)
     db = DBFuncTool(agent_config=config, read_only=True)

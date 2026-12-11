@@ -2,7 +2,7 @@
 # Each metric selects a distinct classification path while every scenario
 # shares one small DuckDB ledger and one groupable dimension.
 
-version: "0.2.0.dev0"
+version: "0.3.0.dev0"
 
 name: attribution_model
 description: Agent-to-Dosi attribution integration fixture
@@ -46,16 +46,14 @@ metrics:
       dialects:
         - dialect: ANSI_SQL
           expression: SUM(CASE WHEN ledger.x > 50 THEN ledger.x END)
-    custom_extensions:
+    nonportable_extensions:
       - vendor_name: DATUS
-        data: '{"v":"1.5","params":[{"name":"t","type":"int","default":50,"allowed":[0,50,100]}],"derive":{"type":"filter","base":"x_total","where":"x > :t"}}'
+        data: {"v":"1.5","params":[{"name":"t","type":"int","default":50,"allowed":[0,50,100]}],"derive":{"type":"filter","base":"x_total","where":"x > :t"}}
 
   - name: net
     description: Two-term additive metric
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(ledger.x) - SUM(ledger.y)
+      sql: SUM(ledger.x) - SUM(ledger.y)
 
   - name: avg_x
     description: Ratio metric produced by AVG desugaring
@@ -67,9 +65,7 @@ metrics:
   - name: xy
     description: Product of two aggregate factors
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(ledger.x) * SUM(ledger.y)
+      sql: SUM(ledger.x) * SUM(ledger.y)
 
   - name: unique_categories
     description: Distinct count, split only by the field it counts

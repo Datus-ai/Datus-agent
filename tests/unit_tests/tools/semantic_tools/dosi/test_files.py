@@ -110,7 +110,8 @@ def test_first_entry_loads_and_exposes_the_current_file(project, entry):
     document = yaml.safe_load(path.read_text())
     assert document["name"] == "shop"
     assert document["datasets"] == yaml.safe_load(MODEL)["datasets"]
-    assert document["metrics"][0]["custom_extensions"] == yaml.safe_load(MODEL)["metrics"][0]["custom_extensions"]
+    assert document["version"] == "0.3.0.dev0"
+    assert document["metrics"][0]["nonportable_extensions"][0]["data"] == {"uid": "tz4a98xxat96iws9zmbrgj3a"}
     # Dosi upgrades in place without keeping a backup. The shared lock file is gone too, except
     # on Windows, which keeps it: its writers open the file without delete sharing.
     kept = [] if os.name == "posix" else [f".{path.name}.dosi.lock"]
@@ -139,11 +140,15 @@ def test_broken_file_does_not_hide_healthy_catalog_and_remains_repairable(projec
         historical_model().replace("name: shop", "name: broken").replace("SUM(orders.amount)", "SUM(orders.missing)")
     )
     runtime = DosiRuntime(DosiConfig(semantic_models_path=str(path.parent)))
-    errors = runtime.initialize()
-    assert list(errors) == [str(bad)]
-    assert "missing" in errors[str(bad)]
+    # Dosi loads a model whose metric does not compile without that metric
+    # (Ossie 0.3): the healthy catalog stays whole, and validation names it.
+    assert runtime.initialize() == {}
     assert yaml.safe_load(bad.read_text())["name"] == "broken"
-    assert [item.name for item in runtime.list_semantic_models()] == ["orders"]
+    import dosi_engine
+
+    validated = dosi_engine.validate(bad.read_text(), mode="datus")
+    assert not validated["valid"]
+    assert any("missing" in issue["message"] for issue in validated["compile_errors"])
     bad.write_text(MODEL.replace("name: shop", "name: repaired").replace("name: revenue", "name: other_revenue"))
     assert runtime.initialize() == {}
     assert len(runtime.list_semantic_models()) == 2
