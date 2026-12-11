@@ -10,9 +10,16 @@ from datus.prompts.prompt_manager import get_prompt_manager
     [
         ("duckdb", "DUCKDB"),
         ("postgresql", "POSTGRESQL"),
+        ("greenplum", "POSTGRESQL"),
         ("snowflake", "SNOWFLAKE"),
         ("sqlite", "ANSI_SQL"),
-        ("hive", "ANSI_SQL"),
+        ("athena", "ANSI_SQL"),
+        ("hive", "HIVE"),
+        ("spark", "HIVE"),
+        ("mssql", "MSSQL"),
+        ("sqlserver", "MSSQL"),
+        ("hana", "HANA"),
+        ("dws", "DWS"),
         ("  duckdb  ", "DUCKDB"),
     ],
 )
