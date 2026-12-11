@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/0.4/API/introduction/">
       
       
         <link rel="prev" href="../../workflow/api/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/0.4/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/0.4/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/0.4/API/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/0.4/API/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/0.4/API/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/0.4/API/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3507,6 +3501,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4153,6 +4153,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5037,7 +5121,7 @@
 
 
   
-    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.6/docs/API/introduction.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.7/docs/API/introduction.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
       
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
     </a>
@@ -5073,10 +5157,10 @@ management as HTTP endpoints. It is started via the <code>datus-api</code> comma
 </tbody>
 </table>
 <h2 id="authentication-model">Authentication model<a class="headerlink" href="#authentication-model" title="Permanent link">&para;</a></h2>
-<p>The open-source build ships a header-based identification scheme. There is no token; the caller identifies itself
-by sending a <code>X-Datus-User-Id</code> header whose value matches <code>^[A-Za-z0-9_-]+$</code>. When omitted, requests run under a
-default unscoped session; when present, the user id is used to isolate chat sessions and tool state per user.</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-User-Id: alice
+<p>Set <code>DATUS_API_TOKEN</code> before starting the server. Send the token in the <code>X-Datus-API-Token</code> header on API calls.
+The optional <code>X-Datus-User-Id</code> header scopes the authorized caller's sessions and tool state. Its value must match <code>^[A-Za-z0-9_-]+$</code>.</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>X-Datus-API-Token: &lt;token&gt;
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>X-Datus-User-Id: alice
 </span></code></pre></div>
 <p>Datasource isolation is controlled separately by the <code>--datasource</code> CLI flag (or <code>DATUS_DATASOURCE</code> env var) and selects
 which datasource from <code>agent.yml</code> is used to load databases and knowledge.</p>

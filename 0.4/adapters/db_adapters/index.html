@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/0.4/adapters/db_adapters/">
       
       
         <link rel="prev" href="../../semantic/dosi_engine/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/0.4/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/0.4/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/0.4/adapters/db_adapters/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/0.4/adapters/db_adapters/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/0.4/adapters/db_adapters/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/0.4/adapters/db_adapters/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3403,6 +3397,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4049,6 +4049,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5037,7 +5121,7 @@
 
 
   
-    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.6/docs/adapters/db_adapters.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.7/docs/adapters/db_adapters.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
       
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
     </a>
@@ -5053,6 +5137,7 @@
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>datus
 </span></code></pre></div>
 <p>Run <code>/datasource</code>, choose a database type, and complete its profile. If the adapter is missing, Datus installs <code>datus-&lt;type&gt;</code> into the active interpreter, loads its entry point, validates the profile, and tests the connection before saving it.</p>
+<p>To add <a href="../../configuration/datasources/databricks/">Databricks SQL</a>, <a href="../../configuration/datasources/mssql/">SQL Server</a>, or <a href="../../configuration/datasources/mongodb/">MongoDB</a>, install the adapter as described in its guide, then start Datus and open <code>/datasource</code>.</p>
 <p>For managed environments, install the package explicitly and pin it with the rest of the deployment dependencies:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>pip<span class="w"> </span>install<span class="w"> </span>datus-postgresql
 </span></code></pre></div>

@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/0.4/API/deployment/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/0.4/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/0.4/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/0.4/API/deployment/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/0.4/API/deployment/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/0.4/API/deployment/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/0.4/API/deployment/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -3568,6 +3562,12 @@
       
         
       
+        
+      
+        
+      
+        
+      
     
     
     
@@ -4214,6 +4214,90 @@
     
   
     Oracle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/databricks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Databricks SQL
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mssql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microsoft SQL Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../configuration/datasources/mongodb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MongoDB
   
 
     
@@ -5159,7 +5243,7 @@
 
 
   
-    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.6/docs/API/deployment.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+    <a href="https://github.com/Datus-ai/Datus-agent/edit/v0.4.7/docs/API/deployment.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
       
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
     </a>
@@ -5175,10 +5259,11 @@
 <p>This registers the <code>datus-api</code> console script.</p>
 <h2 id="launch">Launch<a class="headerlink" href="#launch" title="Permanent link">&para;</a></h2>
 <h3 id="foreground-default">Foreground (default)<a class="headerlink" href="#foreground-default" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>datus-api<span class="w"> </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="c1"># Or via uv</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>uv<span class="w"> </span>run<span class="w"> </span>datus-api<span class="w"> </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">DATUS_API_TOKEN</span><span class="o">=</span><span class="s2">"</span><span class="k">$(</span>python<span class="w"> </span>-c<span class="w"> </span><span class="s1">'import secrets; print(secrets.token_urlsafe(32))'</span><span class="k">)</span><span class="s2">"</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>datus-api<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="c1"># Or via uv</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>uv<span class="w"> </span>run<span class="w"> </span>datus-api<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
 </span></code></pre></div>
 <h3 id="daemon-background-mode">Daemon (background) Mode<a class="headerlink" href="#daemon-background-mode" title="Permanent link">&para;</a></h3>
 <p>Run the API server as a background daemon:</p>
@@ -5308,13 +5393,28 @@
 <td>Defaults to <code>INFO</code></td>
 </tr>
 <tr>
+<td><code>DATUS_API_TOKEN</code></td>
+<td>—</td>
+<td>Required administrative token shared with authorized clients</td>
+</tr>
+<tr>
+<td><code>DATUS_ALLOWED_HOSTS</code></td>
+<td>—</td>
+<td>Additional comma-separated hostnames. Defaults allow <code>localhost</code>, <code>127.0.0.1</code> and <code>[::1]</code></td>
+</tr>
+<tr>
 <td><code>DATUS_CORS_ORIGINS</code></td>
 <td>—</td>
-<td>Comma-separated origins, default <code>*</code></td>
+<td>Additional comma-separated browser origins. Defaults to same-origin access</td>
 </tr>
 </tbody>
 </table>
-<p>When <code>DATUS_CORS_ORIGINS</code> is anything other than <code>*</code>, the CORS middleware enables <code>allow_credentials=true</code>.</p>
+<p>Set the token before starting the service. Clients send it in the <code>X-Datus-API-Token</code> header. It grants administrative access, including configuration and tool management.
+For <code>datus --web</code>, set the same environment variable and enter the token on the landing page. Reloading the page requires signing in again.
+For a reverse proxy, add the hostname clients use to <code>DATUS_ALLOWED_HOSTS</code> and use HTTPS to transport the token.
+For a separate frontend, also set its exact origin, for example <code>DATUS_CORS_ORIGINS=https://studio.example.com</code>.</p>
+<p>When terminating TLS at a proxy, preserve the public <code>Host</code>, overwrite the incoming <code>X-Forwarded-Proto</code> with <code>https</code>, and set Uvicorn’s <code>FORWARDED_ALLOW_IPS</code> to the trusted proxy address. If the upstream still sees HTTP, include the browser’s exact HTTPS origin in <code>DATUS_CORS_ORIGINS</code>, for example <code>https://agent.example.com</code> (include any non-default port). Allowing the hostname alone lets the login HEAD check pass while browser POSTs carrying Origin are rejected.</p>
+<p>From an exported <code>index.html</code>, select <strong>Open live dashboard</strong> and enter the token on the <code>datus --web</code> page. The server loads that dashboard from the current project and runs its live queries. For older exports, open <code>http://localhost:8501/?dashboard=&lt;slug&gt;</code> directly. For offline deployments, pass a trusted renderer bundle directory via <code>--report-dist</code> and supply the local React runtime via <code>--chatbot-dist</code>.</p>
 <h2 id="configuration-resolution-priority">Configuration resolution priority<a class="headerlink" href="#configuration-resolution-priority" title="Permanent link">&para;</a></h2>
 <p><code>datus-api</code> resolves the agent configuration file in this order:</p>
 <ol>
@@ -5360,14 +5460,16 @@
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>curl<span class="w"> </span>http://127.0.0.1:8000/health
 </span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
 </span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="c1"># 3. List catalogs (identifies as user "alice")</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="s1">'http://127.0.0.1:8000/api/v1/catalog/list'</span>
-</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>
-</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="c1"># 4. Send a streaming chat</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>curl<span class="w"> </span>-N<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:8000/api/v1/chat/stream<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"message": "How many users signed up last week?"}'</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s2">"X-Datus-API-Token: </span><span class="nv">$DATUS_API_TOKEN</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">  </span><span class="s1">'http://127.0.0.1:8000/api/v1/catalog/list'</span>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a><span class="c1"># 4. Send a streaming chat</span>
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>curl<span class="w"> </span>-N<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:8000/api/v1/chat/stream<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="w">  </span>-H<span class="w"> </span><span class="s2">"X-Datus-API-Token: </span><span class="nv">$DATUS_API_TOKEN</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a><span class="w">  </span>-H<span class="w"> </span><span class="s1">'X-Datus-User-Id: alice'</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a><span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"message": "How many users signed up last week?"}'</span>
 </span></code></pre></div>
 <h2 id="production-notes">Production notes<a class="headerlink" href="#production-notes" title="Permanent link">&para;</a></h2>
 <ul>
