@@ -143,7 +143,7 @@ nonportable_extensions:
     data: {"v":"1.4","time_dimension":"date"}
 ```
 
-`data` 是 JSON 对象，不是嵌套 YAML 对象。`semantic_modeling` 会写入已安装 engine 所需的 extension 版本，因此应保留生成的版本值。
+`data` 必须是对象，不能是 JSON 编码的字符串。可以像上面那样写在一行，也可以写成多行缩进的 YAML 对象，两种写法是同一个对象。`semantic_modeling` 会写入已安装 engine 所需的 extension 版本，因此应保留生成的版本值。
 
 常见的语义模型 extension 包括：
 

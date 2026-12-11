@@ -143,7 +143,7 @@ nonportable_extensions:
     data: {"v":"1.4","time_dimension":"date"}
 ```
 
-The `data` value is a JSON object, not a nested YAML object. `semantic_modeling` writes the extension version expected by the installed engine, so generated version values should be preserved.
+The `data` value must be an object, not a JSON-encoded string. Write it on one line as above or as an indented YAML mapping; both are the same object. `semantic_modeling` writes the extension version expected by the installed engine, so generated version values should be preserved.
 
 Common semantic-model extensions are:
 
