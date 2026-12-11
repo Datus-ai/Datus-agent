@@ -449,11 +449,14 @@ class AgenticNode(Node):
                 job = DATABASE_CLEANUP.submit(db_tool.close)
                 self._database_close_job = job
             await AgenticNode._wait_for_database_release(job)
+        from datus.models.session_manager import close_in_worker_thread
+
         session = getattr(self, "_session", None)
         close = getattr(session, "close", None)
         if callable(close):
             try:
-                result = close()
+                # A SQLite close waits for the session lock; keep that wait off the event loop.
+                result = await close_in_worker_thread(close)
                 if inspect.isawaitable(result):
                     await result
             except Exception:
@@ -461,7 +464,7 @@ class AgenticNode(Node):
         self._session = None
         manager = getattr(self, "_session_manager", None)
         if manager is not None:
-            manager.close_all_sessions()
+            await manager.aclose_all_sessions()
         self._session_manager = None
 
     @staticmethod

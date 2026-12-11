@@ -172,6 +172,45 @@ class TestExecuteAgenticNode:
 
 
 class TestSessionArchiveFilesystem:
+    @pytest.mark.asyncio
+    async def test_aclose_waits_for_the_session_lock_off_the_event_loop(self, real_agent_config, tmp_path):
+        """Closing a node whose session lock is busy must not stall other coroutines."""
+        import threading
+        import time
+
+        real_agent_config.session_dir = str(tmp_path / "custom_sessions")
+        node = _make_node(real_agent_config, session_id="busy", _archive=None)
+        node.db_func_tool = None
+        session = node.session_manager.get_session("busy")
+        node._session = session
+        await session.add_items([{"role": "user", "content": "hello"}])
+        connections = list(session._connections)
+        lock_held, release = threading.Event(), threading.Event()
+
+        def hold_session_lock():
+            with session._lock:
+                lock_held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_session_lock)
+        holder.start()
+        assert lock_held.wait(5)
+
+        closing = asyncio.create_task(node.aclose())
+        started = time.monotonic()
+        await asyncio.sleep(0.01)
+        tick = time.monotonic() - started
+        release.set()
+        await closing
+        holder.join(5)
+
+        assert tick < 0.5
+        assert node._session is None
+        assert node._session_manager is None
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     def test_relocation_closes_sessions_opened_at_the_old_location(self, real_agent_config, tmp_path):
         """Relocating a subagent closes what its constructor opened instead of orphaning it."""
         from datus.utils.async_utils import run_async

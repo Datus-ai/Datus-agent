@@ -8,7 +8,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -4154,6 +4154,7 @@ async def test_gateway_shutdown_bounds_database_release_but_drains_session_write
     node = TestRunLoopSettlesTurn._node(raise_after=asyncio.CancelledError())
     monkeypatch.setattr(type(node), "aclose", AgenticNode.aclose, raising=False)
     session, session_manager = MagicMock(), MagicMock()
+    session_manager.aclose_all_sessions = AsyncMock()
     node._session, node._session_manager = session, session_manager
     db_entered, release_db = threading.Event(), threading.Event()
     persist_entered, release_persist = asyncio.Event(), asyncio.Event()
@@ -4202,7 +4203,7 @@ async def test_gateway_shutdown_bounds_database_release_but_drains_session_write
         assert stopping.done()
         assert stopping.exception() is None
         session.close.assert_called_once()
-        session_manager.close_all_sessions.assert_called_once()
+        session_manager.aclose_all_sessions.assert_awaited_once()
         assert task.asyncio_task.done()
         assert task.node is None
         assert task.session_id not in manager._tasks

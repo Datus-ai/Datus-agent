@@ -25,6 +25,8 @@ import asyncio
 import json
 import os
 import sqlite3
+import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -285,12 +287,6 @@ def _open_connections_from_worker_threads(session, count: int = 8) -> list:
     connections = list(session._connections)
     assert connections
     return connections
-
-
-def _assert_closed(connections) -> None:
-    for conn in connections:
-        with pytest.raises(sqlite3.ProgrammingError):
-            conn.execute("SELECT 1")
 
 
 @pytest.fixture
@@ -581,7 +577,10 @@ class TestSessionManagerExecution:
 
         sm.delete_session("delete-open")
 
-        _assert_closed(connections)
+        assert "delete-open" not in sm._sessions
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
 
     def test_delete_session_non_cached_does_not_raise(self, sm):
         """delete_session for a session not in cache does not raise."""
@@ -891,7 +890,9 @@ class TestSessionManagerExecution:
 
         sm_custom.close_all_sessions()
 
-        _assert_closed(connections)
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
         assert session._connections == set()
 
     def test_close_all_sessions_keeps_closing_after_a_failure(self, sm_custom):
@@ -906,8 +907,43 @@ class TestSessionManagerExecution:
         broken.close = fail
         sm_custom.close_all_sessions()
 
-        _assert_closed(connections)
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
         assert sm_custom._sessions == {}
+
+    @pytest.mark.asyncio
+    async def test_aclose_all_sessions_waits_for_the_sqlite_lock_off_the_event_loop(self, sm_custom):
+        """A close blocked on the session lock must not stall other coroutines on the loop."""
+        session = sm_custom.get_session("busy")
+        await session.add_items([{"role": "user", "content": "hello"}])
+        connections = list(session._connections)
+        lock_held, release = threading.Event(), threading.Event()
+
+        def hold_session_lock():
+            with session._lock:
+                lock_held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_session_lock)
+        holder.start()
+        assert lock_held.wait(5)
+
+        closing = asyncio.create_task(sm_custom.aclose_all_sessions())
+        started = time.monotonic()
+        await asyncio.sleep(0.01)
+        tick = time.monotonic() - started
+        still_waiting = not closing.done()
+        release.set()
+        await closing
+        holder.join(5)
+
+        assert tick < 0.5
+        assert still_waiting
+        assert sm_custom._sessions == {}
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
 
 
 # ===========================================================================

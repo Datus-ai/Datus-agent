@@ -1013,7 +1013,7 @@ class SubAgentTaskTool:
                     if node.type == NodeType.TYPE_CONFIGURABLE:
                         await node.aclose()
                     elif node._session_manager is not None:
-                        node._session_manager.close_all_sessions()
+                        await node._session_manager.aclose_all_sessions()
                     node._session = None
                 except Exception:
                     logger.debug("Failed to release sub-agent session handle", exc_info=True)

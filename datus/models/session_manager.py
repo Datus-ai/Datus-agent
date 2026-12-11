@@ -5,6 +5,7 @@
 """Session management wrapper for LLM models using OpenAI Agents Python session approach."""
 
 import ast
+import asyncio
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from agents.extensions.memory import AdvancedSQLiteSession
 
@@ -43,6 +44,21 @@ from datus.utils.message_utils import (
 from datus.utils.time_utils import to_utc_iso
 
 logger = get_logger(__name__)
+
+
+async def close_in_worker_thread(close: Callable[[], Any]) -> Any:
+    """Run a blocking ``close`` off the event loop and let it finish even if the caller is cancelled.
+
+    SQLite session closes wait for the session's file lock, which a worker
+    thread can hold for the duration of a busy write.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(close))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
 
 if TYPE_CHECKING:
     from datus.utils.path_manager import DatusPathManager
@@ -2357,8 +2373,33 @@ class SessionManager:
         except Exception:
             logger.warning("Failed to close session %s", getattr(session, "session_id", None), exc_info=True)
 
-    def close_all_sessions(self) -> None:
-        """Close all cached sessions and release their SQLite connections."""
+    def _release_cached_sessions(self) -> list:
+        released = []
         for session_id in list(self._sessions.keys()):
-            self._close_sdk_session(self._sessions.pop(session_id))
+            released.append(self._sessions.pop(session_id))
             logger.debug(f"Closed session: {session_id}")
+        return released
+
+    def close_all_sessions(self) -> None:
+        """Close all cached sessions and release their SQLite connections.
+
+        Waits on each session's SQLite lock; async callers use ``aclose_all_sessions``.
+        """
+        for session in self._release_cached_sessions():
+            self._close_sdk_session(session)
+
+    async def aclose_all_sessions(self) -> None:
+        """Close all cached sessions, waiting for their SQLite locks in a worker thread.
+
+        The cache is emptied on the caller's thread first, so the worker never
+        touches ``_sessions``.
+        """
+        released = self._release_cached_sessions()
+        if not released:
+            return
+
+        def close_released() -> None:
+            for session in released:
+                self._close_sdk_session(session)
+
+        await close_in_worker_thread(close_released)

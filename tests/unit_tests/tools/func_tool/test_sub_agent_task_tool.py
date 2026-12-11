@@ -2968,6 +2968,7 @@ def _build_persistent_mock_node(
     mock_node.session_subdir = None
     mock_node._session = None
     mock_node._session_manager = MagicMock()
+    mock_node._session_manager.aclose_all_sessions = AsyncMock()
     mock_node.session_manager = mock_node._session_manager
     mock_node.session_manager.session_exists.return_value = True
     mock_node.get_node_name.return_value = node_name
@@ -3223,7 +3224,7 @@ class TestSessionPersistence:
             "task_description": "gen_sql",
         }
         # Session handle release still ran in finally — partial .db survives on disk.
-        node._session_manager.close_all_sessions.assert_called_once()
+        node._session_manager.aclose_all_sessions.assert_awaited_once()
         node._session_manager.delete_session.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3247,8 +3248,9 @@ class TestSessionPersistence:
         # delete_session must never have been called on either the node or its manager.
         node.delete_session.assert_not_called()
         node._session_manager.delete_session.assert_not_called()
-        # close_all_sessions IS expected — we release the in-memory handle.
-        node._session_manager.close_all_sessions.assert_called_once()
+        # Releasing the in-memory handle IS expected, off the event loop.
+        node._session_manager.aclose_all_sessions.assert_awaited_once()
+        node._session_manager.close_all_sessions.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_schema_advertises_session_id_parameter(self, task_tool):
