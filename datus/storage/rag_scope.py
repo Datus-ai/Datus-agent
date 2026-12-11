@@ -68,6 +68,8 @@ def _build_sub_agent_filter(
             if condition is not None:
                 conditions.append(condition)
         legacy = (context.legacy_subjects_by_datasource or {}).get(source)
+        if legacy == "":
+            return None  # Historical empty subject scopes used the entire datasource.
         if legacy:
             condition = ScopedFilterBuilder.build_subject_filter(
                 legacy, subject_tree, field=check_scope_attr, resolve_exact_sql=resolve_exact_sql

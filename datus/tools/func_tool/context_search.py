@@ -111,7 +111,7 @@ class ContextSearchTools:
         if context is not None:
             return any(
                 item.kind == "metric" for entries in context.subjects_by_datasource.values() for item in entries
-            ) or any((context.legacy_subjects_by_datasource or {}).values())
+            ) or bool(context.legacy_subjects_by_datasource)
         try:
             return self.metric_rag.get_metrics_size() > 0
         except Exception as exc:
@@ -124,7 +124,7 @@ class ContextSearchTools:
         if context is not None:
             return any(
                 item.kind == "reference_sql" for entries in context.subjects_by_datasource.values() for item in entries
-            ) or any((context.legacy_subjects_by_datasource or {}).values())
+            ) or bool(context.legacy_subjects_by_datasource)
         try:
             return self.reference_sql_store.get_reference_sql_size() > 0
         except Exception as exc:

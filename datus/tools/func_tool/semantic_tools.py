@@ -821,6 +821,8 @@ class SemanticTools:
             # projection after a host narrows the agent's scope.
             self.metric_rag = MetricRAG(self.agent_config, self.sub_agent_name, datasource_id=datasource)
             self._metric_scope_key = key
+        if grouped is not None and (scope.legacy_subjects_by_datasource or {}).get(datasource) == "":
+            return False
         return bool(metrics)
 
     def _check_metric_scope(self, names: List[str]) -> Optional[FuncToolResult]:

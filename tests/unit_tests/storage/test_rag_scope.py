@@ -363,3 +363,24 @@ def test_grouped_subject_filter_keeps_wildcards_and_empty_types_source_local():
     assert "subject_node_id = 102" in a_filter
     assert "subject_node_id = 101" in b_filter and "102" not in b_filter
     assert sql_filter is not None and "-1" in sql_filter and "-2" in sql_filter
+
+
+@pytest.mark.ci
+def test_migrated_unrestricted_subjects_remain_on_their_original_datasource():
+    config = _mock_agent_config(
+        {
+            "ask": {
+                "scoped_context": {
+                    "subjects_by_datasource": {"a": [], "b": []},
+                    "legacy_subjects_by_datasource": {"a": ""},
+                },
+            },
+        }
+    )
+    storage = _mock_storage(has_subject_tree=True)
+
+    a_filter = build_where(_build_sub_agent_filter(config, "ask", storage, "metrics", datasource="a"))
+    b_filter = build_where(_build_sub_agent_filter(config, "ask", storage, "metrics", datasource="b"))
+
+    assert a_filter is None
+    assert b_filter is not None and "-1" in b_filter and "-2" in b_filter
