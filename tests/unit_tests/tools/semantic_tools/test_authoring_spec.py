@@ -123,6 +123,17 @@ def contract(monkeypatch):
     return value
 
 
+def test_vendored_core_spec_is_the_ossie_shape_dosi_reads():
+    """The spec Dosi 0.2.3 tracks: nonportable_dialects and relationship cardinality."""
+    documents = [document for document in yaml.safe_load_all(authoring_spec.authoring_spec_text("DUCKDB")) if document]
+    shapes = {key: value for document in documents for key, value in document.items()}
+    assert shapes["version"] == "0.3.0.dev0"
+    assert shapes["cardinalities"] == ["ManyToOne", "OneToOne", "OneToMany"]
+    assert "cardinality" in shapes["relationships"][0]
+    for expression in (shapes["fields"][0]["expression"], shapes["metrics"][0]["expression"]):
+        assert set(expression) == {"sql", "nonportable_dialects"}
+
+
 def test_compact_core_preserves_every_shape_and_enum():
     assert list(yaml.safe_load_all(authoring_spec.compact_authoring_spec_text("STARROCKS"))) == list(
         document
