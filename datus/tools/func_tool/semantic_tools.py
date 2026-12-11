@@ -793,9 +793,12 @@ class SemanticTools:
         from copy import copy
 
         grouped = self._grouped_subjects()
+        is_current = datasource == self._query_datasource()
+        if grouped is None and is_current:
+            return self
         if grouped is None or datasource not in grouped or datasource not in self.agent_config.services.datasources:
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        if datasource == self._query_datasource():
+        if is_current:
             return self
         routed = copy(self)
         routed._runtime_db_context_provider = None
@@ -935,6 +938,7 @@ class SemanticTools:
         *,
         authorized_scope: Optional[str] = None,
         metric_names: Optional[List[str]] = None,
+        execution_datasource: Optional[str] = None,
     ) -> Optional[str]:
         if data is None:
             return None
@@ -956,7 +960,7 @@ class SemanticTools:
         self._query_metrics_result_cache[cache_key] = {
             "policy_scope": authorized_scope if authorized_scope is not None else scope,
             "metric_names": tuple(metric_names) if metric_names is not None else None,
-            "datasource": self._query_datasource() if self._grouped_subjects() is not None else None,
+            "datasource": execution_datasource or self._query_datasource(),
             "columns": list(columns),
             "csv": full_csv,
             "row_count": self._query_data_row_count(data),
@@ -983,11 +987,10 @@ class SemanticTools:
     def _cached_query_scope_is_current(self, cached: Mapping[str, Any], *, use_query_datasource: bool = False) -> bool:
         try:
             datasource = cached.get("datasource")
-            if datasource:
-                if use_query_datasource:
-                    return self._for_datasource(datasource)._cached_query_scope_is_current(cached)
-                if datasource != self._query_datasource():
-                    return False
+            if use_query_datasource and datasource:
+                return self._for_datasource(datasource)._cached_query_scope_is_current(cached)
+            if datasource != self._query_datasource():
+                return False
             metric_names = cached.get("metric_names")
             if cached.get("policy_scope", "unprotected") != self._query_cache_scope(
                 self._policy_cache_scope(), metric_result=metric_names is not None
@@ -1784,6 +1787,7 @@ class SemanticTools:
         if error:
             return error
         try:
+            datasource = self._query_execution_context(runtime).get("datasource") or self._query_datasource()
             result = _run_async(
                 runtime.select(
                     from_concept=from_concept,
@@ -1797,14 +1801,16 @@ class SemanticTools:
             return self._semantic_failure("select_records", exc)
 
         metadata = dict(result.metadata or {})
+        if page_size is not None and limit is None:
+            metadata["row_cap"] = self.SELECT_RECORDS_DEFAULT_LIMIT
+        cached_id = self._cache_query_metrics_result(
+            result.columns, result.data, metadata, execution_datasource=datasource
+        )
         if page_size is not None:
-            if limit is None:
-                metadata["row_cap"] = self.SELECT_RECORDS_DEFAULT_LIMIT
-            cached_id = self._cache_query_metrics_result(result.columns, result.data, metadata)
             return self._query_result_page(cached_id, 0, page_size)
         return FuncToolResult(
             result=self._render_query_result(
-                self._cache_query_metrics_result(result.columns, result.data, metadata),
+                cached_id,
                 list(result.columns),
                 result.data,
                 execution_info=metadata.get("execution_info"),
@@ -1907,7 +1913,11 @@ class SemanticTools:
 
     def _metric_subject_paths(self, path: Optional[List[str]]) -> Dict[str, List[str]]:
         """Return datasource-scoped KB subject paths keyed by normalized metric name."""
-        rows = self.metric_rag.search_all_metrics(select_fields=["name"])
+        datasource = self._query_datasource()
+        reader = self.metric_rag
+        if reader.datasource_id != datasource:
+            reader = MetricRAG(self.agent_config, self.sub_agent_name, datasource_id=datasource)
+        rows = reader.search_all_metrics(select_fields=["name"])
         paths: Dict[str, List[str]] = {}
         for row in rows:
             name = normalize_metric_name(row.get("name"))
@@ -2477,6 +2487,7 @@ class SemanticTools:
             if context_filter:
                 runtime_query_kwargs["context_filter"] = context_filter
             execution_context = self._query_execution_context(runtime)
+            datasource = execution_context.get("datasource") or self._query_datasource()
             compile_or_query = runtime.compile_for_sql_execution if external_sql_execution else runtime.query_metrics
             result = _run_async(compile_or_query(**runtime_query_kwargs))
             scope_error = self._query_scope_error(metrics, authorized_scope)
@@ -2491,20 +2502,20 @@ class SemanticTools:
                 if result_page_size is not None:
                     metadata["page_notes"] = notes
                     metadata["execution_context"] = execution_context
-                    cached_id = self._cache_query_metrics_result(
-                        result.columns, result.data, metadata, authorized_scope=authorized_scope, metric_names=metrics
-                    )
+                cached_id = self._cache_query_metrics_result(
+                    result.columns,
+                    result.data,
+                    metadata,
+                    authorized_scope=authorized_scope,
+                    metric_names=metrics,
+                    execution_datasource=datasource,
+                )
+                if result_page_size is not None:
                     return self._query_result_page(cached_id, 0, result_page_size)
                 return FuncToolResult(
                     execution_context=execution_context,
                     result=self._render_query_result(
-                        self._cache_query_metrics_result(
-                            result.columns,
-                            result.data,
-                            metadata,
-                            authorized_scope=authorized_scope,
-                            metric_names=metrics,
-                        ),
+                        cached_id,
                         list(result.columns),
                         result.data,
                         warnings=metadata.get("warnings"),
