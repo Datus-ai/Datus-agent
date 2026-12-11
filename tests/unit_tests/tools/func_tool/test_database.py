@@ -4949,10 +4949,11 @@ class TestNativeCatalogPagination:
         page = first["result"]
         assert len(page["items"]) == 200 and page["has_more"]
         rid = page["extra"]["snapshot_id"]
-        second = method(snapshot_id=rid, offset=200, page_size=1800)
+        second = method(snapshot_id=rid, offset=page["extra"]["next_offset"], page_size=1800)
         assert second.success == 1, second.error
         assert len(second.result["items"]) == page["total"] - 200
         assert not second.result["has_more"]
+        assert second.result["extra"]["next_offset"] is None
         assert getattr(connector, provider).call_count == 1
         expected = sorted(legacy.result, key=lambda x: (x["type"], x["qualified_name"]) if isinstance(x, dict) else x)
         combined = page["items"] + second.result["items"]
@@ -4963,6 +4964,14 @@ class TestNativeCatalogPagination:
         assert len(continued.result["items"]) == 200
         flag = {key: not value for key, value in flag.items()}
         assert method(snapshot_id=rid, **flag).success == 0
+
+        fresh = method(page_size=200, snapshot_id=None, offset=0, **flag)
+        assert fresh.success == 1, fresh.error
+        fresh_id = fresh.result["extra"]["snapshot_id"]
+        assert isinstance(fresh_id, str) and fresh_id and fresh_id != rid
+        assert fresh.result["extra"]["offset"] == 0
+        assert len(fresh.result["items"]) == 200
+        assert getattr(connector, provider).call_count == 2
 
     def test_scope_changes_and_invalid_arguments_do_not_query(self, catalog):
         from datus.tools.func_tool.database import ScopedTablePattern
