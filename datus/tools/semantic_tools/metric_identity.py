@@ -16,7 +16,7 @@ from cuid2 import Cuid
 from datus.storage.metric.store import normalize_metric_name
 from datus.utils.ossie_format import EXTENSIONS, extension_entries, upgrade_extensions
 
-_UID_PATTERN = re.compile(r"[a-z][a-z0-9]{23}")
+_UID_PATTERN = re.compile(r"[a-z][a-z0-9]{19,23}")
 _UID_GENERATOR = Cuid(length=24)
 
 
@@ -40,16 +40,16 @@ def _extension(metric: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str,
 
 
 def validate_metric_uid(uid: Any, metric_name: str) -> str:
-    """Validate a 24-character CUID2, allowing missing identities in legacy files."""
+    """Validate a persisted UID, allowing missing and shorter legacy identities."""
     if uid is None or uid == "":
         return ""
     if not isinstance(uid, str) or not _UID_PATTERN.fullmatch(uid):
-        raise ValueError(f"{metric_name}: uid must be a 24-character CUID2 ([a-z][a-z0-9]{{23}})")
+        raise ValueError(f"{metric_name}: uid must be a 20-24 character CUID2 ({_UID_PATTERN.pattern})")
     return uid
 
 
 def metric_uid(metric: dict[str, Any]) -> str:
-    """Read and validate a persisted 24-character CUID2 identity."""
+    """Read and validate a persisted CUID2 identity."""
     _, payload = _extension(metric)
     return validate_metric_uid(payload.get("uid"), str(metric.get("name") or ""))
 
