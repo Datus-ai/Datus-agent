@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import datetime as dt
 import logging
 import os
 import sys
@@ -15,10 +16,11 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 import structlog
 from rich.console import Console
 
-from datus.configuration.logging_config import normalize_log_timezone, resolve_log_level, resolve_logging_arguments
+from datus.configuration.logging_config import resolve_log_level, resolve_log_timezone, resolve_logging_arguments
 
 fileno = False
 _log_redact_config = None
+_log_timezone = dt.UTC
 
 _LITELLM_LOGGER_NAMES = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy")
 
@@ -189,8 +191,8 @@ def configure_logging(
     numeric_level = logging._nameToLevel[effective_level]
     from datus.observability.config import RedactConfig
 
-    global _log_redact_config, _log_timestamper
-    _log_timestamper = _make_log_timestamper(timezone if timezone is not None else getattr(config, "timezone", "utc"))
+    global _log_redact_config, _log_timezone
+    _log_timezone = resolve_log_timezone(timezone if timezone is not None else getattr(config, "timezone", "UTC"))
     _log_redact_config = RedactConfig.from_dict(redact if redact is not None else getattr(config, "redact", None))
     _configure_structlog()
     # Retain targeted noise suppression without bypassing the selected threshold.
@@ -371,17 +373,12 @@ def _redact_log_event(logger, method_name, event_dict):
     return redact_value(redact_image_payloads(event_dict), _log_redact_config or RedactConfig())
 
 
-def _make_log_timestamper(timezone: str) -> structlog.processors.TimeStamper:
-    local = normalize_log_timezone(timezone) == "local"
-    return structlog.processors.TimeStamper(fmt="%Y-%m-%d %H:%M:%S %z" if local else "%Y-%m-%d %H:%M:%S", utc=not local)
-
-
-_log_timestamper = _make_log_timestamper("utc")
-
-
 def _stamp_log_time(logger, method_name, event_dict):
-    # Bound loggers may cache their processor chain before startup reads agent.yml.
-    return _log_timestamper(logger, method_name, event_dict)
+    # Bound loggers can cache their processor chain before startup reads agent.yml.
+    zone = _log_timezone
+    fmt = "%Y-%m-%d %H:%M:%S" if zone is dt.UTC else "%Y-%m-%d %H:%M:%S %z"
+    event_dict["timestamp"] = dt.datetime.now(zone).strftime(fmt)
+    return event_dict
 
 
 def _log_formatter(*, colors: bool = False) -> logging.Formatter:

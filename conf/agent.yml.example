@@ -2,7 +2,7 @@ agent:
   home: ~/.datus
   logging:
     level: INFO  # CLI > DATUS_LOG_LEVEL > this value > INFO
-    # timezone: local  # use the process timezone instead of UTC for log timestamps
+    # timezone: Asia/Shanghai  # display log timestamps in this IANA time zone (default: UTC)
   # Shared by all tools/datasources in one MCP server. Excess work fails fast.
   mcp_tool_execution:
     max_workers: 8

@@ -12,10 +12,10 @@ Configure process logging in `agent.yml`:
 agent:
   logging:
     level: INFO     # DEBUG, INFO, WARNING, ERROR, CRITICAL; case insensitive
-    timezone: local  # optional; defaults to utc
+    timezone: Asia/Shanghai  # optional; defaults to UTC
 ```
 
-`agent.logging.timezone` controls only the timestamp at the start of each log line. `utc` preserves the existing UTC format (no offset). `local` uses the service process's local timezone and includes its numeric offset (e.g. `10:02:44 +0800`). In a container, this is the container timezone, not necessarily the host timezone. Event payload and trace timestamps are unchanged.
+`agent.logging.timezone` sets the display time zone for log prefixes, independently of the host or container timezone. Set an IANA name such as `Asia/Shanghai` or `America/New_York` to include the numeric UTC offset (e.g. `10:02:44 +0800`); daylight saving changes are applied automatically. Omitting the setting or using `UTC` retains the existing UTC format without an offset. Event payload and trace timestamps are unchanged.
 
 The level priority is explicit `--log-level` / `--debug` → `DATUS_LOG_LEVEL` → `agent.logging.level` → `INFO`. `--debug` means `--log-level DEBUG`; specifying both is an error. For example, `datus-api --config conf/agent.yml --log-level WARNING` applies WARNING to both API and Agent business logs. The CLI, API, Gateway, MCP server, web chatbot, and benchmark entrypoints share this resolution. API workers inherit the selected level; rebuilding an Agent does not reset it. Embedded applications can call `configure_logging(agent_config=config)` at startup.
 
