@@ -795,6 +795,9 @@ jobs:
             nightly-trace-references.jsonl
             nightly-trace-summary.jsonl
             nightly-process-diagnostics.json
+            nightly-process-evidence/*.json
+            nightly-process-evaluation.jsonl
+            nightly-process-evaluation-summary.json
             test-results/mcp/
             test-results/databricks/agent.json
             test-results/hana/

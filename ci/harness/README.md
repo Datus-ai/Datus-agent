@@ -170,6 +170,29 @@ in merge-group runs.
 
 For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
 
+### Trace attribution and process evaluation
+
+`ci/pytest_trace_reference_plugin.py` binds one capture container to each pytest attempt before setup. Child asyncio tasks and `to_thread` workers inherit it, so trace references created there belong to the attempt that started them. The container is closed when the call report is made and ignores late writes. References are de-duplicated by trace ID. Each trace row has three separate states:
+
+- `trace_expected`: the suite expects traces and this attempt made at least one model call.
+- `trace_reference_captured`: a valid trace ID was recorded.
+- `trace_observed`: Langfuse returned observations for that trace.
+
+Rows from pytest-rerunfailures retries are kept per `attempt`, so `case_count` counts attempt rows and `unique_case_count` counts distinct cases. Token totals still count each trace ID once.
+
+Process evaluation runs only in Nightly or when explicitly enabled. It never fails a run and makes no extra model calls: every capture error is reported once as a warning and skipped, and an unsafe `NIGHTLY_PROCESS_EVIDENCE_DIR` disables process evidence instead of stopping the run. Cases matching `DATUS_NIGHTLY_PROCESS_SCOPE` are evaluated. The default scope covers every case in `tests/integration/agent/test_core_live.py` and the Superset dashboard node suite (`tests/integration/agent/test_gen_dashboard_agentic.py`), matched by nodeid prefix. For each attempt, the plugin atomically replaces one JSON file in `nightly-process-evidence/`. The file key combines the run, suite, nodeid, worker and attempt. A limited number of checkpoints keep partial evidence when a thread timeout stops the run. `ci/collect_nightly_process_evaluation.py` runs before temporary directories are removed. It writes:
+
+- `nightly-process-evaluation.jsonl`: one row per attempt.
+- `nightly-process-evaluation-summary.json`: an additive summary. Merge earlier summaries with `--history-summary` to build a multi-day view.
+
+`ci/nightly_process_judge.py` is a pure rule engine. It reports capture completeness (`complete`, `partial` or `not_applicable`) and findings:
+
+- `confirmed_ineffective_retry` requires all of the following. The same node run, target and conservatively normalized inline read-only SQL produce the same deterministic error category. The repeat comes from a later model decision batch, whose request contained the earlier tool result. No tool that can change state ran between them.
+- `repeated_error_candidate` covers repeats after the SQL changed, or when batch, feedback or state evidence is missing.
+- `insufficient_evidence` covers unpaired or missing end events, unknown status, truncation, unfinished attempts and other tools that may have changed state.
+
+Calls from one model reply are exempt even when an adapter runs them one after another. Timeouts, rate limits and connection errors are also exempt. Cases without an agentic node run are `not_applicable`. Raw SQL, arguments and error text are compared only in memory. Files store only step numbers, tool names, statuses, fixed error categories and ordinal input or target references.
+
 ### Accounts and runner services
 
 Supply runtime credentials through the runner's protected nightly environment. Use CI-owned fixtures and tenants for these tests.

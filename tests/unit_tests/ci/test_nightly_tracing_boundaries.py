@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -174,3 +175,129 @@ def test_trace_reference_jsonl_write_is_warn_only(monkeypatch, tmp_path):
         _append_jsonl(output, {"trace_id": "trace-1"})
 
     assert not output.exists()
+
+
+def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tmp_path):
+    script = _nightly_script_text()
+    function = script[script.index("nightly_absolute_path() {") :]
+    function = function[: function.index("\n}\n") + 3]
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"REPO_ROOT=/repo\n{function}\nnightly_absolute_path rel.jsonl; nightly_absolute_path /abs.jsonl",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["/repo/rel.jsonl", "/abs.jsonl"]
+    for variable in (
+        "NIGHTLY_TRACE_REFERENCES_FILE",
+        "NIGHTLY_PROCESS_EVIDENCE_DIR",
+        "NIGHTLY_PROCESS_EVALUATION_FILE",
+        "NIGHTLY_PROCESS_SUMMARY_FILE",
+        "DATUS_NIGHTLY_BI_EVIDENCE_DIR",
+    ):
+        assert f'{variable}="$(nightly_absolute_path "${variable}")"' in script
+
+    cleanup = script[script.index("cleanup_all() {") :]
+    cleanup = cleanup[: cleanup.index("\n}\n")]
+    assert cleanup.index("collect_nightly_process_evaluation") < cleanup.index('rm -rf "$NIGHTLY_PYTEST_BASETEMP"')
+    for runner in ("run_logged_unfiltered() {", "run_logged_warn_only_unfiltered() {"):
+        body = script[script.index(runner) :]
+        body = body[: body.index("\n}\n")]
+        assert 'DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR="${NIGHTLY_PROCESS_EVIDENCE_DIR:-}"' in body
+
+
+@pytest.mark.parametrize(
+    ("target", "allowed"),
+    [
+        ("{repo}/nightly-process-evidence", True),
+        ("{repo}//nightly-process-evidence/", True),
+        ("{other}/process-evidence", True),
+        ("/", False),
+        ("", False),
+        ("relative/evidence", False),
+        ("{repo}/../etc", False),
+        ("{repo}/./evidence", False),
+        ("{repo}", False),
+        ("{repo}/", False),
+        ("{root}//home//runner", False),
+        ("{root}/home", False),
+        ("{root}/work", False),
+        ("{link}", False),
+        ("{link}/runner", False),
+    ],
+)
+def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allowed):
+    home, repo, work, other = (tmp_path / "home" / "runner", tmp_path / "repo", tmp_path / "work", tmp_path / "other")
+    for directory in (home, repo, work, other):
+        directory.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "home")
+    target = target.format(root=tmp_path, repo=repo, other=other, link=tmp_path / "link")
+    script = _nightly_script_text()
+    start = script.index("canonical_path() {")
+    functions = script[start : script.index("collect_nightly_process_evaluation() {")]
+    result = subprocess.run(
+        ["bash", "-c", f'{functions}\nvalidate_process_evidence_dir "$1"', "harness", target],
+        env={"PATH": os.environ["PATH"], "HOME": str(home), "REPO_ROOT": str(repo), "WORKSPACE_ROOT": str(work)},
+        capture_output=True,
+        text=True,
+    )
+
+    assert (result.returncode == 0) is allowed, result.stderr
+    # On success the resolved identity is printed, and that is what gets deleted.
+    assert result.stdout.strip() == (os.path.realpath(target) if allowed else "")
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_unsafe_process_evidence_dir_disables_evidence_without_stopping_the_run(tmp_path, protected):
+    repo = tmp_path / "repo"
+    evidence = repo / ("" if protected else "nightly-process-evidence")
+    (evidence / "stale").mkdir(parents=True)
+    script = _nightly_script_text()
+    functions = script[script.index("canonical_path() {") : script.index("collect_nightly_process_evaluation() {")]
+    startup = script[script.index("# Process evidence is diagnostic") :]
+    startup = startup[: startup.index("export NIGHTLY_PROCESS_EVIDENCE_DIR\n")]
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -u\nlog() {{ echo "$*"; }}\n{functions}\n{startup}\nprintf "dir=%s\\n" "$NIGHTLY_PROCESS_EVIDENCE_DIR"',
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path / "home"),
+            "REPO_ROOT": str(repo),
+            "WORKSPACE_ROOT": str(tmp_path / "work"),
+            "NIGHTLY_PROCESS_EVIDENCE_DIR": str(evidence),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected_dir = "" if protected else os.path.realpath(evidence)
+    assert f"dir={expected_dir}\n" in result.stdout
+    assert ("process evidence disabled" in result.stdout) is protected
+    # A refused directory is left untouched; an accepted one is cleaned.
+    assert (evidence / "stale").is_dir() is protected
+
+
+@pytest.mark.parametrize(
+    ("group", "expected"),
+    [
+        # Builds AgentConfig without observability (local telemetry only), so it never exports traces.
+        ("Core Real Model Tests", False),
+        ("Product E2E Nightly Tests", True),
+        ("Superset Product Tests - Dashboard", True),
+    ],
+)
+def test_trace_expectation_matches_whether_the_suite_exports_traces(group, expected):
+    script = _nightly_script_text()
+    function = script[script.index("nightly_trace_expected_for_group() {") :]
+    function = function[: function.index("\n}\n") + 3]
+    result = subprocess.run(["bash", "-c", f'{function}\nnightly_trace_expected_for_group "$1"', "harness", group])
+
+    assert (result.returncode == 0) is expected
