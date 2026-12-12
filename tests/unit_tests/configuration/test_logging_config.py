@@ -143,7 +143,17 @@ def test_yaml_logging_interpolates_environment_values(tmp_path, monkeypatch):
     assert resolve_logging_arguments(argparse.Namespace(config=str(config))).level == "ERROR"
 
 
-def test_spawned_worker_resolves_logging_before_agent_construction(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("zone", "month", "prefix"),
+    [
+        (None, 1, "2024-01-02 01:02:03"),
+        ("UTC", 1, "2024-01-02 01:02:03"),
+        ("Asia/Shanghai", 1, "2024-01-02 09:02:03 +0800"),
+        ("America/New_York", 1, "2024-01-01 20:02:03 -0500"),
+        ("America/New_York", 7, "2024-07-01 21:02:03 -0400"),
+    ],
+)
+def test_spawned_worker_resolves_logging_before_agent_construction(tmp_path, monkeypatch, zone, month, prefix):
     import os
     import subprocess
     import sys
@@ -151,25 +161,40 @@ def test_spawned_worker_resolves_logging_before_agent_construction(tmp_path, mon
     monkeypatch.setenv("DATUS_LOG_LEVEL", "ERROR")
     config = tmp_path / "agent.yml"
     config.write_text("agent:\n  logging:\n    level: DEBUG\n")
+    if zone:
+        with config.open("a") as stream:
+            stream.write(f"    timezone: {zone}\n")
     script = """
 import argparse, logging, sys
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(datetime(2024, int(sys.argv[3]), 2, 1, 2, 3, tzinfo=timezone.utc).timestamp(), tz)
+
 from datus.utils.loggings import configure_entrypoint_logging, get_logger
 args = argparse.Namespace(config=sys.argv[1])
+agent_logger = get_logger("datus.agent").bind()  # May be bound before the entry point loads YAML.
 manager = configure_entrypoint_logging(args, if_unconfigured=True, log_dir=sys.argv[2], console_output=False)
 get_logger("datus.agent").info("hidden-business-log")
-get_logger("datus.agent").error("visible-business-log")
+with patch("datetime.datetime", Clock):
+    agent_logger.error("visible-business-log")
+    logging.getLogger("uvicorn.error").error("visible-service-log")
 logging.getLogger("uvicorn.error").warning("hidden-service-log")
-logging.getLogger("uvicorn.error").error("visible-service-log")
 manager.file_handler.flush()
 print(args.log_level)
 """
     checkout = Path(__file__).resolve().parents[3]
     child = subprocess.run(
-        [sys.executable, "-c", script, str(config), str(tmp_path / "worker")],
+        [sys.executable, "-c", script, str(config), str(tmp_path / "worker"), str(month)],
         cwd=checkout,
         env={
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(tmp_path),
+            "TZ": "UTC",
+            "PYTHONTZPATH": "",  # Exercise the tzdata fallback used on minimal images and Windows.
             "PYTHONPATH": str(checkout),
             "DATUS_LOG_LEVEL": "ERROR",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
@@ -181,9 +206,24 @@ print(args.log_level)
     assert child.stdout.strip() == "ERROR"
     records = [line for path in (tmp_path / "worker").glob("agent.*.log") for line in path.read_text().splitlines()]
     assert len(records) == 2
+    assert all(line.startswith(f"{prefix} [") for line in records), records
     assert "visible-business-log" in records[0]
     assert "visible-service-log" in records[1]
     assert all("hidden-" not in line for line in records)
+
+
+@pytest.mark.parametrize("entrypoint", ["web", "api"])
+def test_log_timezone_survives_agent_args_bridge(tmp_path, entrypoint):
+    from datus.api.main import _build_agent_args as api_args
+    from datus.api.main import _build_parser
+    from datus.cli.web.chatbot import _build_agent_args as web_args
+
+    config = tmp_path / "agent.yml"
+    config.write_text("agent:\n  logging:\n    timezone: Asia/Shanghai\n")
+    args = _build_parser().parse_args(["--config", str(config)])
+    resolve_logging_arguments(args)
+    bridged = (web_args if entrypoint == "web" else api_args)(args)
+    assert resolve_logging_arguments(bridged).timezone == "Asia/Shanghai"
 
 
 def test_uvicorn_startup_keeps_service_logs_in_shared_text_file(tmp_path, monkeypatch):
@@ -209,7 +249,17 @@ def test_uvicorn_startup_keeps_service_logs_in_shared_text_file(tmp_path, monkey
     assert "[datus.agent]" in agent_record
 
 
-@pytest.mark.parametrize("raw", ["debug", {"level": "verbose"}, {"redact": "all"}])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "debug",
+        {"level": "verbose"},
+        {"redact": "all"},
+        {"timezone": "Asia/Shangahi"},
+        {"timezone": "local"},
+        {"timezone": 8},
+    ],
+)
 @pytest.mark.parametrize("entrypoint", ["logging", "agent"])
 def test_invalid_yaml_logging_reports_configuration_error(tmp_path, monkeypatch, raw, entrypoint):
     import yaml

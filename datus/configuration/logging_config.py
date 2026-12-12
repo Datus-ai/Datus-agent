@@ -9,7 +9,9 @@ import argparse
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from datus.utils.config_utils import resolve_nested_value
 
@@ -23,10 +25,23 @@ def normalize_log_level(value: str) -> str:
     return level
 
 
+def resolve_log_timezone(value: object) -> tzinfo:
+    """Resolve the display zone at startup; UTC needs no timezone database."""
+    if isinstance(value, str):
+        if value.upper() == "UTC":
+            return UTC
+        try:
+            return ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    raise ValueError("agent.logging.timezone must be an IANA time zone name, e.g. 'UTC' or 'Asia/Shanghai'")
+
+
 @dataclass(frozen=True)
 class LoggingConfig:
     level: str = "INFO"
     redact: dict[str, Any] = field(default_factory=dict)
+    timezone: str = "UTC"
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> LoggingConfig:
@@ -37,7 +52,11 @@ class LoggingConfig:
         redact = raw.get("redact", {})
         if not isinstance(redact, Mapping):
             raise ValueError("agent.logging.redact must be a mapping")
-        return cls(level=normalize_log_level(raw.get("level", "INFO")), redact=dict(redact))
+        return cls(
+            level=normalize_log_level(raw.get("level", "INFO")),
+            redact=dict(redact),
+            timezone=str(resolve_log_timezone(raw.get("timezone", "UTC"))),
+        )
 
 
 def resolve_log_level(
@@ -73,7 +92,9 @@ def add_logging_arguments(parser: argparse.ArgumentParser) -> None:
 def resolve_logging_arguments(args: argparse.Namespace, agent_config: Any = None) -> LoggingConfig:
     """Resolve once at process startup, without constructing an Agent or storage."""
     if getattr(args, "_logging_resolved", False):
-        return LoggingConfig(level=args.log_level, redact=getattr(args, "log_redact", {}))
+        return LoggingConfig(
+            level=args.log_level, redact=getattr(args, "log_redact", {}), timezone=getattr(args, "log_timezone", "UTC")
+        )
     config = getattr(agent_config, "logging", None)
     if config is None and "DATUS_PLUGIN_RUNTIME_CONTEXT" in os.environ:
         from datus.plugins.runtime_context import RUNTIME_CONTEXT_ENV, PluginRuntimeContext, PluginRuntimeContextError
@@ -118,7 +139,8 @@ def resolve_logging_arguments(args: argparse.Namespace, agent_config: Any = None
     )
     args.log_level = effective
     args.debug = effective == "DEBUG"
+    args.log_timezone = config.timezone if config else "UTC"
     args.log_redact = config.redact if config else {}
     args.log_level_source = source
     args._logging_resolved = True
-    return LoggingConfig(level=effective, redact=args.log_redact)
+    return LoggingConfig(level=effective, redact=args.log_redact, timezone=args.log_timezone)

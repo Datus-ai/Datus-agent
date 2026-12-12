@@ -83,6 +83,7 @@ def isolated_logging(monkeypatch):
     # by removing it from the test's scope before configuring a temporary one.
     monkeypatch.setattr(loggings, "_log_manager", None)
     monkeypatch.setattr(loggings, "_log_redact_config", loggings._log_redact_config)
+    monkeypatch.setattr(loggings, "_log_timezone", loggings._log_timezone)
     monkeypatch.setattr(loggings, "fileno", loggings.fileno)
     try:
         yield

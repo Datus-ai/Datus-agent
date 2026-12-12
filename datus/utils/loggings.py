@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import datetime as dt
 import logging
 import os
 import sys
@@ -15,10 +16,11 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 import structlog
 from rich.console import Console
 
-from datus.configuration.logging_config import resolve_log_level, resolve_logging_arguments
+from datus.configuration.logging_config import resolve_log_level, resolve_log_timezone, resolve_logging_arguments
 
 fileno = False
 _log_redact_config = None
+_log_timezone = dt.UTC
 
 _LITELLM_LOGGER_NAMES = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy")
 
@@ -175,6 +177,7 @@ def configure_logging(
     level: str | None = None,
     level_source: str | None = None,
     redact: dict[str, Any] | None = None,
+    timezone: str | None = None,
 ) -> DynamicLogManager:
     """Configure logging with the specified debug level.
     Args:
@@ -188,7 +191,8 @@ def configure_logging(
     numeric_level = logging._nameToLevel[effective_level]
     from datus.observability.config import RedactConfig
 
-    global _log_redact_config
+    global _log_redact_config, _log_timezone
+    _log_timezone = resolve_log_timezone(timezone if timezone is not None else getattr(config, "timezone", "UTC"))
     _log_redact_config = RedactConfig.from_dict(redact if redact is not None else getattr(config, "redact", None))
     _configure_structlog()
     # Retain targeted noise suppression without bypassing the selected threshold.
@@ -263,6 +267,7 @@ def configure_entrypoint_logging(args: Any, *, if_unconfigured: bool = False, **
         level=config.level,
         level_source=args.log_level_source,
         redact=config.redact,
+        timezone=config.timezone,
         **kwargs,
     )
 
@@ -368,6 +373,14 @@ def _redact_log_event(logger, method_name, event_dict):
     return redact_value(redact_image_payloads(event_dict), _log_redact_config or RedactConfig())
 
 
+def _stamp_log_time(logger, method_name, event_dict):
+    # Bound loggers can cache their processor chain before startup reads agent.yml.
+    zone = _log_timezone
+    fmt = "%Y-%m-%d %H:%M:%S" if zone is dt.UTC else "%Y-%m-%d %H:%M:%S %z"
+    event_dict["timestamp"] = dt.datetime.now(zone).strftime(fmt)
+    return event_dict
+
+
 def _log_formatter(*, colors: bool = False) -> logging.Formatter:
     renderer = structlog.dev.ConsoleRenderer(
         colors=colors and sys.platform != "win32", exception_formatter=structlog.dev.plain_traceback
@@ -377,7 +390,7 @@ def _log_formatter(*, colors: bool = False) -> logging.Formatter:
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
             structlog.stdlib.add_logger_name,
-            structlog.processors.TimeStamper(fmt="%Y-%m-%d %H:%M:%S"),
+            _stamp_log_time,
         ],
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
@@ -397,7 +410,7 @@ def _configure_structlog():
             structlog.stdlib.add_logger_name,
             structlog.stdlib.PositionalArgumentsFormatter(),
             add_code_location,
-            structlog.processors.TimeStamper(fmt="%Y-%m-%d %H:%M:%S"),
+            _stamp_log_time,
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             structlog.processors.UnicodeDecoder(),

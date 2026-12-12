@@ -767,10 +767,12 @@ def test_parent_logging_reaches_managed_command_and_delegate(monkeypatch, tmp_pa
     plugin_dir.mkdir()
     monkeypatch.setattr(runtime_context, "_resolve_plugin_path", lambda config, name: plugin_dir)
     config = _Config()
-    config.logging = LoggingConfig(redact={"enabled": True, "fields": ["tenant_secret"], "patterns": ["TENANT_[A-Z]+"]})
+    config.logging = LoggingConfig(
+        timezone="Asia/Shanghai", redact={"enabled": True, "fields": ["tenant_secret"], "patterns": ["TENANT_[A-Z]+"]}
+    )
     prepared = runtime_context.prepare_plugin_invocation("datus hello status", config)
     primary = runtime_context.PluginRuntimeContext.decode(prepared.env[_CTX], expected_plugin="hello")
-    assert primary.logging == {"level": "INFO", "redact": config.logging.redact}
+    assert primary.logging == {"level": "INFO", "redact": config.logging.redact, "timezone": "Asia/Shanghai"}
     composed = runtime_context.PluginRuntimeContext(
         "hello", {}, delegates={"other": runtime_context.PluginRuntimeTarget({})}, logging=primary.logging
     )
