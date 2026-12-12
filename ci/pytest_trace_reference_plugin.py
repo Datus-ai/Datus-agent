@@ -165,17 +165,21 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> 
 
 
 def _finish_attempt(item: pytest.Item, outcome: str, duration: float | None) -> AttemptCapture | None:
-    """Close and unbind the attempt once; later calls return it unchanged."""
+    """Close the attempt and release its context token exactly once.
+
+    The stash entry is removed before closing, so a later hook (teardown after
+    the call report) cannot release the same token again even if closing failed.
+    """
 
     stored = item.stash.get(_attempt_key_stash, None)
     if stored is None:
         return None
+    del item.stash[_attempt_key_stash]
     attempt, token = stored
-    if not attempt.closed:
-        from ci.nightly_process_capture import observe
+    from ci.nightly_process_capture import observe
 
-        observe(lambda: attempt.close(outcome=outcome, duration_seconds=duration))
-        attempt.unbind(token)
+    observe(lambda: attempt.close(outcome=outcome, duration_seconds=duration))
+    attempt.unbind(token)
     return attempt
 
 

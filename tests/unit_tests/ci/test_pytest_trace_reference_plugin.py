@@ -139,3 +139,31 @@ def test_each_rerun_attempt_keeps_its_own_trace_and_process_record(nightly_run):
     assert sorted((item["attempt"], item["outcome"]) for item in records) == [(1, "failed"), (2, "passed")]
     assert all(item["status"] == "finalized" and item["run_id"] == "run-7" for item in attempts)
     assert len(attempts) == 4
+
+
+def test_failed_final_write_releases_the_context_token_once(monkeypatch, tmp_path):
+    import warnings
+    from types import SimpleNamespace
+
+    from ci import nightly_process_capture as capture
+    from ci import pytest_trace_reference_plugin as plugin
+
+    def failing_write(path, payload):
+        warnings.warn("disk full", RuntimeWarning, stacklevel=2)
+
+    monkeypatch.setattr(capture, "write_json_atomic", failing_write)
+    monkeypatch.setattr(capture, "_REPORTED_FAILURES", set())
+    attempt = capture.AttemptCapture({"nodeid": "n"}, process_enabled=True, output_dir=tmp_path)
+    item = SimpleNamespace(stash=pytest.Stash())
+    item.stash[plugin._attempt_key_stash] = (attempt, attempt.bind())
+    report = SimpleNamespace(outcome="passed", duration=1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert plugin._close_attempt(item, report) is attempt
+        # Teardown runs after the call report; it must not touch the released token.
+        plugin.pytest_runtest_teardown(item, None)
+
+    assert attempt.closed is True
+    assert capture.current_attempt() is None
+    assert plugin._attempt_key_stash not in item.stash

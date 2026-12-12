@@ -490,8 +490,11 @@ class AttemptCapture:
         self.outcome = outcome
         self.duration_seconds = duration_seconds
         self.status = "finalized"
-        self.checkpoint(force=True)
-        self.closed = True
+        try:
+            self.checkpoint(force=True)
+        finally:
+            # Even when the final write fails, later writes must be ignored.
+            self.closed = True
 
 
 def write_json_atomic(path: Path | None, payload: dict[str, Any]) -> None:
@@ -556,8 +559,9 @@ _REPORTED_FAILURES: set[str] = set()
 def _reset(variable: ContextVar[Any], token: Any) -> None:
     try:
         variable.reset(token)
-    except ValueError:
-        # Generators can be finalized in another context; clear instead.
+    except (ValueError, RuntimeError):
+        # ValueError: finalized in another context. RuntimeError: the token was
+        # already used. Either way, clear instead of failing the caller.
         variable.set(None)
 
 
