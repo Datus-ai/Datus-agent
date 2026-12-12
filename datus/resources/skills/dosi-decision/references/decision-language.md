@@ -18,6 +18,13 @@ This example assumes stock is known. If missing stock requires investigation, ad
 
 Start with `decision <name> for <subject>`. A dataset subject needs a primary key. A concept subject needs its ontology mapping available to the engine. A `where` clause on the header selects the subject population. It can refer to subject fields, `:as_of` and parameter placeholders such as `:region`.
 
+For an unconditional outcome, put the outcome name alone on the indented line.
+
+```decision
+decision stock_check for items
+  OK
+```
+
 Declare adjustable defaults with `param` (for example, `param share = 0.20 range 0..1`). Then name intermediate expressions with `let`. Write ordered `if … then`, `elif … then` and `else` branches, followed by the run's `expect` expressions. A branch may contain an indented decision chain. Each subject receives the outcome of the first true branch, or the fallback. Attach named arguments to a leaf when the action needs them, for example `REPLENISH(owner: items.manager, remaining: units)` if the model supplies the field and the rule defines `units`.
 
 ## Metric reads and time

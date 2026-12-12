@@ -4,6 +4,7 @@ import copy
 import json
 from types import SimpleNamespace
 
+import dosi_engine
 import pytest
 
 from datus.agent.node.node_factory import create_interactive_node
@@ -13,7 +14,7 @@ from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 @pytest.mark.component
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delegated", [False, True], ids=["selected", "delegated"])
-async def test_chat_tools_round_trip_project_decision(agent_config, delegated):
+async def test_chat_tools_round_trip_project_decision(agent_config, delegated, tmp_path):
     config = copy.deepcopy(agent_config)
     stored = {}
 
@@ -48,7 +49,7 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated):
         saved = await invoke(
             "save_decision",
             decision_slug=draft["slug"],
-            code="decision stock for items\n  always OK",
+            code="decision stock for items\n  OK",
             model_path="subject/semantic_models/stock/items.yml",
             locale="en",
             labels={"OK": "Available"},
@@ -56,5 +57,23 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated):
         )
         assert saved["labels"] == {"OK": "Available"}
         assert await invoke("read_decision", decision_slug="stock") == saved
+
+        # Parse the exact definition sent through the SDK, including its unconditional outcome.
+        definition = tmp_path / "definition.decision"
+        definition.write_text(saved["code"], encoding="utf-8")
+        engine = dosi_engine.Engine(
+            model_text="""version: "0.3.0.dev0"
+name: stock
+datasets:
+  - name: items
+    source: items
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+"""
+        )
+        view = engine.describe_decision(str(definition), saved["slug"])
+        assert view["subject"] == "items"
+        assert view["tree"]["outcome"]["name"] == "OK"
     finally:
         await node.aclose()
