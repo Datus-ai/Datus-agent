@@ -196,6 +196,8 @@ def test_native_hive_negated_null_safe_filter(hive_tool, predicate):
     assert int(rows[0]["order_count"]) == 2
 
 
+# Temporarily deselected from scheduled Nightly: dosi-engine 0.2.3 emits DATEDIFF('hour', a, b)
+# verbatim for Hive (Datus-ai/osi-engine#547). Re-enable per ci/harness/README.md.
 def test_native_hive_wall_clock_date_differences(hive_tool):
     tool, _, _ = hive_tool
     metrics = ["elapsed_hours", "elapsed_minutes", "elapsed_seconds", "scaled_hours"]
@@ -257,6 +259,8 @@ def test_native_hive_merges_metrics_from_different_datasets(hive_tool):
     }
 
 
+# Temporarily deselected from scheduled Nightly: since dosi-engine 0.2.3 the previous-period value
+# renders as '30.50' instead of '30.5' on Hive. Re-enable per ci/harness/README.md.
 def test_native_hive_rolling_and_previous_period(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(

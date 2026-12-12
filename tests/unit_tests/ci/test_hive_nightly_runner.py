@@ -114,7 +114,13 @@ def test_scheduled_hive_group_runs_adapter_and_semantics_on_same_connection(tmp_
     observed = json.loads((tmp_path / "observed.json").read_text())
     assert "tests/integration/adapters/test_hive.py" in observed["args"]
     assert "tests/integration/tools/test_dosi_hive.py" in observed["args"]
-    excluded = observed["args"][observed["args"].index("--deselect") + 1]
-    assert excluded == "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics"
+    args = observed["args"]
+    excluded = {args[index + 1] for index, value in enumerate(args) if value == "--deselect"}
+    # Keep in sync with "Temporarily deselected Nightly cases" in ci/harness/README.md.
+    assert excluded == {
+        "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics",
+        "tests/integration/tools/test_dosi_hive.py::test_native_hive_wall_clock_date_differences",
+        "tests/integration/tools/test_dosi_hive.py::test_native_hive_rolling_and_previous_period",
+    }
     assert observed["config"]["datasources"]["hive"]["server_type"] == "hive"
     assert not Path(observed["path"]).exists()
