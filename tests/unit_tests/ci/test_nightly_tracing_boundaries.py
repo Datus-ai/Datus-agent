@@ -283,3 +283,21 @@ def test_unsafe_process_evidence_dir_disables_evidence_without_stopping_the_run(
     assert ("process evidence disabled" in result.stdout) is protected
     # A refused directory is left untouched; an accepted one is cleaned.
     assert (evidence / "stale").is_dir() is protected
+
+
+@pytest.mark.parametrize(
+    ("group", "expected"),
+    [
+        # Builds AgentConfig without observability (local telemetry only), so it never exports traces.
+        ("Core Real Model Tests", False),
+        ("Product E2E Nightly Tests", True),
+        ("Superset Product Tests - Dashboard", True),
+    ],
+)
+def test_trace_expectation_matches_whether_the_suite_exports_traces(group, expected):
+    script = _nightly_script_text()
+    function = script[script.index("nightly_trace_expected_for_group() {") :]
+    function = function[: function.index("\n}\n") + 3]
+    result = subprocess.run(["bash", "-c", f'{function}\nnightly_trace_expected_for_group "$1"', "harness", group])
+
+    assert (result.returncode == 0) is expected

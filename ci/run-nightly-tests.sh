@@ -785,10 +785,11 @@ prepare_nightly_langfuse_tracing() {
   log "Langfuse tracing enabled for nightly suites: base_url=$LANGFUSE_BASE_URL"
 }
 
+# Core Real Model Tests is intentionally absent: its fixtures build AgentConfig
+# without observability (local telemetry only), so it never exports a trace.
 nightly_trace_expected_for_group() {
   case "$1" in
     "Gen Agent Tests" | \
-      "Core Real Model Tests" | \
       "Semantic Modeling Product Tests" | \
       "Reference Template Nightly Tests" | \
       "Web UI Nightly Tests" | \
