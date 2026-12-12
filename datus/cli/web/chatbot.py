@@ -72,6 +72,7 @@ def _build_agent_args(args: argparse.Namespace) -> argparse.Namespace:
         log_level=getattr(args, "log_level", None),
         log_level_source=getattr(args, "log_level_source", "default"),
         log_redact=getattr(args, "log_redact", {}),
+        log_timezone=getattr(args, "log_timezone", "utc"),
         _logging_resolved=getattr(args, "_logging_resolved", False),
         # Forward the CLI permission override so ``load_agent_config`` applies
         # it for ``datus --web`` the same way it does for REPL / --print.

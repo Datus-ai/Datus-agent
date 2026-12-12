@@ -166,6 +166,7 @@ def _build_agent_args(args: argparse.Namespace) -> argparse.Namespace:
         log_level=args.log_level,
         log_level_source=getattr(args, "log_level_source", "default"),
         log_redact=getattr(args, "log_redact", {}),
+        log_timezone=getattr(args, "log_timezone", "utc"),
         _logging_resolved=True,
         stream_thinking=args.stream_thinking,
     )

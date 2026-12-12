@@ -36,7 +36,7 @@ import os
 import re
 import shlex
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -159,7 +159,7 @@ class PluginRuntimeContext:
                 parsed_logging = LoggingConfig.from_dict(logging_config)
             except ValueError:
                 raise PluginRuntimeContextError("Plugin runtime context logging settings are invalid") from None
-            logging_config = {"level": parsed_logging.level, "redact": parsed_logging.redact}
+            logging_config = asdict(parsed_logging)
         raw_delegates = data.get("delegates", {})
         if not isinstance(raw_delegates, dict):
             raise PluginRuntimeContextError("Plugin runtime context delegates must be an object")
@@ -555,9 +555,7 @@ def _runtime_for_plugin_argv(argv: List[str], agent_config: Any) -> Optional[Plu
         plugin_path=str(plugin_path) if plugin_path is not None else None,
         delegates=delegates,
         logging=(
-            {"level": agent_config.logging.level, "redact": agent_config.logging.redact}
-            if isinstance(getattr(agent_config, "logging", None), LoggingConfig)
-            else None
+            asdict(agent_config.logging) if isinstance(getattr(agent_config, "logging", None), LoggingConfig) else None
         ),
     )
 
