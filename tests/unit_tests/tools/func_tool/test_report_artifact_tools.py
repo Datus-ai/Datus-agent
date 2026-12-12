@@ -357,6 +357,57 @@ class TestInferColumnType:
 
 
 class TestSaveQuery:
+    @pytest.mark.parametrize(
+        ("unit", "repeats", "fits"),
+        [("a", 1024 * 1024, False), ("\0", 256 * 1024, False), ('名\n"\\', 40000, True)],
+        ids=["plain-too-large", "escaped-too-large", "fits"],
+    )
+    def test_large_text_cell_is_encoded_in_bounded_pieces(self, tmp_path, monkeypatch, unit, repeats, fits):
+        import hashlib
+
+        from datus.tools.func_tool import report_artifact_tools as tools
+
+        payload = {"rows": [{"text": unit * repeats}]}
+        expected = json.dumps(payload, ensure_ascii=False, indent=2).encode() if fits else None
+        monkeypatch.setattr(tools, "_MAX_QUERY_BYTES", 512 * 1024)
+        escape = json.encoder.encode_basestring
+
+        def bounded_escape(part):
+            assert len(part) <= 64 * 1024, "escaped a full large scalar"
+            return escape(part)
+
+        monkeypatch.setattr(json.encoder, "encode_basestring", bounded_escape)
+        path = tmp_path / "result.json"
+        if expected is None:
+            with pytest.raises(tools._QueryResultTooLarge):
+                tools._write_staged_query_json(path, payload)
+        else:
+            assert tools._write_staged_query_json(path, payload) == hashlib.sha256(expected).hexdigest()
+            assert path.read_bytes() == expected
+
+    def test_utf8_byte_limit_preserves_previous_bundle(self, report_tools, monkeypatch):
+        from datus.tools.func_tool import report_artifact_tools
+
+        monkeypatch.setattr(report_artifact_tools, "utc_now_iso", lambda: "2026-12-08T11:00:00Z")
+        args = dict(name="labels", goal="Read label", hypothesis="Label has multiple UTF-8 bytes")
+        # U+2603 occupies three UTF-8 bytes but only one character.
+        sql = "SELECT '\u2603' AS label"
+        result = report_tools.save_query(sql=sql, **args)
+        assert result.success == 1, result.error
+        paths = sorted(report_tools.queries_dir.glob("labels.*"))
+        original = {p: p.read_bytes() for p in paths}
+        data_path = report_tools.queries_dir / "labels.json"
+        expected = json.dumps(json.loads(original[data_path]), ensure_ascii=False, indent=2).encode("utf-8")
+        assert original[data_path] == expected
+        monkeypatch.setattr(report_artifact_tools, "_MAX_QUERY_BYTES", len(expected))
+        result = report_tools.save_query(sql=sql, **args)
+        assert result.success == 1, result.error
+        monkeypatch.setattr(report_artifact_tools, "_MAX_QUERY_BYTES", len(expected) - 1)
+        result = report_tools.save_query(sql=sql, **{**args, "goal": "Changed SQL header"})
+        assert result.success == 0
+        assert "Aggregate or LIMIT" in result.error
+        assert {p: p.read_bytes() for p in paths} == original
+
     def test_invalid_brief_preserves_existing_query(self, report_tools):
         save = report_tools.save_query
         args = dict(name="sales", goal="Compare sales", hypothesis="Sales increased")

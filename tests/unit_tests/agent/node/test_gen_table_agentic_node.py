@@ -358,6 +358,33 @@ class TestPrepareTemplateContextGenTable:
         assert "mcp_tools" in context
         assert "has_ask_user_tool" in context
 
+    @pytest.mark.asyncio
+    async def test_native_tools_match_post_permission_stream_tools(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
+
+        real_agent_config.restrict_tool_visibility = True
+        node = GenTableAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+        assert "list_tables" in {tool.name for tool in node.tools}
+        node.permission_manager.switch_profile(
+            "dangerous",
+            user_overrides=PermissionConfig(
+                rules=[PermissionRule(tool="db_tools", pattern="list_tables", permission="deny")]
+            ),
+        )
+        node.input = SemanticNodeInput(user_message="Review the table request")
+        mock_llm_create.reset(responses=[build_simple_response("Reviewed.")])
+        try:
+            _ = [action async for action in node.execute_stream()]
+            call = mock_llm_create.call_history[-1]
+            advertised = next(line for line in call["instruction"].splitlines() if line.startswith("- Native tools: "))
+            assert "list_tables" not in call["tools"]
+            assert "bash" in call["tools"]
+            assert advertised.removeprefix("- Native tools: ").split(", ") == call["tools"]
+            assert call["tools"] == [tool.name for tool in node.tools]
+        finally:
+            await node.aclose()
+
     def test_template_context_shows_execute_sql_tool(self, real_agent_config, mock_llm_create):
         from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
 

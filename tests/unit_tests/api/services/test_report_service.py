@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import anyio
 import pytest
 
 from datus.api.services.report_service import ReportService
@@ -503,3 +504,60 @@ async def test_query_preserves_saved_rows_when_optional_metric_sql_is_invalid(
     assert result.success is True, result.errorMessage
     assert result.data["rows"] == [{"value": 42}]
     assert result.data["sql"] == (generated_sql or saved_sql)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("third_read", ["detail", "query"])
+async def test_report_reads_share_capacity_across_service_instances(tmp_path, monkeypatch, third_read):
+    from datus.api.services import report_service
+
+    _write_report(
+        tmp_path,
+        queries={
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds",
+                    "row_count": 0,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [],
+                }
+            )
+        },
+    )
+    entered = 0
+    both_reading = anyio.Event()
+    release = anyio.Event()
+    load = ReportService._read_detail
+    results = []
+
+    async def paused_load(root, slug, include_query_results):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_reading.set()
+        await release.wait()
+        return await load(root, slug, include_query_results)
+
+    async def read(mode):
+        args = dict(project_files_root=tmp_path, report_slug="demo_001")
+        if mode == "query":
+            result = await ReportService().run_query(**args, query_slug="q")
+        else:
+            result = await ReportService().get_detail(**args)
+        results.append(result.success)
+
+    monkeypatch.setattr(ReportService, "_read_detail", staticmethod(paused_load))
+    async with anyio.create_task_group() as group:
+        for _ in range(2):
+            group.start_soon(read, "detail")
+        try:
+            with anyio.fail_after(5):
+                await both_reading.wait()
+                group.start_soon(read, third_read)
+                await anyio.wait_all_tasks_blocked()
+            assert entered == 2
+            assert report_service._report_slots_for_loop().statistics().tasks_waiting == 1
+        finally:
+            release.set()
+    assert results == [True, True, True]

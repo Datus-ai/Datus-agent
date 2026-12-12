@@ -58,16 +58,6 @@ def output_input() -> Dict[str, Any]:
         return yaml.safe_load(f)
 
 
-# @pytest.fixture
-# def mock_gen_sql_input() -> Dict[str, Any]:
-#    return {
-#        "database_type": "sqlite",
-#        "table_schemas": "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
-#        "input_text": "Query all data from users table",
-#        "context": []
-#    }
-
-
 @pytest.fixture(scope="module")
 def isolated_bird_sqlite_root(tmp_path_factory) -> Path:
     return tmp_path_factory.mktemp("bird_sqlite")

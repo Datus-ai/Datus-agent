@@ -87,11 +87,21 @@ class TestGenJobAgenticNodeInit:
         check_tools_exclude(GenJobAgenticNode, real_agent_config, "execute_write")
         check_tools_exclude(GenJobAgenticNode, real_agent_config, "read_query")
 
-    def test_setup_tools_includes_transfer_query_result(self, real_agent_config, mock_llm_create):  # audit-noqa
-        """gen_job absorbed migration — transfer_query_result is required for cross-DB flows."""
+    @pytest.mark.asyncio
+    async def test_setup_tools_includes_transfer_query_result(self, real_agent_config, mock_llm_create):
         from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 
-        check_tools_include(GenJobAgenticNode, real_agent_config, "transfer_query_result")
+        node = GenJobAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
+        transfer = next(tool for tool in node.tools if tool.name == "transfer_query_result")
+        timeout = transfer.params_json_schema["properties"]["timeout"]
+        assert {kind["type"] for kind in timeout["anyOf"]} == {"integer", "null"}
+        assert "source SELECT" in timeout["description"]
+
+        result = await transfer.on_invoke_tool(None, json.dumps({"source_sql": "SELECT 1", "timeout": 0}))
+
+        assert result["success"] == 0
+        assert result["result"]["stage"] == "validation"
+        assert "timeout must be an integer" in result["error"]
 
     def test_setup_tools_registers_three_migration_target_wrappers(self, real_agent_config, mock_llm_create):
         """gen_job absorbed migration — all three Mixin wrappers must be wired

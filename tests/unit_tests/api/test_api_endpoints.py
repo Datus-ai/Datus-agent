@@ -41,8 +41,9 @@ def mock_agent_config():
 
 
 @pytest.fixture
-def app(mock_agent_config):
+def app(mock_agent_config, monkeypatch):
     """Create a FastAPI app with mocked dependencies."""
+    monkeypatch.setenv("DATUS_API_TOKEN", "test-api-token")
     agent_args = argparse.Namespace(
         datasource="test_ns",
         config=None,
@@ -83,7 +84,7 @@ def app(mock_agent_config):
 
 @pytest.fixture
 def client(app):
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://localhost", headers={"X-Datus-API-Token": "test-api-token"}) as c:
         yield c
 
 
@@ -349,3 +350,106 @@ class TestAPIModels:
     def test_feedback_response(self):
         resp = FeedbackResponse(task_id="t1", acknowledged=True, recorded_at="2025-01-01T00:00:00Z")
         assert resp.acknowledged is True
+
+
+@pytest.mark.acceptance
+class TestApiAccess:
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/api/v1/config/agent"),
+            ("POST", "/api/v1/mcp/servers"),
+            ("GET", "/api/v1/mcp/servers/fixture/connectivity"),
+            ("POST", "/auth/token"),
+            ("POST", "/workflows/run"),
+        ],
+    )
+    def test_unauthenticated_requests_stop_before_service_lookup(self, app, method, path):
+        from datus.api.deps import get_datus_service
+
+        async def unexpected_service_lookup():
+            pytest.fail("Unauthenticated request reached the service")
+
+        app.dependency_overrides[get_datus_service] = unexpected_service_lookup
+        with TestClient(app, base_url="http://localhost") as client:
+            for headers in ({"X-Datus-User-Id": "alice"}, {"X-Datus-API-Token": "incorrect"}):
+                assert client.request(method, path, headers=headers).status_code == 401
+
+    def test_requires_configured_secret_at_startup(self, app, monkeypatch):
+        monkeypatch.delenv("DATUS_API_TOKEN", raising=False)
+        with pytest.raises(RuntimeError, match="Set DATUS_API_TOKEN"), TestClient(app):
+            pytest.fail("Started without a token")
+
+    def test_host_and_origin_checked_even_with_valid_token(self, client):
+        path = "/api/v1/auth"
+        assert client.head(path, headers={"Host": "example.test"}).status_code == 400
+        assert client.head(path, headers={"Origin": "null"}).status_code == 403
+        assert client.head(path, headers={"Origin": "http://localhost:9999"}).status_code == 403
+        response = client.head(path, headers={"Origin": "http://localhost"})
+        assert response.status_code == 204
+        assert response.headers["cache-control"] == "no-store"
+        assert client.head(path, headers={"Host": "[::1]:8000", "Origin": "http://[::1]:8000"}).status_code == 204
+
+    @pytest.mark.parametrize("allow_external_origin", [False, True])
+    def test_browser_post_behind_tls_terminating_proxy(self, monkeypatch, allow_external_origin):
+        from datus.api.service import create_app
+
+        host = "agent.example.test"
+        origin = f"https://{host}"
+        monkeypatch.setenv("DATUS_ALLOWED_HOSTS", host)
+        monkeypatch.setenv("DATUS_CORS_ORIGINS", origin if allow_external_origin else "")
+        app = create_app(argparse.Namespace())
+        app.state.api_token = "test-token"
+        # The proxy preserved Host. Uvicorn sees an HTTP scope because it did
+        # not trust the forwarded protocol from this hop.
+        client = TestClient(app, base_url=f"http://{host}", headers={"X-Datus-API-Token": "test-token"})
+        assert client.head("/api/v1/auth").status_code == 204
+        response = client.post(
+            "/auth/token",
+            headers={"Origin": origin},
+            data={
+                "client_id": "datus_client",
+                "client_secret": "datus_secret_key",
+                "grant_type": "client_credentials",
+            },
+        )
+        assert response.status_code == (200 if allow_external_origin else 403)
+
+    def test_preflight_and_requests_from_explicit_origin(self, monkeypatch):
+        from datus.api.service import create_app
+
+        monkeypatch.setenv("DATUS_ALLOWED_HOSTS", "api.example.test")
+        monkeypatch.setenv("DATUS_CORS_ORIGINS", "https://web.example.test")
+        app = create_app(argparse.Namespace())
+        app.state.api_token = "test-token"
+        with_origin = {"Origin": "https://web.example.test"}
+        client = TestClient(app, base_url="https://api.example.test")
+        response = client.options(
+            "/api/v1/auth",
+            headers={
+                **with_origin,
+                "Access-Control-Request-Method": "HEAD",
+                "Access-Control-Request-Headers": "X-Datus-API-Token",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == with_origin["Origin"]
+        assert client.head("/api/v1/auth", headers=with_origin).status_code == 401
+        assert (
+            client.head("/api/v1/auth", headers={**with_origin, "X-Datus-API-Token": "test-token"}).status_code == 204
+        )
+        denied = client.options(
+            "/api/v1/auth", headers={"Origin": "https://other.example.test", "Access-Control-Request-Method": "HEAD"}
+        )
+        assert denied.status_code == 403
+        assert "access-control-allow-origin" not in denied.headers
+
+    @pytest.mark.parametrize(
+        ("name", "value"), [("DATUS_ALLOWED_HOSTS", "*"), ("DATUS_CORS_ORIGINS", "*"), ("DATUS_CORS_ORIGINS", "null")]
+    )
+    def test_rejects_unrestricted_configuration(self, name, value, monkeypatch):
+        from datus.api.service import create_app
+
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match="explicit hosts"), TestClient(create_app(argparse.Namespace())):
+            pytest.fail("Started with unrestricted browser access")

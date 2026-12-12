@@ -6,17 +6,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
 
-from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
+from datus.storage.semantic_model.artifact_file import (
+    atomic_write_text,
+    ontology_bundle_lock,
+    ontology_dir_for_model,
+    semantic_artifact_lock,
+)
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 from datus.tools.semantic_tools.metric_identity import metric_definitions, metric_uid, prepare_metric_uids
+from datus.utils.ossie_format import upgrade_document
 
 
 class SemanticModelWorkspace:
@@ -47,6 +55,7 @@ class SemanticModelWorkspace:
         self.set_tool_context = set_tool_context
         self.target_state = target_state
         self.generation_evidence = generation_evidence
+        self.agent_config: Any = None
 
     def require_metric_revision(self, path: str | Path) -> None:
         """Require the current bytes of the selected existing or planned model."""
@@ -94,6 +103,32 @@ class SemanticModelWorkspace:
             state.record_artifact_rollback(rollback_content)
         return True
 
+    @contextmanager
+    def identity_mutation_lock(self, target: Path) -> Iterator[Path | None]:
+        """Serialize identity-changing writes with draft publication."""
+        from datus.agent.node.semantic_authoring import osi_semantic_model_directory
+
+        directory = osi_semantic_model_directory(self.agent_config)
+        if directory is None or not target.resolve().is_relative_to(directory.resolve()):
+            yield None
+            return
+
+        # Managed projects already have a cross-process bundle lock. For a
+        # standalone datasource directory, use that same lock on its root.
+        lock_scope = ontology_dir_for_model(directory) or directory / "ontology"
+        with ontology_bundle_lock(lock_scope, create=True):
+            yield directory
+
+    @staticmethod
+    def validate_identities(directory: Path | None, target: Path, document: dict[str, Any]) -> str | None:
+        """Check the candidate against live sibling identities without disclosing them."""
+        from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+        if directory is None:
+            return None
+        issues = DosiRuntime.datasource_identity_issues(directory, target, candidate=document)
+        return issues[0].message if issues else None
+
     def validate_document(self, document: dict[str, Any] | str) -> str | None:
         """Validate the complete OSI document before committing a mutation."""
         from datus.agent.node.semantic_authoring import (
@@ -109,8 +144,9 @@ class SemanticModelWorkspace:
             self.require_metric_revision(target_path)
             original_content = target_path.read_bytes()
             document = yaml.safe_load(original_content)
+            upgraded = upgrade_document(document)
             changed = prepare_metric_uids(document)
-            if changed:
+            if changed or upgraded:
                 serialized = yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
                 self.target_state.record_artifact_snapshot(target_path, original_content)
                 atomic_write_text(target_path, serialized)
@@ -134,24 +170,13 @@ class SemanticModelWorkspace:
                 continue
             data = extension.get("data")
             if isinstance(data, str):
+                # A payload written as JSON text, as the 0.2 format did.
                 try:
-                    parsed = json.loads(data)
+                    data = json.loads(data)
                 except json.JSONDecodeError:
-                    parsed = {}
-                parsed = parsed if isinstance(parsed, dict) else {}
-                parsed["source_type"] = "query"
-                parsed["v"] = version
-                extension["data"] = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
-            else:
-                parsed = dict(data) if isinstance(data, dict) else {}
-                parsed["source_type"] = "query"
-                parsed["v"] = version
-                extension["data"] = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+                    data = {}
+            parsed = dict(data) if isinstance(data, dict) else {}
+            extension["data"] = {**parsed, "source_type": "query", "v": version}
             return extensions
-        extensions.append(
-            {
-                "vendor_name": "DATUS",
-                "data": json.dumps({"source_type": "query", "v": version}, sort_keys=True),
-            }
-        )
+        extensions.append({"vendor_name": "DATUS", "data": {"source_type": "query", "v": version}})
         return extensions

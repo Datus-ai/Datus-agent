@@ -10,9 +10,6 @@ class TestNormalizeReferencePath:
     def test_empty_string_returns_empty(self):
         assert normalize_reference_path("") == ""
 
-    def test_none_like_falsy_returns_empty(self):
-        assert normalize_reference_path("") == ""
-
     def test_simple_path_unchanged(self):
         assert normalize_reference_path("domain.table") == "domain.table"
 

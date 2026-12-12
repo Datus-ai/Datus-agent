@@ -5,6 +5,7 @@
 """Session management wrapper for LLM models using OpenAI Agents Python session approach."""
 
 import ast
+import asyncio
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from agents.extensions.memory import AdvancedSQLiteSession
 
@@ -43,6 +44,28 @@ from datus.utils.message_utils import (
 from datus.utils.time_utils import to_utc_iso
 
 logger = get_logger(__name__)
+
+
+async def close_in_worker_thread(close: Callable[[], Any]) -> Any:
+    """Run a blocking ``close`` off the event loop and let it finish even if the caller is cancelled.
+
+    SQLite session closes wait for the session's file lock, which a worker
+    thread can hold for the duration of a busy write. Callers release their
+    sessions before closing them, so a close that never ran could not be
+    retried: cancellations, however many, are deferred until the close is done.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(close))
+    cancelled = False
+    while not task.done():
+        try:
+            # ``wait`` neither cancels ``task`` nor raises its exception.
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+    return task.result()
+
 
 if TYPE_CHECKING:
     from datus.utils.path_manager import DatusPathManager
@@ -467,8 +490,8 @@ class SessionManager:
             session_id: Session ID to delete
         """
         self._validate_session_id(session_id)
-        # Remove from in-memory cache if present
-        self._sessions.pop(session_id, None)
+        # Remove from in-memory cache if present, closing its connections before the files go.
+        self._close_sdk_session(self._sessions.pop(session_id, None))
 
         # Delete the database file and SQLite WAL/SHM files if they exist on disk
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
@@ -605,7 +628,7 @@ class SessionManager:
         # for all writes. Avoids two concurrent connections on the same file and
         # is substantially faster for long histories.
         new_db_path = os.path.join(self.session_dir, f"{new_session_id}.db")
-        DatusSQLiteSession(session_id=new_session_id, db_path=new_db_path, create_tables=True)
+        self._close_sdk_session(DatusSQLiteSession(session_id=new_session_id, db_path=new_db_path, create_tables=True))
 
         with sqlite3.connect(new_db_path, timeout=5.0) as new_conn:
             new_conn.execute(
@@ -2340,10 +2363,50 @@ class SessionManager:
         success_action._indexed_child_session_id = indexed_child_session_id
         current_actions.append(success_action)
 
-    def close_all_sessions(self) -> None:
-        """Close all active sessions."""
+    @staticmethod
+    def _close_sdk_session(session: Any) -> None:
+        """Close the SQLite connections a cached SDK session holds.
+
+        For a file database the SDK opens one connection per worker thread that
+        touches the session and keeps every one of them until ``close()``.
+        Dropping the object does not release them while anything still
+        references it, so each discarded session must be closed explicitly.
+        """
+        close = getattr(session, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            logger.warning("Failed to close session %s", getattr(session, "session_id", None), exc_info=True)
+
+    def _release_cached_sessions(self) -> list:
+        released = []
         for session_id in list(self._sessions.keys()):
-            self._sessions.pop(session_id)
-            # SQLiteSession doesn't have an explicit close method,
-            # but removing it from our dict should handle cleanup
+            released.append(self._sessions.pop(session_id))
             logger.debug(f"Closed session: {session_id}")
+        return released
+
+    def close_all_sessions(self) -> None:
+        """Close all cached sessions and release their SQLite connections.
+
+        Waits on each session's SQLite lock; async callers use ``aclose_all_sessions``.
+        """
+        for session in self._release_cached_sessions():
+            self._close_sdk_session(session)
+
+    async def aclose_all_sessions(self) -> None:
+        """Close all cached sessions, waiting for their SQLite locks in a worker thread.
+
+        The cache is emptied on the caller's thread first, so the worker never
+        touches ``_sessions``.
+        """
+        released = self._release_cached_sessions()
+        if not released:
+            return
+
+        def close_released() -> None:
+            for session in released:
+                self._close_sdk_session(session)
+
+        await close_in_worker_thread(close_released)

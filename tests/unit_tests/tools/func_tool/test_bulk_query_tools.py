@@ -3,7 +3,7 @@
 import gzip
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pandas as pd
 import pyarrow as pa
@@ -638,20 +638,36 @@ def test_diagnostic_directory_swapped_after_resolution_stays_scoped(environment,
     assert not list(outside.iterdir())
 
 
-def test_read_only_agent_can_export_but_cannot_transfer(environment):
-    tool, _, _, _ = environment
+def test_read_only_agent_can_export_but_cannot_transfer(routed_environment):
+    tool, _ = routed_environment
+    assert {"export_query", "import_database_file", "load_file_as_table"} <= {
+        registered.name for registered in tool.available_tools()
+    }
+
     tool.read_only = True
+
+    names = {registered.name for registered in tool.available_tools()}
+    assert {"execute_sql", "export_query"} <= names
+    assert names.isdisjoint({"import_database_file", "load_file_as_table"})
     assert tool.export_query("SELECT 1 AS id").success == 1
-    assert tool.transfer_query_result("SELECT 1 AS id", "source", "orders", "target").success == 0
+    assert tool.transfer_query_result("SELECT 1 AS id", "warehouse", "orders", "other").success == 0
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_result_policy_masking_and_observation_apply_to_export(environment, monkeypatch, streaming):
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_result_policy_masking_and_observation_apply_to_export(environment, monkeypatch, streaming, rewrite):
     tool, source, _, root = environment
     monkeypatch.setattr(source, "supports_streaming_read", streaming)
+    validate = Mock(wraps=tool._validate_read_sql)
+    monkeypatch.setattr(tool, "_validate_read_sql", validate)
+    original_sql = "SELECT 'private' AS secret FROM range(3)"
+    rewritten_sql = "SELECT 'rewritten' AS secret FROM range(3)"
     runtime = PolicyRuntime(None)
 
     class Mask:
+        def before_sql_read(self, sql, **kwargs):
+            return SimpleNamespace(allowed=True, sql=rewritten_sql if rewrite else sql)
+
         def after_read_batch(self, table, **kwargs):
             return SimpleNamespace(
                 allowed=True, result=table.set_column(0, "secret", pa.array(["masked"] * table.num_rows))
@@ -661,8 +677,12 @@ def test_result_policy_masking_and_observation_apply_to_export(environment, monk
     monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
     observations = []
     with observe_reads(observations.append):
-        result = tool.export_query("SELECT 'private' AS secret FROM range(3)", "masked.parquet")
+        result = tool.export_query(original_sql, "masked.parquet")
     assert result.success == 1, result.error
+    expected_validation = [call(original_sql, source)]
+    if rewrite:
+        expected_validation.append(call(rewritten_sql, source))
+    assert validate.call_args_list == expected_validation
     assert pq.read_table(root / "masked.parquet").to_pylist() == [{"secret": "masked"}] * 3
     assert [item.phase for item in observations] == ["before_sql", "after_sql"]
 
@@ -995,18 +1015,72 @@ def test_export_preserves_regular_duckdb_file_read_behavior(environment):
         ({"source_sql": "DELETE FROM orders"}, "read-only"),
     ],
 )
-def test_invalid_transfer_request_preserves_destination(environment, kwargs, message):
-    tool, _, target, _ = environment
+def test_invalid_transfer_request_preserves_destination(routed_environment, kwargs, message):
+    tool, _ = routed_environment
+    target = tool._get_connector("other")
     assert target.execute_ddl("CREATE TABLE orders(id BIGINT)").success is True
     assert target.execute_insert("INSERT INTO orders VALUES (99)").success is True
     request = dict(
-        source_sql="SELECT 1 AS id", source_datasource="source", target_table="orders", target_datasource="target"
+        source_sql="SELECT 1 AS id", source_datasource="warehouse", target_table="orders", target_datasource="other"
     )
     request.update(kwargs)
     result = tool.transfer_query_result(**request)
     assert result.success == 0
     assert message in result.error
     assert target.execute_query("SELECT * FROM orders", result_format="list").sql_return == [{"id": 99}]
+
+
+@pytest.mark.parametrize("authorized_rows", [0, 1])
+def test_transfer_writes_only_policy_authorized_rows(routed_environment, monkeypatch, authorized_rows):
+    tool, _ = routed_environment
+    source = tool._get_connector("warehouse")
+    target = tool._get_connector("other")
+    assert target.execute_ddl("CREATE TABLE orders(secret VARCHAR)").success is True
+    assert target.execute_insert("INSERT INTO orders VALUES ('old')").success is True
+    reads = []
+    execute_query = source.execute_query
+
+    def record_query(sql, **kwargs):
+        reads.append((sql, kwargs))
+        return execute_query(sql, **kwargs)
+
+    monkeypatch.setattr(source, "execute_query", record_query)
+    runtime = PolicyRuntime(None)
+    rewritten_sql = "SELECT 'rewritten-private' AS secret FROM range(2)"
+
+    def mask(table, **kwargs):
+        assert table["secret"].to_pylist() == ["rewritten-private"] * 2
+        return SimpleNamespace(
+            allowed=True, result=pa.table({"secret": pa.array(["masked"] * authorized_rows, pa.string())})
+        )
+
+    runtime._runtimes = [
+        (
+            "rewrite",
+            SimpleNamespace(before_sql_read=lambda sql, **kw: SimpleNamespace(allowed=True, sql=rewritten_sql)),
+        ),
+        ("mask", SimpleNamespace(after_read_result=mask)),
+    ]
+    monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+    observations = []
+    original_sql = "SELECT 'private' AS secret"
+    with observe_reads(observations.append):
+        result = tool.transfer_query_result(original_sql, "warehouse", "orders", "other")
+
+    assert result.success == 1, result.error
+    assert reads == [(rewritten_sql, {"result_format": "arrow"})]
+    assert [(item.phase, item.datasource, item.sql) for item in observations] == [
+        ("before_sql", "warehouse", original_sql),
+        ("after_sql", "warehouse", rewritten_sql),
+    ]
+    assert result.result["source_row_count_verified"] is True
+    assert result.result["source_row_count"] == result.result["transferred_row_count"] == authorized_rows
+    deliverable = result.result["deliverable_target"]
+    assert deliverable["source_row_count"] == deliverable["transferred_row_count"] == authorized_rows
+    assert (
+        target.execute_query("SELECT * FROM orders", result_format="list").sql_return
+        == [{"secret": "masked"}] * authorized_rows
+    )
 
 
 def test_unknown_datasource_is_reported_without_fallback(environment):
@@ -1249,25 +1323,30 @@ def test_policy_row_limit_does_not_silently_publish_a_complete_export(environmen
     assert source.connection is None
 
 
-def test_large_policy_metadata_keeps_delivery_and_reconciliation_fields():
+@pytest.mark.parametrize("failed", [False, True])
+def test_large_policy_metadata_keeps_delivery_and_reconciliation_fields(failed):
     original = {
-        "success": 1,
-        "error": None,
+        "success": int(not failed),
+        "error": "database error" * 10000 if failed else None,
         "result": {
             "file": "exports/orders.parquet",
             "row_count": 123,
-            "complete": True,
+            "complete": not failed,
             "read_mode": "buffered",
             "applied_policies": ["policy"] * 100000,
         },
     }
+    if failed:
+        original["result"].update(stage="source_read", error_code="500002")
     result = bound_data_tool_result(original)
-    assert result["success"] == 1
+    assert result["success"] == int(not failed)
     assert result["result"]["file"] == "exports/orders.parquet"
     assert result["result"]["row_count"] == 123
-    assert result["result"]["complete"] is True
+    assert result["result"]["complete"] is (not failed)
     assert result["result"]["read_mode"] == "buffered"
     assert result["result"]["applied_policy_count"] == 100000
+    assert result["result"].get("stage") == ("source_read" if failed else None)
+    assert result["result"].get("error_code") == ("500002" if failed else None)
     assert len(json.dumps(result).encode()) <= MAX_RESULT_BYTES
 
 

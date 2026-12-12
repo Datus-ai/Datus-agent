@@ -12,8 +12,9 @@ questions, then returns the answers so the agent can continue.
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
+from agents import FunctionTool
 from pydantic import BaseModel, Field
 
 from datus.cli.execution_state import InteractionBroker, InteractionCancelled
@@ -24,14 +25,21 @@ from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
+_ASK_USER_RETRY_HINT = (
+    "Retry with 1-10 independent questions and keep the intended question text and choices. "
+    "Put the question text in each object's question field and make each options item a string. "
+    'Example JSON shape. {"questions":[{"question":"Which source?","title":"Source",'
+    '"options":["Sales","Inventory"],"multi_select":false}]}'
+)
+
 
 class QuestionItem(BaseModel):
     """A single question to ask the user."""
 
-    question: str = Field(description="The question to ask. Should be clear and specific.")
+    question: str = Field(description="The required question text at the top level of this question object.")
     options: Optional[List[str]] = Field(
         default=None,
-        description="2-10 predefined answer choices. The user can always type a custom answer "
+        description="A flat array of 2-10 strings, one per answer choice. The user can always type a custom answer "
         "even when options are provided, so do NOT include an 'Other' or 'Custom' option. "
         "If omitted, the user provides free-text input.",
     )
@@ -76,7 +84,7 @@ class AskUserTool:
     @tool_contract(access="session", direct_call=False)
     async def ask_user(
         self,
-        questions: List[QuestionItem],
+        questions: Annotated[List[QuestionItem], Field(min_length=1, max_length=MAX_QUESTIONS)],
     ) -> FuncToolResult:
         """Ask the user one or more questions and wait for their responses.
 
@@ -86,17 +94,19 @@ class AskUserTool:
         - You need the user to choose between several approaches
         - You want to confirm important actions before executing them
 
-        Collect ALL questions you need to ask into a single call rather than
-        asking one at a time.
+        Batch 1-10 independent questions per call. Ask dependent questions after
+        their prerequisite answers.
+
+        Put the text in each question object's ``question`` field. Use a flat
+        array of strings for ``options``. Follow this JSON shape.
+
+        {"questions": [{"title": "Database", "question": "Which DB?",
+        "options": ["MySQL", "PostgreSQL"], "multi_select": false}]}
 
         Args:
-            questions: A JSON array of question objects (NOT a JSON string).
-                When calling the tool, pass structured arguments like
-                {"questions": [{"title": "Database", "question": "Which DB?",
-                "options": ["MySQL", "PostgreSQL"], "multi_select": false}]}.
-                Avoid passing {"questions": "[{\"question\": ...}]"}.
-                Each object has a "question" string, optional "options" list,
-                optional "multi_select" boolean, and a "title" label (1-2 words).
+            questions: A JSON array of 1-10 independent question objects. Each
+                object has a required ``question`` string, optional ``options``
+                string array, optional ``multi_select`` boolean, and a short ``title``.
 
         Returns:
             FuncToolResult with the answers in the ``result`` field.
@@ -207,6 +217,17 @@ class AskUserTool:
             logger.error(f"AskUserTool: unexpected error: {e}")
             return FuncToolResult(success=0, error=f"Failed to ask user: {e}")
 
-    def available_tools(self):
+    def available_tools(self) -> List[FunctionTool]:
         """Return list of FunctionTool instances for this tool group."""
-        return [trans_to_function_tool(self.ask_user)]
+        tool = trans_to_function_tool(self.ask_user)
+        invoke = tool.on_invoke_tool
+
+        async def invoke_with_retry_hint(context: Any, arguments: str) -> Dict[str, Any]:
+            result = await invoke(context, arguments)
+            details = result.get("result")
+            if isinstance(details, dict) and details.get("argument_errors"):
+                result["error"] = f"{result['error']} {_ASK_USER_RETRY_HINT}"
+            return result
+
+        tool.on_invoke_tool = invoke_with_retry_hint
+        return [tool]

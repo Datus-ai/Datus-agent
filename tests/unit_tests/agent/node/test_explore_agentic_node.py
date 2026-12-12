@@ -130,6 +130,33 @@ class TestExploreAgenticNodeTools:
         assert node.db_func_tool._default_database == "california_schools"
         assert node.db_func_tool.read_only is True
 
+    @pytest.mark.asyncio
+    async def test_factory_explore_applies_turn_table_scope(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+        from datus.tools.registry.contracts import tool_definition
+
+        node = create_interactive_node("explore", real_agent_config, execution_mode="workflow")
+        assert "list_tables" in {tool.name for tool in node.tools}
+        node.input = create_node_input("Inspect SAT scores", node, scoped_tables=["satscores"])
+        mock_llm_create.reset(
+            responses=[
+                build_tool_then_response(
+                    tool_calls=[MockToolCall(name="describe_table", arguments={"table_name": "satscores"})],
+                    content="Inspected SAT scores.",
+                )
+            ]
+        )
+        try:
+            actions = [action async for action in node.execute_stream()]
+            assert actions[-1].status == ActionStatus.SUCCESS
+            db_names = {tool.name for tool in node.tools if tool_definition(tool).category == "db_tools"}
+            assert db_names == {"describe_table", "execute_sql"}
+            assert "list_tables" not in mock_llm_create.call_history[-1]["tools"]
+            assert node.db_func_tool.describe_table("satscores").success == 1
+            assert node.db_func_tool.describe_table("schools").success == 0
+        finally:
+            await node.aclose()
+
     def test_explore_has_readonly_filesystem_tools(self, real_agent_config, mock_llm_create):
         """Node should have read-only filesystem tools."""
         from datus.agent.node.explore_agentic_node import ExploreAgenticNode

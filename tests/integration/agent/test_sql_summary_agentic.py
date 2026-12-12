@@ -80,7 +80,7 @@ class TestSqlSummaryAgentic:
 
         assert "native_tools" in context, "Context should include native_tools"
         assert "sql_summary_dir" in context, "Context should include sql_summary_dir"
-        assert "has_subject_tree" in context, "Context should include has_subject_tree"
+        assert context["has_subject_tree"] is False, "The default run learns from existing subject trees"
 
         logger.info(f"Template context keys: {list(context.keys())}")
 

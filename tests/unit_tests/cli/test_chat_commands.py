@@ -3750,47 +3750,16 @@ class TestIsAgentSwitch:
 
 class TestSessionPreservationOnSwitch:
     def test_session_copied_on_switch_with_correct_prefix(self, chat_cmd):
-        """When switching agents, session is copied and the new id has the target node prefix.
+        chat_cmd.current_node = MagicMock(session_id="chat_session_abc123")
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch", return_value="gen_sql_session_def456") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        The copy must happen *before* node construction so the new id flows into
-        the constructor — no post-construct mutation.
-        """
-        from datus.agent.node.node_factory import resolve_node_name
-
-        old_node = MagicMock()
-        old_node.session_id = "chat_session_abc123"
-        old_node.get_node_name.return_value = "chat"
-        chat_cmd.current_node = old_node
-        chat_cmd.current_subagent_name = None  # was on chat
-
-        # Capture session_id forwarded to factory and return a stub node with that id.
-        def _create_new_node(name, session_id=None):
-            stub = MagicMock()
-            stub.session_id = session_id
-            return stub
-
-        chat_cmd._create_new_node = MagicMock(side_effect=_create_new_node)
-        chat_cmd._copy_session_for_switch = MagicMock(return_value="gen_sql_session_def456")
-
-        # Simulate _execute_chat logic for agent switch
-        subagent_name = "gen_sql"
-        need_new_node = chat_cmd._should_create_new_node(subagent_name)
-        is_switch = chat_cmd._is_agent_switch(subagent_name)
-
-        assert need_new_node is True
-        assert is_switch is True
-
-        prev_session_id = chat_cmd.current_node.session_id if is_switch and chat_cmd.current_node else None
-        new_session_id = (
-            chat_cmd._copy_session_for_switch(prev_session_id, resolve_node_name(subagent_name))
-            if prev_session_id
-            else None
-        )
-        chat_cmd.current_node = chat_cmd._create_new_node(subagent_name, session_id=new_session_id)
-
-        # Verify the new session_id has the target node prefix, not the source prefix
-        assert chat_cmd.current_node.session_id == "gen_sql_session_def456"
-        chat_cmd._copy_session_for_switch.assert_called_once_with("chat_session_abc123", "gen_sql")
+        copy.assert_called_once_with("chat_session_abc123", "gen_sql")
+        create.assert_called_once_with("gen_sql", session_id="gen_sql_session_def456")
 
     def test_copy_session_delegates_to_session_manager(self, chat_cmd):
         """_copy_session_for_switch delegates to SessionManager.copy_session."""
@@ -3811,20 +3780,15 @@ class TestSessionPreservationOnSwitch:
         assert result is None
 
     def test_session_id_not_carried_on_fresh_start(self, chat_cmd):
-        """First node creation (no previous node) does not carry session_id."""
-        chat_cmd.current_node = None
-        chat_cmd.current_subagent_name = None
+        with (
+            patch.object(chat_cmd, "_copy_session_for_switch") as copy,
+            patch.object(chat_cmd, "_create_new_node") as create,
+            patch.object(chat_cmd, "create_node_input", side_effect=RuntimeError("stop after node selection")),
+        ):
+            chat_cmd._execute_chat("show revenue", subagent_name="gen_sql")
 
-        new_node = MagicMock()
-        new_node.session_id = None
-        chat_cmd._create_new_node = MagicMock(return_value=new_node)
-
-        is_switch = chat_cmd._is_agent_switch("gen_sql")
-        assert is_switch is False
-
-        chat_cmd.current_node = chat_cmd._create_new_node("gen_sql")
-        # session_id remains None (will be auto-generated on first use)
-        assert chat_cmd.current_node.session_id is None
+        copy.assert_not_called()
+        create.assert_called_once_with("gen_sql", session_id=None)
 
 
 # ---------------------------------------------------------------------------
@@ -4047,13 +4011,33 @@ class TestMakeInputCollector:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_expired_embedded_prompt_releases_streaming_display(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("resolution", ["timeout", "permission_mode_changed"])
+    async def test_retired_embedded_prompt_releases_streaming_display(
+        self, real_agent_config, mock_llm_create, monkeypatch, resolution
+    ):
         from datus.cli.action_display import ActionHistoryDisplay, InlineStreamingContext
         from datus.cli.execution_state import InteractionBroker
+        from datus.cli.repl import DatusCLI
         from datus.schemas.interaction_event import InteractionEvent
+        from datus.tools.permission.permission_hooks import PermissionHooks
+        from datus.tools.registry.tool_registry import ToolRegistry
 
+        real_agent_config.permissions_config = real_agent_config._init_permissions_config({"profile": "auto"})
         chat_cmd, console = self._make(real_agent_config)
-        broker = InteractionBroker()
+        chat_cmd.cli.active_profile = "auto"
+        chat_cmd.cli.chat_commands = chat_cmd
+        if resolution == "permission_mode_changed":
+            node = chat_cmd.get_or_create_node()
+            broker = node.interaction_broker
+            tool = SimpleNamespace(name="execute_sql")
+            hooks = PermissionHooks(broker, node.permission_manager, "chat", ToolRegistry({tool.name: "db_tools"}))
+            arguments = json.dumps({"sql": "DELETE FROM t"})
+            gate = hooks.on_tool_start(SimpleNamespace(tool_arguments=arguments), None, tool)
+        else:
+            broker = InteractionBroker()
+            gate = broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
+        submit = MagicMock(wraps=broker.submit)
+        monkeypatch.setattr(broker, "submit", submit)
         loop = asyncio.get_running_loop()
         mounted = asyncio.Event()
         forced_exit = False
@@ -4073,9 +4057,7 @@ class TestMakeInputCollector:
             return asyncio.run_coroutine_threadsafe(wait_for_input(), loop).result(timeout=2)
 
         chat_cmd.cli.tui_app = SimpleNamespace(_loop=loop, run_wizard=run_wizard)
-        request = asyncio.create_task(
-            broker.request([InteractionEvent(content="Allow Bash?", choices={"y": "Yes"})], timeout_seconds=10)
-        )
+        request = asyncio.create_task(gate)
         async with aclosing(broker.fetch()) as actions:
             prompt = await anext(actions)
             rendered = [prompt]
@@ -4085,16 +4067,29 @@ class TestMakeInputCollector:
             display_task = asyncio.create_task(asyncio.to_thread(ctx._process_actions))
 
             await asyncio.wait_for(mounted.wait(), 1)
-            broker._expire(prompt.action_id)
-            with pytest.raises(TimeoutError):
-                await request
-            rendered.append(await anext(actions))
+            if resolution == "permission_mode_changed":
+                await asyncio.to_thread(DatusCLI._cycle_permission_mode, chat_cmd.cli)
+                await asyncio.wait_for(request, 2)
+            else:
+                broker._expire(prompt.action_id)
+                with pytest.raises(TimeoutError):
+                    await request
+            retirement = await asyncio.wait_for(anext(actions), 1)
+            rendered.append(retirement)
             broker.emit_user_insert("Next action")
             rendered.append(await anext(actions))
             await display_task
             ctx._process_actions()
 
         assert not forced_exit
+        assert not broker.is_pending(prompt.action_id)
+        submit.assert_not_called()
+        expected = (
+            {"resolution": "permission_mode_changed"}
+            if resolution == "permission_mode_changed"
+            else {"timed_out_interaction_id": prompt.action_id}
+        )
+        assert retirement.output.items() >= expected.items()
         assert "Next action" in console.file.getvalue()
 
 

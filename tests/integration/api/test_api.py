@@ -2,6 +2,7 @@ import argparse
 import csv
 import io
 import os
+import secrets
 import socket
 import sqlite3
 import subprocess
@@ -41,7 +42,9 @@ def agent_args():
 
 @pytest.fixture
 def app(agent_args):
-    return create_app(agent_args)
+    application = create_app(agent_args)
+    application.state.api_token = secrets.token_urlsafe(32)
+    return application
 
 
 @pytest_asyncio.fixture
@@ -56,7 +59,8 @@ async def api_client(app, agent_args):
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app),
-            base_url="http://test",
+            base_url="http://127.0.0.1",
+            headers={"X-Datus-API-Token": app.state.api_token},
         ) as client:
             yield client
     finally:
@@ -78,22 +82,10 @@ async def auth_token(api_client):
 
 
 @pytest_asyncio.fixture
-async def authenticated_client(app, agent_args, auth_token):
-    """Create authenticated API client."""
-    svc_mod = _get_service_module()
-
-    mock_service = DatusAPIService(agent_args)
-    original_service = svc_mod.service
-    svc_mod.service = mock_service
-    try:
-        async with AsyncClient(
-            transport=ASGITransport(app=app),
-            base_url="http://test",
-            headers={"Authorization": f"Bearer {auth_token}"},
-        ) as client:
-            yield client
-    finally:
-        svc_mod.service = original_service
+async def authenticated_client(api_client, auth_token):
+    """Add workflow JWT credentials to the token-authenticated API client."""
+    api_client.headers["Authorization"] = f"Bearer {auth_token}"
+    return api_client
 
 
 @pytest.mark.acceptance
@@ -324,7 +316,13 @@ def configured_api_server(workspace: Path, config: Path, datasource: str):
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
     log = workspace / "api.log"
-    with log.open("w") as output, httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=240) as client:
+    api_token = secrets.token_urlsafe(32)
+    with (
+        log.open("w") as output,
+        httpx.Client(
+            base_url=f"http://127.0.0.1:{port}", headers={"X-Datus-API-Token": api_token}, timeout=240
+        ) as client,
+    ):
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -343,7 +341,12 @@ def configured_api_server(workspace: Path, config: Path, datasource: str):
                 "gen_sql_agentic",
             ],
             cwd=workspace,
-            env={**os.environ, "HOME": str(workspace), "PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+            env={
+                **os.environ,
+                "DATUS_API_TOKEN": api_token,
+                "HOME": str(workspace),
+                "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+            },
             stdout=output,
             stderr=subprocess.STDOUT,
         )
@@ -351,7 +354,7 @@ def configured_api_server(workspace: Path, config: Path, datasource: str):
             deadline = time.monotonic() + 50
             while process.poll() is None and time.monotonic() < deadline:
                 try:
-                    if client.get("/openapi.json", timeout=2).status_code == 200:
+                    if client.head("/api/v1/auth", timeout=2).status_code == 204:
                         break
                 except httpx.ConnectError:
                     pass

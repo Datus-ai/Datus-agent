@@ -39,7 +39,12 @@ from datus.tools.func_tool import PlatformDocSearchTool
 from datus.tools.mcp_tools import MCPTool
 from datus.utils.constants import SYS_SUB_AGENTS, DBType
 from datus.utils.loggings import get_logger
-from datus.utils.reference_paths import normalize_reference_path, quote_path_segment, split_reference_path
+from datus.utils.reference_paths import (
+    EXACT_SCOPE_PREFIX,
+    normalize_reference_path,
+    quote_path_segment,
+    split_reference_path,
+)
 
 logger = get_logger(__name__)
 
@@ -93,6 +98,7 @@ class SubAgentWizard:
         self.step = 0
         self.done = False
         self.error_dialog = None
+        self._grouped_scope_edit = False
 
         # Preview updates are suspended during initialization until edit-state is applied
         self._suspend_preview_updates = True
@@ -1497,6 +1503,9 @@ class SubAgentWizard:
             if not (self.data.tools and self.data.tools.strip()) and not (self.data.mcp and self.data.mcp.strip()):
                 self._show_error_dialog("At least one tool (native or MCP) must be selected.")
                 return False
+        if self.step in (2, 3) and self._grouped_scope_edit:
+            self._show_error_dialog("Edit grouped datasource selections in the agent configuration.")
+            return False
         return True
 
     def _refocus_step_element(self):
@@ -1608,10 +1617,13 @@ class SubAgentWizard:
                     normalized.append(normalized_entry)
             return normalized
 
-        def _normalize_reference_entries(entries: List[str]) -> List[str]:
+        def _normalize_reference_entries(entries: List[str], *, field: str) -> List[str]:
             """Normalize metrics / reference-sql paths, preserving necessary quoting."""
             normalized: List[str] = []
             for entry in entries:
+                if entry.startswith(EXACT_SCOPE_PREFIX[field]):
+                    normalized.append(entry)
+                    continue
                 parts = split_reference_path(entry)
                 if parts:
                     normalized.append(".".join(quote_path_segment(p) for p in parts))
@@ -1627,16 +1639,36 @@ class SubAgentWizard:
         metric_entries = self.selected_metrics or [
             line.strip() for line in self.metrics_area.text.split("\n") if line.strip()
         ]
-        metrics = _normalize_reference_entries(metric_entries)
+        metrics = _normalize_reference_entries(metric_entries, field="metrics")
         if metrics:
             scoped_context["metrics"] = ", ".join(metrics)
 
         sql_entries = self.selected_sqls or [line.strip() for line in self.sqls_area.text.split("\n") if line.strip()]
-        sqls = _normalize_reference_entries(sql_entries)
+        sqls = _normalize_reference_entries(sql_entries, field="sqls")
         if sqls:
             scoped_context["sqls"] = ", ".join(sqls)
 
-        if scoped_context:
+        previous = self.data.scoped_context
+        if previous is not None and any(
+            value is not None
+            for value in (
+                previous.tables_by_datasource,
+                previous.subjects_by_datasource,
+                previous.legacy_subjects_by_datasource,
+            )
+        ):
+
+            def _comparison_scope(tables, metrics, sqls):
+                return ScopedContext(
+                    tables=", ".join(_normalize_table_entries(self._split_comma_tokens(tables))),
+                    metrics=", ".join(_normalize_reference_entries(self._split_comma_tokens(metrics), field="metrics")),
+                    sqls=", ".join(_normalize_reference_entries(self._split_comma_tokens(sqls), field="sqls")),
+                ).as_lists()
+
+            self._grouped_scope_edit = _comparison_scope(
+                table_entries, metric_entries, sql_entries
+            ) != _comparison_scope(previous.tables, previous.metrics, previous.sqls)
+        elif scoped_context:
             self.data.scoped_context = ScopedContext(**scoped_context)
         else:
             self.data.scoped_context = None
@@ -1655,14 +1687,7 @@ class SubAgentWizard:
             "mcp": self.data.mcp,
             "rules": list(self.data.rules or []),
         }
-        scoped = {}
-        if sc:
-            if sc.tables:
-                scoped["tables"] = sc.tables
-            if sc.metrics:
-                scoped["metrics"] = sc.metrics
-            if sc.sqls:
-                scoped["sqls"] = sc.sqls
+        scoped = sc.model_dump(exclude_none=True, exclude_defaults=True) if sc else {}
         if scoped:
             res["scoped_context"] = scoped
         return res

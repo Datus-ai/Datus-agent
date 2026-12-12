@@ -8,7 +8,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -2494,6 +2494,36 @@ class TestConsumeEventsCoalescing:
         # cursor should have advanced past all 3 original events
         assert task.consumer_offset == 3
 
+    @pytest.mark.parametrize("boundary", ["new_message", "markdown"])
+    async def test_batch_window_ends_at_message_boundary(self, monkeypatch, boundary):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: now)
+        manager = ChatTaskManager()
+        task = ChatTask("batch-boundary", asyncio_task=MagicMock())
+        prefix = [_make_thinking_delta(0, "first")]
+        if boundary == "markdown":
+            prefix.append(_make_markdown_event(1, "between"))
+        events = manager.consume_events(task, start_from=0, delta_batch_interval=0.2)
+        observed = []
+        for event in prefix:
+            task.events.append(event)
+            observed.append(await anext(events))
+        assert observed == prefix
+
+        following = _make_thinking_delta(2, "following", message_id="m2" if boundary == "new_message" else "m1")
+        task.events.append(following)
+        delivery = asyncio.create_task(anext(events))
+        try:
+            # Let the consumer deliver the event while the first window is still open.
+            await asyncio.sleep(0)
+            assert delivery.done(), "the boundary's first delta waited for the previous batch window"
+            assert delivery.result() == following
+        finally:
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+            await events.aclose()
+
 
 @pytest.mark.asyncio
 class TestRunLoopPathManagerContext:
@@ -3968,6 +3998,163 @@ class TestDirectSubagentDatasource:
             await manager.start_chat(real_agent_config, StreamChatInput(message="query"), sub_agent_id="custom")
         run.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("explicit_project_default", [False, True])
+    async def test_grouped_first_turn_prefers_subagent_default(
+        self, real_agent_config, monkeypatch, explicit_project_default
+    ):
+        import copy
+
+        from datus.api.models.cli_models import StreamChatInput
+
+        project_default = real_agent_config.current_datasource
+        other = copy.deepcopy(real_agent_config.current_db_config())
+        other.type, other.uri = "postgresql", ""
+        other.database, other.schema, other.catalog = "analyst_db", "reporting", ""
+        real_agent_config.services.datasources["analyst_source"] = other
+        real_agent_config.agentic_nodes["custom"] = {
+            "scoped_context": {
+                "datasource": "analyst_source",
+                "subjects_by_datasource": {project_default: [], "analyst_source": []},
+            },
+        }
+        manager = ChatTaskManager()
+        monkeypatch.setattr(manager, "_run_loop", AsyncMock())
+        request = StreamChatInput(
+            message="First turn", datasource=project_default if explicit_project_default else None
+        )
+        task = await manager.start_chat(real_agent_config, request, sub_agent_id="custom")
+        await task.asyncio_task
+
+        assert request.datasource == (project_default if explicit_project_default else "analyst_source")
+        if not explicit_project_default:
+            assert (request.database, request.db_schema) == ("analyst_db", "reporting")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("still_allowed", [True, False])
+    async def test_resumed_grouped_subagent_keeps_a_selected_datasource(
+        self, real_agent_config, monkeypatch, still_allowed
+    ):
+        import copy
+        import json
+
+        from datus.api.models.cli_models import StreamChatInput
+
+        primary = real_agent_config.current_datasource
+        secondary = copy.deepcopy(real_agent_config.current_db_config())
+        secondary.type, secondary.uri = "postgresql", ""
+        secondary.database, secondary.schema, secondary.catalog = "default_db", "public", ""
+        real_agent_config.services.datasources["secondary"] = secondary
+        real_agent_config.agentic_nodes["custom"] = {
+            "id": "custom-id",
+            "scoped_context": {
+                "datasource": primary,
+                "subjects_by_datasource": {primary: [], **({"secondary": []} if still_allowed else {})},
+            },
+        }
+        sessions = MagicMock()
+        sessions.load_session_meta.return_value = json.dumps(
+            {"datasource": "secondary", "database": "selected_db", "schema": "reporting"}
+        )
+        manager = ChatTaskManager()
+        monkeypatch.setattr(manager, "_session_manager", lambda *args: sessions)
+        run = AsyncMock()
+        monkeypatch.setattr(manager, "_run_loop", run)
+
+        request = StreamChatInput(message="Follow up", session_id="existing")
+        task = await manager.start_chat(real_agent_config, request, sub_agent_id="custom-id")
+        await task.asyncio_task
+        assert request.datasource == ("secondary" if still_allowed else primary)
+        assert (request.database, request.db_schema) == (
+            ("selected_db", "reporting")
+            if still_allowed
+            else (real_agent_config.default_database_name(primary), real_agent_config.current_db_config().schema or "")
+        )
+
+
+def test_scoped_at_context_uses_subagent_filters_for_metrics_and_sql(real_agent_config, monkeypatch):
+    from datus.storage.metric import store as metric_store
+    from datus.storage.reference_sql import store as sql_store
+
+    source = real_agent_config.current_datasource
+    real_agent_config.agentic_nodes["analytics"] = {
+        "id": "custom-id",
+        "scoped_context": {"subjects_by_datasource": {source: []}},
+    }
+    metric_rag = MagicMock()
+    metric_rag.return_value.get_metrics_detail.return_value = []
+    sql_rag = MagicMock()
+    sql_rag.return_value.get_reference_sql_detail.return_value = []
+    monkeypatch.setattr(metric_store, "MetricRAG", metric_rag)
+    monkeypatch.setattr(sql_store, "ReferenceSqlRAG", sql_rag)
+
+    result = ChatTaskManager()._resolve_at_context(
+        real_agent_config, None, ["Pizza/Sales/revenue"], ["Pizza/Sales/query"], sub_agent_name="analytics"
+    )
+    assert result == ([], [], [], [])
+    metric_rag.assert_called_once_with(real_agent_config, sub_agent_name="analytics")
+    sql_rag.assert_called_once_with(real_agent_config, sub_agent_name="analytics")
+
+
+def test_scoped_at_hints_preserve_permitted_names_without_loading_metric_runtime(real_agent_config):
+    from datus.agent.node.agentic_node import AgenticNode
+
+    source = real_agent_config.current_datasource
+    real_agent_config.agentic_nodes["analytics"] = {
+        "scoped_context": {
+            "subjects_by_datasource": {
+                source: [
+                    {"kind": "metric", "path": ["Finance", "Revenue"], "include_descendants": "false"},
+                    {"kind": "reference_sql", "path": ["Finance"], "include_descendants": True},
+                ],
+                "other": [{"kind": "metric", "path": ["Finance", "Cost"]}],
+            }
+        }
+    }
+    with (
+        patch("datus.storage.metric.store.MetricRAG", side_effect=RuntimeError("metric store down")),
+        patch("datus.storage.reference_sql.store.ReferenceSqlRAG") as sql_rag,
+    ):
+        sql_rag.return_value.get_reference_sql_detail.return_value = []
+        _, metrics, sqls, hints = ChatTaskManager()._resolve_at_context(
+            real_agent_config,
+            None,
+            ["Finance/Revenue", "Finance/Revenue/Private", "Finance/Cost", "Private/Revenue"],
+            ["Finance/report", "Private/report"],
+            sub_agent_name="analytics",
+        )
+    assert metrics == sqls == []
+    assert hints == [
+        {"kind": "metric", "name": "Revenue", "subject_path": ["Finance"]},
+        {"kind": "reference_sql", "name": "report", "subject_path": ["Finance"]},
+    ]
+    rendered = AgenticNode._render_context_hint_part(hints)
+    assert 'Metric "Revenue" (subject_path:' in rendered
+    assert "get_metric(" not in rendered
+
+
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_legacy_hint_uses_directory_precedence_for_unprefixed_selectors(real_agent_config, directory_exists):
+    from datus.storage.subject_tree.store import SubjectTreeStore
+
+    subject_tree = {"Finance": {"node_id": 1, "children": {}}, "Other": {"node_id": 3}}
+    if directory_exists:
+        subject_tree["Finance"]["children"]["Revenue"] = {"node_id": 2}
+    real_agent_config.agentic_nodes["analytics"] = {"scoped_context": {"metrics": "Finance.Rev*"}}
+    with (
+        patch("datus.storage.metric.store.MetricRAG", side_effect=RuntimeError("metric store down")),
+        patch("datus.storage.registry.get_subject_tree_store") as tree,
+    ):
+        tree.return_value.snapshot_matcher.return_value = lambda path, descendant: SubjectTreeStore._match_tree(
+            subject_tree, path, descendant
+        )
+        _, hints = ChatTaskManager()._resolve_metric_paths(
+            real_agent_config,
+            ["Finance/Revenue", "Finance/Revenue/Actual", "Other/Revenue", "Finance/RevMissing/Actual"],
+            "analytics",
+        )
+    assert [hint["name"] for hint in hints] == (["Actual"] if directory_exists else ["Revenue"])
+
 
 @pytest.mark.parametrize("session_id", [None, "explicit-session", ""])
 def test_host_node_factory_delegates_or_fails_closed(real_agent_config, monkeypatch, session_id):
@@ -4154,6 +4341,7 @@ async def test_gateway_shutdown_bounds_database_release_but_drains_session_write
     node = TestRunLoopSettlesTurn._node(raise_after=asyncio.CancelledError())
     monkeypatch.setattr(type(node), "aclose", AgenticNode.aclose, raising=False)
     session, session_manager = MagicMock(), MagicMock()
+    session_manager.aclose_all_sessions = AsyncMock()
     node._session, node._session_manager = session, session_manager
     db_entered, release_db = threading.Event(), threading.Event()
     persist_entered, release_persist = asyncio.Event(), asyncio.Event()
@@ -4202,7 +4390,7 @@ async def test_gateway_shutdown_bounds_database_release_but_drains_session_write
         assert stopping.done()
         assert stopping.exception() is None
         session.close.assert_called_once()
-        session_manager.close_all_sessions.assert_called_once()
+        session_manager.aclose_all_sessions.assert_awaited_once()
         assert task.asyncio_task.done()
         assert task.node is None
         assert task.session_id not in manager._tasks

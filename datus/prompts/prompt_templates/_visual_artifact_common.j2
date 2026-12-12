@@ -183,7 +183,7 @@ While an artifact is being authored, its creator needs a way to point at any blo
 - **Every insight / key-finding / callout panel** — the highlight boxes summarising what the data says.
 - **The filter strip** — one handle for the strip as a whole.
 
-The runtime does **not** ship a KPI-card component: own that visual in `render/shared/kpi-card.jsx` so it stays yours to restyle. Keep that shared component visual-only: no nested `BlockHandle`, `handleId`, or query-source props. For both single-query and multi-query strips, put each `BlockHandle` at the call site with a literal id and literal query references. Values, labels, icons, and params can remain dynamic. Existing published wrappers still run, but `validate_render()` rejects dynamic identities/sources when finalizing an authored or edited artifact.
+The runtime does **not** ship a KPI-card component: own that visual in `render/shared/kpi-card.jsx` so it stays yours to restyle. Keep that shared component visual-only: no nested `BlockHandle`, `handleId`, or query-source props. For both single-query and multi-query strips, put each `BlockHandle` at the call site with a literal id and literal query references. Values, labels, icons, and params can remain dynamic. Existing published wrappers still run, but `validate_render` rejects dynamic identities/sources when finalizing an authored or edited artifact.
 
 | Prop | Required | Notes |
 |---|---|---|
@@ -511,7 +511,7 @@ function RevenueTrend() {
 
   return (
     <ChartCard
-      cardId="revenue_by_month"
+      chartId="revenue_by_month"
       sqlId="queries/revenue_by_month"
       chartType="line"
       title="Revenue trend"

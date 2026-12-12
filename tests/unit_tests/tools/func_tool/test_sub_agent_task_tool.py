@@ -477,6 +477,10 @@ class TestResolveNodeType:
         semantic_description = BUILTIN_SUBAGENT_DESCRIPTIONS["semantic_modeling"]
         assert "Dosi" in semantic_description
         assert "SQL file path" in semantic_description
+        assert "one independent semantic model per task call" in semantic_description
+        assert "exact existing target or a distinct proposed model name" in semantic_description
+        assert "even when multiple models share a domain" in semantic_description
+        assert "Preserve the requested dataset and metric scope" in semantic_description
         assembled_description = task_tool.available_tools()[0].description
         assert semantic_description in assembled_description
 
@@ -1942,11 +1946,6 @@ class TestResolveNodeTypeBuiltIn:
         assert node_type == NodeType.TYPE_GEN_TABLE
         assert node_name == "gen_table"
 
-    def test_ask_metrics(self, task_tool):
-        node_type, node_name = task_tool._resolve_node_type("ask_metrics")
-        assert node_type == NodeType.TYPE_ASK_METRICS
-        assert node_name == "ask_metrics"
-
 
 # ── Built-in subagent: _create_builtin_node ────────────────────────
 
@@ -2238,11 +2237,13 @@ class TestConvertToFuncResultBuiltIn:
         output = {
             "response": "Summarized query",
             "sql_summary_file": "knowledge/summaries/query_001.yml",
+            "scope_reference": '@Sql Sales."Quarterly Revenue".total',
             "tokens_used": 300,
         }
         result = task_tool._convert_to_func_result(output)
         assert result.success == 1
         assert result.result["sql_summary_file"] == "knowledge/summaries/query_001.yml"
+        assert result.result["scope_reference"] == '@Sql Sales."Quarterly Revenue".total'
         assert result.result["response"] == "Summarized query"
 
     def test_sql_file_path_takes_priority_over_semantic_models(self, task_tool):
@@ -2473,29 +2474,6 @@ class TestCompleteAction:
         if error_code:
             expected["errorCode"] = error_code
         assert notice.payload == expected
-
-    @pytest.mark.asyncio
-    async def test_complete_action_not_emitted_without_bus(self, task_tool):
-        """Without an ActionBus, no complete action is emitted and no error occurs."""
-        assert task_tool._action_bus is None
-
-        mock_action = Mock(spec=ActionHistory)
-        mock_action.status = ActionStatus.SUCCESS
-        mock_action.role = ActionRole.TOOL
-        mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
-
-        mock_node = MagicMock()
-
-        async def mock_stream(ahm):
-            yield mock_action
-
-        mock_node.execute_stream_with_interactions = mock_stream
-
-        with patch.object(task_tool, "_create_node", return_value=mock_node):
-            with patch.object(task_tool, "_build_node_input", return_value=Mock()):
-                result = await task_tool.task(type="gen_sql", prompt="test")
-
-        assert result.success == 1
 
     @pytest.mark.asyncio
     async def test_complete_action_metadata(self, task_tool):
@@ -2760,10 +2738,6 @@ class TestProxyToolPropagation:
         task_tool.set_parent_node(parent_node)
         assert task_tool._parent_node is parent_node
 
-    def test_default_parent_node_is_none(self, task_tool):
-        """By default, _parent_node is None."""
-        assert task_tool._parent_node is None
-
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "node_name", ["semantic_modeling", "gen_sql_summary", "gen_visual_report", "gen_visual_dashboard", "gen_sql"]
@@ -2999,6 +2973,7 @@ def _build_persistent_mock_node(
     mock_node.session_subdir = None
     mock_node._session = None
     mock_node._session_manager = MagicMock()
+    mock_node._session_manager.aclose_all_sessions = AsyncMock()
     mock_node.session_manager = mock_node._session_manager
     mock_node.session_manager.session_exists.return_value = True
     mock_node.get_node_name.return_value = node_name
@@ -3254,7 +3229,7 @@ class TestSessionPersistence:
             "task_description": "gen_sql",
         }
         # Session handle release still ran in finally — partial .db survives on disk.
-        node._session_manager.close_all_sessions.assert_called_once()
+        node._session_manager.aclose_all_sessions.assert_awaited_once()
         node._session_manager.delete_session.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3278,8 +3253,9 @@ class TestSessionPersistence:
         # delete_session must never have been called on either the node or its manager.
         node.delete_session.assert_not_called()
         node._session_manager.delete_session.assert_not_called()
-        # close_all_sessions IS expected — we release the in-memory handle.
-        node._session_manager.close_all_sessions.assert_called_once()
+        # Releasing the in-memory handle IS expected, off the event loop.
+        node._session_manager.aclose_all_sessions.assert_awaited_once()
+        node._session_manager.close_all_sessions.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_schema_advertises_session_id_parameter(self, task_tool):

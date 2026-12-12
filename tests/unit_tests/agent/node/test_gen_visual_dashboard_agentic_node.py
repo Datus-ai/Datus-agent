@@ -502,13 +502,24 @@ class TestDashboardHtmlPathStreamMessage:
         assert action.action_type == "dashboard_html_path"
         assert (dash_dir / "index.html").exists()
 
-    def test_post_validate_hook_uses_node_config_overrides(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize(
+        ("bind_host", "browser_host"),
+        [
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "[::1]"),
+            ("192.168.1.10", "192.168.1.10"),
+            ("studio.example", "studio.example"),
+        ],
+    )
+    def test_post_validate_hook_uses_node_config_overrides(
+        self, real_agent_config, mock_llm_create, bind_host, browser_host
+    ):
         """``agentic_nodes.gen_visual_dashboard.{web_host,web_port,query_endpoint}``
         overrides surface in both the rendered HTML and the action payload."""
         from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeResult
 
         node = _make_node(real_agent_config)
-        node.node_config["web_host"] = "192.168.1.10"
+        node.node_config["web_host"] = bind_host
         node.node_config["web_port"] = 9000
         dashboard_slug = "with_overrides"
         dash_dir = self._seed_full_dashboard(Path(real_agent_config.project_root), dashboard_slug)
@@ -518,14 +529,15 @@ class TestDashboardHtmlPathStreamMessage:
         action = node._post_validate_hook(dashboard_slug, result)
         assert action is not None
 
-        expected_endpoint = "http://192.168.1.10:9000/api/v1/dashboard/query"
+        expected_endpoint = f"http://{browser_host}:9000/api/v1/dashboard/query"
         assert action.output["query_endpoint"] == expected_endpoint
         body = (dash_dir / "index.html").read_text(encoding="utf-8")
         assert f"queryEndpoint: '{expected_endpoint}'" in body
+        assert f'href="http://{browser_host}:9000/?dashboard={dashboard_slug}"' in body
         # Non-default port + non-localhost host both surface on the command.
         cmd = action.output["datus_web_command"]
         assert "--port 9000" in cmd
-        assert "--host 192.168.1.10" in cmd
+        assert f"--host {bind_host}" in cmd
 
 
 class TestConfiguredDatasource:

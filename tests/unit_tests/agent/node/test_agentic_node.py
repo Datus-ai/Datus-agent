@@ -11,6 +11,7 @@ Uses _ConcreteAgenticNode (minimal concrete subclass) and patches LLM + sessions
 
 import asyncio
 import os
+import sqlite3
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, List, Optional
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -171,6 +172,65 @@ class TestExecuteAgenticNode:
 
 
 class TestSessionArchiveFilesystem:
+    @pytest.mark.asyncio
+    async def test_aclose_waits_for_the_session_lock_off_the_event_loop(self, real_agent_config, tmp_path):
+        """Closing a node whose session lock is busy must not stall other coroutines."""
+        import threading
+        import time
+
+        real_agent_config.session_dir = str(tmp_path / "custom_sessions")
+        node = _make_node(real_agent_config, session_id="busy", _archive=None)
+        node.db_func_tool = None
+        session = node.session_manager.get_session("busy")
+        node._session = session
+        await session.add_items([{"role": "user", "content": "hello"}])
+        connections = list(session._connections)
+        lock_held, release = threading.Event(), threading.Event()
+
+        def hold_session_lock():
+            with session._lock:
+                lock_held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_session_lock)
+        holder.start()
+        assert lock_held.wait(5)
+
+        closing = asyncio.create_task(node.aclose())
+        started = time.monotonic()
+        await asyncio.sleep(0.01)
+        tick = time.monotonic() - started
+        release.set()
+        await closing
+        holder.join(5)
+
+        assert tick < 0.5
+        assert node._session is None
+        assert node._session_manager is None
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_relocation_closes_sessions_opened_at_the_old_location(self, real_agent_config, tmp_path):
+        """Relocating a subagent closes what its constructor opened instead of orphaning it."""
+        from datus.utils.async_utils import run_async
+
+        real_agent_config.session_dir = str(tmp_path / "custom_sessions")
+        node = _make_node(real_agent_config, session_id="current", _archive=None)
+        old_manager = node.session_manager
+        session = old_manager.get_session("current")
+        run_async(session.add_items([{"role": "user", "content": "restored"}]))
+        connections = list(session._connections)
+        assert connections
+
+        node.relocate_session(scope="tenant", session_subdir="parent")
+
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        assert old_manager._sessions == {}
+        assert node._session_manager is not old_manager
+
     def test_relocation_refreshes_mounted_archive_read_permissions(self, real_agent_config, tmp_path):
         """Moving a subagent revokes the old anchor and grants only its new archive."""
         from pathlib import Path
@@ -1639,11 +1699,6 @@ class TestSetPermissionCallbackExtended:
 
 
 class TestExecuteSync:
-    def test_execute_returns_base_result(self):
-        node = _make_simple_node()
-        result = node.execute()
-        assert isinstance(result, BaseResult)
-
     def test_execute_success_result(self):
         node = _make_simple_node()
         result = node.execute()
@@ -2634,92 +2689,78 @@ def test_restricted_skill_loader_hidden_without_skill_manager(restricted_skill_n
 
 
 @pytest.mark.asyncio
-async def test_late_interaction_mount_transforms_only_the_new_tool():
-    """Init-scoped wrappers stay intact while a newly restored ask_user gains plugin policy."""
-    from types import MethodType
-
+async def test_turn_preparation_places_plugin_wrappers_inside_init_guard(
+    real_agent_config, mock_llm_create, tmp_path, monkeypatch
+):
+    from datus.agent.node.node_factory import create_interactive_node
     from datus.cli.init_context import InitContext
-    from datus.tools.middleware import apply_tool_transformers
-    from datus.tools.registry.tool_registry import ToolRegistry
 
     calls = []
 
     def transform(name, args, context):
-        """Record actual policy execution for each invoked tool."""
         calls.append(name)
         return args
 
-    async def invoke(ctx, args):
-        """Return without any external effect."""
-        return {"success": 1}
+    async def answer(ctx, args):
+        return {"success": 1, "result": [{"answer": "Use schools"}]}
 
-    existing = registered_test_tool(
-        name="read_file",
-        description="reader",
-        params_json_schema={"type": "object"},
-        on_invoke_tool=invoke,
-        strict_json_schema=False,
-    )
-    ask = registered_test_tool(
+    node = create_interactive_node(None, real_agent_config)
+    question = registered_test_tool(
         name="ask_user",
-        description="question",
+        description="Ask a question",
         params_json_schema={"type": "object"},
-        on_invoke_tool=invoke,
+        on_invoke_tool=answer,
         strict_json_schema=False,
     )
-    node = TestEnsureToolTransformers._make_fake_node(tools=[existing])
-    node.tool_registry = ToolRegistry({"read_file": "filesystem_tools", "ask_user": "tools"})
-    apply_tool_transformers(node, {"*": [transform]})
-    # A second wrapper deliberately hides the transform marker, as InitContext.wrap_tools does.
-    init = InitContext.__new__(InitContext)
-    node.tools = InitContext.wrap_tools(init, node.tools)
-    wrapped = node.tools[0]
-    node._tool_transformers_applied = True
-    node.execution_mode = "interactive"
-    node.ask_user_tool = SimpleNamespace(available_tools=lambda: [ask])
-    node._ensure_tool_transformers = MethodType(AgenticNode._ensure_tool_transformers, node)
-    captured = node.tools
-    with patch("datus.plugins.registry.collect_plugin_tool_transformers", return_value={"*": [transform]}):
-        AgenticNode._ensure_interaction_channel(node)
-    assert node.tools is captured
-    assert node.tools[0] is wrapped
-    assert node.tools[1] is not ask
-    await node.tools[1].on_invoke_tool(SimpleNamespace(tool_arguments="{}"), "{}")
-    assert calls == ["ask_user"]
-
-
-def test_failed_late_channel_transform_cannot_leave_an_unwrapped_tool():
-    """A failed late policy pass is retried instead of leaving a callable bypass."""
-    from types import MethodType
-
-    from datus.tools.registry.tool_registry import ToolRegistry
-
-    async def invoke(ctx, args):
-        """Do nothing beyond returning the channel result."""
-        return {"success": 1}
-
-    ask = registered_test_tool(
-        name="ask_user",
-        description="question",
-        params_json_schema={"type": "object"},
-        on_invoke_tool=invoke,
-        strict_json_schema=False,
+    node.tools = [tool for tool in node.tools if tool.name != "ask_user"]
+    node.ask_user_tool = SimpleNamespace(available_tools=lambda: [question])
+    monkeypatch.setattr(
+        "datus.plugins.registry.collect_plugin_tool_transformers", lambda _active: {"ask_user": [transform]}
     )
-    node = TestEnsureToolTransformers._make_fake_node(tools=[])
-    node.tool_registry = ToolRegistry({"ask_user": "tools"})
-    node.execution_mode = "interactive"
-    node._tool_transformers_applied = True
-    node.ask_user_tool = SimpleNamespace(available_tools=lambda: [ask])
-    node._ensure_tool_transformers = MethodType(AgenticNode._ensure_tool_transformers, node)
-    with patch(
-        "datus.plugins.registry.collect_plugin_tool_transformers", return_value={"ask_user": [lambda n, a, c: a]}
-    ):
-        with patch("datus.tools.middleware.apply_tool_transformers", side_effect=ValueError("broken policy")):
-            from datus.utils.exceptions import DatusException
+    init = InitContext(tmp_path, {}, "Look at schools")
+    try:
+        with init.activate(node):
+            node._prepare_turn_tools()
+            node._prepare_turn_tools()
+            mounted = next(tool for tool in node.tools if tool.name == "ask_user")
+            context = SimpleNamespace(tool_arguments="{}")
+            result = await mounted.on_invoke_tool(context, "{}")
+            assert result["success"] == 1
+            assert init.state["user_instructions"] == [{"answer": "Use schools", "source": "scope_answer"}]
+            assert calls == ["ask_user"]
+    finally:
+        init.close()
+        await node.aclose()
 
-            with pytest.raises(DatusException, match="broken policy"):
-                AgenticNode._ensure_interaction_channel(node)
-        assert node.tools == []
-        AgenticNode._ensure_interaction_channel(node)
-    assert [tool.name for tool in node.tools] == ["ask_user"]
-    assert node.tools[0] is not ask
+
+@pytest.mark.asyncio
+async def test_transformer_failure_stops_stream_before_dispatch_and_can_retry(
+    real_agent_config, mock_llm_create, monkeypatch
+):
+    from datus.agent.node.node_factory import create_interactive_node, create_node_input
+    from datus.tools.middleware import apply_tool_transformers
+    from tests.unit_tests.mock_llm_model import build_simple_response
+
+    node = create_interactive_node(None, real_agent_config)
+    node.input = create_node_input("Inspect schools", node)
+    mock_llm_create.reset(responses=[build_simple_response("Reviewed.")])
+
+    def fail(*args, **kwargs):
+        raise ValueError("broken policy")
+
+    monkeypatch.setattr(
+        "datus.plugins.registry.collect_plugin_tool_transformers", lambda _active: {"ask_user": [lambda n, a, c: a]}
+    )
+    try:
+        monkeypatch.setattr("datus.tools.middleware.apply_tool_transformers", fail)
+        failed = [action async for action in node.execute_stream()]
+        assert failed[-1].status == ActionStatus.FAILED
+        assert "broken policy" in failed[-1].output["error"]
+        assert mock_llm_create.call_history == []
+
+        monkeypatch.setattr("datus.tools.middleware.apply_tool_transformers", apply_tool_transformers)
+        succeeded = [action async for action in node.execute_stream()]
+        assert succeeded[-1].status == ActionStatus.SUCCESS
+        assert mock_llm_create.call_history[-1]["tools"].count("ask_user") == 1
+    finally:
+        await node.aclose()

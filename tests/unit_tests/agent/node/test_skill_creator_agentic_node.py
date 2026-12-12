@@ -319,6 +319,7 @@ class TestSkillCreatorSystemPrompt:
         if not database_available:
             node.tools = [tool for tool in node.tools if node.tool_registry.get(tool.name) != "db_tools"]
 
+        node._prepare_turn_tools()
         prompt = node._get_system_prompt()
 
         assert ("Use the available database tools" in prompt) is database_available
@@ -326,7 +327,7 @@ class TestSkillCreatorSystemPrompt:
         assert "`.datus/skills/<skill-name>/`" in prompt
         assert "## Review and Verify" in prompt
         assert str(Path(real_agent_config.project_root).resolve()) in prompt
-        assert "web_fetch" in {tool.name for tool in node.tools}
+        assert "load_skill" in {tool.name for tool in node.tools}
 
     @pytest.mark.parametrize("skill_patterns", [None, "sql-*"])
     def test_system_prompt_is_independent_of_format_reference(self, real_agent_config, mock_llm_create, skill_patterns):
@@ -341,6 +342,7 @@ class TestSkillCreatorSystemPrompt:
         body = source.split("---", 2)[2].strip()
         location = node.skill_manager.registry.get_skill("create-skill").location.resolve()
 
+        node._prepare_turn_tools()
         prompt = node._get_system_prompt()
 
         assert body not in prompt

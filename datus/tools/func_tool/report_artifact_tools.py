@@ -26,10 +26,12 @@ real-world (~25 KB) reports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set
 
@@ -64,7 +66,7 @@ from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.metric_artifact_tools import MetricArtifactToolsMixin, _arrow_column_type
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.artifact_output import artifact_output_root, current_artifact_slug_factory
-from datus.utils.artifact_preview import cache_result_metadata
+from datus.utils.artifact_preview import cache_verified_result_metadata
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -200,6 +202,71 @@ def _normalize_value(value: Any) -> Any:
     return str(value)
 
 
+class _QueryResultTooLarge(ValueError):
+    pass
+
+
+def _query_json_fragments(value: Any, encoder: json.JSONEncoder, depth: int = 0) -> Iterator[str]:
+    """Match indent=2 JSON while bounding the allocation for escaping a single cell."""
+    if isinstance(value, str):
+        if len(value) > _MAX_QUERY_BYTES:
+            raise _QueryResultTooLarge
+        chunk_chars = 16 * 1024
+        if len(value) <= chunk_chars:
+            yield encoder.encode(value)
+        else:
+            yield '"'
+            for start in range(0, len(value), chunk_chars):
+                yield encoder.encode(value[start : start + chunk_chars])[1:-1]
+            yield '"'
+    elif isinstance(value, (dict, list, tuple)):
+        mapping = isinstance(value, dict)
+        yield "{" if mapping else "["
+        if value:
+            indent = "\n" + "  " * (depth + 1)
+            for index, item in enumerate(value):
+                yield "," + indent if index else indent
+                if mapping:
+                    yield from _query_json_fragments(item, encoder, depth + 1)
+                    yield ": "
+                    item = value[item]
+                yield from _query_json_fragments(item, encoder, depth + 1)
+            yield "\n" + "  " * depth
+        yield "}" if mapping else "]"
+    else:
+        yield encoder.encode(value)
+
+
+def _write_staged_query_json(path: Path, payload: dict[str, Any]) -> str:
+    """Write the existing wire format incrementally in the private staging directory."""
+    encoder = json.JSONEncoder(ensure_ascii=False, default=_normalize_value)
+    digest = hashlib.sha256()
+    remaining = _MAX_QUERY_BYTES
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb", buffering=64 * 1024) as stream:
+        for fragment in _query_json_fragments(payload, encoder):
+            if len(fragment) > remaining:
+                raise _QueryResultTooLarge
+            data = fragment.encode("utf-8")
+            remaining -= len(data)
+            if remaining < 0:
+                raise _QueryResultTooLarge
+            stream.write(data)
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _normalized_query_row(row: dict[str, Any]) -> dict[str, Any]:
+    normalized = row
+    for key, value in row.items():
+        converted = _normalize_value(value)
+        if converted is not value:
+            if normalized is row:
+                normalized = row.copy()
+            normalized[key] = converted
+    return normalized
+
+
 def _query_result_format(connector: BaseSqlConnector) -> Literal["list", "arrow"]:
     # SQLite permits values of different types in the same column.
     return "list" if isinstance(connector, SQLiteConnector) else "arrow"
@@ -227,7 +294,7 @@ def _query_rows_and_columns(execute_result: ExecuteSQLResult) -> tuple[list[dict
         names = dict.fromkeys(getattr(execute_result, "column_names", None) or [])
         return [], [{"name": name, "type": "string"} for name in names]
 
-    rows = [{key: _normalize_value(value) for key, value in row.items()} for row in result]
+    rows = [_normalized_query_row(row) for row in result]
     names = dict.fromkeys(key for row in rows for key in row)
     columns = [{"name": name, "type": _infer_column_type([row.get(name) for row in rows[:200]])} for name in names]
     return rows, columns
@@ -390,10 +457,14 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         The LLM picks the ``slug`` — it doubles as the on-disk directory
         name and as the stable identifier surfaced everywhere downstream
-        (SaaS list pages, IDE explorer, backend routes). **Before calling
-        this tool the LLM must ``glob('reports/*')`` and confirm the
-        chosen slug doesn't collide** — this tool refuses to overwrite
-        an existing directory.
+        (SaaS list pages, IDE explorer, backend routes).
+
+        Before calling this tool, run ``glob('reports/*/manifest.json')``
+        and use the parent directory names as occupied slugs. Glob only
+        returns files. If the slug is taken and the user wants a new report,
+        choose an unused variant (e.g. append ``_v2`` if available) within the
+        slug length limit. To edit an existing report, use its slug with the
+        edit tools. This tool refuses to overwrite an existing directory.
 
         Args:
             slug: Lowercase ASCII identifier matching ``^[a-z0-9_]{1,80}$``.
@@ -601,6 +672,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         try:
             rows, columns_meta = _query_rows_and_columns(execute_result)
+            del execute_result
         except ValueError as exc:
             return FuncToolResult(success=0, error=str(exc))
 
@@ -629,16 +701,6 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 error=f"Query result failed schema validation: {exc}",
             )
 
-        json_blob = json.dumps(payload, ensure_ascii=False, indent=2, default=_normalize_value)
-        if len(json_blob.encode("utf-8")) > _MAX_QUERY_BYTES:
-            return FuncToolResult(
-                success=0,
-                error=(
-                    f"Query result exceeds the {_MAX_QUERY_BYTES // (1024 * 1024)} MB limit. "
-                    "Aggregate or LIMIT the SQL before saving."
-                ),
-            )
-
         sql_path = self.queries_dir / f"{name}.sql"
         json_path = self.queries_dir / f"{name}.json"
         brief_path = self.queries_dir / f"{name}.brief.json"
@@ -649,6 +711,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
 
         try:
             with staged_query_files(self.queries_dir, name, remove_suffixes=(".metric.json",)) as staging:
+                revision = _write_staged_query_json(staging / json_path.name, payload)
                 brief_err = write_query_brief(
                     staging,
                     name=name,
@@ -660,11 +723,24 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 if brief_err:
                     raise ValueError(brief_err)
                 _atomic_write_text(staging / sql_path.name, sql_text)
-                _atomic_write_text(staging / json_path.name, json_blob)
+        except _QueryResultTooLarge:
+            return FuncToolResult(
+                success=0,
+                error=(
+                    f"Query result exceeds the {_MAX_QUERY_BYTES // (1024 * 1024)} MB limit. "
+                    "Aggregate or LIMIT the SQL before saving."
+                ),
+            )
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Failed to persist query files: {exc}")
 
-        cache_result_metadata(json_path, json_blob)
+        metadata = {key: value for key, value in payload.items() if key != "rows"}
+        metadata["result_revision"] = revision
+        cache_verified_result_metadata(
+            json_path,
+            json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), default=_normalize_value),
+            revision,
+        )
 
         # Refresh recency; finalize derives sources from the saved query files.
         # Failure is a warning: log it without failing the

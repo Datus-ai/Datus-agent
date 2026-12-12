@@ -58,7 +58,7 @@ Activate when you need to:
 - For OLAP-like targets call `suggest_table_layout(datasource=target_datasource, columns_json=...)` to get distribution, partition, and order-by hints.
 - Map source types → target types guided by `type_hints`. When ambiguous, prefer widening over narrowing.
 - Draft the CREATE TABLE DDL.
-- Call `validate_ddl(datasource=target_datasource, database=target_database, ddl=<draft>, target_table=<name>)`. Iterate until `errors == []`.
+- Call `validate_ddl(datasource=target_datasource, database=target_database, ddl=<draft>)`. Iterate until `errors == []`. Pass `target_table` only with explicit authorization for the dry run, which can execute a real CREATE and DROP.
 - Execute authorized DDL with `execute_sql(sql=..., datasource=target_datasource, database=target_database)`.
 
 ### Phase 4: Transfer Data

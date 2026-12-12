@@ -14,10 +14,17 @@ from datus.storage.metric.store import normalize_metric_name
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
 from datus.tools.func_tool.base import FuncToolResult, load_tool_json, tool_schema, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.semantic_tools.dosi.authoring import (
+    materialize_derived_metric_expressions,
+    validate_derived_metric_dialects,
+)
+from datus.tools.semantic_tools.dosi.model import datus_payload
+from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import (
     ensure_metric_uid,
     validate_metric_uids,
 )
+from datus.utils.ossie_format import CURRENT_VERSION, EXTENSIONS, upgrade_dataset, upgrade_document, upgrade_extensions
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
@@ -33,7 +40,12 @@ class OsiDialectExpressionInput(TypedDict):
 class OsiExpressionInput(TypedDict):
     __pydantic_config__ = ConfigDict(extra="forbid")
 
-    dialects: list[OsiDialectExpressionInput]
+    # Ossie SQL, the same on every warehouse: what a new expression is written in.
+    sql: NotRequired[str]
+    # A construct of one warehouse Ossie SQL cannot write, keyed by its dialect.
+    nonportable_dialects: NotRequired[list[OsiDialectExpressionInput]]
+    # The 0.2 name of the same list, kept by an expression that already has it.
+    dialects: NotRequired[list[OsiDialectExpressionInput]]
 
 
 class OsiDimensionInput(TypedDict):
@@ -46,7 +58,7 @@ class OsiExtensionInput(TypedDict):
     __pydantic_config__ = ConfigDict(extra="forbid")
 
     vendor_name: str
-    data: str
+    data: dict[str, Any]
 
 
 class _OsiNamedInput(TypedDict):
@@ -55,7 +67,7 @@ class _OsiNamedInput(TypedDict):
     name: Required[str]
     description: NotRequired[str | None]
     ai_context: NotRequired[str | dict[str, Any] | None]
-    custom_extensions: NotRequired[list[OsiExtensionInput]]
+    nonportable_extensions: NotRequired[list[OsiExtensionInput]]
 
 
 class OsiFieldInput(_OsiNamedInput):
@@ -73,7 +85,7 @@ class OsiDatasetInput(_OsiNamedInput):
 
 
 class OsiMetricInput(_OsiNamedInput):
-    expression: Required[OsiExpressionInput]
+    expression: NotRequired[OsiExpressionInput | None]
     datatype: NotRequired[str | None]
 
 
@@ -147,9 +159,13 @@ class SemanticModelEditingTools:
             if not isinstance(dataset, dict):
                 return FuncToolResult(success=0, error=f"datasets_json[{index}] must be a JSON object")
             dataset = dict(dataset)
+            try:
+                upgrade_dataset(dataset)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             source = str(dataset.get("source") or "").lstrip().lower()
             if re.match(r"^(?:select|with)\s", source):
-                dataset["custom_extensions"] = self.workspace.query_source_extensions(dataset.get("custom_extensions"))
+                dataset[EXTENSIONS] = self.workspace.query_source_extensions(dataset.get(EXTENSIONS))
             name = str(dataset.get("name") or "").strip()
             if not name:
                 return FuncToolResult(success=0, error=f"datasets_json[{index}].name is required")
@@ -157,7 +173,7 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
 
-        with semantic_artifact_lock(target_path):
+        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -173,7 +189,7 @@ class SemanticModelEditingTools:
                         result={"code": "semantic_model_target_required"},
                     )
                 document = {
-                    "version": "0.2.0.dev0",
+                    "version": CURRENT_VERSION,
                     "name": planned_name,
                     "datasets": [],
                     "relationships": [],
@@ -191,6 +207,10 @@ class SemanticModelEditingTools:
                 except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                     return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
+            try:
+                upgrade_document(document)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             if not isinstance(document, dict):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
             models = [document] if "datasets" in document else None
@@ -215,6 +235,9 @@ class SemanticModelEditingTools:
             for name, dataset in incoming_by_name.items():
                 if name in dataset_indexes:
                     index = dataset_indexes[name]
+                    # Dataset-scoped metrics are opaque to the dataset authoring tool.
+                    if "metrics" not in dataset and "metrics" in existing_datasets[index]:
+                        dataset["metrics"] = existing_datasets[index]["metrics"]
                     if existing_datasets[index] == dataset:
                         unchanged.append(name)
                     else:
@@ -228,6 +251,8 @@ class SemanticModelEditingTools:
             if created or updated:
                 model["datasets"] = existing_datasets
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error and creating:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
@@ -317,6 +342,10 @@ class SemanticModelEditingTools:
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
+            try:
+                upgrade_document(document)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             if not isinstance(document, dict):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
             models = [document] if "datasets" in document else None
@@ -396,10 +425,14 @@ class SemanticModelEditingTools:
         publish scope. The tool only owns the ``metrics`` collection, so
         datasets, fields, relationships, and model metadata remain unchanged.
         Metric UIDs are assigned by the host and preserved on updates.
-        Every object must include aggregate SQL in ``expression``. ``derive``
-        and ``window`` do not auto-generate it: follow the authoring skill's
-        complete examples. Include dependencies first or in this same batch;
-        if validation rejects a batch, none of its members are written.
+        Omit ``expression`` (or pass null) to generate it for a flattenable
+        ``filter`` or ``compose`` derive. Base metrics, windows, and derives
+        that depend on window or LOD semantics need explicit SQL. An explicit
+        expression must match the derive. Include dependencies first or in
+        the same batch. When an upstream edit makes a downstream expression
+        stale, include that metric in the batch and omit its expression if
+        it can be materialized. A rejected batch writes none of its members.
+        The result lists generated names in ``materialized_metrics``.
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
@@ -428,6 +461,10 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"metrics_json[{index}].name is required")
             if name in incoming_by_name:
                 return FuncToolResult(success=0, error=f"metrics_json contains duplicate metric name: {name}")
+            try:
+                upgrade_extensions(metric)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             incoming_by_name[name] = metric
 
         target_path = resolved.resolved
@@ -437,7 +474,12 @@ class SemanticModelEditingTools:
                 error="Bind an existing OSI semantic model before authoring metrics.",
                 result={"code": "semantic_model_required"},
             )
-        with semantic_artifact_lock(target_path):
+        # Native file loading can migrate the bound bytes before the revision
+        # guard. Validate this transaction's candidate in memory instead.
+        with (
+            self.workspace.identity_mutation_lock(target_path) as directory,
+            semantic_artifact_lock(target_path, load_before_lock=False),
+        ):
             if self.workspace.target_state is not None:
                 try:
                     self.workspace.require_metric_revision(target_path)
@@ -463,6 +505,10 @@ class SemanticModelEditingTools:
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
+            try:
+                upgrade_document(document)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             if not isinstance(document, dict):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
             models = [document] if "datasets" in document else None
@@ -482,39 +528,55 @@ class SemanticModelEditingTools:
                 if name:
                     metric_indexes[name] = index
 
+            candidate_metrics = existing_metrics.copy()
+            materialized_metrics: list[str] = []
+            try:
+                for name, metric in incoming_by_name.items():
+                    index = metric_indexes.get(name)
+                    previous = existing_metrics[index] if index is not None else {}
+                    ensure_metric_uid(metric, previous)
+                    if metric.get("expression") is None and "derive" in datus_payload(metric):
+                        metric.pop("expression", None)
+                        materialized_metrics.append(name)
+                    if index is None:
+                        candidate_metrics.append(metric)
+                    else:
+                        candidate_metrics[index] = metric
+                validate_metric_uids(candidate_metrics)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
+
+            model["metrics"] = candidate_metrics
+            if materialized_metrics:
+                try:
+                    expressions = materialize_derived_metric_expressions(document, materialized_metrics)
+                except (SemanticCoreException, yaml.YAMLError, ValueError) as exc:
+                    return FuncToolResult(
+                        success=0,
+                        error=f"Invalid OSI metric update: {exc}\nNo metrics were written.",
+                        result={"written": False, "semantic_model_file": resolved.display},
+                    )
+                for name in materialized_metrics:
+                    incoming_by_name[name]["expression"] = expressions[name]
+
             created: List[str] = []
             updated: List[str] = []
             unchanged: List[str] = []
-            try:
-                for name, metric in incoming_by_name.items():
-                    previous = existing_metrics[metric_indexes[name]] if name in metric_indexes else None
-                    ensure_metric_uid(metric, previous if previous is not None else {})
-                validate_metric_uids(
-                    [
-                        metric
-                        for metric in existing_metrics
-                        if str(metric.get("name") or "").strip() not in incoming_by_name
-                    ]
-                    + list(incoming_by_name.values())
-                )
-            except ValueError as exc:
-                return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
             for name, metric in incoming_by_name.items():
-                if name in metric_indexes:
-                    index = metric_indexes[name]
-                    if existing_metrics[index] == metric:
-                        unchanged.append(name)
-                    else:
-                        existing_metrics[index] = metric
-                        updated.append(name)
-                else:
-                    metric_indexes[name] = len(existing_metrics)
-                    existing_metrics.append(metric)
+                index = metric_indexes.get(name)
+                if index is None:
                     created.append(name)
+                elif existing_metrics[index] == metric:
+                    unchanged.append(name)
+                else:
+                    updated.append(name)
 
             if created or updated:
-                model["metrics"] = existing_metrics
                 validation_error = self.workspace.validate_document(document)
+                if not validation_error:
+                    validation_error = validate_derived_metric_dialects(document)
+                if not validation_error:
+                    validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
                     return FuncToolResult(
                         success=0,
@@ -550,6 +612,7 @@ class SemanticModelEditingTools:
                 "created": created,
                 "updated": updated,
                 "unchanged": unchanged,
+                "materialized_metrics": materialized_metrics,
             }
         )
 
@@ -618,6 +681,10 @@ class SemanticModelEditingTools:
             except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
                 return FuncToolResult(success=0, error=f"Cannot load OSI semantic model {resolved.display}: {exc}")
 
+            try:
+                upgrade_document(document)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
             if not isinstance(document, dict):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
             models = [document] if "datasets" in document else None

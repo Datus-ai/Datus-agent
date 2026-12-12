@@ -27,6 +27,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 import pytest_asyncio
 import uvicorn
@@ -36,7 +37,7 @@ from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamablehttp_client
 from sse_starlette.sse import AppStatus
 
-from datus.mcp_server import DatusMCPServer, create_dynamic_app, create_server
+from datus.mcp_server import DatusMCPServer, _standalone_mcp_app, create_dynamic_app, create_server
 from datus.utils.loggings import get_logger
 from tests.helpers.mcp_stdio import StdioTestServer
 
@@ -89,7 +90,7 @@ async def start_uvicorn(app, port: int) -> tuple:
 
     config = uvicorn.Config(
         app=app,
-        host="127.0.0.1",
+        host="127.0.0.1",  # audit-noqa: hardcoded_localhost (in-process server on an ephemeral port)
         port=port,
         log_level="warning",
         timeout_graceful_shutdown=5,
@@ -159,12 +160,63 @@ async def mcp_http_session(url: str):
 
 
 @asynccontextmanager
-async def mcp_sse_session(url: str):
+async def mcp_sse_session(url: str, headers: dict[str, str] | None = None):
     """Context manager that yields an initialized MCP ClientSession over SSE."""
-    async with sse_client(url=url) as (read, write):
+    async with sse_client(url=url, headers=headers) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             yield session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_standalone_loopback_development_connects_without_authorization(transport, monkeypatch):
+    monkeypatch.delenv("DATUS_MCP_TOKEN", raising=False)
+    port = find_free_port()
+    host = "127.0.0.1"  # audit-noqa: hardcoded_localhost (loopback is part of the local-dev contract)
+    app = create_dynamic_app(config_path=CONFIG_PATH, transport=transport)
+    server, task = await start_uvicorn(_standalone_mcp_app(app, host, local_dev=True), port)
+    connect, path = (mcp_http_session, "mcp") if transport == "http" else (mcp_sse_session, "sse")
+    try:
+        async with asyncio.timeout(10), connect(f"http://{host}:{port}/{path}/ssb_sqlite") as session:
+            tools = await session.list_tools()
+            assert DYNAMIC_EXPECTED_TOOLS <= {tool.name for tool in tools.tools}
+    finally:
+        await stop_uvicorn(server, task)
+
+
+@pytest.mark.asyncio
+async def test_standalone_sse_requires_bearer_on_message_endpoint(monkeypatch):
+    token = "test-mcp-token"
+    monkeypatch.setenv("DATUS_MCP_TOKEN", token)
+    auth = {"Authorization": f"Bearer {token}"}
+    port = find_free_port()
+    host = "127.0.0.1"  # audit-noqa: hardcoded_localhost (in-process server on an ephemeral port)
+    base_url = f"http://{host}:{port}"
+    sse_path = "/sse/ssb_sqlite"
+    app = create_dynamic_app(config_path=CONFIG_PATH, transport="sse")
+    server, task = await start_uvicorn(_standalone_mcp_app(app, host, local_dev=False), port)
+    try:
+        async with asyncio.timeout(10), httpx.AsyncClient(base_url=base_url) as client:
+            # Discover the live message endpoint from the authenticated stream.
+            async with client.stream("GET", sse_path, headers=auth) as stream:
+                stream.raise_for_status()
+                lines = stream.aiter_lines()
+                assert await anext(lines) == "event: endpoint"
+                data = await anext(lines)
+                assert data.startswith("data: ")
+                message_path = data.removeprefix("data: ")
+                for headers in ({}, {"Authorization": "Bearer incorrect"}):
+                    response = await client.post(message_path, headers=headers)
+                    assert response.status_code == 401
+                    assert response.headers["WWW-Authenticate"] == "Bearer"
+
+        # SDK initialization and tool listing both send authenticated follow-up POSTs.
+        async with asyncio.timeout(10), mcp_sse_session(base_url + sse_path, headers=auth) as session:
+            tools = await session.list_tools()
+            assert DYNAMIC_EXPECTED_TOOLS <= {tool.name for tool in tools.tools}
+    finally:
+        await stop_uvicorn(server, task)
 
 
 def parse_tool_result(result) -> dict:
@@ -199,16 +251,6 @@ class StaticModeTestBase:
             for expected in STATIC_EXPECTED_TOOLS:
                 assert expected in tool_names, f"Missing expected tool: {expected}"
 
-    async def test_list_tables(self):
-        """Verify list_tables returns the SSB benchmark tables."""
-        async with self._session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "lineorder" in tables_text
-            assert "customer" in tables_text
-
     async def test_catalog_pagination_preserves_legacy_calls_and_continuation(self):
         """Exercise optional pagination through the actual MCP client/server stack."""
         async with self._session() as session:
@@ -216,6 +258,8 @@ class StaticModeTestBase:
             assert legacy["success"] == 1, legacy
             assert isinstance(legacy["result"], list)
             assert len(legacy["result"]) > 2
+            table_names = {table["qualified_name"].split(".")[-1].lower() for table in legacy["result"]}
+            assert {"lineorder", "customer"} <= table_names
             first = parse_tool_result(await session.call_tool("list_tables", {"page_size": 2}))
             assert first["success"] == 1, first
             page = first["result"]
@@ -271,6 +315,7 @@ class StaticModeTestBase:
             result = await session.call_tool("list_subject_tree", {})
             data = parse_tool_result(result)
             assert data["success"] == 1, f"list_subject_tree failed: {data.get('error')}"
+            assert isinstance(data["result"], dict)
 
 
 # =============================================================================
@@ -309,25 +354,6 @@ class DynamicModeTestBase:
             for expected in DYNAMIC_EXPECTED_TOOLS:
                 assert expected in tool_names, f"Missing expected tool: {expected}"
 
-    async def test_list_tables_ssb(self):
-        """Verify list_tables on ssb_sqlite returns SSB tables."""
-        async with self._ssb_session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables ssb failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "lineorder" in tables_text
-            assert "customer" in tables_text
-
-    async def test_list_tables_duckdb(self):
-        """Verify list_tables on duckdb returns demo tables."""
-        async with self._duckdb_session() as session:
-            result = await session.call_tool("list_tables", {})
-            data = parse_tool_result(result)
-            assert data["success"] == 1, f"list_tables duckdb failed: {data.get('error')}"
-            tables_text = str(data["result"]).lower()
-            assert "mf_demo" in tables_text
-
     async def test_describe_table_ssb(self):
         """Verify describe_table on ssb_sqlite returns column info."""
         async with self._ssb_session() as session:
@@ -364,11 +390,14 @@ class DynamicModeTestBase:
             duck_result = await duck_session.call_tool("list_tables", {})
             duck_data = parse_tool_result(duck_result)
 
+        assert ssb_data["success"] == 1, ssb_data.get("error")
+        assert duck_data["success"] == 1, duck_data.get("error")
         ssb_text = str(ssb_data["result"]).lower()
         duck_text = str(duck_data["result"]).lower()
 
         # SSB has lineorder, duckdb does not
         assert "lineorder" in ssb_text
+        assert "customer" in ssb_text
         assert "lineorder" not in duck_text
 
         # DuckDB has mf_demo tables, SSB does not
@@ -553,15 +582,6 @@ class TestMCPClient:
         await stop_uvicorn(uvi_server, task)
         server.close()
 
-    async def test_context_tool_list_subject_tree(self):
-        """N10-05: list_subject_tree via MCP client returns valid response."""
-        async with mcp_http_session(self.url) as session:
-            result = await session.call_tool("list_subject_tree", {})
-            data = parse_tool_result(result)
-
-            assert data["success"] == 1, f"list_subject_tree should succeed, got error: {data.get('error')}"
-            assert isinstance(data["result"], dict)
-
     async def test_error_handling_invalid_sql(self):
         """N10-07a: execute_sql with invalid SQL returns proper error via MCP."""
         async with mcp_http_session(self.url) as session:
@@ -635,17 +655,7 @@ class TestMCPToolRegistration:
     async def test_list_tools(self, server):
         """Test that tools are registered with FastMCP."""
         tools = await server.mcp.list_tools()
-        tool_names = [t.name for t in tools]
-        assert "list_tables" in tool_names
-        assert "describe_table" in tool_names
-        assert "execute_sql" in tool_names
-
-    @pytest.mark.asyncio
-    async def test_list_subject_tree_tool(self, server):
-        """Test list_subject_tree tool is registered."""
-        tools = await server.mcp.list_tools()
-        tool_names = [t.name for t in tools]
-        assert "list_subject_tree" in tool_names
+        assert STATIC_EXPECTED_TOOLS <= {tool.name for tool in tools}
 
 
 @pytest.mark.nightly

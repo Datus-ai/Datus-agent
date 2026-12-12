@@ -94,7 +94,9 @@ class TestRAGDatasourceRowScope:
         assert rag_a.get_size() == 0
         assert [row["description"] for row in rag_b.list_datasets(table_name="orders")] == ["orders from ds_b"]
 
-    def test_metric_same_business_id_isolated_by_datasource(self, real_agent_config):
+    def test_metric_same_business_id_isolated_by_datasource(self, real_agent_config, _init_storage_backends):
+        from datus_storage_base.conditions import eq
+
         rag_a, rag_b = _rag_pair(real_agent_config, MetricRAG)
 
         rag_a.upsert_batch([_make_metric("metric from ds_a")])
@@ -105,6 +107,32 @@ class TestRAGDatasourceRowScope:
 
         assert [row["description"] for row in results_a] == ["metric from ds_a"]
         assert [row["description"] for row in results_b] == ["metric from ds_b"]
+        assert [row["description"] for row in rag_a.search_metrics("total_revenue")] == ["metric from ds_a"]
+        assert [row["description"] for row in rag_b.search_metrics("total_revenue")] == ["metric from ds_b"]
+
+        table = rag_b.storage.table
+        is_postgresql = _init_storage_backends.vector_type == "postgresql"
+
+        def other_datasource_row_versions():
+            with table._pool.connection() as connection:
+                return connection.execute(
+                    f"SELECT ctid::text, xmin::text FROM {table.table_name} WHERE datasource_id = %s",
+                    (rag_b.datasource_id,),
+                ).fetchall()
+
+        original_versions = other_datasource_row_versions() if is_postgresql else []
+        real_agent_config.kb_search.metric_exact_index = True
+        rag_a.storage.prepare_exact_lookup()
+        remaining = (
+            other_datasource_row_versions()
+            if is_postgresql
+            else rag_a.storage.table.count_rows(eq("name_lookup_key", None))
+        )
+        assert remaining == (original_versions if is_postgresql else 1)
+
+        rag_b.create_indices()
+        for rag, description in ((rag_a, "metric from ds_a"), (rag_b, "metric from ds_b")):
+            assert [row["description"] for row in rag.search_metrics("total_revenue")] == [description]
 
     def test_metric_upsert_updates_only_current_datasource(self, real_agent_config):
         rag_a, rag_b = _rag_pair(real_agent_config, MetricRAG)

@@ -83,6 +83,7 @@ class DatasourceSummary(BaseModel):
     """
 
     name: str = Field(..., description="Datasource (namespace) name")
+    datasource_id: Optional[str] = Field(None, description="Stable project datasource ID when available")
     type: str = Field(..., description="Datasource type (postgresql, starrocks, ...)")
     is_current: bool = Field(False, description="Whether this is the project's current datasource")
     catalog: Optional[str] = Field(None, description="Configured default catalog, if any")

@@ -74,11 +74,8 @@ class MCPTool(BaseTool):
 
             success, message = self.manager.add_server(server_config)
 
-            result_data = {}
-            if success:
-                result_data.update(server_config.model_dump())
-
-            return BaseToolExecResult(success=success, message=message, result=result_data if success else None)
+            result = server_config.to_management_view() if success else None
+            return BaseToolExecResult(success=success, message=message, result=result)
 
         except Exception as e:
             logger.error(f"Error in add_server: {e}")
@@ -122,11 +119,7 @@ class MCPTool(BaseTool):
         try:
             servers = self.manager.list_servers(server_type=server_type)
 
-            # Convert to dict format for result
-            server_list = []
-            for server in servers:
-                server_dict = server.model_dump()
-                server_list.append(server_dict)
+            server_list = [server.to_management_view() for server in servers]
 
             return BaseToolExecResult(
                 success=True,
@@ -155,7 +148,7 @@ class MCPTool(BaseTool):
             if not config:
                 return BaseToolExecResult(success=False, message=f"Server '{name}' not found")
 
-            server_dict = config.model_dump()
+            server_dict = config.to_management_view()
 
             return BaseToolExecResult(success=True, message=f"Retrieved config for server '{name}'", result=server_dict)
 
@@ -413,9 +406,8 @@ def _parse_header_from_parts(parts: List[str]) -> Dict[str, str]:
 
     # fallback: token-level parse like `Token: 1234a, header2: 1`
     tokens = parts[:]
-    if tokens and tokens[0].startswith("{"):
-        tokens[0] = tokens[0][1:] or ""
-    if tokens and tokens[-1].endswith("}"):
+    if tokens and tokens[0].startswith("{") and tokens[-1].endswith("}"):
+        tokens[0] = tokens[0][1:]
         tokens[-1] = tokens[-1][:-1] or ""
     flattened = []
     for t in tokens:
@@ -539,6 +531,7 @@ def parse_command_string(s: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
         name = transport_seg[1][1] if len(transport_seg) > 1 else None
         url = transport_seg[2][1] if len(transport_seg) > 2 else None
 
+        positional_url_index = None
         # if url missing in transport_seg, try explicit --url or any http(s) token
         if not url:
             for i, t in enumerate(tokens):
@@ -546,22 +539,21 @@ def parse_command_string(s: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
                     url = tokens[i + 1]
                     break
             if not url:
-                for t in tokens:
-                    if t.startswith("http://") or t.startswith("https://"):
+                for i, t in enumerate(tokens):
+                    if t.startswith(("http://", "https://")):
                         url = t
+                        positional_url_index = i
                         break
 
         # parse header (only for sse/http)
         header: Dict[str, str] = {}
         for i, t in enumerate(tokens):
             if t == "--header":
-                # collect header tokens until token that ends with '}'
+                # A positional server URL can follow the header. Keep its token out of the header value.
                 j = i + 1
                 parts = []
-                while j < n:
+                while j < n and j != positional_url_index and not tokens[j].startswith("--"):
                     parts.append(tokens[j])
-                    if tokens[j].endswith("}"):
-                        break
                     j += 1
                 if parts:
                     header = _parse_header_from_parts(parts)

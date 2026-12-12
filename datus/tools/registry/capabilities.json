@@ -341,6 +341,11 @@
       "companion_of": null,
       "direct_call": false
     },
+    "memory_tools.read_memory": {
+      "access": "restricted",
+      "companion_of": null,
+      "direct_call": false
+    },
     "platform_doc_tools.get_document": {
       "access": "read",
       "companion_of": null,
@@ -535,6 +540,11 @@
       "access": "read",
       "companion_of": null,
       "direct_call": true
+    },
+    "semantic_tools.submit_semantic_delivery": {
+      "access": "write",
+      "companion_of": null,
+      "direct_call": false
     },
     "semantic_tools.sync_osi_to_db": {
       "access": "write",

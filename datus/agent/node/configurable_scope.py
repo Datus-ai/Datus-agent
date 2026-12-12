@@ -25,7 +25,7 @@ from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelF
 from datus.tools.func_tool.semantic_plan_file_tools import standalone_plan_model
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.exceptions import DatusException, ErrorCode, InvalidToolArgument, ToolScopeDenied
-from datus.utils.reference_paths import split_reference_path
+from datus.utils.reference_paths import EXACT_SCOPE_PREFIX, split_reference_path, split_scope_reference
 from datus.utils.sql_utils import parse_table_name_parts
 
 
@@ -52,6 +52,7 @@ class ConfigurableScope:
         self.config = copy(caller_config)
         self.config.services = copy(caller_config.services)
         self._available = caller_config.services.datasources
+        self._validate_table_selections(self.declared)
         requested = self._sources(self.declared)
         unknown = set(requested) - set(self._available)
         if unknown:
@@ -59,24 +60,19 @@ class ConfigurableScope:
         raw = caller_config.sub_agent_config(spec.name) or {}
         raw = legacy_scope_config(raw)
         inherited = ScopedContext.model_validate(raw.get("scoped_context") or {})
+        self._validate_table_selections(inherited)
         if inherited.tables_by_datasource is not None or inherited.datasource:
             requested = [name for name in requested if name in self._sources(inherited)]
         self._base_sources = tuple(requested)
         self._base = inherited.model_copy(deep=True)
+        self._apply_grouped_subjects(self._base, self.declared, requested)
         for field in ("tables", "metrics", "sqls"):
             selected = getattr(self.declared, field)
             if selected is not None:
                 setattr(self._base, field, self._intersect_filter(getattr(inherited, field), selected, field))
         if self.declared.tables_by_datasource is not None or inherited.tables_by_datasource is not None:
             self._base.tables_by_datasource = {
-                name: self._intersect_filter(
-                    (inherited.tables_by_datasource or {}).get(name, inherited.tables),
-                    (self.declared.tables_by_datasource or {}).get(name, self.declared.tables),
-                    "tables",
-                    name,
-                )
-                or "*"
-                for name in requested
+                name: self._intersect_tables(inherited, self.declared, name) for name in requested
             }
         self._base.datasource = self.declared.datasource or caller_config.current_datasource if requested else ""
         if requested and self._base.datasource not in requested:
@@ -111,14 +107,81 @@ class ConfigurableScope:
     @staticmethod
     def _sources(scope: ScopedContext) -> list[str]:
         if scope.tables_by_datasource is not None:
-            if any(not ConfigurableScope._tokens(pattern) for pattern in scope.tables_by_datasource.values()):
-                ConfigurableScope._invalid("Each scoped_context.tables_by_datasource entry requires a table selection.")
             return list(scope.tables_by_datasource)
         return [scope.datasource] if scope.datasource else []
+
+    def _validate_table_selections(self, scope: ScopedContext) -> None:
+        subjects = scope.subjects_by_datasource or {}
+        for name, tables in (scope.tables_by_datasource or {}).items():
+            if not self._tokens(tables) and name not in subjects:
+                self._invalid("Each scoped_context.tables_by_datasource entry requires a table selection.")
+
+    def _table_scope(self, scope: ScopedContext, source: str) -> str | None:
+        """Return an empty string for denied tables and None for an unspecified filter."""
+        grouped = scope.tables_by_datasource or {}
+        if source in grouped:
+            return grouped[source] if self._tokens(grouped[source]) else ""
+        return scope.tables if self._tokens(scope.tables) else None
+
+    def _intersect_tables(self, inherited: ScopedContext, declared: ScopedContext, source: str) -> str:
+        parent, selected = self._table_scope(inherited, source), self._table_scope(declared, source)
+        if parent == "" or selected == "":
+            return ""
+        return self._intersect_filter(parent, selected, "tables", source) or "*"
 
     @staticmethod
     def _tokens(value: str | None) -> list[str]:
         return [token.strip() for token in (value or "").replace("\n", ",").split(",") if token.strip()]
+
+    def _apply_grouped_subjects(self, base: ScopedContext, override: ScopedContext, sources: list[str]) -> None:
+        previous = base.subjects_by_datasource
+        requested = override.subjects_by_datasource
+        if previous is None and requested is None:
+            if override.legacy_subjects_by_datasource is not None:
+                self._invalid("Legacy grouped subjects require scoped_context.subjects_by_datasource.")
+            return
+        if (
+            override.metrics is not None
+            or override.sqls is not None
+            or (previous is None and (base.metrics or base.sqls))
+        ):
+            self._invalid("Use grouped subject selections to narrow a grouped metric or SQL scope.")
+        if requested is not None and not set(requested).issubset(sources):
+            self._invalid("Grouped subject selections exceed the declared datasource set.")
+        if requested is not None and previous is not None:
+            for source, selections in requested.items():
+                if source not in previous or not all(
+                    any(
+                        parent.kind == child.kind
+                        and (
+                            (
+                                parent.include_descendants
+                                and child.path[: len(parent.path)] == parent.path
+                                and (child.include_descendants or len(child.path) > len(parent.path))
+                            )
+                            or (
+                                not parent.include_descendants
+                                and parent.path == child.path
+                                and not child.include_descendants
+                            )
+                        )
+                        for parent in previous[source]
+                    )
+                    for child in selections
+                ):
+                    self._invalid("Grouped subject selections must narrow the existing scope.")
+        selected = requested if requested is not None else previous
+        base.subjects_by_datasource = {source: items for source, items in selected.items() if source in sources}
+        legacy = override.legacy_subjects_by_datasource
+        if legacy is None:
+            legacy = (base.legacy_subjects_by_datasource or {}) if requested is None else {}
+        elif previous is not None and any(
+            (base.legacy_subjects_by_datasource or {}).get(source) != value for source, value in legacy.items()
+        ):
+            self._invalid("Changing grouped legacy subject patterns is not supported.")
+        base.legacy_subjects_by_datasource = {
+            source: value for source, value in legacy.items() if source in base.subjects_by_datasource
+        }
 
     def _narrow_filter(self, parent: str | None, selected: str | None, field: str, source: str = "") -> str | None:
         if selected is None:
@@ -150,8 +213,18 @@ class ConfigurableScope:
                 )
                 for key, bound in parse_table_name_parts(parent, dialect).items()
             )
-        parts = split_reference_path(child.replace("/", "."))
+        if parent.startswith(EXACT_SCOPE_PREFIX[field]):
+            # An exact item has no children. Equality was handled above.
+            return False
         bounds = split_reference_path(parent.replace("/", "."))
+        if child.startswith(EXACT_SCOPE_PREFIX[field]):
+            parts = split_scope_reference(child, field=field)
+            # A legacy bound can denote a directory with the same spelling as the item.
+            # Only a containing subject is known to include the exact item in every tree.
+            return 0 < len(bounds) < len(parts) and all(
+                fnmatchcase(value, bound) for value, bound in zip(parts, bounds)
+            )
+        parts = split_reference_path(child.replace("/", "."))
         return (
             not any(any(c in part for c in "*%?[") for part in parts)
             and len(parts) >= len(bounds)
@@ -195,22 +268,22 @@ class ConfigurableScope:
                     )
             if "tables" in scope.model_fields_set and self.effective.tables_by_datasource is not None:
                 self.effective.tables_by_datasource = {
-                    name: self._narrow_filter(pattern, scope.tables, "tables", name)
+                    name: "" if not pattern else self._narrow_filter(pattern, scope.tables, "tables", name)
                     for name, pattern in self.effective.tables_by_datasource.items()
                     if scope.tables_by_datasource is None or name in scope.tables_by_datasource
                 }
             if scope.tables_by_datasource is not None:
                 if not set(scope.tables_by_datasource).issubset(self._base_sources):
                     self._invalid("Runtime scoped_context exceeds the declared datasource set.")
-                self.effective.tables_by_datasource = {
-                    name: self._narrow_filter(
-                        (self.effective.tables_by_datasource or {}).get(name, self.effective.tables),
-                        pattern,
-                        "tables",
-                        name,
+                tables_by_datasource = {}
+                for name, pattern in scope.tables_by_datasource.items():
+                    parent = self._table_scope(self.effective, name)
+                    tables_by_datasource[name] = (
+                        ""
+                        if parent == "" or not self._tokens(pattern)
+                        else self._narrow_filter(parent, pattern, "tables", name)
                     )
-                    for name, pattern in scope.tables_by_datasource.items()
-                }
+                self.effective.tables_by_datasource = tables_by_datasource
             if scope.datasource:
                 if scope.datasource not in self._base_sources:
                     self._invalid("Runtime scoped_context.datasource exceeds the declared datasource set.")
@@ -224,6 +297,11 @@ class ConfigurableScope:
         elif self.effective.datasource not in selected:
             self._invalid("The default datasource must be included in scoped_context.tables_by_datasource.")
         self.datasources = tuple(name for name in selected if name in self._base_sources)
+        if scope is not None:
+            if self._base.subjects_by_datasource is None and scope.subjects_by_datasource is not None:
+                self._invalid("Runtime grouped subjects require a declared grouped subject scope.")
+            self._apply_grouped_subjects(self.effective, scope, list(self.datasources))
+        self._validate_table_selections(self.effective)
         self.config.services.datasources = {name: self._available[name] for name in self.datasources}
         self.config._current_datasource = self.effective.datasource or ""
         self.config.db_type = getattr(self._available.get(self.config.current_datasource), "type", "")

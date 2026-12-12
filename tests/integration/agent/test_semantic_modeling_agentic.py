@@ -26,8 +26,10 @@ from datus.storage.embedding_models import EmbeddingModel
 from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+from datus.tools.permission.profiles import get_profile
 from datus.utils.path_manager import DatusPathManager
 from datus.utils.query_result_text import parse_query_result_text
+from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, tool_call
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
@@ -98,7 +100,7 @@ def restore_storage_defaults():
         clear_storage_registry()
 
 
-def _deterministic_dosi_config(tmp_path, monkeypatch) -> AgentConfig:
+def _deterministic_dosi_config(tmp_path, monkeypatch, *, base_url: str = "http://127.0.0.1:1") -> AgentConfig:
     _use_deterministic_embeddings(monkeypatch)
     database = tmp_path / "orders.sqlite"
     with sqlite3.connect(database) as connection:
@@ -127,7 +129,7 @@ def _deterministic_dosi_config(tmp_path, monkeypatch) -> AgentConfig:
                 "type": "openai",
                 "api_key": "unused",
                 "model": "unused",
-                "base_url": "http://127.0.0.1:1",
+                "base_url": base_url,
             }
         },
         services={
@@ -151,19 +153,9 @@ def _orders_dataset() -> dict:
         "source": "main.orders",
         "primary_key": ["order_id"],
         "fields": [
-            {
-                "name": "order_id",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "order_id"}]},
-            },
-            {
-                "name": "region",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "region"}]},
-                "dimension": {},
-            },
-            {
-                "name": "amount",
-                "expression": {"dialects": [{"dialect": "ANSI_SQL", "expression": "amount"}]},
-            },
+            {"name": "order_id", "expression": {"sql": "order_id"}},
+            {"name": "region", "expression": {"sql": "region"}, "dimension": {}},
+            {"name": "amount", "expression": {"sql": "amount"}},
         ],
     }
 
@@ -172,16 +164,11 @@ def _revenue_metric() -> dict:
     return {
         "name": "revenue",
         "description": "Total order revenue",
-        "expression": {
-            "dialects": [{"dialect": "ANSI_SQL", "expression": "SUM(orders.amount)"}],
-        },
-        "custom_extensions": [
+        "expression": {"sql": "SUM(orders.amount)"},
+        "nonportable_extensions": [
             {
                 "vendor_name": "DATUS",
-                "data": json.dumps(
-                    {"v": "1.4", "dataset": "orders", "subject_path": ["sales", "orders"]},
-                    separators=(",", ":"),
-                ),
+                "data": {"v": "1.4", "dataset": "orders", "subject_path": ["sales", "orders"]},
             }
         ],
     }
@@ -261,6 +248,57 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert deletion.deleted is True
     assert deletion.affected_paths == [source.file_path]
     assert "revenue" not in config.path_manager.project_root.joinpath(public_path).read_text()
+
+
+@pytest.mark.asyncio
+async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
+    tmp_path, monkeypatch, restore_storage_defaults
+):
+    """A delivery tool call publishes the authored model and its metric through the host."""
+    target = "subject/semantic_models/orders/orders_model.yml"
+    summary = "Published the orders model with the revenue metric."
+    with isolated_connectors(), ModelServer().running() as server:
+        config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
+        config.active_profile_name = "dangerous"
+        config.permissions_config = get_profile("dangerous")
+        server.enqueue(
+            tool_call("list_existing_osi_semantic_models", {}, "inventory"),
+            tool_call(
+                "plan_osi_semantic_model_target",
+                {"semantic_model_name": "orders_model", "business_domain": "sales", "fact_tables": ["main.orders"]},
+                "plan",
+            ),
+            tool_call("upsert_osi_datasets", {"path": target, "datasets_json": [_orders_dataset()]}, "dataset"),
+            tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric"),
+            tool_call("validate_semantic", {"scope": "all"}, "validate"),
+            tool_call("submit_semantic_delivery", {"status": "generated", "output": summary}, "delivery"),
+            answer("The revenue definition is ready for review."),
+        )
+        node = SemanticModelingAgenticNode(agent_config=config, execution_mode="interactive")
+        node.input = SemanticNodeInput(user_message="Create and publish a total revenue metric for the orders table.")
+        try:
+            actions = [action async for action in node.execute_stream(ActionHistoryManager())]
+            successful_tools = {
+                action.action_type
+                for action in actions
+                if action.role == ActionRole.TOOL and action.status == ActionStatus.SUCCESS
+            }
+            assert {"upsert_osi_datasets", "upsert_osi_metrics", "validate_semantic", "submit_semantic_delivery"} <= (
+                successful_tools
+            )
+            assert actions[-1].status == ActionStatus.SUCCESS, actions[-1].output
+            assert actions[-1].output["status"] == "generated"
+            assert actions[-1].output["response"] == summary
+            assert actions[-1].output["semantic_models"] == [target]
+            assert config.path_manager.project_root.joinpath(target).is_file()
+            assert {item["name"] for item in SemanticDatasetRAG(config).list_fields("orders_model", "orders")} == {
+                "amount",
+                "order_id",
+                "region",
+            }
+            assert [item["name"] for item in MetricRAG(config).search_all_metrics()] == ["revenue"]
+        finally:
+            await node.aclose()
 
 
 def test_semantic_modeling_scopes_share_one_real_project_workspace(nightly_agent_config, tmp_path):

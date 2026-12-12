@@ -326,7 +326,17 @@ jobs:
           uv run --no-sync python ci/verify_nightly_adapter_sources.py \
             --external-repos-root "$GITHUB_WORKSPACE/external"
           uv pip check
-          uv run --no-sync playwright install --with-deps chromium
+          # Install the browser without --with-deps: that flag runs apt as root on
+          # every nightly, so a broken dpkg state on the self-hosted runner fails
+          # the whole run even when the system libraries are already present.
+          # Only fall back to apt when Chromium genuinely cannot launch.
+          uv run --no-sync playwright install chromium
+          if ! uv run --no-sync python -c "from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              p.chromium.launch().close()"; then
+            echo "::warning::Chromium cannot launch; installing Playwright system dependencies via apt"
+            uv run --no-sync playwright install-deps chromium
+          fi
 
       - name: Prepare SQL policy Release
         id: policy_release
@@ -555,14 +565,22 @@ jobs:
           mkdir -p "$chatbot_root"
           chatbot_version=$(uv run --no-sync python -c 'from datus.cli.web.chatbot import _CDN_CHATBOT_VERSION; print(_CDN_CHATBOT_VERSION)')
           react_version=$(uv run --no-sync python -c 'from datus.cli.web.chatbot import _CDN_REACT_VERSION; print(_CDN_REACT_VERSION)')
-          npm pack "@datus/web-chatbot@$chatbot_version" "react@$react_version" \
+          artifact_version=$(uv run --no-sync python -c 'from datus.agent.node.visual_artifact._artifact_html_renderer import _CDN_BUNDLE_VERSION; print(_CDN_BUNDLE_VERSION)')
+          npm pack "@datus/web-chatbot@$chatbot_version" "react@$react_version" "@datus/web-artifact-render@$artifact_version" \
             --ignore-scripts --json --registry=https://registry.npmjs.org \
             --fetch-timeout=60000 --fetch-retries=2 \
             --pack-destination "$chatbot_root" > "$chatbot_root/pack.json"
-          chatbot_archive=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[0]["filename"])' "$chatbot_root/pack.json")
-          react_archive=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[1]["filename"])' "$chatbot_root/pack.json")
+          archive_for() {
+            python3 -c 'import json, sys; print(next(p["filename"] for p in json.load(open(sys.argv[1])) if p["name"] == sys.argv[2]))' "$chatbot_root/pack.json" "$1"
+          }
+          chatbot_archive=$(archive_for "@datus/web-chatbot")
+          react_archive=$(archive_for react)
           tar -xzf "$chatbot_root/$chatbot_archive" -C "$chatbot_root" --strip-components=1 package/dist
           tar -xOf "$chatbot_root/$react_archive" package/umd/react.production.min.js > "$chatbot_root/dist/react.production.min.js"
+          artifact_archive=$(archive_for "@datus/web-artifact-render")
+          mkdir -p "$chatbot_root/artifact"
+          tar -xzf "$chatbot_root/$artifact_archive" -C "$chatbot_root/artifact" --strip-components=1 package/dist
+          echo "DATUS_TEST_ARTIFACT_DIST=$chatbot_root/artifact/dist" >> "$GITHUB_ENV"
           test -s "$chatbot_root/dist/react.production.min.js"
           test -s "$chatbot_root/dist/datus-chatbot.css"
           test -s "$chatbot_root/dist/datus-chatbot.umd.js"
@@ -706,6 +724,7 @@ jobs:
         if: ${{ !cancelled() && steps.databricks_deps.outcome == 'success' }}
         timeout-minutes: 15
         env:
+          DATUS_NIGHTLY_SUITE_NAME: Databricks SQL Warehouse
           ADAPTERS_DATABRICKS: "1"
           DATUS_TESTKIT_ROOT: ${{ github.workspace }}/external/datus-db-testkit
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
@@ -725,12 +744,41 @@ jobs:
             -p ci.pytest_fail_on_skip_plugin --fail-on-skip \
             -p ci.pytest_gate_plugin --gate-report=test-results/databricks/agent.json
 
+      # A manually selected test revision can predate the reporting tools.
+      - name: Check out report formatters from the workflow revision
+        if: ${{ always() && hashFiles('ci/nightly-case-report.js') == '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-report-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ci/nightly-case-report.js
+            /ci/format-nightly-feishu-report.js
+
+      - name: Prepare detailed case report
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const root = require('fs').existsSync('ci/nightly-case-report.js') ? '.' : './.nightly-report-tools';
+            const { prepareReport } = require(root + '/ci/nightly-case-report');
+            prepareReport({
+              warehouseOnly: '${{ steps.weekly.outputs.warehouse_only }}' === 'true',
+              warehouseSelected: '${{ steps.weekly.outputs.databricks }}' === 'true',
+              warehouseResult: '${{ steps.databricks_tests.outcome }}',
+              nightlyOutcome: '${{ steps.nightly_tests.outcome }}',
+            });
+
       - name: Upload test results
+        id: test_results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-test-results-${{ github.run_number }}
           path: |
+            nightly-case-report.md
             test_output_nightly_*.log
             nightly-manifest.json
             nightly-manifest.json.execution/
@@ -794,7 +842,9 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const { buildNightlyFeishuMessage, nightlyStatus } = require('./ci/format-nightly-feishu-report');
+            const root = require('fs').existsSync('ci/nightly-case-report.js') ? '.' : './.nightly-report-tools';
+            const { nightlyStatus } = require(root + '/ci/format-nightly-feishu-report');
+            const { publishReport } = require(root + '/ci/nightly-case-report');
 
             const policyResult = '${{ steps.policy_release.outcome }}';
             const testExitCode = '${{ steps.nightly_tests.outputs.test_exit_code }}';
@@ -810,14 +860,12 @@ jobs:
             const testStatus = requiredStepsSucceeded
               ? nightlyStatus(warehouseOnly ? '0' : testExitCode, policyResult)
               : 'FAILED';
-            const today = new Date().toISOString().split('T')[0];
-            const messageBody = buildNightlyFeishuMessage({
-              status: testStatus,
-              runNumber: '${{ github.run_number }}',
+            const { payload, githubSummary } = publishReport({
+              status: testStatus, warehouseOnly, policyResult, cleanupOutcome,
               runUrl: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
-              date: today,
-            }) + `\nSQL policy Release preparation: ${policyResult}`
-              + (warehouseSelected ? `\nDatabricks SQL Warehouse: ${warehouseResult}` : '');
+              artifactUrl: '${{ steps.test_results.outputs.artifact-url }}',
+            });
+            await core.summary.addRaw(githubSummary).write();
 
             // Send to Feishu
             const https = require('https');
@@ -830,19 +878,7 @@ jobs:
 
             const url = new URL(feishuWebhookUrl);
 
-            const data = JSON.stringify({
-              "msg_type": "interactive",
-              "card": {
-                "type": "template",
-                "data": {
-                  "template_id": "AAqz7JC34dHlY",
-                  "template_version_name": "1.0.0",
-                  "template_variable": {
-                    "report_result": messageBody
-                  }
-                }
-              }
-            });
+            const data = JSON.stringify(payload);
 
             const options = {
               hostname: url.hostname,

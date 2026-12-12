@@ -65,6 +65,7 @@ async def test_list_datasources_carries_no_credentials():
         datasources={
             "starrocks": SimpleNamespace(
                 type="starrocks",
+                datasource_id="project-source-id",
                 host="h1",
                 password="s3cret",
                 uri="starrocks://user:s3cret@h1:9030/db",
@@ -78,8 +79,10 @@ async def test_list_datasources_carries_no_credentials():
     serialized = result.data.model_dump_json()
     for secret in ("s3cret", "pk-pass", "user:s3cret"):
         assert secret not in serialized
+    assert result.data.datasources[0].datasource_id == "project-source-id"
     assert set(result.data.datasources[0].model_dump()) == {
         "name",
+        "datasource_id",
         "type",
         "is_current",
         "catalog",

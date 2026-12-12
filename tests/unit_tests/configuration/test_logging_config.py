@@ -253,6 +253,7 @@ def test_web_logging_uses_configured_home(tmp_path, monkeypatch):
     config = tmp_path / "agent.yml"
     config.write_text(f"agent:\n  home: {home}\n  logging:\n    level: INFO\n")
     monkeypatch.delenv("DATUS_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("DATUS_API_TOKEN", "test-token")
     # Keep the real path-manager and logging setup while avoiding an HTTP server.
     token = path_manager.set_current_path_manager(str(tmp_path / "old-home"))
     monkeypatch.setattr("datus.cli.web.chatbot.create_web_app", lambda args: object())
@@ -305,7 +306,7 @@ def test_managed_plugin_logging_never_loads_local_configuration(monkeypatch, run
         """Reject any attempt to resolve a local agent configuration."""
         pytest.fail("managed plugin logging must not inspect local configuration")
 
-    monkeypatch.setattr("datus.configuration.agent_config_loader.parse_config_path", forbidden_config_lookup)
+    monkeypatch.setattr("datus.configuration.config_path.parse_config_path", forbidden_config_lookup)
     args = argparse.Namespace()
     result = resolve_logging_arguments(args)
 
@@ -351,7 +352,7 @@ def test_managed_child_inherits_authoritative_redaction(tmp_path, monkeypatch, e
         """Reject a cross-tenant local YAML lookup."""
         pytest.fail("managed logging must use its transported settings")
 
-    monkeypatch.setattr("datus.configuration.agent_config_loader.parse_config_path", forbidden)
+    monkeypatch.setattr("datus.configuration.config_path.parse_config_path", forbidden)
     args = argparse.Namespace()
     config = resolve_logging_arguments(args)
     assert config.redact == redact

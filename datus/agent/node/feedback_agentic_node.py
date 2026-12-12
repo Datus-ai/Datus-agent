@@ -11,7 +11,7 @@ and archive reusable knowledge, SQL patterns, metrics, and skills
 via existing sub-agents.
 """
 
-from typing import Literal, Optional
+from typing import ClassVar, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -33,6 +33,12 @@ class FeedbackAgenticNode(AgenticNode):
     conversation history. It delegates archival to gen_* sub-agents via
     the task() tool and updates MEMORY.md via filesystem tools.
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     # Default subagents feedback delegates archival to. Users can override via
     # agent.yml (agentic_nodes.feedback.subagents = "...") — the base-class
@@ -168,6 +174,7 @@ class FeedbackAgenticNode(AgenticNode):
     ) -> str:
         """Get the feedback system prompt."""
         template_name = f"{self.configured_node_name}_system"
+        version = self._resolve_system_prompt_version(prompt_version)
 
         try:
             template_vars = {
@@ -186,7 +193,7 @@ class FeedbackAgenticNode(AgenticNode):
             from datus.prompts.prompt_manager import get_prompt_manager
 
             base_prompt = get_prompt_manager(agent_config=self.agent_config).render_template(
-                template_name=template_name, **template_vars
+                template_name=template_name, version=version, **template_vars
             )
             # Feedback has no memory of its own — inject the caller's memory via the
             # standard memory_context template by overriding the node name.
@@ -200,7 +207,7 @@ class FeedbackAgenticNode(AgenticNode):
 
             raise DatusException(
                 code=ErrorCode.COMMON_TEMPLATE_NOT_FOUND,
-                message_args={"template_name": template_name, "version": prompt_version},
+                message_args={"template_name": template_name, "version": version},
             ) from e
         except Exception as e:
             logger.error(f"Template loading error for '{template_name}': {e}")

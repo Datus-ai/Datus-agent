@@ -45,6 +45,7 @@ from datus.tools.func_tool.dashboard_artifact_tools import (
 )
 from datus.utils.artifact_output import artifact_output_root
 from datus.utils.loggings import get_logger
+from datus.utils.web_urls import local_web_url
 
 logger = get_logger(__name__)
 
@@ -224,7 +225,7 @@ class GenVisualDashboardAgenticNode(
             f"Live queries will be served from {query_endpoint}.\n"
             f"Start the query backend with:\n"
             f"  {web_command}\n"
-            "Then open the HTML file in a browser (the CLI auto-opens it unless you passed --no-open-report)."
+            "Open the exported HTML. For standalone queries, select Open live dashboard and sign in with DATUS_API_TOKEN."
         )
         return ActionHistory.create_action(
             role=ActionRole.WORKFLOW,
@@ -338,7 +339,7 @@ class GenVisualDashboardAgenticNode(
         explicit = self.node_config.get("query_endpoint")
         if explicit:
             return str(explicit)
-        return f"http://{host}:{port}/api/v1/dashboard/query"
+        return f"{local_web_url(host, port)}/api/v1/dashboard/query"
 
     def _configured_datasource(self) -> Optional[str]:
         """Active datasource the user should pass to ``datus --web``.

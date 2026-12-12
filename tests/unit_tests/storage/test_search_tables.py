@@ -4,11 +4,12 @@
 
 """Tests for SchemaWithValueRAG.search_tables table-name parsing logic."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
 
+from datus.storage.schema_metadata.store import SchemaWithValueRAG, _build_where_clause
 from datus.tools.db_tools import connector_registry
 
 
@@ -27,97 +28,36 @@ def _register_test_capabilities():
         setattr(ConnectorRegistry, a, snap)
 
 
-def _make_mock_rag():
-    """Create a mock SchemaWithValueRAG with mocked internal stores."""
-    rag = MagicMock()
-    rag.schema_store = MagicMock()
-    rag.value_store = MagicMock()
-    rag._add_ds_filter = lambda x: x
+@pytest.mark.parametrize(
+    "dialect, name, catalog, database, schema",
+    [
+        ("sqlite", "tbl", "default_cat", "default_db", "default_schema"),
+        ("sqlite", "db.tbl", "default_cat", "db", "default_schema"),
+        ("mysql", "db.tbl", "default_cat", "db", "default_schema"),
+        ("starrocks", "db.tbl", "default_cat", "db", "default_schema"),
+        ("postgresql", "sch.tbl", "default_cat", "default_db", "sch"),
+        ("postgresql", "db.sch.tbl", "default_cat", "db", "sch"),
+        ("starrocks", "cat.db.tbl", "cat", "db", "default_schema"),
+        ("four_part_test", "cat.db.sch.tbl", "cat", "db", "sch"),
+    ],
+)
+def test_search_tables_applies_qualified_name_to_both_stores(
+    real_agent_config, dialect, name, catalog, database, schema
+):
+    schema_store, value_store = MagicMock(), MagicMock()
+    for store in (schema_store, value_store):
+        store.query_with_filter.return_value = pa.table({})
+    with patch("datus.storage.registry.get_storage", side_effect=[schema_store, value_store]):
+        rag = SchemaWithValueRAG(real_agent_config)
 
-    # Mock the search chain to return empty arrow tables
-    empty_schema = pa.table(
-        {
-            "identifier": pa.array([], type=pa.string()),
-            "catalog_name": pa.array([], type=pa.string()),
-            "database_name": pa.array([], type=pa.string()),
-            "schema_name": pa.array([], type=pa.string()),
-            "table_name": pa.array([], type=pa.string()),
-            "table_type": pa.array([], type=pa.string()),
-            "definition": pa.array([], type=pa.string()),
-        }
-    )
-    empty_value = pa.table(
-        {
-            "identifier": pa.array([], type=pa.string()),
-            "catalog_name": pa.array([], type=pa.string()),
-            "database_name": pa.array([], type=pa.string()),
-            "schema_name": pa.array([], type=pa.string()),
-            "table_name": pa.array([], type=pa.string()),
-            "table_type": pa.array([], type=pa.string()),
-            "sample_rows": pa.array([], type=pa.string()),
-        }
+    rag.search_tables(
+        [name], catalog_name="default_cat", database_name="default_db", schema_name="default_schema", dialect=dialect
     )
 
-    # Mock query_with_filter to return proper arrow tables (used by search_tables)
-    rag.schema_store.query_with_filter.return_value = empty_schema
-    rag.value_store.query_with_filter.return_value = empty_value
-
-    mock_search = MagicMock()
-    mock_search.where.return_value = mock_search
-    mock_search.select.return_value = mock_search
-    mock_search.limit.return_value = mock_search
-    mock_search.to_arrow.side_effect = [empty_schema, empty_value]
-
-    rag.schema_store.table.search.return_value = mock_search
-    rag.value_store.table.search.return_value = mock_search
-    return rag
-
-
-def test_search_tables_3part_catalog_no_schema():
-    """Cover line 393: 3-part name with catalog+database dialect (e.g., StarRocks)."""
-    from datus.storage.schema_metadata.store import SchemaWithValueRAG
-
-    rag = _make_mock_rag()
-    # Call the real method on the mock object
-    SchemaWithValueRAG.search_tables(rag, tables=["cat.db.tbl"], dialect="starrocks")
-    # The key is that line 393 was executed (catalog supported, schema not)
-    # Verify it ran without error
-    rag.schema_store._ensure_table_ready.assert_called_once()
-
-
-def test_search_tables_3part_with_schema():
-    """Cover line 393 else branch: 3-part name with schema dialect (e.g., PostgreSQL)."""
-    rag = _make_mock_rag()
-    from datus.storage.schema_metadata.store import SchemaWithValueRAG
-
-    SchemaWithValueRAG.search_tables(
-        rag, tables=["db.schema.tbl"], catalog_name="", database_name="", schema_name="", dialect="postgresql"
+    expected = _build_where_clause(
+        catalog_name=catalog, database_name=database, schema_name=schema, table_name="tbl", table_type="full"
     )
-    rag.schema_store._ensure_table_ready.assert_called_once()
-
-
-def test_search_tables_2part_no_schema():
-    """Cover line 410: 2-part name with no-schema dialect (e.g., MySQL)."""
-    rag = _make_mock_rag()
-    from datus.storage.schema_metadata.store import SchemaWithValueRAG
-
-    SchemaWithValueRAG.search_tables(
-        rag, tables=["db.tbl"], catalog_name="cat", database_name="", schema_name="", dialect="mysql"
-    )
-    rag.schema_store._ensure_table_ready.assert_called_once()
-
-
-def test_search_tables_2part_with_schema():
-    """Cover line 410 else branch: 2-part name with schema dialect (e.g., PostgreSQL)."""
-    rag = _make_mock_rag()
-    from datus.storage.schema_metadata.store import SchemaWithValueRAG
-
-    SchemaWithValueRAG.search_tables(
-        rag,
-        tables=["schema.tbl"],
-        catalog_name="",
-        database_name="mydb",
-        schema_name="",
-        dialect="postgresql",
-    )
-    rag.schema_store._ensure_table_ready.assert_called_once()
+    expected = rag._add_sub_agent_filter(expected)
+    for store in (schema_store, value_store):
+        store._ensure_table_ready.assert_called_once()
+        assert store.query_with_filter.call_args.kwargs["where"] == expected

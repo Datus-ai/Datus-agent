@@ -1,16 +1,22 @@
-{#- Map a Datus datasource type to a dialect the Dosi engine accepts.
-    The OSI Dialect enum admits one variant per warehouse the engine can
-    render (dosi-model spec.rs is the source of truth for this list); any
-    other type — sqlite, hive, spark, unknown — must be authored as ANSI_SQL
-    or the engine rejects the document with `unknown variant` at upsert time.
-    An enum addition missing here fails soft: ANSI_SQL always parses. -#}
+{#- Map a Datus datasource type to the dialect tag of a nonportable_dialects
+    entry Dosi reads for that warehouse. The tags are the warehouse variants
+    of the model's Dialect enum (dosi-model spec.rs) that have a grammar of
+    their own; Datus types that spell a warehouse differently are aliased.
+    Greenplum runs as postgres, and Dosi reads no GREENPLUM entry for it.
+    A type with no tag of its own (sqlite, athena, ...) returns ANSI_SQL,
+    which the prompt reads as "write expression.sql only": Dosi sends an
+    ANSI_SQL entry to any warehouse as written, so it adds nothing. A tag
+    missing here fails soft the same way. Hive's Inceptor server shares the
+    `hive` type and gets HIVE; its own INCEPTOR tag needs the server_type. -#}
 {% macro expression_dialect(datasource_type) -%}
 {%- set engine_dialects = [
-  'ANSI_SQL', 'SNOWFLAKE', 'DATABRICKS',
-  'POSTGRESQL', 'GREENPLUM', 'HOLOGRES', 'GAUSSDB', 'ORACLE', 'MYSQL',
+  'SNOWFLAKE', 'DATABRICKS',
+  'POSTGRESQL', 'HOLOGRES', 'GAUSSDB', 'DWS', 'ORACLE', 'HANA', 'MSSQL', 'MYSQL',
   'DUCKDB', 'STARROCKS', 'DORIS', 'TIDB', 'TRINO', 'CLICKHOUSE',
-  'BIGQUERY', 'REDSHIFT',
+  'BIGQUERY', 'REDSHIFT', 'HIVE', 'INCEPTOR',
 ] -%}
+{%- set aliases = {'POSTGRES': 'POSTGRESQL', 'GREENPLUM': 'POSTGRESQL', 'SQLSERVER': 'MSSQL', 'SPARK': 'HIVE'} -%}
 {%- set candidate = (datasource_type | default('', true) | trim | upper) -%}
+{%- set candidate = aliases.get(candidate, candidate) -%}
 {{- candidate if candidate in engine_dialects else 'ANSI_SQL' -}}
 {%- endmacro %}

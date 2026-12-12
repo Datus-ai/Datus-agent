@@ -66,6 +66,7 @@ def bound_data_tool_result(result):
             "diagnostic_ref",
             "diagnostic_encoding",
             "error_code",
+            "stage",
             "rows_written",
             "partial_write",
             "write_outcome",

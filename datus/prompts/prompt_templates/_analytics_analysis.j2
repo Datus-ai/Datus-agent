@@ -55,8 +55,11 @@ and business meaning. Missing metric definitions do not require creating one.
 {% if "search_table" in tools %}
 Use `search_table` for relevant tables when indexed search is available.
 {% endif %}
-{% if "list_tables" in tools and "describe_table" in tools %}
-If indexed table search is unavailable, use `list_tables` and `describe_table`.
+{% if "list_tables" in tools %}
+Use `list_tables` to discover tables in scope.
+{% endif %}
+{% if "describe_table" in tools %}
+Use `describe_table` to verify the schema of known tables.
 {% endif %}
 Preserve filters, units, time boundaries and join grain. Validate SQL through
 `execute_sql` before presenting its output as a measured result.

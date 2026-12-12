@@ -11,15 +11,18 @@ import re
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from functools import partial
-from typing import Any, Final, Iterable, List, Literal, Optional
+from typing import Any, Callable, Final, List, Literal, Optional, get_args
 
 from datus.agent.node.agentic_node import AgenticNode
+from datus.agent.node.retry_policy import NoRetryPolicy
 from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
+from datus.agent.semantic_authoring_session import SEMANTIC_DELIVERY_TOOL, SemanticBlockerCode
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.registry.contracts import tool_contract, tool_definition
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -27,12 +30,7 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 _SUPPORTED_SEMANTIC_MODELING_STATUSES: Final[frozenset[str]] = frozenset({"generated", "skipped", "blocked"})
-_SUPPORTED_SEMANTIC_MODELING_BLOCKERS: Final = (
-    "semantic_model_required",
-    "semantic_model_selection_required",
-    "semantic_model_target_invalid",
-    "semantic_model_inline_in_mapping",
-)
+_SUPPORTED_SEMANTIC_MODELING_BLOCKERS: Final = get_args(SemanticBlockerCode)
 _BLOCKER_DIAGNOSTIC_KEY: Final = "semantic_modeling_blocker_diagnostic"
 _SEMANTIC_MODELING_RESULT_RETRY_PROMPT: Final[str] = (
     "Review the current turn and its tool results. Return one JSON object with status, blocker_code, "
@@ -93,8 +91,34 @@ def is_generated_modeling_response(content: str, execution_mode: str) -> bool:
     return payload.get("status") == "generated" and _outcome_validation_error(payload) is None
 
 
-class SemanticModelingResultRetryPolicy:
-    """Retry once when the semantic-modeling outcome is invalid."""
+class SemanticModelingResultRetryPolicy(NoRetryPolicy):
+    """Ask once in the current session for the model's delivery decision."""
+
+    max_attempts: int = 2
+
+    def __init__(self, needs_confirmation: Callable[[StreamRunContext], bool], *, delivery_available: bool = True):
+        self.needs_confirmation = needs_confirmation
+        self.delivery_available = delivery_available
+
+    def reset(self, ctx: StreamRunContext) -> None:
+        ctx.response_content = ""
+        ctx.last_successful_output = None
+
+    def should_retry(self, ctx: StreamRunContext) -> bool:
+        return ctx.attempt < self.max_attempts and self.needs_confirmation(ctx)
+
+    def next_prompt(self, ctx: StreamRunContext) -> str:
+        if not self.delivery_available:
+            return "Reply to the user in natural Markdown only."
+        return (
+            "Confirm the outcome of this turn. If the outcome is ready for formal delivery, call "
+            "submit_semantic_delivery for the current draft. If you are intentionally deferring publication "
+            "or need clarification, reply in natural Markdown with the reason or question."
+        )
+
+
+class _LegacySemanticModelingRetryPolicy(NoRetryPolicy):
+    """Keep the text outcome contract for callers without the delivery tool."""
 
     max_attempts: int = 2
 
@@ -127,12 +151,6 @@ class SemanticModelingResultRetryPolicy:
         if diagnostic := ctx.extras.get(_BLOCKER_DIAGNOSTIC_KEY):
             return f"{_SEMANTIC_MODELING_RESULT_RETRY_PROMPT}\n\nPrevious outcome diagnostic:\n{diagnostic}"
         return _SEMANTIC_MODELING_RESULT_RETRY_PROMPT
-
-    def on_retry_actions(self, ctx: StreamRunContext) -> Iterable[ActionHistory]:
-        return ()
-
-    def finalise(self, ctx: StreamRunContext) -> None:
-        return None
 
 
 class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
@@ -320,14 +338,50 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             parts.append("\n".join(hints))
         return AgenticNode._build_enhanced_message(self, user_input, parts)
 
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        meta["authoring_scope"] = self.authoring_scope
+        return meta
+
     def _prepare_template_context(self, user_input: SemanticNodeInput) -> dict:
         context = super()._prepare_template_context(user_input)
         context["allow_conversational_response"] = self.execution_mode != "workflow"
         context["authoring_scope"] = self.authoring_scope
+        delivery_denied = self._delivery_denied()
+        context["has_semantic_delivery_tool"] = (
+            SEMANTIC_DELIVERY_TOOL in self._visible_tool_names() and not delivery_denied
+        )
+        context["semantic_delivery_required"] = delivery_denied
         return context
 
-    def _get_retry_policy(self) -> SemanticModelingResultRetryPolicy:
-        return SemanticModelingResultRetryPolicy(self)
+    def _get_retry_policy(self) -> NoRetryPolicy:
+        if self._delivery_denied():
+            if self.execution_mode == "workflow":
+                return NoRetryPolicy()
+            return SemanticModelingResultRetryPolicy(
+                lambda ctx: isinstance(ctx.response_content, str) and not ctx.response_content.strip(),
+                delivery_available=False,
+            )
+        if SEMANTIC_DELIVERY_TOOL not in self._visible_tool_names():
+            return _LegacySemanticModelingRetryPolicy(self)
+        return SemanticModelingResultRetryPolicy(self._needs_delivery_confirmation)
+
+    def _delivery_denied(self) -> bool:
+        manager = self.permission_manager
+        return (
+            manager is not None
+            and manager.check_permission("semantic_tools", SEMANTIC_DELIVERY_TOOL, node_name=self.get_node_name())
+            == PermissionLevel.DENY
+        )
+
+    def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
+        session = self.authoring_session
+        return session.delivery_submission is None and (
+            self.execution_mode == "workflow"
+            or session.has_net_changes()
+            or session.has_pending_kb_reconcile()
+            or (isinstance(ctx.response_content, str) and not ctx.response_content.strip())
+        )
 
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
@@ -335,17 +389,27 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         if isinstance(response_content, str) and not response_content.strip():
             response_content = ""
 
-        payload = _parse_semantic_modeling_response(response_content, self.execution_mode)
+        delivery_denied = self._delivery_denied()
+        delivery_contract = delivery_denied or SEMANTIC_DELIVERY_TOOL in self._visible_tool_names()
+        submission = None if delivery_denied else self.authoring_session.delivery_submission
+        if submission is not None:
+            payload = submission
+        elif delivery_contract:
+            payload = {}
+        else:
+            payload = _parse_semantic_modeling_response(response_content, self.execution_mode)
         status = payload.get("status")
         interactive = self.execution_mode != "workflow"
-        invalid = _outcome_validation_error(payload)
+        invalid = None if submission is not None else _outcome_validation_error(payload)
         tokens_used = self._extract_total_tokens(ctx.get_run_actions()) if interactive else 0
-        changed = self.authoring_session.has_net_changes() if interactive else self._target_was_mutated()
+        net_changes = self.authoring_session.has_net_changes()
+        changed = net_changes if interactive else self.authoring_session.has_delivery_work()
         delivery_target = self.osi_target_state.selected is not None and (
-            changed or self.authoring_session.has_pending_kb_reconcile()
+            net_changes or self.authoring_session.has_pending_kb_reconcile()
         )
         if (
-            interactive
+            submission is None
+            and interactive
             and response_content
             and ((not changed and invalid) or (status == "generated" and not delivery_target))
         ):
@@ -359,6 +423,14 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             progress = payload.get("output") or response_content or "No final response was received."
             error = f"Semantic model changes were not published. {progress}"
             return SemanticModelingNodeResult(success=False, response=error, error=error, tokens_used=tokens_used)
+        if invalid and delivery_contract:
+            error = "No valid semantic delivery was submitted for this turn."
+            return SemanticModelingNodeResult(
+                success=False,
+                response=response_content if isinstance(response_content, str) and response_content else error,
+                error=error,
+                tokens_used=tokens_used,
+            )
         if invalid:
             if diagnostic := ctx.extras.get(_BLOCKER_DIAGNOSTIC_KEY):
                 raise DatusException(ErrorCode.COMMON_VALIDATION_FAILED, message=diagnostic)
@@ -375,6 +447,10 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             if changed:
                 raise RuntimeError("semantic_modeling cannot return status='skipped' after changing the target.")
         else:
+            if not delivery_target:
+                raise RuntimeError(
+                    "status='generated' requires a changed semantic target or pending KB reconciliation."
+                )
             semantic_model_files = [self._finalize_selected_osi_artifact()]
             if plan_error := self._record_plan_outcome(completed=True):
                 response_content += (

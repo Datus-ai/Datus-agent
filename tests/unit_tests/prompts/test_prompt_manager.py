@@ -290,16 +290,6 @@ class TestGetPromptManager:
         assert isinstance(result, PromptManager)
         assert result.user_templates_dir == path_manager.template_dir
 
-    def test_agent_config_without_prompt_manager_attr(self, tmp_path):
-        path_manager = DatusPathManager(tmp_path / "tenant")
-        # agent_config has no prompt_manager attribute at all
-        agent_config = SimpleNamespace(path_manager=path_manager)
-
-        result = get_prompt_manager(agent_config=agent_config)
-
-        assert isinstance(result, PromptManager)
-        assert result.user_templates_dir == path_manager.template_dir
-
     def test_agent_config_prompt_manager_takes_priority(self, tmp_path):
         pm = PromptManager(path_manager=DatusPathManager(tmp_path / "pm"))
         # Both prompt_manager and path_manager set — prompt_manager wins

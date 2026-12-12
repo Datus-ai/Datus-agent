@@ -40,9 +40,11 @@ this module only owns the dashboard-kind config + the public entrypoint.
 
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 from datus.agent.node.visual_artifact._artifact_html_renderer import (
     ArtifactHtmlSpec,
@@ -140,6 +142,15 @@ def render_dashboard_html(
         FileNotFoundError: if ``render/app.jsx`` is missing.
         OSError: on read/write failures.
     """
+    endpoint = query_endpoint or DEFAULT_QUERY_ENDPOINT
+    # A static export can navigate to the standalone server without granting
+    # its file origin access to the API or putting credentials in the export.
+    viewer_link = ""
+    query_path = "/api/v1/dashboard/query"
+    if endpoint.endswith(query_path) and urlsplit(endpoint).scheme in {"http", "https"}:
+        url = f"{endpoint.removesuffix(query_path)}/?dashboard={dashboard_slug}"
+        viewer_link = f'<p><a href="{html.escape(url, quote=True)}" rel="noreferrer">Open live dashboard</a></p>'
+
     spec = ArtifactHtmlSpec(
         kind=_DASHBOARD_SPEC.kind,
         root_dir_name=_DASHBOARD_SPEC.root_dir_name,
@@ -151,7 +162,9 @@ def render_dashboard_html(
         css_url_placeholder=_DASHBOARD_SPEC.css_url_placeholder,
         js_url_placeholder=_DASHBOARD_SPEC.js_url_placeholder,
         extra_placeholders={
-            "__DATUS_QUERY_ENDPOINT__": _escape_js_single_quoted(query_endpoint or DEFAULT_QUERY_ENDPOINT),
+            "__DATUS_QUERY_ENDPOINT__": _escape_js_single_quoted(endpoint),
+            "__DATUS_QUERY_ENDPOINT_TEXT__": html.escape(endpoint),
+            "__DATUS_VIEWER_LINK__": viewer_link,
         },
     )
     return render_artifact_html(

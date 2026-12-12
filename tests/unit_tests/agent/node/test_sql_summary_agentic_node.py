@@ -118,7 +118,7 @@ YAML_WITHOUT_SQL = 'name: "no_sql"\nsummary: >\n  Missing sql field\n'
 
 FINAL_RESPONSE = json.dumps({"sql_summary_file": SUMMARY_REL_PATH, "output": "Summary generated"})
 
-SYNC_OK = {"success": True, "message": "Synced reference SQL: avg_scores"}
+SYNC_OK = {"success": True, "message": "Synced reference SQL: avg_scores", "scope_reference": "@Sql Schools.avg_scores"}
 
 
 def _write_file_call(path: str = SUMMARY_REL_PATH, content: str = VALID_SUMMARY_YAML) -> MockToolCall:
@@ -181,6 +181,7 @@ class TestSqlSummaryAgenticNodeExecution:
 
         last_output = actions[-1].output
         assert isinstance(last_output, dict)
+        assert last_output["scope_reference"] == "@Sql Schools.avg_scores"
         # Only interactive mode extracts token usage from the action history.
         assert (last_output["tokens_used"] > 0) == (execution_mode == "interactive")
 
@@ -699,6 +700,7 @@ class TestSqlSummaryNonInteractiveBridge:
         # for all execution_mode values), so _compose_hooks may return a
         # CompositeHooks bundle. Validate the permission gate directly on the
         # node — that's what keeps /bootstrap parallel pools from deadlocking.
+        node._prepare_turn_tools()
         hooks = node._compose_hooks()
         assert isinstance(hooks, AgentHooksBase)
         assert isinstance(node.permission_hooks, PermissionHooks)

@@ -12,19 +12,23 @@ Prerequisites:
     playwright install chromium
     Set DATUS_TEST_CHATBOT_DIST to the published @datus/web-chatbot dist directory
     with react.production.min.js from react@18.3.1 added alongside the bundle.
+    Set DATUS_TEST_ARTIFACT_DIST to the published @datus/web-artifact-render dist directory.
 """
 
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.integration.api.test_api_chat import parse_sse_body
 from tests.nightly_requirements import import_required
@@ -82,8 +86,19 @@ def web_artifacts(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def web_server(web_artifacts):
-    """Start the FastAPI web chatbot server, wait for ready, yield URL, then terminate."""
+def web_token():
+    return secrets.token_urlsafe(32)
+
+
+@pytest.fixture(scope="module")
+def web_server(web_artifacts, web_token):
+    with _web_server(web_artifacts, web_token, PROJECT_ROOT / "tests/conf/agent.yml", "ssb_sqlite") as url:
+        yield url
+
+
+@contextmanager
+def _web_server(web_artifacts, web_token, config, datasource, extra_args=()):
+    """Start the FastAPI web server with the project's own config and datasource."""
     chatbot_dist = local_chatbot_dist()
     log_path = web_artifacts / "server.log"
     log_file = log_path.open("w", encoding="utf-8")
@@ -107,10 +122,12 @@ def web_server(web_artifacts):
                     "--host",
                     "127.0.0.1",
                     "--config",
-                    str(PROJECT_ROOT / "tests" / "conf" / "agent.yml"),
+                    str(config),
                     "--datasource",
-                    "ssb_sqlite",
+                    datasource,
+                    *extra_args,
                 ],
+                env={**os.environ, "DATUS_API_TOKEN": web_token},
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )
@@ -123,8 +140,8 @@ def web_server(web_artifacts):
                     )
                     break
                 try:
-                    resp = requests.get(f"{web_url}/health", timeout=2)
-                    if resp.status_code == 200:
+                    resp = requests.head(f"{web_url}/api/v1/auth", headers={"X-Datus-API-Token": web_token}, timeout=2)
+                    if resp.status_code == 204:
                         yield web_url
                         return
                 except (requests.ConnectionError, requests.Timeout):
@@ -144,7 +161,7 @@ def web_server(web_artifacts):
 
 
 @pytest.fixture
-def web_page(page, web_server, web_artifacts, request):
+def web_page(page, web_server, web_token, web_artifacts, request):
     """Persist network, console, screenshot and trace evidence, including on reruns."""
     events = []
     # Browser smoke tests must render using local assets, without external services.
@@ -161,6 +178,11 @@ def web_page(page, web_server, web_artifacts, request):
     stem = request.node.name
     page.context.tracing.start(screenshots=True, snapshots=True, sources=True)
     try:
+        page.goto(web_server, wait_until="domcontentloaded")
+        page.get_by_label("Datus API token").fill(web_token)
+        with page.expect_response(lambda response: response.url == f"{web_server}/api/v1/config/datasources") as roster:
+            page.get_by_role("button", name="Open chatbot").click()
+        assert roster.value.status == 200
         yield page
     finally:
         try:
@@ -175,17 +197,15 @@ def web_page(page, web_server, web_artifacts, request):
 class TestWebE2E:
     """Playwright end-to-end tests for the web chatbot UI."""
 
-    def test_page_loads(self, web_page, web_server):
+    def test_page_loads(self, web_page):
         """R13-E01: Page loads successfully with chatbot root."""
         page = web_page
-        page.goto(web_server, wait_until="domcontentloaded")
         expect(page.locator("#chatbot-root")).to_be_visible()
         expect(page.locator("#chatbot-root > *").first).to_be_visible(timeout=10_000)
 
-    def test_chat_input_exists(self, web_page, web_server):
+    def test_chat_input_exists(self, web_page):
         """R13-E03: Chat input is visible and interactable."""
         page = web_page
-        page.goto(web_server, wait_until="domcontentloaded")
         # The chatbot component should render an input area
         chat_input = page.locator("#chatbot-root textarea, #chatbot-root input[type='text']")
         expect(chat_input.first).to_be_visible(timeout=10_000)
@@ -202,7 +222,6 @@ class TestWebE2E:
         assert count > 0
 
         page = web_page
-        page.goto(web_server, wait_until="domcontentloaded")
         root = page.locator("#chatbot-root")
         prompt = root.locator("textarea, input[type='text']").first
         prompt.fill(
@@ -232,3 +251,76 @@ class TestWebE2E:
         ]
         assert any(re.search(rf"\b{count}\b", json.dumps(result)) for result in sql_results), sql_results
         expect(root).to_contain_text(re.compile(rf"Europe has\s+{count}\s+customers", re.I), timeout=15_000)
+
+
+def test_exported_dashboard_live_query(page, tmp_path, web_token):
+    from datus.agent.node.visual_artifact.dashboard_html_renderer import render_dashboard_html
+
+    renderer_dist = Path(os.environ["DATUS_TEST_ARTIFACT_DIST"])
+    database = tmp_path / "sales.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE orders (amount INTEGER)")
+        db.executemany("INSERT INTO orders VALUES (?)", [(19,), (24,)])
+    config = tmp_path / "agent.yml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "home": str(tmp_path / ".datus"),
+                    "project_root": str(tmp_path),
+                    "services": {"datasources": {"sales": {"type": "sqlite", "uri": str(database)}}},
+                }
+            }
+        )
+    )
+    board = tmp_path / "dashboards" / "orders"
+    (board / "render").mkdir(parents=True)
+    (board / "queries").mkdir()
+    (board / "manifest.json").write_text(
+        json.dumps(
+            {
+                "slug": "orders",
+                "name": "Orders",
+                "description": "Order totals",
+                "kind": "dashboard",
+                "created_at": "2026-01-01T00:00:00Z",
+            }
+        )
+    )
+    (board / "render/app.jsx").write_text("""
+import React from 'react';
+import { useDatusArtifact } from '@datus/web-artifact';
+export default function App() {
+  const { useQuerySql } = useDatusArtifact();
+  const { data } = useQuerySql('queries/order_total');
+  return <p>Order total {data?.rows?.[0]?.total}</p>;
+}
+""")
+    (board / "queries/order_total.sql.j2").write_text("SELECT SUM(amount) AS total FROM orders")
+    (board / "queries/order_total.params.json").write_text(
+        json.dumps(
+            {
+                "slug": "order_total",
+                "datasource": "sales",
+                "params": [],
+                "columns": [{"name": "total", "type": "integer"}],
+                "saved_at": "2026-01-01T00:00:00Z",
+                "sample_row_count": 1,
+            }
+        )
+    )
+    with _web_server(tmp_path, web_token, config, "sales", ("--report-dist", str(renderer_dist))) as web_url:
+        endpoint = f"{web_url}/api/v1/dashboard/query"
+        export = render_dashboard_html(project_root=tmp_path, dashboard_slug="orders", query_endpoint=endpoint)
+        assert web_token not in export.read_text()
+        page.route("https://**/*", lambda route: route.abort())
+        page.goto(export.as_uri())
+        page.get_by_role("link", name="Open live dashboard").click()
+        page.get_by_label("Datus API token").fill(web_token)
+        with page.expect_response(lambda res: res.url == endpoint and res.request.method == "POST") as query:
+            page.get_by_role("button", name="Open dashboard").click()
+        assert query.value.request.frame == page.main_frame
+        assert query.value.request.headers["x-datus-api-token"] == web_token
+        assert query.value.status == 200
+        assert query.value.json()["data"]["rows"] == [{"total": 43}]
+        expect(page.frame_locator("iframe").get_by_text("Order total 43")).to_be_visible()

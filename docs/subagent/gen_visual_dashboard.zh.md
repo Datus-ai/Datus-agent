@@ -12,7 +12,7 @@ HTML 仪表盘是一个**活的数据视图**——每次切换日期、地区�
 
 ## 快速开始
 
-先确认本地已经通过 `--web` 启动了 datus（HTML 仪表盘的筛选器需要这个后端处理查询）：
+先设置 `DATUS_API_TOKEN`，在仪表盘所在的项目中启动 `datus --web`。令牌设置见 [API 部署指南](../API/deployment.zh.md)。
 
 ```bash
 uv run datus --datasource <你的数据源> --web
@@ -44,7 +44,7 @@ uv run datus --datasource <你的数据源> --web
 修改「门店销售总览」,把按月聚合改成按周
 ```
 
-仪表盘生成完成后,聊天面板会输出 HTML 文件的绝对路径,以及供他人启动后端时使用的 `datus --web --datasource <ds>` 命令——浏览器里把 HTML 打开就能用,关掉再开也不用重新生成。
+打开导出的 HTML，点击 **Open live dashboard**，在 Datus Web 页面输入 API 令牌。页面会读取当前项目的仪表盘，并在切换筛选器时查询对应的数据源。
 
 ## 用 metric 或你自己的 SQL 生成仪表盘
 
@@ -127,7 +127,7 @@ agent:
 | `web_port` | 否 | 编译进 HTML 的查询后端 port | `8501` |
 | `query_endpoint` | 否 | 直接指定完整 URL,覆盖 `web_host` / `web_port` 的组装结果 | 由 `web_host` + `web_port` 组装 |
 
-> 把 HTML 发给别人时,接收方需要在本地用相同的 `datus --web --datasource <ds>` 启动后端;如果换了 host / port,记得在 `agent.yml` 里同步改 `web_host` / `web_port`,或直接配 `query_endpoint`,这样 HTML 烘焙进去的查询地址才能对上。
+> 把 HTML 发给别人时,接收方需要对应的项目仪表盘文件、数据源和已授权的 `datus --web` 会话;如果换了 host / port,记得在 `agent.yml` 里同步改 `web_host` / `web_port`,或直接配 `query_endpoint`,这样 HTML 烘焙进去的查询地址才能对上。
 
 ## 怎么让 prompt 更有效
 

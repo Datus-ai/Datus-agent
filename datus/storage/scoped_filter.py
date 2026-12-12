@@ -11,15 +11,80 @@ apply a scope filter at query time against the shared global storage.
 
 from __future__ import annotations
 
+import re
+from glob import escape
 from typing import Callable, List, Optional
 
 from datus_storage_base.conditions import Node, and_, eq, like, or_
 
 from datus.utils.loggings import get_logger
-from datus.utils.reference_paths import split_reference_path
+from datus.utils.reference_paths import EXACT_SCOPE_PREFIX, split_reference_path, split_scope_reference
 from datus.utils.sql_utils import parse_table_name_parts
 
 logger = get_logger(__name__)
+
+
+def legacy_subject_allows_hint(
+    patterns: str,
+    *,
+    field: str,
+    subject_path: List[str],
+    name: str,
+    match: Callable[[List[str], bool], Optional[List[int]]],
+) -> bool:
+    """Check a reference's address without loading its metric or SQL definition."""
+    path = [*subject_path, name]
+    for token in _split_csv(patterns):
+        if token.startswith(tuple(EXACT_SCOPE_PREFIX.values())):
+            if split_scope_reference(token, field=field) == path:
+                return True
+            continue
+        parts = split_reference_path(token.replace("/", "."))
+        if not parts or not subject_path:
+            continue
+        allowed_ids = match(parts, True)
+        if allowed_ids is None:
+            continue
+        if not allowed_ids and len(parts) > 1:
+            leaf = re.escape(parts[-1].strip()).replace(r"\*", ".*")
+            if re.fullmatch(leaf, name, flags=re.DOTALL):
+                allowed_ids = match(parts[:-1], False)
+        if allowed_ids and set(allowed_ids).intersection(match([escape(part) for part in subject_path], False) or []):
+            return True
+    return False
+
+
+def build_selected_subject_filter(selections, subject_tree, resolve_exact_sql=None) -> Optional[Node]:
+    """Match literal path components and a typed leaf against one source's tree."""
+    tree = subject_tree.get_tree_structure()
+    conditions = []
+    for selection in selections:
+        parts = selection.path if selection.include_descendants else selection.path[:-1]
+        nodes = tree
+        node = None
+        for part in parts:
+            node = nodes.get(part)
+            if node is None:
+                break
+            nodes = node.get("children", {})
+        if node is None:
+            continue
+
+        if selection.include_descendants:
+            ids = []
+            pending = [node]
+            while pending:
+                child = pending.pop()
+                ids.append(child["node_id"])
+                pending.extend(child.get("children", {}).values())
+            conditions.append(_build_id_condition(ids))
+        else:
+            condition = and_(eq("subject_node_id", node["node_id"]), eq("name", selection.path[-1]))
+            if selection.kind == "reference_sql" and resolve_exact_sql is not None:
+                condition = resolve_exact_sql(condition, ".".join(selection.path))
+            conditions.append(condition)
+
+    return or_(*conditions) if conditions else None
 
 
 class ScopedFilterBuilder:
@@ -54,10 +119,17 @@ class ScopedFilterBuilder:
         return conditions[0] if len(conditions) == 1 else or_(*conditions)
 
     @staticmethod
-    def build_subject_filter(paths_str: str, subject_tree) -> Optional[Node]:
+    def build_subject_filter(
+        paths_str: str,
+        subject_tree,
+        *,
+        field: str = "sqls",
+        resolve_exact_sql: Optional[Callable[[Node, str], Node]] = None,
+    ) -> Optional[Node]:
         """Build a filter for metrics/reference_sql from subject paths.
 
-        Mirrors the two-pass logic in
+        `@Metrics <path>.<name>` and `@Sql <path>.<name>` bind an item to its exact parent.
+        Unprefixed tokens retain the two-pass logic in
         ``BaseSubjectEmbeddingStore.search_with_subject_filter``:
 
         1. Try all parts as a full subject path (``descendant=True``).
@@ -86,6 +158,20 @@ class ScopedFilterBuilder:
         matcher = subject_tree.snapshot_matcher() if callable(snapshot_factory) else None
         token_conditions: List[Node] = []
         for token in tokens:
+            if token.startswith(EXACT_SCOPE_PREFIX[field]):
+                parts = split_scope_reference(token, field=field)
+                if not parts:
+                    raise ValueError(f"Invalid exact scope reference for {field}.")
+                match = matcher or subject_tree.get_matched_children_id
+                parent_ids = match(parts[:-1], False)
+                if parent_ids:
+                    item = and_(_build_id_condition(parent_ids), eq("name", parts[-1]))
+                    if field == "sqls":
+                        if resolve_exact_sql is None:
+                            raise ValueError("Exact SQL scope requires a reference SQL store.")
+                        item = resolve_exact_sql(item, token)
+                    token_conditions.append(item)
+                continue
             # Normalize '/' separators to '.' before parsing so paths like
             # "Finance/Revenue" are handled consistently with "Finance.Revenue".
             normalized_token = token.replace("/", ".")

@@ -170,11 +170,15 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
     ),
     "semantic_modeling": (
         "Create or update Dosi semantic datasets, metrics, or both in one coherent run. "
+        "Delegate one independent semantic model per task call. Preserve the requested dataset and metric scope "
+        "for that model in each call. Pass the exact existing target or a distinct proposed model name for each "
+        "requested independent model, even when multiple models share a domain. "
         "Use for explicitly requested definition changes or an authoring phase authorized by the enclosing workflow; "
         "ordinary data questions do not require creating new definitions. "
         "Prefer this owner when a request may need metric prerequisites or spans both artifact kinds. "
         "It always inspects the active datasource's existing semantic models first, reuses the unique suitable "
-        "target, interprets the supplied SQL and request directly, and validates it before Host reconciliation. "
+        "target unless the request explicitly asks for a separate new model with a proposed name, interprets "
+        "the supplied SQL and request directly, and validates it before Host reconciliation. "
         "Preserve table names, pasted SQL, or an explicitly named workspace SQL file path in the delegated prompt. "
         "Returns JSON with {response, semantic_models, status, tokens_used}."
     ),
@@ -184,7 +188,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "A NEW session prompt MUST contain a complete SQL query, optionally with business context. "
         "For follow-up edits, resume the original session and entry using its prior SQL; "
         "the prompt may contain only the requested change and scope reminders. "
-        "Returns JSON with {response, sql_summary_file, tokens_used}."
+        "Returns JSON with {response, sql_summary_file, scope_reference, tokens_used}."
     ),
     "gen_skill": (
         "Create, edit, optimize, or review Datus skills using shared authoring standards. "
@@ -1016,7 +1020,7 @@ class SubAgentTaskTool:
                     if node.type in NodeType.CONFIGURABLE_TYPES:
                         await node.aclose()
                     elif node._session_manager is not None:
-                        node._session_manager.close_all_sessions()
+                        await node._session_manager.aclose_all_sessions()
                     node._session = None
                 except Exception:
                     logger.debug("Failed to release sub-agent session handle", exc_info=True)
@@ -1498,6 +1502,7 @@ class SubAgentTaskTool:
                 {
                     "response": response,
                     "sql_summary_file": sql_summary_file,
+                    "scope_reference": output.get("scope_reference"),
                     "tokens_used": tokens,
                 }
             )

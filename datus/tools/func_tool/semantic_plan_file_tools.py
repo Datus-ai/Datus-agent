@@ -313,6 +313,7 @@ def _repair_model_inventory(model_text: bytes, model_name: str, model_file: str)
 
     from datus.agent.node.semantic_authoring import _is_query_backed_dataset
     from datus.tools.semantic_tools.dosi.model import datus_payload
+    from datus.utils.ossie_format import extension_entries
     from datus.utils.sql_utils import strip_sql_comments
 
     try:
@@ -353,7 +354,10 @@ def _repair_model_inventory(model_text: bytes, model_name: str, model_file: str)
     for dataset in datasets:
         entry = {"name": dataset["name"], "action": "reuse"}
         source = dataset.get("source")
-        extensions = dataset.get("custom_extensions")
+        try:
+            extensions = extension_entries(dataset)
+        except ValueError:
+            extensions = None
         if (
             "source_sql" in dataset
             or (isinstance(extensions, (list, dict)) and _is_query_backed_dataset(dataset))

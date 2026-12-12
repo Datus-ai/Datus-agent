@@ -485,9 +485,11 @@ Dosi is the built-in semantic engine and needs no engine selection. An old `agen
 scoped_context:
   datasource: finance
   tables: mart.finance_daily, mart.finance_budget
-  metrics: finance.revenue.daily_revenue
-  sqls: finance.revenue.region_rollup
+  metrics: '@Metrics finance.revenue.daily_revenue'
+  sqls: '@Sql finance.revenue.region_rollup'
 ```
+
+For one metric, copy its `scope_reference` from `search_metrics`, including the `@Metrics ` prefix, and quote the YAML value. An unprefixed subject path selects its subtree. Existing unprefixed tokens retain their directory-first lookup and item-name fallback. For one reference SQL query, copy the `@Sql ` scope reference returned by `gen_sql_summary`. If multiple queries in the active datasource share its subject and name, scoped reads report an ambiguity. Rename or move the duplicate query to restore access.
 
 When writing YAML manually, set `datasource` explicitly. The unified agent TUI's Custom-tab wizard fills it from the current database automatically.
 
@@ -514,8 +516,8 @@ agent:
       scoped_context:
         datasource: finance
         tables: mart.finance_daily
-        metrics: finance.revenue.daily_revenue
-        sqls: finance.revenue.region_rollup
+        metrics: '@Metrics finance.revenue.daily_revenue'
+        sqls: '@Sql finance.revenue.region_rollup'
 
     sales_dashboard:
       node_class: gen_dashboard

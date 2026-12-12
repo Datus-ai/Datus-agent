@@ -1466,20 +1466,21 @@ class TestTransferQueryResult:
 
         tool._get_connector = Mock(side_effect=get_connector)
         tool._default_datasource = default_db
+        tool._db_manager = Mock(spec=DBManager)
+        tool._datasources = [default_db, "target_db"]
+        tool._track_connector(source_connector, default_db)
+        tool._track_connector(target_connector, "target_db")
         return tool
 
     def _make_source_connector(self, df):
         """Create a mock source connector that returns a pandas DataFrame."""
 
-        connector = Mock()
-        connector.dialect = "duckdb"
-        connector.get_databases.return_value = []
-
-        exec_result = Mock()
-        exec_result.success = True
-        exec_result.sql_return = df
-        exec_result.row_count = len(df)
-        connector.execute_pandas.return_value = exec_result
+        connector = Mock(
+            spec=["dialect", "execute_query", "execute_pandas", "supports_query_timeout_override"],
+            dialect="duckdb",
+            supports_query_timeout_override=False,
+        )
+        connector.execute_pandas.return_value = SimpleNamespace(success=True, sql_return=df)
         return connector
 
     def _make_target_connector(self):
@@ -1577,17 +1578,12 @@ class TestTransferQueryResult:
 
         df = pd.DataFrame({"id": [1, 2], "is_open": [True, False]})
         source = self._make_source_connector(df)
-        source.execute_query.return_value = Mock(success=True, sql_return=[(2,)])
         target, _ = self._make_target_connector()
         target.execute_ddl.side_effect = [
             Mock(success=False, error="ORA-00942: table or view does not exist"),
             Mock(success=True),
         ]
 
-        source_operations = Mock()
-        source_operations.render_count.return_value = (
-            "SELECT COUNT(*) AS __datus_count FROM (SELECT id, is_open FROM users) __datus_src"
-        )
         target_operations = Mock()
         target_operations.quote_identifier.side_effect = lambda name: f'"{name.upper()}"'
         target_operations.infer_transfer_type.side_effect = lambda _series: "NUMBER"
@@ -1595,7 +1591,7 @@ class TestTransferQueryResult:
 
         def resolve_operations(*, connector=None, dialect=""):
             del dialect
-            return source_operations if connector is source else target_operations
+            return target_operations if connector is target else None
 
         tool = self._make_multi_tool(source, target)
         with patch("datus.tools.func_tool.database.get_dialect_operations", side_effect=resolve_operations):
@@ -1609,11 +1605,10 @@ class TestTransferQueryResult:
             )
 
         assert result.success == 1
-        source_operations.render_count.assert_called_once_with(
-            "SELECT id, is_open FROM users",
-            "__datus_src",
-        )
-        source.execute_query.assert_called_once_with(source_operations.render_count.return_value)
+        source.execute_pandas.assert_called_once_with("SELECT id, is_open FROM users")
+        source.execute_query.assert_not_called()
+        assert result.result["source_row_count"] == 2
+        assert result.result["source_row_count_verified"] is True
         create_sql = target.execute_ddl.call_args_list[1].args[0]
         assert '"ID" NUMBER' in create_sql
         assert '"IS_OPEN" NUMBER' in create_sql
@@ -1678,6 +1673,42 @@ class TestTransferQueryResult:
         assert '"raw_bytes" TEXT' in create_sql
         assert "JSONB" not in create_sql
         assert "BYTEA" not in create_sql
+
+    def test_duckdb_transfer_preserves_pandas_values_and_types(self):
+        from datetime import date, datetime, time
+        from decimal import Decimal
+
+        import pandas as pd
+
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+        values = (Decimal("99.125"), date(2026, 1, 2), datetime(2026, 1, 2, 3, 4), time(3, 4))
+        columns = ["amount", "day", "ts", "clock", "raw", "payload", "items", "all null"]
+        frame = pd.DataFrame([(*values, b"abc", {"key": 7}, [1, 2], None)], columns=columns)
+        target = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        try:
+            tool = self._make_multi_tool(self._make_source_connector(frame), target)
+            result = tool.transfer_query_result("SELECT * FROM users", "source_db", "orders", "target_db")
+
+            assert result.success == 1, result.error
+            assert result.result["rows_transferred"] == 1
+            with target.exclusive_connection() as connection:
+                assert [column[1] for column in connection.execute("DESCRIBE orders").fetchall()] == [
+                    "DECIMAL(18,3)",
+                    "DATE",
+                    "TIMESTAMP",
+                    "TIME",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                    "VARCHAR",
+                ]
+                assert connection.execute("SELECT * FROM orders").fetchall() == [
+                    (*values, "b'abc'", "{'key': 7}", "[1, 2]", None)
+                ]
+        finally:
+            target.close()
 
     def test_transfer_replace_creates_missing_target_for_empty_result(self):
         import pandas as pd
@@ -1746,6 +1777,311 @@ class TestTransferQueryResult:
         assert result.success == 1
         assert result.result["rows_transferred"] == 0
 
+    @pytest.mark.parametrize("mismatched_side", ["source", "target"])
+    def test_fixed_transfer_refuses_datasource_aliases(self, mismatched_side):
+        import pandas as pd
+
+        connector = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        tool = DBFuncTool(connector, default_datasource="fixed")
+        names = {"source": "fixed", "target": "fixed"}
+        names[mismatched_side] = "different"
+
+        result = tool.transfer_query_result("SELECT 1", names["source"], "orders", names["target"])
+
+        assert result.success == 0
+        assert f"another {mismatched_side} datasource" in result.error
+        connector.execute_pandas.assert_not_called()
+        connector.execute_query.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "rewritten, reason",
+        [
+            (None, "blocked by policy"),
+            ("SELECT id FROM hidden LIMIT 1", "outside scoped context"),
+            ("SELECT id FROM users LIMIT 2", "changed query row limits"),
+            ("SELECT id FROM users LIMIT 1 OFFSET 2", "changed query row limits"),
+            ("DELETE FROM users", "read-only"),
+        ],
+    )
+    def test_transfer_rejects_denied_or_invalid_policy_sql(self, rewritten, reason, monkeypatch):
+        import pandas as pd
+
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+        tool._tables_by_datasource = {"source_db": "users", "target_db": "orders"}
+        hook = Mock(
+            return_value=SimpleNamespace(allowed=rewritten is not None, sql=rewritten, reason="blocked by policy")
+        )
+        runtime = PolicyRuntime(None)
+        runtime._runtimes = [("rewrite", SimpleNamespace(before_sql_read=hook))]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+
+        sql = "SELECT id FROM users LIMIT 1"
+        result = tool.transfer_query_result(sql, "source_db", "orders", "target_db")
+
+        assert result.success == 0
+        assert result.result["stage"] == "validation"
+        assert reason in result.error
+        assert hook.call_args.kwargs["datasource"] == "source_db"
+        source.execute_query.assert_not_called()
+        source.execute_pandas.assert_not_called()
+        target.execute_ddl.assert_not_called()
+        insert.assert_not_called()
+
+    def test_transfer_checks_destination_scope_on_target_connector(self):
+        import pandas as pd
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+        tool._tables_by_datasource = {"source_db": "users", "target_db": "orders"}
+
+        result = tool.transfer_query_result("SELECT id FROM users", "source_db", "users", "target_db")
+
+        assert result.success == 0
+        assert "Target table is outside scoped context: users" in result.error
+        source.execute_pandas.assert_not_called()
+        target.execute_ddl.assert_not_called()
+        insert.assert_not_called()
+
+    @pytest.mark.parametrize("native_target", [False, True], ids=["legacy", "duckdb"])
+    @pytest.mark.parametrize(
+        "fail_at, expected_timeline",
+        [
+            (1, ["verify"]),
+            (2, ["verify", "fetch", "verify"]),
+            (3, ["verify", "fetch", "verify", "mask", "verify"]),
+        ],
+    )
+    def test_transfer_verifies_bound_context_before_mutation(
+        self, fail_at, expected_timeline, native_target, monkeypatch
+    ):
+        import pandas as pd
+        import pyarrow as pa
+
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+        from datus.tools.policy_runtime import PolicyRuntime
+        from datus.utils.exceptions import ErrorCode
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        if native_target:
+            target = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        else:
+            target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+        timeline = []
+
+        if native_target:
+            exclusive_connection = target.exclusive_connection
+
+            def acquire_target():
+                timeline.append("target_lock")
+                return exclusive_connection()
+
+            monkeypatch.setattr(target, "exclusive_connection", acquire_target)
+
+        def fetch(*args, **kwargs):
+            timeline.append("fetch")
+            return SimpleNamespace(success=True, sql_return=pa.table({"id": [1]}))
+
+        source.execute_query.side_effect = fetch
+
+        def verify():
+            timeline.append("verify")
+            if timeline.count("verify") == fail_at:
+                raise DatusException(ErrorCode.POLICY_DENIED, message="Source policy context changed")
+
+        def mask(table, **kwargs):
+            timeline.append("mask")
+            return SimpleNamespace(allowed=True, result=table)
+
+        bound = SimpleNamespace(target=None, rewrite_sql=lambda sql, target: sql, verify_context=verify)
+        runtime = PolicyRuntime(None)
+        runtime._runtimes = [("bound", SimpleNamespace(bind_read=lambda **kwargs: bound, after_read_result=mask))]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+
+        result = tool.transfer_query_result("SELECT id FROM users", "source_db", "orders", "target_db")
+
+        assert result.success == 0
+        assert result.result["stage"] == "source_read"
+        assert result.result["error_code"] == ErrorCode.POLICY_DENIED.code
+        assert timeline == expected_timeline
+        assert source.execute_query.call_count == int(fail_at > 1)
+        if native_target:
+            target.close()
+        else:
+            target.execute_ddl.assert_not_called()
+            insert.assert_not_called()
+
+    @pytest.mark.parametrize("timeout", [True, "12", 1.5, 0, 901])
+    def test_transfer_rejects_invalid_timeout_before_routing(self, timeout, monkeypatch):
+        import pandas as pd
+
+        monkeypatch.setenv("DATUS_SQL_TOOL_MAX_TIMEOUT_SECONDS", "900")
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        target, _ = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+
+        result = tool.transfer_query_result("SELECT 1", "source_db", "orders", "target_db", timeout=timeout)
+
+        assert result.success == 0
+        assert result.result["stage"] == "validation"
+        assert "integer from 1 to 900" in result.error
+        tool._get_connector.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "supported, rewritten, reason",
+        [
+            (False, None, "does not support a per-query timeout"),
+            (True, "SHOW TABLES", "requires a single source SELECT"),
+        ],
+    )
+    def test_transfer_timeout_refuses_unsupported_sql_or_source(self, supported, rewritten, reason, monkeypatch):
+        import pandas as pd
+
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        source.supports_query_timeout_override = supported
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+        runtime = PolicyRuntime(None)
+        if rewritten:
+            runtime._runtimes = [
+                (
+                    "rewrite",
+                    SimpleNamespace(before_sql_read=lambda sql, **kw: SimpleNamespace(allowed=True, sql=rewritten)),
+                )
+            ]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+
+        result = tool.transfer_query_result("SELECT 1", "source_db", "orders", "target_db", timeout=12)
+
+        assert result.success == 0
+        assert result.result["stage"] == "validation"
+        assert reason in result.error
+        source.execute_pandas.assert_not_called()
+        source.execute_query.assert_not_called()
+        target.execute_ddl.assert_not_called()
+        insert.assert_not_called()
+
+    @pytest.mark.parametrize("timeout, policy", [(None, False), (900, False), (900, True)])
+    def test_transfer_timeout_dispatches_once(self, timeout, policy, monkeypatch):
+        import pandas as pd
+        import pyarrow as pa
+
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        monkeypatch.setenv("DATUS_SQL_TOOL_MAX_TIMEOUT_SECONDS", "900")
+        frame = pd.DataFrame({"id": [1]})
+        source = self._make_source_connector(frame)
+        source.supports_query_timeout_override = True
+        runtime = PolicyRuntime(None)
+        if policy:
+            runtime._runtimes = [
+                (
+                    "result",
+                    SimpleNamespace(after_read_batch=lambda table, **kw: SimpleNamespace(allowed=True, result=table)),
+                )
+            ]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+        source.execute_query.return_value = SimpleNamespace(
+            success=True, sql_return=pa.Table.from_pandas(frame) if policy else frame
+        )
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+
+        result = tool.transfer_query_result("SELECT 1", "source_db", "orders", "target_db", timeout=timeout)
+
+        assert result.success == 1, result.error
+        assert result.result["transferred_row_count"] == 1
+        insert.assert_called_once()
+        if timeout is None:
+            source.execute_pandas.assert_called_once_with("SELECT 1")
+            source.execute_query.assert_not_called()
+        else:
+            source.execute_query.assert_called_once_with(
+                "SELECT 1", result_format="arrow" if policy else "pandas", query_timeout_seconds=900
+            )
+            source.execute_pandas.assert_not_called()
+
+    @pytest.mark.parametrize("structured", [False, True])
+    def test_source_timeout_leaves_target_untouched(self, structured):
+        import pandas as pd
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        source.supports_query_timeout_override = True
+        error = "error_code=500002, error_message=Source query timed out"
+        fields = {"error_code": "500099"} if structured else {}
+        source.execute_query.return_value = SimpleNamespace(success=False, error=error, **fields)
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+
+        result = tool.transfer_query_result("SELECT 1", "source_db", "orders", "target_db", timeout=12)
+
+        assert result.success == 0
+        assert result.result["stage"] == "source_read"
+        assert result.result["error_code"] == ("500099" if structured else "500002")
+        source.execute_query.assert_called_once_with("SELECT 1", result_format="pandas", query_timeout_seconds=12)
+        source.execute_pandas.assert_not_called()
+        target.execute_ddl.assert_not_called()
+        insert.assert_not_called()
+
+    @pytest.mark.parametrize("convertible", [False, True])
+    def test_transfer_pandas_only_source_converts_once(self, convertible, monkeypatch):
+        import pandas as pd
+
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        frame = pd.DataFrame({"id": [1, 2] if convertible else [1, "mixed"]})
+        source = self._make_source_connector(frame)
+        del source.execute_query
+        target, insert = self._make_target_connector()
+        tool = self._make_multi_tool(source, target)
+        hook = Mock(side_effect=lambda table, **kwargs: SimpleNamespace(allowed=True, result=table.slice(0, 1)))
+        runtime = PolicyRuntime(None)
+        runtime._runtimes = [("result", SimpleNamespace(after_read_result=hook))]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
+
+        result = tool.transfer_query_result("SELECT id FROM users", "source_db", "orders", "target_db")
+
+        source.execute_pandas.assert_called_once_with("SELECT id FROM users")
+        if convertible:
+            assert result.success == 1, result.error
+            assert result.result["source_row_count"] == result.result["transferred_row_count"] == 1
+            assert hook.call_args.args[0].to_pylist() == [{"id": 1}, {"id": 2}]
+            insert.assert_called_once()
+        else:
+            assert result.success == 0
+            assert result.result["stage"] == "source_read"
+            assert result.result["error_code"] == "ArrowInvalid"
+            hook.assert_not_called()
+            target.execute_ddl.assert_not_called()
+            insert.assert_not_called()
+
+    def test_transfer_preserves_commit_error_code(self):
+        import pandas as pd
+        from datus_db_core.exceptions import DatusDbException
+        from datus_db_core.exceptions import ErrorCode as DbErrorCode
+
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        target, insert = self._make_target_connector()
+        failure = DatusDbException(DbErrorCode.DB_CONNECTION_TIMEOUT)
+        target.connection.commit.side_effect = failure
+        tool = self._make_multi_tool(source, target)
+
+        result = tool.transfer_query_result("SELECT 1", "source_db", "orders", "target_db", mode="append")
+
+        assert result.success == 0
+        assert result.result["stage"] == "commit"
+        assert result.result["error_code"] == failure.code.code
+        insert.assert_called_once()
+        target.connection.commit.assert_called_once()
+
     def test_transfer_source_query_failure(self):
         source = Mock()
         source.dialect = "duckdb"
@@ -1766,34 +2102,34 @@ class TestTransferQueryResult:
         assert result.success == 0
         assert "syntax error" in result.error
 
-    def test_transfer_exceeds_row_limit(self):
+    @pytest.mark.parametrize("after_policy", [False, True])
+    def test_transfer_exceeds_row_limit(self, after_policy, monkeypatch):
+        import pandas as pd
+        import pyarrow as pa
 
-        source = Mock()
-        source.dialect = "duckdb"
-        source.get_databases.return_value = []
+        from datus.tools.policy_runtime import PolicyRuntime
 
-        # Create a mock DataFrame that reports >1M rows via len()
-        large_df = Mock()
-        large_df.__len__ = Mock(return_value=1_000_001)
-        large_df.columns = ["id"]
-
-        exec_result = Mock()
-        exec_result.success = True
-        exec_result.sql_return = large_df
-        source.execute_pandas.return_value = exec_result
-
-        target, _ = self._make_target_connector()
+        large = pa.table({"id": pa.array(range(1_000_001))})
+        small = large.slice(0, 1)
+        source = self._make_source_connector(pd.DataFrame({"id": [1]}))
+        target, insert = self._make_target_connector()
         tool = self._make_multi_tool(source, target)
+        source.execute_query.return_value = SimpleNamespace(success=True, sql_return=small if after_policy else large)
+        hook = Mock(return_value=SimpleNamespace(allowed=True, result=large))
+        runtime = PolicyRuntime(None)
+        runtime._runtimes = [("result", SimpleNamespace(after_read_result=hook))]
+        monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
 
-        result = tool.transfer_query_result(
-            source_sql="SELECT * FROM huge",
-            source_datasource="source_db",
-            target_table="tgt.t",
-            target_datasource="target_db",
-        )
+        result = tool.transfer_query_result("SELECT id FROM huge", "source_db", "tgt.t", "target_db")
 
         assert result.success == 0
+        assert result.result["stage"] == "source_read"
         assert "1,000,000" in result.error
+        assert hook.call_count == int(after_policy)
+        source.execute_query.assert_called_once_with("SELECT id FROM huge", result_format="arrow")
+        source.execute_pandas.assert_not_called()
+        target.execute_ddl.assert_not_called()
+        insert.assert_not_called()
 
     def test_transfer_invalid_mode(self):
         import pandas as pd
@@ -1960,6 +2296,7 @@ class TestTransferQueryResult:
 
         tool._get_connector = Mock(side_effect=get_connector)
         tool._default_datasource = "source_db"
+        tool._track_connector(source, "source_db")
 
         result = tool.transfer_query_result(
             source_sql="SELECT 1",
@@ -2113,6 +2450,14 @@ class TestTransferQueryResult:
         assert b"private row" not in wire
         with gzip.open(tmp_path / result.result["diagnostic_ref"], "rt") as diagnostic:
             assert payload in diagnostic.read()
+        expected_stage = "source_read" if phase == "source" else "target_write"
+        assert result.result["stage"] == expected_stage
+        expected_code = {
+            "source": "SOURCE_READ_FAILED",
+            "insert_result": "TARGET_WRITE_FAILED",
+            "insert_exception": "RuntimeError",
+        }
+        assert result.result["error_code"] == expected_code[phase]
         if phase == "source":
             target.execute_ddl.assert_not_called()
             insert.assert_not_called()
@@ -2399,6 +2744,11 @@ class TestDBFuncToolExecuteSql:
         readonly = tool.to_function_tool(tool.execute_sql)
         assert not {"min_rows", "max_rows"} & readonly.params_json_schema["properties"].keys()
         assert "INSERT" not in readonly.description and "read-only" in readonly.description
+        for description in (writable.description, readonly.description):
+            description = " ".join(description.lower().split())
+            assert "compressed query rows" in description
+            assert "when available, prefer `list_tables` or `describe_table`" in description
+            assert "table lists and full column metadata over metadata sql or system catalogs" in description
         tool.read_query = Mock(return_value=FuncToolResult(result=[{"n": 1}]))
         rejected = await readonly.on_invoke_tool(None, '{"sql":"SELECT 1", "max_rows":10}')
         assert rejected["success"] == 0
@@ -4599,10 +4949,11 @@ class TestNativeCatalogPagination:
         page = first["result"]
         assert len(page["items"]) == 200 and page["has_more"]
         rid = page["extra"]["snapshot_id"]
-        second = method(snapshot_id=rid, offset=200, page_size=1800)
+        second = method(snapshot_id=rid, offset=page["extra"]["next_offset"], page_size=1800)
         assert second.success == 1, second.error
         assert len(second.result["items"]) == page["total"] - 200
         assert not second.result["has_more"]
+        assert second.result["extra"]["next_offset"] is None
         assert getattr(connector, provider).call_count == 1
         expected = sorted(legacy.result, key=lambda x: (x["type"], x["qualified_name"]) if isinstance(x, dict) else x)
         combined = page["items"] + second.result["items"]
@@ -4613,6 +4964,14 @@ class TestNativeCatalogPagination:
         assert len(continued.result["items"]) == 200
         flag = {key: not value for key, value in flag.items()}
         assert method(snapshot_id=rid, **flag).success == 0
+
+        fresh = method(page_size=200, snapshot_id=None, offset=0, **flag)
+        assert fresh.success == 1, fresh.error
+        fresh_id = fresh.result["extra"]["snapshot_id"]
+        assert isinstance(fresh_id, str) and fresh_id and fresh_id != rid
+        assert fresh.result["extra"]["offset"] == 0
+        assert len(fresh.result["items"]) == 200
+        assert getattr(connector, provider).call_count == 2
 
     def test_scope_changes_and_invalid_arguments_do_not_query(self, catalog):
         from datus.tools.func_tool.database import ScopedTablePattern

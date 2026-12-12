@@ -16,7 +16,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import ClassVar, List, Literal, Optional
 
 import yaml
 
@@ -45,6 +45,12 @@ class SqlSummaryAgenticNode(AgenticNode):
       syncs it to the Knowledge Base (node fails when the sync fails)
     - Session-based conversation management
     """
+
+    ALLOW_BASH_TOOL: ClassVar[bool] = False
+    ALLOW_WEB_TOOLS: ClassVar[bool] = False
+    ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
+    ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     result_class = SqlSummaryNodeResult
 
@@ -309,15 +315,15 @@ class SqlSummaryAgenticNode(AgenticNode):
         Get the system prompt for this SQL summary node using enhanced template context.
 
         Args:
-            prompt_version: Optional prompt version to use (ignored, hardcoded to "1.0")
+            prompt_version: Optional version override for the system template
             template_context: Optional template context variables
 
         Returns:
             System prompt string loaded from the template
         """
 
-        # Hardcoded system_prompt based on node name
         template_name = f"{self.configured_node_name}_system"
+        version = self._resolve_system_prompt_version(prompt_version)
 
         try:
             # Prepare template variables
@@ -333,7 +339,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             from datus.prompts.prompt_manager import get_prompt_manager
 
             base_prompt = get_prompt_manager(agent_config=self.agent_config).render_template(
-                template_name=template_name, **template_vars
+                template_name=template_name, version=version, **template_vars
             )
             return self._finalize_system_prompt(base_prompt)
 
@@ -343,7 +349,7 @@ class SqlSummaryAgenticNode(AgenticNode):
 
             raise DatusException(
                 code=ErrorCode.COMMON_TEMPLATE_NOT_FOUND,
-                message_args={"template_name": template_name, "version": prompt_version},
+                message_args={"template_name": template_name, "version": version},
             ) from e
         except Exception as e:
             # Other template errors - wrap in DatusException
@@ -405,12 +411,13 @@ class SqlSummaryAgenticNode(AgenticNode):
         # to the Knowledge Base. The raised exception propagates to
         # ``execute_stream``'s error handler, which triggers the rollback in
         # ``_build_error_result``.
-        self._finalize_sql_summary_artifact(sql_summary_file)
+        scope_reference = self._finalize_sql_summary_artifact(sql_summary_file)
 
         return SqlSummaryNodeResult(
             success=True,
             response=response_content,
             sql_summary_file=sql_summary_file,
+            scope_reference=scope_reference,
             tokens_used=int(tokens_used),
         )
 
@@ -533,7 +540,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             logger.error(f"Unexpected error extracting sql_summary_file: {e}", exc_info=True)
             return None, None
 
-    def _finalize_sql_summary_artifact(self, sql_summary_file: Optional[str]) -> None:
+    def _finalize_sql_summary_artifact(self, sql_summary_file: Optional[str]) -> Optional[str]:
         """
         Validate the generated YAML artifact and sync it to the Knowledge Base.
 
@@ -589,6 +596,7 @@ class SqlSummaryAgenticNode(AgenticNode):
             _fail(f"Knowledge Base sync failed: {result.get('error', 'Unknown error')}")
 
         logger.info(f"Finalized SQL summary artifact {full_path}: {result.get('message')}")
+        return result.get("scope_reference")
 
     def _rollback_sql_summary_mutations(self) -> None:
         """Undo this request's file mutations: delete files it created and

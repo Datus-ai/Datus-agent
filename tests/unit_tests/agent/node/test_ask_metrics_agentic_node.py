@@ -36,6 +36,7 @@ def test_real_query_node_keeps_the_interaction_channel_on_rebuild(
     )
     for _ in range(2):
         captured_tools = node.tools
+        node._prepare_turn_tools()
         node._compose_hooks()
         assert captured_tools is node.tools
         assert sum(tool.name == "ask_user" for tool in captured_tools) == int(mode == "interactive")
@@ -58,6 +59,7 @@ def test_custom_delegation_preserves_parent_execution_and_profile(real_agent_con
     node = tool._create_node("custom_reader")
     assert node.execution_mode == mode
     assert node.permission_manager.active_profile == ("auto" if mode == "interactive" else "dangerous")
+    node._prepare_turn_tools()
     node._compose_hooks()
     assert sum(t.name == "ask_user" for t in node.tools) == int(mode == "interactive")
 
@@ -85,6 +87,7 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
     question = None
     await asyncio.sleep(0)
     try:
+        node._prepare_turn_tools()
         node._compose_hooks()
         question = asyncio.create_task(
             node.ask_user_tool.ask_user([{"question": "Continue reading?", "options": ["Proceed", "Cancel"]}])
@@ -309,7 +312,11 @@ class TestAskMetricsAgenticNode:
         assert "Call `get_dataset` for every dataset the query reads" in prompt
         assert "extra.time_dimension" not in prompt
         assert "extra.time_granularities" not in prompt
-        assert "advisory defaults, not an exhaustive allowlist" in prompt
+        assert "`time_start` and `time_end` only to filter the date range" in prompt
+        assert "For a total over the range, omit `time_granularity` unless the metric requires a time axis" in prompt
+        assert "requires_time_axis: true" in prompt
+        assert "business definition in `dimensions`, then pass `time_granularity`" in prompt
+        assert "as advisory defaults" in prompt
         assert "for Dosi validation" in prompt
         assert node.subject_tree_prompt_limit == 100
 
@@ -1117,7 +1124,9 @@ class TestUpdateContext:
         result = node.update_context(workflow)
 
         assert result["success"] is True
-        node.semantic_tools.get_cached_query_metrics_result.assert_called_once_with("query_metrics:1")
+        node.semantic_tools.get_cached_query_metrics_result.assert_called_once_with(
+            "query_metrics:1", use_query_datasource=True
+        )
         ctx = workflow.context.sql_contexts[0]
         assert "2025-02-01,2" in ctx.sql_return
         assert "omitted" not in ctx.sql_return

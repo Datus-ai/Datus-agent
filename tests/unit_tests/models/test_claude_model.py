@@ -2172,6 +2172,7 @@ class TestNativeLoopHooks:
         try:
             user_input = create_node_input("Search the docs.", node)
             await node._before_stream(SimpleNamespace(user_input=user_input))
+            node._prepare_turn_tools()
             async for _ in model._generate_with_mcp_stream(
                 prompt="q",
                 mcp_servers={},
@@ -2843,6 +2844,62 @@ class TestGenerateWithMcpStreamTextDeltas:
         assert "thinking_delta" not in persisted_types
         assert "response" not in persisted_types
         assert "final_response" in persisted_types
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_hosted_search_rate_limit_counts_as_first_failure(self, streaming):
+        from anthropic.types import WebSearchToolResultBlock, WebSearchToolResultError
+
+        from datus.api.services.turn_stats import TurnStatsCollector
+        from datus.schemas.action_history import ActionHistoryManager, ActionStatus
+
+        model = _make_claude_model(_make_model_config(use_native_api=True))
+        blocks = [
+            _make_server_tool_use_block("srv_1"),
+            WebSearchToolResultBlock(
+                type="web_search_tool_result",
+                tool_use_id="srv_1",
+                content=WebSearchToolResultError(type="web_search_tool_result_error", error_code="too_many_requests"),
+            ),
+            _make_server_tool_use_block("srv_2"),
+            WebSearchToolResultBlock(type="web_search_tool_result", tool_use_id="srv_2", content=[]),
+        ]
+        response = _make_response([*blocks, _make_text_block("done")])
+        if streaming:
+            events = [_FakeStreamEvent("content_block_start", content_block=block) for block in blocks]
+            model.async_anthropic_client = MagicMock()
+            model.async_anthropic_client.messages.stream.return_value = _FakeAsyncStreamManager(events, response)
+        else:
+            model.anthropic_client.messages.create.return_value = response
+
+        collector = TurnStatsCollector(lambda name: (name, "builtin"))
+        completions = []
+        with patch("datus.models.claude_model.multiple_mcp_servers") as mock_mcp:
+            mock_mcp.return_value.__aenter__ = AsyncMock(return_value={})
+            mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
+            async for action in model._generate_with_mcp_stream(
+                prompt="search the web",
+                mcp_servers={},
+                instruction="sys",
+                output_type={},
+                builtin_web_tools={"web_search": True},
+                action_history_manager=ActionHistoryManager(),
+            ):
+                collector.observe(action)
+                if action.action_id.startswith("complete_srv_"):
+                    completions.append(action)
+
+        failed, recovered = completions
+        assert failed.status == ActionStatus.FAILED
+        assert failed.output["raw_output"]["error"] == "too_many_requests"
+        assert recovered.status == ActionStatus.SUCCESS
+
+        _, tools = collector.finalize("completed", 100)
+        [search] = tools
+        assert (search.name, search.calls, search.success, search.failed) == ("web_search", 2, 1, 1)
+        assert search.attempts.first.failed == 1
+        assert search.attempts.second.success == 1
+        assert search.attempts.after_first_failure.success == 1
 
     @pytest.mark.asyncio
     async def test_stream_null_id_server_tool_pairs_with_generated_id(self):

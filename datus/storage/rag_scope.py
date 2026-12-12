@@ -11,12 +11,12 @@ based on a sub-agent's scoped context (table filter or subject filter).
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from datus_storage_base.conditions import Node
+from datus_storage_base.conditions import Node, and_, eq, or_
 
 from datus.schemas.agent_models import SubAgentConfig
-from datus.storage.scoped_filter import ScopedFilterBuilder
+from datus.storage.scoped_filter import ScopedFilterBuilder, build_selected_subject_filter
 from datus.utils.loggings import get_logger
 
 if TYPE_CHECKING:
@@ -33,6 +33,8 @@ def _build_sub_agent_filter(
     check_scope_attr: str,
     table_column: str = "table_name",
     fail_closed: bool = False,
+    resolve_exact_sql: Optional[Callable[[Node, str], Node]] = None,
+    datasource: Optional[str] = None,
 ) -> Optional[Node]:
     """Build scope filter from sub-agent's scoped context.
 
@@ -51,7 +53,32 @@ def _build_sub_agent_filter(
     if not sub_agent_config.has_scoped_context_by(check_scope_attr):
         return None
 
-    scope_value = getattr(sub_agent_config.scoped_context, check_scope_attr, None)
+    context = sub_agent_config.scoped_context
+    grouped_subjects = context.subjects_by_datasource
+    if check_scope_attr in ("metrics", "sqls") and grouped_subjects is not None:
+        source = datasource or agent_config.current_datasource
+        if source not in grouped_subjects:
+            raise ValueError(f"Datasource '{source}' is outside the subject scope.")
+        subject_tree = storage.subject_tree
+        kind = "metric" if check_scope_attr == "metrics" else "reference_sql"
+        selected = [item for item in grouped_subjects[source] if item.kind == kind]
+        conditions = []
+        if selected:
+            condition = build_selected_subject_filter(selected, subject_tree, resolve_exact_sql)
+            if condition is not None:
+                conditions.append(condition)
+        legacy = (context.legacy_subjects_by_datasource or {}).get(source)
+        if legacy == "":
+            return None  # Historical empty subject scopes used the entire datasource.
+        if legacy:
+            condition = ScopedFilterBuilder.build_subject_filter(
+                legacy, subject_tree, field=check_scope_attr, resolve_exact_sql=resolve_exact_sql
+            )
+            if condition is not None:
+                conditions.append(condition)
+        return or_(*conditions) if conditions else and_(eq("subject_node_id", -1), eq("subject_node_id", -2))
+
+    scope_value = getattr(context, check_scope_attr, None)
     grouped_tables = check_scope_attr == "tables" and sub_agent_config.scoped_context.tables_by_datasource is not None
     if grouped_tables:
         source = agent_config.current_datasource
@@ -70,6 +97,8 @@ def _build_sub_agent_filter(
     if check_scope_attr == "tables":
         dialect = getattr(agent_config, "db_type", "")
         table_filter = ScopedFilterBuilder.build_table_filter(scope_value, dialect, table_column)
+        if grouped_tables and not scope_value and grouped_subjects is not None:
+            return and_(eq(table_column, ""), eq(table_column, "*"))
         if grouped_tables and table_filter is None:
             from datus.utils.exceptions import DatusException, ErrorCode
 
@@ -91,7 +120,12 @@ def _build_sub_agent_filter(
                     "Refusing to return unscoped storage."
                 ),
             )
-        condition = ScopedFilterBuilder.build_subject_filter(scope_value, subject_tree)
+        condition = ScopedFilterBuilder.build_subject_filter(
+            scope_value,
+            subject_tree,
+            field=check_scope_attr,
+            resolve_exact_sql=resolve_exact_sql,
+        )
         if fail_closed and condition is None:
             raise ValueError(f"Configured {check_scope_attr} scope does not resolve to an existing subject.")
         return condition

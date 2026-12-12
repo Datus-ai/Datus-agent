@@ -9,12 +9,18 @@ All external dependencies (DatusCLI, run_web_interface, configure_logging) are m
 """
 
 import argparse
+import os
+import sqlite3
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
+import datus
 from datus.cli.main import Application, ArgumentParser
 
 # ---------------------------------------------------------------------------
@@ -119,15 +125,15 @@ class TestApplicationRun:
             debug=False, datasource="", print_mode=None, web=False, resume=None, proxy_tools=None, config=None
         )
         mock_cli = MagicMock()
+        mock_cli.agent_config.services.default_datasource = None
         with (
             patch.object(app.arg_parser, "parse_args", return_value=mock_args),
             patch("datus.cli.main.configure_entrypoint_logging"),
             patch.object(app, "_ensure_project_config"),
-            patch.object(app, "_resolve_default_datasource", return_value=""),
             patch("datus.cli.repl.DatusCLI", return_value=mock_cli) as mock_cli_cls,
         ):
             app.run()
-        mock_cli_cls.assert_called_once_with(mock_args)
+        mock_cli_cls.assert_called_once_with(mock_args, reload_config=False)
         mock_cli.run.assert_called_once()
 
     def test_run_no_datasource_non_repl_exits(self):
@@ -160,21 +166,29 @@ class TestApplicationRun:
             patch("datus.cli.repl.DatusCLI") as mock_cli_cls,
         ):
             app.run()
-        mock_cli_cls.assert_called_once_with(mock_args)
+        mock_cli_cls.assert_called_once_with(mock_args, reload_config=False)
 
-    def test_proxy_tools_without_print_mode_errors(self):
-        """Verify that --proxy_tools without --print raises SystemExit."""
-        app = Application()
-        mock_args = SimpleNamespace(
-            debug=False, datasource="ns1", print_mode=None, web=False, resume=None, proxy_tools="*", config=None
-        )
-        with (
-            patch.object(app.arg_parser, "parse_args", return_value=mock_args),
-            patch("datus.cli.main.configure_entrypoint_logging"),
-            patch.object(app, "_ensure_project_config"),
-        ):
-            with pytest.raises(SystemExit):
-                app.run()
+    @pytest.mark.parametrize("datasource", ["", "ns1"])
+    def test_proxy_tools_without_print_mode_errors(self, tmp_path, monkeypatch, capsys, datasource):
+        from datus.configuration import agent_config_loader
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(agent_config_loader, "CONFIGURATION_MANAGER", None)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        project_override = tmp_path / ".datus" / "config.yml"
+        project_override.parent.mkdir()
+        project_override.write_text("{}\n", encoding="utf-8")
+        argv = ["datus-cli", "--proxy_tools", "*"]
+        if datasource:
+            argv.extend(["--datasource", datasource])
+        monkeypatch.setattr(sys, "argv", argv)
+
+        with patch("datus.cli.main.configure_entrypoint_logging"), pytest.raises(SystemExit) as error:
+            Application().run()
+
+        assert error.value.code == 2
+        assert "--proxy_tools requires --print mode" in capsys.readouterr().err
+        assert (tmp_path / "home" / ".datus" / "conf" / "agent.yml").is_file() == (datasource == "")
 
     def test_orchestrator_tools_without_print_mode_errors(self):
         """Verify that --orchestrator-tools without --print raises SystemExit."""
@@ -257,8 +271,84 @@ class TestApplicationRun:
         ):
             app.run()
         mock_ensure.assert_called_once_with(mock_args)
-        MockCLI.assert_called_once_with(mock_args)
+        MockCLI.assert_called_once_with(mock_args, reload_config=False)
         mock_cli.run.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("saved_default", "explicit_datasource", "config_builds", "yaml_reads"),
+        [(None, "", 2, 2), ("project", "", 1, 1), ("project", "base", 1, 1), ("removed", "", 1, 2)],
+    )
+    def test_repl_reuses_config_for_datasource_selection(
+        self, tmp_path, monkeypatch, saved_default, explicit_datasource, config_builds, yaml_reads
+    ):
+        from datus.cli.repl import DatusCLI
+        from datus.configuration import agent_config_loader
+        from datus.configuration.agent_config import AgentConfig
+        from datus.tools.db_tools import db_manager
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(agent_config_loader, "CONFIGURATION_MANAGER", None)
+        monkeypatch.setattr(db_manager, "_cli_cache", {})
+        monkeypatch.setattr(DatusCLI, "_async_init_agent", lambda self: None)
+        monkeypatch.setenv("DATUS_TUI", "0")
+        datasources = {}
+        for name in ("base", "project"):
+            database = tmp_path / f"{name}.sqlite"
+            with sqlite3.connect(database) as connection:
+                connection.execute("CREATE TABLE sample(name TEXT)")
+                connection.execute("INSERT INTO sample VALUES (?)", (name,))
+            datasources[name] = {"type": "sqlite", "uri": str(database), "default": name == "base"}
+        config_path = tmp_path / "agent.yml"
+
+        def write_base_config():
+            config = {"agent": {"home": str(tmp_path / "home"), "services": {"datasources": datasources}}}
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+        write_base_config()
+        project_config_path = tmp_path / ".datus" / "config.yml"
+        if saved_default:
+            project_config_path.parent.mkdir()
+            project_config_path.write_text(f"default_datasource: {saved_default}\n", encoding="utf-8")
+        if saved_default == "removed":
+
+            def select_replacement(*args, **kwargs):
+                datasources["project"]["uri"] = datasources["base"]["uri"]
+                write_base_config()
+                return "project"
+
+            monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+            monkeypatch.setattr("datus.cli._cli_utils.select_choice", select_replacement)
+
+        project_default = "project" if saved_default else "base"
+        expected_datasource = explicit_datasource or project_default
+        expected_database = "base" if saved_default == "removed" else expected_datasource
+
+        def check_repl(cli):
+            try:
+                assert cli.agent_config.current_datasource == expected_datasource
+                assert cli.agent_config.filesystem_strict is True
+                assert cli.cli_context.current_db_name == expected_database
+                assert cli.db_connector.execute_query("SELECT name FROM sample", result_format="list").sql_return == [
+                    {"name": expected_database}
+                ]
+            finally:
+                cli.close()
+
+        monkeypatch.setattr(DatusCLI, "run", check_repl)
+        args = ["datus-cli", "--config", str(config_path), "--filesystem-strict"]
+        if explicit_datasource:
+            args.extend(["--datasource", explicit_datasource])
+        monkeypatch.setattr(sys, "argv", args)
+        manager = agent_config_loader.ConfigurationManager
+        with (
+            patch("datus.cli.main.configure_entrypoint_logging"),
+            patch.object(AgentConfig, "__init__", autospec=True, side_effect=AgentConfig.__init__) as build_config,
+            patch.object(manager, "_load", autospec=True, side_effect=manager._load) as read_config,
+        ):
+            Application().run()
+        assert build_config.call_count == config_builds
+        assert read_config.call_count == yaml_reads
+        assert yaml.safe_load(project_config_path.read_text(encoding="utf-8"))["default_datasource"] == project_default
 
     def test_run_web_mode(self):
         app = Application()
@@ -591,6 +681,60 @@ class TestRunWebInterface:
 
 
 class TestMain:
+    @pytest.mark.parametrize(
+        ("entrypoint", "arguments", "expected"),
+        [
+            ("cli_main", ["--help"], "usage:"),
+            ("cli_main", ["-v"], "Datus CLI"),
+            ("cli_main", ["plugin", "--help"], "usage: datus plugin"),
+            ("cli_main", ["upgrade", "--help"], "usage: datus upgrade"),
+            ("cli_main", ["skill", "--help"], "skill"),
+            ("agent_main", ["--help"], "usage:"),
+        ],
+    )
+    def test_help_and_version_leave_runtime_unloaded(self, tmp_path, entrypoint, arguments, expected):
+        config_path = tmp_path / "agent.yml"
+        config_path.write_text(
+            "agent:\n  logging:\n    level: ${DATUS_STARTUP_TEST_LOG_LEVEL:-INFO}\n", encoding="utf-8"
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import sys
+from datus import entrypoints
+from datus.utils.path_manager import set_current_path_manager
+
+set_current_path_manager("test-home")
+entrypoint, *arguments = sys.argv[1:]
+sys.argv = ["datus", *arguments]
+try:
+    raise SystemExit(getattr(entrypoints, entrypoint)())
+finally:
+    runtime = {
+        "datus.agent.agent", "datus.cli.autocomplete", "datus.multi_round_benchmark",
+        "datus.observability.manager", "datus.tools.db_tools",
+    }
+    loaded = runtime.intersection(sys.modules)
+    assert not loaded, sorted(loaded)
+""",
+                entrypoint,
+                *arguments,
+            ],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path(datus.__file__).resolve().parents[1]),
+                "DATUS_CONFIG": str(config_path),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert expected in result.stdout
+
     def test_main_delegates_to_app_run(self):
         from datus.cli.main import main
 

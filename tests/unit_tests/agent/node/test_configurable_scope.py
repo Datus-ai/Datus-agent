@@ -30,6 +30,39 @@ def _filesystem(scope):
     return ScopedAgentFilesystem(execution_scope=scope, root_path=str(scope.root), strict=True)
 
 
+def test_grouped_subject_selections_are_preserved_and_narrowed_for_rag(real_agent_config):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["secondary"] = real_agent_config.current_db_config()
+    scope = _scope(
+        real_agent_config,
+        {
+            "datasource": primary,
+            "tables_by_datasource": {primary: "*", "secondary": "*"},
+            "subjects_by_datasource": {
+                primary: [{"kind": "metric", "path": ["Finance"], "include_descendants": True}],
+                "secondary": [],
+            },
+        },
+    )
+    assert set(scope.effective.subjects_by_datasource) == {primary, "secondary"}
+    selection = {"kind": "metric", "path": ["Finance", "Revenue"]}
+    scope.prepare(
+        ScopedContext(
+            tables_by_datasource={primary: "*"},
+            subjects_by_datasource={primary: [selection]},
+        )
+    )
+    with scope.activate():
+        config = scope.config.sub_agent_config("research")
+        assert config["scoped_context"]["subjects_by_datasource"] == {
+            primary: [{**selection, "include_descendants": False}]
+        }
+    with pytest.raises(DatusException, match="must narrow"):
+        scope.prepare(ScopedContext(subjects_by_datasource={primary: [{"kind": "metric", "path": ["Finance"]}]}))
+    with pytest.raises(DatusException, match="Use grouped subject selections"):
+        scope.prepare(ScopedContext(metrics="Finance.Cost"))
+
+
 def test_omitted_scope_denies_business_data_and_project_files(real_agent_config):
     scope = _scope(real_agent_config)
     root = Path(real_agent_config.project_root)
@@ -112,12 +145,51 @@ def test_grouped_caller_scope_is_intersected_without_mutating_shared_config(real
 def test_empty_grouped_table_selection_is_not_a_wildcard(real_agent_config):
     with pytest.raises(DatusException, match="requires a table selection"):
         _scope(real_agent_config, {"tables_by_datasource": {"california_schools": ""}})
+    scope = _scope(real_agent_config, {"tables_by_datasource": {"california_schools": "*"}})
+    with pytest.raises(DatusException, match="requires a table selection"):
+        scope.prepare(ScopedContext(tables_by_datasource={"california_schools": ""}))
 
     real_agent_config.agentic_nodes["research"] = {
         "scoped_context": {"tables_by_datasource": {"california_schools": ""}}
     }
     with pytest.raises(DatusException, match="requires a table selection"):
         _scope(real_agent_config, {"datasource": "california_schools"})
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_grouped_subject_source_with_no_tables_stays_deny_all(real_agent_config, inherited):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["warehouse"] = replace(real_agent_config.services.datasources[primary])
+    blocked = {primary: "", "warehouse": "schools"}
+    declared = {
+        "tables_by_datasource": blocked,
+        "subjects_by_datasource": {primary: [], "warehouse": []},
+    }
+    if inherited:
+        real_agent_config.agentic_nodes["research"] = {"scoped_context": declared}
+        declared = {"tables_by_datasource": {primary: "*", "warehouse": "*"}}
+    scope = _scope(real_agent_config, declared)
+    assert scope.effective.tables_by_datasource == blocked
+
+    for override in (
+        ScopedContext(tables="schools"),
+        ScopedContext(tables_by_datasource={primary: "*", "warehouse": "schools"}),
+    ):
+        scope.prepare(override)
+        assert scope.effective.tables_by_datasource == blocked
+        with scope.activate():
+            tools = DBFuncTool.create_dynamic(scope.config, sub_agent_name="research")
+            try:
+                denied = tools.execute_sql("SELECT COUNT(*) FROM schools")
+                assert not denied.success and "No tables are selected" in denied.error
+                assert tools.execute_sql("SELECT COUNT(*) FROM schools", datasource="warehouse").success
+            finally:
+                tools.close()
+
+    scope.prepare(ScopedContext(tables_by_datasource={primary: "", "warehouse": ""}))
+    assert scope.effective.tables_by_datasource == {primary: "", "warehouse": ""}
+    with pytest.raises(DatusException, match="requires a table selection"):
+        scope.prepare(ScopedContext(subjects_by_datasource={"warehouse": []}))
 
 
 def test_delegated_configurable_child_intersects_parent_tables_and_files(real_agent_config):
@@ -307,7 +379,9 @@ def test_runtime_common_table_filter_cannot_widen_a_grouped_source(real_agent_co
     [
         ("tables", "sch*,satscores", "schools"),
         ("metrics", "Finance.Revenue", "Finance.Revenue.Daily"),
+        ("metrics", "Finance.Revenue", "@Metrics Finance.Revenue.Daily"),
         ("sqls", "Finance.Reports", "Finance.Reports.Monthly"),
+        ("sqls", "Finance.Reports", "@Sql Finance.Reports.Monthly"),
     ],
 )
 def test_runtime_partial_scope_preserves_static_bounds_and_rejects_widening(real_agent_config, field, parent, child):
@@ -324,6 +398,23 @@ def test_runtime_partial_scope_preserves_static_bounds_and_rejects_widening(real
         scope.prepare(ScopedContext.model_validate({field: ""}))
     scope.prepare(None)
     assert getattr(scope.effective, field) == parent
+
+
+@pytest.mark.parametrize(
+    "field,parent,child",
+    [
+        ("metrics", "@Metrics Sales.revenue", "Sales.revenue"),
+        ("metrics", "@Metrics Sales.revenue", "@Metrics Sales.revenue.refunds"),
+        ("metrics", "Sales.revenue", "@Metrics Sales.revenue"),
+        ("sqls", "@Sql Sales.total", "Sales.total"),
+        ("sqls", "@Sql Sales.total", "@Sql Sales.total.refunds"),
+        ("sqls", "Sales.total", "@Sql Sales.total"),
+    ],
+)
+def test_runtime_subject_scope_keeps_items_distinct_from_directories(real_agent_config, field, parent, child):
+    scope = _scope(real_agent_config, {field: parent})
+    with pytest.raises(DatusException, match="must narrow"):
+        scope.prepare(ScopedContext.model_validate({field: child}))
 
 
 @pytest.mark.parametrize("kind", ["metrics", "sqls"])

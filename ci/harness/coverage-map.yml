@@ -649,6 +649,7 @@ flow_groups:
               - tests/integration/api/test_semantic_session_acceptance.py::test_http_semantic_generation_finishes_and_releases_session
               - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
               - tests/integration/tools/test_dosi_ontology.py
+              - tests/integration/tools/test_dosi_query_filters.py::test_standalone_published_metric_uses_frozen_model_after_studio_model_changes
             notes: >
               The semantic modeling suite owns a deterministic author-validate-reconcile-query test and one
               real-LLM authoring smoke. PostgreSQL semantic projection is verified separately at
@@ -1045,6 +1046,8 @@ flow_groups:
             status: partial
             nodeids:
               - tests/integration/agent/test_core_acceptance.py::test_memory_written_in_one_session_is_loaded_in_another
+              - tests/integration/agent/test_memory_tool_acceptance.py::test_read_memory_reports_empty_state_before_first_save
+              - tests/integration/agent/test_memory_tool_acceptance.py::test_stale_memory_edit_reads_current_text_and_retries
               - tests/unit_tests/utils/test_memory_loader.py
               - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
               - tests/unit_tests/tools/func_tool/test_memory_filesystem_tools.py
@@ -1436,6 +1439,7 @@ execution:
         - datus/utils/constants.py
         - datus/utils/exceptions.py
         - datus/tools/db_tools/
+        - datus/tools/func_tool/bulk_query_tools.py
         - datus/tools/func_tool/database.py
         - datus/tools/registry/
         - datus/utils/mcp_decorators.py
@@ -1498,6 +1502,14 @@ execution:
         - datus/utils/mcp_execution.py
       targets:
         - tests/integration/tools/test_mcp_acceptance.py
+    - id: memory-tools
+      paths:
+        - datus/api/__init__.py
+        - datus/api/services/__init__.py
+        - datus/api/services/turn_stats.py
+        - datus/tools/func_tool/memory_tools.py
+      targets:
+        - tests/integration/agent/test_memory_tool_acceptance.py
   unit_rules:
     - id: bulk-query-tools
       paths: [datus/tools/func_tool/bulk_query_tools.py]
@@ -1630,6 +1642,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/
@@ -1646,6 +1659,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/
         - tests/unit_tests/storage/
         - tests/unit_tests/test_main.py
         - tests/unit_tests/tools/
@@ -1682,6 +1696,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/configuration/
         - tests/unit_tests/gateway/adapters/test_wecom.py
+        - tests/unit_tests/gateway/test_bridge.py
         - tests/unit_tests/models/
         - tests/unit_tests/tools/
     - id: datus-api-utils
@@ -1809,6 +1824,7 @@ execution:
       targets:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
     - id: datus-storage-rdb
@@ -1839,6 +1855,7 @@ execution:
       paths:
         - datus/storage/semantic_model/
       targets:
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/storage/
@@ -1865,6 +1882,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
@@ -1901,6 +1919,7 @@ execution:
         - datus/tools/llms_tools/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
         - tests/unit_tests/tools/llms_tools/
     - id: datus-tools-output_tools
       paths: [datus/tools/output_tools/]
@@ -1923,6 +1942,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/test_tool_result_store.py
@@ -2211,6 +2231,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/gateway/adapters/test_wecom.py
+        - tests/unit_tests/gateway/test_bridge.py
         - tests/unit_tests/models/test_base.py
     - id: skill-payloads
       paths:
@@ -2277,6 +2298,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
         - tests/unit_tests/tools/
@@ -2377,6 +2399,8 @@ execution:
       paths:
         - datus/agent/node/feedback_agentic_node.py
       targets:
+        - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
+        - tests/unit_tests/agent/node/test_agentic_node_tool_lifecycle.py
         - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
         - tests/unit_tests/agent/node/test_feedback_agentic_node.py
         - tests/unit_tests/agent/node/test_node.py
@@ -2387,6 +2411,7 @@ execution:
         - tests/unit_tests/api/test_service.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_print_mode.py
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
       rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
         keep their broader owners.
     - id: leaf-agent-node-visual-artifact-dashboard-html-renderer
@@ -2516,6 +2541,7 @@ execution:
         - tests/unit_tests/cli/test_repl.py
         - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/

@@ -53,7 +53,12 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             query = "SELECT SUM(amount) AS total FROM orders"
             server.enqueue(
                 tool_call("execute_sql", {"sql": query, "datasource": "source_a"}),
-                answer(json.dumps({"status": "skipped", "skip_reason": "no_semantic_change", "output": "A:111"})),
+                tool_call(
+                    "submit_semantic_delivery",
+                    {"status": "skipped", "skip_reason": "no_semantic_change", "output": "A:111"},
+                    "delivery_a",
+                ),
+                answer("A:111"),
             )
             node.input = SemanticNodeInput(user_message="Read source A total; do not change any semantic assets.")
             first = [a async for a in node.execute_stream(ActionHistoryManager())]
@@ -111,7 +116,12 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
                 ),
                 tool_call("upsert_osi_datasets", {"path": target, "datasets_json": [_orders_dataset()]}, "dataset_b"),
                 tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric_b"),
-                answer(json.dumps({"status": "generated", "output": "B total:777; saved its revenue metric."})),
+                tool_call(
+                    "submit_semantic_delivery",
+                    {"status": "generated", "output": "B total:777; saved its revenue metric."},
+                    "delivery_b",
+                ),
+                answer("B total:777; saved its revenue metric."),
             )
             node.input = SemanticNodeInput(
                 user_message="Now use source B, read its total and create its revenue metric."
@@ -145,12 +155,23 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             assert (Path(config.project_root) / target).is_file()
             assert not list(config.path_manager.semantic_model_path("source_a").glob("*.yml"))
             assert _catalog_names(node.semantic_tools.list_metrics().result) == {"revenue"}
+            catalog = node.semantic_tools.list_metrics(datasource="source_b")
+            assert catalog.success == 1, catalog.error
+            assert _catalog_names(catalog.result) == {"revenue"}
+            detail = node.semantic_tools.get_metric("revenue", datasource="source_b")
+            assert detail.success == 1, detail.error
+            assert "orders" in detail.result
             assert MetricRAG(config, datasource_id="source_a").get_metrics_size() == 0
-            result = node.semantic_tools.query_metrics(metrics=["revenue"])
+            result = node.semantic_tools.query_metrics(metrics=["revenue"], datasource="source_b")
             assert result.success == 1, result.error
             cached = node.semantic_tools.get_cached_query_metrics_result(
                 parse_query_result_text(result.result).result_id
             )
+            page = node.semantic_tools.get_query_metrics_result(
+                parse_query_result_text(result.result).result_id, datasource="source_b"
+            )
+            assert page.success == 1, page.error
+            assert page.result["csv"] == cached["csv"]
             rows = list(csv.DictReader(io.StringIO(cached["csv"])))
             assert len(rows) == 1
             assert float(rows[0]["revenue"]) == 777

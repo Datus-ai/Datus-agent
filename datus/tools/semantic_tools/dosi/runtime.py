@@ -35,10 +35,12 @@ from datus.tools.semantic_tools.dosi.engine import (
     binding_supports_ontology,
     datus_extension_version,
     load_binding,
+    resolve_model_files,
 )
 from datus.tools.semantic_tools.dosi.errors import (
     SemanticValidationException,
     raise_mapped,
+    validation_error_from_query_error,
 )
 from datus.tools.semantic_tools.dosi.model import (
     document_model_names,
@@ -48,7 +50,7 @@ from datus.tools.semantic_tools.dosi.model import (
     queryable_grains,
     validation_diagnostics,
 )
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError, SemanticCoreException
 from datus.tools.semantic_tools.models import (
     DimensionInfo,
     MetricDefinition,
@@ -487,6 +489,7 @@ class DosiRuntime:
         handles, metric_to_path, _ = self._catalog()
         path = metric_to_path.get(metric_name)
         if path is None:
+            self._raise_for_unavailable_metrics([metric_name])
             candidates = ", ".join(sorted(metric_to_path))
             raise SemanticValidationException(
                 SemanticValidationError(
@@ -537,7 +540,7 @@ class DosiRuntime:
         handle = await asyncio.to_thread(self._handle_for_metrics, metrics)
         engine = await asyncio.to_thread(handle.get)
         dimensions = list(dimensions or [])
-        # Fetched off the event loop; _build_query stays pure (no engine I/O).
+        # Fetch native metadata off the event loop.
         dimension_rows = await asyncio.to_thread(engine.dimensions)
         metric_rows = await asyncio.to_thread(engine.metrics)
         dataset_names: List[str] = []
@@ -546,7 +549,8 @@ class DosiRuntime:
             concept_time = await asyncio.to_thread(self._concept_time_dimensions, engine, dimensions)
             dimension_rows = [*dimension_rows, *({"name": name, "is_time": True} for name in sorted(concept_time))]
 
-        query = self._build_query(
+        query = await asyncio.to_thread(
+            self._build_query,
             dimension_rows,
             metric_rows,
             metrics=metrics,
@@ -559,6 +563,7 @@ class DosiRuntime:
             order_by=order_by,
             params=params,
             context_filter=context_filter,
+            metric_dimensions=engine.dimensions,
         )
         time_fields = self._query_time_dimensions(dimension_rows, dimensions)
         # Reuse the engine's field roles and the exact grains sent in this query.
@@ -627,14 +632,13 @@ class DosiRuntime:
                 },
             )
         except Exception as exc:  # noqa: BLE001 - mapped to typed errors below
-            # A SemanticValidationException (raised only by _build_query, before
-            # this try) is not an engine error; raise_mapped re-raises it as-is.
             raise_mapped(
                 exc,
                 binding,
                 requested_metrics=metrics,
                 requested_dimensions=dimensions,
                 requested_time_granularity=time_granularity,
+                metric_date_range=bool(time_start or time_end),
             )
             raise  # unreachable; raise_mapped always raises
 
@@ -942,7 +946,7 @@ class DosiRuntime:
             )
 
         all_model_paths = [path for path, _ in handles]
-        model_paths = list(all_model_paths)
+        model_paths = [self.config.semantic_model_path] if self.config.semantic_model_path else list(all_model_paths)
         if semantic_model_name:
             selected, available = self._find_model_paths(model_paths, semantic_model_name)
             if len(model_paths) == 1:
@@ -1088,12 +1092,19 @@ class DosiRuntime:
                     )
                 )
 
-        relevant_identity_paths = set(model_paths) if semantic_model_name or scope == "semantic_model" else None
-        identity_issues = await asyncio.to_thread(
-            self._cross_file_identity_issues,
-            all_model_paths,
-            relevant_paths=relevant_identity_paths,
-        )
+        if self.config.semantic_model_path and self.config.semantic_models_path:
+            identity_issues = await asyncio.to_thread(
+                self.datasource_identity_issues,
+                Path(self.config.semantic_models_path),
+                Path(self.config.semantic_model_path),
+            )
+        else:
+            relevant_identity_paths = set(model_paths) if semantic_model_name or scope == "semantic_model" else None
+            identity_issues = await asyncio.to_thread(
+                self._cross_file_identity_issues,
+                all_model_paths,
+                relevant_paths=relevant_identity_paths,
+            )
         issues.extend(identity_issues)
         valid = valid and not identity_issues
         if len(contract_digests) > 1:
@@ -1214,68 +1225,80 @@ class DosiRuntime:
         return matches, sorted(set(available))
 
     @classmethod
+    def datasource_identity_issues(
+        cls, directory: Path, target: Path, *, candidate: dict[str, Any] | None = None
+    ) -> List[ValidationIssue]:
+        """Read live flat model identities in one datasource, scoped to the target."""
+        directory = directory.resolve()
+        target_path = str(target.resolve())
+        try:
+            paths = resolve_model_files(DosiConfig(semantic_models_path=str(directory)))
+        except NoSemanticModelFilesError:
+            paths = []
+        return cls._cross_file_identity_issues(
+            [target_path, *(path for path in paths if Path(path).resolve().is_relative_to(directory))],
+            relevant_paths={target_path},
+            candidate_documents={target_path: candidate} if candidate is not None else None,
+            disclose_paths=False,
+        )
+
+    @classmethod
     def _cross_file_identity_issues(
         cls,
         model_paths: List[str],
         *,
         relevant_paths: Optional[set[str]] = None,
+        candidate_documents: dict[str, dict[str, Any]] | None = None,
+        disclose_paths: bool = True,
     ) -> List[ValidationIssue]:
-        """Return global identity conflicts relevant to the validation scope.
-
-        Full validation reports every cross-file conflict. Targeted validation
-        passes the selected file paths so it rejects conflicts involving the
-        target without surfacing unrelated conflicts between sibling models.
-        """
-        model_owners: Dict[str, str] = {}
-        metric_owners: Dict[str, str] = {}
+        """Return global identity conflicts relevant to the validation scope."""
+        paths = list(dict.fromkeys(str(Path(path).resolve()) for path in model_paths))
+        if relevant_paths is not None:
+            relevant_paths = {str(Path(path).resolve()) for path in relevant_paths}
+            # A selected owner must be seen before conflicting siblings so it
+            # participates even when several peers already share the name.
+            paths.sort(key=lambda path: path not in relevant_paths)
+        owners: dict[tuple[str, str], str] = {}
         issues: List[ValidationIssue] = []
-        for model_path in model_paths:
-            try:
-                document = load_document(model_path)
-            except (OSError, TypeError, ValueError, yaml.YAMLError):
-                continue
+        for model_path in paths:
+            document = (candidate_documents or {}).get(model_path)
+            if document is None:
+                try:
+                    document = load_document(model_path)
+                except (OSError, TypeError, ValueError, yaml.YAMLError):
+                    continue
             for model in iter_semantic_models(document):
-                model_name = str(model.get("name") or "").strip()
-                if model_name:
-                    owner = model_owners.get(model_name)
-                    if owner and owner != model_path:
-                        if relevant_paths is None or relevant_paths.intersection({owner, model_path}):
-                            issues.append(
-                                ValidationIssue(
-                                    severity="error",
-                                    message=(
-                                        "duplicate_semantic_model: "
-                                        f"{model_name!r} is declared in {owner!r} "
-                                        f"and {model_path!r}"
-                                    ),
-                                    location="semantic_model",
-                                )
-                            )
-                    else:
-                        model_owners[model_name] = model_path
-                for metric in model.get("metrics") or []:
-                    if not isinstance(metric, dict):
+                metrics = model.get("metrics")
+                names = [
+                    ("semantic_model", str(model.get("name") or "").strip()),
+                    *(
+                        ("metrics", str(metric.get("name") or "").strip())
+                        for metric in (metrics if isinstance(metrics, list) else [])
+                        if isinstance(metric, dict)
+                    ),
+                ]
+                for location, name in names:
+                    if not name:
                         continue
-                    metric_name = str(metric.get("name") or "").strip()
-                    if not metric_name:
+                    owner = owners.setdefault((location, name), model_path)
+                    if owner == model_path or (
+                        relevant_paths is not None and relevant_paths.isdisjoint({owner, model_path})
+                    ):
                         continue
-                    owner = metric_owners.get(metric_name)
-                    if owner and owner != model_path:
-                        if relevant_paths is None or relevant_paths.intersection({owner, model_path}):
-                            issues.append(
-                                ValidationIssue(
-                                    severity="error",
-                                    message=(
-                                        f"duplicate_metric: {metric_name!r} is "
-                                        f"declared in {owner!r} and {model_path!r}; "
-                                        "metric names must be unique within a "
-                                        "datasource"
-                                    ),
-                                    location="metrics",
-                                )
-                            )
+                    if location == "metrics":
+                        message = (
+                            f"duplicate_metric: {name!r} is declared in {owner!r} and {model_path!r}; "
+                            "metric names must be unique within a datasource"
+                            if disclose_paths
+                            else f"duplicate_metric: {name!r} conflicts with another artifact in this datasource"
+                        )
                     else:
-                        metric_owners[metric_name] = model_path
+                        message = (
+                            f"duplicate_semantic_model: {name!r} is declared in {owner!r} and {model_path!r}"
+                            if disclose_paths
+                            else f"duplicate_semantic_model: {name!r} conflicts with another artifact in this datasource"
+                        )
+                    issues.append(ValidationIssue(severity="error", message=message, location=location))
         return issues
 
     def _catalog(
@@ -1369,16 +1392,20 @@ class DosiRuntime:
         Only inspect failed models on a catalog miss. Raw declarations identify
         the affected metrics; they never make an invalid model queryable. Using
         the live handles also picks up repaired files and dependency changes.
+        A loaded model leaves a metric that does not compile out of its
+        catalog; asked for that metric by name, Dosi says why.
         """
         _, handles = self._registry.snapshot()
         affected: set[str] = set()
         errors: Dict[str, str] = {}
+        loaded: List[tuple[str, Any]] = []
         for model_path, handle in handles:
             try:
-                handle.get()
+                engine = handle.get()
             except SemanticCoreException as exc:
                 error = str(exc)
             else:
+                loaded.append((model_path, engine))
                 continue
             try:
                 document = load_document(model_path)
@@ -1412,6 +1439,25 @@ class DosiRuntime:
                     detail={"model_errors": errors},
                 )
             )
+        query_error = getattr(load_binding(), "QueryError", None) if loaded else None
+        for name in dict.fromkeys(metrics):
+            for model_path, engine in loaded:
+                try:
+                    engine.metric(name)
+                except Exception as exc:  # noqa: BLE001 - only a better reason: the unknown-metric error still stands
+                    if query_error is None or not isinstance(exc, query_error) or exc.code == "unknown_metric":
+                        continue
+                    payload = validation_error_from_query_error(exc, requested_metrics=[name])
+                    raise SemanticValidationException(
+                        payload.model_copy(
+                            update={
+                                "message": f"{model_path}: {payload.message}",
+                                "hint": payload.hint or "Repair the metric definition and retry.",
+                                "detail": {**(payload.detail or {}), "model_path": model_path},
+                            }
+                        )
+                    ) from exc
+                break
 
     @staticmethod
     def _field_names_among(names: List[str], handles: tuple[tuple[str, EngineHandle], ...]) -> List[str]:
@@ -1633,8 +1679,9 @@ class DosiRuntime:
         order_by: Optional[List[str]],
         params: Optional[Dict[str, Any]] = None,
         context_filter: Optional[str] = None,
+        metric_dimensions: Callable[[str], List[Dict[str, Any]]] | None = None,
     ) -> Dict[str, Any]:
-        """Assemble the engine's MetricQuery dict. Pure: no engine I/O."""
+        """Assemble the engine query, requesting metric metadata only for grain guidance."""
         del metric_rows  # Kept for backward-compatible direct-call tests/callers.
         time_dimensions = self._query_time_dimensions(dimension_rows, dimensions)
 
@@ -1649,27 +1696,27 @@ class DosiRuntime:
             group_by.append(item)
 
         if time_granularity and not grain_attached:
-            time_dimension_names = {row["name"] for row in dimension_rows if row.get("is_time")}
-            model_time_dims = ["metric_time", *sorted(time_dimension_names)]
+            required_dimensions: list[str] = []
+            if metrics and metric_dimensions is not None:
+                try:
+                    time_fields = [
+                        {row["name"] for row in metric_dimensions(metric) if row.get("is_time")}
+                        for metric in dict.fromkeys(metrics)
+                    ]
+                    required_dimensions = sorted(set.intersection(*time_fields))
+                except Exception:  # Metadata may be unavailable for a selected metric.
+                    logger.debug("Could not determine common time dimensions for grain guidance", exc_info=True)
             raise SemanticValidationException(
                 SemanticValidationError(
                     code="time_grain_required",
                     metrics=list(metrics),
-                    required_dimensions=model_time_dims,
+                    required_dimensions=required_dimensions,
                     required_time_granularity=time_granularity,
-                    suggested_retry=(
-                        {
-                            "metrics": list(metrics),
-                            "dimensions": dimensions + model_time_dims[:1],
-                            "time_granularity": time_granularity,
-                        }
-                        if model_time_dims
-                        else None
-                    ),
+                    suggested_retry=None,
                     message=(
-                        "time_granularity was given but no requested dimension is a "
-                        "time dimension | time dimensions: "
-                        f"{', '.join(model_time_dims)}"
+                        "time_granularity requires a time grouping in dimensions. Choose the business time "
+                        "dimension using the metric or dataset metadata. If you only need a total over the "
+                        "date range and the metric allows it, omit time_granularity."
                     ),
                 )
             )

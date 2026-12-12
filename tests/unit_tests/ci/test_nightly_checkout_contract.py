@@ -124,6 +124,10 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
     assert report["executed"] == ([] if skip == "setup" else ["test_product.py::test_product"])
     assert report["exit_code"] == (1 if skip else 0)
     assert report["outcomes"] == {"test_product.py::test_product": "skipped" if skip else "passed"}
+    detail = report["case_details"]["test_product.py::test_product"]
+    assert detail["duration_seconds"] > 0
+    # Skipped cases carry the unavailable reason; passing cases carry no skip reason.
+    assert ("unavailable" in detail.get("skip_reason", "")) is bool(skip)
 
 
 def test_nightly_preserves_checkout_packages_after_locked_sync():
@@ -133,7 +137,11 @@ def test_nightly_preserves_checkout_packages_after_locked_sync():
     assert "uv sync --locked" in workflow
     assert "uv run --no-sync python ci/verify_nightly_adapter_sources.py" in workflow
     assert "uv pip check" in workflow
-    assert "uv run --no-sync playwright install --with-deps chromium" in workflow
+    assert "uv run --no-sync playwright install chromium" in workflow
+    # System packages come from apt only when Chromium cannot launch, so a broken
+    # dpkg state on the self-hosted runner does not fail every nightly.
+    fallback = workflow.index("if ! uv run --no-sync python -c")
+    assert workflow.index("uv run --no-sync playwright install-deps chromium") > fallback
 
 
 @pytest.mark.parametrize("force", [None, "1", "0"])
@@ -460,24 +468,42 @@ def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
     assert "p0_plan" not in script
 
 
-@pytest.mark.parametrize("workers, expected", [(None, "2"), ("3", "3")])
-def test_nightly_unit_workers_are_bounded_on_every_runner(workers, expected):
-    command = next(
-        line for line in NIGHTLY_SCRIPT.read_text().splitlines() if line.startswith('run_logged "Full Unit Tests"')
+@pytest.mark.parametrize(
+    "group_filter, workers, expected_workers",
+    [("", None, "2"), ("^Full Unit Tests$", "3", "3")],
+)
+def test_nightly_unit_selection_and_worker_limit(group_filter, workers, expected_workers):
+    script = NIGHTLY_SCRIPT.read_text()
+    start = script.index("UNIT_TEST_TARGETS=(")
+    end = script.index("\n", script.index('run_logged "Full Unit Tests"', start))
+    command = "\n".join(
+        [_bash_function_source("should_run_group"), 'run_logged() { printf "%s\\n" "$@"; }', script[start:end]]
     )
-    env = {**os.environ, "UNIT_TEST_HOME": "/tmp/unit-home", "UNIT_TEST_PROJECT_ROOT": "/tmp/unit-workspace"}
+    env = {
+        **os.environ,
+        "UNIT_TEST_HOME": "/tmp/unit-home",
+        "UNIT_TEST_PROJECT_ROOT": "/tmp/unit-workspace",
+        "NIGHTLY_GROUP_FILTER": group_filter,
+    }
     env.pop("NIGHTLY_UNIT_WORKERS", None)
     if workers is not None:
         env["NIGHTLY_UNIT_WORKERS"] = workers
     result = subprocess.run(
-        ["bash", "-c", 'run_logged() { printf "%s\\n" "$@"; }; ' + command],
+        ["bash", "-eu", "-c", command],
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
     args = result.stdout.splitlines()
-    assert args[args.index("-n") + 1] == expected
+    assert args[args.index("-n") + 1] == expected_workers
+    assert "tests/unit_tests/" in args
+    if group_filter:
+        assert "--deselect" not in args
+    else:
+        assert args[args.index("--deselect") + 1] == (
+            "tests/unit_tests/tools/registry/test_capabilities.py::test_generated_catalog_matches_source"
+        )
 
 
 def test_nightly_filter_requires_a_matching_group():
