@@ -1,0 +1,59 @@
+"""Project decision authoring tools backed by the Studio file host."""
+
+from collections.abc import Callable
+from typing import Any
+
+from datus.tools.func_tool.base import FuncToolResult, tool_schema
+from datus.tools.registry.contracts import tool_contract
+
+
+class DecisionAuthoringTools:
+    permission_category = "artifact_tools"
+
+    def __init__(self, host: Any):
+        self.host = host
+
+    @staticmethod
+    def _call(operation: Callable, **kwargs: Any) -> FuncToolResult:
+        try:
+            return FuncToolResult(result=operation(**kwargs))
+        except (ValueError, OSError) as exc:
+            return FuncToolResult(success=0, error=str(exc))
+
+    @tool_contract(access="write", direct_call=False)
+    def start_new_decision(self, slug: str, name: str, description: str) -> FuncToolResult:
+        """Create a new decisions/<slug>/manifest.json. Use the returned slug and fileDigest when saving."""
+        return self._call(self.host.create, slug=slug, name=name, description=description)
+
+    @tool_contract(access="read", direct_call=False)
+    def read_decision(self, decision_slug: str) -> FuncToolResult:
+        """Read an existing decision's files and current fileDigest before revising it."""
+        return self._call(self.host.read_files, slug=decision_slug)
+
+    @tool_schema(strict_mode=False)
+    @tool_contract(access="write", direct_call=False)
+    def save_decision(
+        self,
+        decision_slug: str,
+        code: str,
+        model_path: str,
+        locale: str,
+        labels: dict[str, str],
+        base_digest: str,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> FuncToolResult:
+        """Validate and save one static decision. Use the project's model path, stable outcome/parameter labels
+        and the fileDigest from start_new_decision or read_decision. Returns the saved definition and tree.
+        """
+        return self._call(
+            self.host.save,
+            slug=decision_slug,
+            code=code,
+            model_path=model_path,
+            locale=locale,
+            labels=labels,
+            base_digest=base_digest,
+            name=name,
+            description=description,
+        )

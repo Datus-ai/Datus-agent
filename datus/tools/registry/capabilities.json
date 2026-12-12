@@ -1,6 +1,16 @@
 {
   "schema_version": 1,
   "tools": {
+    "artifact_tools.read_decision": {
+      "access": "read",
+      "companion_of": null,
+      "direct_call": false
+    },
+    "artifact_tools.save_decision": {
+      "access": "write",
+      "companion_of": null,
+      "direct_call": false
+    },
     "artifact_tools.save_metric_query": {
       "access": "restricted",
       "companion_of": null,
@@ -23,6 +33,11 @@
     },
     "artifact_tools.start_new_dashboard": {
       "access": "restricted",
+      "companion_of": null,
+      "direct_call": false
+    },
+    "artifact_tools.start_new_decision": {
+      "access": "write",
       "companion_of": null,
       "direct_call": false
     },
