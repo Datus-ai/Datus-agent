@@ -21,9 +21,12 @@ Tests cover:
 NO MOCK EXCEPT LLM. All objects are real backed by real SQLite in tmp_path.
 """
 
+import asyncio
 import json
 import os
 import sqlite3
+import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +36,7 @@ from agents.extensions.memory import AdvancedSQLiteSession
 
 from datus.models.session_manager import (
     SessionManager,
+    close_in_worker_thread,
     extract_agent_from_session_id,
     session_matches_agent,
 )
@@ -272,6 +276,42 @@ def _read_messages(session_dir, session_id):
 # ---------------------------------------------------------------------------
 # Fixture
 # ---------------------------------------------------------------------------
+
+
+def _open_connections_from_worker_threads(session, count: int = 8) -> list:
+    """Write through the SDK from several worker threads and return the connections it opened."""
+
+    async def write():
+        await asyncio.gather(*(session.add_items([{"role": "user", "content": f"m{i}"}]) for i in range(count)))
+
+    run_async(write())
+    connections = list(session._connections)
+    assert connections
+    return connections
+
+
+@pytest.mark.asyncio
+async def test_close_in_worker_thread_runs_a_queued_close_after_repeated_cancellation(monkeypatch):
+    """A close still queued for a worker thread runs even if the caller is cancelled twice."""
+    release = asyncio.Event()
+    ran = []
+
+    async def queued_to_thread(func):
+        await release.wait()  # the executor is busy; this close waits its turn
+        return func()
+
+    monkeypatch.setattr(asyncio, "to_thread", queued_to_thread)
+    waiter = asyncio.create_task(close_in_worker_thread(lambda: ran.append("closed")))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert ran == ["closed"]
 
 
 @pytest.fixture
@@ -554,6 +594,18 @@ class TestSessionManagerExecution:
 
         sm.delete_session("to-delete")
         assert "to-delete" not in sm._sessions
+
+    def test_delete_session_closes_cached_connections(self, sm):
+        """delete_session closes the cached session before removing its files."""
+        session = sm.get_session("delete-open")
+        connections = _open_connections_from_worker_threads(session)
+
+        sm.delete_session("delete-open")
+
+        assert "delete-open" not in sm._sessions
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
 
     def test_delete_session_non_cached_does_not_raise(self, sm):
         """delete_session for a session not in cache does not raise."""
@@ -851,6 +903,72 @@ class TestSessionManagerExecution:
         sm.close_all_sessions()
         assert os.path.isfile(db1)
         assert os.path.isfile(db2)
+
+    def test_close_all_sessions_closes_connections_while_session_is_referenced(self, sm_custom):
+        """Connections close even when a caller still holds the session object.
+
+        The SDK keeps one connection per worker thread until ``close()``; a
+        dropped-but-referenced session previously kept them all open.
+        """
+        session = sm_custom.get_session("chat_session_leaky")
+        connections = _open_connections_from_worker_threads(session)
+
+        sm_custom.close_all_sessions()
+
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        assert session._connections == set()
+
+    def test_close_all_sessions_keeps_closing_after_a_failure(self, sm_custom):
+        """One session failing to close does not leave the others open."""
+        broken = sm_custom.get_session("broken")
+        healthy = sm_custom.get_session("healthy")
+        connections = _open_connections_from_worker_threads(healthy)
+
+        def fail():
+            raise RuntimeError("close failed")
+
+        broken.close = fail
+        sm_custom.close_all_sessions()
+
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        assert sm_custom._sessions == {}
+
+    @pytest.mark.asyncio
+    async def test_aclose_all_sessions_waits_for_the_sqlite_lock_off_the_event_loop(self, sm_custom):
+        """A close blocked on the session lock must not stall other coroutines on the loop."""
+        session = sm_custom.get_session("busy")
+        await session.add_items([{"role": "user", "content": "hello"}])
+        connections = list(session._connections)
+        lock_held, release = threading.Event(), threading.Event()
+
+        def hold_session_lock():
+            with session._lock:
+                lock_held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_session_lock)
+        holder.start()
+        assert lock_held.wait(5)
+
+        closing = asyncio.create_task(sm_custom.aclose_all_sessions())
+        started = time.monotonic()
+        await asyncio.sleep(0.01)
+        tick = time.monotonic() - started
+        still_waiting = not closing.done()
+        release.set()
+        await closing
+        holder.join(5)
+
+        assert tick < 0.5
+        assert still_waiting
+        assert sm_custom._sessions == {}
+        for conn in connections:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
 
 
 # ===========================================================================
@@ -2313,6 +2431,18 @@ class TestCopySession:
 
         assert new_id.startswith("gen_sql_session_")
         assert new_id != source_id
+
+    def test_copy_session_releases_its_schema_session(self, sm):
+        """Only the cached copy keeps a reference to the new file; the schema helper is closed."""
+        source_id = "chat_session_abc12345"
+        self._setup_source_session(sm, source_id, [{"role": "user", "content": "Hello"}])
+
+        new_id = sm.copy_session(source_id, "gen_sql")
+
+        new_path = Path(sm.session_dir, f"{new_id}.db").resolve()
+        assert AdvancedSQLiteSession._file_lock_counts[new_path] == 1
+        sm.close_all_sessions()
+        assert new_path not in AdvancedSQLiteSession._file_lock_counts
 
     def test_copy_session_preserves_all_messages(self, sm):
         """All messages from the source session are copied to the new session."""

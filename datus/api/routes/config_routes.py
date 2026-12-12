@@ -180,6 +180,7 @@ async def list_datasources_endpoint(
             name=name,
             type=(db_config.type.value if hasattr(db_config.type, "value") else str(db_config.type)),
             is_current=(name == current),
+            datasource_id=getattr(db_config, "datasource_id", None),
             # Namespaces, not credentials: a client needs them to open a session on
             # the datasource's configured schema instead of the first one it lists.
             catalog=_namespace(db_config, "catalog"),

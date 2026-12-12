@@ -21,34 +21,35 @@ def test_generated_identity_is_stable_and_preserves_extension_metadata():
     metric = {
         "name": "revenue",
         "custom_extensions": [
-            {"vendor_name": "OTHER", "data": "opaque metadata"},
+            {"vendor_name": "OTHER", "data": '{"other":true}'},
             {"vendor_name": "DATUS", "data": '{"v":"1.2","subject_path":["sales"],"unit":"USD"}'},
         ],
     }
     assert ensure_metric_uid(metric)
     assert re.fullmatch(r"[a-z][a-z0-9]{23}", metric_uid(metric))
-    payload = json.loads(metric["custom_extensions"][1]["data"])
+    payload = metric["nonportable_extensions"][1]["data"]
     assert {key: value for key, value in payload.items() if key != "uid"} == {
         "v": "1.2",
         "subject_path": ["sales"],
         "unit": "USD",
     }
-    assert metric["custom_extensions"][0] == {"vendor_name": "OTHER", "data": "opaque metadata"}
+    assert metric["nonportable_extensions"][0] == {"vendor_name": "OTHER", "data": {"other": True}}
     original = copy.deepcopy(metric)
     assert not ensure_metric_uid(metric)
     assert metric == original
 
 
 @pytest.mark.parametrize("incoming", [None, "", "different", "az4a98xxat96iws9zmbrgj3a"])
-def test_existing_identity_wins_over_model_output(incoming):
+@pytest.mark.parametrize("previous_uid", [UID[:22], UID])
+def test_existing_identity_wins_over_model_output(incoming, previous_uid):
     candidate = _metric(incoming)
-    assert ensure_metric_uid(candidate, _metric())
-    assert metric_uid(candidate) == UID
+    assert ensure_metric_uid(candidate, _metric(previous_uid))
+    assert metric_uid(candidate) == previous_uid
 
 
-@pytest.mark.parametrize("uid", [123, "a" * 23, "a" * 25, "1" + "a" * 23, "A" + "a" * 23, "a" * 23 + "-"])
+@pytest.mark.parametrize("uid", [123, "a" * 19, "a" * 25, "1" + "a" * 23, "A" + "a" * 23, "a" * 23 + "-"])
 def test_invalid_identity_is_rejected(uid):
-    with pytest.raises(ValueError, match="24-character CUID2"):
+    with pytest.raises(ValueError, match="20-24 character CUID2"):
         ensure_metric_uid(_metric(uid))
 
 

@@ -326,7 +326,17 @@ jobs:
           uv run --no-sync python ci/verify_nightly_adapter_sources.py \
             --external-repos-root "$GITHUB_WORKSPACE/external"
           uv pip check
-          uv run --no-sync playwright install --with-deps chromium
+          # Install the browser without --with-deps: that flag runs apt as root on
+          # every nightly, so a broken dpkg state on the self-hosted runner fails
+          # the whole run even when the system libraries are already present.
+          # Only fall back to apt when Chromium genuinely cannot launch.
+          uv run --no-sync playwright install chromium
+          if ! uv run --no-sync python -c "from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              p.chromium.launch().close()"; then
+            echo "::warning::Chromium cannot launch; installing Playwright system dependencies via apt"
+            uv run --no-sync playwright install-deps chromium
+          fi
 
       - name: Prepare SQL policy Release
         id: policy_release

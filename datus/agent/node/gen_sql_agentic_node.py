@@ -984,9 +984,7 @@ def prepare_template_context(
     context["mcp_tools"] = node_config.mcp
     # Limited context support
     scoped_context = node_config.scoped_context
-    has_scoped_context = bool(
-        scoped_context and (scoped_context.tables or scoped_context.metrics or scoped_context.sqls)
-    )
+    has_scoped_context = bool(scoped_context and not scoped_context.is_empty)
 
     context["scoped_context"] = has_scoped_context
 

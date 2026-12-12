@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from weakref import WeakSet
 
@@ -92,10 +93,8 @@ class DatusService:
         self._chat = None
         self._cli = None
         self._datasource = None
-        # Keyed by sub-agent name, not a single slot: these two services carry a
-        # scope filter, and DatusServiceCache keys only on project, so one slot
-        # would serve the first caller's scope to every later sub-agent.
-        self._explorers: Dict[Optional[str], "ExplorerService"] = {}
+        # Explorers are scoped by sub-agent and data source within the project.
+        self._explorers: Dict[tuple[Optional[str], str], "ExplorerService"] = {}
         self._mcp = None
         self._kb = None
         self._visualization = None
@@ -266,25 +265,23 @@ class DatusService:
             message_args={"your_value": sub_agent_name, "field_name": "sub_agent_name"},
         )
 
-    def explorer_for(self, sub_agent_name: Optional[str] = None) -> "ExplorerService":
-        """ExplorerService scoped to ``sub_agent_name`` (``None`` = unscoped).
-
-        One instance per name. A single lazy slot would be worse than the
-        unscoped status quo: the first request's sub-agent would be cached and
-        every later request, whatever sub-agent it named, would silently read
-        through that scope. Wrong results, no error.
-
-        An unknown name raises and is never cached — see
-        :meth:`_require_known_sub_agent`.
-        """
+    def explorer_for(
+        self, sub_agent_name: Optional[str] = None, *, datasource_id: Optional[str] = None
+    ) -> "ExplorerService":
+        """Resolve an explorer without changing the shared project configuration."""
         self._require_known_sub_agent(sub_agent_name)
-        if sub_agent_name not in self._explorers:
+        current = self._agent_config.current_datasource
+        datasource = current if datasource_id is None else datasource_id
+        key = (sub_agent_name, datasource)
+        if key not in self._explorers:
             from datus.api.services.explorer_service import ExplorerService
 
-            self._explorers[sub_agent_name] = ExplorerService(
-                agent_config=self._agent_config, sub_agent_name=sub_agent_name
-            )
-        return self._explorers[sub_agent_name]
+            config = self._agent_config
+            if datasource != current:
+                config = copy(config)
+                config.current_datasource = datasource
+            self._explorers[key] = ExplorerService(agent_config=config, sub_agent_name=sub_agent_name)
+        return self._explorers[key]
 
     @property
     def explorer(self) -> "ExplorerService":

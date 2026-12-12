@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
+from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.configuration.agent_config import AgentConfig, DbConfig
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
@@ -110,6 +111,7 @@ def semantic_tools():
         mock_config.current_db_config.return_value = None
         mock_config.path_manager.semantic_model_path.return_value = "/tmp/models"
         tool = SemanticTools(agent_config=mock_config)
+        tool.metric_rag.datasource_id = mock_config.current_datasource
         return tool
 
 
@@ -1269,6 +1271,7 @@ def semantic_tools_with_runtime():
         config.current_db_config.return_value = None
         config.path_manager.semantic_model_path.return_value = "/tmp/models"
         tool = SemanticTools(agent_config=config)
+        tool.metric_rag.datasource_id = config.current_datasource
         mock_runtime = Mock()
         tool._runtime = mock_runtime
         return tool, mock_runtime
@@ -2951,6 +2954,171 @@ def test_cached_results_are_scoped_to_effective_policy_and_namespace(semantic_to
     bound.snapshot_json = '{"version":"tenant-1"}'
     bound.context_json = '{"database":"other"}'
     assert semantic_tools.get_cached_query_metrics_result(key) is None
+
+
+@pytest.fixture
+def grouped_tool(semantic_tools, monkeypatch):
+    from datus.schemas.agent_models import ScopedContext
+
+    scope = ScopedContext(
+        subjects_by_datasource={
+            "ns1": [],
+            "second": [{"kind": "metric", "path": ["Finance", "revenue"]}],
+        },
+        legacy_subjects_by_datasource={"ns1": ""},
+    )
+    config = semantic_tools.agent_config
+    config.services.datasources = {"ns1": object(), "second": object()}
+    config.sub_agent_config.side_effect = lambda name: {"scoped_context": scope.model_dump()}
+    semantic_tools.sub_agent_name = "ask"
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", lambda *a, **kw: Mock(_sub_agent_filter=None))
+    return semantic_tools, scope
+
+
+def test_grouped_record_pages_keep_datasource_and_policy_without_metric_names(grouped_tool, monkeypatch):
+    tool, scope = grouped_tool
+    tool.set_runtime_db_context({"datasource": "second"})
+    runtime = Mock()
+    runtime.select = AsyncMock(return_value=SimpleNamespace(columns=["id"], data=[{"id": 1}, {"id": 2}], metadata={}))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    policy = ["policy"]
+    monkeypatch.setattr(tool, "_policy_cache_scope", lambda: policy[0])
+    first = tool.select_records(from_concept="orders", fields=["id"], page_size=1)
+    assert first.success, first.error
+    result_id = _text(first).result_id
+    page = tool.select_records(result_id=result_id, offset=1, page_size=1)
+    assert page.success and _text(page).csv.splitlines() == ["id", "2"]
+    runtime.select.assert_awaited_once()
+    policy[0] = "new-policy"
+    assert not tool.select_records(result_id=result_id, offset=1, page_size=1).success
+    policy[0] = "policy"
+    scope.subjects_by_datasource.pop("second")
+    assert not tool.select_records(result_id=result_id, offset=1, page_size=1).success
+
+
+def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool, monkeypatch):
+    tool, scope = grouped_tool
+    scope.legacy_subjects_by_datasource["second"] = ""
+    source = tool._for_datasource("second")
+    assert source._query_cache_scope("unprotected") != tool._query_cache_scope("unprotected")
+    runtime = Mock(
+        query_metrics=AsyncMock(return_value=SimpleNamespace(columns=["revenue"], data=[{"revenue": 42}], metadata={}))
+    )
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtime, None))
+    result = tool.query_metrics(metrics=["revenue"], datasource="second")
+    assert result.success, result.error
+    key = _text(result).result_id
+    assert tool.get_cached_query_metrics_result(key) is None
+    assert tool.get_cached_query_metrics_result(key, use_query_datasource=True)["datasource"] == "second"
+    assert tool.get_query_metrics_result(key, datasource="second").success
+
+    node = AskMetricsAgenticNode.__new__(AskMetricsAgenticNode)
+    node.semantic_tools = tool
+    node.require_final_result_selection = True
+    node.result = SimpleNamespace(action_history=[])
+    workflow = SimpleNamespace(context=SimpleNamespace(sql_contexts=[]))
+    assert node.select_final_metric_result(key).success
+    assert node.update_context(workflow)["success"]
+    assert workflow.context.sql_contexts[0].sql_return.splitlines() == ["revenue", "42"]
+
+    monkeypatch.setattr(tool, "MAX_QUERY_METRICS_RESULT_CACHE_SIZE", 1)
+    tool._cache_query_metrics_result(["revenue"], [{"revenue": 12}], metric_names=["revenue"])
+    assert not tool.can_use_query_metrics_preview(key)
+    assert tool.can_use_query_metrics_preview(key, use_query_datasource=True)
+    scope.subjects_by_datasource.pop("second")
+    assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
+
+
+def test_explicit_current_datasource_uses_turn_runtime(semantic_tools, monkeypatch):
+    tool = semantic_tools
+    tool.set_runtime_db_context({"datasource": "turn_source"})
+    runtime = Mock(describe_dataset=AsyncMock(return_value={"description": "current orders"}))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    default = tool.get_dataset("orders")
+    assert default.success and "current orders" in default.result
+    assert tool.get_dataset("orders", datasource="turn_source") == default
+    assert not tool.get_dataset("orders", datasource=tool.agent_config.current_datasource).success
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_ungrouped_metric_paths_follow_the_turn_datasource(semantic_tools, monkeypatch, explicit):
+    tool = semantic_tools
+    tool.sub_agent_name = "analyst"
+    tool.agent_config.sub_agent_config.return_value = {"scoped_context": {"metrics": "Sales.*"}}
+    tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Sales", "Primary"]}]
+    secondary = Mock()
+    secondary.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Sales", "Secondary"]}]
+    reader_factory = Mock(return_value=secondary)
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", reader_factory)
+    runtime = Mock(list_metrics=AsyncMock(return_value=[SimpleNamespace(name="orders")]))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    tool.set_runtime_db_context({"datasource": "secondary"})
+    result = tool.list_metrics(datasource="secondary" if explicit else None)
+    assert result.success == 1, result.error
+    assert "Sales / Secondary" in result.result
+    reader_factory.assert_called_once_with(tool.agent_config, "analyst", datasource_id="secondary")
+
+
+@pytest.mark.parametrize(
+    "method, args",
+    [("query_metrics", {"metrics": ["orders"]}), ("select_records", {"from_concept": "sales", "fields": ["orders"]})],
+)
+def test_ungrouped_pages_remain_bound_to_the_executing_datasource(semantic_tools, monkeypatch, method, args):
+    tool = semantic_tools
+    source = tool.agent_config.current_datasource
+
+    async def execute(**kwargs):
+        tool.set_runtime_db_context({"datasource": "next"})
+        return SimpleNamespace(columns=["orders"], data=[{"orders": 8}, {"orders": 13}], metadata={})
+
+    runtime = Mock(select=AsyncMock(side_effect=execute), query_metrics=AsyncMock(side_effect=execute))
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    call = getattr(tool, method)
+    result = call(**args)
+    assert result.success == 1, result.error
+    key = _text(result).result_id
+    assert tool.get_query_metrics_result(key, datasource="next").success == 0
+    assert call(result_id=key, page_size=1).success == 0
+    tool.set_runtime_db_context({"datasource": source})
+    page = tool.get_query_metrics_result(key, offset=1, limit=1, datasource=source)
+    assert page.success == 1 and page.result["csv"].splitlines() == ["orders", "13"]
+
+
+def test_empty_group_denies_explicit_current_datasource(grouped_tool):
+    tool, scope = grouped_tool
+    scope.subjects_by_datasource.clear()
+    result = tool.get_dataset("orders", datasource="ns1")
+    assert not result.success and "outside the subject scope" in result.error
+
+
+def test_get_dataset_uses_the_selected_datasource_runtime(grouped_tool, monkeypatch):
+    tool, _ = grouped_tool
+    runtimes = {
+        source: Mock(describe_dataset=AsyncMock(return_value={"description": label}))
+        for source, label in [("ns1", "original definition"), ("second", "secondary definition")]
+    }
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtimes[self._query_datasource()], None))
+    assert "secondary definition" in tool.get_dataset("orders", datasource="second").result
+    assert "original definition" in tool.get_dataset("orders").result
+    assert not tool.get_dataset("orders", datasource="unknown").success
+
+
+@pytest.mark.parametrize("page_size", [None, 1])
+def test_query_metrics_rechecks_scope_after_hint_probes(grouped_tool, monkeypatch, page_size):
+    tool, scope = grouped_tool
+    runtime = Mock()
+
+    async def query(**kwargs):
+        if kwargs["dimensions"] == ["orders.store"]:
+            scope.subjects_by_datasource.pop("ns1")
+        return SimpleNamespace(columns=["revenue"], data=[{"revenue": 42}], metadata={})
+
+    runtime.query_metrics = AsyncMock(side_effect=query)
+    monkeypatch.setattr(tool, "_require_runtime", lambda _: (runtime, None))
+    result = tool.query_metrics(metrics=["revenue"], where="orders.store IN ('one', 'two')", page_size=page_size)
+    assert runtime.query_metrics.await_count == 2
+    assert not result.success
+    assert not tool._query_metrics_result_cache
 
 
 def test_cache_uses_execution_scope_without_rebinding(semantic_tools, monkeypatch):

@@ -1502,28 +1502,65 @@ class TestDBFuncToolIntegration:
         assert result.success == 1
         assert result.result["metadata"][0]["sample_rows"] == [{"id": "1", "total": "10"}]
 
-    @pytest.mark.parametrize(
-        ("tool_name", "guidance"),
-        [
-            (
-                "list_tables",
-                ("tables, views, and materialized views", "200 per page", "`snapshot_id`", "`offset`", "SHOW TABLES"),
-            ),
-            (
-                "describe_table",
-                ("all columns", "semantic model metadata", "without SQL preview compression", "DESCRIBE"),
-            ),
-        ],
-    )
-    def test_tool_transformation_integration(self, db_func_tool, tool_name, guidance):
+    @pytest.mark.parametrize("tool_name", ["list_tables", "list_databases", "list_schemas", "describe_table"])
+    def test_tool_transformation_integration(self, db_func_tool, tool_name):
         """Check the model-visible schema and discovery guidance for each tool."""
+        scoped_guidance = ("within scope", "Prefer this over", "system-catalog queries")
+        pagination_guidance = (
+            '"items"',
+            '"total": int',
+            '"has_more": bool',
+            '"extra"',
+            '"snapshot_id": str',
+            '"offset": int',
+            '"returned": int',
+            '"next_offset": int | None',
+            "`next_offset` is `null` on the last page",
+            "default to `page_size=200` with no hard upper limit",
+            "Python and MCP calls without pagination arguments return the complete list",
+            "When `has_more` is true",
+            "pass `result.extra.snapshot_id` as `snapshot_id`",
+            "`result.extra.next_offset` as `offset`",
+            "Keep filters unchanged",
+            "Omitted filters inherit their values from the snapshot",
+            "`page_size` can change",
+            "To change any filter, start a new query with `offset=0` and `snapshot_id=null`",
+        )
+        guidance = {
+            "list_tables": (
+                *scoped_guidance,
+                *pagination_guidance,
+                "tables, views, and materialized views",
+                "SHOW TABLES",
+                '{"type": "table|view|materialized_view", "qualified_name": str}',
+                "[db.][schema.]table",
+            ),
+            "list_databases": (*pagination_guidance, "databases accessible", '{"name": str}'),
+            "list_schemas": (*pagination_guidance, "schema names", '{"name": str}'),
+            "describe_table": (
+                *scoped_guidance,
+                "all columns",
+                "semantic model metadata",
+                "without SQL preview compression",
+                "DESCRIBE",
+            ),
+        }
+        pagination_params = {
+            "page_size": ("positive", "Agent default is 200", "no hard upper limit"),
+            "offset": ("0 for a new query", "result.extra.next_offset"),
+            "snapshot_id": ("result.extra.snapshot_id", "null for a new query"),
+        }
+        expected_params = {
+            "list_tables": pagination_params,
+            "list_databases": pagination_params,
+            "list_schemas": pagination_params,
+            "describe_table": {},
+        }
         tool = db_func_tool.to_function_tool(getattr(db_func_tool, tool_name))
 
         assert tool.name == tool_name
         description = " ".join(tool.description.split())
-        assert "within scope" in description
-        assert "Prefer this over" in description and "system-catalog queries" in description
-        for fragment in guidance:
+        for fragment in guidance[tool_name]:
             assert fragment in description
         assert hasattr(tool, "params_json_schema")
 
@@ -1533,6 +1570,11 @@ class TestDBFuncToolIntegration:
         assert "self" not in schema.get("properties", {})
         assert "self" not in schema.get("required", [])
         assert "catalog" not in schema.get("properties", {})
+
+        for param, fragments in expected_params[tool_name].items():
+            param_description = schema["properties"][param]["description"]
+            for fragment in fragments:
+                assert fragment in param_description
 
     def test_compression_integration(self, db_func_tool, mock_connector):
         """Test that read_query properly uses compression."""

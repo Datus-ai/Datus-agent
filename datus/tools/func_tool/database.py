@@ -293,7 +293,12 @@ class DBFuncTool(BulkQueryTools):
             if scope is not None and scope.tables_by_datasource is not None and scope.datasource:
                 from copy import copy
 
-                default_datasource = default_datasource or scope.datasource
+                default_datasource = default_datasource or (
+                    agent_config.current_datasource
+                    if scope.subjects_by_datasource is not None
+                    and agent_config.current_datasource in scope.tables_by_datasource
+                    else scope.datasource
+                )
                 if default_datasource not in scope.tables_by_datasource:
                     raise DatusException(
                         ErrorCode.COMMON_VALIDATION_FAILED,
@@ -354,14 +359,17 @@ class DBFuncTool(BulkQueryTools):
         self._field_order = self._determine_field_order()
         self._scoped_patterns = self._load_scoped_patterns(scoped_tables)
         self._tables_by_datasource = None
+        self._explicit_subject_sources = False
         if sub_agent_name:
             sub_config = self._load_sub_agent_config(sub_agent_name)
             if sub_config and sub_config.scoped_context:
                 self._tables_by_datasource = sub_config.scoped_context.tables_by_datasource
+                self._explicit_subject_sources = sub_config.scoped_context.subjects_by_datasource is not None
         if self._tables_by_datasource is not None:
             self._require_scoped_datasource(self._default_datasource)
             self._datasources = [name for name in self._datasources if name in self._tables_by_datasource]
-            self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
+            if not self._explicit_subject_sources or self._tables_by_datasource[self._default_datasource]:
+                self._scoped_patterns = self._patterns_for_connector(self._primary_connector)
         self._additional_scoped_patterns = (
             self._load_scoped_patterns(additional_scoped_tables) if additional_scoped_tables else []
         )
@@ -831,6 +839,11 @@ class DBFuncTool(BulkQueryTools):
         # the connector to the database (selects the file for a glob datasource).
         ds = datasource or self._default_datasource
         self._require_scoped_datasource(ds)
+        scopes = getattr(self, "_tables_by_datasource", None)
+        if getattr(self, "_explicit_subject_sources", False) and scopes is not None and not scopes[ds]:
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message=f"No tables are selected in datasource '{ds}'."
+            )
         db = database or (self._default_database if ds == self._default_datasource else "")
         key = (ds, db)
 
@@ -2043,19 +2056,27 @@ class DBFuncTool(BulkQueryTools):
         Use this when you need to discover what databases are available before querying.
         For finding specific tables by description, use search_table instead.
 
+        A paginated `result` has the shape `{"items": [{"name": str}, ...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of database names.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
+
         Args:
             catalog: Optional catalog to scope the lookup (dialect dependent).
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_sys: Set True to include system databases; defaults to False.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result as a list of database names ordered by the connector. On failure success=0 with
-            an explanatory error message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {"catalog": catalog, "datasource": datasource, "include_sys": include_sys}
         try:
@@ -2118,19 +2139,28 @@ class DBFuncTool(BulkQueryTools):
         Use this to explore schema structure when working with databases that have multiple schemas
         (e.g., PostgreSQL, Snowflake).
 
+        A paginated `result` has the shape `{"items": [{"name": str}, ...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of schema names.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
+
         Args:
             catalog: Optional catalog filter. Leave blank to rely on connector defaults.
             database: Optional database filter. Leave blank to rely on connector defaults.
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_sys: Set True to include system schemas; defaults to False.
-
-        Pagination:
-            Agent calls default to 200 records. Use page_size, offset and the returned
-            snapshot_id to continue without another catalog read. No page-size hard cap.
-            Direct calls without pagination arguments retain the complete list.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result holding the schema name list. On failure success=0 with an explanatory message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {"catalog": catalog, "database": database, "datasource": datasource, "include_sys": include_sys}
         try:
@@ -2174,8 +2204,22 @@ class DBFuncTool(BulkQueryTools):
         snapshot_id: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        List visible tables, views, and materialized views within scope (default 200 per page, continue with
-        `snapshot_id` and `offset`). Prefer this over SHOW TABLES or system-catalog queries.
+        List visible tables, views, and materialized views within scope.
+        Prefer this over SHOW TABLES or system-catalog queries.
+
+        A paginated `result` has the shape `{"items": [...], "total": int, "has_more": bool,
+        "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
+        `next_offset` is `null` on the last page.
+        Each item is `{"type": "table|view|materialized_view", "qualified_name": str}`.
+        `qualified_name` is `[db.][schema.]table`, prefixing only the levels the caller omitted.
+        For example, pass `database` and omit `schema_name` to get resolved `schema.table` names.
+        Agent calls default to `page_size=200` with no hard upper limit.
+        Python and MCP calls without pagination arguments return the complete list of these items.
+
+        When `has_more` is true, pass `result.extra.snapshot_id` as `snapshot_id` and
+        `result.extra.next_offset` as `offset` to continue without another catalog read. Keep filters unchanged.
+        Omitted filters inherit their values from the snapshot, and `page_size` can change.
+        To change any filter, start a new query with `offset=0` and `snapshot_id=null`.
 
         Args:
             catalog: Optional catalog filter.
@@ -2183,12 +2227,12 @@ class DBFuncTool(BulkQueryTools):
             schema_name: Optional schema filter.
             datasource: Optional datasource to route the query to. Defaults to the current datasource.
             include_views: When True (default) also include views and materialized views.
+            page_size: Maximum items per page as a positive integer. The Agent default is 200 with no hard upper limit.
+            offset: Zero-based item offset. Use 0 for a new query or `result.extra.next_offset` to continue.
+            snapshot_id: Use `result.extra.snapshot_id` to continue, or null for a new query.
 
         Returns:
-            FuncToolResult with result=[{"type": "table|view|materialized_view", "qualified_name": str}, ...].
-            ``qualified_name`` is ``[db.][schema.]table``, prefixing only the levels the caller did not pass
-            (e.g. pass ``database`` but not ``schema`` and each entry carries its resolved ``schema.table``).
-            On failure success=0 with an explanatory error message.
+            FuncToolResult with the requested page or complete list. On failure success=0 with an explanatory message.
         """
         query = {
             "catalog": catalog,

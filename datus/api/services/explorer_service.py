@@ -392,6 +392,7 @@ class ExplorerService:
                                         name=metric_name,
                                         type=SubjectNodeType.METRIC,
                                         subject_path=current_path + [metric_name],
+                                        datasource_id=self.datasource_id,
                                         children=None,
                                     )
                                     child_nodes.append(metric_node)
@@ -410,6 +411,7 @@ class ExplorerService:
                                         name=sql_name,
                                         type=SubjectNodeType.REFERENCE_SQL,
                                         subject_path=current_path + [sql_name],
+                                        datasource_id=self.datasource_id,
                                         children=None,
                                     )
                                     child_nodes.append(sql_node)
@@ -433,6 +435,7 @@ class ExplorerService:
                         name=name,
                         type=node_type,
                         subject_path=current_path,
+                        datasource_id=self.datasource_id,
                         children=child_nodes if child_nodes else None,
                     )
 
@@ -443,7 +446,9 @@ class ExplorerService:
             # Build subject nodes from tree root
             subject_nodes = build_subject_nodes(tree_structure)
 
-            return Result[SubjectListData](success=True, data=SubjectListData(subjects=subject_nodes))
+            return Result[SubjectListData](
+                success=True, data=SubjectListData(subjects=subject_nodes, datasource_id=self.datasource_id)
+            )
 
         except Exception as e:
             logger.error(f"Failed to get subject list: {e}")

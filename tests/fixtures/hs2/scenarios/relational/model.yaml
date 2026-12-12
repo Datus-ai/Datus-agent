@@ -102,9 +102,7 @@ metrics:
       expression: COUNT(DISTINCT orders.customer_id)
 - name: avg_order_value
   expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: SUM(orders.amount) / COUNT(orders.order_id)
+    sql: SUM(orders.amount) / COUNT(orders.order_id)
 - name: customer_count
   expression:
     dialects:

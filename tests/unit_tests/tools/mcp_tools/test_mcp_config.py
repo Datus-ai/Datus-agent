@@ -295,13 +295,13 @@ class TestMCPServerConfigFactory:
         )
         assert cfg.tool_filter is tf
 
-    def test_env_vars_expanded_in_headers(self):
+    def test_header_env_reference_preserved_in_config(self):
         with patch.dict(os.environ, {"AUTH_TOKEN": "mytoken"}):
             cfg = MCPServerConfig.from_config_format(
                 "srv", {"type": "sse", "url": "http://example.com", "headers": {"Authorization": "${AUTH_TOKEN}"}}
             )
         assert isinstance(cfg, SSEServerConfig)
-        assert cfg.headers["Authorization"] == "mytoken"
+        assert cfg.headers["Authorization"] == "${AUTH_TOKEN}"
 
     def test_invalid_type_string_raises(self):
         with pytest.raises(ValueError):

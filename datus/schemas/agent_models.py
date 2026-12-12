@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, StrictStr, ValidationInfo, field_validator
 
@@ -18,6 +18,19 @@ class ScopedContextLists(BaseModel):
         return bool(self.tables or self.metrics or self.sqls)
 
 
+class SubjectSelection(BaseModel):
+    kind: Literal["metric", "reference_sql"]
+    path: List[StrictStr] = Field(min_length=1)
+    include_descendants: bool = False
+
+    @field_validator("path")
+    @classmethod
+    def nonempty_parts(cls, path: List[str]) -> List[str]:
+        if any(not part.strip() for part in path):
+            raise ValueError("Subject path parts must not be empty")
+        return path
+
+
 class ScopedContext(BaseModel):
     datasource: Optional[str] = Field(default_factory=str, description="The datasource identifier")
     tables: Optional[str] = Field(default=None, init=True, description="Tables to be used by sub-agents")
@@ -25,6 +38,9 @@ class ScopedContext(BaseModel):
         default=None,
         description="Per-datasource table scopes; when set, unlisted datasources are inaccessible",
     )
+    subjects_by_datasource: Optional[Dict[str, List[SubjectSelection]]] = None
+    # Migrated subject patterns retain their original matcher inside one datasource.
+    legacy_subjects_by_datasource: Optional[Dict[str, str]] = None
     metrics: Optional[str] = Field(default=None, init=True, description="Metrics to be used by sub-agents")
     sqls: Optional[str] = Field(default=None, init=True, description="Reference SQL to be used by sub-agents")
     project_files: Optional[List[StrictStr]] = Field(default=None, description="Project-relative file paths or globs")
@@ -47,7 +63,13 @@ class ScopedContext(BaseModel):
     @property
     def is_empty(self) -> bool:
         """Whether no table, grouped datasource, metric, or SQL scope is configured."""
-        return self.tables_by_datasource is None and not self.tables and not self.metrics and not self.sqls
+        return (
+            self.tables_by_datasource is None
+            and self.subjects_by_datasource is None
+            and not self.tables
+            and not self.metrics
+            and not self.sqls
+        )
 
     def as_lists(self) -> ScopedContextLists:
         def _split(value: Optional[str]) -> List[str]:

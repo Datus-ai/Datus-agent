@@ -1,5 +1,6 @@
 """Tests for datus.api.services.explorer_service — catalog and subject tree."""
 
+import re
 from unittest.mock import MagicMock
 
 import pytest
@@ -1024,7 +1025,7 @@ class TestExplorerServiceOSIAuthoring:
     """OSI metrics are read/written through the semantic runtime (file source of
     truth), not reconstructed from / written as Legacy YAML."""
 
-    SAMPLE = """version: 0.2.0.dev0
+    SAMPLE = """version: 0.3.0.dev0
 name: sample_shop
 datasets:
   - name: raw_orders
@@ -1048,9 +1049,9 @@ metrics:
       dialects:
         - dialect: STARROCKS
           expression: COUNT(DISTINCT id)
-    custom_extensions:
+    nonportable_extensions:
       - vendor_name: DATUS
-        data: '{\"dataset\":\"raw_orders\",\"subject_path\":[\"operations\",\"daily\"]}'
+        data: {\"dataset\":\"raw_orders\",\"subject_path\":[\"operations\",\"daily\"]}
 """
 
     def _osi_runtime(self, tmp_path):
@@ -1310,8 +1311,8 @@ metrics:
             {
                 "name": "double_order_count",
                 "expression": {"dialects": [{"dialect": "STARROCKS", "expression": "COUNT(DISTINCT id) * 2"}]},
-                "custom_extensions": [
-                    {"vendor_name": "DATUS", "data": '{"derive":{"type":"compose","expr":"daily_order_count * 2"}}'}
+                "nonportable_extensions": [
+                    {"vendor_name": "DATUS", "data": {"derive": {"type": "compose", "expr": "daily_order_count * 2"}}}
                 ],
             }
         )
@@ -1814,15 +1815,20 @@ class TestExplorerServiceSemanticScope:
 @pytest.mark.asyncio
 async def test_metric_reads_use_request_local_model(real_agent_config, tmp_path):
     """Hub snapshots can differ from the project's saved semantic models."""
+    # The project's datasource is not StarRocks, and Dosi reads no other warehouse's
+    # dialect entry there, so these models write their expressions in expression.sql.
+    portable = re.sub(
+        r"dialects:\n\s+- dialect: STARROCKS\n\s+expression: (.+)", r"sql: \1", TestExplorerServiceOSIAuthoring.SAMPLE
+    )
     saved_dir = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
     saved_dir.mkdir(parents=True, exist_ok=True)
     (saved_dir / "saved.yml").write_text(
-        TestExplorerServiceOSIAuthoring.SAMPLE.replace("daily_order_count", "saved_order_count"),
+        portable.replace("daily_order_count", "saved_order_count"),
         encoding="utf-8",
     )
     snapshot = tmp_path / "hub_model.yml"
     snapshot.write_text(
-        TestExplorerServiceOSIAuthoring.SAMPLE.replace("daily_order_count", "hub_order_count"),
+        portable.replace("daily_order_count", "hub_order_count"),
         encoding="utf-8",
     )
 

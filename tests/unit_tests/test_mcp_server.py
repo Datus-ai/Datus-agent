@@ -15,7 +15,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -148,6 +148,106 @@ def context_manager(mock_config_manager):
     finally:
         mgr.close_all()
         mgr.tool_executor.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["static-http", "static-sse", "dynamic"])
+def test_network_mcp_sql_is_read_only(mode, real_agent_config, context_manager):
+    registry = [ToolClassConfig("db_tool", DBFuncTool, "has_db_tools")]
+    with (
+        patch("datus.mcp_server.load_agent_config", return_value=real_agent_config),
+        patch("datus.mcp_server.get_tool_registry", return_value=registry),
+    ):
+        if mode == "dynamic":
+            owner = context_manager._create_context("ns1", subagent=None)
+        else:
+            owner = DatusMCPServer("ns1")
+            assert not owner.db_tool.read_only
+            if mode == "static-http":
+                owner.get_streamable_http_app()
+            else:
+                owner.get_sse_app()
+        try:
+            db = owner.db_tool
+            assert db.read_only
+            assert db.execute_sql("SELECT 1").success == 1
+            for sql in ("INSERT INTO sample VALUES (1)", "CREATE TABLE sample (id INTEGER)"):
+                result = db.execute_sql(sql)
+                assert result.success == 0
+                assert "read-only" in result.error
+        finally:
+            owner.close()
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("transport", ["http", "sse"])
+def test_standalone_network_auth_and_loopback_development(monkeypatch, dynamic, transport):
+    import uvicorn
+    from starlette.responses import PlainTextResponse
+    from starlette.testclient import TestClient
+
+    from datus.mcp_server import main
+
+    inner = PlainTextResponse("accepted")
+    monkeypatch.setenv("DATUS_MCP_TOKEN", "unit-test-token")
+    server = DatusMCPServer.__new__(DatusMCPServer)
+    server.datasource = "demo"
+    server.agent_config = MagicMock()
+    server.mcp = MagicMock()
+    server.mcp.streamable_http_app.return_value = server.mcp.sse_app.return_value = inner
+    args = ["--dynamic"] if dynamic else ["--datasource", "demo"]
+    argv = ["datus-mcp", "--debug", "--transport", transport, *args]
+    monkeypatch.setattr("sys.argv", argv)
+    with (
+        patch("datus.mcp_server.configure_entrypoint_logging"),
+        patch("datus.mcp_server.create_dynamic_app", return_value=inner),
+        patch("datus.mcp_server.create_server", return_value=server),
+        patch("uvicorn.Server.serve", new_callable=AsyncMock),
+        patch("uvicorn.Config", wraps=uvicorn.Config) as uvicorn_config,
+    ):
+        main()
+        assert uvicorn_config.call_args.kwargs["host"] == "127.0.0.1"
+        client = TestClient(uvicorn_config.call_args.args[0])
+        for path in ("/mcp", "/sse", "/messages/", "/"):
+            assert client.post(path).status_code == 401
+            assert client.get(path, headers={"Authorization": "Bearer incorrect"}).status_code == 401
+            assert client.post(path, headers={"Authorization": "Bearer unit-test-token"}).text == "accepted"
+
+        monkeypatch.delenv("DATUS_MCP_TOKEN")
+        with pytest.raises(RuntimeError, match="DATUS_MCP_TOKEN"):
+            main()
+
+        monkeypatch.setattr("sys.argv", [*argv, "--local-dev"])
+        main()
+        assert uvicorn_config.call_args.kwargs["proxy_headers"] is False
+        client = TestClient(uvicorn_config.call_args.args[0], base_url="http://127.0.0.1:8000")
+        assert client.post("/mcp").text == "accepted"
+        assert client.post("/messages/").text == "accepted"
+        assert client.post("/mcp", headers={"Host": "untrusted.example"}).status_code == 400
+        assert client.post("/mcp", headers={"Origin": "https://untrusted.example"}).status_code == 403
+
+        monkeypatch.setenv("DATUS_MCP_TOKEN", "unit-test-token")
+        main()
+        client = TestClient(uvicorn_config.call_args.args[0], base_url="http://127.0.0.1:8000")
+        assert client.post("/mcp").status_code == 401
+        assert client.post("/mcp", headers={"Authorization": "Bearer unit-test-token"}).text == "accepted"
+
+        monkeypatch.setattr("sys.argv", [*argv, "--local-dev", "--host", "0.0.0.0"])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+
+
+def test_stdio_uses_existing_database_policy_without_network_token(monkeypatch, real_agent_config):
+    monkeypatch.delenv("DATUS_MCP_TOKEN", raising=False)
+    with (
+        patch("datus.mcp_server.load_agent_config", return_value=real_agent_config),
+        patch("datus.mcp_server.get_tool_registry", return_value=[]),
+        DatusMCPServer("demo") as server,
+        patch.object(server.mcp, "run") as run,
+    ):
+        server.run(transport="stdio")
+        run.assert_called_once_with(transport="stdio")
+        assert not real_agent_config.sql_read_only
 
 
 class TestToolContextManagerInit:

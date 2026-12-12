@@ -19,6 +19,9 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
+from anyio import CapacityLimiter, to_thread
+from anyio.lowlevel import RunVar
+
 from datus.api.models.base_models import Result
 from datus.api.models.report_models import ArtifactFile, ReportDetail
 from datus.configuration.agent_config import AgentConfig
@@ -31,6 +34,18 @@ logger = get_logger(__name__)
 
 # Same shape as the SaaS-side ``visual_reports.slug`` column constraint.
 REPORT_SLUG_RE = re.compile(r"^[a-z0-9_]{1,80}$")
+
+
+# Share the read budget across all report service instances on this event loop.
+_report_slots = RunVar[CapacityLimiter]("report_bundle_slots")
+
+
+def _report_slots_for_loop() -> CapacityLimiter:
+    slots = _report_slots.get(None)
+    if slots is None:
+        slots = CapacityLimiter(2)
+        _report_slots.set(slots)
+    return slots
 
 
 def _resolve_report_dir(project_files_root: Path, report_slug: str) -> Optional[Path]:
@@ -85,6 +100,13 @@ class ReportService:
         that needs publication-side fields layers them on via its own
         subclass.
         """
+        async with _report_slots_for_loop():
+            return await self._read_detail(project_files_root, report_slug, include_query_results)
+
+    @staticmethod
+    async def _read_detail(
+        project_files_root: Path, report_slug: str, include_query_results: bool
+    ) -> Result[ReportDetail]:
         report_dir = _resolve_report_dir(project_files_root, report_slug)
         if report_dir is None:
             return Result(
@@ -199,7 +221,8 @@ class ReportService:
             return report_query_result(files, query_slug)
 
         try:
-            return Result(success=True, data=await asyncio.to_thread(read_result))
+            result = await to_thread.run_sync(read_result, limiter=_report_slots_for_loop())
+            return Result(success=True, data=result)
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("Cannot read report query %s/%s: %s", report_slug, query_slug, exc)
             return Result(

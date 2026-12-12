@@ -845,7 +845,12 @@ class MetricRAG:
         from datus.storage.rag_scope import _build_sub_agent_filter
 
         return _build_sub_agent_filter(
-            self.agent_config, self.sub_agent_name, self.storage, "metrics", fail_closed=True
+            self.agent_config,
+            self.sub_agent_name,
+            self.storage,
+            "metrics",
+            fail_closed=True,
+            datasource=self.datasource_id,
         )
 
     def _sub_agent_conditions(self) -> List:

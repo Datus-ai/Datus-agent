@@ -97,7 +97,7 @@ mcp_tool.add_server(
     name="sse-server",
     type="sse",
     url="https://api.example.com/mcp/sse",
-    headers={"Authorization": "Bearer token"},
+    headers={"Authorization": "Bearer ${API_KEY}"},
     timeout=30.0
 )
 ```

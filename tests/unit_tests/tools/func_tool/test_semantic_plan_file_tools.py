@@ -687,9 +687,13 @@ def test_explicit_repair_uses_readable_baseline_instead_of_requiring_compilation
     model_dir = root / "subject" / "semantic_models" / real_agent_config.current_datasource
     model_dir.mkdir(parents=True, exist_ok=True)
     existing = model_dir / "sales.yaml"
-    broken = SALES_YAML.replace("    source: main.orders\n", "").replace(
-        "\nmetrics:",
-        """
+    # In the current format, which Dosi does not rewrite, so the file stays byte for byte.
+    broken = (
+        SALES_YAML.replace("version: 0.2.0.dev0", "version: 0.3.0.dev0")
+        .replace("    source: main.orders\n", "")
+        .replace(
+            "\nmetrics:",
+            """
   - name: refunds
     source: main.refunds
   - name: from_select
@@ -702,10 +706,11 @@ def test_explicit_repair_uses_readable_baseline_instead_of_requiring_compilation
     source: (WITH sample AS (SELECT 2 AS cte_marker) SELECT cte_marker FROM sample)
   - name: from_extension
     source: VALUES (303)
-    custom_extensions:
+    nonportable_extensions:
       - vendor_name: DATUS
-        data: '{"source_type":"query"}'
+        data: {source_type: query}
 metrics:""",
+        )
     )
     existing.write_text(broken)
     targets = OsiSemanticModelTargetTools(real_agent_config)

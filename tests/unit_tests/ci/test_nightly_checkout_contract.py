@@ -126,8 +126,8 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
     assert report["outcomes"] == {"test_product.py::test_product": "skipped" if skip else "passed"}
     detail = report["case_details"]["test_product.py::test_product"]
     assert detail["duration_seconds"] > 0
-    if skip:
-        assert "unavailable" in detail["skip_reason"]
+    # Skipped cases carry the unavailable reason; passing cases carry no skip reason.
+    assert ("unavailable" in detail.get("skip_reason", "")) is bool(skip)
 
 
 def test_nightly_preserves_checkout_packages_after_locked_sync():
@@ -137,7 +137,11 @@ def test_nightly_preserves_checkout_packages_after_locked_sync():
     assert "uv sync --locked" in workflow
     assert "uv run --no-sync python ci/verify_nightly_adapter_sources.py" in workflow
     assert "uv pip check" in workflow
-    assert "uv run --no-sync playwright install --with-deps chromium" in workflow
+    assert "uv run --no-sync playwright install chromium" in workflow
+    # System packages come from apt only when Chromium cannot launch, so a broken
+    # dpkg state on the self-hosted runner does not fail every nightly.
+    fallback = workflow.index("if ! uv run --no-sync python -c")
+    assert workflow.index("uv run --no-sync playwright install-deps chromium") > fallback
 
 
 @pytest.mark.parametrize("force", [None, "1", "0"])

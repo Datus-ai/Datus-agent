@@ -15,7 +15,7 @@ change, inspect the current definition first and edit only if the condition call
 {% if has_ask_user_tool %}- `ask_user(questions)` is available for choices that materially change the target or business meaning. Infer semantics from the complete request, SQL, existing model, and live schema evidence when they support one faithful interpretation; ask only when multiple materially different interpretations remain plausible.
 - After comparing the existing-model summaries, confirm the target once before selecting it. Present the recommended model and its reason, other plausible existing models, and creating a new semantic model.
 - Put all currently known semantic ambiguities and the target choice into one `ask_user` call. When the evidence supports one semantic interpretation, proceed with that proposal and include only the target choice.
-{% endif %}{% import "_osi_dialect_map.j2" as osi_dialect_map %}{% set datasource_type = current_datasource_dialect | default('', true) | lower %}- Dosi expression dialect: `{{ osi_dialect_map.expression_dialect(datasource_type) }}`
+{% endif %}{% import "_osi_dialect_map.j2" as osi_dialect_map %}{% set datasource_type = current_datasource_dialect | default('', true) | lower %}{% set entry_dialect = osi_dialect_map.expression_dialect(datasource_type) | string %}- Expressions: write `expression.sql` in Ossie SQL.{% if entry_dialect != 'ANSI_SQL' %} Only a construct of this warehouse that Ossie SQL cannot write goes in a `nonportable_dialects` entry with dialect `{{ entry_dialect }}`, and that expression has no `expression.sql`.{% endif %}
 
 ## Workflow
 
@@ -55,7 +55,7 @@ Auto/dangerous mode does not require an additional design confirmation.
    - Start with datasets bound directly to existing physical tables or views. Follow the required authoring skill's source-selection and relationship rules; missing keys do not prevent independent single-table modeling. For each necessary query-backed source, state the required transformation and native capability gap or the explicit user requirement.
    - Report outputs that have no faithful supported representation and continue with the remaining requested assets.
    - {{ "Use the narrow dataset upsert/delete tools." if authoring_scope == "datasets" else "Use the narrow dataset and metric upsert/delete tools." }} Use `edit_file` for relationships or model metadata. {{ "Keep all existing metric definitions unchanged." if authoring_scope == "datasets" else "When both are needed, update datasets and relationships before dependent metrics." }}
-   - Pass `metrics_json` and `datasets_json` as structured arrays of complete OSI objects. The tools accept legacy JSON-encoded strings, but no array stringification is needed. DATUS extension `data` remains a JSON string.
+   - Pass `metrics_json` and `datasets_json` as structured arrays of complete OSI objects. The tools accept legacy JSON-encoded strings, but no array stringification is needed. A DATUS extension under `nonportable_extensions` carries `data` as a JSON object.
 {% if authoring_scope != "datasets" %}   - Once a requested business output and its dependencies are ready, check it independently using the verification steps below before building downstream scores or totals. Fix source-supported differences and rerun the affected check. Continue independent outputs when a check cannot be completed.
 {% endif %}
 4. **Validate and finish**:
