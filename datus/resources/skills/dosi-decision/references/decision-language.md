@@ -16,7 +16,7 @@ This example assumes stock is known. If missing stock requires investigation, ad
 
 ## Definition order and outcomes
 
-Start with `decision <name> for <subject>`. A dataset subject needs a primary key. A concept subject needs its ontology mapping available to the engine. A `where` clause on the header selects the subject population. It can refer to subject fields, `:as_of` and parameter placeholders such as `:region`.
+Start with `decision <name> for <subject>`. Use the exact name of a dataset with a declared primary key in the selected model. Project previews accept up to 100 keys for a single key field, or one object containing all fields of a composite key. For an ontology concept, first identify its underlying dataset and confirm the grain. Project decisions do not support a concept as the subject. A `where` clause on the header selects the subject population. It can refer to subject fields, `:as_of` and parameter placeholders such as `:region`.
 
 For an unconditional outcome, put the outcome name alone on the indented line.
 
@@ -46,6 +46,6 @@ A read at subject grain returns a scalar per subject. `group_by: []` returns a c
 
 Use `=`, `!=`, `and`, `or` and `is null` in conditions. A null comparison falls through to the next branch. Division by zero produces null. Use `coalesce` only when the business meaning of missing data supports the replacement. Use a value-level `if … then … else …` to guard an expression whose inputs may be invalid.
 
-## Sample expectations
+## Population expectations
 
 `LOW.count` counts subjects assigned to LOW. `LOW.share` gives their fraction of the population. `LOW.avg(units)` averages a value over that outcome and `all.rate(units > 0)` measures a fraction over all subjects. A decision's `expect` can check these statistics as of the decision day.
