@@ -141,6 +141,14 @@ agent:
 
 Datus 会根据 `LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY` 在内部生成 Langfuse Basic Auth header，不需要单独设置 `LANGFUSE_AUTH_STRING`。
 
+## 独立 MCP 服务的耗时
+
+在 **datus-mcp 进程**的配置中开启 Langfuse tracing 后，任意客户端对已注册工具的一次调用都会创建 `mcp.tools/call <工具名>` trace，无需向客户端分发 Langfuse 密钥。多个工具请求不会按 MCP session 合并。计时从注册的工具入口开始，到服务端得到 MCP 工具结果为止，不含网络往返、协议校验或动态数据源首次初始化。
+
+- 根节点是 `chain`；`datus.mcp.queue_wait_ms` 是首次派发到工作线程开始的毫秒数，`tool` 子节点是工具实际执行。失败返回（`success=0`）和异常都会标为错误。取消等待不会假定数据库已停止。
+- 对 `execute_reference_template`，按顺序看 `template.lookup`、`template.render`、`db.resolve_connector`、`sql.validate`、`sql.policy`、`db.query`、`sql.result_policy`、`result.compress`。只有实际执行的步骤才出现；`db.query` 包含驱动和取数时间，不是数据库内部的纯执行时间。
+- 工具调用模型时复用实际的 `generation`；只执行 SQL 不会生成模型或 Agent 节点。新加的 MCP 节点不记录原始 SQL、参数、结果行或异常正文。模型输入输出仍由现有 `capture_content` 配置控制；只看耗时时可设为 `false`。
+
 ## LangSmith
 
 LangSmith 使用 `LANGSMITH_API_KEY` 或 `LANGCHAIN_API_KEY`；`LANGSMITH_PROJECT` 可选。

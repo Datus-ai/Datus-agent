@@ -102,6 +102,12 @@ class ObservabilityManager:
             return
         attributes = attributes or {}
         _LAST_TRACE_REFERENCE.set(None)
+        from opentelemetry import baggage
+
+        # A generation inside a tool belongs to the enclosing trace; its span name is local.
+        parent_name = baggage.get_baggage("datus.trace.name")
+        if parent_name and not attributes.get("datus.trace.name"):
+            attributes = {**attributes, "datus.trace.name": parent_name}
         baggage_token = _attach_trace_baggage(name, attributes)
         try:
             from opentelemetry import context, trace

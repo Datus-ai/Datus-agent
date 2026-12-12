@@ -10,6 +10,7 @@ from agents import Tool
 from jinja2.sandbox import SandboxedEnvironment
 
 from datus.configuration.agent_config import AgentConfig
+from datus.observability.mcp import mark_failure, mcp_step
 from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
@@ -125,12 +126,13 @@ class ReferenceTemplateTools:
         """
         subject_path = normalize_null(subject_path)
         try:
-            result = self.reference_template_store.search_reference_templates(
-                query_text=query_text,
-                subject_path=subject_path,
-                top_n=top_n,
-                selected_fields=["name", "template", "parameters", "summary", "tags"],
-            )
+            with mcp_step("template.search"):
+                result = self.reference_template_store.search_reference_templates(
+                    query_text=query_text,
+                    subject_path=subject_path,
+                    top_n=top_n,
+                    selected_fields=["name", "template", "parameters", "summary", "tags"],
+                )
             return FuncToolResult(success=1, error=None, result=result)
         except Exception as e:
             logger.error(f"Failed to search reference templates for `{query_text}`: {e}")
@@ -164,11 +166,16 @@ class ReferenceTemplateTools:
         """
         name = normalize_null(name) or ""
         try:
-            result = self.reference_template_store.get_reference_template_detail(
-                subject_path=subject_path,
-                name=name,
-                selected_fields=["name", "template", "parameters", "comment", "summary", "tags"],
-            )
+            with mcp_step("template.lookup") as span:
+                result = self.reference_template_store.get_reference_template_detail(
+                    subject_path=subject_path,
+                    name=name,
+                    selected_fields=["name", "template", "parameters", "comment", "summary", "tags"],
+                )
+                if not result:
+                    mark_failure(span, "template_not_found")
+                elif span is not None and result[0].get("name"):
+                    span.set_attribute("datus.template.name", result[0]["name"])
             if len(result) > 0:
                 return FuncToolResult(success=1, error=None, result=result[0])
             return FuncToolResult(success=0, error="No matched result", result=None)
@@ -212,11 +219,16 @@ class ReferenceTemplateTools:
             )
         try:
             # Fetch the template
-            result = self.reference_template_store.get_reference_template_detail(
-                subject_path=subject_path,
-                name=name,
-                selected_fields=["name", "template", "parameters"],
-            )
+            with mcp_step("template.lookup") as span:
+                result = self.reference_template_store.get_reference_template_detail(
+                    subject_path=subject_path,
+                    name=name,
+                    selected_fields=["name", "template", "parameters"],
+                )
+                if not result:
+                    mark_failure(span, "template_not_found")
+                elif span is not None and result[0].get("name"):
+                    span.set_attribute("datus.template.name", result[0]["name"])
             if not result:
                 return FuncToolResult(success=0, error=f"Template not found: {'/'.join(subject_path)}/{name}")
 
@@ -239,8 +251,9 @@ class ReferenceTemplateTools:
 
             # Render the template in the Jinja2 sandbox with strict undefined checking
             try:
-                jinja_template = _JINJA_ENV.from_string(template_content)
-                rendered_sql = jinja_template.render(**params_dict)
+                with mcp_step("template.render"):
+                    jinja_template = _JINJA_ENV.from_string(template_content)
+                    rendered_sql = jinja_template.render(**params_dict)
             except jinja2.exceptions.SecurityError as e:
                 # Sandbox refusal: the template body reached for a restricted
                 # attribute. SecurityError subclasses TemplateRuntimeError, so

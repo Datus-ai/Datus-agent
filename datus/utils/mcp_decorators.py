@@ -49,8 +49,10 @@ Class-level decorator usage:
 import inspect
 from dataclasses import dataclass
 from functools import partial
+from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from datus.observability.mcp import mcp_request, mcp_step, record_result
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.registry.contracts import ToolDefinitionError, definition_from_callable
 from datus.utils.mcp_execution import MCPToolExecutor, default_mcp_executor
@@ -193,34 +195,61 @@ def _call_with_plugin_transformers(
     from datus.tools.middleware import ToolTransformDenied
 
     try:
-        kwargs = _apply_plugin_transformers(instance, method_name, kwargs)
+        with mcp_step("mcp.transform_arguments"):
+            kwargs = _apply_plugin_transformers(instance, method_name, kwargs)
     except ToolTransformDenied as exc:
         return format_result(FuncToolResult(success=0, error=f"Denied by policy: {exc}"))
     if inspect.iscoroutinefunction(method):
         # Do not create a coroutine in the worker: a cancelled caller would
         # leave it unawaited. Creation and execution belong to the caller loop.
         return _AsyncToolCall(method, kwargs)
-    result = method(**kwargs)
+    with mcp_step(method_name, "tool") as span:
+        result = method(**kwargs)
+        record_result(span, result)
     return result if inspect.isawaitable(result) else format_result(result)
 
 
 async def _run_mcp_call(
-    executor: MCPToolExecutor, invoke: Callable, format_result: Callable, kwargs: Dict, resource: Any = None
+    executor: MCPToolExecutor,
+    invoke: Callable,
+    format_result: Callable,
+    kwargs: Dict,
+    method_name: str,
+    context: Any = None,
+    resource: Any = None,
 ) -> Any:
     run = executor.run if resource is None else partial(executor.run_with_resource, resource)
-    if resource is not None:
-        resource.acquire()
-    try:
-        result = await run(invoke, **kwargs)
-        if isinstance(result, _AsyncToolCall):
-            result = result.method(**result.kwargs)
-        if inspect.isawaitable(result):
-            result = await result
-            return await run(format_result, result)
-        return result
-    finally:
+    with mcp_request(method_name, context) as request_span:
+        dispatched = invoke
+        if request_span is not None and request_span.is_recording():
+            submitted = perf_counter()
+
+            def dispatched(**args):
+                # This is the first instruction on the admitted worker, not the end of the DB call.
+                if request_span.is_recording():
+                    request_span.set_attribute("datus.mcp.queue_wait_ms", (perf_counter() - submitted) * 1000)
+                return invoke(**args)
+
         if resource is not None:
-            resource.release()
+            resource.acquire()
+        try:
+            result = await run(dispatched, **kwargs)
+            if isinstance(result, _AsyncToolCall):
+                with mcp_step(method_name, "tool") as span:
+                    result = await result.method(**result.kwargs)
+                    record_result(span, result)
+                result = await run(format_result, result)
+            elif inspect.isawaitable(result):
+                # A synchronous factory may also return an awaitable.
+                with mcp_step("mcp.await_result") as span:
+                    result = await result
+                    record_result(span, result)
+                result = await run(format_result, result)
+            record_result(request_span, result)
+            return result
+        finally:
+            if resource is not None:
+                resource.release()
 
 
 def create_dynamic_tool_wrapper(
@@ -276,7 +305,7 @@ def create_dynamic_tool_wrapper(
     async def wrapper(**kwargs) -> Dict[str, Any]:
         context = context_getter()
         resource = context if callable(getattr(context, "acquire", None)) else None
-        return await _run_mcp_call(executor, invoke, format_result, kwargs, resource)
+        return await _run_mcp_call(executor, invoke, format_result, kwargs, method_name, context, resource)
 
     # Preserve original function metadata for MCP schema generation
     wrapper.__name__ = method_name
@@ -319,7 +348,7 @@ def create_static_tool_wrapper(
         return _call_with_plugin_transformers(instance, bound_method, method_name, kwargs, format_result)
 
     async def wrapper(**kwargs) -> Dict[str, Any]:
-        return await _run_mcp_call(executor, invoke, format_result, kwargs, resource)
+        return await _run_mcp_call(executor, invoke, format_result, kwargs, method_name, resource, resource)
 
     # Preserve original function metadata
     wrapper.__name__ = method_name

@@ -24,6 +24,7 @@ from agents import FunctionTool, Tool
 from datus_db_core import BaseSqlConnector, connector_registry
 
 from datus.configuration.agent_config import AgentConfig
+from datus.observability.mcp import mark_failure, mcp_step, record_result
 from datus.schemas.agent_models import SubAgentConfig
 from datus.schemas.node_models import ExecuteSQLResult
 from datus.storage.kb_retrieval import metadata_fts_enabled
@@ -813,6 +814,7 @@ class DBFuncTool(BulkQueryTools):
             self._datasource_pattern_cache[key] = patterns
         return self._datasource_pattern_cache[key]
 
+    @mcp_step("db.resolve_connector")
     def _get_connector(
         self, datasource: Optional[str] = None, database: str = "", *, defer_query_connect: bool = False
     ) -> BaseSqlConnector:
@@ -2114,7 +2116,8 @@ class DBFuncTool(BulkQueryTools):
                     return self._catalog_page("list_databases", filtered, page_size, offset, None, query)
             catalog, _, _ = self._normalize_namespace_args(catalog, "", "", datasource)
             connector = self._get_connector(source)
-            databases = connector.get_databases(catalog, include_sys=include_sys)
+            with mcp_step("db.list_databases"):
+                databases = connector.get_databases(catalog, include_sys=include_sys)
             filtered = [db for db in databases if self._database_matches_scope(catalog, db, connector)]
             return self._catalog_page("list_databases", filtered, page_size, offset, None, query)
         except Exception as e:
@@ -2180,7 +2183,8 @@ class DBFuncTool(BulkQueryTools):
             connector = self._get_connector(datasource, database)
             if database and not self._database_matches_scope(catalog, database, connector):
                 return self._catalog_page("list_schemas", [], page_size, offset, None, query)
-            schemas = connector.get_schemas(catalog, database, include_sys=include_sys)
+            with mcp_step("db.list_schemas"):
+                schemas = connector.get_schemas(catalog, database, include_sys=include_sys)
             filtered = [
                 schema for schema in schemas if self._schema_matches_scope(catalog, database, schema, connector)
             ]
@@ -2262,8 +2266,9 @@ class DBFuncTool(BulkQueryTools):
             )
             connector = self._get_connector(datasource, database)
             result = []
-            for tb in connector.get_tables(catalog, database, schema_name):
-                result.append({"type": "table", "qualified_name": tb})
+            with mcp_step("db.list_tables"):
+                for tb in connector.get_tables(catalog, database, schema_name):
+                    result.append({"type": "table", "qualified_name": tb})
 
             if include_views:
                 # Add views. We deliberately swallow any exception — some connectors
@@ -2272,7 +2277,8 @@ class DBFuncTool(BulkQueryTools):
                 # missing on that DB version. Failing list_tables entirely for a
                 # subordinate listing would hide the tables we already fetched.
                 try:
-                    views = connector.get_views(catalog, database, schema_name)
+                    with mcp_step("db.list_views"):
+                        views = connector.get_views(catalog, database, schema_name)
                     for view in views:
                         result.append({"type": "view", "qualified_name": view})
                 except Exception as e:
@@ -2280,7 +2286,8 @@ class DBFuncTool(BulkQueryTools):
 
                 # Add materialized views (same reasoning as views above).
                 try:
-                    materialized_views = connector.get_materialized_views(catalog, database, schema_name)
+                    with mcp_step("db.list_materialized_views"):
+                        materialized_views = connector.get_materialized_views(catalog, database, schema_name)
                     for mv in materialized_views:
                         result.append({"type": "materialized_view", "qualified_name": mv})
                 except Exception as e:
@@ -2376,12 +2383,13 @@ class DBFuncTool(BulkQueryTools):
             # are correctly split into schema="raw", table="stage" before passing
             # to the connector (avoids DuckDB treating "raw" as a catalog).
             connector = self._get_connector(datasource, coordinate.database)
-            column_result = connector.get_schema(
-                catalog_name=coordinate.catalog,
-                database_name=coordinate.database,
-                schema_name=coordinate.schema,
-                table_name=coordinate.table,
-            )
+            with mcp_step("db.describe_table"):
+                column_result = connector.get_schema(
+                    catalog_name=coordinate.catalog,
+                    database_name=coordinate.database,
+                    schema_name=coordinate.schema,
+                    table_name=coordinate.table,
+                )
             logger.debug(f"Got {len(column_result)} columns from connector")
 
             if not column_result:
@@ -3459,9 +3467,11 @@ class DBFuncTool(BulkQueryTools):
                 sql = self._read_sql_from_file(sql_stripped)
 
             connector = self._get_connector(datasource, database, defer_query_connect=True)
-            validation_error, sql_type = self._validate_read_sql(sql, connector)
-            if validation_error:
-                return validation_error
+            with mcp_step("sql.validate") as span:
+                validation_error, sql_type = self._validate_read_sql(sql, connector)
+                if validation_error:
+                    mark_failure(span, "validation_failed")
+                    return validation_error
 
             # Resolved rather than the raw argument: the refusal logs resolve it
             # too, and an operator correlating a session on ``datasource`` cannot
@@ -3489,7 +3499,8 @@ class DBFuncTool(BulkQueryTools):
                         preview_options["row_threshold"] = preview_row_threshold
                     if preview_token_threshold is not None:
                         preview_options["token_threshold"] = preview_token_threshold
-                    rows = self.compressor.compress(rows, **preview_options)
+                    with mcp_step("result.compress"):
+                        rows = self.compressor.compress(rows, **preview_options)
                 return FuncToolResult(
                     result=rows,
                     execution_context=self.execution_context(connector, datasource),
@@ -3559,18 +3570,19 @@ class DBFuncTool(BulkQueryTools):
                     datasource_configs=getattr(self._db_manager, "_db_configs", None),
                 )
             )
-            decision = runtime.before_sql_read(
-                sql,
-                datasource=effective_datasource,
-                dialect=connector.dialect,
-                connector=connector,
-                policy_context=effective_policy_context,
-            )
-            if not decision.allowed:
-                raise DatusException(
-                    ErrorCode.POLICY_DENIED,
-                    message=decision.reason or "Policy denied the query",
+            with mcp_step("sql.policy"):
+                decision = runtime.before_sql_read(
+                    sql,
+                    datasource=effective_datasource,
+                    dialect=connector.dialect,
+                    connector=connector,
+                    policy_context=effective_policy_context,
                 )
+                if not decision.allowed:
+                    raise DatusException(
+                        ErrorCode.POLICY_DENIED,
+                        message=decision.reason or "Policy denied the query",
+                    )
             enforced_sql = decision.sql if decision.sql is not None else sql
             if decision.applied_policies:
                 logger.info(
@@ -3629,9 +3641,13 @@ class DBFuncTool(BulkQueryTools):
                 )
             if getattr(connector, "supports_read_query_timeout", False) is True:
                 query_options["query_deadline_monotonic"] = state.deadline_monotonic
-        result = connector.execute_query(
-            enforced_sql, result_format="arrow" if typed_policy_result else result_format, **query_options
-        )
+        with mcp_step(
+            "db.query", attributes={"db.system.name": connector.dialect, "datus.datasource": effective_datasource}
+        ) as span:
+            result = connector.execute_query(
+                enforced_sql, result_format="arrow" if typed_policy_result else result_format, **query_options
+            )
+            record_result(span, result)
         if not result.success:
             return result
         try:
@@ -3648,19 +3664,20 @@ class DBFuncTool(BulkQueryTools):
                     # An empty list still carries its database schema to batch hooks.
                     policy_options["batch_schema"] = result.sql_return.schema
                     result.sql_return = result.sql_return.to_pylist()
-            result_decision = runtime.after_read_result(
-                result.sql_return,
-                sql=enforced_sql,
-                datasource=effective_datasource,
-                dialect=connector.dialect,
-                policy_context=effective_policy_context,
-                **policy_options,
-            )
-            if not result_decision.allowed:
-                raise DatusException(
-                    ErrorCode.POLICY_DENIED,
-                    message=result_decision.reason or "Policy denied the query result",
+            with mcp_step("sql.result_policy"):
+                result_decision = runtime.after_read_result(
+                    result.sql_return,
+                    sql=enforced_sql,
+                    datasource=effective_datasource,
+                    dialect=connector.dialect,
+                    policy_context=effective_policy_context,
+                    **policy_options,
                 )
+                if not result_decision.allowed:
+                    raise DatusException(
+                        ErrorCode.POLICY_DENIED,
+                        message=result_decision.reason or "Policy denied the query result",
+                    )
             if require_unmodified and (
                 result_decision.applied_policies or result_decision.result is not result.sql_return
             ):
@@ -4031,7 +4048,9 @@ class DBFuncTool(BulkQueryTools):
         if not hasattr(connector, "execute_ddl"):
             return FuncToolResult(success=0, error="Current database connector does not support DDL operations")
         try:
-            result = connector.execute_ddl(cleaned)
+            with mcp_step("db.ddl") as span:
+                result = connector.execute_ddl(cleaned)
+                record_result(span, result)
             if result.success:
                 # Commit to release locks (critical for SQLAlchemy-based connectors)
                 if hasattr(connector, "connection") and hasattr(connector.connection, "commit"):
@@ -4165,7 +4184,9 @@ class DBFuncTool(BulkQueryTools):
                     error=f"Current database connector does not support {sql_type.value.upper()} operations",
                 )
 
-            result = getattr(connector, method_name)(normalized_sql)
+            with mcp_step("db.write") as span:
+                result = getattr(connector, method_name)(normalized_sql)
+                record_result(span, result)
             if not result.success:
                 return FuncToolResult(success=0, error=result.error)
 
