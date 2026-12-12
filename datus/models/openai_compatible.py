@@ -668,6 +668,7 @@ class OpenAICompatibleModel(LLMBaseModel):
             observability = get_observability_manager()
             span_attributes = {
                 "datus.operation": "llm.generate",
+                "langfuse.observation.type": "generation",
                 "datus.model.litellm_name": params["model"],
                 "openinference.span.kind": "LLM",
                 "llm.model_name": self.model_name,

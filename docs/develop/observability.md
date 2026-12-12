@@ -141,6 +141,14 @@ agent:
 
 Datus generates the Langfuse Basic Auth header from `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`. You do not need to set `LANGFUSE_AUTH_STRING`.
 
+## Standalone MCP tool latency
+
+Enable Langfuse tracing in the **datus-mcp process** to see a `mcp.tools/call <tool>` trace per registered tool invocation, regardless of the client. Clients do not need Langfuse credentials. Calls are not grouped by MCP session. Timing starts at the registered tool entry and ends at the formatted tool result; it excludes transport, protocol validation and cold datasource initialization.
+
+- The root `chain` records `datus.mcp.queue_wait_ms` (first dispatch to worker start); the `tool` child measures execution. Both returned failures (`success=0`) and exceptions are errors. Cancelling the waiter does not imply the DB driver stopped.
+- For `execute_reference_template`, inspect `template.lookup`, `template.render`, connector resolution, SQL validation/policy, `db.query`, result policy and `result.compress`. Stages appear only if executed; DB time includes driver/fetch time, not just engine execution.
+- Actual model calls reuse their generation spans; a plain SQL tool does not fabricate a generation or agent. The new MCP spans do not record raw SQL, arguments, rows or exception messages. Existing model content capture is configured separately; set `capture_content: false` for latency-only monitoring.
+
 ## LangSmith
 
 LangSmith uses `LANGSMITH_API_KEY` or `LANGCHAIN_API_KEY`. `LANGSMITH_PROJECT` is optional.
