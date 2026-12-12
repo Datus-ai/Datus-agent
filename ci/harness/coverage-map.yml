@@ -1397,6 +1397,21 @@ execution:
     - tests/integration/api/test_chat_acceptance.py::test_http_running_session_consumes_queued_message_once
     - tests/integration/api/test_semantic_session_acceptance.py::test_http_semantic_generation_finishes_and_releases_session
   integration_rules:
+    - id: project-decision-files
+      paths:
+        - datus/agent/__init__.py
+        - datus/agent/node/__init__.py
+        - datus/tools/func_tool/decision_authoring_tools.py
+        - datus/tools/func_tool/sub_agent_task_tool.py
+        - datus/agent/node/decision_analysis_agentic_node.py
+        - datus/agent/node/configurable_agentic_node.py
+        - datus/agent/node/configurable_scope.py
+        - datus/agent/node/node.py
+        - datus/agent/node/node_factory.py
+        - datus/resources/skills/dosi-decision/
+        - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
+      targets:
+        - tests/integration/agent/test_project_decision_tools.py
     - id: api
       paths:
         - datus/api/
@@ -2832,6 +2847,7 @@ execution:
       required_targets:
         - tests/integration/agent/test_project_decision_tools.py
         - tests/unit_tests/agent/node/test_decision_analysis_agentic_node.py
+      nightly_groups: [Project Decision Tests]
     - id: sql-policy-host
       paths:
         - datus/plugins/

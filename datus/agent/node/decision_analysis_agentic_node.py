@@ -10,9 +10,11 @@ from agents import FunctionTool
 
 from datus.agent.agent_registry import ResolvedAgentDefinition
 from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+from datus.agent.node.configurable_scope import DelegatedDecisionConfig
 from datus.agent.node.configurable_tools import ConfigurableToolSet
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.node_type import NodeType
+from datus.configuration.scoped_context_overrides import get_override
 from datus.schemas.agent_models import ScopedContext
 from datus.schemas.agent_spec import AgentSpec
 from datus.tools.func_tool.base import trans_to_function_tool
@@ -44,11 +46,25 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
     ) -> None:
         name = node_name or NodeType.TYPE_DECISION_ANALYSIS
         caller = ScopedContext.model_validate((agent_config.sub_agent_config(name) or {}).get("scoped_context") or {})
-        available = agent_config.services.datasources
+        override = get_override(name)
+        declared = override.declaration if isinstance(override, DelegatedDecisionConfig) else ScopedContext()
         sources = caller.tables_by_datasource
         if sources is None:
-            sources = {key: "*" for key in ([caller.datasource] if caller.datasource else available)}
-        current = caller.datasource or agent_config.current_datasource
+            sources = {
+                key: "*" for key in ([caller.datasource] if caller.datasource else agent_config.services.datasources)
+            }
+        if declared.tables_by_datasource is not None:
+            sources = {key: value for key, value in declared.tables_by_datasource.items() if key in sources}
+        elif declared.datasource or declared.tables:
+            sources = {
+                key: declared.tables or value
+                for key, value in sources.items()
+                if not declared.datasource or key == declared.datasource
+            }
+        current = declared.datasource or caller.datasource or agent_config.current_datasource
+        # A subject-only source must keep its empty table selection and its subject bound together.
+        grouped = declared if declared.subjects_by_datasource is not None else caller
+        subjects = grouped.subjects_by_datasource
         tools = ["filesystem_tools.glob", "filesystem_tools.read_file"]
         if sources:
             tools.extend(["semantic_tools.list_metrics", "semantic_tools.get_metric", "semantic_tools.query_metrics"])
@@ -58,6 +74,11 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
             tools=tools,
             skills=["dosi-decision"],
             scoped_context={
+                **declared.model_dump(exclude_none=True),
+                "subjects_by_datasource": (
+                    {key: value for key, value in subjects.items() if key in sources} if subjects is not None else None
+                ),
+                "legacy_subjects_by_datasource": grouped.legacy_subjects_by_datasource,
                 "project_files": ["decisions/**", "subject/semantic_models/**"],
                 "datasource": current if current in sources else next(iter(sources), ""),
                 "tables_by_datasource": sources,
@@ -72,6 +93,9 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
             definition=ResolvedAgentDefinition(spec),
             **kwargs,
         )
+
+        if declared.project_files is not None:
+            self.execution_scope.restrict_files(declared.project_files)
 
     def _setup_skill_manager(self) -> None:
         # Loading a skill grants read access to its reference directory. Resolve

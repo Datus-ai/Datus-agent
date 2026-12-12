@@ -1075,18 +1075,21 @@ class SubAgentTaskTool:
         from datus.agent.agent_registry import resolve_configurable_agent
 
         child_class = child_dict.get("node_class") or child_dict.get("type")
-        if (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS or resolve_configurable_agent(
-            subagent_type, self.agent_config
-        ) is not None:
-            from datus.agent.node.configurable_scope import legacy_scope_config
+        decision = (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS
+        if decision or resolve_configurable_agent(subagent_type, self.agent_config) is not None:
+            from datus.agent.node.configurable_scope import DelegatedDecisionConfig, legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)
-            child_cfg = SubAgentConfig.model_validate(child_dict)
-            if parent_sc is not None:
-                # The configurable host intersects this caller bound with its
-                # static declaration; legacy whole-segment overrides do not.
-                child_cfg = child_cfg.model_copy(update={"scoped_context": parent_sc.model_copy(deep=True)})
-            result = child_cfg
+            # Configurable agents already have a static spec. The built-in decision
+            # node builds its spec at runtime, so retain its declaration as well.
+            if decision and parent_sc is not None and child_dict.get("scoped_context") is not None:
+                result = DelegatedDecisionConfig.model_validate(
+                    {**child_dict, "declaration": child_dict["scoped_context"], "scoped_context": parent_sc}
+                )
+            else:
+                result = SubAgentConfig.model_validate(child_dict)
+                if parent_sc is not None:
+                    result = result.model_copy(update={"scoped_context": parent_sc.model_copy(deep=True)})
         else:
             result = SubAgentConfig.model_validate(child_dict).with_effective_scoped_context(parent_sc)
         if parent_read_only:

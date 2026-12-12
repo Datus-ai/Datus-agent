@@ -13,6 +13,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Iterator
 
+from pydantic import Field
 from wcmatch import glob
 
 from datus.configuration.scoped_context_overrides import effective_subagent
@@ -39,6 +40,12 @@ def legacy_scope_config(raw: dict[str, Any]) -> dict[str, Any]:
         # MCP instances are assembled by the common node, not legacy tool factories.
         result["mcp"] = ""
     return result
+
+
+class DelegatedDecisionConfig(SubAgentConfig):
+    """Keep the child declaration separate from the caller bound during node construction."""
+
+    declaration: ScopedContext = Field(exclude=True)
 
 
 class ConfigurableScope:
@@ -333,6 +340,11 @@ class ConfigurableScope:
         config = SubAgentConfig.model_validate(self.config.agentic_nodes[self.name])
         with effective_subagent(self.name, config):
             yield
+
+    def restrict_files(self, patterns: list[str]) -> None:
+        """Apply an additional, independent file bound across all turns."""
+        self._validate_patterns(patterns)
+        self._file_filters.append(patterns)
 
     def allows_file(self, path: Path) -> bool:
         resolved = path.resolve()
