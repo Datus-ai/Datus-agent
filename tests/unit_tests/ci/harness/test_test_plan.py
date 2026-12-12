@@ -139,6 +139,7 @@ def test_interactive_stream_changes_select_skill_driver_regression(source):
         (
             "datus/mcp_server.py",
             {
+                "tests/unit_tests/observability/test_mcp_tracing.py",
                 "tests/unit_tests/test_mcp_server.py",
                 "tests/unit_tests/utils/test_mcp_decorators.py",
                 "tests/unit_tests/utils/test_mcp_execution.py",
