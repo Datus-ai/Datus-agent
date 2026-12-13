@@ -367,7 +367,7 @@ class AskMetricsAgenticNode(AgenticNode):
             self._set_subject_tree_prompt({}, [])
             return
 
-        result = self.context_search_tools.metric_subject_tree()
+        result = self.context_search_tools._metric_subject_tree()
         if not isinstance(result, FuncToolResult) or result.success == 0 or not isinstance(result.result, dict):
             logger.warning("AskMetrics subject tree unavailable: %s", getattr(result, "error", None))
             self._set_subject_tree_prompt({}, [])
@@ -426,7 +426,7 @@ class AskMetricsAgenticNode(AgenticNode):
         """
         entries = self.subject_tree_metric_entries
         if datasource:
-            tree = self.context_search_tools.metric_subject_tree(datasource=datasource)
+            tree = self.context_search_tools._metric_subject_tree(datasource=datasource)
             if not tree.success:
                 return tree
             entries = self._extract_subject_tree_metric_entries(tree.result)

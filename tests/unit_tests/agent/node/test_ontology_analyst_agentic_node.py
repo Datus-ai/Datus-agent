@@ -60,7 +60,7 @@ def _semantic_tools(runtime):
 
 def _context_tools():
     tools = Mock()
-    tools.metric_subject_tree.return_value = FuncToolResult(result={})
+    tools._metric_subject_tree.return_value = FuncToolResult(result={})
     tools.search_metrics = Mock(name="search_metrics")
     return tools
 

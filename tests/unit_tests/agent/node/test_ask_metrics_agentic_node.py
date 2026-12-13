@@ -150,7 +150,7 @@ def _semantic_tools():
 
 def _context_tools(tree, semantic_objects=True):
     tools = Mock()
-    tools.metric_subject_tree.return_value = FuncToolResult(result=tree)
+    tools._metric_subject_tree.return_value = FuncToolResult(result=tree)
     for name in ("search_metrics", "search_semantic_objects"):
         setattr(tools, name, Mock(name=name))
     tools.has_semantic_objects = semantic_objects

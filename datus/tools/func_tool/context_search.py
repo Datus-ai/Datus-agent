@@ -270,7 +270,7 @@ class ContextSearchTools:
         """
         return self._subject_tree(datasource, metrics_only=False)
 
-    def metric_subject_tree(self, datasource: Optional[str] = None) -> FuncToolResult:
+    def _metric_subject_tree(self, datasource: Optional[str] = None) -> FuncToolResult:
         """AskMetrics must not depend on unrelated SQL or template grants."""
         return self._subject_tree(datasource, metrics_only=True)
 
