@@ -26,6 +26,38 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def can_read_project_subjects(sub_agent_name: Optional[str], config: Optional[SubAgentConfig]) -> bool:
+    """Only plain Chat may use the project roster without explicit subject selections."""
+    return sub_agent_name == "chat" and (
+        config is None or (config.scoped_context is None and not config.scoped_kb_path)
+    )
+
+
+def validate_subject_datasource(
+    agent_config: "AgentConfig",
+    sub_agent_name: Optional[str],
+    *,
+    datasource: str,
+    current_datasource: str,
+) -> bool:
+    """Validate an explicit source and decide whether to use source-specific readers."""
+    raw = agent_config.sub_agent_config(sub_agent_name) if sub_agent_name else None
+    config = SubAgentConfig.model_validate(raw) if raw else None
+    scope = config.scoped_context if config else None
+    grouped = scope.subjects_by_datasource if scope else None
+    if grouped is None and datasource == current_datasource:
+        return False
+
+    # An explicit group takes precedence even when empty.
+    if grouped is not None:
+        allowed = datasource in grouped
+    else:
+        allowed = can_read_project_subjects(sub_agent_name, config)
+    if not allowed or datasource not in agent_config.services.datasources:
+        raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+    return True
+
+
 def _build_sub_agent_filter(
     agent_config: "AgentConfig",
     sub_agent_name: Optional[str],
