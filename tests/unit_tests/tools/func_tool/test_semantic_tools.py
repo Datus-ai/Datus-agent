@@ -2557,6 +2557,7 @@ class TestAttributionTools:
             "params",
             "group_by",
             "time_dimension",
+            "datasource",
         }
         assert set(metrics["properties"]) == shared
         assert set(dimensions["properties"]) == shared | {"dimensions", "top_groups"}

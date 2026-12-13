@@ -90,7 +90,7 @@ Include:
 
 {% if metric_datasources and metric_datasources | length > 1 %}
 - Allowed datasources: {{ metric_datasources | tojson }}. Default to the current datasource unless the question requests another allowed source.
-- For multiple sources, query each separately and label the results by source. Pass the same `datasource` to every supporting lookup, metric query and result page that accepts it. Never assume identically named metrics are interchangeable.
+- For multiple sources, query each separately and label the results by source. Pass the same `datasource` to every supporting lookup, metric query, attribution and result page that accepts it. Never assume identically named metrics are interchangeable.
 {% else %}
 - The current datasource and its SQL dialect for THIS turn are given in the `<system_reminder>` block of the user message. Use only that datasource. If the user asks for another datasource, say AskMetrics is scoped to the current datasource.
 {% endif %}

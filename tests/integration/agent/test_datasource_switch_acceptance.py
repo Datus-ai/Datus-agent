@@ -27,11 +27,10 @@ from tests.integration.agent.test_semantic_modeling_agentic import (
     restore_storage_defaults,  # noqa: F401 - shared storage lifecycle fixture
 )
 
-pytestmark = [pytest.mark.acceptance, pytest.mark.timeout(60)]
+pytestmark = [pytest.mark.acceptance, pytest.mark.timeout(60), pytest.mark.usefixtures("restore_storage_defaults")]
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("restore_storage_defaults")
 async def test_same_session_switches_source_before_querying_and_authoring_metrics(tmp_path, monkeypatch):
     """Same table names cannot hide a stale DB tool or semantic write scope."""
     reset_path_manager()
@@ -203,20 +202,20 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
         reset_path_manager()
 
 
-@pytest.mark.usefixtures("restore_storage_defaults")
-def test_ask_metrics_routes_two_models_in_one_session(tmp_path, monkeypatch):
+@pytest.fixture
+def sales_reader(tmp_path, monkeypatch):
     """The same metric name must resolve against the requested source on every call."""
     from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 
     reset_path_manager()
     _use_deterministic_embeddings(monkeypatch)
     sources = {}
-    for name, amount in (("east", 111), ("west", 777), ("private_source", 999)):
+    for name, jan, feb in (("east", 37, 74), ("west", 700, 77), ("private_source", 999, 0)):
         database = tmp_path / f"{name}.sqlite"
         with sqlite3.connect(database) as db:
             db.executescript(
-                "CREATE TABLE orders(order_id INTEGER PRIMARY KEY,region TEXT,amount REAL);"
-                f"INSERT INTO orders VALUES(1,'{name}',{amount});"
+                "CREATE TABLE orders(order_id INTEGER PRIMARY KEY,region TEXT,amount REAL, day DATE);"
+                f"INSERT INTO orders VALUES(1,'a',{jan},'2024-01-01'),(2,'b',{feb},'2024-02-01');"
             )
         sources[name] = {"type": "sqlite", "uri": str(database), "default": name == "east"}
 
@@ -234,7 +233,9 @@ def test_ask_metrics_routes_two_models_in_one_session(tmp_path, monkeypatch):
                 assert plan.success == 1, plan.error
                 target = author.osi_target_state.selected_path
                 edit = author.semantic_model_editing_tools
-                dataset = edit.upsert_osi_datasets(target, json.dumps([_orders_dataset()]))
+                orders = _orders_dataset()
+                orders["fields"].append({"name": "day", "expression": {"sql": "day"}, "dimension": {"is_time": True}})
+                dataset = edit.upsert_osi_datasets(target, json.dumps([orders]))
                 assert dataset.success == 1, dataset.error
                 metric = _revenue_metric()
                 metric["nonportable_extensions"][0]["data"]["subject_path"] = [name, "orders"]
@@ -262,28 +263,90 @@ def test_ask_metrics_routes_two_models_in_one_session(tmp_path, monkeypatch):
                 execution_mode="workflow",
                 session_id="sales_session",
             )
-            for ds, expected in (("east", 111), ("west", 777), ("east", 111)):
-                result = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource=ds)
-                assert result.success == 1, result.error
-                page = parse_query_result_text(result.result)
-                rows = list(csv.DictReader(io.StringIO(page.csv)))
-                assert [float(row["revenue"]) for row in rows] == [expected]
-            assert config.current_datasource == "east"
-            tree_tool = next(tool for tool in reader.tools if tool.name == "list_subject_tree")
-            assert "datasource" in tree_tool.params_json_schema["properties"]
-            prompt = reader._get_system_prompt()
-            assert "west" in prompt and "private_source" not in prompt
-            assert "scoped to the current datasource" not in prompt
-            for ds in ("east", "west"):
-                tree = reader.list_subject_tree(datasource=ds)
-                assert tree.success == 1, tree.error
-                assert tree.result["entries"] == [{"path": [ds, "orders"], "metrics": ["revenue"]}]
-            denied_query = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource="private_source")
-            assert denied_query.success == 0 and "outside the subject scope" in denied_query.error
-            denied = reader.list_subject_tree(datasource="private_source")
-            assert denied.success == 0 and "outside the subject scope" in denied.error
-            assert reader.list_subject_tree().result["entries"] == [
-                {"path": ["east", "orders"], "metrics": ["revenue"]}
-            ]
+            yield reader
     finally:
         reset_path_manager()
+
+
+def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
+    reader = sales_reader
+    config = reader.agent_config
+    for ds, expected in (("east", 111), ("west", 777), ("east", 111)):
+        result = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource=ds)
+        assert result.success == 1, result.error
+        page = parse_query_result_text(result.result)
+        rows = list(csv.DictReader(io.StringIO(page.csv)))
+        assert [float(row["revenue"]) for row in rows] == [expected]
+    assert config.current_datasource == "east"
+    tree_tool = next(tool for tool in reader.tools if tool.name == "list_subject_tree")
+    assert "datasource" in tree_tool.params_json_schema["properties"]
+    prompt = reader._get_system_prompt()
+    assert "west" in prompt and "private_source" not in prompt
+    assert "scoped to the current datasource" not in prompt
+    for ds in ("east", "west"):
+        tree = reader.list_subject_tree(datasource=ds)
+        assert tree.success == 1, tree.error
+        assert tree.result["entries"] == [{"path": [ds, "orders"], "metrics": ["revenue"]}]
+    denied_query = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource="private_source")
+    assert denied_query.success == 0 and "outside the subject scope" in denied_query.error
+    denied = reader.list_subject_tree(datasource="private_source")
+    assert denied.success == 0 and "outside the subject scope" in denied.error
+    assert reader.list_subject_tree().result["entries"] == [{"path": ["east", "orders"], "metrics": ["revenue"]}]
+
+
+def test_ask_metrics_attribution_uses_requested_model(sales_reader):
+    tools = sales_reader.semantic_tools
+    periods = dict(
+        metric="revenue",
+        baseline_start="2024-01-01",
+        baseline_end="2024-02-01",
+        current_start="2024-02-01",
+        current_end="2024-03-01",
+    )
+    for name in ("attribute_metrics", "attribute_dimensions"):
+        tool = next(tool for tool in sales_reader.tools if tool.name == name)
+        assert "datasource" in tool.params_json_schema["properties"]
+    for fn, args in ((tools.attribute_metrics, {}), (tools.attribute_dimensions, {"dimensions": ["orders.region"]})):
+        for source, expected in (("west", "700 → 77"), (None, "37 → 74")):
+            result = fn(**periods, **args, datasource=source)
+            assert result.success == 1, result.error
+            assert expected in result.result
+        denied = fn(**periods, **args, datasource="private_source")
+        assert denied.success == 0 and "outside the subject scope" in denied.error
+    assert sales_reader.agent_config.current_datasource == "east"
+
+
+def test_ask_metrics_pages_keep_source(sales_reader):
+    query = sales_reader.semantic_tools.query_metrics
+    result = query(datasource="west", metrics=["revenue"], dimensions=["orders.region"], page_size=1)
+    assert result.success == 1, result.error
+    first = parse_query_result_text(result.result)
+    assert first.row_count == 2 and first.shown_rows == 1
+    continuation = dict(result_id=first.result_id, offset=1, page_size=1)
+    for source in (None, "east"):
+        wrong = query(datasource=source, **continuation)
+        assert wrong.success == 0 and "Unknown or expired" in wrong.error
+    result = query(datasource="west", **continuation)
+    assert result.success == 1, result.error
+    second = parse_query_result_text(result.result)
+    assert second.result_id == first.result_id and second.shown_rows == 1
+    assert sorted(float(next(csv.DictReader(io.StringIO(page.csv)))["revenue"]) for page in (first, second)) == [
+        77,
+        700,
+    ]
+    assert "Repeat the original `datasource`" in sales_reader._get_system_prompt()
+    assert "Repeat the original datasource" in query.__doc__
+
+
+def test_ask_metrics_tree_does_not_read_reference_sql(sales_reader, monkeypatch):
+    from datus.storage.reference_sql.store import ReferenceSqlRAG
+
+    def ambiguous_sql(*args, **kwargs):
+        raise ValueError("Ambiguous reference SQL scope")
+
+    monkeypatch.setattr(ReferenceSqlRAG, "search_all_reference_sql", ambiguous_sql)
+    generic = sales_reader.context_search_tools.list_subject_tree(datasource="west")
+    assert generic.success == 0 and "Ambiguous reference SQL scope" in generic.error
+    tree = sales_reader.list_subject_tree(datasource="west")
+    assert tree.success == 1, tree.error
+    assert tree.result["entries"] == [{"path": ["west", "orders"], "metrics": ["revenue"]}]

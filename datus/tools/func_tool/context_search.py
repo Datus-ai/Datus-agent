@@ -268,25 +268,33 @@ class ContextSearchTools:
         Note that the hierarchy of this subject_tree is indeterminate.
         Pass datasource to list subjects from another allowed data source.
         """
+        return self._subject_tree(datasource, metrics_only=False)
+
+    def metric_subject_tree(self, datasource: Optional[str] = None) -> FuncToolResult:
+        """AskMetrics must not depend on unrelated SQL or template grants."""
+        return self._subject_tree(datasource, metrics_only=True)
+
+    def _subject_tree(self, datasource: Optional[str], *, metrics_only: bool) -> FuncToolResult:
         try:
-            # Collect entries from the new subject-path index (decoupled from the metric/sql payload tables).
-            if self._needs_subject_routing(datasource):
+            routed = self._needs_subject_routing(datasource)
+            if routed:
                 metrics_entries = MetricRAG(self.agent_config, self.sub_agent_name, datasource).search_all_metrics(
                     select_fields=["name"]
                 )
-                sql_entries = ReferenceSqlRAG(
-                    self.agent_config, self.sub_agent_name, datasource
-                ).search_all_reference_sql(select_fields=["name"])
-                template_entries = []
             else:
                 metrics_entries = self._collect_metrics_entries()
-                sql_entries = self._collect_sql_entries()
-                template_entries = self._collect_template_entries()
             enriched_tree = {}
-
             _fill_subject_tree(enriched_tree, metrics_entries, "metrics")
-            _fill_subject_tree(enriched_tree, sql_entries, "reference_sql")
-            _fill_subject_tree(enriched_tree, template_entries, "reference_template")
+            if not metrics_only:
+                if routed:
+                    sql_entries = ReferenceSqlRAG(
+                        self.agent_config, self.sub_agent_name, datasource
+                    ).search_all_reference_sql(select_fields=["name"])
+                else:
+                    sql_entries = self._collect_sql_entries()
+                _fill_subject_tree(enriched_tree, sql_entries, "reference_sql")
+                if not routed:
+                    _fill_subject_tree(enriched_tree, self._collect_template_entries(), "reference_template")
 
             _normalize_subject_tree(enriched_tree)
 
