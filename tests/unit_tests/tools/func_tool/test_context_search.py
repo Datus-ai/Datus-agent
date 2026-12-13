@@ -452,6 +452,8 @@ class TestAllToolsName:
         assert all(isinstance(n, str) for n in names)
         assert "list_subject_tree" in names
         assert "search_metrics" in names
+        assert "metric_subject_tree" not in names
+        assert "_metric_subject_tree" not in names
 
 
 def _make_full_rag_mocks():
