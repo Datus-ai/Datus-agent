@@ -3029,6 +3029,25 @@ def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool
     assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
 
 
+def test_chat_routes_dataset_reads_only_to_unrestricted_project_sources(semantic_tools, monkeypatch):
+    tool = semantic_tools
+    tool.sub_agent_name = "chat"
+    config = tool.agent_config
+    config.services.datasources = {"ns1": object(), "second": object()}
+    config.sub_agent_config.return_value = {}
+    runtimes = {
+        name: Mock(describe_dataset=AsyncMock(return_value={"description": name})) for name in ("ns1", "second")
+    }
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtimes[self._query_datasource()], None))
+    result = tool.get_dataset("orders", datasource="second")
+    assert result.success and "second" in result.result
+    assert "ns1" in tool.get_dataset("orders").result
+    assert not tool.get_dataset("orders", datasource="unknown").success
+    config.sub_agent_config.return_value = {"scoped_context": {"tables_by_datasource": {"ns1": "*"}}}
+    assert not tool.get_dataset("orders", datasource="second").success
+    runtimes["second"].describe_dataset.assert_awaited_once()
+
+
 def test_explicit_current_datasource_uses_turn_runtime(semantic_tools, monkeypatch):
     tool = semantic_tools
     tool.set_runtime_db_context({"datasource": "turn_source"})

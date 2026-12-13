@@ -14,6 +14,8 @@ from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgen
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
 from datus.storage.metric.store import MetricRAG
+from datus.tools.func_tool.context_search import ContextSearchTools
+from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.utils.path_manager import reset_path_manager
 from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, product_config, tool_call
@@ -175,5 +177,27 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             rows = list(csv.DictReader(io.StringIO(cached["csv"])))
             assert len(rows) == 1
             assert float(rows[0]["revenue"]) == 777
+
+            # A fresh Chat turn on A can explicitly read B without changing its default.
+            DatasourceCommands(cli).cmd("source_a")
+            assert config.current_datasource == "source_a"
+            subjects = ContextSearchTools(config, sub_agent_name="chat")
+            assert {"list_subject_tree", "search_metrics"} <= {tool.name for tool in subjects.available_tools()}
+            tree = subjects.list_subject_tree(datasource="source_b")
+            assert tree.success == 1, tree.error
+            assert tree.result["sales"]["orders"]["metrics"] == ["revenue"]
+            assert subjects.list_subject_tree().result == {}
+
+            chat_metrics = SemanticTools(
+                config, sub_agent_name="chat", enforce_metric_scope=True, initialize_runtime=False
+            )
+            cross = chat_metrics.query_metrics(metrics=["revenue"], datasource="source_b")
+            assert cross.success == 1, cross.error
+            result_id = parse_query_result_text(cross.result).result_id
+            assert not chat_metrics.get_query_metrics_result(result_id).success
+            other_page = chat_metrics.get_query_metrics_result(result_id, datasource="source_b")
+            assert other_page.success == 1, other_page.error
+            assert other_page.result["csv"] == page.result["csv"]
+            assert config.current_datasource == "source_a"
     finally:
         reset_path_manager()

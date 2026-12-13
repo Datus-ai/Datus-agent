@@ -308,6 +308,7 @@ def test_explicit_current_datasource_uses_bound_subject_readers(build_tools, met
         template_cfg={"entries": [{"subject_path": ["Ops"], "name": "forecast"}]},
         sub_agent_name="chat",
     )
+    tools.agent_config.services.datasources = {"warehouse": object()}
     metrics.datasource_id = "warehouse"
     call = getattr(tools, method)
     default = call(**arguments)
@@ -319,8 +320,39 @@ def test_explicit_current_datasource_uses_bound_subject_readers(build_tools, met
     assert not call(**arguments, datasource="warehouse").success
 
 
+def test_chat_lists_only_the_requested_project_subjects(build_tools):
+    tools, metrics, _, _ = build_tools(sub_agent_name="chat")
+    metrics.datasource_id = "primary"
+    tools.agent_config.services.datasources = {"primary": object(), "second": object()}
+    with (
+        patch("datus.tools.func_tool.context_search.MetricRAG") as metric,
+        patch("datus.tools.func_tool.context_search.ReferenceSqlRAG") as sql,
+    ):
+        metric.return_value.search_all_metrics.return_value = [{"subject_path": ["Sales"], "name": "orders"}]
+        sql.return_value.search_all_reference_sql.return_value = [{"subject_path": ["Sales"], "name": "totals"}]
+        tree = tools.list_subject_tree(datasource="second")
+    assert tree.success == 1, tree.error
+    assert tree.result == {"Sales": {"metrics": ["orders"], "reference_sql": ["totals"]}}
+    metric.assert_called_once_with(tools.agent_config, "chat", "second")
+    sql.assert_called_once_with(tools.agent_config, "chat", "second")
+    assert tools.list_subject_tree().result == {}
+
+
+@pytest.mark.parametrize(
+    "agent,scope", [("analyst", None), ("chat", {"metrics": "Sales.*"}), ("chat", {"subjects_by_datasource": {}})]
+)
+def test_cross_source_does_not_expand_restricted_subjects(build_tools, agent, scope):
+    tools, metrics, _, _ = build_tools(sub_agent_name=agent)
+    metrics.datasource_id = "primary"
+    tools.agent_config.services.datasources = {"primary": object(), "second": object()}
+    tools.agent_config.sub_agent_config.return_value = {"scoped_context": scope}
+    result = tools.list_subject_tree(datasource="second")
+    assert not result.success and "outside the subject scope" in result.error
+
+
 def test_grouped_metric_search_reads_the_selected_datasource(build_tools):
     tools, _, _, _ = build_tools(sub_agent_name="analyst")
+    tools.agent_config.services.datasources = {"sales": object()}
     tools.agent_config.sub_agent_config.return_value = {
         "scoped_context": {"subjects_by_datasource": {"sales": [{"kind": "metric", "path": ["Sales", "orders"]}]}}
     }

@@ -9,6 +9,7 @@ from agents import Tool
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.agent_models import SubAgentConfig
 from datus.storage.metric.store import MetricRAG
+from datus.storage.rag_scope import can_read_project_subjects, validate_subject_datasource
 from datus.storage.reference_sql.store import ReferenceSqlRAG
 from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.storage.semantic_dataset.store import MetricKindNotHere, SemanticDatasetRAG
@@ -104,12 +105,12 @@ class ContextSearchTools:
         """Use the bound readers for the default lookup, including its reference templates."""
         if not datasource:
             return False
-        context = self._grouped_context()
-        if context is None and datasource == self.metric_rag.datasource_id:
-            return False
-        if context is None or datasource not in context.subjects_by_datasource:
-            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        return True
+        return validate_subject_datasource(
+            self.agent_config,
+            self.sub_agent_name,
+            datasource=datasource,
+            current_datasource=self.metric_rag.datasource_id,
+        )
 
     @property
     def has_metrics(self) -> bool:
@@ -161,11 +162,19 @@ class ContextSearchTools:
     def _has_context_tool_permission(self, *tool_names: str) -> bool:
         return self._has_tool_permission(_NAME, *tool_names)
 
+    def _can_search_other_sources(self) -> bool:
+        # Do not hide discovery tools when only another project source has a KB.
+        return can_read_project_subjects(self.sub_agent_name, self.sub_agent_config) and any(
+            name != self.metric_rag.datasource_id for name in self.agent_config.services.datasources
+        )
+
     def _show_metrics(self):
-        return self.has_metrics and self._has_context_tool_permission(_NAME_METRICS)
+        return (self.has_metrics or self._can_search_other_sources()) and self._has_context_tool_permission(
+            _NAME_METRICS
+        )
 
     def _show_sql(self):
-        return self.has_reference_sql and self._has_context_tool_permission(
+        return (self.has_reference_sql or self._can_search_other_sources()) and self._has_context_tool_permission(
             _NAME_SQL,
             _NAME_GET_SQL,
         )
@@ -186,7 +195,9 @@ class ContextSearchTools:
 
     def _show_subject_tree(self):
         has_subject_entries = self.has_metrics or self.has_reference_sql or self.has_reference_templates
-        return has_subject_entries and self._has_context_tool_permission(_NAME_LIST_SUBJECT_TREE)
+        return (has_subject_entries or self._can_search_other_sources()) and self._has_context_tool_permission(
+            _NAME_LIST_SUBJECT_TREE
+        )
 
     @staticmethod
     def all_tools_name() -> List[str]:
@@ -255,7 +266,7 @@ class ContextSearchTools:
         }
 
         Note that the hierarchy of this subject_tree is indeterminate.
-        Pass datasource to list the subjects selected from another scoped source.
+        Pass datasource to list subjects from another allowed data source.
         """
         try:
             # Collect entries from the new subject-path index (decoupled from the metric/sql payload tables).

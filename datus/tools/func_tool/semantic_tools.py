@@ -33,6 +33,7 @@ from datus.configuration.agent_config import (
     _db_config_to_dosi_profile,
 )
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
+from datus.storage.rag_scope import validate_subject_datasource
 from datus.tools.func_tool.base import (
     FuncToolResult,
     normalize_null,
@@ -792,13 +793,11 @@ class SemanticTools:
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
         from copy import copy
 
-        grouped = self._grouped_subjects()
-        is_current = datasource == self._query_datasource()
-        if grouped is None and is_current:
-            return self
-        if grouped is None or datasource not in grouped or datasource not in self.agent_config.services.datasources:
-            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        if is_current:
+        current = self._query_datasource()
+        validate_subject_datasource(
+            self.agent_config, getattr(self, "sub_agent_name", None), datasource=datasource, current_datasource=current
+        )
+        if datasource == current:
             return self
         routed = copy(self)
         routed._runtime_db_context_provider = None
