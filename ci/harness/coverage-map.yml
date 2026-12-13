@@ -1404,6 +1404,7 @@ execution:
     - id: project-decision-files
       paths:
         - datus/agent/__init__.py
+        - datus/utils/resource_utils.py
         - datus/agent/node/__init__.py
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/tools/func_tool/sub_agent_task_tool.py

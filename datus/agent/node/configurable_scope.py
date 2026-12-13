@@ -46,6 +46,7 @@ class DelegatedDecisionConfig(SubAgentConfig):
     """Keep the child declaration separate from the caller bound during node construction."""
 
     declaration: ScopedContext = Field(exclude=True)
+    target_datasource: str | None = Field(default=None, exclude=True)
 
 
 class ConfigurableScope:

@@ -31,7 +31,14 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
         assert slug == stored["slug"]
         return stored.copy()
 
-    config.decision_file_host = lambda scope: SimpleNamespace(create=create, read_files=read_files, save=save)
+    def preview_saved(*, slug, file_digest, as_of, keys, params):
+        assert slug == stored["slug"] and file_digest == stored["fileDigest"]
+        assert as_of == "2026-07-16" and params == {}
+        return {"subjects": [{"key": keys, "outcome": "OK"}]}
+
+    config.decision_file_host = lambda scope: SimpleNamespace(
+        create=create, read_files=read_files, save=save, preview_saved=preview_saved
+    )
     node = (
         SubAgentTaskTool(config)._create_node("decision_analysis")
         if delegated
@@ -58,6 +65,15 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
         assert saved["labels"] == {"OK": "Available"}
         assert await invoke("read_decision", decision_slug="stock") == saved
 
+        trial = await invoke(
+            "preview_decision",
+            decision_slug="stock",
+            file_digest=saved["fileDigest"],
+            as_of="2026-07-16",
+            keys={"id": 1},
+        )
+        assert trial["subjects"] == [{"key": {"id": 1}, "outcome": "OK"}]
+
         # Parse the exact definition sent through the SDK, including its unconditional outcome.
         definition = tmp_path / "definition.decision"
         definition.write_text(saved["code"], encoding="utf-8")
@@ -77,3 +93,39 @@ datasets:
         assert view["tree"]["outcome"]["name"] == "OK"
     finally:
         await node.aclose()
+
+
+@pytest.mark.component
+def test_bundled_growth_example_plans_both_windows(tmp_path):
+    from datus.utils.resource_utils import package_data_path
+
+    guide = package_data_path("resources/skills/dosi-decision/references/decision-language.md")
+    definitions = guide.read_text(encoding="utf-8").split("```decision\n")
+    code = next(block.split("```")[0] for block in definitions if block.startswith("decision growth_check "))
+    definition = tmp_path / "growth.decision"
+    definition.write_text(code, encoding="utf-8")
+    engine = dosi_engine.Engine(
+        model_text="""version: "0.3.0.dev0"
+name: inventory
+datasets:
+  - name: items
+    source: items
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+      - {name: qty, expression: {sql: qty}}
+      - {name: day, datatype: Date, dimension: {is_time: true}, expression: {sql: day}}
+metrics:
+  - name: units_sold
+    expression: {sql: SUM(items.qty)}
+"""
+    )
+    view = engine.describe_decision(str(definition), "growth_check", as_of="2026-07-16")
+    reads = view["reads"]["metrics"]
+    windows = [read["query"]["time_range"] for read in reads]
+    assert sorted((window["start"], window["end"]) for window in windows) == [
+        ("2026-07-03", "2026-07-10"),
+        ("2026-07-10", "2026-07-17"),
+    ]
+    for read in reads:
+        assert engine.compile(read["query"], dialect="starrocks")["sql"]
