@@ -20,6 +20,7 @@ from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionRole, ActionStatus
+from datus.schemas.agent_models import ScopedContext
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput, AskMetricsNodeResult
 from datus.tools.func_tool import (
     ContextSearchTools,
@@ -340,8 +341,17 @@ class AskMetricsAgenticNode(AgenticNode):
             else:
                 self._append_tool(tool)
 
+    def _metric_datasources(self) -> List[str]:
+        """Use only subject groups in the effective (possibly inherited) scope."""
+        scope = self.node_config.get("scoped_context")
+        if not scope:
+            return []
+        groups = ScopedContext.model_validate(scope).subjects_by_datasource or {}
+        return sorted(name for name in groups if name in self.agent_config.services.datasources)
+
     def _add_subject_tree_tool(self) -> None:
-        if self.subject_tree_mode == "partial":
+        # Even a complete startup catalog covers only the current datasource.
+        if self.context_search_tools and (self.subject_tree_mode == "partial" or len(self._metric_datasources()) > 1):
             self._append_tool(trans_to_function_tool(self.list_subject_tree))
 
     def _append_tool(self, tool: Optional[Tool]) -> None:
@@ -357,7 +367,7 @@ class AskMetricsAgenticNode(AgenticNode):
             self._set_subject_tree_prompt({}, [])
             return
 
-        result = self.context_search_tools.list_subject_tree()
+        result = self.context_search_tools._metric_subject_tree()
         if not isinstance(result, FuncToolResult) or result.success == 0 or not isinstance(result.result, dict):
             logger.warning("AskMetrics subject tree unavailable: %s", getattr(result, "error", None))
             self._set_subject_tree_prompt({}, [])
@@ -406,20 +416,21 @@ class AskMetricsAgenticNode(AgenticNode):
         return entries
 
     @tool_contract(access="read", direct_call=True, category="context_search_tools")
-    def list_subject_tree(self) -> FuncToolResult:
+    def list_subject_tree(self, datasource: Optional[str] = None) -> FuncToolResult:
         """
-        List metric subject entries available to ask_metrics.
+        List metric subject entries for an allowed datasource (defaults to the current one).
 
         Returns only subject paths and metric names. Non-metric subject-tree
         content such as reference SQL, external knowledge, and templates is
         intentionally omitted from this subagent surface.
         """
-        return FuncToolResult(
-            result={
-                "entries": self.subject_tree_metric_entries,
-                "total_entries": len(self.subject_tree_metric_entries),
-            }
-        )
+        entries = self.subject_tree_metric_entries
+        if datasource:
+            tree = self.context_search_tools._metric_subject_tree(datasource=datasource)
+            if not tree.success:
+                return tree
+            entries = self._extract_subject_tree_metric_entries(tree.result)
+        return FuncToolResult(result={"entries": entries, "total_entries": len(entries)})
 
     @tool_contract(access="session", direct_call=False, category="tools")
     def select_final_metric_result(self, result_id: str) -> FuncToolResult:
@@ -472,7 +483,8 @@ class AskMetricsAgenticNode(AgenticNode):
         import hashlib
 
         meta = super()._system_prompt_snapshot_meta(prompt_version)
-        meta["metric_catalog_sha256"] = hashlib.sha256(self.subject_tree_prompt.encode()).hexdigest()
+        catalog = json.dumps([self._metric_datasources(), self.subject_tree_prompt], ensure_ascii=False)
+        meta["metric_catalog_sha256"] = hashlib.sha256(catalog.encode()).hexdigest()
         return meta
 
     def _get_system_prompt(self, prompt_version: Optional[str] = None) -> str:
@@ -481,6 +493,7 @@ class AskMetricsAgenticNode(AgenticNode):
             "rules": self.node_config.get("rules", []),
             "agent_description": self.node_config.get("agent_description", ""),
             "subject_tree_mode": self.subject_tree_mode,
+            "metric_datasources": self._metric_datasources(),
             "subject_tree_count": len(self.subject_tree_metric_entries),
             "subject_tree_prompt": self.subject_tree_prompt,
             "subject_tree_prompt_limit": self.subject_tree_prompt_limit,
