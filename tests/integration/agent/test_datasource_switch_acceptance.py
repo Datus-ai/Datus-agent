@@ -201,3 +201,89 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             assert config.current_datasource == "source_a"
     finally:
         reset_path_manager()
+
+
+@pytest.mark.usefixtures("restore_storage_defaults")
+def test_ask_metrics_routes_two_models_in_one_session(tmp_path, monkeypatch):
+    """The same metric name must resolve against the requested source on every call."""
+    from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
+
+    reset_path_manager()
+    _use_deterministic_embeddings(monkeypatch)
+    sources = {}
+    for name, amount in (("east", 111), ("west", 777), ("private_source", 999)):
+        database = tmp_path / f"{name}.sqlite"
+        with sqlite3.connect(database) as db:
+            db.executescript(
+                "CREATE TABLE orders(order_id INTEGER PRIMARY KEY,region TEXT,amount REAL);"
+                f"INSERT INTO orders VALUES(1,'{name}',{amount});"
+            )
+        sources[name] = {"type": "sqlite", "uri": str(database), "default": name == "east"}
+
+    try:
+        with isolated_connectors():
+            config = product_config(tmp_path, "http://127.0.0.1:1", datasources=sources)
+            monkeypatch.chdir(config.project_root)
+            for name in ("east", "west"):
+                config.current_datasource = name
+                author = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
+                assert author.list_existing_osi_semantic_models().success == 1
+                plan = author.plan_osi_semantic_model_target(
+                    semantic_model_name=f"{name}_model", business_domain="sales", fact_tables=["main.orders"]
+                )
+                assert plan.success == 1, plan.error
+                target = author.osi_target_state.selected_path
+                edit = author.semantic_model_editing_tools
+                dataset = edit.upsert_osi_datasets(target, json.dumps([_orders_dataset()]))
+                assert dataset.success == 1, dataset.error
+                metric = _revenue_metric()
+                metric["nonportable_extensions"][0]["data"]["subject_path"] = [name, "orders"]
+                saved = edit.upsert_osi_metrics(target, json.dumps([metric]))
+                assert saved.success == 1, saved.error
+                assert author._finalize_selected_osi_artifact() == f"subject/semantic_models/{name}/{name}_model.yml"
+
+            config.current_datasource = "east"
+            config.agentic_nodes["sales_reader"] = {
+                "system_prompt": "ask_metrics",
+                "scoped_context": {
+                    "datasource": "east",
+                    "subjects_by_datasource": {
+                        ds: [{"kind": "metric", "path": [ds], "include_descendants": True}] for ds in ("east", "west")
+                    },
+                    "tables_by_datasource": {"east": "*", "west": ""},
+                },
+            }
+            reader = AskMetricsAgenticNode(
+                node_id="sales_reader",
+                node_type="ask_metrics",
+                description="Read sales",
+                node_name="sales_reader",
+                agent_config=config,
+                execution_mode="workflow",
+                session_id="sales_session",
+            )
+            for ds, expected in (("east", 111), ("west", 777), ("east", 111)):
+                result = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource=ds)
+                assert result.success == 1, result.error
+                page = parse_query_result_text(result.result)
+                rows = list(csv.DictReader(io.StringIO(page.csv)))
+                assert [float(row["revenue"]) for row in rows] == [expected]
+            assert config.current_datasource == "east"
+            tree_tool = next(tool for tool in reader.tools if tool.name == "list_subject_tree")
+            assert "datasource" in tree_tool.params_json_schema["properties"]
+            prompt = reader._get_system_prompt()
+            assert "west" in prompt and "private_source" not in prompt
+            assert "scoped to the current datasource" not in prompt
+            for ds in ("east", "west"):
+                tree = reader.list_subject_tree(datasource=ds)
+                assert tree.success == 1, tree.error
+                assert tree.result["entries"] == [{"path": [ds, "orders"], "metrics": ["revenue"]}]
+            denied_query = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource="private_source")
+            assert denied_query.success == 0 and "outside the subject scope" in denied_query.error
+            denied = reader.list_subject_tree(datasource="private_source")
+            assert denied.success == 0 and "outside the subject scope" in denied.error
+            assert reader.list_subject_tree().result["entries"] == [
+                {"path": ["east", "orders"], "metrics": ["revenue"]}
+            ]
+    finally:
+        reset_path_manager()

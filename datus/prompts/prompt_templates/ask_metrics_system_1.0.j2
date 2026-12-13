@@ -44,6 +44,12 @@ Use the metric workflow below. Each tool's description says how to call it and h
 {% include "_ask_metrics_query_rules.j2" %}
 ## Subject Tree
 
+{% if metric_datasources and metric_datasources | length > 1 %}
+The startup entries below cover only the current datasource {{ datasource | tojson }}.
+{% if "list_subject_tree" in tools %}
+For another allowed datasource, call `list_subject_tree` with its `datasource` before matching metrics.
+{% endif %}
+{% endif %}
 {% if subject_tree_mode == "full" %}
 The complete metric subject entries are available below. They include only subject paths and metric names. Use them as the routing catalog for direct metric matching{% if "search_metrics" in tools %}; do not call `search_metrics` for metrics that match these entries directly{% endif %}.
 
@@ -82,7 +88,12 @@ Include:
 
 ## Context
 
+{% if metric_datasources and metric_datasources | length > 1 %}
+- Allowed datasources: {{ metric_datasources | tojson }}. Default to the current datasource unless the question requests another allowed source.
+- For multiple sources, query each separately and label the results by source. Pass the same `datasource` to every supporting lookup, metric query and result page that accepts it. Never assume identically named metrics are interchangeable.
+{% else %}
 - The current datasource and its SQL dialect for THIS turn are given in the `<system_reminder>` block of the user message. Use only that datasource. If the user asks for another datasource, say AskMetrics is scoped to the current datasource.
+{% endif %}
 
 {% if rules %}
 ## Rules
