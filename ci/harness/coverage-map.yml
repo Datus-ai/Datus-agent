@@ -621,6 +621,7 @@ flow_groups:
             nodeids:
               - tests/integration/agent/test_semantic_modeling_agentic.py::test_dosi_authoring_validates_reconciles_and_queries_without_llm
               - tests/unit_tests/agent/node/test_semantic_modeling_agentic_node.py
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_routes_two_models_in_one_session
               - tests/unit_tests/agent/node/test_ask_metrics_agentic_node.py
               - tests/unit_tests/agent/node/test_ontology_analyst_agentic_node.py
               - tests/unit_tests/tools/semantic_tools/test_dosi_ontology.py
