@@ -157,3 +157,28 @@ async def test_scoped_decision_alias_checks_target_before_parent_scope(real_agen
     blocked = SubAgentTaskTool(config, allowed_subagents=["explore"])
     result = await blocked.task(type="pricing", prompt="test", decision_datasource="shop")
     assert not result.success and "disallowed" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_key", ["node_class", "type"])
+async def test_decision_alias_discovery_precedes_target_selection(real_agent_config, class_key):
+    config = real_agent_config
+    config.services.datasources["shop"] = config.current_db_config()
+    config.services.datasources["private"] = config.current_db_config()
+    scope = {"tables_by_datasource": {"shop": "orders"}}
+    config.agentic_nodes["pricing"] = {class_key: "decision_analysis", "scoped_context": scope}
+    config.agentic_nodes["other_sql"] = {class_key: "gen_sql", "scoped_context": scope}
+    config.agentic_nodes["restricted"] = {class_key: "decision_analysis", "scoped_context": {"datasource": "private"}}
+    config.agentic_nodes["hidden"] = config.agentic_nodes["pricing"]
+    task = SubAgentTaskTool(config, allowed_subagents=["pricing", "other_sql", "restricted"])
+    parent = {"tables_by_datasource": {config.current_datasource: "*", "shop": "*"}}
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": parent}))
+
+    assert task._get_available_types() == ["pricing"]
+    assert task._get_available_types(decision_datasource="shop") == ["pricing"]
+    description = task.available_tools()[0].description
+    assert "- pricing:" in description and "decision_datasource" in description and "shop" in description
+    assert "- hidden" not in description and "- restricted" not in description and "- other_sql" not in description
+    for target in (None, config.current_datasource):
+        result = await task.task(type="pricing", prompt="test", decision_datasource=target)
+        assert not result.success and "disallowed" in result.error

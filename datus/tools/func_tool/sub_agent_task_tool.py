@@ -307,7 +307,7 @@ class SubAgentTaskTool:
                 },
                 "decision_datasource": {
                     "type": "string",
-                    "description": "For decision_analysis only. Set the target datasource explicitly when known.",
+                    "description": "For decision_analysis and its aliases. Set the target datasource explicitly when known.",
                 },
                 "session_id": {
                     "type": "string",
@@ -782,7 +782,10 @@ class SubAgentTaskTool:
         # Normalize the LLM-supplied value first — strip whitespace/newlines and the
         # surrounding quotes some models wrap around string arguments — before
         # comparing against the discoverable allowlist.
-        allowed_types = self._get_available_types(decision_datasource=decision_datasource)
+        # Admission needs a concrete source even when the caller omitted the optional target.
+        allowed_types = self._get_available_types(
+            decision_datasource=decision_datasource or self.agent_config.current_datasource or ""
+        )
         raw_subagent_type = subagent_type
         normalized = subagent_type.strip().strip("\"'") if isinstance(subagent_type, str) else subagent_type
         if normalized in allowed_types:
@@ -1668,6 +1671,9 @@ class SubAgentTaskTool:
                 desc = ""
                 if isinstance(sub_raw, dict):
                     desc = sub_raw.get("agent_description", "") or ""
+                    if (sub_raw.get("node_class") or sub_raw.get("type")) == NodeType.TYPE_DECISION_ANALYSIS:
+                        sources = self._decision_alias_sources(SubAgentConfig.model_validate(sub_raw).scoped_context)
+                        desc = f"{desc} Set decision_datasource to one of {', '.join(sorted(sources))}.".strip()
                 elif hasattr(sub_raw, "agent_description"):
                     desc = getattr(sub_raw, "agent_description", "") or ""
                 lines.append(f"- {t}: {desc}" if desc else f"- {t}")
@@ -1709,6 +1715,7 @@ class SubAgentTaskTool:
     def _get_available_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Discover available subagent types, filtered by allowed_subagents and excluding self.
 
+        Without a target, advertise decision aliases across the caller's authorized sources.
         In explicit list mode, unknown types are filtered out with a warning so
         that a misconfigured ``subagents: "foo, bar"`` surfaces as a log message
         instead of a cryptic ``_create_node`` failure at runtime.
@@ -1750,6 +1757,22 @@ class SubAgentTaskTool:
             logger.debug(f"Ontology discovery failed for {datasource!r}: {e}")
             return False
 
+    def _decision_alias_sources(self, child: ScopedContext | None) -> set[str]:
+        """Limit advertised sources to the project and both sides of the delegation."""
+        if child and not child.is_empty and not child.datasource and child.tables_by_datasource is None:
+            return set()
+        sources = set(self.agent_config.services.datasources)
+        parent = getattr(self._parent_node, "node_config", None)
+        caller = ScopedContext.model_validate(parent.get("scoped_context") or {}) if isinstance(parent, dict) else None
+        for scope in (caller, child):
+            if scope is None:
+                continue
+            if scope.tables_by_datasource is not None:
+                sources.intersection_update(scope.tables_by_datasource)
+            elif scope.datasource:
+                sources.intersection_update([scope.datasource])
+        return sources
+
     def _discover_all_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Return every subagent type that can currently be instantiated.
 
@@ -1783,10 +1806,17 @@ class SubAgentTaskTool:
                 try:
                     sub_config = SubAgentConfig.model_validate(config)
                     node_class = sub_config.node_class or (config.get("type") if isinstance(config, dict) else None)
-                    datasource = current_datasource
-                    if decision_datasource and node_class == NodeType.TYPE_DECISION_ANALYSIS:
-                        datasource = decision_datasource
-                    if sub_config.has_scoped_context() and not sub_config.is_in_datasource(datasource):
+                    if node_class == NodeType.TYPE_DECISION_ANALYSIS:
+                        scope = sub_config.scoped_context
+                        if decision_datasource is None:
+                            if not self._decision_alias_sources(scope):
+                                continue
+                        elif sub_config.has_scoped_context():
+                            if not sub_config.is_in_datasource(decision_datasource):
+                                continue
+                        elif scope and scope.datasource and decision_datasource != scope.datasource:
+                            continue
+                    elif sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
                         continue
                 except Exception as e:
                     logger.debug(f"Skipping invalid subagent config '{name}': {e}")
