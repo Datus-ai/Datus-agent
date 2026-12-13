@@ -782,7 +782,7 @@ class SubAgentTaskTool:
         # Normalize the LLM-supplied value first — strip whitespace/newlines and the
         # surrounding quotes some models wrap around string arguments — before
         # comparing against the discoverable allowlist.
-        allowed_types = self._get_available_types()
+        allowed_types = self._get_available_types(decision_datasource=decision_datasource)
         raw_subagent_type = subagent_type
         normalized = subagent_type.strip().strip("\"'") if isinstance(subagent_type, str) else subagent_type
         if normalized in allowed_types:
@@ -1706,17 +1706,17 @@ class SubAgentTaskTool:
 
         return "\n".join(lines)
 
-    def _get_available_types(self) -> List[str]:
+    def _get_available_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Discover available subagent types, filtered by allowed_subagents and excluding self.
 
         In explicit list mode, unknown types are filtered out with a warning so
         that a misconfigured ``subagents: "foo, bar"`` surfaces as a log message
         instead of a cryptic ``_create_node`` failure at runtime.
         """
+        discoverable = self._discover_all_types(decision_datasource=decision_datasource)
         if self._allowed_subagents is not None:
             # Explicit list mode: filter against the discoverable universe,
             # warn on unknown names, and exclude self.
-            discoverable = self._discover_all_types()
             result: List[str] = []
             for t in self._allowed_subagents:
                 if t == self._parent_node_name:
@@ -1732,7 +1732,7 @@ class SubAgentTaskTool:
             return result
 
         # Wildcard mode (*): all discovered types, excluding self.
-        return [t for t in self._discover_all_types() if t != self._parent_node_name]
+        return [t for t in discoverable if t != self._parent_node_name]
 
     def _current_datasource_has_ontology(self) -> bool:
         """Whether a mapping under ``subject/ontology/`` binds a model of the current datasource."""
@@ -1750,7 +1750,7 @@ class SubAgentTaskTool:
             logger.debug(f"Ontology discovery failed for {datasource!r}: {e}")
             return False
 
-    def _discover_all_types(self) -> List[str]:
+    def _discover_all_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Return every subagent type that can currently be instantiated.
 
         'feedback' is a top-level AgenticNode (invoked directly by the CLI/API),
@@ -1779,10 +1779,14 @@ class SubAgentTaskTool:
                 if name in ("chat", "explore", "feedback") or name in SYS_SUB_AGENTS:
                     continue
 
-                # If scoped_context is configured, datasource must match current datasource
+                # Only decision aliases can target a source other than the current one.
                 try:
                     sub_config = SubAgentConfig.model_validate(config)
-                    if sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
+                    node_class = sub_config.node_class or (config.get("type") if isinstance(config, dict) else None)
+                    datasource = current_datasource
+                    if decision_datasource and node_class == NodeType.TYPE_DECISION_ANALYSIS:
+                        datasource = decision_datasource
+                    if sub_config.has_scoped_context() and not sub_config.is_in_datasource(datasource):
                         continue
                 except Exception as e:
                     logger.debug(f"Skipping invalid subagent config '{name}': {e}")

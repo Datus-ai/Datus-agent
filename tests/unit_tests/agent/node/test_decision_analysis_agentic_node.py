@@ -137,3 +137,23 @@ async def test_decision_task_rejects_out_of_scope_source(real_agent_config, rest
     result = await task.task(type="decision_analysis", prompt="test", decision_datasource="other")
     assert not result.success
     assert "outside" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_key", ["node_class", "type"])
+async def test_scoped_decision_alias_checks_target_before_parent_scope(real_agent_config, class_key):
+    config = real_agent_config
+    config.services.datasources["shop"] = config.current_db_config()
+    scope = {"tables_by_datasource": {"shop": "orders"}}
+    config.agentic_nodes["pricing"] = {class_key: "decision_analysis", "scoped_context": scope}
+    config.agentic_nodes["other_sql"] = {class_key: "gen_sql", "scoped_context": scope}
+    task = SubAgentTaskTool(config, allowed_subagents=["pricing", "other_sql"])
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": {"datasource": config.current_datasource}}))
+
+    result = await task.task(type="pricing", prompt="test", decision_datasource="shop")
+    assert not result.success and "outside" in result.error
+    assert task._get_available_types(decision_datasource="shop") == ["pricing"]
+    assert task._get_available_types() == []
+    blocked = SubAgentTaskTool(config, allowed_subagents=["explore"])
+    result = await blocked.task(type="pricing", prompt="test", decision_datasource="shop")
+    assert not result.success and "disallowed" in result.error

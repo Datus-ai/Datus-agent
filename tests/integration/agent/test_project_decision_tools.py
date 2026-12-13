@@ -122,6 +122,10 @@ metrics:
     )
     view = engine.describe_decision(str(definition), "growth_check", as_of="2026-07-16")
     reads = view["reads"]["metrics"]
-    assert {read["query"]["time_range"]["start"] for read in reads} == {"2026-07-10", "2026-06-17"}
+    windows = [read["query"]["time_range"] for read in reads]
+    assert sorted((window["start"], window["end"]) for window in windows) == [
+        ("2026-07-03", "2026-07-10"),
+        ("2026-07-10", "2026-07-17"),
+    ]
     for read in reads:
         assert engine.compile(read["query"], dialect="starrocks")["sql"]
