@@ -11,9 +11,11 @@ from datus.tools.func_tool.context_search import ContextSearchTools
 
 def _build_tools(sub_agent_config):
     agent_config = Mock()
+    agent_config.services.datasources = {"primary": object()}
     agent_config.sub_agent_config.return_value = sub_agent_config
 
     metric_rag = Mock()
+    metric_rag.datasource_id = "primary"
     metric_rag.storage.subject_tree = Mock()
     metric_rag.get_metrics_size.return_value = 1
 

@@ -659,3 +659,27 @@ def test_dedicated_groups_provide_execution_evidence_for_their_targets(tmp_path)
         reports.append(path)
     assert check_product_execution(plan, reports[:1])["status"] == "failure"
     assert check_product_execution(plan, reports)["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "datus/tools/func_tool/decision_authoring_tools.py",
+        "datus/agent/node/decision_analysis_agentic_node.py",
+        "datus/agent/node/node_factory.py",
+        "datus/tools/func_tool/sub_agent_task_tool.py",
+    ],
+)
+def test_source_only_decision_changes_select_chat_round_trip(source):
+    from ci.harness.pr_test_plan import pr_test_plan
+
+    assert "tests/integration/agent/test_project_decision_tools.py" in pr_test_plan([source])["integration_targets"]
+
+
+def test_decision_product_plan_selects_dedicated_runner():
+    plan = impact_plan(["datus/tools/func_tool/decision_authoring_tools.py"])
+    assert re.fullmatch(product_group_filter(plan), "Project Decision Tests")
+    assert set(plan["required_targets"]) == {
+        "tests/integration/agent/test_project_decision_tools.py",
+        "tests/unit_tests/agent/node/test_decision_analysis_agentic_node.py",
+    }

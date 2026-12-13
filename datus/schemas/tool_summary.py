@@ -766,7 +766,12 @@ def _fmt_list_subject_tree(result: Any) -> str:
             elif isinstance(value, dict):
                 walk(value)
 
-    walk(result)
+    # AskMetrics returns a flat list of paths, each with its own metric names.
+    if isinstance(result.get("entries"), list):
+        for entry in result["entries"]:
+            walk(entry)
+    else:
+        walk(result)
     if total == 0:
         return "subject tree empty"
     return f"{total} item" if total == 1 else f"{total} items"

@@ -52,6 +52,7 @@ logger = get_logger(__name__)
 
 # Mapping from subagent type string to NodeType constants
 NODE_CLASS_MAP = {
+    "decision_analysis": NodeType.TYPE_DECISION_ANALYSIS,
     "gen_sql": NodeType.TYPE_GEN_SQL,
     "chat": NodeType.TYPE_CHAT,
     "ask_metrics": NodeType.TYPE_ASK_METRICS,
@@ -117,6 +118,11 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "back to raw SQL. Read-only analysis; does not author ontology or mapping definitions. "
         "Prompt: provide the question directly. "
         "Returns JSON with {response, markdown_report, tokens_used}."
+    ),
+    "decision_analysis": (
+        "Create, revise and preview a saved decision. Pass decision_datasource with the exact project "
+        "datasource identifier, including on resume. Supply verified sample keys and the as-of date for trials. "
+        "Keep fixed time windows literal unless the user explicitly requests adjustable periods."
     ),
     "gen_visual_report": (
         "Produce a visualizable report artifact under "
@@ -299,6 +305,10 @@ class SubAgentTaskTool:
                     "type": "string",
                     "description": "A short one-line summary of the task goal (shown in compact display)",
                 },
+                "decision_datasource": {
+                    "type": "string",
+                    "description": "For decision_analysis and its aliases. Set the target datasource explicitly when known.",
+                },
                 "session_id": {
                     "type": "string",
                     "description": (
@@ -357,6 +367,7 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent task of the given *type*.
 
@@ -374,7 +385,12 @@ class SubAgentTaskTool:
 
         try:
             return await self._execute_node(
-                type, prompt, description=description, call_id=call_id, session_id=session_id
+                type,
+                prompt,
+                description=description,
+                call_id=call_id,
+                session_id=session_id,
+                decision_datasource=decision_datasource,
             )
         except Exception as e:
             logger.error(f"Task tool execution error (type={type}): {e}")
@@ -426,7 +442,7 @@ class SubAgentTaskTool:
         from datus.agent.agent_registry import resolve_configurable_agent
 
         configurable = resolve_configurable_agent(subagent_type, self.agent_config) is not None
-        if subagent_type in SYS_SUB_AGENTS and not configurable:
+        if subagent_type in SYS_SUB_AGENTS and subagent_type != "decision_analysis" and not configurable:
             node = self._create_builtin_node(subagent_type, session_id=session_id)
         else:
             node_type, node_name = self._resolve_node_type(subagent_type)
@@ -463,7 +479,7 @@ class SubAgentTaskTool:
         (see ``AgenticNode._setup_permission_manager``), and copying an
         interactive parent's profile down would narrow that.
         """
-        if getattr(node, "execution_mode", None) == "workflow" and node.type != NodeType.TYPE_CONFIGURABLE:
+        if getattr(node, "execution_mode", None) == "workflow" and node.type not in NodeType.CONFIGURABLE_TYPES:
             return
 
         parent_manager = getattr(self._parent_node, "permission_manager", None)
@@ -663,6 +679,7 @@ class SubAgentTaskTool:
 
         # Built-in system subagents (SYS_SUB_AGENTS)
         builtin_type_map = {
+            "decision_analysis": (NodeType.TYPE_DECISION_ANALYSIS, "decision_analysis"),
             "semantic_modeling": (NodeType.TYPE_SEMANTIC, "semantic_modeling"),
             "gen_sql_summary": (NodeType.TYPE_SQL_SUMMARY, "gen_sql_summary"),
             "ask_metrics": (NodeType.TYPE_ASK_METRICS, "ask_metrics"),
@@ -758,13 +775,17 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent by running an AgenticNode's execute_stream."""
         # Validate subagent type against the allowlist to prevent privilege escalation.
         # Normalize the LLM-supplied value first — strip whitespace/newlines and the
         # surrounding quotes some models wrap around string arguments — before
         # comparing against the discoverable allowlist.
-        allowed_types = self._get_available_types()
+        # Admission needs a concrete source even when the caller omitted the optional target.
+        allowed_types = self._get_available_types(
+            decision_datasource=decision_datasource or self.agent_config.current_datasource or ""
+        )
         raw_subagent_type = subagent_type
         normalized = subagent_type.strip().strip("\"'") if isinstance(subagent_type, str) else subagent_type
         if normalized in allowed_types:
@@ -785,7 +806,7 @@ class SubAgentTaskTool:
                 ),
             )
 
-        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type)
+        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type, decision_datasource=decision_datasource)
         inherited_parent = self._resolve_inherited_memory_node(subagent_type)
         inherited_cm = inherited_memory(subagent_type, inherited_parent) if inherited_parent else nullcontext()
 
@@ -852,7 +873,12 @@ class SubAgentTaskTool:
 
             # Set input on the node, then refresh DB-backed tools so connector
             # routing follows the inherited physical database as well.
-            db_ctx = self._parent_db_context()
+            # Physical coordinates from the parent do not belong to a different source.
+            db_ctx = (
+                {}
+                if decision_datasource and decision_datasource != self.agent_config.current_datasource
+                else self._parent_db_context()
+            )
             node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
             if session_id is not None:
                 from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
@@ -1014,7 +1040,7 @@ class SubAgentTaskTool:
                 # Release in-memory handles WITHOUT deleting the .db file — the parent
                 # LLM may resume this session_id on a later turn.
                 try:
-                    if node.type == NodeType.TYPE_CONFIGURABLE:
+                    if node.type in NodeType.CONFIGURABLE_TYPES:
                         await node.aclose()
                     elif node._session_manager is not None:
                         await node._session_manager.aclose_all_sessions()
@@ -1026,7 +1052,7 @@ class SubAgentTaskTool:
             final_output,
             session_id=node.session_id,
             subagent_type=subagent_type,
-            configurable=node.type == NodeType.TYPE_CONFIGURABLE,
+            configurable=node.type in NodeType.CONFIGURABLE_TYPES,
         )
 
     def _resolve_inherited_memory_node(self, subagent_type: str) -> Optional[str]:
@@ -1052,7 +1078,9 @@ class SubAgentTaskTool:
             return None
         return resolve_memory_node(parent_name)
 
-    def _resolve_effective_sub_agent_config(self, subagent_type: str) -> SubAgentConfig:
+    def _resolve_effective_sub_agent_config(
+        self, subagent_type: str, *, decision_datasource: str | None = None
+    ) -> SubAgentConfig:
         """Build an effective SubAgentConfig that inherits parent scoped_context when child has none."""
         parent_sc: Optional[ScopedContext] = None
         parent_cfg = getattr(self._parent_node, "node_config", None)
@@ -1071,16 +1099,31 @@ class SubAgentTaskTool:
         )
         from datus.agent.agent_registry import resolve_configurable_agent
 
-        if resolve_configurable_agent(subagent_type, self.agent_config) is not None:
-            from datus.agent.node.configurable_scope import legacy_scope_config
+        child_class = child_dict.get("node_class") or child_dict.get("type")
+        decision = (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS
+        if decision_datasource and not decision:
+            raise ValueError("decision_datasource is only valid for decision_analysis.")
+        if decision or resolve_configurable_agent(subagent_type, self.agent_config) is not None:
+            from datus.agent.node.configurable_scope import DelegatedDecisionConfig, legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)
-            child_cfg = SubAgentConfig.model_validate(child_dict)
-            if parent_sc is not None:
-                # The configurable host intersects this caller bound with its
-                # static declaration; legacy whole-segment overrides do not.
-                child_cfg = child_cfg.model_copy(update={"scoped_context": parent_sc.model_copy(deep=True)})
-            result = child_cfg
+            # Configurable agents already have a static spec. The built-in decision
+            # node builds its spec at runtime, so retain its declaration as well.
+            if decision and (
+                decision_datasource or (parent_sc is not None and child_dict.get("scoped_context") is not None)
+            ):
+                result = DelegatedDecisionConfig.model_validate(
+                    {
+                        **child_dict,
+                        "declaration": child_dict.get("scoped_context") or {},
+                        "scoped_context": parent_sc,
+                        "target_datasource": decision_datasource,
+                    }
+                )
+            else:
+                result = SubAgentConfig.model_validate(child_dict)
+                if parent_sc is not None:
+                    result = result.model_copy(update={"scoped_context": parent_sc.model_copy(deep=True)})
         else:
             result = SubAgentConfig.model_validate(child_dict).with_effective_scoped_context(parent_sc)
         if parent_read_only:
@@ -1628,6 +1671,9 @@ class SubAgentTaskTool:
                 desc = ""
                 if isinstance(sub_raw, dict):
                     desc = sub_raw.get("agent_description", "") or ""
+                    if (sub_raw.get("node_class") or sub_raw.get("type")) == NodeType.TYPE_DECISION_ANALYSIS:
+                        sources = self._decision_alias_sources(SubAgentConfig.model_validate(sub_raw).scoped_context)
+                        desc = f"{desc} Set decision_datasource to one of {', '.join(sorted(sources))}.".strip()
                 elif hasattr(sub_raw, "agent_description"):
                     desc = getattr(sub_raw, "agent_description", "") or ""
                 lines.append(f"- {t}: {desc}" if desc else f"- {t}")
@@ -1666,17 +1712,18 @@ class SubAgentTaskTool:
 
         return "\n".join(lines)
 
-    def _get_available_types(self) -> List[str]:
+    def _get_available_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Discover available subagent types, filtered by allowed_subagents and excluding self.
 
+        Without a target, advertise decision aliases across the caller's authorized sources.
         In explicit list mode, unknown types are filtered out with a warning so
         that a misconfigured ``subagents: "foo, bar"`` surfaces as a log message
         instead of a cryptic ``_create_node`` failure at runtime.
         """
+        discoverable = self._discover_all_types(decision_datasource=decision_datasource)
         if self._allowed_subagents is not None:
             # Explicit list mode: filter against the discoverable universe,
             # warn on unknown names, and exclude self.
-            discoverable = self._discover_all_types()
             result: List[str] = []
             for t in self._allowed_subagents:
                 if t == self._parent_node_name:
@@ -1692,7 +1739,7 @@ class SubAgentTaskTool:
             return result
 
         # Wildcard mode (*): all discovered types, excluding self.
-        return [t for t in self._discover_all_types() if t != self._parent_node_name]
+        return [t for t in discoverable if t != self._parent_node_name]
 
     def _current_datasource_has_ontology(self) -> bool:
         """Whether a mapping under ``subject/ontology/`` binds a model of the current datasource."""
@@ -1710,7 +1757,23 @@ class SubAgentTaskTool:
             logger.debug(f"Ontology discovery failed for {datasource!r}: {e}")
             return False
 
-    def _discover_all_types(self) -> List[str]:
+    def _decision_alias_sources(self, child: ScopedContext | None) -> set[str]:
+        """Limit advertised sources to the project and both sides of the delegation."""
+        if child and not child.is_empty and not child.datasource and child.tables_by_datasource is None:
+            return set()
+        sources = set(self.agent_config.services.datasources)
+        parent = getattr(self._parent_node, "node_config", None)
+        caller = ScopedContext.model_validate(parent.get("scoped_context") or {}) if isinstance(parent, dict) else None
+        for scope in (caller, child):
+            if scope is None:
+                continue
+            if scope.tables_by_datasource is not None:
+                sources.intersection_update(scope.tables_by_datasource)
+            elif scope.datasource:
+                sources.intersection_update([scope.datasource])
+        return sources
+
+    def _discover_all_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Return every subagent type that can currently be instantiated.
 
         'feedback' is a top-level AgenticNode (invoked directly by the CLI/API),
@@ -1739,10 +1802,21 @@ class SubAgentTaskTool:
                 if name in ("chat", "explore", "feedback") or name in SYS_SUB_AGENTS:
                     continue
 
-                # If scoped_context is configured, datasource must match current datasource
+                # Only decision aliases can target a source other than the current one.
                 try:
                     sub_config = SubAgentConfig.model_validate(config)
-                    if sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
+                    node_class = sub_config.node_class or (config.get("type") if isinstance(config, dict) else None)
+                    if node_class == NodeType.TYPE_DECISION_ANALYSIS:
+                        scope = sub_config.scoped_context
+                        if decision_datasource is None:
+                            if not self._decision_alias_sources(scope):
+                                continue
+                        elif sub_config.has_scoped_context():
+                            if not sub_config.is_in_datasource(decision_datasource):
+                                continue
+                        elif scope and scope.datasource and decision_datasource != scope.datasource:
+                            continue
+                    elif sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
                         continue
                 except Exception as e:
                     logger.debug(f"Skipping invalid subagent config '{name}': {e}")

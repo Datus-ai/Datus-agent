@@ -51,6 +51,7 @@ SYS_SUB_AGENTS = {
     "ask_metrics",
     "ontology_analyst",
     "gen_visual_report",
+    "decision_analysis",
     "gen_visual_dashboard",
     "gen_table",
     "gen_job",

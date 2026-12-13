@@ -92,6 +92,20 @@ class Node(ABC):
                 is_subagent=is_subagent,
                 session_id=session_id,
             )
+        if node_type == NodeType.TYPE_DECISION_ANALYSIS:
+            from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
+
+            return DecisionAnalysisAgenticNode(
+                node_id,
+                description,
+                agent_config=agent_config,
+                input_data=input_data,
+                tools=tools,
+                node_name=node_name,
+                execution_mode=execution_mode,
+                is_subagent=is_subagent,
+                session_id=session_id,
+            )
         if node_type == NodeType.TYPE_CONFIGURABLE:
             from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
 
@@ -498,6 +512,7 @@ class Node(ABC):
         """
         return {
             "id": self.id,
+            **({"session_id": self.session_id} if getattr(self, "session_id", None) else {}),
             "description": self.description,
             "type": self.type,
             "input": (
@@ -532,7 +547,7 @@ class Node(ABC):
                     NodeType.TYPE_ANALYTICS_BUILDER,
                 }:
                     input_data = ChatNodeInput(**input_data)
-                elif node_dict["type"] == NodeType.TYPE_CONFIGURABLE:
+                elif node_dict["type"] in NodeType.CONFIGURABLE_TYPES:
                     from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput
 
                     input_data = ConfigurableNodeInput(**input_data)
@@ -565,13 +580,14 @@ class Node(ABC):
         # Create node instance
         node = cls.new_instance(
             node_id=node_dict["id"],
+            session_id=node_dict.get("session_id"),
             description=node_dict["description"],
             node_type=node_dict["type"],
             input_data=input_data,
             agent_config=agent_config,
             node_name=(
                 (node_dict.get("metadata") or {}).get("agent_name")
-                if node_dict["type"] == NodeType.TYPE_CONFIGURABLE
+                if node_dict["type"] in NodeType.CONFIGURABLE_TYPES
                 else None
             ),
         )
@@ -589,7 +605,7 @@ class Node(ABC):
                     result_data = OutputResult(**result_data)
                 elif node_dict["type"] == NodeType.TYPE_CHAT:
                     result_data = ChatNodeResult(**result_data)
-                elif node_dict["type"] == NodeType.TYPE_CONFIGURABLE:
+                elif node_dict["type"] in NodeType.CONFIGURABLE_TYPES:
                     from datus.schemas.configurable_agentic_node_models import ConfigurableNodeResult
 
                     result_data = ConfigurableNodeResult(**result_data)

@@ -20,6 +20,7 @@ from datus.agent.node.base_visual_artifact_agentic_node import BaseVisualArtifac
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.compare_agentic_node import CompareAgenticNode
 from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
+from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgenticNode
 from datus.agent.node.deliverable_node import DeliverableAgenticNode
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
@@ -79,6 +80,11 @@ _NODE_POLICY_CASES = (
         _named(ConfigurableAgenticNode, "lifecycle_configurable", "configurable"),
         (False, False, False, False, True),
         id="configurable",
+    ),
+    pytest.param(
+        partial(DecisionAnalysisAgenticNode, node_id="decision_analysis", description="Author a decision"),
+        (False, False, False, False, True),
+        id="decision_analysis",
     ),
     pytest.param(_named(AskMetricsAgenticNode, "ask_metrics"), (False, False, False, True, False), id="ask_metrics"),
     pytest.param(

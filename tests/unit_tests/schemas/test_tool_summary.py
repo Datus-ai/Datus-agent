@@ -641,6 +641,16 @@ class TestContextSearchFormatters:
         out = _summarize("list_subject_tree", {"success": 1, "result": tree})
         assert out == "6 items"
 
+    def test_list_subject_tree_counts_metrics_in_ask_metrics_entries(self):
+        tree = {
+            "entries": [
+                {"path": ["Sales"], "metrics": ["gmv", "revenue"]},
+                {"path": ["Orders"], "metrics": ["order_count"]},
+            ],
+            "total_entries": 2,
+        }
+        assert _summarize("list_subject_tree", {"success": 1, "result": tree}) == "3 items"
+
     def test_list_subject_tree_empty(self):
         out = _summarize("list_subject_tree", {"success": 1, "result": {}})
         assert out == "Empty result"
