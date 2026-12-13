@@ -1,6 +1,11 @@
 {
   "schema_version": 1,
   "tools": {
+    "artifact_tools.preview_decision": {
+      "access": "read",
+      "companion_of": null,
+      "direct_call": false
+    },
     "artifact_tools.read_decision": {
       "access": "read",
       "companion_of": null,

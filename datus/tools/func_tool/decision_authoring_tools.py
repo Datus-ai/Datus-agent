@@ -57,3 +57,28 @@ class DecisionAuthoringTools:
             name=name,
             description=description,
         )
+
+    @tool_schema(strict_mode=False)
+    @tool_contract(access="read", direct_call=False)
+    def preview_decision(
+        self,
+        decision_slug: str,
+        file_digest: str,
+        as_of: str,
+        keys: dict[str, Any],
+        params: dict[str, Any] | None = None,
+    ) -> FuncToolResult:
+        """Run a saved decision on explicit sample keys without changing its defaults.
+
+        Pass fileDigest from save_decision or read_decision, as_of as YYYY-MM-DD, and keys as
+        {"id": [1, 2]} for up to 100 keys or {"store_id": 1, "sku": "A"} for one composite key.
+        Optional params override declared defaults for this trial only.
+        """
+        return self._call(
+            self.host.preview_saved,
+            slug=decision_slug,
+            file_digest=file_digest,
+            as_of=as_of,
+            keys=keys,
+            params=params or {},
+        )

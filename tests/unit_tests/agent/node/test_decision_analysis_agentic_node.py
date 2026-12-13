@@ -100,3 +100,40 @@ async def test_delegated_decision_intersects_parent_and_child(real_agent_config,
             assert scope.effective.tables_by_datasource == {source: "schools"}
         finally:
             await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decision_task_routes_only_the_authorized_target(real_agent_config):
+    config = real_agent_config
+    original = config.current_datasource
+    config.services.datasources["shop"] = config.current_db_config()
+    task = SubAgentTaskTool(config)
+    parent = {"tables_by_datasource": {original: "*", "shop": "orders"}, "datasource": original}
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": parent}))
+    effective = task._resolve_effective_sub_agent_config("decision_analysis", decision_datasource="shop")
+    with effective_subagent("decision_analysis", effective):
+        node = task._create_node("decision_analysis")
+        try:
+            node._tool_set.select(node.spec.tools)
+            assert node.execution_scope.effective.tables_by_datasource == {"shop": "orders"}
+            assert node.semantic_tools._for_datasource("shop")._query_datasource() == "shop"
+            assert config.current_datasource == original
+            assert original in config.services.datasources
+        finally:
+            await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", ["parent", "child"])
+async def test_decision_task_rejects_out_of_scope_source(real_agent_config, restricted):
+    config = real_agent_config
+    config.services.datasources["other"] = config.current_db_config()
+    task = SubAgentTaskTool(config)
+    bound = {"scoped_context": {"datasource": config.current_datasource}}
+    if restricted == "parent":
+        task.set_parent_node(SimpleNamespace(node_config=bound))
+    else:
+        config.agentic_nodes["decision_analysis"] = bound
+    result = await task.task(type="decision_analysis", prompt="test", decision_datasource="other")
+    assert not result.success
+    assert "outside" in result.error

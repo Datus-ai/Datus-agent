@@ -119,7 +119,11 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "Prompt: provide the question directly. "
         "Returns JSON with {response, markdown_report, tokens_used}."
     ),
-    "decision_analysis": "Create or revise a decision rule file for sample evaluation in the project IDE.",
+    "decision_analysis": (
+        "Create, revise and preview a saved decision. Pass decision_datasource with the exact project "
+        "datasource identifier, including on resume. Supply verified sample keys and the as-of date for trials. "
+        "Keep fixed time windows literal unless the user explicitly requests adjustable periods."
+    ),
     "gen_visual_report": (
         "Produce a visualizable report artifact under "
         "<project_root>/reports/<id>/ (render/*.jsx + queries/<slug>.sql/.json). "
@@ -301,6 +305,10 @@ class SubAgentTaskTool:
                     "type": "string",
                     "description": "A short one-line summary of the task goal (shown in compact display)",
                 },
+                "decision_datasource": {
+                    "type": "string",
+                    "description": "For decision_analysis only. Set the target datasource explicitly when known.",
+                },
                 "session_id": {
                     "type": "string",
                     "description": (
@@ -359,6 +367,7 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent task of the given *type*.
 
@@ -376,7 +385,12 @@ class SubAgentTaskTool:
 
         try:
             return await self._execute_node(
-                type, prompt, description=description, call_id=call_id, session_id=session_id
+                type,
+                prompt,
+                description=description,
+                call_id=call_id,
+                session_id=session_id,
+                decision_datasource=decision_datasource,
             )
         except Exception as e:
             logger.error(f"Task tool execution error (type={type}): {e}")
@@ -761,6 +775,7 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent by running an AgenticNode's execute_stream."""
         # Validate subagent type against the allowlist to prevent privilege escalation.
@@ -788,7 +803,7 @@ class SubAgentTaskTool:
                 ),
             )
 
-        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type)
+        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type, decision_datasource=decision_datasource)
         inherited_parent = self._resolve_inherited_memory_node(subagent_type)
         inherited_cm = inherited_memory(subagent_type, inherited_parent) if inherited_parent else nullcontext()
 
@@ -855,7 +870,12 @@ class SubAgentTaskTool:
 
             # Set input on the node, then refresh DB-backed tools so connector
             # routing follows the inherited physical database as well.
-            db_ctx = self._parent_db_context()
+            # Physical coordinates from the parent do not belong to a different source.
+            db_ctx = (
+                {}
+                if decision_datasource and decision_datasource != self.agent_config.current_datasource
+                else self._parent_db_context()
+            )
             node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
             if session_id is not None:
                 from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
@@ -1055,7 +1075,9 @@ class SubAgentTaskTool:
             return None
         return resolve_memory_node(parent_name)
 
-    def _resolve_effective_sub_agent_config(self, subagent_type: str) -> SubAgentConfig:
+    def _resolve_effective_sub_agent_config(
+        self, subagent_type: str, *, decision_datasource: str | None = None
+    ) -> SubAgentConfig:
         """Build an effective SubAgentConfig that inherits parent scoped_context when child has none."""
         parent_sc: Optional[ScopedContext] = None
         parent_cfg = getattr(self._parent_node, "node_config", None)
@@ -1076,15 +1098,24 @@ class SubAgentTaskTool:
 
         child_class = child_dict.get("node_class") or child_dict.get("type")
         decision = (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS
+        if decision_datasource and not decision:
+            raise ValueError("decision_datasource is only valid for decision_analysis.")
         if decision or resolve_configurable_agent(subagent_type, self.agent_config) is not None:
             from datus.agent.node.configurable_scope import DelegatedDecisionConfig, legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)
             # Configurable agents already have a static spec. The built-in decision
             # node builds its spec at runtime, so retain its declaration as well.
-            if decision and parent_sc is not None and child_dict.get("scoped_context") is not None:
+            if decision and (
+                decision_datasource or (parent_sc is not None and child_dict.get("scoped_context") is not None)
+            ):
                 result = DelegatedDecisionConfig.model_validate(
-                    {**child_dict, "declaration": child_dict["scoped_context"], "scoped_context": parent_sc}
+                    {
+                        **child_dict,
+                        "declaration": child_dict.get("scoped_context") or {},
+                        "scoped_context": parent_sc,
+                        "target_datasource": decision_datasource,
+                    }
                 )
             else:
                 result = SubAgentConfig.model_validate(child_dict)
