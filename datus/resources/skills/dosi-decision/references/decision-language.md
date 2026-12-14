@@ -38,6 +38,22 @@ A read uses a metric name followed by parentheses. Supply named arguments inside
 | Current calendar month through the as-of day | `time_range: this month` |
 | Shift a window earlier for comparison | `offset: 1 week` alongside its `time_range` |
 
+The number after `last` must be a positive integer literal. A parameter name or a colon placeholder there will fail validation. Parameterize business thresholds separately. If the user needs adjustable window lengths, explain this limitation before choosing fixed windows. Avoid warehouse-specific date arithmetic in `where` as a workaround.
+
+For each item, `units_sold` sums daily sales over the requested window. Compare the latest seven-day total with the preceding seven-day total. The windows have equal lengths, so compare totals directly. If the metric already returns a daily average, compare those averages directly too. This example treats missing sales as zero and keeps the growth threshold adjustable.
+
+```decision
+decision growth_check for items
+  param growth = 0.30
+  let recent = coalesce(units_sold(time_range: last 7 days), 0)
+  let baseline = coalesce(units_sold(time_range: last 7 days, offset: 1 week), 0)
+  if baseline = 0 then REVIEW
+  elif recent > baseline * (1 + growth) then PROMOTE
+  else KEEP
+```
+
+For unequal windows such as `last 7 days` and `last 30 days`, convert totals to daily rates before comparing them.
+
 An omitted time range includes data through the as-of day. Choose the time range to match the user's baseline and the latest ready data.
 
 ## Grain, expressions and missing data

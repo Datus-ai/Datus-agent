@@ -114,7 +114,8 @@ def test_scheduled_hive_group_runs_adapter_and_semantics_on_same_connection(tmp_
     observed = json.loads((tmp_path / "observed.json").read_text())
     assert "tests/integration/adapters/test_hive.py" in observed["args"]
     assert "tests/integration/tools/test_dosi_hive.py" in observed["args"]
-    excluded = observed["args"][observed["args"].index("--deselect") + 1]
-    assert excluded == "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics"
+    args = observed["args"]
+    excluded = {args[index + 1] for index, value in enumerate(args) if value == "--deselect"}
+    assert excluded == {"tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics"}
     assert observed["config"]["datasources"]["hive"]["server_type"] == "hive"
     assert not Path(observed["path"]).exists()

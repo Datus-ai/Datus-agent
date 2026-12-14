@@ -33,6 +33,7 @@ from datus.configuration.agent_config import (
     _db_config_to_dosi_profile,
 )
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
+from datus.storage.rag_scope import validate_subject_datasource
 from datus.tools.func_tool.base import (
     FuncToolResult,
     normalize_null,
@@ -273,8 +274,10 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
         fields = dataset.get("fields")
         dimension_datasets.append(f"{dataset['name']}({', '.join(fields)})" if fields else str(dataset["name"]))
     line("dimension_datasets", ", ".join(dimension_datasets))
-    if isinstance(detail.get("window"), Mapping):
-        line("window", _render_window(detail["window"]))
+    window = detail.get("window")
+    window = window if isinstance(window, Mapping) else {}
+    if window:
+        line("window", _render_window(window))
     across = detail.get("compares_across")
     line("compares_across", ", ".join(across) if isinstance(across, list) else across)
     params = [p for p in detail.get("params") or [] if isinstance(p, Mapping)]
@@ -287,6 +290,22 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
     grains = detail.get("time_granularities") or []
     line("time", f"metric_time ({', '.join(grains)})" if grains else "none")
     line("attribution", _render_attribution_capability(detail.get("attribution")))
+
+    hints = []
+    order = window.get("order")
+    if window.get("family") == "offset" or detail.get("period_over_period"):
+        hints.append("Pass the requested current period and group by metric_time with explicit time_granularity.")
+    elif detail.get("requires_time_axis"):
+        hints.append("Group by metric_time with time_granularity from the supported grains.")
+    if isinstance(order, Mapping) and order.get("by") == "value":
+        hints.append("Group value-ordered windows by required and requested business dimensions.")
+    if window.get("reset"):
+        hints.append("Choose the query grain independently of the window reset boundary.")
+    if params:
+        hints.append("Bind declared values in params, not in where.")
+    if across:
+        hints.append("Use context_filter to narrow the comparison population and where to filter its output.")
+    line("query_hint", " ".join(hints))
     return "\n".join(lines)
 
 
@@ -792,13 +811,11 @@ class SemanticTools:
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
         from copy import copy
 
-        grouped = self._grouped_subjects()
-        is_current = datasource == self._query_datasource()
-        if grouped is None and is_current:
-            return self
-        if grouped is None or datasource not in grouped or datasource not in self.agent_config.services.datasources:
-            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-        if is_current:
+        current = self._query_datasource()
+        validate_subject_datasource(
+            self.agent_config, getattr(self, "sub_agent_name", None), datasource=datasource, current_datasource=current
+        )
+        if datasource == current:
             return self
         routed = copy(self)
         routed._runtime_db_context_provider = None
@@ -2228,11 +2245,19 @@ class SemanticTools:
         Use the same datasource when continuing a result.
 
 
+        Batch compatible metrics in one query_metrics(metrics=[...]) call
+        when they share the requested dimensions, periods and filters. Omit
+        unused optional arguments instead of passing empty values. To group
+        on the metric time axis, pass metric_time in dimensions and specify
+        time_granularity separately. A suffixed output name like
+        metric_time__day is not a dimension input.
+
         Return complete metric results by default. Do not pass limit just to
         preview data, reduce output size, or be conservative. Full rows are
         cached under result_id for structured output consumers or the available
         get_query_metrics_result reader. Use that reader for omitted rows instead
         of rerunning the query; do not invent values missing from the preview.
+        Report blank metric values as returned without substituting zero.
         Use limit only when the user explicitly asks for
         Top N, first N, maximum N rows, a preview, or another row-count
         restriction. When using limit for Top N/Bottom N, also pass order_by so
@@ -2325,8 +2350,9 @@ class SemanticTools:
 
         Pagination:
             Agent calls default to 200 continuous rows. page_size has no hard cap.
-            Continue with result_id, offset and page_size only; this reads the cached
-            result and never executes the query again. limit still means business Top N.
+            Continue with result_id, offset and page_size. Repeat the original datasource
+            if specified. Omit all other query arguments. This reads the cached result
+            without rerunning the query. limit still means business Top N.
             Direct calls without page_size keep the existing compressed preview.
 
         Returns:
@@ -2369,7 +2395,9 @@ class SemanticTools:
                         context_filter,
                     )
                 ):
-                    raise ValueError("Use only result_id, offset and page_size when continuing a result")
+                    raise ValueError(
+                        "Use only result_id, offset, page_size and the original datasource when continuing a result"
+                    )
                 return self._query_result_page(result_id, offset, 200 if page_size is None else page_size)
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with result_id")
@@ -2874,6 +2902,7 @@ class SemanticTools:
         params: Optional[Dict[str, Any]] = None,
         group_by: Optional[List[str]] = None,
         time_dimension: Optional[str] = None,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Explain a metric's change between two periods through its formula: which
@@ -2908,6 +2937,7 @@ class SemanticTools:
 
         Args:
             metric: The metric to explain.
+            datasource: Use the same data source as the metric lookup and query. Defaults to the current source.
             baseline_start: Start of the earlier period, YYYY-MM-DD, inclusive.
             baseline_end: End of the earlier period, exclusive.
             current_start: Start of the later period, inclusive. Make the two periods the same length.
@@ -2936,6 +2966,7 @@ class SemanticTools:
                 group_by=group_by,
                 time_dimension=time_dimension,
             ),
+            datasource=datasource,
         )
 
     # Dosi parameter names come from metric declarations and require an open schema.
@@ -2956,6 +2987,7 @@ class SemanticTools:
         group_by: Optional[List[str]] = None,
         time_dimension: Optional[str] = None,
         top_groups: Optional[int] = None,
+        datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
         Explain a metric's change between two periods by the groups of its
@@ -2983,6 +3015,7 @@ class SemanticTools:
 
         Args:
             metric: The metric to explain.
+            datasource: Use the same data source as the metric lookup and query. Defaults to the current source.
             dimensions: What to split by, fields as `dataset.field[:grain]` of the datasets
                 get_metric lists under `dimension_datasets`; a field that does not exist is
                 answered with the candidates. Business categories, not ids and not the time field
@@ -3013,7 +3046,7 @@ class SemanticTools:
         request["dimensions"] = list(dict.fromkeys(_normalize_name_list(dimensions)))
         if top_groups is not None:
             request["top_groups"] = top_groups
-        return self._run_attribution("attribute_dimensions", request)
+        return self._run_attribution("attribute_dimensions", request, datasource=datasource)
 
     @staticmethod
     def _attribution_request(
@@ -3064,13 +3097,20 @@ class SemanticTools:
     async def _attribute(self, runtime: DosiRuntime, tool_name: str, request: Dict[str, Any]) -> Dict[str, Any]:
         return await getattr(runtime, tool_name)(request)
 
-    def _run_attribution(self, tool_name: str, request: Dict[str, Any]) -> FuncToolResult:
+    def _run_attribution(
+        self, tool_name: str, request: Dict[str, Any], *, datasource: Optional[str] = None
+    ) -> FuncToolResult:
         """Run one attribution tool and answer with its text. A result is a
         success whatever its status: an unsupported metric is an answer, said by
         the status and issue lines. Only a refused request or a failed call is a
         failure."""
+        if datasource:
+            try:
+                return self._for_datasource(datasource)._run_attribution(tool_name, request)
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         authorized_scope = None
-        if self._enforce_metric_scope:
+        if self._enforce_metric_scope or self._grouped_subjects() is not None:
             try:
                 authorized_scope = self._query_cache_scope(self._policy_cache_scope())
             except Exception as exc:

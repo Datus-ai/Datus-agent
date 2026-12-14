@@ -10,6 +10,7 @@ chat interactions with markdown output, database/filesystem tool support,
 skills, and permissions. This node is fully independent from GenSQLAgenticNode.
 """
 
+import json
 from typing import ClassVar, Dict, List, Literal, Optional, Sequence
 
 from agents import FunctionTool, Tool
@@ -642,6 +643,41 @@ class ChatAgenticNode(AgenticNode):
                 only_tool_names={tool.name for tool in added},
             )
 
+    def _resolve_system_prompt_template(self, prompt_version: Optional[str]) -> tuple[str, Optional[str]]:
+        from datus.prompts.prompt_manager import get_prompt_manager
+
+        manager = get_prompt_manager(agent_config=self.agent_config)
+        template_name = self._system_prompt_template_name()
+        # Conversational templates use their own latest version unless pinned
+        # by the request or node. The agent-wide default is for other templates.
+        version = prompt_version or self.node_config.get("prompt_version")
+        # Check an explicitly pinned file first (e.g. three-component custom
+        # versions like 1.0.1 that latest-version discovery does not list),
+        # then resolve the template family so rendering reports invalid pins.
+        if version and manager.template_exists(template_name, version=version):
+            return template_name, version
+        if manager.template_exists(template_name, version=None):
+            return template_name, version or manager.get_latest_version(template_name)
+
+        fallback = f"{self.get_node_class_name()}_system"
+        if fallback != "chat_system" and version and manager.template_exists(fallback, version=version):
+            return fallback, version
+        return fallback, manager.get_latest_version(fallback)
+
+    def _platform_doc_prompt_context(self, exposed: set[str]) -> tuple[bool, list[str]]:
+        if not exposed.intersection(PlatformDocSearchTool.all_tools_name()):
+            return False, []
+
+        from datus.storage.document.store import list_indexed_platforms
+
+        return True, sorted(list_indexed_platforms())
+
+    def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
+        meta = super()._system_prompt_snapshot_meta(prompt_version)
+        _, platforms = self._platform_doc_prompt_context(self._visible_tool_names())
+        meta["indexed_doc_platforms"] = json.dumps(platforms)
+        return meta
+
     def _get_system_prompt(
         self,
         prompt_version: Optional[str] = None,
@@ -656,6 +692,7 @@ class ChatAgenticNode(AgenticNode):
         # them). Keying the prompt flags off the instance would then advertise
         # tools the model cannot actually call, producing "Tool X not found".
         exposed = self._visible_tool_names()
+        has_platform_doc_tools, indexed_doc_platforms = self._platform_doc_prompt_context(exposed)
         context = prepare_template_context(
             node_config=self.node_config,
             has_db_tools=self._tool_group_exposed(self.db_func_tool, exposed),
@@ -667,7 +704,7 @@ class ChatAgenticNode(AgenticNode):
                 and bool(self.reference_template_tools and self.reference_template_tools.has_reference_templates)
             ),
             has_parsing_tools=self._tool_group_exposed(self.date_parsing_tools, exposed),
-            has_platform_doc_tools=self._tool_group_exposed(self._platform_doc_tool, exposed),
+            has_platform_doc_tools=has_platform_doc_tools,
             has_semantic_tools=any(tool.name in exposed for tool in self._available_semantic_tools()),
             agent_config=self.agent_config,
             workspace_root=self._resolve_workspace_root(),
@@ -677,6 +714,14 @@ class ChatAgenticNode(AgenticNode):
         context["tool_names"] = sorted(exposed)
         context["native_tools"] = context["tool_names"]
         context["has_export_query"] = "export_query" in exposed
+        context.update(
+            has_execute_sql="execute_sql" in exposed,
+            has_fs_read=bool({"read_file", "grep"} & exposed),
+            has_fs_write=bool({"write_file", "edit_file"} & exposed),
+            has_bash_tool="bash" in exposed,
+            has_load_skill="load_skill" in exposed,
+            indexed_doc_platforms=indexed_doc_platforms,
+        )
         # Web tools (web_search / web_fetch) are NOT advertised in the system
         # prompt: their own tool-schema descriptions document usage, and prompt
         # advertisement can't track per-tool availability (builtin-only vs
@@ -685,22 +730,15 @@ class ChatAgenticNode(AgenticNode):
         # runtime-context block, the current datasource/dialect in the user
         # turn's <system_reminder>, and the permission profile is enforced by
         # the permission hooks at tool-call time rather than prompted.
-        prompt_version = prompt_version or self.node_config.get("prompt_version")
-
-        system_prompt_name = self.node_config.get("system_prompt") or self.get_node_name()
-        template_name = f"{system_prompt_name}_system"
-
         from datus.prompts.prompt_manager import get_prompt_manager
 
         pm = get_prompt_manager(agent_config=self.agent_config)
+        template_name = self._system_prompt_template_name()
         try:
-            base_prompt = pm.render_template(template_name=template_name, version=prompt_version, **context)
+            template_name, version = self._resolve_system_prompt_template(prompt_version)
+            base_prompt = pm.render_template(template_name=template_name, version=version, **context)
             return self._finalize_system_prompt(base_prompt)
 
-        except FileNotFoundError:
-            logger.warning(f"Failed to render system prompt '{system_prompt_name}', using the default template instead")
-            base_prompt = pm.render_template(template_name="chat_system", version=None, **context)
-            return self._finalize_system_prompt(base_prompt)
         except Exception as e:
             logger.error(f"Template loading error for '{template_name}': {e}")
             raise DatusException(

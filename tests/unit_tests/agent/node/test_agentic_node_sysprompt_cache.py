@@ -52,6 +52,7 @@ from datus.utils.exceptions import DatusException, ErrorCode
 TEMPLATE_DIR = Path(__file__).resolve().parents[4] / "datus" / "prompts" / "prompt_templates"
 ACTIVE_TEMPLATES = [
     "chat_system_1.2.j2",
+    "chat_system_1.3.j2",
     "gen_sql_system_1.2.j2",
     "explore_system_1.0.j2",
     "ask_metrics_system_1.0.j2",
@@ -842,6 +843,35 @@ class TestSnapshotMeta:
 
         assert after._get_session_system_prompt("1.2") == "SYS#1"
         assert after.build_count == 1, "the stale snapshot was replayed instead of rebuilt"
+
+    def test_chat_refreshes_snapshot_when_indexed_doc_platforms_change(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.node_factory import create_interactive_node
+
+        docstore_prefix = (
+            Path(real_agent_config.path_manager.data_dir) / f"{real_agent_config.project_name}__docstore__"
+        )
+        starrocks = Path(f"{docstore_prefix}starrocks")
+        snowflake = Path(f"{docstore_prefix}snowflake")
+        postgresql = Path(f"{docstore_prefix}postgresql")
+        starrocks.mkdir(parents=True)
+        snowflake.mkdir()
+        node = create_interactive_node(None, real_agent_config, execution_mode="workflow")
+        tool_names = node._visible_tool_names()
+
+        before = node._get_session_system_prompt(prompt_version="1.3")
+        assert "Indexed documentation platforms: snowflake, starrocks." in before
+        assert "target SQL dialect is listed here and its syntax is uncertain" in before
+
+        snowflake.rename(postgresql)
+        after = node._get_session_system_prompt(prompt_version="1.3")
+        assert node._visible_tool_names() == tool_names
+        assert "Indexed documentation platforms: postgresql, starrocks." in after
+        assert node.session_manager.load_system_prompt_snapshot(node.session_id)["prompt"] == after
+
+        starrocks.rmdir()
+        postgresql.rmdir()
+        assert "Indexed documentation platforms:" not in node._get_session_system_prompt(prompt_version="1.3")
+        assert node._visible_tool_names() == tool_names
 
     def test_meta_falls_back_to_agent_config_version(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())

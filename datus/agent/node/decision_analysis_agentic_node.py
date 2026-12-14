@@ -31,7 +31,10 @@ class DecisionToolSet(ConfigurableToolSet):
         factory = getattr(self.node.agent_config, "decision_file_host", None)
         if factory and (host := factory(self.node.execution_scope)) is not None:
             authoring = DecisionAuthoringTools(host)
-            for method in (authoring.start_new_decision, authoring.read_decision, authoring.save_decision):
+            methods = [authoring.start_new_decision, authoring.read_decision, authoring.save_decision]
+            if callable(getattr(host, "preview_saved", None)):
+                methods.append(authoring.preview_decision)
+            for method in methods:
                 tool = trans_to_function_tool(method)
                 tool.__datus_tool_local_only__ = True
                 tools.append(tool)
@@ -62,6 +65,14 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
                 if not declared.datasource or key == declared.datasource
             }
         current = declared.datasource or caller.datasource or agent_config.current_datasource
+        if isinstance(override, DelegatedDecisionConfig) and override.target_datasource:
+            target = override.target_datasource
+            if target not in sources or target not in agent_config.services.datasources:
+                raise DatusException(
+                    ErrorCode.COMMON_CONFIG_ERROR, message="Decision datasource is outside the allowed scope."
+                )
+            sources = {target: sources[target]}
+            current = target
         # A subject-only source must keep its empty table selection and its subject bound together.
         grouped = declared if declared.subjects_by_datasource is not None else caller
         subjects = grouped.subjects_by_datasource
