@@ -900,11 +900,14 @@ class TestSubagentInheritsPermissionProfile:
     def test_builtin_subagents_inherit_too(self, task_tool):
         # gen_table-style builtins take the non-standard constructor path,
         # which is the one the DDL confirmation card came out of.
+        # Name the builtin explicitly: SYS_SUB_AGENTS is a set, and some members
+        # (decision_analysis) take the standard Node.new_instance path instead.
+        assert "gen_table" in SYS_SUB_AGENTS
         child = _child(profile="normal")
         task_tool.set_parent_node(_parent(profile="dangerous"))
 
         with patch.object(task_tool, "_create_builtin_node", return_value=child):
-            node = task_tool._create_node(next(iter(SYS_SUB_AGENTS)))
+            node = task_tool._create_node("gen_table")
 
         assert node is child
         child.permission_manager.switch_profile.assert_called_once()
