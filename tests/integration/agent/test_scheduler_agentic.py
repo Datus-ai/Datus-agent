@@ -234,13 +234,16 @@ def test_chat_reads_live_airflow_version_through_plugin(
         encoding="utf-8",
     )
 
+    # The config sits at the isolated HOME's default path, so the CLI and the plugin subprocess it
+    # spawns resolve the same file without --config. Passing --config to the CLI invites the model to
+    # copy it into `datus airflow ...`, which the permission rules never auto-allow by design.
     run = managed_plugin_runtime.run(
-        "--config",
-        str(config_file),
         "--datasource",
         "sample",
         "--print",
-        "Use the installed Airflow plugin's version command on profile local. "
+        "Use the installed Airflow plugin's version command on profile local, "
+        "run as `datus airflow --profile local version` without `--config` "
+        "(this session's configuration is already active). "
         "What exact Apache Airflow server version is running there?",
         cwd=workspace,
         timeout=300,
