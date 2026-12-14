@@ -264,8 +264,6 @@ def test_native_hive_merges_metrics_from_different_datasets(hive_tool):
     }
 
 
-# Temporarily deselected from scheduled Nightly: since dosi-engine 0.2.3 the previous-period value
-# renders as '30.50' instead of '30.5' on Hive. Re-enable per ci/harness/README.md.
 def test_native_hive_rolling_and_previous_period(hive_tool):
     tool, _, _ = hive_tool
     rows = _rows(
@@ -278,7 +276,10 @@ def test_native_hive_rolling_and_previous_period(hive_tool):
         ),
     )
     assert [float(row["rolling_revenue"]) for row in rows] == [30.5, 30.5]
-    assert [row["previous_revenue"] for row in rows] == ["", "30.5"]
+    # The first month has no previous period. Compare the decimal numerically: Hive renders its scale ("30.50").
+    previous = [row["previous_revenue"] for row in rows]
+    assert previous[0] == ""
+    assert [float(value) for value in previous[1:]] == [30.5]
 
 
 def test_native_hive_dry_run_selects_server_target(hive_tool):
