@@ -80,7 +80,8 @@ def test_dashboard_bootstrap_optionally_creates_scoped_subagents_last():
     assert "Inspect the skills available to the current main agent for `create-subagent`" in body
     assert "load `create-subagent`" in body
     assert "mutable configuration skill unavailable" in body
-    assert "<platform>_<dashboard>" in body
+    assert "resolve_dashboard_subagent_base_name" in body
+    assert "verbatim as `<base-name>` and `<base-name>_attribution`" in body
     assert "<base-name>_attribution" in body
     assert "node_class: gen_sql" in body
     assert "node_class: gen_visual_report" in body
