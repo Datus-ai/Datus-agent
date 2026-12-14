@@ -1,6 +1,6 @@
 # Reference SQL and Metric Context
 
-Read when reference SQL or metric authoring is selected. Source validation follows [source-contract.md](source-contract.md). Native expression evidence can supplement complete retrieved SQL; it never fabricates chart SQL.
+Read when reference SQL or metrics are selected. Source validation follows [source-contract.md](source-contract.md). Native expression evidence can supplement complete retrieved SQL; it never fabricates chart SQL.
 
 ## Step 6 — Build reference-SQL context
 
@@ -27,7 +27,7 @@ task(
 
 Run metric authoring only when each query or native evidence item in the domain has one strong source-identity match equal to the active Datus datasource.
 
-Honor `metric_policy`: reuse matching metrics first; author only selected missing or explicitly requested changes. First partition successful SQL mapped to `metric_query_ids` and selected supported native evidence by `matched_datus_datasource`, then group the active-datasource partition by coherent business domain. For each active domain invoke one task:
+Honor `metric_policy`: reuse matching metrics first; author only selected missing or explicitly requested changes. First partition successful SQL mapped to `metric_query_ids` and selected supported native evidence by `matched_datus_datasource`, then group the active-datasource partition by coherent business domain. For each active domain that requires authoring, invoke one task:
 
 ```text
 task(
@@ -42,8 +42,8 @@ task(
 - Include dependent datasets, relationships, measures, and metrics in the same domain request.
 - Let `semantic_modeling` inspect the live schema, select or create one target model, edit Dosi YAML, validate it, and reconcile the Knowledge Base.
 - Never infer success from prose alone; use the owning task's structured validation/reconciliation evidence. When separate fields are absent, this host's successful `status="generated"` result with exact model files certifies the node's mandatory final validation/compile and KB-sync gate; it does not replace numerical checks or metric rediscovery. Explicit failed/stale evidence still blocks. Retain verified reused metrics for `skipped/no_semantic_change` even without authored files; never drop their scope merely because `semantic_models` is empty.
-- Compare authoring output back to the pinned native requirements before visual handoff. A passing trial against a newly chosen baseline cannot justify changed grouping keys or invented unit metadata; correct affected definitions through the owning task first.
+- Compare authoring output to the pinned native requirements before reporting completion. A passing trial against a newly chosen baseline cannot justify changed grouping keys or invented unit metadata; correct affected definitions through the owning task first.
 - Do not make reference-SQL success a prerequisite for metrics, or metric success a prerequisite for reference SQL.
 - Report metric partitions matched to other Datus datasources as pending; process them only in a later run after the user activates that datasource. Never silently switch the shared datasource.
 
-For visual output, complete semantic validation and reconciliation, then rediscover exact metric identities and the active model revision before reading [visual-dashboard.md](visual-dashboard.md). Never launch visual generation concurrently with a metric task it depends on. An empty or failed discovery after authoring is a pending/failed metric phase, not permission to fall back to SQL.
+After semantic validation and reconciliation, rediscover exact metric identities and the active model revision. Report empty or failed discovery after authoring as pending or failed metric work. Report discovery, validation and permission failures without falling back to SQL execution.

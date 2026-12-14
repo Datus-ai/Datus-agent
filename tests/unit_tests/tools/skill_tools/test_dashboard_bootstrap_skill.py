@@ -121,7 +121,10 @@ def test_readonly_runtime_loads_bootstrap_without_preloading_supporting_content(
 
     assert result.success == 1
     assert f"<skill_location>{SKILL.parent.resolve()}</skill_location>" in result.result
-    assert "references/visual-dashboard.md" in result.result
-    visual_reference = SKILL.parent / "references/visual-dashboard.md"
-    assert visual_reference.read_text(encoding="utf-8") not in result.result
+    assert "references/context.md" in result.result
+    context_reference = SKILL.parent / "references/context.md"
+    assert context_reference.read_text(encoding="utf-8") not in result.result
+    assert "visual-dashboard.md" not in result.result
+    assert "Visual dashboard reconstruction is owned by a host-provided conversion workflow" in result.result
+    assert "If that workflow is unavailable, report the missing host conversion workflow" in result.result
     assert SKILL.parent.resolve() in manager.loaded_skill_roots
