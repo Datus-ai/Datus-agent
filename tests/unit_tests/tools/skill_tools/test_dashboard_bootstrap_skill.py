@@ -101,6 +101,30 @@ def test_dashboard_bootstrap_optionally_creates_scoped_subagents_last():
     assert create_offset < report_offset
 
 
+def _naming_examples() -> list[tuple[str, str, str]]:
+    """Rows of the subagent base-name example table, with ``(empty)`` cells as empty strings."""
+    text = (SKILL.parent / "references" / "subagents.md").read_text(encoding="utf-8")
+    rows = []
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or not line.strip().startswith("|") or cells[0] in ("Platform", "---"):
+            continue
+        rows.append(tuple("" if cell == "(empty)" else cell.strip("`") for cell in cells))
+    return rows
+
+
+def test_subagent_naming_examples_match_runtime_convention():
+    """The model derives names from these examples; they must equal the runtime's own naming."""
+    from datus.cli.bootstrap_bi_subagents import build_sub_agent_name
+
+    examples = _naming_examples()
+    # A title whose third token is an identifier is the case models have shortened.
+    assert ("acme", "Revenue Bootstrap c1a45a2981", "acme_revenue_bootstrap_c1a45a2981") in examples
+    assert len(examples) >= 5
+    for platform, title, expected in examples:
+        assert build_sub_agent_name(platform, title) == expected, (platform, title)
+
+
 @pytest.mark.parametrize("document", [SKILL, *sorted((SKILL.parent / "references").glob("*.md"))], ids=lambda p: p.name)
 def test_bootstrap_supporting_documents_resolve_within_loaded_skill(document):
     """Every advertised handoff/reference can be read from its packaged location."""
