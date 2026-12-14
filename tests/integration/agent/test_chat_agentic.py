@@ -28,11 +28,34 @@ def _fresno_average_reading_scores(uri: str) -> list[float]:
 
 
 def _states_average(answer: str, expected: list[float], tolerance: float = 0.5) -> bool:
-    """Whether a sentence or table row that names the average states one of the expected values."""
-    for part in re.split(r"(?<=[.!?])\s+|\n", answer):
-        if re.search(r"\b(?:average|avg|mean)\b", part, re.IGNORECASE):
-            numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*(?:\.\d+)?", part)]
-            if any(abs(number - value) <= tolerance for number in numbers for value in expected):
+    """Whether a value stated as the average matches one of the expected values.
+
+    A value counts when it appears in a sentence or table row that names the average, or in a Markdown
+    table column whose header names it. Nearby counts ("441 schools") never qualify.
+    """
+    average = re.compile(r"\b(?:average|avg|mean)\b", re.IGNORECASE)
+
+    def matches(text: str) -> bool:
+        numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*(?:\.\d+)?", text)]
+        return any(abs(number - value) <= tolerance for number in numbers for value in expected)
+
+    average_columns: list[int] = []
+    for line in answer.splitlines():
+        if line.strip().startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells if cell):
+                continue
+            if average_columns and any(matches(cells[index]) for index in average_columns if index < len(cells)):
+                return True
+            header_columns = [index for index, cell in enumerate(cells) if average.search(cell)]
+            if header_columns and not any(matches(cell) for cell in cells):
+                average_columns = header_columns
+            elif average.search(line) and matches(line):
+                return True
+            continue
+        average_columns = []
+        for sentence in re.split(r"(?<=[.!?])\s+", line):
+            if average.search(sentence) and matches(sentence):
                 return True
     return False
 
