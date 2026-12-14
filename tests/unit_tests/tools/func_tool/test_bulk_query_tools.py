@@ -1438,6 +1438,12 @@ async def test_timed_out_workers_keep_slots_until_the_driver_exits(environment, 
 
     try:
         first = await asyncio.gather(invoke(0), invoke(1))
+        # The 0.05s timeout can fire before a busy runner schedules the second worker
+        # thread; it still holds its slot. Wait (bounded) until both workers entered.
+        for _ in range(200):
+            if len(entered) == 2:
+                break
+            await asyncio.sleep(0.01)
         assert len(entered) == 2
         assert all(result["result"]["write_outcome"] == "unknown" for result in first)
         queued = await asyncio.gather(*(invoke(i) for i in range(2, 42)))
