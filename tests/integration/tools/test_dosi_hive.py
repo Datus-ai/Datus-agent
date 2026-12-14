@@ -51,12 +51,19 @@ def _model():
             ("min_label", "MIN(orders.label)"),
             ("max_label", "MAX(orders.label)"),
             ("customer_count", "COUNT(customers.customer_id)"),
-            ("elapsed_hours", "SUM(DATEDIFF('hour', clock.started_at, clock.ended_at))"),
-            ("elapsed_minutes", "SUM(DATEDIFF('minute', clock.started_at, clock.ended_at))"),
-            ("elapsed_seconds", "SUM(DATEDIFF('second', clock.started_at, clock.ended_at))"),
-            ("scaled_hours", "SUM(2 * DATEDIFF('hour', clock.started_at, clock.ended_at) + 1)"),
         )
     ]
+    # Ossie SQL spells the date part as an unquoted keyword. Dosi lowers DATEDIFF for Hive only from
+    # expression.sql; a dialect entry (or a quoted 'hour' string) is sent to the warehouse as written.
+    metrics.extend(
+        {"name": name, "expression": {"sql": sql}}
+        for name, sql in (
+            ("elapsed_hours", "SUM(DATEDIFF(hour, clock.started_at, clock.ended_at))"),
+            ("elapsed_minutes", "SUM(DATEDIFF(minute, clock.started_at, clock.ended_at))"),
+            ("elapsed_seconds", "SUM(DATEDIFF(second, clock.started_at, clock.ended_at))"),
+            ("scaled_hours", "SUM(2 * DATEDIFF(hour, clock.started_at, clock.ended_at) + 1)"),
+        )
+    )
     # A ratio of two aggregates is Ossie SQL: a dialect entry of a metric is one aggregate call.
     metrics.append({"name": "avg_order_value", "expression": {"sql": "SUM(orders.amount) / COUNT(orders.order_id)"}})
     metrics.append(
@@ -196,8 +203,6 @@ def test_native_hive_negated_null_safe_filter(hive_tool, predicate):
     assert int(rows[0]["order_count"]) == 2
 
 
-# Temporarily deselected from scheduled Nightly: dosi-engine 0.2.3 emits DATEDIFF('hour', a, b)
-# verbatim for Hive (Datus-ai/osi-engine#547). Re-enable per ci/harness/README.md.
 def test_native_hive_wall_clock_date_differences(hive_tool):
     tool, _, _ = hive_tool
     metrics = ["elapsed_hours", "elapsed_minutes", "elapsed_seconds", "scaled_hours"]

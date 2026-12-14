@@ -349,7 +349,6 @@ strict skip check meaningful; a `pytest.skip` would fail the group instead.
 
 | Case | Since | Reason | Re-enable when |
 |---|---|---|---|
-| `tests/integration/tools/test_dosi_hive.py::test_native_hive_wall_clock_date_differences` | 2026-12-11 | `dosi-engine` 0.2.3 emits `DATEDIFF('hour'\|'minute'\|'second', a, b)` verbatim for Hive, which HiveServer2 rejects (`datediff requires 2 argument(s), got 3`). 0.2.2 lowered it. Tracked in [Datus-ai/osi-engine#547](https://github.com/Datus-ai/osi-engine/issues/547). | A `dosi-engine` release fixes #547 and the pinned version is bumped. |
 | `tests/integration/tools/test_dosi_hive.py::test_native_hive_rolling_and_previous_period` | 2026-12-11 | Since `dosi-engine` 0.2.3 rewrote the previous-period plan, Hive returns `previous_revenue` as `'30.50'`. The test compares that column as the string `'30.5'`; the value is numerically equal. | The assertion compares `previous_revenue` numerically, like `rolling_revenue`, and passes against a real HiveServer2. |
 
 To re-enable a case, remove its `--deselect` from the `Hive Adapter Tests` command,

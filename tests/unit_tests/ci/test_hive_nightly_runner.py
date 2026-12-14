@@ -119,7 +119,6 @@ def test_scheduled_hive_group_runs_adapter_and_semantics_on_same_connection(tmp_
     # Keep in sync with "Temporarily deselected Nightly cases" in ci/harness/README.md.
     assert excluded == {
         "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics",
-        "tests/integration/tools/test_dosi_hive.py::test_native_hive_wall_clock_date_differences",
         "tests/integration/tools/test_dosi_hive.py::test_native_hive_rolling_and_previous_period",
     }
     assert observed["config"]["datasources"]["hive"]["server_type"] == "hive"
