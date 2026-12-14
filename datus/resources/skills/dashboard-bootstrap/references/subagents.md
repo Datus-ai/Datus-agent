@@ -25,7 +25,7 @@ Run this optional step only after all reference-SQL and semantic-modeling tasks 
    - never use a bare subject path unless the confirmed scope explicitly requests the entire subtree.
 6. Exclude failed, pending, unselected, unconfirmed, unresolved or ambiguous artifacts, and skipped work that supplies no verified reusable artifact. If `tables`, `metrics`, and `sqls` are all empty, skip creation. If any selected metric or exact subject reference remains unresolved, leave an existing pair unchanged and report persistence blocked. Successful reference SQL must not replace a selected or verified reused metric scope with SQL-only visibility; SQL-only scope requires an explicitly reference-only selection.
 7. Derive the base name with the legacy Dashboard convention:
-   - extract ASCII alphanumeric or contiguous CJK tokens, lowercase ASCII tokens, and join them with underscores;
+   - extract tokens that are runs of ASCII letters/digits or runs of CJK Unified Ideographs in U+4E00–U+9FFF; every other character, including Hangul, kana and CJK Extension A (for example `㐀`, U+3400), is a separator. Lowercase ASCII tokens and join them with underscores;
    - use `bi` when the plugin/platform produces no token and `dashboard` when the title produces no token;
    - keep at most the first three dashboard-title tokens;
    - join them as `<platform>_<dashboard>`;
