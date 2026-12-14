@@ -1,9 +1,30 @@
+import re
+import sqlite3
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from datus.cli.repl import DatusCLI
 from tests.integration.conftest import wait_for_agent
+
+
+def _fresno_average_reading_scores(uri: str) -> list[float]:
+    """Fresno averages of AvgScrRead under each defensible reading of "schools in Fresno county"."""
+    path = Path(uri.removeprefix("sqlite:///")).expanduser()
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            """
+            SELECT AVG(AvgScrRead),
+                   AVG(CASE WHEN rtype = 'S' THEN AvgScrRead END),
+                   SUM(AvgScrRead * NumTstTakr) * 1.0 / SUM(CASE WHEN AvgScrRead IS NOT NULL THEN NumTstTakr END)
+            FROM satscores
+            WHERE cname = 'Fresno'
+            """
+        ).fetchone()
+    values = [value for value in rows if value is not None]
+    assert values, f"No Fresno SAT reading scores found in {path}"
+    return values
 
 
 @pytest.mark.nightly
@@ -65,8 +86,16 @@ class TestChatAgentic:
         response = chat_responses[0]
         assert response.output.get("success") is True, "Chat response should be successful"
 
+        # How many tools the model needs is its own choice; the contract is that it queried the
+        # datasource and answered from the data. "Average for schools" has three defensible readings.
         tools_used = response.output.get("execution_stats", {}).get("tools_used", [])
-        assert len(tools_used) >= 2, f"Should use multiple tools, got: {tools_used}"
+        assert "execute_sql" in tools_used, f"The answer must come from executed SQL, got tools: {tools_used}"
+        expected = _fresno_average_reading_scores(cli.agent_config.current_db_config().uri)
+        answer = response.output.get("response") or ""
+        numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*\.?\d*", answer)]
+        assert any(abs(number - value) <= 0.5 for number in numbers for value in expected), (
+            f"Answer should state one of the data-backed averages {expected}: {answer!r}"
+        )
 
     @pytest.mark.asyncio
     async def test_streaming_response(self, mock_args):

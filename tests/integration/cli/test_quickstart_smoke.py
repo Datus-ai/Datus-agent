@@ -22,6 +22,21 @@ from tests.conftest import TEST_CONF_DIR
 
 logger = get_logger(__name__)
 
+
+def _init_diagnostics(run, workspace: Path, limit: int = 6000) -> str:
+    """Summarize an /init run for assertion messages: written files and the end of the CLI output."""
+    written = sorted(
+        path.relative_to(workspace).as_posix()
+        for path in workspace.rglob("*")
+        if path.is_file() and ".datus" not in path.relative_to(workspace).parts
+    )
+    return (
+        f"/init did not produce the expected project files. Workspace files: {written}\n"
+        f"--- CLI stdout (last {limit} chars) ---\n{(run.stdout or '')[-limit:]}\n"
+        f"--- CLI stderr (last {limit // 3} chars) ---\n{(run.stderr or '')[-(limit // 3) :]}"
+    )
+
+
 # Database (read) tools the quickstart chat path must expose so a fresh user's
 # natural-language question can be answered with SQL against a local datasource.
 EXPECTED_DB_TOOLS = ("execute_sql", "list_tables", "describe_table")
@@ -78,7 +93,8 @@ def test_quickstart_initializes_project_and_answers_after_reopen(managed_plugin_
     project = yaml.safe_load((workspace / ".datus/config.yml").read_text())
     assert project["default_datasource"] == "demo"
     assert project["target"] == {"provider": "deepseek", "model": model}
-    assert "Init execution: returned" in run.stdout
+    assert "Init execution: returned" in run.stdout, _init_diagnostics(run, workspace)
+    assert (workspace / "AGENTS.md").is_file(), _init_diagnostics(run, workspace)
     project_map = (workspace / "AGENTS.md").read_text()
     domain_docs = [path for path in (workspace / "knowledge").glob("*.md") if path.name != "pending-questions.md"]
     assert any(
