@@ -2785,6 +2785,7 @@ execution:
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
+        - tests/unit_tests/tools/skill_tools/test_skill_func_tool.py
       rationale: Retain bootstrap commands/streams/UI/subagents, REPL dispatch, helper nodes and semantic synchronization.
     - id: leaf-utils-sql-lineage
       paths:
