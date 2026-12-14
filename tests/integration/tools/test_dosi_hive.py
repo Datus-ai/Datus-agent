@@ -51,12 +51,19 @@ def _model():
             ("min_label", "MIN(orders.label)"),
             ("max_label", "MAX(orders.label)"),
             ("customer_count", "COUNT(customers.customer_id)"),
-            ("elapsed_hours", "SUM(DATEDIFF('hour', clock.started_at, clock.ended_at))"),
-            ("elapsed_minutes", "SUM(DATEDIFF('minute', clock.started_at, clock.ended_at))"),
-            ("elapsed_seconds", "SUM(DATEDIFF('second', clock.started_at, clock.ended_at))"),
-            ("scaled_hours", "SUM(2 * DATEDIFF('hour', clock.started_at, clock.ended_at) + 1)"),
         )
     ]
+    # Ossie SQL spells the date part as an unquoted keyword. Dosi lowers DATEDIFF for Hive only from
+    # expression.sql; a dialect entry (or a quoted 'hour' string) is sent to the warehouse as written.
+    metrics.extend(
+        {"name": name, "expression": {"sql": sql}}
+        for name, sql in (
+            ("elapsed_hours", "SUM(DATEDIFF(hour, clock.started_at, clock.ended_at))"),
+            ("elapsed_minutes", "SUM(DATEDIFF(minute, clock.started_at, clock.ended_at))"),
+            ("elapsed_seconds", "SUM(DATEDIFF(second, clock.started_at, clock.ended_at))"),
+            ("scaled_hours", "SUM(2 * DATEDIFF(hour, clock.started_at, clock.ended_at) + 1)"),
+        )
+    )
     # A ratio of two aggregates is Ossie SQL: a dialect entry of a metric is one aggregate call.
     metrics.append({"name": "avg_order_value", "expression": {"sql": "SUM(orders.amount) / COUNT(orders.order_id)"}})
     metrics.append(
@@ -269,7 +276,10 @@ def test_native_hive_rolling_and_previous_period(hive_tool):
         ),
     )
     assert [float(row["rolling_revenue"]) for row in rows] == [30.5, 30.5]
-    assert [row["previous_revenue"] for row in rows] == ["", "30.5"]
+    # The first month has no previous period. Compare the decimal numerically: Hive renders its scale ("30.50").
+    previous = [row["previous_revenue"] for row in rows]
+    assert previous[0] == ""
+    assert [float(value) for value in previous[1:]] == [30.5]
 
 
 def test_native_hive_dry_run_selects_server_target(hive_tool):
