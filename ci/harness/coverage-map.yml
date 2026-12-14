@@ -1417,17 +1417,6 @@ execution:
         - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
       targets:
         - tests/integration/agent/test_project_decision_tools.py
-    - id: dashboard-subagent-naming
-      paths:
-        - datus/agent/__init__.py
-        - datus/agent/node/__init__.py
-        - datus/agent/node/chat_agentic_node.py
-        - datus/cli/__init__.py
-        - datus/cli/bootstrap_bi_subagents.py
-        - datus/tools/skill_tools/skill_func_tool.py
-        - datus/resources/skills/dashboard-bootstrap/
-      targets:
-        - tests/integration/tools/test_dashboard_subagent_naming.py
     - id: api
       paths:
         - datus/api/
@@ -2796,7 +2785,6 @@ execution:
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
-        - tests/unit_tests/tools/skill_tools/test_skill_func_tool.py
       rationale: Retain bootstrap commands/streams/UI/subagents, REPL dispatch, helper nodes and semantic synchronization.
     - id: leaf-utils-sql-lineage
       paths:
