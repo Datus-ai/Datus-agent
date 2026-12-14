@@ -1320,14 +1320,9 @@ class AgenticNode(Node):
         if getattr(self, "defer_model_output", False) is True:
             source["_defer_model_output"] = True
         if source["_node_class"] == "chat":
-            config = getattr(self, "node_config", None) or {}
-            version = (
-                getattr(user_input, "prompt_version", None)
-                or config.get("prompt_version")
-                or getattr(getattr(self, "agent_config", None), "prompt_version", None)
-            )
+            template_name, version = self._resolve_system_prompt_template(getattr(user_input, "prompt_version", None))
             source.update(
-                _system_prompt_template=self._system_prompt_template_name(),
+                _system_prompt_template=template_name,
                 _prompt_version=str(version or ""),
             )
         return source
@@ -1338,6 +1333,9 @@ class AgenticNode(Node):
         if version is None:
             version = getattr(getattr(self, "agent_config", None), "prompt_version", None)
         return version
+
+    def _resolve_system_prompt_template(self, prompt_version: Optional[str]) -> tuple[str, Optional[str]]:
+        return self._system_prompt_template_name(), self._resolve_system_prompt_version(prompt_version)
 
     def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
         """Identity keys that invalidate the cached system-prompt snapshot.
@@ -1360,7 +1358,7 @@ class AgenticNode(Node):
         unbinds or renames a source, even if the current target stays the same.
         """
         agent_config = getattr(self, "agent_config", None)
-        version = self._resolve_system_prompt_version(prompt_version)
+        template_name, version = self._resolve_system_prompt_template(prompt_version)
         # A node-level model override (``node_config.model``) pins the
         # effective model regardless of the agent-level target, so it must be
         # the identity when set — otherwise a /model switch that doesn't
@@ -1390,7 +1388,7 @@ class AgenticNode(Node):
 
             prompt_manager = get_prompt_manager(agent_config=agent_config)
             template_digest = prompt_manager.template_fingerprint(
-                self._system_prompt_template_name(),
+                template_name,
                 version=version,
             )
         except (AttributeError, FileNotFoundError, ValueError, TypeError):
@@ -1429,7 +1427,7 @@ class AgenticNode(Node):
             # until a compact or /clear. Snapshots written before this key
             # existed miss the comparison and rebuild once, which is the safe
             # direction.
-            "system_prompt_template": self._system_prompt_template_name(),
+            "system_prompt_template": template_name,
             "prompt_version": str(version or ""),
             "model_name": model_id,
             "language": str(language or "").strip(),
@@ -1535,11 +1533,9 @@ class AgenticNode(Node):
         Returns:
             System prompt string loaded from the template
         """
-        version = self._resolve_system_prompt_version(prompt_version)
+        template_name, version = self._resolve_system_prompt_template(prompt_version)
 
         root_path = self._resolve_workspace_root()
-
-        template_name = self._system_prompt_template_name()
 
         render_kwargs: Dict[str, Any] = {
             "agent_config": self.agent_config,

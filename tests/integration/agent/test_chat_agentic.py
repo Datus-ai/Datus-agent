@@ -1,9 +1,63 @@
+import re
+import sqlite3
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from datus.cli.repl import DatusCLI
 from tests.integration.conftest import wait_for_agent
+
+
+def _fresno_average_reading_scores(uri: str) -> list[float]:
+    """Fresno averages of AvgScrRead under each defensible reading of "schools in Fresno county"."""
+    path = Path(uri.removeprefix("sqlite:///")).expanduser()
+    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            """
+            SELECT AVG(AvgScrRead),
+                   AVG(CASE WHEN rtype = 'S' THEN AvgScrRead END),
+                   SUM(AvgScrRead * NumTstTakr) * 1.0 / SUM(CASE WHEN AvgScrRead IS NOT NULL THEN NumTstTakr END)
+            FROM satscores
+            WHERE cname = 'Fresno'
+            """
+        ).fetchone()
+    values = [value for value in rows if value is not None]
+    assert values, f"No Fresno SAT reading scores found in {path}"
+    return values
+
+
+def _states_average(answer: str, expected: list[float], tolerance: float = 0.5) -> bool:
+    """Whether a value stated as the average matches one of the expected values.
+
+    A value counts when it appears in a sentence or table row that names the average, or in a Markdown
+    table column whose header names it. Nearby counts ("441 schools") never qualify.
+    """
+    average = re.compile(r"\b(?:average|avg|mean)\b", re.IGNORECASE)
+
+    def matches(text: str) -> bool:
+        numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*(?:\.\d+)?", text)]
+        return any(abs(number - value) <= tolerance for number in numbers for value in expected)
+
+    average_columns: list[int] = []
+    for line in answer.splitlines():
+        if line.strip().startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells if cell):
+                continue
+            if average_columns and any(matches(cells[index]) for index in average_columns if index < len(cells)):
+                return True
+            header_columns = [index for index, cell in enumerate(cells) if average.search(cell)]
+            if header_columns and not any(matches(cell) for cell in cells):
+                average_columns = header_columns
+            elif average.search(line) and matches(line):
+                return True
+            continue
+        average_columns = []
+        for sentence in re.split(r"(?<=[.!?])\s+", line):
+            if average.search(sentence) and matches(sentence):
+                return True
+    return False
 
 
 @pytest.mark.nightly
@@ -65,8 +119,20 @@ class TestChatAgentic:
         response = chat_responses[0]
         assert response.output.get("success") is True, "Chat response should be successful"
 
+        # How many tools the model needs is its own choice; the contract is that it queried the
+        # datasource and answered from the data. "Average for schools" has three defensible readings.
         tools_used = response.output.get("execution_stats", {}).get("tools_used", [])
-        assert len(tools_used) >= 2, f"Should use multiple tools, got: {tools_used}"
+        assert "execute_sql" in tools_used, f"The answer must come from executed SQL, got tools: {tools_used}"
+        expected = _fresno_average_reading_scores(cli.agent_config.current_db_config().uri)
+        # A count near an average must not pass for the average itself.
+        assert not _states_average(
+            f"There are {round(expected[0])} schools in Fresno county. I cannot determine the average SAT reading score.",
+            expected,
+        )
+        answer = response.output.get("response") or ""
+        assert _states_average(answer, expected), (
+            f"Answer should state one of the data-backed averages {expected}: {answer!r}"
+        )
 
     @pytest.mark.asyncio
     async def test_streaming_response(self, mock_args):
