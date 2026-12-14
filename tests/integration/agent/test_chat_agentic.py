@@ -12,7 +12,7 @@ from tests.integration.conftest import wait_for_agent
 def _fresno_average_reading_scores(uri: str) -> list[float]:
     """Fresno averages of AvgScrRead under each defensible reading of "schools in Fresno county"."""
     path = Path(uri.removeprefix("sqlite:///")).expanduser()
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as db:
         rows = db.execute(
             """
             SELECT AVG(AvgScrRead),
@@ -25,6 +25,16 @@ def _fresno_average_reading_scores(uri: str) -> list[float]:
     values = [value for value in rows if value is not None]
     assert values, f"No Fresno SAT reading scores found in {path}"
     return values
+
+
+def _states_average(answer: str, expected: list[float], tolerance: float = 0.5) -> bool:
+    """Whether a sentence or table row that names the average states one of the expected values."""
+    for part in re.split(r"(?<=[.!?])\s+|\n", answer):
+        if re.search(r"\b(?:average|avg|mean)\b", part, re.IGNORECASE):
+            numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*(?:\.\d+)?", part)]
+            if any(abs(number - value) <= tolerance for number in numbers for value in expected):
+                return True
+    return False
 
 
 @pytest.mark.nightly
@@ -91,9 +101,13 @@ class TestChatAgentic:
         tools_used = response.output.get("execution_stats", {}).get("tools_used", [])
         assert "execute_sql" in tools_used, f"The answer must come from executed SQL, got tools: {tools_used}"
         expected = _fresno_average_reading_scores(cli.agent_config.current_db_config().uri)
+        # A count near an average must not pass for the average itself.
+        assert not _states_average(
+            f"There are {round(expected[0])} schools in Fresno county. I cannot determine the average SAT reading score.",
+            expected,
+        )
         answer = response.output.get("response") or ""
-        numbers = [float(value.replace(",", "")) for value in re.findall(r"\d[\d,]*\.?\d*", answer)]
-        assert any(abs(number - value) <= 0.5 for number in numbers for value in expected), (
+        assert _states_average(answer, expected), (
             f"Answer should state one of the data-backed averages {expected}: {answer!r}"
         )
 
