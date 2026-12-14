@@ -22,6 +22,9 @@ from datus.tools.skill_tools.skill_manager import SkillManager
 logger = logging.getLogger(__name__)
 
 
+_DASHBOARD_SUBAGENT_SKILLS = frozenset({"dashboard-bootstrap", "create-subagent"})
+
+
 class SkillFuncTool:
     """Native tool for loading skills on demand.
 
@@ -174,6 +177,47 @@ class SkillFuncTool:
         Returns:
             List containing the load_skill tool
         """
-        return [
-            trans_to_function_tool(self.load_skill),
-        ]
+        tools = [trans_to_function_tool(self.load_skill)]
+        if self._dashboard_subagent_persistence_available():
+            tools.append(trans_to_function_tool(self.resolve_dashboard_subagent_base_name))
+        return tools
+
+    def _dashboard_subagent_persistence_available(self) -> bool:
+        """Whether this node can run the dashboard-bootstrap subagent persistence step.
+
+        The naming tool only serves that step, so it is offered only where both
+        ``dashboard-bootstrap`` and ``create-subagent`` are loadable.
+        """
+        try:
+            names = {
+                skill.name for skill in self.manager.get_available_skills(self.node_name, node_class=self.node_class)
+            }
+        except Exception as e:  # noqa: BLE001 - tool discovery must not break node setup
+            logger.debug(f"Dashboard subagent naming tool unavailable: {e}")
+            return False
+        return _DASHBOARD_SUBAGENT_SKILLS <= names
+
+    @tool_contract(access="read", direct_call=False)
+    def resolve_dashboard_subagent_base_name(self, platform: str, dashboard_title: str) -> FuncToolResult:
+        """Return the deterministic subagent names for a dashboard in dashboard-bootstrap persistence.
+
+        Call this before creating dashboard subagents instead of deriving the
+        name by hand. Use the BI plugin/platform identifier and the dashboard
+        title exactly as discovery returned it. Use the returned names verbatim
+        as the starting point for the skill's collision and ownership checks.
+
+        Args:
+            platform: BI plugin/platform identifier (for example the plugin name).
+            dashboard_title: Dashboard title exactly as the BI platform returned it.
+
+        Returns:
+            FuncToolResult whose result has ``base_name`` (the query agent) and
+            ``attribution_name`` (``<base_name>_attribution``).
+        """
+        from datus.cli.bootstrap_bi_subagents import build_sub_agent_name
+
+        base_name = build_sub_agent_name(platform or "", dashboard_title or "")
+        return FuncToolResult(
+            success=1,
+            result={"base_name": base_name, "attribution_name": f"{base_name}_attribution"},
+        )

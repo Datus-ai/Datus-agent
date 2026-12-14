@@ -24,27 +24,10 @@ Run this optional step only after all reference-SQL and semantic-modeling tasks 
    - never store metric IDs, bare metric names, SQL summary IDs, artifact file paths, checksums, or plugin query IDs in `metrics` or `sqls`;
    - never use a bare subject path unless the confirmed scope explicitly requests the entire subtree.
 6. Exclude failed, pending, unselected, unconfirmed, unresolved or ambiguous artifacts, and skipped work that supplies no verified reusable artifact. If `tables`, `metrics`, and `sqls` are all empty, skip creation. If any selected metric or exact subject reference remains unresolved, leave an existing pair unchanged and report persistence blocked. Successful reference SQL must not replace a selected or verified reused metric scope with SQL-only visibility; SQL-only scope requires an explicitly reference-only selection.
-7. Derive the base name with the legacy Dashboard convention:
-   - start from the dashboard title exactly as the BI platform returned it, not a paraphrase or shortened label;
-   - extract ASCII alphanumeric or contiguous CJK tokens, lowercase ASCII tokens, and join them with underscores;
-   - every extracted token counts, including IDs, hex strings, numbers, years and version tags. Do not drop, abbreviate, reorder or translate a token;
-   - use `bi` when the plugin/platform produces no token and `dashboard` when the title produces no token;
-   - keep at most the first three dashboard-title tokens; only tokens after the third are dropped;
-   - join them as `<platform>_<dashboard>`;
-   - if the result does not start with a letter, prefix it with `dashboard_`.
-
-   List the extracted title tokens before composing the name, and check the result against these examples:
-
-   | Platform | Dashboard title | Base name |
-   |---|---|---|
-   | `acme` | `Revenue Bootstrap c1a45a2981` | `acme_revenue_bootstrap_c1a45a2981` |
-   | `acme` | `Sales KPI Overview 2024 Q3` | `acme_sales_kpi_overview` |
-   | `northwind` | `Q3 · Churn-Rate (EU)` | `northwind_q3_churn_rate` |
-   | `acme` | `销售看板 2024` | `acme_销售看板_2024` |
-   | (empty) | `2024 Revenue` | `bi_2024_revenue` |
-   | `acme` | (empty) | `acme_dashboard` |
-   | `3d` | `Revenue` | `dashboard_3d_revenue` |
-
+7. Get each pair's base name from `resolve_dashboard_subagent_base_name`. It applies the legacy Dashboard convention in code:
+   - call it once per selected dashboard, before writing either node, with `platform` set to the BI plugin/platform identifier and `dashboard_title` set to the title exactly as discovery returned it;
+   - use the returned `base_name` and `attribution_name` verbatim as `<base-name>` and `<base-name>_attribution` for step 8. Never derive, shorten, translate or edit them by hand;
+   - if the tool is unavailable or returns an error, leave any existing pair unchanged and report `subagent creation blocked: dashboard subagent naming unavailable`.
 8. Before writing either node of any pair, resolve names for the complete selected
    dashboard/datasource-partition set against its stable dashboard IDs and the active configuration's
    existing node names. Reserve both `<base-name>` and `<base-name>_attribution`:
