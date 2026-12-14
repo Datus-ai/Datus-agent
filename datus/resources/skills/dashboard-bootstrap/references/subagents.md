@@ -24,12 +24,10 @@ Run this optional step only after all reference-SQL and semantic-modeling tasks 
    - never store metric IDs, bare metric names, SQL summary IDs, artifact file paths, checksums, or plugin query IDs in `metrics` or `sqls`;
    - never use a bare subject path unless the confirmed scope explicitly requests the entire subtree.
 6. Exclude failed, pending, unselected, unconfirmed, unresolved or ambiguous artifacts, and skipped work that supplies no verified reusable artifact. If `tables`, `metrics`, and `sqls` are all empty, skip creation. If any selected metric or exact subject reference remains unresolved, leave an existing pair unchanged and report persistence blocked. Successful reference SQL must not replace a selected or verified reused metric scope with SQL-only visibility; SQL-only scope requires an explicitly reference-only selection.
-7. Derive the base name with the legacy Dashboard convention:
-   - extract tokens that are runs of ASCII letters/digits or runs of CJK Unified Ideographs in U+4E00–U+9FFF; every other character, including Hangul, kana and CJK Extension A (for example `㐀`, U+3400), is a separator. Lowercase ASCII tokens and join them with underscores;
-   - use `bi` when the plugin/platform produces no token and `dashboard` when the title produces no token;
-   - keep at most the first three dashboard-title tokens;
-   - join them as `<platform>_<dashboard>`;
-   - if the result does not start with a letter, prefix it with `dashboard_`.
+7. Get each pair's base name from `resolve_dashboard_subagent_base_name`. It applies the legacy Dashboard convention in code:
+   - call it once per selected dashboard, before writing either node, with `platform` set to the BI plugin/platform identifier and `dashboard_title` set to the title exactly as discovery returned it;
+   - use the returned `base_name` and `attribution_name` verbatim as `<base-name>` and `<base-name>_attribution` for step 8. Never derive, shorten, translate or edit them by hand;
+   - if the tool is unavailable or returns an error, leave any existing pair unchanged and report `subagent creation blocked: dashboard subagent naming unavailable`.
 8. Before writing either node of any pair, resolve names for the complete selected
    dashboard/datasource-partition set against its stable dashboard IDs and the active configuration's
    existing node names. Reserve both `<base-name>` and `<base-name>_attribution`:

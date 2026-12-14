@@ -586,6 +586,11 @@
       "companion_of": null,
       "direct_call": false
     },
+    "skills.resolve_dashboard_subagent_base_name": {
+      "access": "read",
+      "companion_of": null,
+      "direct_call": false
+    },
     "sub_agent_tools.task": {
       "access": "restricted",
       "companion_of": null,
