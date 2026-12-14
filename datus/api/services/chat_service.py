@@ -187,6 +187,7 @@ def _builtin_chat_prompt_signatures() -> tuple[tuple[str, str, str], ...]:
         ("0.9", "## Output Format\n"),
         ("1.1", "Output format: Return a JSON object"),
         ("1.2", "Output format: Respond directly in markdown"),
+        ("1.3", "Output format: Respond directly in markdown"),
     ):
         try:
             template = (

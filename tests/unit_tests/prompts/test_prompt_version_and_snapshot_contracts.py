@@ -11,6 +11,7 @@ import pytest
 
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
+from datus.agent.node.node_factory import create_interactive_node
 from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
 from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
@@ -18,6 +19,7 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.node_type import NodeType
 from datus.prompts.prompt_manager import get_prompt_manager
 from datus.schemas.action_history import ActionHistoryManager
+from datus.schemas.chat_agentic_node_models import ChatNodeInput
 from datus.schemas.explore_agentic_node_models import ExploreNodeInput
 from datus.schemas.fix_node_models import FixInput
 from datus.schemas.node_models import SQLContext, SqlTask
@@ -66,6 +68,55 @@ def test_system_prompt_reports_missing_explicit_version(versioned_node):
 
     assert exc.value.code == ErrorCode.COMMON_TEMPLATE_NOT_FOUND
     assert exc.value.message_args["version"] == "99.99"
+
+
+def test_chat_rejects_an_unknown_explicit_prompt_version_on_resume(real_agent_config, mock_llm_create):
+    node = create_interactive_node(None, real_agent_config, execution_mode="workflow")
+    default_prompt = node._get_session_system_prompt()
+
+    with pytest.raises(DatusException) as exc:
+        node._get_session_system_prompt(prompt_version="9.9")
+
+    assert exc.value.code == ErrorCode.COMMON_CONFIG_ERROR
+    assert "chat_system_9.9.j2" in exc.value.message_args["config_error"]
+    assert node._get_session_system_prompt() == default_prompt
+
+
+@pytest.mark.parametrize(
+    "agent_name,configured,configured_version,requested,template,version",
+    [
+        (None, None, None, None, "chat_system", "1.3"),
+        (None, None, "1.2", None, "chat_system", "1.2"),
+        (None, None, "1.2", "1.3", "chat_system", "1.3"),
+        (None, "missing", None, "9.9", "chat_system", "1.3"),
+        ("analytics_explorer", "missing", None, "1.3", "analytics_explorer_system", "1.0"),
+    ],
+)
+def test_conversational_prompt_version_matches_render_and_snapshot(
+    real_agent_config, mock_llm_create, agent_name, configured, configured_version, requested, template, version
+):
+    real_agent_config.prompt_version = "1.0"
+    node = create_interactive_node(agent_name, real_agent_config, execution_mode="workflow")
+    node.node_config["system_prompt"] = configured or node.get_node_name()
+    node.node_config["prompt_version"] = configured_version
+
+    rendered = node._get_session_system_prompt(prompt_version=requested)
+    snapshot = node.session_manager.load_system_prompt_snapshot(node.session_id)
+    manager = get_prompt_manager(agent_config=real_agent_config)
+    prefix = manager.get_raw_template(template, version=version).split("{", 1)[0].rstrip()
+
+    assert rendered.startswith(prefix)
+    assert snapshot["prompt"] == rendered
+    assert snapshot["system_prompt_template"] == template
+    assert snapshot["prompt_version"] == version
+    assert snapshot["prompt_template_sha256"] == manager.template_fingerprint(template, version=version)
+    source = node._response_provenance(ChatNodeInput(user_message="Show revenue", prompt_version=requested))
+    expected_source = (
+        {"_node_class": "chat", "_system_prompt_template": template, "_prompt_version": version}
+        if agent_name is None
+        else {"_node_class": agent_name}
+    )
+    assert source == expected_source
 
 
 def test_sql_summary_template_renders_classification_context(real_agent_config, mock_llm_create):

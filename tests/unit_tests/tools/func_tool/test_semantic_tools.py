@@ -1930,9 +1930,11 @@ class TestRenderMetricDetail:
             "- k int = 7 [one of: 1, 7, 30]",
             "- days int = 3 [1..30]",
             "time: metric_time (day, week, month, quarter, year)",
+            "query_hint: Bind declared values in params, not in where.",
         ]
 
-    def test_states_what_a_query_must_add_and_a_snapshot(self):
+    @pytest.mark.parametrize("requires_time_axis", [False, True])
+    def test_states_what_a_query_must_add_and_a_snapshot(self, requires_time_axis):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
         detail = {
@@ -1940,7 +1942,7 @@ class TestRenderMetricDetail:
             "kind": "ratio",
             "params": None,
             "required_dimensions": ["scores.item"],
-            "requires_time_axis": True,
+            "requires_time_axis": requires_time_axis,
             "time_granularities": [],
             "window": {
                 "family": "rank",
@@ -1959,22 +1961,46 @@ class TestRenderMetricDetail:
         )
         assert "compares_across: scores.item" in lines
         assert "required: scores.item" in lines
-        assert "requires_time_axis: true" in lines
-        assert lines[-1] == "time: none"
+        assert ("requires_time_axis: true" in lines) is requires_time_axis
+        assert "time: none" in lines
+        hints = [line for line in lines if line.startswith("query_hint:")]
+        assert len(hints) == 1
+        assert ("Group by metric_time" in hints[0]) is requires_time_axis
+        assert "Group value-ordered windows" in hints[0]
+        assert "Use context_filter to narrow the comparison population" in hints[0]
         assert not any(line.startswith(("path:", "params")) for line in lines)
+
+    @pytest.mark.parametrize(
+        "window,expected",
+        [
+            ({"family": "cumulative", "reset": "month"}, "grain independently of the window reset boundary"),
+            ({"family": "offset", "count": 1, "grain": "month"}, "requested current period"),
+        ],
+    )
+    def test_time_window_hints_use_window_metadata(self, window, expected):
+        from datus.tools.func_tool.semantic_tools import render_metric_detail
+
+        detail = {"window": window, "requires_time_axis": True, "time_granularities": ["day", "week", "month"]}
+
+        *_, hint = render_metric_detail(detail).splitlines()
+        assert hint.startswith("query_hint:")
+        assert expected in hint
+        assert "time_granularity" in hint
 
     def test_attribution_line_answers_for_both_tools(self):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
+        plain_metric = {**RETURNING_METRIC, "params": []}
         both = {"metrics": {"supported": True}, "dimensions": {"supported": True}}
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": both}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": both}).splitlines()
+        assert len([line for line in lines if line.startswith("query_hint:")]) == 0
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
 
         distinct = {
             "metrics": {"supported": True},
             "dimensions": {"supported": False, "code": "insufficient_state", "message": "counts distinct values"},
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": distinct}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": distinct}).splitlines()
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions no (insufficient_state)"
 
         # A distinct count splits only by what its field determines: every
@@ -1989,20 +2015,20 @@ class TestRenderMetricDetail:
                 ],
             },
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": only_by}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": only_by}).splitlines()
         assert lines[-1] == (
             "attribution: attribute_metrics yes; attribute_dimensions only by orders(region, city), stores(store_name)"
         )
         # An empty list says nothing more than a plain yes.
         empty = {"metrics": {"supported": True}, "dimensions": {"supported": True, "only_by": []}}
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": empty}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": empty}).splitlines()
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
 
         untimed = {
             "metrics": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
             "dimensions": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": untimed}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": untimed}).splitlines()
         assert lines[-1] == (
             "attribution: attribute_metrics no (no_time_dimension); attribute_dimensions no (no_time_dimension)"
         )
