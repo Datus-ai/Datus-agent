@@ -274,8 +274,10 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
         fields = dataset.get("fields")
         dimension_datasets.append(f"{dataset['name']}({', '.join(fields)})" if fields else str(dataset["name"]))
     line("dimension_datasets", ", ".join(dimension_datasets))
-    if isinstance(detail.get("window"), Mapping):
-        line("window", _render_window(detail["window"]))
+    window = detail.get("window")
+    window = window if isinstance(window, Mapping) else {}
+    if window:
+        line("window", _render_window(window))
     across = detail.get("compares_across")
     line("compares_across", ", ".join(across) if isinstance(across, list) else across)
     params = [p for p in detail.get("params") or [] if isinstance(p, Mapping)]
@@ -288,6 +290,22 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
     grains = detail.get("time_granularities") or []
     line("time", f"metric_time ({', '.join(grains)})" if grains else "none")
     line("attribution", _render_attribution_capability(detail.get("attribution")))
+
+    hints = []
+    order = window.get("order")
+    if window.get("family") == "offset" or detail.get("period_over_period"):
+        hints.append("Pass the requested current period and group by metric_time with explicit time_granularity.")
+    elif detail.get("requires_time_axis"):
+        hints.append("Group by metric_time with time_granularity from the supported grains.")
+    if isinstance(order, Mapping) and order.get("by") == "value":
+        hints.append("Group value-ordered windows by required and requested business dimensions.")
+    if window.get("reset"):
+        hints.append("Choose the query grain independently of the window reset boundary.")
+    if params:
+        hints.append("Bind declared values in params, not in where.")
+    if across:
+        hints.append("Use context_filter to narrow the comparison population and where to filter its output.")
+    line("query_hint", " ".join(hints))
     return "\n".join(lines)
 
 
@@ -2227,11 +2245,19 @@ class SemanticTools:
         Use the same datasource when continuing a result.
 
 
+        Batch compatible metrics in one query_metrics(metrics=[...]) call
+        when they share the requested dimensions, periods and filters. Omit
+        unused optional arguments instead of passing empty values. To group
+        on the metric time axis, pass metric_time in dimensions and specify
+        time_granularity separately. A suffixed output name like
+        metric_time__day is not a dimension input.
+
         Return complete metric results by default. Do not pass limit just to
         preview data, reduce output size, or be conservative. Full rows are
         cached under result_id for structured output consumers or the available
         get_query_metrics_result reader. Use that reader for omitted rows instead
         of rerunning the query; do not invent values missing from the preview.
+        Report blank metric values as returned without substituting zero.
         Use limit only when the user explicitly asks for
         Top N, first N, maximum N rows, a preview, or another row-count
         restriction. When using limit for Top N/Bottom N, also pass order_by so

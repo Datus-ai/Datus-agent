@@ -418,7 +418,8 @@ class TestChatMetricTools:
         node._prepare_turn_tools()
         prompt = node._get_session_system_prompt()
         meta = node._system_prompt_snapshot_meta(None)
-        assert "## Explaining a Change" in prompt
+        assert "## Attribution" in prompt
+        assert "Prefer matching catalog metrics over raw SQL" in prompt
         assert node._get_session_system_prompt() == prompt
         assert node._system_prompt_snapshot_meta(None) == meta
 
@@ -441,16 +442,16 @@ class TestChatMetricTools:
         node._rebuild_tools()
         node._prepare_turn_tools()
         restricted = node._get_session_system_prompt()
-        assert "## Explaining a Change" not in restricted
-        assert "## Metric Queries" not in restricted
+        assert "## Attribution" not in restricted
+        assert "Prefer matching catalog metrics over raw SQL" not in restricted
         assert node._system_prompt_snapshot_meta(None) != meta
 
         node.node_config["tools"] = "semantic_tools.attribute_metrics,semantic_tools.attribute_dimensions"
         node._rebuild_tools()
         node._prepare_turn_tools()
         metric_only = node._get_session_system_prompt()
-        assert "## Explaining a Change" in metric_only
-        assert "generate and execute read-only SQL here" not in metric_only
+        assert "## Attribution" in metric_only
+        assert "read-only `execute_sql`" not in metric_only
         assert node._get_session_system_prompt() == metric_only
 
     @pytest.mark.asyncio
@@ -562,12 +563,10 @@ class TestChatMetricTools:
             names = {tool.name for tool in node.tools}
             assert names & (METRIC_TOOL_NAMES | {"validate_semantic"}) == expected
             prompt = node._get_system_prompt()
-            assert ("Explain a metric's change directly" in prompt) == bool(
-                {"attribute_metrics", "attribute_dimensions"} & expected
-            )
-            assert ("Read each metric with `get_metric`" in prompt) == ("get_metric" in expected)
-            assert ("## Period-Over-Period Metric Queries" in prompt) == ("query_metrics" in expected)
-            assert ("generate and execute read-only SQL here" in prompt) == ("execute_sql" in names)
+            assert ("## Attribution" in prompt) == bool({"attribute_metrics", "attribute_dimensions"} & expected)
+            assert ("Read `get_metric` for the selected definition" in prompt) == ("get_metric" in expected)
+            assert ("including fixed period-over-period metrics" in prompt) == ("query_metrics" in expected)
+            assert ("read-only `execute_sql`" in prompt) == ("execute_sql" in names)
             node._rebuild_tools()
 
     def test_metric_setup_failure_preserves_sql_and_files(self, real_agent_config, mock_llm_create, monkeypatch):
@@ -580,14 +579,14 @@ class TestChatMetricTools:
         assert node.semantic_tools is None
         assert {"execute_sql", "read_file"} <= names
         assert not METRIC_TOOL_NAMES & names
-        assert "## Explaining a Change" not in node._get_system_prompt()
+        assert "## Attribution" not in node._get_system_prompt()
 
     def test_rebuild_does_not_restore_excluded_metric_tools(self, real_agent_config, mock_llm_create):
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
         assert not METRIC_TOOL_NAMES & {tool.name for tool in node.tools}
-        assert "## Explaining a Change" not in node._get_system_prompt()
+        assert "## Attribution" not in node._get_system_prompt()
 
     @pytest.mark.parametrize(
         "patterns",
@@ -602,13 +601,14 @@ class TestChatMetricTools:
         names = {tool.name for tool in node.tools}
         assert "task" in names
         prompt = " ".join(node._get_session_system_prompt().split())
-        guidance = prompt.split("## Data Questions and Attribution", 1)[1]
-        assert ("If no suitable metric exists, use the available schema and business knowledge" in guidance) == (
-            "execute_sql" in names
-        )
-        assert ("no SQL tool is available, explain the actual missing capability" in guidance) == (
-            "execute_sql" not in names
-        )
+        guidance = prompt.split("## Data questions", 1)[1].split("##", 1)[0]
+        metric_priority = "Prefer matching catalog metrics over raw SQL"
+        sql_fallback = "When no suitable metric exists, use read-only `execute_sql`"
+        assert (metric_priority in guidance) == ("query_metrics" in names)
+        assert (sql_fallback in guidance) == ("execute_sql" in names)
+        assert ("identify the missing definition, access, or capability" in guidance) == ("execute_sql" not in names)
+        order = [rule for rule in (metric_priority, sql_fallback) if rule in guidance]
+        assert order == sorted(order, key=guidance.index)
 
     @pytest.mark.asyncio
     async def test_registered_tools_query_attribute_and_refresh_models(
@@ -1394,7 +1394,10 @@ class TestChatAgenticNodeMCPSetup:
 class TestChatAgenticNodeSystemPrompt:
     """Verify system prompt generation and error handling."""
 
-    def test_chat_delegation_principles_reference_current_task_capabilities(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("version", ["1.2", "1.3"])
+    def test_chat_delegation_principles_reference_current_task_capabilities(
+        self, real_agent_config, mock_llm_create, version
+    ):
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
 
         node = ChatAgenticNode(
@@ -1403,24 +1406,30 @@ class TestChatAgenticNodeSystemPrompt:
             node_type=NodeType.TYPE_CHAT,
             agent_config=real_agent_config,
         )
-        prompt = node._get_system_prompt()
+        prompt = node._get_system_prompt(prompt_version=version)
         task_description = node.sub_agent_task_tool.available_tools()[0].description
 
-        assert "Chat delegation principles" in prompt
-        assert "Match the requested work to those descriptions" in prompt
-        assert "plugin replaces an assistant under an existing name" in prompt
-        assert "A draft-only request still belongs to that owner" in " ".join(prompt.split())
         assert "table_target_unverified" in prompt
-        assert "For file artifacts, establish the file" in prompt
-        assert "no database binding is required" in prompt
-        assert "using this chat's available tools" in prompt
-        assert "Missing metrics alone" in prompt
-        assert "only when the user explicitly requests creating or changing definitions" in prompt
-        assert "Use only currently available, authorized assistants" in prompt
         assert "Keep multi-stage workflows in the main agent" in prompt
-        assert "Capability descriptions do not grant additional permissions" in " ".join(prompt.split())
-        assert 'load_skill(skill_name="dashboard-bootstrap")' in prompt
         assert "Match a bounded task to the current capability descriptions" in task_description
+        if version == "1.2":
+            assert "Chat delegation principles" in prompt
+            assert "Match the requested work to those descriptions" in prompt
+            assert "plugin replaces an assistant under an existing name" in prompt
+            assert "A draft-only request still belongs to that owner" in " ".join(prompt.split())
+            assert "For file artifacts, establish the file" in prompt
+            assert "no database binding is required" in prompt
+            assert "using this chat's available tools" in prompt
+            assert "Missing metrics alone" in prompt
+            assert "only when the user explicitly requests creating or changing definitions" in prompt
+            assert "Use only currently available, authorized assistants" in prompt
+            assert "Capability descriptions do not grant additional permissions" in " ".join(prompt.split())
+            assert 'load_skill(skill_name="dashboard-bootstrap")' in prompt
+        else:
+            assert "Route specialist deliverables, including drafts and revisions, to their advertised owner" in prompt
+            assert "original successful owner and session" in prompt
+            assert "distinguish user requirements from implementation choices" in prompt
+            assert "Pass verified SQL as reference unless the user explicitly requires that SQL" in prompt
 
     def test_get_system_prompt_returns_string(self, real_agent_config, mock_llm_create):
         """_get_system_prompt returns a non-empty string for valid template."""
@@ -1458,7 +1467,8 @@ class TestChatAgenticNodeSystemPrompt:
         assert "Current permission profile" not in prompt
         assert "dangerous" not in prompt
 
-    def test_workflow_prompt_does_not_advertise_ask_user(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("version", ["1.2", "1.3"])
+    def test_workflow_prompt_does_not_advertise_ask_user(self, real_agent_config, mock_llm_create, version):
         """Workflow chat has no ask_user tool, so the prompt must not route to it."""
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
 
@@ -1470,14 +1480,18 @@ class TestChatAgenticNodeSystemPrompt:
             execution_mode="workflow",
         )
 
-        prompt = node._get_system_prompt()
+        prompt = node._get_system_prompt(prompt_version=version)
 
         assert "Ask user tool (`ask_user`)" not in prompt
         assert "call `ask_user` FIRST" not in prompt
-        assert "No ask_user tool is available" in prompt
+        if version == "1.2":
+            assert "No ask_user tool is available" in prompt
+        else:
+            assert "`ask_user`" not in prompt.split("\n\nCurrent context:", 1)[0]
         assert "stop with a concise missing-information response" in prompt
 
-    def test_interactive_prompt_advertises_ask_user(self, real_agent_config, mock_llm_create):
+    @pytest.mark.parametrize("version", ["1.2", "1.3"])
+    def test_interactive_prompt_advertises_ask_user(self, real_agent_config, mock_llm_create, version):
         """Interactive chat keeps ask_user routing guidance."""
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
 
@@ -1489,11 +1503,15 @@ class TestChatAgenticNodeSystemPrompt:
             execution_mode="interactive",
         )
 
-        prompt = node._get_system_prompt()
+        prompt = node._get_system_prompt(prompt_version=version)
 
-        assert "Ask user tool (`ask_user`)" in prompt
-        assert "call `ask_user` before dependent writes" in prompt
-        assert "Tool-discoverable metadata is not a" in prompt
+        if version == "1.2":
+            assert "Ask user tool (`ask_user`)" in prompt
+            assert "call `ask_user` before dependent writes" in prompt
+            assert "Tool-discoverable metadata is not a" in prompt
+        else:
+            assert "Use scoped read-only discovery before clarifying" in prompt
+            assert "Use `ask_user` for unresolved material choices before dependent work or writes" in prompt
 
     def test_get_system_prompt_fallback_on_missing_template(self, real_agent_config, mock_llm_create):
         """_get_system_prompt falls back to chat_system when configured template is missing."""

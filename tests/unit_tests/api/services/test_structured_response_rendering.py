@@ -306,9 +306,9 @@ async def test_chat_history_keeps_json_without_legacy_prompt_provenance(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("appended_version", ["0.9", "1.1"])
-@pytest.mark.parametrize("frozen", [False, True], ids=["current", "pre-routing"])
+@pytest.mark.parametrize("prompt_version", ["1.2", "1.3", "pre-routing"])
 async def test_modern_chat_prompt_ignores_legacy_examples_appended_to_snapshot(
-    real_agent_config, appended_version, frozen
+    real_agent_config, appended_version, prompt_version
 ):
     session_id = "chat_session_modern_prompt"
     storage = SessionManager(session_dir=real_agent_config.session_dir)
@@ -321,12 +321,12 @@ async def test_modern_chat_prompt_ignores_legacy_examples_appended_to_snapshot(
         ]
     )
     prompts = PromptManager(agent_config=real_agent_config)
-    if frozen:
+    if prompt_version == "pre-routing":
         # Stored render from 73842ea66. Changes to the shipped Jinja template must
         # still recognize these bytes when historical metadata says 0.9.
         prompt = (Path(__file__).parent / "fixtures/chat_system_1.2_pre_routing.txt").read_bytes().decode("utf-8")
     else:
-        prompt = prompts.render_template("chat_system", version="1.2")
+        prompt = prompts.render_template("chat_system", version=prompt_version)
     prompt += "\n\n" + prompts.render_template("chat_system", version=appended_version)
     storage.save_system_prompt_snapshot(
         session_id, prompt, {"node_name": "chat", "system_prompt_template": "chat_system", "prompt_version": "0.9"}
