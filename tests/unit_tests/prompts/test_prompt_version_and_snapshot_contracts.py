@@ -119,6 +119,27 @@ def test_conversational_prompt_version_matches_render_and_snapshot(
     assert source == expected_source
 
 
+def test_chat_explicit_three_component_custom_version_is_preserved(real_agent_config, mock_llm_create):
+    from datus.prompts.prompt_manager import get_prompt_manager
+
+    template_dir = get_prompt_manager(agent_config=real_agent_config).user_templates_dir
+    template_dir.mkdir(parents=True, exist_ok=True)
+    (template_dir / "custom_system_1.0.1.j2").write_text(
+        "Custom 1.0.1 prompt.\n\nOutput format: Respond directly in markdown format.\n",
+        encoding="utf-8",
+    )
+    node = create_interactive_node(None, real_agent_config, execution_mode="workflow")
+    node.node_config["system_prompt"] = "custom"
+    node.node_config["prompt_version"] = "1.0.1"
+
+    rendered = node._get_session_system_prompt()
+    snapshot = node.session_manager.load_system_prompt_snapshot(node.session_id)
+
+    assert rendered.startswith("Custom 1.0.1 prompt.")
+    assert snapshot["system_prompt_template"] == "custom_system"
+    assert snapshot["prompt_version"] == "1.0.1"
+
+
 def test_sql_summary_template_renders_classification_context(real_agent_config, mock_llm_create):
     node = SqlSummaryAgenticNode("gen_sql_summary", agent_config=real_agent_config, execution_mode="workflow")
     prompt = node._get_system_prompt(

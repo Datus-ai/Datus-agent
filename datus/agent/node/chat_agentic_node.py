@@ -651,7 +651,11 @@ class ChatAgenticNode(AgenticNode):
         # Conversational templates use their own latest version unless pinned
         # by the request or node. The agent-wide default is for other templates.
         version = prompt_version or self.node_config.get("prompt_version")
-        # Resolve the template family first so rendering can report an invalid pin.
+        # Check an explicitly pinned file first (e.g. three-component custom
+        # versions like 1.0.1 that latest-version discovery does not list),
+        # then resolve the template family so rendering reports invalid pins.
+        if version and manager.template_exists(template_name, version=version):
+            return template_name, version
         if manager.template_exists(template_name, version=None):
             return template_name, version or manager.get_latest_version(template_name)
 
