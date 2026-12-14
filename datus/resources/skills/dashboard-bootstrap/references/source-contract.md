@@ -1,8 +1,8 @@
 # Source Evidence Contract
 
-Read before discovery/export. Use the installed plugin's source and rebuild skills
-as command and native-semantic authorities. This is a working-memory projection
-of their existing outputs, not a new CLI/API or permission to rewrite bundles.
+Read before discovery/export. Use the installed plugin's source skills as the
+authority for commands and native semantics. Summarize the existing plugin
+outputs while preserving the original bundles.
 
 ## Supported source paths
 
@@ -28,7 +28,7 @@ Retain these fields from verified plugin output; use `unknown` for absent facts:
 - Each chart's business question, measures/aggregations and calculations,
   declared units/currency (or `unknown`), dimensions, exact time-grouping
   expressions and year retention, timezone and NULL policy, joins, filter scope/stage,
-  parameters, required security semantics and interactions. Keep exact references
+  parameters and required security semantics. Keep exact references
   to the native definition and evidence for each interpretation.
 - SQL ID, asset ID, file, checksum, status and `source` / `derived` / `target`
   origin. Retain derivation/binding provenance and parameter context.
@@ -46,7 +46,7 @@ Names such as "month" are insufficient: a calendar month-of-year groups across
 years, whereas a year-month bucket retains the year. Preserve that distinction
 in every handoff and numerical baseline. Create a necessary derived dimension
 through `semantic_modeling` when supported; do not silently substitute a time
-bucket. Unknown units remain unspecified in models and display formatting. Never
+bucket. Unknown units remain unspecified in models. Never
 invent a currency code from a measure name, example definition, symbol or locale.
 
 ## Match source identity before metric authoring

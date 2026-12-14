@@ -4,7 +4,7 @@
 
 """``/bootstrap-bi`` compatibility shortcut for ``dashboard-bootstrap``.
 
-Dashboard bootstrap orchestration lives in the bundled
+BI context initialization lives in the bundled
 ``dashboard-bootstrap`` skill. The slash command only injects a deterministic
 request into the standard chat pipeline, so plugin discovery, selection,
 confirmation, export, and Knowledge Base construction remain skill/LLM driven.
@@ -47,13 +47,14 @@ if TYPE_CHECKING:
     from datus.cli.repl import DatusCLI
 
 _DASHBOARD_BOOTSTRAP_PROMPT = (
-    "Bootstrap the requested BI dashboard outputs by following the "
+    "Initialize context from the selected BI dashboard by following the "
     "`dashboard-bootstrap` skill. "
     'Call `load_skill(skill_name="dashboard-bootstrap")` first and execute its steps in order. '
-    "Use the selected BI plugin for dashboard discovery and SQL export, and use the builtin "
-    "agents named by the skill to build only the requested context and/or visual dashboard. "
-    "If outputs are unspecified, default to reference SQL and metrics. "
-    "Complete required metric authoring before visual generation. Do not use the legacy bootstrap picker, "
+    "Use the selected BI plugin for dashboard discovery and source export, and use the builtin "
+    "agents named by the skill to build the requested context. "
+    "For context requests with unspecified outputs, default to reference SQL and metrics. "
+    "For visual dashboard reconstruction requests, follow the skill's host workflow boundary. "
+    "Do not use the legacy bootstrap picker "
     "or legacy BI streams. Let the skill decide whether its optional final subagent step is "
     "available. For explicitly requested subagents, include the pair in the Generation Manifest, then "
     "verify both saved nodes in the active configuration or report which prerequisite blocked persistence."

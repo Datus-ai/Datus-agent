@@ -1,6 +1,6 @@
 # Optional Dashboard Subagents
 
-Read only when subagent persistence is selected. For a visual-only request, do not create additional agent configuration unless requested. Legacy context bootstrap retains this final step when available.
+Read only when subagent persistence is selected as the final context bootstrap step.
 
 ## Step 8 — Create dashboard subagents when supported
 
