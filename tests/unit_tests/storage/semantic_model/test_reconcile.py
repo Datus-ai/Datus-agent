@@ -455,3 +455,39 @@ def test_storage_timeout_survives_sync_error_envelope(project, monkeypatch):
     monkeypatch.setattr(tools, "_load_osi_document", timeout)
     assert tools.sync_osi_to_db(str(model))["retryable"]
     assert tools._sync_osi_semantic_objects_to_db(str(model))["retryable"]
+
+
+def test_failure_cache_lock_error_keeps_diagnostics_and_syncs_valid_model(project):
+    config, root = project
+    invalid = root / DATASOURCE / "broken.yml"
+    invalid.write_text("name: broken\ndatasets: [")
+    valid = root / DATASOURCE / "orders.yml"
+    valid.write_text(_model("orders", {"order_count": ["sales"]}))
+    # A directory in place of the lock file makes open fail on every platform.
+    lock = Path(config.path_manager.project_data_dir) / "semantic_compile_failures.json.lock"
+    lock.mkdir(parents=True)
+
+    result = _reconcile(config)
+
+    assert set(result.failures) == {str(invalid.resolve())}
+    assert "broken.yml" in result.failures[str(invalid.resolve())]
+    assert result.synced_files == [str(valid.resolve())]
+
+
+@pytest.mark.parametrize("cause", [TimeoutError(), ConnectionError()])
+def test_transient_storage_error_follows_wrapped_causes(cause):
+    from datus.storage.semantic_model.reconcile import is_transient_storage_error
+
+    outer = RuntimeError("sync failed")
+    inner = RuntimeError("storage failed")
+    outer.__cause__ = inner
+    inner.__cause__ = cause
+    assert is_transient_storage_error(outer)
+
+
+def test_transient_storage_error_stops_at_cause_cycle():
+    from datus.storage.semantic_model.reconcile import is_transient_storage_error
+
+    error = ValueError("bad input")
+    error.__cause__ = error
+    assert not is_transient_storage_error(error)

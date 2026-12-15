@@ -606,6 +606,11 @@ class EngineHandle:
                     error = exc
                 if before != signature():
                     continue
+                if error is not None:
+                    # An I/O or internal failure can clear without a change to the inputs.
+                    cause = error.__cause__
+                    if isinstance(cause, OSError) or getattr(cause, "code", None) in {"io", "internal"}:
+                        raise error
                 self._engine, self._load_error, self._model_signature = engine, error, before
                 if error is not None:
                     raise error

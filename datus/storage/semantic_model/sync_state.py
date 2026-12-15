@@ -143,4 +143,8 @@ def update_compile_failures(agent_config: "AgentConfig", datasource: str, previo
                 entries.pop(path, None)
         entries.update({path: info for path, info in current.items() if previous.get(path) != info})
 
-    _update(agent_config, datasource, apply, _FAILURE_FILE)
+    try:
+        _update(agent_config, datasource, apply, _FAILURE_FILE)
+    except OSError:
+        # The failure cache is optional, even when its lock cannot be opened.
+        logger.warning("Could not update semantic compile failures for %s", datasource, exc_info=True)

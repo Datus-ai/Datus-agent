@@ -56,9 +56,20 @@ def _file_signature(path: Path) -> tuple[int, ...] | None:
 
 def is_transient_storage_error(error: Exception) -> bool:
     """Retry connection loss, timeouts, serialization conflicts and deadlocks."""
-    cause = getattr(error, "orig", error)
-    code = str(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None) or "")
-    return isinstance(cause, (TimeoutError, ConnectionError)) or code.startswith("08") or code in {"40001", "40P01"}
+    seen = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for cause in (current, getattr(current, "orig", None)):
+            code = str(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None) or "")
+            if (
+                isinstance(cause, (TimeoutError, ConnectionError))
+                or code.startswith("08")
+                or code in {"40001", "40P01"}
+            ):
+                return True
+        current = current.__cause__
+    return False
 
 
 class _DatasourceStores:
