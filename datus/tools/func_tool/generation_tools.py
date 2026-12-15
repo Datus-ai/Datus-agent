@@ -1292,6 +1292,10 @@ class GenerationTools:
             }
         except Exception as e:
             logger.error(f"Error syncing OSI semantic objects to DB: {e}", exc_info=True)
+            from datus.storage.semantic_model.reconcile import is_transient_storage_error
+
+            if is_transient_storage_error(e):
+                return {"success": False, "error": str(e), "synced": 0, "retryable": True}
             return {"success": False, "error": str(e)}
 
     def _build_osi_metric_objects(
@@ -1770,6 +1774,10 @@ class GenerationTools:
             }
         except Exception as e:
             logger.error(f"Error syncing OSI document to DB: {e}", exc_info=True)
+            from datus.storage.semantic_model.reconcile import is_transient_storage_error
+
+            if is_transient_storage_error(e):
+                return {"success": False, "error": str(e), "synced": 0, "retryable": True}
             return {"success": False, "error": str(e), "synced": 0}
 
     @tool_contract(access="read", direct_call=True)

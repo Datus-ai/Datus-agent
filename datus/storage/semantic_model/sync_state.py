@@ -23,7 +23,7 @@ import json
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional
 
 from datus.utils.loggings import get_logger
 
@@ -72,9 +72,9 @@ def state_key(path) -> str:
     return str(Path(str(path)).expanduser().resolve(strict=False))
 
 
-def _state_path(agent_config: "AgentConfig") -> Optional[Path]:
+def _state_path(agent_config: "AgentConfig", filename: str = _STATE_FILE) -> Optional[Path]:
     try:
-        return Path(agent_config.path_manager.project_data_dir) / _STATE_FILE
+        return Path(agent_config.path_manager.project_data_dir) / filename
     except Exception:  # noqa: BLE001 - no project dir means nothing to track
         return None
 
@@ -92,8 +92,8 @@ def _exclusive(path: Path):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _read(agent_config: "AgentConfig") -> Optional[Dict[str, Dict[str, str]]]:
-    path = _state_path(agent_config)
+def _read(agent_config: "AgentConfig", filename: str = _STATE_FILE) -> Optional[Dict[str, Dict[str, Any]]]:
+    path = _state_path(agent_config, filename)
     if path is None or not path.exists():
         return None
     try:
@@ -104,16 +104,16 @@ def _read(agent_config: "AgentConfig") -> Optional[Dict[str, Dict[str, str]]]:
     return state if isinstance(state, dict) else None
 
 
-def _update(agent_config: "AgentConfig", datasource: str, change) -> None:
+def _update(agent_config: "AgentConfig", datasource: str, change, filename: str = _STATE_FILE) -> None:
     from datus.storage.semantic_model.artifact_file import atomic_write_text
 
-    path = _state_path(agent_config)
+    path = _state_path(agent_config, filename)
     if path is None:
         return
     # Across processes too: a writer holding an older snapshot would otherwise
     # restore a digest another one just forgot.
     with _exclusive(path):
-        state = _read(agent_config) or {}
+        state = _read(agent_config, filename) or {}
         entries = dict(state.get(datasource) or {})
         change(entries)
         state[datasource] = entries
@@ -122,3 +122,25 @@ def _update(agent_config: "AgentConfig", datasource: str, change) -> None:
             atomic_write_text(path, json.dumps(state, indent=2, sort_keys=True))
         except OSError:
             logger.warning(f"Failed to write semantic sync state at {path}", exc_info=True)
+
+
+# Keep failed inputs separate from successful KB projections, including for
+# older readers sharing a project during an upgrade.
+_FAILURE_FILE = "semantic_compile_failures.json"
+
+
+def load_compile_failures(agent_config: "AgentConfig", datasource: str) -> dict[str, dict[str, str]]:
+    return (_read(agent_config, _FAILURE_FILE) or {}).get(datasource, {})
+
+
+def update_compile_failures(agent_config: "AgentConfig", datasource: str, previous: dict, current: dict) -> None:
+    if previous == current:
+        return
+
+    def apply(entries: dict) -> None:
+        for path in previous.keys() - current.keys():
+            if entries.get(path) == previous[path]:
+                entries.pop(path, None)
+        entries.update({path: info for path, info in current.items() if previous.get(path) != info})
+
+    _update(agent_config, datasource, apply, _FAILURE_FILE)

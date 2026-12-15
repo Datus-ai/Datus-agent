@@ -24,6 +24,7 @@ the one repair entry for all of them:
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set
@@ -42,6 +43,22 @@ class SemanticReconcileResult:
     pruned_files: List[str] = field(default_factory=list)
     removed_subject_paths: List[List[str]] = field(default_factory=list)
     failures: Dict[str, str] = field(default_factory=dict)
+
+
+def _file_signature(path: Path) -> tuple[int, ...] | None:
+    # Reads can advance atime. Only compare identity and write metadata.
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def is_transient_storage_error(error: Exception) -> bool:
+    """Retry connection loss, timeouts, serialization conflicts and deadlocks."""
+    cause = getattr(error, "orig", error)
+    code = str(getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None) or "")
+    return isinstance(cause, (TimeoutError, ConnectionError)) or code.startswith("08") or code in {"40001", "40P01"}
 
 
 class _DatasourceStores:
@@ -193,38 +210,79 @@ def _reconcile_datasource(
     explicit: List[Path],
     result: SemanticReconcileResult,
 ) -> None:
+    import dosi_engine
+
     from datus.storage.semantic_model.artifact_file import semantic_artifact_lock
     from datus.storage.semantic_model.semantic_model_init import reject_non_dosi_semantic_yaml, semantic_yaml_files
     from datus.storage.semantic_model.sync_state import (
         file_digest,
         forget_digests,
+        load_compile_failures,
         load_digests,
         record_digests,
         state_key,
+        update_compile_failures,
     )
     from datus.tools.func_tool.generation_tools import GenerationTools
+    from datus.tools.semantic_tools.dosi.files import file_engine
+    from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
     stores = _DatasourceStores(agent_config, datasource)
     on_disk = [path.resolve(strict=False) for path in semantic_yaml_files(root / datasource)]
-    from datus.tools.semantic_tools.dosi.files import file_engine
-
-    for path in on_disk:
-        file_engine(path, agent_config, allow_invalid=True)
+    # A failed compile must not create a writer lock on every watcher event.
+    # Named requests retry immediately. Never mark failed bytes as projected.
+    previous = load_compile_failures(agent_config, datasource)
+    failures: dict[str, dict[str, str]] = {}
     digests = load_digests(agent_config, datasource)
-    # Files edited behind the save path (agent tools, shell, git) show up as a
-    # digest that no longer matches what was last projected.
-    if digests is not None:
-        changed = [path for path in on_disk if digests.get(state_key(path)) != file_digest(path)]
-    else:
-        # No digests (first run, or the state was lost): trust only projections
-        # that still match what their file declares, and re-project the rest.
-        changed = [path for path in on_disk if not stores.projection_matches(str(path))]
-
+    changed: list[Path] = []
+    for path in on_disk:
+        key = state_key(path)
+        cached = previous.get(key)
+        digest = file_digest(path) if cached else None
+        if (
+            digest
+            and path not in explicit
+            and cached
+            and cached.get("digest") == digest
+            and cached.get("engine") == dosi_engine.__version__
+            and "error" in cached
+        ):
+            failures[key] = cached
+            continue
+        try:
+            before = _file_signature(path)
+            file_engine(path, agent_config)
+            # Native loading may have migrated the file. Compare the resulting bytes.
+            if digests is not None:
+                needs_sync = digests.get(key) != file_digest(path)
+            else:
+                needs_sync = not stores.projection_matches(key)
+            if needs_sync:
+                changed.append(path)
+        except OSError as exc:
+            result.failures[key] = str(exc)
+        except SemanticCoreException as exc:
+            cause = exc.__cause__
+            digest = file_digest(path)
+            if (
+                isinstance(cause, dosi_engine.ModelError)
+                and cause.code not in {"io", "internal"}
+                and digest
+                and before is not None
+                and _file_signature(path) == before
+            ):
+                failures[key] = {"digest": digest, "engine": dosi_engine.__version__, "error": str(cause)[:2048]}
+            else:
+                result.failures[key] = str(exc)
+    update_compile_failures(agent_config, datasource, previous, failures)
+    result.failures.update({key: item["error"] for key, item in failures.items()})
     touched_nodes: Set[int] = set()
-    failed: Set[str] = set()
+    failed = set(result.failures)
     tools: Optional[GenerationTools] = None
     for path in sorted(set(explicit) | set(changed)):
         yaml_path = str(path)
+        if yaml_path in failed:
+            continue
         rejection = reject_non_dosi_semantic_yaml(yaml_path, agent_config)
         if rejection:
             result.failures[yaml_path] = rejection
@@ -232,18 +290,25 @@ def _reconcile_datasource(
             continue
         # Every open browser reconciles on the same fs:changed; holding the
         # file's lock and re-checking its digest folds them into one sync.
-        with semantic_artifact_lock(path):
-            latest = load_digests(agent_config, datasource)
-            if latest is not None and latest.get(state_key(path)) == file_digest(path):
-                continue
-            # A metric moved to another subject_path leaves its old directory behind.
-            touched_nodes |= stores.metric_node_ids(yaml_path)
-            tools = tools or GenerationTools(agent_config=agent_config)
-            try:
-                sync = tools.sync_osi_to_db(yaml_path, include_semantic_objects=True, include_metrics=True)
-            except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
-                logger.exception(f"Failed to sync semantic YAML file '{yaml_path}'")
-                sync = {"success": False, "error": str(exc)}
+        for delay in (0, 0.25, 1.0):
+            if delay:
+                time.sleep(delay)
+            with semantic_artifact_lock(path):
+                latest = load_digests(agent_config, datasource)
+                if latest is not None and latest.get(state_key(path)) == file_digest(path):
+                    sync = None
+                    break
+                try:
+                    touched_nodes |= stores.metric_node_ids(yaml_path)
+                    tools = tools or GenerationTools(agent_config=agent_config)
+                    sync = tools.sync_osi_to_db(yaml_path, include_semantic_objects=True, include_metrics=True)
+                except Exception as exc:
+                    logger.exception(f"Failed to sync semantic YAML file '{yaml_path}'")
+                    sync = {"success": False, "error": str(exc), "retryable": is_transient_storage_error(exc)}
+            if not sync.get("retryable"):
+                break
+        if sync is None:
+            continue
         if sync.get("success"):
             result.synced_files.append(yaml_path)
         else:

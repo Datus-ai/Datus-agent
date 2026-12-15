@@ -377,3 +377,81 @@ def test_a_sync_that_lands_while_waiting_for_the_lock_is_not_repeated(project, m
     _reconcile_with(agent_config, counting_sync)
 
     assert calls == [str(orders.resolve())]
+
+
+def test_reconcile_remembers_compile_failure_until_inputs_change(project, monkeypatch):
+    import dosi_engine
+
+    from datus.tools.semantic_tools.dosi import files
+
+    config, root = project
+    model = root / DATASOURCE / "invalid.yml"
+    model.write_text("name: broken\ndatasets: [{name: x, source: x, unknown_property: true}]\n")
+    key = str(model.resolve())
+    with patch.object(files, "file_engine", wraps=files.file_engine) as load:
+        first = _reconcile(config, [key])
+        assert "unknown_property" in first.failures[key]
+        assert key not in load_digests(config, DATASOURCE)
+        load.reset_mock()
+        assert _reconcile(config).failures == first.failures
+        assert not load.called
+
+        # A named request is an explicit retry, even with identical bytes.
+        assert key in _reconcile(config, [key]).failures
+        assert load.called
+        load.reset_mock()
+        monkeypatch.setattr(dosi_engine, "__version__", "next")
+        assert key in _reconcile(config).failures
+        assert load.called
+
+    model.write_text(_model("fixed", {"count_rows": ["sales"]}))
+    assert _reconcile(config).synced_files == [key]
+    assert not _reconcile(config).failures
+
+
+def test_reconcile_retries_transient_failure_with_bounded_backoff(project, monkeypatch):
+    config, root = project
+    model = root / DATASOURCE / "retry.yml"
+    model.write_text(_model("orders", {"order_count": ["sales"]}))
+    waits = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    calls = []
+
+    def unavailable(path, **kwargs):
+        calls.append(path)
+        raise TimeoutError("storage timeout")
+
+    result = _reconcile_with(config, lambda _: unavailable)
+    assert calls == [str(model.resolve())] * 3
+    assert len(waits) == 2 and 0 < waits[0] < waits[1]
+    assert result.failures[str(model.resolve())] == "storage timeout"
+    assert _reconcile(config).synced_files == [str(model.resolve())]
+
+
+def test_failed_compile_is_forgotten_after_deletion(project):
+    from datus.storage.semantic_model.sync_state import load_compile_failures
+
+    config, root = project
+    model = root / DATASOURCE / "broken.yml"
+    model.write_text("name: broken\ndatasets: [")
+    assert _reconcile(config).failures
+    assert load_compile_failures(config, DATASOURCE)
+    model.unlink()
+    assert not _reconcile(config).failures
+    assert not load_compile_failures(config, DATASOURCE)
+
+
+def test_storage_timeout_survives_sync_error_envelope(project, monkeypatch):
+    from datus.tools.func_tool.generation_tools import GenerationTools
+
+    config, root = project
+    model = root / DATASOURCE / "orders.yml"
+    model.write_text(_model("orders", {"order_count": ["sales"]}))
+    tools = GenerationTools(agent_config=config)
+
+    def timeout(**kwargs):
+        raise ConnectionError("connection lost")
+
+    monkeypatch.setattr(tools, "_load_osi_document", timeout)
+    assert tools.sync_osi_to_db(str(model))["retryable"]
+    assert tools._sync_osi_semantic_objects_to_db(str(model))["retryable"]
