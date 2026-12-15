@@ -71,7 +71,7 @@ datasets:
         manifest = json.loads((folder / "manifest.json").read_text())
         assert manifest["datasource_ids"] == ["stock"]
         assert manifest["models"] == [{"datasource_id": "stock", "path": "subject/semantic_models/stock/items.yml"}]
-        assert json.loads((folder / "labels.json").read_text())["defaultLocale"] == "ja"
+        assert json.loads((folder / "labels.json").read_text(encoding="utf-8"))["defaultLocale"] == "ja"
 
         trial = await invoke(
             "preview_decision",

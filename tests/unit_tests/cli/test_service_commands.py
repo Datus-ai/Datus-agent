@@ -1416,7 +1416,20 @@ class TestReloadAgentConfig:
         ):
             cmd._reload_agent_config()
         assert cli.agent_config is fresh
+        assert not hasattr(fresh, "decision_file_host")
         assert cmd._registry is None
+
+    def test_local_decision_host_survives_successive_reloads(self):
+        from datus.tools.decision_files import DecisionFiles
+
+        cmd, cli = _make_commands_with_bi_stub()
+        cli.agent_config.decision_file_host = DecisionFiles.for_local
+        for _ in range(2):
+            fresh = SimpleNamespace()
+            with patch("datus.configuration.agent_config_loader.load_agent_config", return_value=fresh):
+                cmd._reload_agent_config()
+            assert cli.agent_config is fresh
+            assert fresh.decision_file_host == DecisionFiles.for_local
 
     def test_load_failure_keeps_existing_agent_config(self):
         cmd, cli = _make_commands_with_bi_stub()

@@ -429,6 +429,12 @@ class ServiceCommands:
         except Exception as exc:
             logger.warning("Failed to reload agent config after services edit: %s", exc)
             return
+        from datus.tools.decision_files import DecisionFiles
+
+        # Only the local REPL opts into this runtime-only file host.
+        if getattr(self.cli.agent_config, "decision_file_host", None) == DecisionFiles.for_local:
+            fresh.decision_file_host = DecisionFiles.for_local
+
         # Carry forward project-level service overrides on the new
         # config — they're loaded by ``_apply_project_override`` so a
         # plain reload picks them up automatically. We just swap the
