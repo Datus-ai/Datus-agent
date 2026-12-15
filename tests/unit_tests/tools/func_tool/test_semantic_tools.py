@@ -1306,6 +1306,40 @@ class TestAllToolsName:
 
 
 class TestAvailableTools:
+    @pytest.mark.parametrize("field", ["tool_description", "name_description"])
+    def test_get_dataset_describes_semantic_name_sources(self, semantic_tools, field):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        tool = tools["get_dataset"]
+        description = (
+            tool.description
+            if field == "tool_description"
+            else tool.params_json_schema["properties"]["name"]["description"]
+        )
+        for source in ("get_metric", "``datasets``", "``dimension_datasets``", "search_semantic_objects"):
+            assert source in description
+        description = " ".join(description.replace("`", "").split())
+        assert "semantic dataset name" in description.lower()
+        assert "dataset_name" in description
+        assert "dataset.field" in description
+        assert "the name before (...)" in description
+        assert "Do not infer a dataset name from" in description
+        assert "list_tables" in description
+        assert "physical table names" in description
+
+    def test_get_dataset_documents_wait_before_parallel_calls(self, semantic_tools):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        description = " ".join(tools["get_dataset"].description.split())
+
+        assert "verified for the selected datasource" in description
+        assert (
+            "If a dataset name is not yet known, wait for get_metric first. Then issue the calls in parallel"
+            in description
+        )
+
+    def test_list_metrics_points_to_the_datasets_read_by_a_metric(self, semantic_tools):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        assert "which datasets it reads" in tools["list_metrics"].description
+
     def test_dosi_runtime_does_not_load_during_tool_registration(self):
         with (
             patch("datus.tools.func_tool.semantic_tools.MetricRAG"),

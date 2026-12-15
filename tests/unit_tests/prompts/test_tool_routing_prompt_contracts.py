@@ -2,6 +2,7 @@
 
 import re
 
+import pytest
 import pytest_asyncio
 
 from datus.agent.node.deliverable_node import DeliverableAgenticNode
@@ -10,8 +11,10 @@ from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
 from datus.agent.node.scheduler_agentic_node import SchedulerAgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
+from datus.prompts.prompt_manager import PromptManager
 from datus.schemas.action_history import ActionHistoryManager
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
+from datus.utils.path_manager import DatusPathManager
 
 DELIVERABLE_NODES = {
     "gen_job": GenJobAgenticNode,
@@ -121,6 +124,20 @@ async def rendered_turn(request, real_agent_config, mock_llm_create):
 
 def _positive_instructions(prompt: str) -> str:
     return PROHIBITION.sub("", prompt)
+
+
+@pytest.mark.parametrize(
+    ("template", "version"),
+    [("chat_system", "1.2"), ("chat_system", "1.3"), ("ask_metrics_system", "1.0")],
+)
+@pytest.mark.parametrize("missing_tool", [None, "get_metric", "get_dataset"], ids=["both", "no-metric", "no-dataset"])
+def test_wait_for_metric_definition_only_when_both_tools_are_available(tmp_path, template, version, missing_tool):
+    manager = PromptManager(path_manager=DatusPathManager(tmp_path / "home"))
+    tools = [tool for tool in ("query_metrics", "get_metric", "get_dataset") if tool != missing_tool]
+    prompt = manager.render_template(template, version=version, tool_names=tools)
+
+    instruction = "If you need `get_metric` to identify a dataset, wait for its result before calling `get_dataset`."
+    assert (instruction in prompt) is (missing_tool is None)
 
 
 def test_positive_tool_instructions_use_exposed_tools(rendered_turn):

@@ -10,7 +10,7 @@
 - Read each metric with `get_metric` before querying it. Match the user's business meaning, not only its name.
 {% endif %}
 {% if "get_dataset" in tools %}
-- Read every dataset used by the query with `get_dataset`; follow its field definitions, time semantics and business conventions.
+- Read every dataset used by the query with `get_dataset`; follow its field definitions, time semantics and business conventions.{% if "get_metric" in tools %} If you need `get_metric` to identify a dataset, wait for its result before calling `get_dataset`.{% endif %}
 {% endif %}
 - Omit optional tool arguments when they are not needed. Never pass empty JSON values such as `"where":`, `"context_filter":` or `"limit":`; either pass a valid value or omit the argument.
 {% if "get_metric" in tools %}
