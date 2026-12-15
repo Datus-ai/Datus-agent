@@ -1,17 +1,21 @@
 """Project decision authoring tools for local and hosted projects."""
 
 from collections.abc import Callable
+from datetime import date
 from typing import Any
 
+from datus.schemas.decision import Evaluation
+from datus.tools.decision_files import DecisionFiles
 from datus.tools.func_tool.base import FuncToolResult, tool_schema
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.semantic_tools.dosi import decision
 
 
 class DecisionAuthoringTools:
     permission_category = "artifact_tools"
 
-    def __init__(self, host: Any, language: str | None = None):
-        self.host = host
+    def __init__(self, files: DecisionFiles, language: str | None = None):
+        self.files = files
         locale = (language or "").strip().replace("_", "-").lower()
         self.locale = "zh-CN" if locale in {"zh", "zh-cn"} else locale or "en"
 
@@ -25,12 +29,12 @@ class DecisionAuthoringTools:
     @tool_contract(access="write", direct_call=False)
     def start_new_decision(self, slug: str, name: str, description: str) -> FuncToolResult:
         """Create a new decisions/<slug>/manifest.json. Use the returned slug and fileDigest when saving."""
-        return self._call(self.host.create, slug=slug, name=name, description=description)
+        return self._call(self.files.create, slug=slug, name=name, description=description)
 
     @tool_contract(access="read", direct_call=False)
     def read_decision(self, decision_slug: str) -> FuncToolResult:
         """Read an existing decision's files and current fileDigest before revising it."""
-        return self._call(self.host.read_files, slug=decision_slug)
+        return self._call(self.files.read_files, slug=decision_slug)
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
@@ -48,17 +52,24 @@ class DecisionAuthoringTools:
 
         Supply the full label map in the current request language, keyed by stable decision identifiers.
         """
-        return self._call(
-            self.host.save,
-            slug=decision_slug,
-            code=code,
-            model_path=model_path,
-            default_locale=self.locale,
-            labels_by_locale={self.locale: labels},
-            base_digest=base_digest,
-            name=name,
-            description=description,
-        )
+
+        def save():
+            source, binding, model = self.files.read_model(model_path)
+            view = decision.describe(self.files, code, model, date.today().isoformat(), source_name=source)
+            view.pop("_subjectKeyCatalog")
+            saved = self.files.write(
+                slug=decision_slug,
+                code=code,
+                binding=binding,
+                base_digest=base_digest,
+                default_locale=self.locale,
+                labels_by_locale={self.locale: labels},
+                name=name,
+                description=description,
+            )
+            return {**saved, **view, "labels": labels}
+
+        return self._call(save)
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="read", direct_call=False)
@@ -76,11 +87,13 @@ class DecisionAuthoringTools:
         {"id": [1, 2]} for up to 100 keys or {"store_id": 1, "sku": "A"} for one composite key.
         Optional params override declared defaults for this trial only.
         """
-        return self._call(
-            self.host.preview_saved,
-            slug=decision_slug,
-            file_digest=file_digest,
-            as_of=as_of,
-            keys=keys,
-            params=params or {},
-        )
+
+        def preview():
+            if self.files.scope is None:
+                raise ValueError("Decision tools require a scoped editor session.")
+            body = Evaluation(as_of=date.fromisoformat(as_of), keys=keys, params=params or {})
+            return decision.evaluate(
+                self.files, decision_slug, body, self.files.config.policy_context, file_digest=file_digest
+            )
+
+        return self._call(preview)

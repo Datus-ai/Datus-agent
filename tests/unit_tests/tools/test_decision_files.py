@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.decision import Evaluation, Preview
 from datus.tools import decision_files as files
 from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
+from datus.tools.semantic_tools.dosi import decision
 
 
 @pytest.fixture
@@ -64,6 +66,30 @@ def create(store):
     return saved.result
 
 
+@pytest.mark.parametrize(
+    ("language", "locale", "label"),
+    [(None, "en", "Review"), ("en", "en", "Review"), ("zh", "zh-CN", "建议评估"), ("ja", "ja", "確認")],
+)
+def test_save_uses_request_locale_and_reports_conflicts(store, language, locale, label):
+    tools = DecisionAuthoringTools(store, language)
+    draft = tools.start_new_decision("reorder", "Stock", "Review inventory").result
+    args = (
+        "reorder",
+        "decision reorder for items\n  REVIEW",
+        "subject/semantic_models/retail/items.yml",
+        {"REVIEW": label},
+        draft["fileDigest"],
+    )
+    saved = tools.save_decision(*args)
+    assert saved.success == 1, saved.error
+    assert saved.result["defaultLocale"] == locale
+    assert saved.result["labelsByLocale"] == {locale: {"REVIEW": label}}
+    conflict = tools.save_decision(*args)
+    assert conflict.success == 0
+    assert "files changed" in conflict.error
+    assert store.read_files("reorder")["fileDigest"] == saved.result["fileDigest"]
+
+
 def test_decision_manifest_tracks_saved_model_and_times(store, monkeypatch):
     times = iter(["2026-11-19T10:21:03Z", "2026-11-19T10:22:40Z", "2026-11-20T01:00:00Z"])
     monkeypatch.setattr(files, "utc_now_iso", lambda: next(times))
@@ -93,7 +119,7 @@ def test_decision_manifest_tracks_saved_model_and_times(store, monkeypatch):
         "datasource_ids": ["data-id"],
         "models": [{"datasource_id": "data-id", "path": other}],
     }
-    assert store.detail("stock")["subjectKeys"] == ["qty"]
+    assert decision.detail(store, "stock")["subjectKeys"] == ["qty"]
 
 
 def test_file_contract_and_concurrent_edits(store):
@@ -120,7 +146,7 @@ def test_file_contract_and_concurrent_edits(store):
 def test_failed_save_and_external_model_preserve_definition(store):
     saved = create(store)
     with pytest.raises(ValueError, match="model_path.*YAML"):
-        store._model("items")
+        store.read_model("items")
     outside = store.root.parent / "elsewhere.yml"
     outside.write_text("outside")
     (store.root / "subject/semantic_models/retail/link.yml").symlink_to(outside)
@@ -148,14 +174,14 @@ def test_decision_detail_resolves_expression_and_column_key_types(store):
         )
     )
     create(store)
-    catalog_free = store.detail("stock")
+    catalog_free = decision.detail(store, "stock")
     assert catalog_free["subjectKeyTypes"] == {"text_id": "string", "id": "unknown", "computed": "unknown"}
 
-    detail = store.detail("stock", resolve_catalog_types=True)
+    detail = decision.detail(store, "stock", resolve_catalog_types=True)
     assert detail["subjectKeys"] == ["text_id", "id", "computed"]
     assert detail["subjectKeyTypes"] == {"text_id": "string", "id": "integer", "computed": "unknown"}
     assert "_subjectKeyCatalog" not in detail
-    assert store.detail("stock")["subjectKeyTypes"]["id"] == "unknown"
+    assert decision.detail(store, "stock")["subjectKeyTypes"]["id"] == "unknown"
 
 
 def test_manual_labels_cannot_override_project_binding(store):
@@ -168,12 +194,12 @@ def test_manual_labels_cannot_override_project_binding(store):
     assert read["slug"] == "stock" and read["models"] == saved["models"]
     labels.write_text('{"defaultLocale":"en","labelsByLocale":{"en":{"OK":[]}}}')
     with pytest.raises(ValueError, match="labels"):
-        store.detail("stock")
+        decision.detail(store, "stock")
 
 
 def test_preview_binds_request_policy_to_the_decision_datasource(store, monkeypatch):
     create(store)
-    detail = store.detail("stock")
+    detail = decision.detail(store, "stock")
     context = {"row_filter": {"access_mode": "scoped"}}
     bound = object()
     calls = []
@@ -198,15 +224,15 @@ def test_preview_binds_request_policy_to_the_decision_datasource(store, monkeypa
         return SimpleNamespace(profile_name=profile.datasource, get=lambda: SimpleNamespace(decide=decide))
 
     monkeypatch.setattr(AgentConfig, "runtime_db_context", lambda self: {"datasource": "other", "catalog": "other"})
-    monkeypatch.setattr(files.PolicyRuntime, "protects_raw_reads", protects)
-    monkeypatch.setattr(files.SemanticTools, "_bind_dosi_read", bind)
-    monkeypatch.setattr(files, "EngineHandle", engine_handle)
+    monkeypatch.setattr(decision.PolicyRuntime, "protects_raw_reads", protects)
+    monkeypatch.setattr(decision.SemanticTools, "_bind_dosi_read", bind)
+    monkeypatch.setattr(decision, "EngineHandle", engine_handle)
     sample = Preview(digest=detail["previewDigest"], as_of="2026-12-01", keys={"id": [1, 2]})
-    assert store.preview("stock", sample, context)["subjects"][0]["key"] == {"id": 1}
+    assert decision.preview(store, "stock", sample, context)["subjects"][0]["key"] == {"id": 1}
 
-    monkeypatch.setattr(files.SemanticTools, "_bind_dosi_read", lambda self: None)
+    monkeypatch.setattr(decision.SemanticTools, "_bind_dosi_read", lambda self: None)
     with pytest.raises(ValueError, match="required read policy"):
-        store.preview("stock", sample, context)
+        decision.preview(store, "stock", sample, context)
     assert len(calls) == 1
 
 
@@ -217,13 +243,13 @@ def test_installed_engine_project_decision(store):
     code = "decision stock for items\n  param floor = 10\n  if quantity() < floor then LOW\n  else OK\n  expect LOW.share <= 0.5\n"
     saved = tools.save_decision("stock", code, relative, {}, draft["fileDigest"])
     assert saved.success == 1, saved.error
-    detail = store.detail("stock")
+    detail = decision.detail(store, "stock")
     sample = Preview(digest=detail["previewDigest"], as_of="2026-12-01", keys={"id": [1, 2]})
-    result = store.preview("stock", sample, {})
+    result = decision.preview(store, "stock", sample, {})
     assert {row["outcome"]: row["count"] for row in result["counts"]} == {"LOW": 1, "OK": 1}
     assert {r["key"]["id"]: r["outcome"] for r in result["subjects"]} == {1: "LOW", 2: "OK"}
     sample.params["floor"] = 25
-    changed = store.preview("stock", sample, {})
+    changed = decision.preview(store, "stock", sample, {})
     assert {r["outcome"]: (r["count"], r["share"]) for r in changed["counts"]} == {"LOW": (2, 1.0), "OK": (0, 0.0)}
     assert store.read_files("stock")["code"] == code
 
@@ -231,30 +257,30 @@ def test_installed_engine_project_decision(store):
 def test_preview_reuses_only_matching_plans(store, monkeypatch):
     create(store)
     calls = []
-    describe = files.DecisionFiles._describe
+    describe = decision.describe
 
     def track(self, code, model, as_of, *, source_name):
         calls.append(as_of)
         return describe(self, code, model, as_of, source_name=source_name)
 
-    monkeypatch.setattr(files.DecisionFiles, "_describe", track)
-    detail = store.detail("stock")
-    sample = Preview(digest=detail["previewDigest"], as_of=files.date.today(), keys={"id": [1]})
-    store.preview("stock", sample, {})
+    monkeypatch.setattr(decision, "describe", track)
+    detail = decision.detail(store, "stock")
+    sample = Preview(digest=detail["previewDigest"], as_of=date.today(), keys={"id": [1]})
+    decision.preview(store, "stock", sample, {})
     sample.keys = {"id": [2]}
-    assert files.DecisionFiles(store.config).preview("stock", sample, {})["subjects"][0]["key"] == {"id": 2}
+    assert decision.preview(files.DecisionFiles(store.config), "stock", sample, {})["subjects"][0]["key"] == {"id": 2}
     assert len(calls) == 1
     with monkeypatch.context() as denied:
-        denied.setattr(files.PolicyRuntime, "protects_raw_reads", lambda *args, **kwargs: True)
+        denied.setattr(decision.PolicyRuntime, "protects_raw_reads", lambda *args, **kwargs: True)
         with pytest.raises(ValueError, match="policy"):
-            store.preview("stock", sample, {})
-    sample.as_of = files.date(2001, 1, 1)
-    store.preview("stock", sample, {})
+            decision.preview(store, "stock", sample, {})
+    sample.as_of = date(2001, 1, 1)
+    decision.preview(store, "stock", sample, {})
     assert len(calls) == 2
     with (store.root / detail["models"][0]["path"]).open("a") as model:
         model.write("# changed\n")
     with pytest.raises(files.DecisionConflict):
-        store.preview("stock", sample, {})
+        decision.preview(store, "stock", sample, {})
     assert len(calls) == 3
 
 
@@ -262,9 +288,9 @@ def test_preview_preserves_wide_integer_key(store):
     create(store)
     with sqlite3.connect(store.root.parent / "stock.sqlite") as connection:
         connection.execute("INSERT INTO items VALUES (9007199254740993, 5)")
-    detail = store.detail("stock")
+    detail = decision.detail(store, "stock")
     sample = Preview(digest=detail["previewDigest"], as_of="2026-12-01", keys={"id": ["9007199254740993"]})
-    assert store.preview("stock", sample, {})["subjects"][0]["key"] == {"id": "9007199254740993"}
+    assert decision.preview(store, "stock", sample, {})["subjects"][0]["key"] == {"id": "9007199254740993"}
 
 
 def test_snapshot_recovers_interrupted_commit(store):
@@ -281,10 +307,10 @@ def test_snapshot_recovers_interrupted_commit(store):
 def test_evaluate_validates_sample_against_saved_definition(store):
     create(store)
     sample = Evaluation(as_of="2026-11-19", keys={"id": [1]})
-    assert store.evaluate("stock", sample, {})["subjects"][0]["outcome"] == "OK"
+    assert decision.evaluate(store, "stock", sample, {})["subjects"][0]["outcome"] == "OK"
     for params in ({"floor": False}, {"floor": 101}, {"unknown": 1}):
         with pytest.raises(ValueError, match="parameter|range"):
-            store.evaluate("stock", sample.model_copy(update={"params": params}), {})
+            decision.evaluate(store, "stock", sample.model_copy(update={"params": params}), {})
     for keys in ({"other": 1}, {"id": []}, {"id": list(range(101))}):
         with pytest.raises(ValueError, match="keys|key fields"):
-            store.evaluate("stock", sample.model_copy(update={"keys": keys}), {})
+            decision.evaluate(store, "stock", sample.model_copy(update={"keys": keys}), {})
