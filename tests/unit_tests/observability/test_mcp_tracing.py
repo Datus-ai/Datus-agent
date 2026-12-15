@@ -165,6 +165,8 @@ async def test_real_date_tool_uses_one_generation_per_provider_request(spans, mo
         )
     )
     monkeypatch.setattr(litellm, "completion", completion)
+    # Keep request capacity checks off OpenRouter and the local catalog cache.
+    monkeypatch.setattr("datus.models.openai_compatible._load_model_specs", lambda: {})
     model = OpenAIModel(ModelConfig(type="openai", model="gpt-4o", api_key="test"))
     tool = DateParsingTools(None, model)
     response = await wrapper(tool, "parse_temporal_expressions", False)(task_text="no dates", current_date="2026-12-12")
