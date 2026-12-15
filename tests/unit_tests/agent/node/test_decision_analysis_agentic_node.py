@@ -34,13 +34,21 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
         await node.aclose()
 
 
-def test_save_returns_host_conflict_as_tool_error():
+@pytest.mark.parametrize(
+    ("language", "locale", "label"),
+    [(None, "en", "Review"), ("en", "en", "Review"), ("zh", "zh-CN", "建议评估"), ("ja", "ja", "確認")],
+)
+def test_save_passes_request_locale_and_returns_host_conflict_as_tool_error(language, locale, label):
+    labels = {"review": label}
+
     def save(**inputs):
         assert inputs["base_digest"] == "older"
+        assert inputs["default_locale"] == locale
+        assert inputs["labels_by_locale"] == {locale: labels}
         raise ValueError("File changed")
 
-    tools = DecisionAuthoringTools(SimpleNamespace(save=save))
-    result = tools.save_decision("reorder", "code", "model", "en", {}, "older")
+    tools = DecisionAuthoringTools(SimpleNamespace(save=save), language)
+    result = tools.save_decision("reorder", "code", "model", labels, "older")
     assert result.success == 0
     assert result.error == "File changed"
 

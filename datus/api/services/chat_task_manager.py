@@ -746,6 +746,7 @@ class ChatTaskManager:
         agent_config._request_origin = getattr(request, "origin", None)
         # Per-request response language override. Empty / None keeps the
         # yaml-level ``agent.language`` default intact.
+        agent_config._request_language = request.language
         if request.language:
             agent_config.language = request.language
         if request.model:

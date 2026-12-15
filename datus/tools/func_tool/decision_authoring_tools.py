@@ -10,8 +10,10 @@ from datus.tools.registry.contracts import tool_contract
 class DecisionAuthoringTools:
     permission_category = "artifact_tools"
 
-    def __init__(self, host: Any):
+    def __init__(self, host: Any, language: str | None = None):
         self.host = host
+        locale = (language or "").strip().replace("_", "-").lower()
+        self.locale = "zh-CN" if locale in {"zh", "zh-cn"} else locale or "en"
 
     @staticmethod
     def _call(operation: Callable, **kwargs: Any) -> FuncToolResult:
@@ -37,22 +39,22 @@ class DecisionAuthoringTools:
         decision_slug: str,
         code: str,
         model_path: str,
-        locale: str,
         labels: dict[str, str],
         base_digest: str,
         name: str | None = None,
         description: str | None = None,
     ) -> FuncToolResult:
-        """Validate and save one static decision. Use the project's model path, stable outcome/parameter labels
-        and the fileDigest from start_new_decision or read_decision. Returns the saved definition and tree.
+        """Validate and save one static decision using the project's model path and current fileDigest.
+
+        Supply the full label map in the current request language, keyed by stable decision identifiers.
         """
         return self._call(
             self.host.save,
             slug=decision_slug,
             code=code,
             model_path=model_path,
-            locale=locale,
-            labels=labels,
+            default_locale=self.locale,
+            labels_by_locale={self.locale: labels},
             base_digest=base_digest,
             name=name,
             description=description,
