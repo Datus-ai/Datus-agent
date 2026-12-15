@@ -12,6 +12,10 @@ from agents.exceptions import AgentsException
 from agents.usage import Usage
 
 
+class EmptyToolFollowupError(Exception):
+    """A post-tool stream ended without any output for the SDK to consume."""
+
+
 class ModelOutputTruncatedError(AgentsException):
     """A model exhausted its output budget; partial text is not a completed answer."""
 
@@ -74,19 +78,34 @@ def _received_chat_stream_usage(stream: Any, fallback: Any) -> Any:
     return fallback
 
 
+def _empty_choice(choice: Any) -> bool:
+    # Keep explicit terminations (e.g. length, content_filter) and any provider
+    # payload, including tool calls, reasoning, refusals and future delta fields.
+    if _value(choice, "finish_reason") not in (None, "stop"):
+        return False
+    delta = _value(choice, "delta")
+    return not delta or not any(value for key, value in dict(delta).items() if key != "role")
+
+
 async def observed_chat_completion_stream(
     stream: Any,
     *,
     on_usage: Callable[[Usage | None], None] | None = None,
+    check_empty_followup: bool = False,
 ) -> AsyncIterator[Any]:
-    """Capture reported usage while leaving completion and errors to the SDK."""
+    """Capture usage and reject empty tool follow-ups before the SDK synthesizes success."""
+    empty = check_empty_followup
     usage = None
     try:
         async with aclosing(stream):
             async for chunk in stream:
                 if received_usage := _value(chunk, "usage"):
                     usage = received_usage
+                if empty:
+                    empty = all(_empty_choice(choice) for choice in _value(chunk, "choices", []) or [])
                 yield chunk
+        if empty:
+            raise EmptyToolFollowupError()
     finally:
         received_usage = _received_chat_stream_usage(stream, usage)
         if on_usage is not None:

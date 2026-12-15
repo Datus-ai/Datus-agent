@@ -1037,7 +1037,10 @@ class OpenAICompatibleModel(LLMBaseModel):
         litellm_model = self.litellm_adapter.get_agents_sdk_model()
         litellm_model._datus_capacity = self.request_capacity()
         litellm_model.request_ssl_verify = getattr(self, "_request_ssl_verify", None)
-        litellm_model.request_max_retries = 0 if getattr(self.model_config, "max_retry", 3) == 1 else None
+        max_retry = getattr(self.model_config, "max_retry", 3)
+        litellm_model.request_max_retries = 0 if max_retry == 1 else None
+        litellm_model.empty_stream_attempts = max_retry
+        litellm_model.empty_stream_retry_interval = getattr(self.model_config, "retry_interval", 2.0)
 
         # DeepSeek requires "json" keyword in prompt for JSON mode
         final_instruction = instruction
