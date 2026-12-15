@@ -35,8 +35,11 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
 
 
 @pytest.mark.asyncio
-async def test_system_prompt_separates_replies_from_saved_label_values(real_agent_config):
+@pytest.mark.parametrize(("request_language", "locale"), [(None, "zh-CN"), ("ja", "ja")])
+async def test_system_prompt_separates_replies_from_saved_label_values(real_agent_config, request_language, locale):
     real_agent_config.language = "zh-CN"
+    if request_language:
+        real_agent_config._request_language = request_language
     real_agent_config.decision_file_host = lambda scope: SimpleNamespace()
     node = create_interactive_node("decision_analysis", real_agent_config)
     try:
@@ -50,7 +53,7 @@ async def test_system_prompt_separates_replies_from_saved_label_values(real_agen
         )
         tools = node._tool_set.select(node.spec.tools)
         save_tool = next(tool for tool in tools if tool.name == "save_decision")
-        assert "locale 'en'" in save_tool.description
+        assert f"locale {locale!r}" in save_tool.description
     finally:
         await node.aclose()
 

@@ -425,7 +425,8 @@ class ServiceCommands:
         except Exception:
             return
         try:
-            fresh = load_agent_config(reload=True)
+            config_path = getattr(self.cli.args, "config", None) or ""
+            fresh = load_agent_config(config=config_path, reload=True)
         except Exception as exc:
             logger.warning("Failed to reload agent config after services edit: %s", exc)
             return

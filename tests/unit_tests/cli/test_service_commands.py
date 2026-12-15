@@ -1409,12 +1409,14 @@ class TestCountEnvelope:
 class TestReloadAgentConfig:
     def test_swaps_cli_agent_config_on_success(self):
         cmd, cli = _make_commands_with_bi_stub()
+        cli.args = SimpleNamespace(config=None)
         fresh = SimpleNamespace(name="fresh")
         with patch(
             "datus.configuration.agent_config_loader.load_agent_config",
             return_value=fresh,
-        ):
+        ) as load:
             cmd._reload_agent_config()
+        load.assert_called_once_with(config="", reload=True)
         assert cli.agent_config is fresh
         assert not hasattr(fresh, "decision_file_host")
         assert cmd._registry is None
@@ -1423,11 +1425,13 @@ class TestReloadAgentConfig:
         from datus.tools.decision_files import DecisionFiles
 
         cmd, cli = _make_commands_with_bi_stub()
+        cli.args = SimpleNamespace(config="/project/conf/agent.yml")
         cli.agent_config.decision_file_host = DecisionFiles.for_local
         for _ in range(2):
             fresh = SimpleNamespace()
-            with patch("datus.configuration.agent_config_loader.load_agent_config", return_value=fresh):
+            with patch("datus.configuration.agent_config_loader.load_agent_config", return_value=fresh) as load:
                 cmd._reload_agent_config()
+            load.assert_called_once_with(config=cli.args.config, reload=True)
             assert cli.agent_config is fresh
             assert fresh.decision_file_host == DecisionFiles.for_local
 
