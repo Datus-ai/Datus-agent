@@ -232,6 +232,10 @@ class DatusCLI:
         # Load agent config first so path-dependent helpers use the configured home.
         config_args = vars(self.args) | ({"reload": True} if reload_config else {})
         self.agent_config = load_agent_config(create_if_missing=True, **config_args)
+        # Only the local CLI opts into project writes. Other hosts supply their own authorization.
+        from datus.tools.decision_files import DecisionFiles
+
+        self.agent_config.decision_file_host = DecisionFiles.for_local
         # Stash the ``--report-dist`` CLI flag as a runtime override on
         # agent_config so ``gen_visual_report`` can pick it up at HTML compile
         # time without threading args through every layer (AgentConfig is a

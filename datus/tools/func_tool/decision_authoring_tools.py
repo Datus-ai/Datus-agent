@@ -1,4 +1,4 @@
-"""Project decision authoring tools backed by the Studio file host."""
+"""Project decision authoring tools for local and hosted projects."""
 
 from collections.abc import Callable
 from typing import Any

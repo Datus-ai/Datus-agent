@@ -2,9 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""On-disk manifest shared by the report and dashboard subagents.
+"""Common project artifact fields and the report/dashboard manifest.
 
-Written once at artifact creation time (``start_new_report`` /
+Visual manifests are written at artifact creation time (``start_new_report`` /
 ``start_new_dashboard``) to ``<root>/<id>/manifest.json``. Consumers:
 
 * Artifact browsers — use ``name`` and ``description`` to render
@@ -35,7 +35,7 @@ ARTIFACT_SLUG_PATTERN = r"^[a-z0-9_]{1,80}$"
 ARTIFACT_SLUG_RE = re.compile(ARTIFACT_SLUG_PATTERN)
 
 
-class ArtifactManifest(BaseModel):
+class ArtifactManifestBase(BaseModel):
     """Persisted at ``<root>/<slug>/manifest.json``.
 
     Field choices:
@@ -77,7 +77,6 @@ class ArtifactManifest(BaseModel):
         max_length=1000,
         description="One-paragraph description of what this artifact does.",
     )
-    kind: ArtifactKind = Field(..., description="report | dashboard")
     created_at: str = Field(..., description="ISO-8601 UTC timestamp at second precision.")
     updated_at: Optional[str] = Field(
         default=None,
@@ -88,6 +87,12 @@ class ArtifactManifest(BaseModel):
         ),
     )
     datasource_ids: List[str] = Field(default_factory=list)
+
+
+class ArtifactManifest(ArtifactManifestBase):
+    """Query metadata for a report or dashboard."""
+
+    kind: ArtifactKind = Field(..., description="report | dashboard")
 
     @model_serializer(mode="wrap")
     def serialize_sources(self, handler):
