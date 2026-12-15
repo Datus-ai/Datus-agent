@@ -11,12 +11,13 @@ import httpx
 import litellm
 import pytest
 import pytest_asyncio
-from agents import RunConfig, Runner, function_tool
+from agents import AgentHooks, RunConfig, Runner, function_tool
 from agents.models.interface import ModelTracing
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from openai import AsyncOpenAI
 
 from datus.configuration.agent_config import ModelConfig
+from datus.models.litellm_model import DatusLitellmModel
 from datus.models.observed_model import ObservedResponsesModel
 from datus.models.openai_model import OpenAIModel
 from datus.models.output_truncation import (
@@ -27,6 +28,7 @@ from datus.models.output_truncation import (
 from datus.models.responses_model import DatusResponsesModel
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
+from datus.utils.exceptions import DatusException, ErrorCode
 
 pytestmark = pytest.mark.component
 ENDPOINT = "https://models.example.test/v1"
@@ -47,7 +49,7 @@ async def service(monkeypatch):
             spec = spec(body)
         message = {"role": "assistant", **spec.get("message", {})}
         finish = spec.get("finish", "stop")
-        usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+        usage = spec.get("usage", {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120})
         base = {"id": f"response_{len(requests)}", "created": 1, "model": "glm-5.3-flashx"}
         if not body.get("stream"):
             return httpx.Response(
@@ -59,6 +61,9 @@ async def service(monkeypatch):
                     "usage": usage,
                 },
             )
+
+        if "raw_stream" in spec:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=spec["raw_stream"])
 
         chunks = []
         for key in ("reasoning_content", "content", "tool_calls"):
@@ -176,6 +181,182 @@ async def test_legacy_tool_loop_corrects_arguments_without_repeating_completed_c
     feedback = next(message for message in requests[2]["messages"] if message.get("tool_call_id") == "write_1")
     expected_feedback = "not executed" if incomplete else "written"
     assert expected_feedback in feedback["content"]
+
+
+@pytest.fixture
+def write_tool():
+    writes = []
+
+    @function_tool
+    def write_probe(value: str) -> str:
+        """Record a write so a replay of the tool loop is observable."""
+        writes.append(value)
+        return "written"
+
+    return write_probe, writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [{"raw_stream": ""}, {"raw_stream": "data: [DONE]\n\n"}, {"finish": "stop"}])
+async def test_empty_stream_after_write_retries_only_the_model_call(service, write_tool, empty):
+    model, requests, responses = service
+    tool, writes = write_tool
+    responses.extend(
+        [
+            {"message": {"content": "Working.", "tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            empty,
+            {"message": {"content": "Done."}},
+        ]
+    )
+
+    actions = [action async for action in model.generate_with_tools_stream("Build.", tools=[tool])]
+
+    assert any(action.output.get("raw_output") == "Done." for action in actions if action.output)
+    assert writes == ["once"]
+    assert len(requests) == 3
+    usage = next(action.output["usage"] for action in actions if action.output and "usage" in action.output)
+    assert usage["requests"] == 3
+    assert usage["total_tokens"] == (240 if "raw_stream" in empty else 360)
+    assert requests[1]["messages"][-1]["content"] == "written"
+    assert requests[2]["messages"] == requests[1]["messages"]
+
+
+@pytest.mark.asyncio
+async def test_empty_followup_usage_is_counted_per_attempt_without_inflating_context(service, write_tool):
+    model, requests, responses = service
+    tool, writes = write_tool
+    responses.extend(
+        [
+            {"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            {"usage": {"prompt_tokens": 200, "completion_tokens": 3, "total_tokens": 203}},
+            {"usage": {"prompt_tokens": 210, "completion_tokens": 4, "total_tokens": 214}, "usage_on_finish": True},
+            {"message": {"content": "Done."}},
+        ]
+    )
+
+    class CaptureUsage(AgentHooks):
+        async def on_llm_end(self, context, agent, response):
+            self.run_usage = context.usage
+            self.last_usage = response.usage
+
+    hooks = CaptureUsage()
+    actions = [action async for action in model.generate_with_tools_stream("Build.", tools=[tool], hooks=hooks)]
+
+    assert writes == ["once"]
+    assert hooks.run_usage.requests == len(requests) == 4
+    assert [item.total_tokens for item in hooks.run_usage.request_usage_entries] == [120, 203, 214, 120]
+    assert hooks.last_usage.total_tokens == 120
+    usage = next(action.output["usage"] for action in actions if action.output and "usage" in action.output)
+    assert usage["input_tokens"] == 610
+    assert usage["output_tokens"] == 47
+    assert usage["total_tokens"] == 657
+    assert usage["last_call_input_tokens"] == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts", [1, 3])
+async def test_persistent_empty_stream_after_write_fails_without_replay(service, write_tool, attempts):
+    model, requests, responses = service
+    model.model_config.max_retry = attempts
+    tool, writes = write_tool
+    responses.append({"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"})
+    responses.extend([{"finish": "stop"}] * attempts)
+
+    with pytest.raises(DatusException, match="empty response") as caught:
+        async for _ in model.generate_with_tools_stream("Build.", tools=[tool]):
+            pass
+
+    assert caught.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+    assert writes == ["once"]
+    assert len(requests) == 1 + attempts
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_empty_followup_retry_does_not_restart_runner(service, write_tool, monkeypatch):
+    model, requests, responses = service
+    tool, writes = write_tool
+    responses.extend(
+        [
+            {"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            {"finish": "stop"},
+        ]
+    )
+    fetch = DatusLitellmModel._fetch_response
+
+    async def disconnect_on_retry(self, *args, **kwargs):
+        if len(requests) == 2:
+            raise httpx.RemoteProtocolError("disconnected")
+        return await fetch(self, *args, **kwargs)
+
+    monkeypatch.setattr(DatusLitellmModel, "_fetch_response", disconnect_on_retry)
+    with pytest.raises(DatusException) as caught:
+        async for _ in model.generate_with_tools_stream("Build.", tools=[tool]):
+            pass
+    assert caught.value.code == ErrorCode.MODEL_REQUEST_FAILED
+    assert isinstance(caught.value.__cause__, httpx.RemoteProtocolError)
+    assert writes == ["once"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_empty_stream_backoff_stops_retry(service, write_tool):
+    model, requests, responses = service
+    tool, writes = write_tool
+    model.model_config.retry_interval = 60
+    responses.extend(
+        [
+            {"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            {"finish": "stop"},
+        ]
+    )
+    waiting = asyncio.Event()
+
+    async def backoff(delay):
+        assert delay == 60
+        waiting.set()
+        await asyncio.Event().wait()
+
+    agent = model._build_agent("Build.", str, False, {}, [tool])
+    with patch("datus.models.litellm_model.asyncio") as clock:
+        clock.sleep = backoff
+        result = Runner.run_streamed(agent, "Build.", run_config=RunConfig(tracing_disabled=True))
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        result.cancel()
+        async for _ in result.stream_events():
+            pass
+    assert writes == ["once"]
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+async def test_explicit_finish_after_tool_is_not_retried(service, write_tool, finish):
+    model, requests, responses = service
+    tool, writes = write_tool
+    responses.extend(
+        [
+            {"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            {"finish": finish},
+        ]
+    )
+    agent = model._build_agent("Build.", str, False, {}, [tool])
+    result = Runner.run_streamed(agent, "Build.", run_config=RunConfig(tracing_disabled=True))
+    async for _ in result.stream_events():
+        pass
+    assert result.final_output == ""
+    assert writes == ["once"]
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_first_stream_keeps_sdk_behavior(service):
+    model, requests, responses = service
+    responses.append({"finish": "stop"})
+    agent = model._build_agent("Review.", str, False, {}, [])
+    result = Runner.run_streamed(agent, "Review.", run_config=RunConfig(tracing_disabled=True))
+    async for _ in result.stream_events():
+        pass
+    assert result.final_output == ""
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio
