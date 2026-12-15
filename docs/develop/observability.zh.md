@@ -148,7 +148,8 @@ Datus 会根据 `LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY` 在内部生成 
 - 根节点是 `chain`；`datus.mcp.queue_wait_ms` 是首次派发到工作线程开始的毫秒数，`tool` 子节点是工具实际执行。失败返回（`success=0`）和异常都会标为错误。取消等待不会假定数据库已停止。
 - 对 `execute_reference_template`，按顺序看 `template.lookup`、`template.render`、`db.resolve_connector`、`sql.validate`、`sql.policy`、`db.query`、`sql.result_policy`、`result.compress`。只有实际执行的步骤才出现；`db.query` 包含驱动和取数时间，不是数据库内部的纯执行时间。
 - 工具调用模型时复用实际的 `generation`；只执行 SQL 不会生成模型或 Agent 节点。新加的 MCP 节点不记录原始 SQL、参数、结果行或异常正文。
-- 如果只看耗时，请设置 `capture_content: false`，并删除 `capture` 配置块或将其中的字段全部设为 `false`。例如，若保留上例中的 `capture.prompts: true`，模型 span 仍会记录脱敏后的提示词。
+- 如果只看耗时，请设置 `capture_content: false`，并删除 `capture` 配置块或将其中的字段全部设为 `false`。若保留上例中的 `capture.prompts: true`，模型 span 仍会记录提示词。
+- 默认脱敏只按字段名遮盖对应的值，不会自动识别提示词正文中的密码等敏感信息。建议设置 `capture.prompts: false` 关闭提示词采集。如需采集，请保持 `redact.enabled: true`，并针对可能出现的敏感内容配置和测试 `redact.patterns`。只有匹配规则的文本才会被遮盖。
 
 ## LangSmith
 

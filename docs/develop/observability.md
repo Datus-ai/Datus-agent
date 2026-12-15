@@ -148,7 +148,8 @@ Enable Langfuse tracing in the **datus-mcp process** to see a `mcp.tools/call <t
 - The root `chain` records `datus.mcp.queue_wait_ms` (first dispatch to worker start); the `tool` child measures execution. Both returned failures (`success=0`) and exceptions are errors. Cancelling the waiter does not imply the DB driver stopped.
 - For `execute_reference_template`, inspect `template.lookup`, `template.render`, connector resolution, SQL validation/policy, `db.query`, result policy and `result.compress`. Stages appear only if executed; DB time includes driver/fetch time, not just engine execution.
 - Actual model calls reuse their generation spans; a plain SQL tool does not fabricate a generation or agent. The new MCP spans do not record raw SQL, arguments, rows or exception messages.
-- For latency-only monitoring, set `capture_content: false` and remove the `capture` block or set all its fields to `false`. For example, leaving `capture.prompts: true` in the configuration above still records redacted prompts in model spans.
+- For latency-only monitoring, set `capture_content: false` and remove the `capture` block or set all its fields to `false`. Leaving `capture.prompts: true` in the example above still records prompts in model spans.
+- Default redaction masks values by field name, not secrets in free-form prompt text. Set `capture.prompts: false` to omit prompts. If you need to capture them, keep `redact.enabled: true` and configure and test `redact.patterns` for the sensitive text you expect. Only matching text is masked.
 
 ## LangSmith
 
