@@ -15,6 +15,10 @@ from agents.usage import Usage
 class EmptyToolFollowupError(Exception):
     """A post-tool stream ended without any output for the SDK to consume."""
 
+    def __init__(self, usage: Usage | None):
+        super().__init__("Empty model response after tool execution")
+        self.usage = usage or Usage(requests=1)
+
 
 class ModelOutputTruncatedError(AgentsException):
     """A model exhausted its output budget; partial text is not a completed answer."""
@@ -104,12 +108,13 @@ async def observed_chat_completion_stream(
                 if empty:
                     empty = all(_empty_choice(choice) for choice in _value(chunk, "choices", []) or [])
                 yield chunk
-        if empty:
-            raise EmptyToolFollowupError()
     finally:
         received_usage = _received_chat_stream_usage(stream, usage)
+        reported = chat_completion_usage(received_usage) if received_usage is not None else None
         if on_usage is not None:
-            on_usage(chat_completion_usage(received_usage) if received_usage is not None else None)
+            on_usage(reported)
+    if empty:
+        raise EmptyToolFollowupError(reported)
 
 
 async def checked_chat_completion_stream(

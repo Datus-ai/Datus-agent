@@ -37,6 +37,7 @@ from datus.models.litellm_adapter import (
     is_official_anthropic_endpoint,
     is_official_openai_endpoint,
 )
+from datus.models.litellm_model import DatusLitellmModel
 from datus.models.mcp_result_extractors import extract_sql_contexts
 from datus.models.mcp_utils import multiple_mcp_servers
 from datus.models.output_truncation import ModelOutputTruncatedError
@@ -1355,6 +1356,10 @@ class OpenAICompatibleModel(LLMBaseModel):
                     raise DatusException(
                         ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}
                     ) from e
+
+                # _build_agent creates a fresh transport for each streaming run.
+                if isinstance(getattr(agent, "model", None), DatusLitellmModel):
+                    agent.model.run_usage = result.context_wrapper.usage
 
                 await tool_streams.enter_async_context(
                     self._preserve_truncated_run_result(result, session, action_history_manager)

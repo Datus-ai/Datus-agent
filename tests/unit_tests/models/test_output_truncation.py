@@ -11,7 +11,7 @@ import httpx
 import litellm
 import pytest
 import pytest_asyncio
-from agents import RunConfig, Runner, function_tool
+from agents import AgentHooks, RunConfig, Runner, function_tool
 from agents.models.interface import ModelTracing
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from openai import AsyncOpenAI
@@ -49,7 +49,7 @@ async def service(monkeypatch):
             spec = spec(body)
         message = {"role": "assistant", **spec.get("message", {})}
         finish = spec.get("finish", "stop")
-        usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+        usage = spec.get("usage", {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120})
         base = {"id": f"response_{len(requests)}", "created": 1, "model": "glm-5.3-flashx"}
         if not body.get("stream"):
             return httpx.Response(
@@ -214,8 +214,43 @@ async def test_empty_stream_after_write_retries_only_the_model_call(service, wri
     assert any(action.output.get("raw_output") == "Done." for action in actions if action.output)
     assert writes == ["once"]
     assert len(requests) == 3
+    usage = next(action.output["usage"] for action in actions if action.output and "usage" in action.output)
+    assert usage["requests"] == 3
+    assert usage["total_tokens"] == (240 if "raw_stream" in empty else 360)
     assert requests[1]["messages"][-1]["content"] == "written"
     assert requests[2]["messages"] == requests[1]["messages"]
+
+
+@pytest.mark.asyncio
+async def test_empty_followup_usage_is_counted_per_attempt_without_inflating_context(service, write_tool):
+    model, requests, responses = service
+    tool, writes = write_tool
+    responses.extend(
+        [
+            {"message": {"tool_calls": [tool_call('{"value":"once"}')]}, "finish": "tool_calls"},
+            {"usage": {"prompt_tokens": 200, "completion_tokens": 3, "total_tokens": 203}},
+            {"usage": {"prompt_tokens": 210, "completion_tokens": 4, "total_tokens": 214}, "usage_on_finish": True},
+            {"message": {"content": "Done."}},
+        ]
+    )
+
+    class CaptureUsage(AgentHooks):
+        async def on_llm_end(self, context, agent, response):
+            self.run_usage = context.usage
+            self.last_usage = response.usage
+
+    hooks = CaptureUsage()
+    actions = [action async for action in model.generate_with_tools_stream("Build.", tools=[tool], hooks=hooks)]
+
+    assert writes == ["once"]
+    assert hooks.run_usage.requests == len(requests) == 4
+    assert [item.total_tokens for item in hooks.run_usage.request_usage_entries] == [120, 203, 214, 120]
+    assert hooks.last_usage.total_tokens == 120
+    usage = next(action.output["usage"] for action in actions if action.output and "usage" in action.output)
+    assert usage["input_tokens"] == 610
+    assert usage["output_tokens"] == 47
+    assert usage["total_tokens"] == 657
+    assert usage["last_call_input_tokens"] == 100
 
 
 @pytest.mark.asyncio

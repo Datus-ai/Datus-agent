@@ -15,6 +15,7 @@ import httpx
 import litellm
 from agents.exceptions import ModelBehaviorError
 from agents.models.chatcmpl_converter import Converter
+from agents.usage import Usage
 from agents.util._json import _to_dump_compatible
 from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -163,6 +164,7 @@ class DatusLitellmModel(ObservedLitellmModel):
 
     request_ssl_verify: Any = None
     request_max_retries: int | None = None
+    run_usage: Usage | None = None
     empty_stream_attempts: int = 1
     empty_stream_retry_interval: float = 0
     _request_handler: Any = None
@@ -199,6 +201,10 @@ class DatusLitellmModel(ObservedLitellmModel):
                         yield event
                 return
             except EmptyToolFollowupError as exc:
+                # The SDK adds only the completed response. Record each discarded request
+                # separately so the last request still measures the actual context window.
+                if self.run_usage is not None:
+                    self.run_usage.add(exc.usage)
                 if attempt == attempts:
                     raise DatusException(
                         ErrorCode.MODEL_INVALID_RESPONSE,
