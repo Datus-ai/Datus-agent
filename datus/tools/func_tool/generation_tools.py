@@ -47,6 +47,10 @@ if TYPE_CHECKING:
     from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 
 
+class _IncompleteRollbackError(RuntimeError):
+    """A partial restore makes replay unsafe even if the original write failed transiently."""
+
+
 def _rows_to_dicts(rows: Any) -> List[Dict[str, Any]]:
     """Normalize storage row containers to a list of dictionaries."""
 
@@ -1280,7 +1284,7 @@ class GenerationTools:
             except Exception as sync_exc:
                 restore_failures = restore_artifact_replacements(snapshots)
                 if restore_failures:
-                    raise RuntimeError(
+                    raise _IncompleteRollbackError(
                         "OSI semantic replacement failed and rollback was incomplete for: "
                         f"{', '.join(restore_failures)}"
                     ) from sync_exc
@@ -1294,6 +1298,8 @@ class GenerationTools:
             logger.error(f"Error syncing OSI semantic objects to DB: {e}", exc_info=True)
             from datus.storage.semantic_model.reconcile import is_transient_storage_error
 
+            if isinstance(e, _IncompleteRollbackError):
+                return {"success": False, "error": str(e), "synced": 0, "retryable": False}
             if is_transient_storage_error(e):
                 return {"success": False, "error": str(e), "synced": 0, "retryable": True}
             return {"success": False, "error": str(e)}
@@ -1743,7 +1749,7 @@ class GenerationTools:
             except Exception as sync_exc:
                 restore_failures = restore_artifact_replacements(snapshots)
                 if restore_failures:
-                    raise RuntimeError(
+                    raise _IncompleteRollbackError(
                         "OSI document replacement failed and rollback was incomplete for: "
                         f"{', '.join(restore_failures)}"
                     ) from sync_exc
@@ -1776,6 +1782,8 @@ class GenerationTools:
             logger.error(f"Error syncing OSI document to DB: {e}", exc_info=True)
             from datus.storage.semantic_model.reconcile import is_transient_storage_error
 
+            if isinstance(e, _IncompleteRollbackError):
+                return {"success": False, "error": str(e), "synced": 0, "retryable": False}
             if is_transient_storage_error(e):
                 return {"success": False, "error": str(e), "synced": 0, "retryable": True}
             return {"success": False, "error": str(e), "synced": 0}

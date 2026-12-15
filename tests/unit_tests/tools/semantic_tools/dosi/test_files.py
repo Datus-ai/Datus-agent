@@ -14,6 +14,7 @@ from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelF
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.files import _file_config, file_engine
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_author import MetricAuthor, MetricAuthoringError
 from datus.tools.semantic_tools.osi_document import load_osi_document
 
@@ -131,6 +132,37 @@ def test_engine_reuse_and_external_historical_replacement(project):
     assert second is not first
     assert [metric["name"] for metric in second.metrics()] == ["gross_revenue"]
     assert yaml.safe_load(path.read_text())["metrics"][0]["name"] == "gross_revenue"
+
+
+@pytest.mark.parametrize("failure", ["read", "io", "internal", "invalid_model"])
+def test_file_engine_retries_only_transient_failures(tmp_path, fake_binding, monkeypatch, failure):
+    path = tmp_path / "shop.yml"
+    path.write_text("version: 0.3.0.dev0\nname: shop\ndatasets: []\n")
+    attempts = []
+    engine = object()
+
+    def build(**kwargs):
+        attempts.append(kwargs["model_path"])
+        if len(attempts) == 1 and failure != "read":
+            raise fake_binding.ModelError("load failed", code=failure)
+        return engine
+
+    def read_model(_path):
+        if len(attempts) == 1 and failure == "read":
+            raise OSError("temporary read failure")
+        return {}
+
+    monkeypatch.setattr(fake_binding, "Engine", build)
+    monkeypatch.setattr("datus.tools.semantic_tools.dosi.engine.load_document", read_model)
+    with pytest.raises(SemanticCoreException, match="failed|temporary read failure"):
+        file_engine(path)
+    if failure == "invalid_model":
+        with pytest.raises(SemanticCoreException, match="load failed"):
+            file_engine(path)
+        assert len(attempts) == 1
+    else:
+        assert file_engine(path) is engine
+        assert len(attempts) == 2
 
 
 def test_broken_file_does_not_hide_healthy_catalog_and_remains_repairable(project):
