@@ -1407,43 +1407,18 @@ class TestCountEnvelope:
 
 
 class TestReloadAgentConfig:
-    def test_swaps_cli_agent_config_on_success(self):
+    def test_success_invalidates_service_registry(self):
         cmd, cli = _make_commands_with_bi_stub()
-        cli.args = SimpleNamespace(config=None)
-        fresh = SimpleNamespace(name="fresh")
-        with patch(
-            "datus.configuration.agent_config_loader.load_agent_config",
-            return_value=fresh,
-        ) as load:
-            cmd._reload_agent_config()
-        load.assert_called_once_with(config="", reload=True)
-        assert cli.agent_config is fresh
-        assert not hasattr(fresh, "decision_file_host")
+        cmd._reload_agent_config()
+        cli.reload_agent_config.assert_called_once_with()
         assert cmd._registry is None
 
-    def test_local_decision_host_survives_successive_reloads(self):
-        from datus.tools.decision_files import DecisionFiles
-
+    def test_failure_keeps_service_registry(self):
         cmd, cli = _make_commands_with_bi_stub()
-        cli.args = SimpleNamespace(config="/project/conf/agent.yml")
-        cli.agent_config.decision_file_host = DecisionFiles.for_local
-        for _ in range(2):
-            fresh = SimpleNamespace()
-            with patch("datus.configuration.agent_config_loader.load_agent_config", return_value=fresh) as load:
-                cmd._reload_agent_config()
-            load.assert_called_once_with(config=cli.args.config, reload=True)
-            assert cli.agent_config is fresh
-            assert fresh.decision_file_host == DecisionFiles.for_local
-
-    def test_load_failure_keeps_existing_agent_config(self):
-        cmd, cli = _make_commands_with_bi_stub()
-        original = cli.agent_config
-        with patch(
-            "datus.configuration.agent_config_loader.load_agent_config",
-            side_effect=RuntimeError("boom"),
-        ):
-            cmd._reload_agent_config()
-        assert cli.agent_config is original
+        original = cmd.registry
+        cli.reload_agent_config.side_effect = RuntimeError("boom")
+        cmd._reload_agent_config()
+        assert cmd.registry is original
 
 
 class TestAsyncExecution:

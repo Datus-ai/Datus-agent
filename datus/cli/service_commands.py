@@ -421,26 +421,10 @@ class ServiceCommands:
     def _reload_agent_config(self) -> None:
         """Reload ``agent.yml`` so in-memory ``services.*`` matches disk."""
         try:
-            from datus.configuration.agent_config_loader import load_agent_config
-        except Exception:
-            return
-        try:
-            config_path = getattr(self.cli.args, "config", None) or ""
-            fresh = load_agent_config(config=config_path, reload=True)
+            self.cli.reload_agent_config()
         except Exception as exc:
             logger.warning("Failed to reload agent config after services edit: %s", exc)
             return
-        from datus.tools.decision_files import DecisionFiles
-
-        # Only the local REPL opts into this runtime-only file host.
-        if getattr(self.cli.agent_config, "decision_file_host", None) == DecisionFiles.for_local:
-            fresh.decision_file_host = DecisionFiles.for_local
-
-        # Carry forward project-level service overrides on the new
-        # config — they're loaded by ``_apply_project_override`` so a
-        # plain reload picks them up automatically. We just swap the
-        # CLI's reference so subsequent calls see the new state.
-        self.cli.agent_config = fresh
         self._registry = None
 
     def dispatch(self, cmd: str, args: str) -> bool:

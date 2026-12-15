@@ -122,6 +122,34 @@ def cli(real_agent_config):
     return _make_cli(real_agent_config)
 
 
+@pytest.mark.parametrize("config_path", [None, "/project/conf/agent.yml"])
+def test_reload_keeps_cli_settings_and_refreshes_manager(cli, config_path):
+    from datus.tools.decision_files import DecisionFiles
+
+    cli.args = SimpleNamespace(config=config_path, report_dist="reports", no_open_report=True)
+    for _ in range(2):
+        fresh = SimpleNamespace()
+        with (
+            patch("datus.cli.repl.load_agent_config", return_value=fresh) as load,
+            patch("datus.cli.repl.configuration_manager") as manager,
+        ):
+            cli.reload_agent_config()
+        load.assert_called_once_with(config=config_path or "", reload=True)
+        assert cli.agent_config is fresh
+        assert cli.configuration_manager is manager.return_value
+        assert fresh.decision_file_host == DecisionFiles.for_local
+        assert fresh.report_dist_cli_override == "reports"
+        assert fresh.report_auto_open is False
+
+
+def test_failed_reload_keeps_cli_config(cli):
+    original = cli.agent_config
+    cli.args = SimpleNamespace(config=None)
+    with patch("datus.cli.repl.load_agent_config", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
+        cli.reload_agent_config()
+    assert cli.agent_config is original
+
+
 class TestTuiReflow:
     def test_dumb_console_height_is_preserved_before_width_update(self, cli):
         console = SimpleNamespace(
