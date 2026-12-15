@@ -231,19 +231,7 @@ class DatusCLI:
 
         # Load agent config first so path-dependent helpers use the configured home.
         config_args = vars(self.args) | ({"reload": True} if reload_config else {})
-        self.agent_config = load_agent_config(create_if_missing=True, **config_args)
-        # Stash the ``--report-dist`` CLI flag as a runtime override on
-        # agent_config so ``gen_visual_report`` can pick it up at HTML compile
-        # time without threading args through every layer (AgentConfig is a
-        # plain class, dynamic attributes are fine — see datus/cli/main.py).
-        report_dist_flag = getattr(self.args, "report_dist", None)
-        if report_dist_flag:
-            self.agent_config.report_dist_cli_override = report_dist_flag
-        # REPL is interactive — auto-open the report HTML in a browser unless
-        # the user opted out via ``--no-open-report``. Stash on agent_config
-        # so the deeply-nested node reads it without arg threading.
-        self.agent_config.report_auto_open = not bool(getattr(self.args, "no_open_report", False))
-        self.configuration_manager = configuration_manager()
+        self._load_agent_config(create_if_missing=True, **config_args)
 
         # Active permission profile name. Initialized from agent_config;
         # mutated by /permission. StatusBarProvider reads this for display.
@@ -378,6 +366,24 @@ class DatusCLI:
         # Start agent initialization in background
         self._async_init_agent()
         self._init_connection()
+
+    def _load_agent_config(self, **kwargs: Any) -> None:
+        """Apply REPL-only settings to every newly loaded configuration."""
+        from datus.tools.decision_files import DecisionFiles
+
+        config = load_agent_config(**kwargs)
+        config.decision_file_host = DecisionFiles.for_local
+        report_dist = getattr(self.args, "report_dist", None)
+        if report_dist:
+            config.report_dist_cli_override = report_dist
+        config.report_auto_open = not bool(getattr(self.args, "no_open_report", False))
+
+        self.configuration_manager = configuration_manager()
+        self.agent_config = config
+
+    def reload_agent_config(self) -> None:
+        """Reload the startup configuration after an on-disk edit."""
+        self._load_agent_config(config=getattr(self.args, "config", None) or "", reload=True)
 
     def _build_slash_handler_map(self) -> Dict[str, Any]:
         """Return the canonical-name -> handler map consumed by the commands dict.

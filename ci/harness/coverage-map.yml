@@ -1406,6 +1406,9 @@ execution:
         - datus/agent/__init__.py
         - datus/utils/resource_utils.py
         - datus/agent/node/__init__.py
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/tools/func_tool/sub_agent_task_tool.py
         - datus/agent/node/decision_analysis_agentic_node.py
@@ -2859,6 +2862,9 @@ execution:
       paths:
         - datus/resources/skills/dosi-decision/
         - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:

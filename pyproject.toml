@@ -68,6 +68,7 @@ dependencies = [
     "pygments>=2.18.0",
     "textual[syntax]==5.1.1",
     "anthropic==0.51.0",
+    "filelock>=3.18.0",
     "duckdb-engine>=0.17.0",
     "duckdb==1.5.2",
     # MCP (Model Context Protocol) support

@@ -2,12 +2,14 @@
 
 import copy
 import json
-from types import SimpleNamespace
+import sqlite3
 
 import dosi_engine
 import pytest
 
 from datus.agent.node.node_factory import create_interactive_node
+from datus.configuration.agent_config import AgentConfig
+from datus.tools.decision_files import DecisionFiles
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 
 
@@ -17,35 +19,26 @@ from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 async def test_chat_tools_round_trip_project_decision(agent_config, delegated, tmp_path):
     config = copy.deepcopy(agent_config)
     config._request_language = "ja"
-    stored = {}
-
-    def create(*, slug, name, description):
-        stored.update(slug=slug, name=name, description=description, fileDigest="draft")
-        return stored.copy()
-
-    def save(*, slug, code, model_path, default_locale, labels_by_locale, base_digest, **_):
-        assert slug == stored["slug"] and base_digest == stored["fileDigest"]
-        stored.update(
-            code=code,
-            modelPath=model_path,
-            defaultLocale=default_locale,
-            labelsByLocale=labels_by_locale,
-            fileDigest="saved",
-        )
-        return stored.copy()
-
-    def read_files(*, slug):
-        assert slug == stored["slug"]
-        return stored.copy()
-
-    def preview_saved(*, slug, file_digest, as_of, keys, params):
-        assert slug == stored["slug"] and file_digest == stored["fileDigest"]
-        assert as_of == "2026-07-16" and params == {}
-        return {"subjects": [{"key": keys, "outcome": "OK"}]}
-
-    config.decision_file_host = lambda scope: SimpleNamespace(
-        create=create, read_files=read_files, save=save, preview_saved=preview_saved
-    )
+    config._project_root = tmp_path
+    db = tmp_path / "stock.db"
+    with sqlite3.connect(db) as connection:
+        connection.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);")
+    config.services = AgentConfig(
+        nodes={}, services={"datasources": {"stock": {"type": "sqlite", "uri": str(db), "default": True}}}
+    ).services
+    config.current_datasource = "stock"
+    config.decision_file_host = DecisionFiles.for_local
+    model = tmp_path / "subject/semantic_models/stock/items.yml"
+    model.parent.mkdir(parents=True)
+    model.write_text("""version: "0.3.0.dev0"
+name: stock
+datasets:
+  - name: items
+    source: items
+    primary_key: [id]
+    fields:
+      - {name: id, expression: {sql: id}}
+""")
     node = (
         SubAgentTaskTool(config)._create_node("decision_analysis")
         if delegated
@@ -71,7 +64,14 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
         )
         assert saved["defaultLocale"] == "ja"
         assert saved["labelsByLocale"] == {"ja": {"OK": "在庫あり"}}
-        assert await invoke("read_decision", decision_slug="stock") == saved
+        read = await invoke("read_decision", decision_slug="stock")
+        assert read["fileDigest"] == saved["fileDigest"]
+        assert read["code"] == saved["code"]
+        folder = tmp_path / "decisions/stock"
+        manifest = json.loads((folder / "manifest.json").read_text())
+        assert manifest["datasource_ids"] == ["stock"]
+        assert manifest["models"] == [{"datasource_id": "stock", "path": "subject/semantic_models/stock/items.yml"}]
+        assert json.loads((folder / "labels.json").read_text(encoding="utf-8"))["defaultLocale"] == "ja"
 
         trial = await invoke(
             "preview_decision",
@@ -80,22 +80,11 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
             as_of="2026-07-16",
             keys={"id": 1},
         )
-        assert trial["subjects"] == [{"key": {"id": 1}, "outcome": "OK"}]
-
-        # Parse the exact definition sent through the SDK, including its unconditional outcome.
-        definition = tmp_path / "definition.decision"
-        definition.write_text(saved["code"], encoding="utf-8")
-        engine = dosi_engine.Engine(
-            model_text="""version: "0.3.0.dev0"
-name: stock
-datasets:
-  - name: items
-    source: items
-    primary_key: [id]
-    fields:
-      - {name: id, expression: {sql: id}}
-"""
-        )
+        assert trial["subjects"][0]["key"] == {"id": 1}
+        assert trial["subjects"][0]["outcome"] == "OK"
+        definition = folder / "definition.decision"
+        assert definition.read_text() == saved["code"]
+        engine = dosi_engine.Engine(model_path=str(model))
         view = engine.describe_decision(str(definition), saved["slug"])
         assert view["subject"] == "items"
         assert view["tree"]["outcome"]["name"] == "OK"
