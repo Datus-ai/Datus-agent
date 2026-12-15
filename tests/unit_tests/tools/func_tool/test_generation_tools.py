@@ -1849,6 +1849,33 @@ datasets:
             str(osi_file), [{"id": "metric:old", "name": "old"}]
         )
 
+    @pytest.mark.parametrize("document", [False, True])
+    @pytest.mark.parametrize(
+        ("restore_error", "retryable", "message"),
+        [(None, True, "write failed"), (RuntimeError("restore failed"), False, "rollback was incomplete")],
+    )
+    def test_replacement_retries_wrapped_connection_error_only_after_restore(
+        self, generation_tools, tmp_path, document, restore_error, retryable, message
+    ):
+        model = tmp_path / "orders.yml"
+        model.write_text("version: 0.3.0.dev0\nname: shop\ndatasets: [{name: orders, source: orders}]\n")
+        store = generation_tools.semantic_dataset_rag
+        store.list_artifact_rows.return_value = []
+        failure = RuntimeError("write failed")
+        failure.__cause__ = ConnectionError("connection lost")
+        store.upsert_batch.side_effect = failure
+        store.restore_artifact_rows.side_effect = restore_error
+
+        if document:
+            result = generation_tools.sync_osi_to_db(str(model), include_metrics=False)
+        else:
+            result = generation_tools._sync_osi_semantic_objects_to_db(str(model))
+
+        store.restore_artifact_rows.assert_called_once()
+        assert result["success"] is False
+        assert result["retryable"] is retryable
+        assert message in result["error"]
+
     def test_sync_osi_to_db_returns_error_dict_on_unexpected_failure(self, generation_tools, tmp_path):
         # Consistent with the delegated syncs: an unexpected raise degrades to an
         # error dict rather than propagating out of the public entry.
