@@ -2145,8 +2145,9 @@ class SemanticTools:
         part of a ``dataset.field`` reference. Do not infer a dataset name from
         list_tables alone: physical table names often differ from semantic
         dataset names. If a dataset name is not yet known, wait for get_metric
-        first. Then issue the calls in parallel for the datasets the query needs,
-        reading each once before the first query_metrics. The dataset's
+        (when available) or search_semantic_objects to return it first. Then
+        issue the calls in parallel for the datasets the query needs, reading
+        each once before the first query_metrics. The dataset's
         description and its fields' descriptions hold conventions every query
         on it must follow (a snapshot's version day, what a code value means),
         and nothing else states them.

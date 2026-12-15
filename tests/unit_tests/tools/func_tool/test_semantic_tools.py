@@ -1332,8 +1332,8 @@ class TestAvailableTools:
 
         assert "verified for the selected datasource" in description
         assert (
-            "If a dataset name is not yet known, wait for get_metric first. Then issue the calls in parallel"
-            in description
+            "If a dataset name is not yet known, wait for get_metric (when available) or search_semantic_objects "
+            "to return it first. Then issue the calls in parallel" in description
         )
 
     def test_list_metrics_points_to_the_datasets_read_by_a_metric(self, semantic_tools):
