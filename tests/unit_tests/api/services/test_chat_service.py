@@ -999,8 +999,7 @@ class TestChatServiceCompactSession:
         assert result.data.session_id == "nonexistent"
 
     async def test_compact_persists_summary_into_session(self, real_agent_config, mock_llm_create):
-        """End-to-end: compact must keep the .db alive and write a
-        user-marker + assistant-summary pair back into the same session.
+        """Compaction must keep the database, recent user text and assistant recap.
 
         This is the regression coverage for the original bug where compact
         deleted the .db and stored the summary only in the discarded node's
@@ -1063,15 +1062,9 @@ class TestChatServiceCompactSession:
         verify_session = verify_sm.get_session(session_id)
         items = await verify_session.get_items()
 
-        # After the compact refactor, the session contains a single assistant
-        # message carrying the summary + a JSONL recovery pointer appended by
-        # the host. Storing as ``assistant`` (not ``user``) makes the next
-        # turn see the summary as a prior assistant utterance — the natural
-        # shape for "I summarized previously, now answer the next question",
-        # and avoids /chat/history rendering a phantom user message.
-        assert len(items) == 1
-        assert items[0]["role"] == "assistant"
-        content_blocks = items[0]["content"]
+        assert [item["role"] for item in items] == ["user", "user", "assistant"]
+        assert [item["content"][0]["text"] for item in items[:-1]] == ["What tables are there?", "Describe schools."]
+        content_blocks = items[-1]["content"]
         assert isinstance(content_blocks, list) and len(content_blocks) == 1
         assert content_blocks[0]["type"] == "output_text"
         body = content_blocks[0]["text"]
