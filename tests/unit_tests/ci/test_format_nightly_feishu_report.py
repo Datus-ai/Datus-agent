@@ -240,7 +240,7 @@ console.log(message);
     message = result.stdout
 
     assert (
-        "**Trace Diagnostics:** 3 expected/traced cases, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100"
+        "**Trace Diagnostics:** 3 trace records, 2 trace refs (fetched: 2, missing_trace_reference: 1), avg trace duration: 12.5s, total tokens: 100"
         + (" (partial)" if partial else "")
         + ", failed spans: 1."
         in message
@@ -270,6 +270,51 @@ def _render_case_report(workspace, **overrides):
     result = subprocess.run([_find_node_executable(), "-e", script], check=True, capture_output=True, text=True)
     report = json.loads(result.stdout)
     return report["payload"]["card"], report["githubSummary"], (workspace / "nightly-case-report.md").read_text()
+
+
+def test_tracing_counts_expected_cases_and_observed_ids_independently(tmp_path):
+    suites = [{"name": name, "status": "passed"} for name in ("Agent", "Other", "Optional")]
+    (tmp_path / "nightly-manifest.json").write_text(json.dumps({"suites": suites}))
+    case = {"suite": "Agent", "nodeid": "one", "trace_expected": True}
+    rows = [
+        {**case, "attempt": 1},
+        {**case, "attempt": 2, "trace_id": "a", "trace_observed": True},
+        # The token-bearing row must not erase a successful observation on a previous attempt.
+        {**case, "attempt": 3, "trace_id": "a", "trace_observed": False, "recorded_tokens": 12},
+        {**case, "trace_id": "b", "trace_fetch_status": "fetched", "observation_count": 0},
+        {**case, "nodeid": "two", "trace_id": "c", "trace_fetch_status": "fetched", "observation_count": 2},
+        {**case, "suite": "Other"},
+        {**case, "suite": "Other", "attempt": 2},
+        {**case, "suite": "Optional", "trace_expected": False, "trace_id": "a", "trace_observed": True},
+        {**case, "suite": "Optional", "trace_expected": False, "trace_id": "d", "trace_observed": True},
+    ]
+    (tmp_path / "nightly-trace-summary.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    card, summary, full = _render_case_report(tmp_path)
+    body = card["elements"][0]["text"]["content"]
+    for text in (body, summary, full):
+        assert "Trace coverage:** 66.7% (2/3 cases)" in text
+        assert "Missing cases:** 1" in text
+        assert "Langfuse success:** 75% (3/4 traces)" in text
+    assert body.index("Trace coverage") < body.index("**Agent**")
+    for text in (summary, full):
+        assert "| Agent | 2 | 2 | 0 | 100% | 66.7% (2/3) |" in text
+        assert "| Other | 1 | 0 | 1 | 0% | N/A |" in text
+        assert "| Optional | 0 | 0 | 0 | N/A | 100% (2/2) |" in text
+
+
+def test_tracing_distinguishes_missing_files_from_missing_references(tmp_path):
+    card, summary, _ = _render_case_report(tmp_path)
+    assert "Tracing:** Unavailable" in card["elements"][0]["text"]["content"]
+    assert "Tracing:** Unavailable" in summary
+    row = {"suite": "Agent", "nodeid": "one", "trace_expected": True}
+    (tmp_path / "nightly-trace-summary.jsonl").write_text(json.dumps(row) + '\n{"broken":')
+    card, summary, _ = _render_case_report(tmp_path)
+    for text in (card["elements"][0]["text"]["content"], summary):
+        assert "Trace coverage:** 0% (0/1 cases)" in text and "partial" in text
+        assert "Langfuse success:** N/A" in text
+    weekly, summary, _ = _render_case_report(tmp_path, warehouseOnly=True, warehouseSelected=True)
+    assert "Trace coverage" not in weekly["elements"][0]["text"]["content"]
+    assert "Trace coverage" not in summary
 
 
 def test_case_report_joins_trace_usage_and_prioritizes_failures(tmp_path):

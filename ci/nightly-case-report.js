@@ -17,20 +17,81 @@ function readJson(file) {
   }
 }
 
+function traceCounts() {
+  return { expected: new Set(), captured: new Set(), ids: new Set(), observed: new Set() };
+}
+
+function countTrace(counts, row) {
+  const id = typeof row.trace_id === 'string' ? row.trace_id.trim() : '';
+  if (row.trace_expected === true) {
+    const key = JSON.stringify([row.suite, row.nodeid]);
+    counts.expected.add(key);
+    if (id) counts.captured.add(key);
+  }
+  if (!id) return;
+  counts.ids.add(id);
+  // Older summaries predate trace_observed. A successful fetch alone can be empty.
+  const observed = row.trace_observed ?? (row.trace_fetch_status === 'fetched' && row.observation_count > 0);
+  if (observed === true) counts.observed.add(id);
+}
+
+function percentage(n, total) {
+  return total ? `${Number(((100 * n) / total).toFixed(1))}%` : 'N/A';
+}
+
+function ratio(n, total, unit = '') {
+  return total ? `${percentage(n, total)} (${n}/${total}${unit})` : 'N/A';
+}
+
+function tracingReport(total, suites, partial) {
+  if (!suites.size) return { headline: '**Tracing:** Unavailable', lines: [] };
+  const headline = [
+    `**Trace coverage:** ${ratio(total.captured.size, total.expected.size, ' cases')}`,
+    `**Missing cases:** ${total.expected.size - total.captured.size}`,
+    `**Langfuse success:** ${ratio(total.observed.size, total.ids.size, ' traces')}`,
+  ].join(' · ') + (partial ? ' (partial)' : '');
+  const lines = [
+    '',
+    'Coverage counts expected cases with a trace ID across all attempts. Langfuse success counts distinct trace IDs with observations, including optional traces. Only groups with trace records are listed.',
+    '',
+    '| Group | Expected cases | Captured cases | Missing cases | Coverage | Langfuse success |',
+    '| --- | ---: | ---: | ---: | ---: | ---: |',
+  ];
+  for (const [name, counts] of suites) {
+    const expected = counts.expected.size;
+    const captured = counts.captured.size;
+    const coverage = percentage(captured, expected);
+    const langfuse = ratio(counts.observed.size, counts.ids.size);
+    lines.push(`| ${tableCell(name)} | ${expected} | ${captured} | ${expected - captured} | ${coverage} | ${langfuse} |`);
+  }
+  return { headline, lines };
+}
+
 function caseTraces(workspace) {
   const traces = new Map();
+  const total = traceCounts();
+  const suites = new Map();
+  let partial = false;
   const file = path.join(workspace, 'nightly-trace-summary.jsonl');
-  if (!fs.existsSync(file)) return traces;
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+  const contents = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  for (const line of contents.split('\n')) {
     if (!line.trim()) continue;
     let row;
     try {
       row = JSON.parse(line);
     } catch {
       console.warn('Skipping incomplete nightly trace record');
+      partial = true;
       continue;
     }
-    if (!row?.nodeid || !row.suite) continue;
+    if (!row?.nodeid || !row.suite) {
+      partial = true;
+      continue;
+    }
+    // Count attempts before choosing the best token measurement for each ID.
+    if (!suites.has(row.suite)) suites.set(row.suite, traceCounts());
+    countTrace(total, row);
+    countTrace(suites.get(row.suite), row);
     if (!traces.has(row.suite)) traces.set(row.suite, new Map());
     const suite = traces.get(row.suite);
     if (!suite.has(row.nodeid)) suite.set(row.nodeid, new Map());
@@ -40,7 +101,7 @@ function caseTraces(workspace) {
     if (previous && Number.isFinite(recordedTokens(previous)) && !Number.isFinite(recordedTokens(row))) continue;
     byTrace.set(key, row);
   }
-  return traces;
+  return { traces, tracing: tracingReport(total, suites, partial) };
 }
 
 function recordedTokens(row) {
@@ -132,7 +193,7 @@ function suiteReport(suite, traces = new Map()) {
 
 function prepareReport({ workspace = '.', warehouseOnly, warehouseSelected, warehouseResult, nightlyOutcome }) {
   let suites = warehouseOnly ? [] : readNightlyManifest(workspace)?.suites || [];
-  const traces = warehouseOnly ? new Map() : caseTraces(workspace);
+  const { traces, tracing } = warehouseOnly ? { traces: new Map() } : caseTraces(workspace);
   if (!warehouseOnly && !suites.length) suites = [{ name: 'Nightly tests', status: nightlyOutcome }];
   // On interruption a checkpoint can exist before the runner attaches it to the manifest.
   const dirs = [path.join(workspace, 'nightly-manifest.json.execution')];
@@ -164,6 +225,7 @@ function prepareReport({ workspace = '.', warehouseOnly, warehouseSelected, ware
   const cadence = warehouseOnly ? 'Weekly' : 'Nightly';
   const heading = `Datus-agent ${cadence}`;
   const lines = [
+    ...(tracing ? ['## Tracing', '', tracing.headline, ...tracing.lines, ''] : []),
     '## Groups',
     '',
     '| Group | Status | Duration | Recorded tokens | Cases |',
@@ -212,6 +274,7 @@ function prepareReport({ workspace = '.', warehouseOnly, warehouseSelected, ware
     path.join(workspace, PREVIEW_FILE),
     JSON.stringify({
       markdown: preview.join(''),
+      traceHeadline: tracing?.headline,
       groups: groups.map(({ name, status, duration, tokens, count }) => ({ name, status, duration, tokens, count })),
     }),
   );
@@ -224,7 +287,8 @@ function publishReport({ workspace = '.', status, warehouseOnly, runUrl, artifac
   const groups = preview?.groups || [];
   // Leave space inside the webhook payload limit for the header, status and link.
   const lines = [];
-  let remaining = 12_000;
+  const traceHeadline = warehouseOnly ? null : preview?.traceHeadline;
+  let remaining = 12_000 - Buffer.byteLength(JSON.stringify(traceHeadline || ''));
   const ordered = [...groups].sort((a, b) => Number(b.status === 'FAILED') - Number(a.status === 'FAILED'));
   for (const g of ordered) {
     const line = `**${g.name}** · ${g.status} · Cases: ${g.count} · Duration: ${g.duration} · Tokens: ${g.tokens}`;
@@ -234,6 +298,7 @@ function publishReport({ workspace = '.', status, warehouseOnly, runUrl, artifac
   }
   if (lines.length < groups.length) lines.push(`See details for ${groups.length - lines.length} additional groups.`);
   if (!lines.length) lines.push('Group results unavailable.');
+  if (traceHeadline) lines.unshift(traceHeadline);
   const workflowSteps = `SQL policy release: ${displayStatus(policyResult)} · Cleanup: ${displayStatus(cleanupOutcome)}`;
   const githubSummary = [
     `# ${title}`,

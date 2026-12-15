@@ -178,7 +178,14 @@ For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map
 - `trace_reference_captured`: a valid trace ID was recorded.
 - `trace_observed`: Langfuse returned observations for that trace.
 
-Rows from pytest-rerunfailures retries are kept per `attempt`, so `case_count` counts attempt rows and `unique_case_count` counts distinct cases. Token totals still count each trace ID once.
+Rows from pytest-rerunfailures retries are kept per `attempt`, so `case_count` counts trace records and `unique_case_count` counts distinct cases. Token totals still count each trace ID once.
+
+The Feishu headline, GitHub summary and `nightly-case-report.md` use two different denominators from `nightly-trace-summary.jsonl`:
+
+- **Trace coverage** counts distinct `(suite, nodeid)` cases with a captured ID on at least one expected attempt, divided by all cases with an expected attempt. **Missing cases** is the difference. Retries and multiple IDs do not inflate case counts.
+- **Langfuse success** counts distinct IDs with at least one backend observation, divided by all captured IDs, including optional traces. An empty fetch is not a success. This does not measure test outcomes or token availability.
+
+The Markdown reports break these metrics down by group. A zero denominator shows `N/A`, absent trace data shows `Unavailable`, and skipped malformed records mark the headline `partial`. These metrics are diagnostic only.
 
 Process evaluation runs only in Nightly or when explicitly enabled. It never fails a run and makes no extra model calls: every capture error is reported once as a warning and skipped, and an unsafe `NIGHTLY_PROCESS_EVIDENCE_DIR` disables process evidence instead of stopping the run. Cases matching `DATUS_NIGHTLY_PROCESS_SCOPE` are evaluated. The default scope covers every case in `tests/integration/agent/test_core_live.py` and the Superset dashboard node suite (`tests/integration/agent/test_gen_dashboard_agentic.py`), matched by nodeid prefix. For each attempt, the plugin atomically replaces one JSON file in `nightly-process-evidence/`. The file key combines the run, suite, nodeid, worker and attempt. A limited number of checkpoints keep partial evidence when a thread timeout stops the run. `ci/collect_nightly_process_evaluation.py` runs before temporary directories are removed. It writes:
 
