@@ -3259,6 +3259,7 @@ class TestCompactConfigMidTurnKeys:
 
         cfg = CompactConfig.from_dict(None)
         assert cfg.major.mid_turn_enabled is True
+        assert cfg.major.user_message_max_chars == 10_000
         assert cfg.minor.mid_turn_enabled is True
         assert cfg.minor.mid_turn_token_threshold == 0.75
         assert cfg.minor.keep_recent_tool_results == 5
@@ -3268,15 +3269,23 @@ class TestCompactConfigMidTurnKeys:
 
         cfg = CompactConfig.from_dict(
             {
-                "major": {"mid_turn_enabled": "false", "token_threshold": "0.8"},
+                "major": {"mid_turn_enabled": "false", "token_threshold": "0.8", "user_message_max_chars": "2048"},
                 "minor": {"mid_turn_enabled": "no", "mid_turn_token_threshold": "0.6", "keep_recent_tool_results": "3"},
             }
         )
         assert cfg.major.mid_turn_enabled is False
         assert cfg.major.token_threshold == 0.8
+        assert cfg.major.user_message_max_chars == 2048
         assert cfg.minor.mid_turn_enabled is False
         assert cfg.minor.mid_turn_token_threshold == 0.6
         assert cfg.minor.keep_recent_tool_results == 3
+
+    @pytest.mark.parametrize("invalid", [-1, "many", 2.5, True, None])
+    def test_invalid_history_budget_uses_default(self, invalid):
+        from datus.configuration.agent_config import CompactConfig
+
+        cfg = CompactConfig.from_dict({"major": {"user_message_max_chars": invalid}})
+        assert cfg.major.user_message_max_chars == 10_000
 
     def test_unknown_keys_are_ignored_and_existing_keys_unchanged(self):
         from datus.configuration.agent_config import CompactConfig

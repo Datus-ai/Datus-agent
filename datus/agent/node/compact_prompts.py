@@ -85,19 +85,29 @@ def build_continuation_message(
     summary, and (b) the path round-trip stays deterministic. The output is
     a plain markdown string suitable for an ``output_text`` assistant block.
     """
-    body = summary.strip()
-    if result_references:
-        from datus.utils.tool_result_store import RESULT_REFERENCES_CLOSE, RESULT_REFERENCES_OPEN, json_text
+    if not history_jsonl_path and not result_references:
+        return summary.strip()
 
+    from datus.utils.tool_result_store import RESULT_REFERENCES_CLOSE, RESULT_REFERENCES_OPEN, json_text
+
+    body = (
+        summary.strip() + "\n\n---\nContinue the current request directly from the summary and retained user messages. "
+        "Follow the latest user corrections and avoid repeating completed work."
+    )
+    if result_references:
         body += (
-            "\n\nExact recent result references retained by the runtime. Copy native tool names and continuation arguments; "
-            "continue with the recorded tool, or use read_file for archived content and older history.\n"
+            "\nIf you need more pages, use the recorded tool and its exact continuation arguments.\n"
             + RESULT_REFERENCES_OPEN
             + "\n"
             + json_text(result_references)
             + "\n"
             + RESULT_REFERENCES_CLOSE
         )
+    body += (
+        "\nOnly if a specific missing detail blocks the next step, search the relevant archive for it. "
+        "Retrieve only the necessary excerpts and stop when you find the detail. "
+        "Do not load the entire archive, even in chunks."
+    )
     if history_jsonl_path:
-        return f"{body}\n\n---\nFull session history (every item, JSONL): `read_file({history_jsonl_path!r})`"
+        body += f"\nFull session history (JSONL): {json_text(history_jsonl_path)}"
     return body

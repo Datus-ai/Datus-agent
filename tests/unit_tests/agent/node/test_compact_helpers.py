@@ -695,7 +695,9 @@ class TestCompactMidTurn:
         assert view[0] is request
         assert view[1]["role"] == "assistant" and "## Summary" in view[1]["content"][0]["text"]
         # The JSONL recovery pointer is appended host-side to the summary.
-        assert view[1]["content"][0]["text"].endswith(f"`read_file({result['history_jsonl']!r})`")
+        continuation = view[1]["content"][0]["text"]
+        assert result["history_jsonl"] in continuation
+        assert "read_file(" not in continuation
         assert view[2]["role"] == "user" and view[2]["content"][0]["text"].startswith("[DATUS_COMPACT_RESUME]")
         assert len(view) == 3
         node._session.replace_items.assert_awaited_once_with(view)
@@ -1137,6 +1139,7 @@ async def test_cancelled_rewrite_finishes_bookkeeping_before_esc_rollback(tmp_pa
 @pytest.mark.parametrize("item_format", ["responses", "anthropic"])
 @pytest.mark.parametrize("mid_turn", [False, True])
 async def test_compaction_retains_native_snapshot_arguments_and_persists_them(tmp_path, item_format, mid_turn):
+    from datus.agent.node.compact_prompts import build_mid_turn_resume_message
     from datus.agent.node.context_rewriter import build_user_item
     from datus.utils.result_pagination import SnapshotStore, list_page
     from datus.utils.tool_result_store import ACTIVE_RESULT_STORE, json_text
@@ -1198,8 +1201,61 @@ async def test_compaction_retains_native_snapshot_arguments_and_persists_them(tm
             assert result["success"] and result["mode"] == "major"
             items = await node._session.get_items()
             assert store.recovery_references(items) == [ref]
+            assert items[0] == request
+            assert items[1]["role"] == "assistant"
+            continuation = items[1]["content"][0]["text"]
+            assert json_text(result["history_jsonl"]) in continuation
+            assert "read_file(" not in continuation
+            assert "recorded tool" in continuation
+            resume = [build_user_item(build_mid_turn_resume_message(), item_format)] if mid_turn else []
+            assert items[2:] == resume
         resumed = SnapshotStore().read(rid, "list_tables", {}, {})
         assert list_page(resumed, rid, 100, ref["offset"])["items"] == rows[200:300]
     finally:
         ACTIVE_RESULT_STORE.reset(token)
+        node._session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_format", ["responses", "anthropic"])
+@pytest.mark.parametrize("mid_turn", [False, True])
+@pytest.mark.parametrize("budget,kept", [(0, []), (4, ["é!"]), (5, ["€10", "é!"])])
+async def test_major_preserves_recent_user_text_across_rewrites(tmp_path, item_format, mid_turn, budget, kept):
+    from datus.agent.node.compact_prompts import build_mid_turn_resume_message
+    from datus.agent.node.context_rewriter import build_user_item
+    from datus.utils.message_utils import build_structured_content
+
+    node = TestMeasuredContextContracts._node(tmp_path)
+    node._compact_cfg.major.user_message_max_chars = budget
+    node._pinned_model.summarize_items.return_value = {"content": "Recap"}
+    request = build_user_item("Continue the current analysis", item_format)
+    update = build_user_item("Only use settled transactions", item_format)
+    # The five characters occupy more than five bytes.
+    items = [
+        {"role": "user", "content": "outside the budget"},
+        {"role": "user", "content": "€10"},
+        build_user_item(build_structured_content("previous database context", "é!"), item_format),
+        build_user_item(build_mid_turn_resume_message(), item_format),
+    ]
+    expected = [build_user_item(text, item_format) for text in kept]
+    resume = []
+    if mid_turn:
+        items.extend([request, update])
+        expected.extend([request, update])
+        resume = [build_user_item(build_mid_turn_resume_message(), item_format)]
+    try:
+        await node._session.add_items(items)
+        for _ in range(2):
+            if mid_turn:
+                result = await node.compact_mid_turn(
+                    items, item_format=item_format, base_tokens=200000, tail_start=len(items), turn_request=request
+                )
+            else:
+                result = await node.compact(mode="major")
+            assert result["success"] and result["mode"] == "major"
+            items = await node._session.get_items()
+            assert items[: len(expected)] == expected
+            assert items[len(expected)]["role"] == "assistant"
+            assert items[len(expected) + 1 :] == resume
+    finally:
         node._session.close()

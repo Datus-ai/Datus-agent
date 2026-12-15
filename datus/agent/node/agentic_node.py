@@ -54,6 +54,7 @@ from datus.agent.node.context_rewriter import (
     build_mid_turn_view,
     detect_item_format,
     estimate_items_tokens,
+    recent_user_history,
 )
 from datus.agent.node.node import Node
 from datus.cli.execution_state import ExecutionInterrupted, InteractionBroker, InterruptController, PendingInputQueue
@@ -2368,9 +2369,8 @@ class AgenticNode(Node):
         the summary stays recoverable, (2) render the structured prompt with
         the j2 template, (3) run a single-turn generation with the node's
         own system instruction so the summary stays grounded in this node's
-        identity, (4) clear the session and persist the summary as a single
-        assistant ``output_text`` message with the JSONL recovery pointer
-        appended by host code (the LLM never authors the pointer line).
+        identity, (4) replace the session with recent user text followed
+        by the assistant summary and the host-provided recovery references.
         """
         self._ensure_compact_state()
         try:
@@ -2414,8 +2414,10 @@ class AgenticNode(Node):
             str(history_jsonl_path) if history_jsonl_path else "",
             self._tool_result_references(items),
         )
+        view = recent_user_history(items, item_format, self._compact_cfg.major.user_message_max_chars)
+        view.append(build_assistant_item(continuation, item_format))
         try:
-            await self._replace_session_items([build_assistant_item(continuation, item_format)], mode="major")
+            await self._replace_session_items(view, mode="major")
         except Exception as persist_err:
             logger.error("Failed to persist major-compact continuation: %s", persist_err)
             return {
@@ -2426,12 +2428,7 @@ class AgenticNode(Node):
                 "summary_token": summary_token,
             }
 
-        # Reset the high-water mark — the prior history is now collapsed into
-        # a single assistant continuation message, so the next minor pass
-        # starts scanning from the top of the rewritten session.
-        self._compacted_until = 0
-
-        compact_metrics(items_before=len(items), items_after=1, summary_chars=len(summary))
+        compact_metrics(items_before=len(items), items_after=len(view), summary_chars=len(summary))
         return {
             "mode": "major",
             "reason": reason,
@@ -2698,7 +2695,7 @@ class AgenticNode(Node):
            ``keep_recent_tool_results`` (lossless, no LLM call); re-estimate.
         2. **major** — if still at or above ``major.token_threshold``, summarize
            the (archived) view and rebuild it as
-           ``[this turn's user request(s)] + [assistant summary] + [user resume]``.
+           ``[recent user text] + [this turn's request(s)] + [assistant summary] + [user resume]``.
 
         Whatever survives is persisted with an atomic history replacement so
         SQLite mirrors the new view; a persistence failure leaves the original
@@ -2795,6 +2792,7 @@ class AgenticNode(Node):
                             continuation,
                             item_format=item_format,
                             turn_request=turn_request,
+                            history_max_chars=cfg.major.user_message_max_chars,
                         )
                         result.update(
                             mode="major",

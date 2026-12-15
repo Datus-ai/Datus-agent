@@ -194,6 +194,34 @@ class TestFindTurnRequest:
 
 
 class TestBuildMidTurnView:
+    def test_identical_follow_up_does_not_move_the_current_turn_boundary(self):
+        request = _plain_user("Continue")
+        updates = [_plain_user("Use paid orders"), _plain_user("Continue")]
+        view = build_mid_turn_view(
+            [_plain_user("old"), request, *updates], "Recap", item_format="responses", turn_request=request
+        )
+        assert view[:-2] == [request, *updates]
+
+    def test_history_retains_only_user_text_from_mixed_blocks(self):
+        mixed = _anth_tool_result("tool-1", "large result")
+        mixed["content"].extend(
+            [
+                {"type": "text", "text": "Use UTC"},
+                {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                {"type": "text", "text": "Exclude refunds"},
+            ]
+        )
+        request = _anth_user("Check totals")
+        expected = "Use UTC\nExclude refunds"
+        view = build_mid_turn_view(
+            [_anth_user("older"), mixed, _anth_tool_result("tool-2"), request],
+            "Recap",
+            item_format="anthropic",
+            turn_request=request,
+            history_max_chars=len(expected),
+        )
+        assert view[:-2] == [_anth_user(expected), request]
+
     def test_responses_shape(self):
         request = _plain_user("analyse refunds")
         items = [
