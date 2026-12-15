@@ -34,13 +34,42 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
         await node.aclose()
 
 
-def test_save_returns_host_conflict_as_tool_error():
+@pytest.mark.asyncio
+async def test_system_prompt_separates_replies_from_saved_label_values(real_agent_config):
+    real_agent_config.language = "zh-CN"
+    real_agent_config.decision_file_host = lambda scope: SimpleNamespace()
+    node = create_interactive_node("decision_analysis", real_agent_config)
+    try:
+        instructions, response_language = node._get_system_prompt().split("# Response Language")
+        assert "directive for replies, explanatory prose" in instructions
+        assert "saved label values in the locale specified by save_decision" in instructions
+        assert "Chinese (zh-CN)" in response_language
+        assert (
+            "For `save_decision` only, write saved label values in the locale specified by the tool"
+            in response_language
+        )
+        tools = node._tool_set.select(node.spec.tools)
+        save_tool = next(tool for tool in tools if tool.name == "save_decision")
+        assert "locale 'en'" in save_tool.description
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.parametrize(
+    ("language", "locale", "label"),
+    [(None, "en", "Review"), ("en", "en", "Review"), ("zh", "zh-CN", "建议评估"), ("ja", "ja", "確認")],
+)
+def test_save_passes_request_locale_and_returns_host_conflict_as_tool_error(language, locale, label):
+    labels = {"review": label}
+
     def save(**inputs):
         assert inputs["base_digest"] == "older"
+        assert inputs["default_locale"] == locale
+        assert inputs["labels_by_locale"] == {locale: labels}
         raise ValueError("File changed")
 
-    tools = DecisionAuthoringTools(SimpleNamespace(save=save))
-    result = tools.save_decision("reorder", "code", "model", "en", {}, "older")
+    tools = DecisionAuthoringTools(SimpleNamespace(save=save), language)
+    result = tools.save_decision("reorder", "code", "model", labels, "older")
     assert result.success == 0
     assert result.error == "File changed"
 

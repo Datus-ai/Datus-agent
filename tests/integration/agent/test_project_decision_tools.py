@@ -16,15 +16,22 @@ from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 @pytest.mark.parametrize("delegated", [False, True], ids=["selected", "delegated"])
 async def test_chat_tools_round_trip_project_decision(agent_config, delegated, tmp_path):
     config = copy.deepcopy(agent_config)
+    config._request_language = "ja"
     stored = {}
 
     def create(*, slug, name, description):
         stored.update(slug=slug, name=name, description=description, fileDigest="draft")
         return stored.copy()
 
-    def save(*, slug, code, model_path, locale, labels, base_digest, **_):
+    def save(*, slug, code, model_path, default_locale, labels_by_locale, base_digest, **_):
         assert slug == stored["slug"] and base_digest == stored["fileDigest"]
-        stored.update(code=code, modelPath=model_path, locale=locale, labels=labels, fileDigest="saved")
+        stored.update(
+            code=code,
+            modelPath=model_path,
+            defaultLocale=default_locale,
+            labelsByLocale=labels_by_locale,
+            fileDigest="saved",
+        )
         return stored.copy()
 
     def read_files(*, slug):
@@ -46,6 +53,7 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
     )
     try:
         exposed = {tool.name: tool for tool in node._tool_set.select(node.spec.tools)}
+        assert "locale 'ja'" in exposed["save_decision"].description
 
         async def invoke(tool_name, **args):
             response = await exposed[tool_name].on_invoke_tool(None, json.dumps(args))
@@ -58,11 +66,11 @@ async def test_chat_tools_round_trip_project_decision(agent_config, delegated, t
             decision_slug=draft["slug"],
             code="decision stock for items\n  OK",
             model_path="subject/semantic_models/stock/items.yml",
-            locale="en",
-            labels={"OK": "Available"},
+            labels={"OK": "在庫あり"},
             base_digest=draft["fileDigest"],
         )
-        assert saved["labels"] == {"OK": "Available"}
+        assert saved["defaultLocale"] == "ja"
+        assert saved["labelsByLocale"] == {"ja": {"OK": "在庫あり"}}
         assert await invoke("read_decision", decision_slug="stock") == saved
 
         trial = await invoke(
