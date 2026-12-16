@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/integration/validation/">
       
       
         <link rel="prev" href="../mcp/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/integration/validation/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/integration/validation/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/integration/validation/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/integration/validation/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4291,10 +4285,6 @@
       
         
       
-        
-      
-        
-      
     
     
     
@@ -4353,62 +4343,6 @@
     
   
     Database Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/bi_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    BI Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/scheduler_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Scheduler Adapters
   
 
     
@@ -5209,18 +5143,6 @@ hook runs after mutating tools report what they delivered.</p>
 <td>Table exists, transfer row-count parity</td>
 <td><code>table-validation</code>, <code>transfer-reconciliation</code></td>
 </tr>
-<tr>
-<td><code>gen_dashboard</code></td>
-<td>Dashboards, charts, and datasets from BI tools</td>
-<td>BI resource exists</td>
-<td><code>bi-validation</code></td>
-</tr>
-<tr>
-<td><code>scheduler</code></td>
-<td>Scheduler jobs from submit/update tools</td>
-<td>Job exists and status is not failed, plus deterministic runtime trigger/poll when runtime tools are available</td>
-<td><code>scheduler-validation</code></td>
-</tr>
 </tbody>
 </table>
 <p>Semantic model and metric generation use their own publish gate:
@@ -5236,9 +5158,6 @@ Those flows do not use <code>ValidationHook</code> targets.</p>
    in a <code>SessionTarget</code>.</li>
 <li>Layer A runs deterministic code checks. These are always enforced, even if
    LLM validator skills are disabled.</li>
-<li>Scheduler jobs get an extra deterministic runtime check when the scheduler
-   tool exposes trigger and run-history APIs: the hook triggers the delivered
-   job once, polls the matching run, and attaches logs for failures.</li>
 <li>Layer B runs matching validator skills when
    <code>agent.validation.skill_validators_enabled</code> is true.</li>
 <li>If any blocking check fails, the owning subagent retries with a compact
@@ -5254,8 +5173,6 @@ for every run:</p>
 <li>table targets can be described</li>
 <li>transfer target tables exist</li>
 <li>source and transferred row counts match when the transfer tool reported both</li>
-<li>BI dashboards, charts, and datasets are reachable</li>
-<li>scheduler jobs exist and are not already failed</li>
 </ul>
 <p>Layer B is the user-extensible rule layer. It is implemented with skills whose
 frontmatter has <code>kind: validator</code>. Validator skills are not loaded with
@@ -5264,14 +5181,8 @@ only by <code>ValidationHook</code> at the end of a matching subagent run.</p>
 <p>Validator subagents receive only a read-only tool surface:</p>
 <ul>
 <li>database read tools such as <code>describe_table</code> and <code>read_query</code></li>
-<li>BI read tools such as <code>get_dashboard</code>, <code>get_chart</code>, <code>get_chart_data</code>, and
-  <code>get_dataset</code></li>
-<li>scheduler read tools such as <code>get_scheduler_job</code>, <code>list_job_runs</code>, and
-  <code>get_run_log</code></li>
 </ul>
-<p>Write tools and recursive subagent tools are intentionally excluded. Scheduler
-validators must not call <code>trigger_scheduler_job</code>; deterministic trigger/poll is
-owned by the hook.</p>
+<p>Write tools and recursive subagent tools are intentionally excluded.</p>
 <h2 id="configure-validation">Configure validation<a class="headerlink" href="#configure-validation" title="Permanent link">&para;</a></h2>
 <p>In <code>agent.yml</code>:</p>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">agent</span><span class="p">:</span>
@@ -5353,10 +5264,6 @@ the session. Otherwise, any matching filter activates the validator.</p>
 <ul>
 <li><code>table</code></li>
 <li><code>transfer</code></li>
-<li><code>dashboard</code></li>
-<li><code>chart</code></li>
-<li><code>dataset</code></li>
-<li><code>scheduler_job</code></li>
 </ul>
 <p>Table-like targets also support:</p>
 <ul>
@@ -5377,20 +5284,14 @@ the session. Otherwise, any matching filter activates the validator.</p>
 </span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">table</span>
 </span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">    </span><span class="nt">schema</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">marts</span>
 </span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="w">    </span><span class="nt">table_pattern</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rev_*</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="c1"># Any dashboard/chart/dataset delivered by gen_dashboard.</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="nt">allowed_agents</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">gen_dashboard</span><span class="p p-Indicator">]</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="nt">targets</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[]</span>
 </span></code></pre></div>
 <p><code>allowed_agents</code> can name either a concrete configured subagent alias or the
-canonical node class such as <code>gen_job</code>, <code>gen_dashboard</code>, or <code>scheduler</code>.</p>
+canonical node class such as <code>gen_job</code> or <code>gen_table</code>.</p>
 <h2 id="modify-built-in-validation-rules">Modify built-in validation rules<a class="headerlink" href="#modify-built-in-validation-rules" title="Permanent link">&para;</a></h2>
 <p>To change a built-in validator for one project, copy the bundled skill into the
 project-local skill directory with the same <code>name</code> and edit it there:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>./.datus/skills/table-validation/SKILL.md
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>./.datus/skills/bi-validation/SKILL.md
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>./.datus/skills/scheduler-validation/SKILL.md
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>./.datus/skills/transfer-reconciliation/SKILL.md
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>./.datus/skills/transfer-reconciliation/SKILL.md
 </span></code></pre></div>
 <p>Keep <code>kind: validator</code>, the intended <code>allowed_agents</code>, and a correct
 <code>targets</code> filter. Restart Datus or reopen the subagent so the skill registry

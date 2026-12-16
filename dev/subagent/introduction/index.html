@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/subagent/introduction/">
       
       
         <link rel="prev" href="../../cli/other_commands/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/subagent/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4445,10 +4439,6 @@
       
         
       
-        
-      
-        
-      
     
     
     
@@ -4507,62 +4497,6 @@
     
   
     Database Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/bi_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    BI Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/scheduler_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Scheduler Adapters
   
 
     
@@ -5267,11 +5201,9 @@
 <li><code>gen_skill</code>: skill creation and optimization</li>
 <li><code>gen_visual_dashboard</code>: parameterized visual dashboard under <code>dashboards/&lt;slug&gt;/</code></li>
 </ol>
-<p>Airflow scheduling and external BI operations such as Superset authoring are
-not subagent types. The main agent performs them directly with installed
-plugins and their bundled skills. The legacy <code>SchedulerAgenticNode</code> and
-<code>GenDashboardAgenticNode</code> implementations remain in the codebase temporarily,
-but they are not discoverable or executable as built-in or custom subagents.</p>
+<p>The main agent handles <a href="../../plugin/airflow/">Airflow scheduling</a> and external
+BI operations such as Superset authoring through installed plugins and their
+bundled skills.</p>
 <p>See <a href="../builtin_subagents/">Built-in subagents</a> for details.</p>
 <h2 id="custom-subagents">Custom Subagents<a class="headerlink" href="#custom-subagents" title="Permanent link">&para;</a></h2>
 <p>Custom subagents are configured under <code>agent.agentic_nodes</code>.</p>

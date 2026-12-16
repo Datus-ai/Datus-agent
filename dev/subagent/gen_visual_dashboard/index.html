@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
       
       
         <link rel="prev" href="../gen_visual_report/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/gen_visual_dashboard/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/gen_visual_dashboard/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4439,10 +4433,6 @@
       
         
       
-        
-      
-        
-      
     
     
     
@@ -4501,62 +4491,6 @@
     
   
     Database Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/bi_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    BI Adapters
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/scheduler_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Scheduler Adapters
   
 
     
@@ -5228,7 +5162,7 @@
 <p><code>gen_visual_dashboard</code> turns a question — <em>"build me a store sales overview"</em>, <em>"show the new-user activation funnel"</em> — into a self-contained <strong>HTML dashboard</strong>: an interactive web page with filters, KPI cards, charts, and tables. Change a filter and the SQL re-runs against your database, the view refreshes on the spot. When the run finishes the page opens in your browser, served by a local <code>datus --web</code> backend.</p>
 <p><img alt="Sample HTML dashboard — filter bar, KPI cards, charts cross-linked by region / time" src="../../assets/gen_visual_dsahboard_preview.png" /></p>
 <p>An HTML dashboard is a <strong>live data view</strong> — every change to the date range, region, product line, or any other filter renders the saved SQL template with the new parameters and re-queries the database. That's the key difference from <code>gen_visual_report</code>, which bakes data into the page at build time: reports are for sharing in emails or briefings; dashboards are for the cases where you need to keep exploring or hand the page to someone who'll filter it themselves.</p>
-<p>For interactive BI dashboards on Superset or another external platform, ask the main agent to use the installed BI plugin directly. The old BI dashboard node is documented only as a <a href="../gen_dashboard/">legacy compatibility path</a>.</p>
+<p>For interactive BI dashboards on Superset or another external platform, ask the main agent to use the installed BI plugin directly.</p>
 <h2 id="quick-start">Quick Start<a class="headerlink" href="#quick-start" title="Permanent link">&para;</a></h2>
 <p>Set <code>DATUS_API_TOKEN</code> and start <code>datus --web</code> in the project containing the dashboard. See the <a href="../../API/deployment/">API deployment guide</a> for token setup.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>uv<span class="w"> </span>run<span class="w"> </span>datus<span class="w"> </span>--datasource<span class="w"> </span>&lt;your_datasource&gt;<span class="w"> </span>--web
