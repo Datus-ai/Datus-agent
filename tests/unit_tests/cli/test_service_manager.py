@@ -15,8 +15,6 @@ def _make_agent_config(datasources=None):
     services = MagicMock()
     services.datasources = db_map
     services.default_datasource = next(iter(db_map), None)
-    services.bi_platforms = {}
-    services.schedulers = {}
     agent_config = MagicMock()
     agent_config.services = services
     return agent_config
@@ -178,23 +176,6 @@ class TestServiceManagerList:
             calls = [str(c) for c in mock_console.print.call_args_list]
             assert any("No databases" in c for c in calls)
 
-    def test_list_shows_bi_platforms_when_present(self):
-        """list() prints BI platforms section when bi_platforms are configured."""
-        db_cfg = _make_db_config()
-        mock_config = _make_agent_config({"my_db": db_cfg})
-        mock_config.services.bi_platforms = {"tableau": {"url": "http://tableau"}}
-
-        with (
-            patch("datus.cli.service_manager.load_agent_config", return_value=mock_config),
-            patch("datus.cli.service_manager.console") as mock_console,
-        ):
-            from datus.cli.service_manager import ServiceManager
-
-            sm = ServiceManager("agent.yml")
-            ret = sm.list()
-            assert ret == 0
-            mock_console.print.assert_called()
-
     def test_list_shows_host_port_connection(self):
         """list() uses host:port as connection string when uri is empty but host is set."""
         db_cfg = _make_db_config(db_type="postgresql", uri="", host="localhost", port="5432")
@@ -224,24 +205,6 @@ class TestServiceManagerList:
             sm = ServiceManager("agent.yml")
             ret = sm.list()
             assert ret == 0
-
-    def test_list_shows_schedulers_when_present(self):
-        """list() prints schedulers section when schedulers are configured."""
-        db_cfg = _make_db_config()
-        mock_config = _make_agent_config({"my_db": db_cfg})
-        mock_config.services.schedulers = {"airflow": {"url": "http://airflow"}}
-
-        with (
-            patch("datus.cli.service_manager.load_agent_config", return_value=mock_config),
-            patch("datus.cli.service_manager.console") as mock_console,
-        ):
-            from datus.cli.service_manager import ServiceManager
-
-            sm = ServiceManager("agent.yml")
-            ret = sm.list()
-            assert ret == 0
-            calls = [str(c) for c in mock_console.print.call_args_list]
-            assert any("Schedulers" in c or "airflow" in c for c in calls)
 
     def test_list_marks_default_datasource(self):
         """list() marks the default database with '*' in the Default column."""
@@ -928,30 +891,6 @@ class TestServiceManagerDelete:
 class TestServiceManagerSaveConfiguration:
     """Tests for ServiceManager._save_configuration()."""
 
-    def test_save_configuration_builds_correct_structure(self):
-        """_save_configuration() calls configure_manager.update with the correct services section."""
-        db_cfg = _make_db_config(db_type="sqlite", uri="data/db.sqlite", default=True)
-        mock_config = _make_agent_config({"main_db": db_cfg})
-
-        mock_cm = MagicMock()
-        mock_cm.data = {}
-
-        with (
-            patch("datus.cli.service_manager.load_agent_config", return_value=mock_config),
-            patch("datus.cli.service_manager.configuration_manager", return_value=mock_cm),
-            patch("datus.cli.service_manager.console"),
-        ):
-            from datus.cli.service_manager import ServiceManager
-
-            sm = ServiceManager("agent.yml")
-            result = sm._save_configuration()
-            assert result is True
-            mock_cm.update.assert_called_once()
-            call_kwargs = mock_cm.update.call_args
-            updates = call_kwargs[1]["updates"] if call_kwargs[1] else call_kwargs[0][0]
-            assert "services" in updates
-            assert "datasources" in updates["services"]
-
     def test_save_configuration_returns_false_on_exception(self):
         """_save_configuration() returns False when configuration_manager raises."""
         db_cfg = _make_db_config()
@@ -1006,9 +945,7 @@ class TestServiceManagerSaveConfiguration:
 
         assert result is True
         db_cfg.to_dict.assert_called_once()
-        call_kwargs = mock_cm.update.call_args
-        updates = call_kwargs[1]["updates"] if call_kwargs[1] else call_kwargs[0][0]
-        pg_entry = updates["services"]["datasources"]["pg_db"]
+        pg_entry = mock_cm.data["services"]["datasources"]["pg_db"]
         # Internal fields should be removed
         assert "path_pattern" not in pg_entry
 
@@ -1031,9 +968,7 @@ class TestServiceManagerSaveConfiguration:
             result = sm._save_configuration()
 
         assert result is True
-        call_kwargs = mock_cm.update.call_args
-        updates = call_kwargs[1]["updates"] if call_kwargs[1] else call_kwargs[0][0]
-        main_entry = updates["services"]["datasources"]["main_db"]
+        main_entry = mock_cm.data["services"]["datasources"]["main_db"]
         assert main_entry.get("default") is True
 
     def test_save_configuration_non_default_sqlite_no_logic_name_diff(self):

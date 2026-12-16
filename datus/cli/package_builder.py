@@ -1254,7 +1254,11 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                 _rewrite_uri_password(entry, "uri", f"{prefix}_URI_PASSWORD", f"{path}.uri", alloc)
                 # Free-form extras (private_key PEM bodies, access keys, …).
                 _rewrite_secret_named_keys(entry, prefix, path, alloc)
-        for section, scope in (("bi_platforms", "DATUS_BI"), ("schedulers", "DATUS_SCHEDULER")):
+        for section, scope in (
+            ("bi_platforms", "DATUS_BI"),
+            ("bi_tools", "DATUS_BI"),
+            ("schedulers", "DATUS_SCHEDULER"),
+        ):
             block = services.get(section)
             if not isinstance(block, dict):
                 continue

@@ -52,8 +52,6 @@ class _FakeDbConfig:
 @dataclass
 class _FakeServicesConfig:
     datasources: Dict[str, _FakeDbConfig] = field(default_factory=dict)
-    bi_platforms: Dict = field(default_factory=dict)
-    schedulers: Dict = field(default_factory=dict)
 
     @property
     def default_datasource(self):
@@ -440,10 +438,10 @@ class TestSave:
         cli = _make_cli()
         cmds = DatasourceCommands(cli)
         with patch("datus.configuration.agent_config_loader.configuration_manager") as mock_mgr:
-            mock_mgr.return_value.update.return_value = True
+            mock_mgr.return_value.data = {}
             result = cmds._save()
             assert result is True
-            mock_mgr.return_value.update.assert_called_once()
+            mock_mgr.return_value.save.assert_called_once()
 
     def test_save_returns_false_on_exception(self):
         cli = _make_cli()

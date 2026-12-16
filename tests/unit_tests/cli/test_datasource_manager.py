@@ -1,17 +1,13 @@
 from unittest.mock import patch
 
 import pytest
+import yaml
 
-from datus.cli.datasource_manager import DatasourceManager, serialize_services_section
-from datus.configuration.agent_config import AgentConfig
+from datus.cli.datasource_manager import DatasourceManager, serialize_datasources
+from datus.cli.service_manager import ServiceManager
+from datus.configuration.agent_config import AgentConfig, DbConfig, ServicesConfig
 from datus.configuration.agent_config_loader import load_agent_config
 from tests.conftest import TEST_CONF_DIR
-
-
-def test_serialize_services_section_uses_current_service_fields(agent_config):
-    services = serialize_services_section(agent_config.services)
-    assert set(services) == {"datasources", "bi_platforms", "schedulers"}
-    assert services["datasources"]
 
 
 @pytest.fixture
@@ -228,12 +224,94 @@ class TestDatasourceManagerDelete:
 @pytest.mark.parametrize("db_type", ["postgresql", "sqlite", "duckdb"])
 def test_services_serialization_preserves_datasource_identity(db_type):
     """Configuration persistence retains routing identity without passing it to adapters."""
-    from types import SimpleNamespace
-
-    from datus.configuration.agent_config import DbConfig
 
     entry = DbConfig(type=db_type, uri=":memory:", host="localhost", datasource_id="stable-source")
-    services = SimpleNamespace(datasources={"warehouse": entry}, bi_platforms={}, schedulers={})
-    saved = serialize_services_section(services)["datasources"]["warehouse"]
+    services = ServicesConfig(datasources={"warehouse": entry})
+    saved = serialize_datasources(services)["warehouse"]
     assert saved["datasource_id"] == entry.datasource_id
     assert "datasource_id" not in entry.to_dict()
+
+
+@pytest.mark.parametrize("manager_type", [DatasourceManager, ServiceManager])
+def test_datasource_save_preserves_raw_service_entries(tmp_path, monkeypatch, manager_type):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "agent.yml"
+    config = {
+        "home": str(tmp_path / "home"),
+        "services": {
+            "datasources": {"warehouse": {"type": "duckdb", "uri": "duckdb:///:memory:"}},
+            "mcp_servers": {"docs": {"headers": {"Authorization": "Bearer ${MCP_TOKEN}"}}},
+            "bi_platforms": {"reporting": {"password": "${BI_PASSWORD}"}},
+            "bi_tools": {"legacy": {"api_key": "${BI_API_KEY}"}},
+            "schedulers": {"jobs": {"password": "${SCHEDULER_PASSWORD}"}},
+        },
+    }
+    path.write_text(yaml.safe_dump({"agent": config}), encoding="utf-8")
+    manager = manager_type(str(path))
+    manager.agent_config.services.datasources["warehouse"].default = True
+
+    assert manager._save_configuration() is True
+
+    config["services"]["datasources"]["warehouse"]["default"] = True
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["agent"]["services"] == config["services"]
+
+
+@pytest.mark.parametrize("manager_type", [DatasourceManager, ServiceManager])
+@pytest.mark.parametrize("operation", ["delete", "default"])
+def test_datasource_save_preserves_env_credentials(tmp_path, monkeypatch, manager_type, operation):
+    monkeypatch.chdir(tmp_path)
+    client_secret = "test-databricks-client-secret"
+    pg_password = "test-postgres-password"
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", client_secret)
+    monkeypatch.setenv("PG_PASSWORD", pg_password)
+    monkeypatch.delenv("OPTIONAL_TOKEN", raising=False)
+    pg_uri = "postgresql://reader:${PG_PASSWORD}@localhost/warehouse"
+    path = tmp_path / "agent.yml"
+    config = {
+        "home": str(tmp_path / "home"),
+        "services": {
+            "datasources": {
+                "warehouse": {
+                    "type": "databricks",
+                    "default": True,
+                    "extra": {
+                        "client_secret": "${DATABRICKS_CLIENT_SECRET}",
+                        "connection_options": {"auth": [{"token": "${DATABRICKS_CLIENT_SECRET}"}]},
+                        "optional_token": "${OPTIONAL_TOKEN:-}",
+                    },
+                },
+                "postgres": {"type": "postgresql", "password": "${PG_PASSWORD}", "uri": pg_uri},
+                "scratch": {"type": "sqlite", "uri": "sqlite:///:memory:"},
+            },
+        },
+    }
+    path.write_text(yaml.safe_dump({"agent": config}), encoding="utf-8")
+    manager = manager_type(str(path))
+    datasources = manager.agent_config.services.datasources
+
+    if operation == "delete":
+        with (
+            patch("rich.prompt.Prompt.ask", return_value="scratch"),
+            patch("rich.prompt.Confirm.ask", return_value=True),
+        ):
+            assert manager.delete() == 0
+    else:
+        datasources["warehouse"].default = False
+        datasources["postgres"].default = True
+        assert manager._save_configuration() is True
+
+    saved_text = path.read_text(encoding="utf-8")
+    assert client_secret not in saved_text
+    assert pg_password not in saved_text
+    saved = yaml.safe_load(saved_text)["agent"]["services"]["datasources"]
+    assert saved["warehouse"]["client_secret"] == "${DATABRICKS_CLIENT_SECRET}"
+    assert saved["warehouse"]["connection_options"]["auth"] == [{"token": "${DATABRICKS_CLIENT_SECRET}"}]
+    assert saved["warehouse"]["optional_token"] == "${OPTIONAL_TOKEN:-}"
+    assert saved["postgres"]["password"] == "${PG_PASSWORD}"
+    assert saved["postgres"]["uri"] == pg_uri
+    assert datasources["warehouse"].extra["connection_options"]["auth"] == [{"token": client_secret}]
+    if operation == "delete":
+        assert set(saved) == {"warehouse", "postgres"}
+    else:
+        assert saved["postgres"]["default"] is True
+        assert saved["warehouse"].get("default", False) is False

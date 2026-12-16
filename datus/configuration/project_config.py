@@ -16,15 +16,6 @@ pin a handful of values without copying the full config:
     alias for the legacy string form (selects ``agent.models.my-internal``).
 - ``default_datasource``: which datasource to connect to on startup (must
   match a key under ``agent.services.datasources``)
-- ``dashboard``: project-level default BI service (must match a key under
-  ``agent.services.bi_platforms``). Resolved by ``BIFuncTool`` /
-  ``AgentConfig.dashboard_config`` when no explicit ``bi_service`` is
-  passed at the call site.
-- ``scheduler``: project-level default scheduler service (must match a key
-  under ``agent.services.schedulers``). Resolved by ``SchedulerTools`` /
-  ``AgentConfig.get_scheduler_config`` when no explicit ``scheduler_service``
-  is passed at the call site. Takes precedence over the global
-  ``default: true`` flag in ``agent.yml``.
 - ``plugins``: per-plugin activation for this project. A mapping of plugin
   name to ``{enabled: bool, active_profile: [<profile>, ...]}``. Omitting
   the whole ``plugins`` key means "activate every installed plugin and all
@@ -75,8 +66,6 @@ ALLOWED_KEYS = frozenset(
     {
         "target",
         "default_datasource",
-        "dashboard",
-        "scheduler",
         "plugins",
         "project_name",
         "language",
@@ -136,8 +125,6 @@ class ProjectOverride:
 
     target: Optional[Union[str, ProjectTarget]] = None
     default_datasource: Optional[str] = None
-    dashboard: Optional[str] = None
-    scheduler: Optional[str] = None
     plugins: Optional[Dict[str, PluginActivation]] = None
     project_name: Optional[str] = None
     language: Optional[str] = None
@@ -155,8 +142,6 @@ class ProjectOverride:
         return (
             self.target is None
             and self.default_datasource is None
-            and self.dashboard is None
-            and self.scheduler is None
             and self.plugins is None
             and self.project_name is None
             and self.language is None
@@ -233,8 +218,6 @@ def load_project_override(cwd: Optional[str] = None) -> Optional[ProjectOverride
     return ProjectOverride(
         target=_parse_target(raw.get("target")),
         default_datasource=raw.get("default_datasource"),
-        dashboard=_parse_optional_string(raw.get("dashboard"), key="dashboard"),
-        scheduler=_parse_optional_string(raw.get("scheduler"), key="scheduler"),
         plugins=_parse_plugins(raw.get("plugins")),
         project_name=raw.get("project_name"),
         language=raw.get("language"),
@@ -311,24 +294,6 @@ def _parse_sandbox(raw: Any) -> Optional[Union[bool, str]]:
             return lowered
     logger.warning(f"sandbox must be true/false/strict/normal, got {raw!r}. Ignoring.")
     return None
-
-
-def _parse_optional_string(raw: Any, *, key: str) -> Optional[str]:
-    """Coerce a YAML scalar into ``Optional[str]`` for ProjectOverride fields.
-
-    Empty strings collapse to ``None`` so the override behaves the same as
-    "not specified" rather than overriding the agent.yml value with an
-    empty string. Non-string values are dropped with a warning so a
-    ``dashboard: 123`` typo fails loudly instead of silently selecting
-    the integer.
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        logger.warning(f"{key} must be a string, got {type(raw).__name__}. Ignoring.")
-        return None
-    value = raw.strip()
-    return value or None
 
 
 def _parse_active_profile(plugin: str, raw: Any) -> Optional[List[str]]:
@@ -489,8 +454,6 @@ def save_project_override(override: ProjectOverride, cwd: Optional[str] = None) 
         for k, v in {
             "target": _target_to_yaml(override.target),
             "default_datasource": override.default_datasource,
-            "dashboard": override.dashboard,
-            "scheduler": override.scheduler,
             "plugins": _plugins_to_yaml(override.plugins),
             "project_name": override.project_name,
             "language": override.language,

@@ -1577,7 +1577,6 @@ execution:
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_init_context.py
         - tests/unit_tests/cli/test_init_flow_regressions.py
-        - tests/unit_tests/cli/test_service_commands.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/models/test_init_loop_capacity.py
         - tests/unit_tests/models/test_request_capacity.py
@@ -2525,7 +2524,6 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
@@ -2573,7 +2571,6 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
@@ -2626,7 +2623,6 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/models/test_session_manager.py
         - tests/unit_tests/models/test_sqlite_session.py
@@ -2714,7 +2710,6 @@ execution:
         - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
         - tests/unit_tests/cli/test_interactive_init.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
@@ -2733,7 +2728,6 @@ execution:
         - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
         - tests/unit_tests/cli/test_interactive_init.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py

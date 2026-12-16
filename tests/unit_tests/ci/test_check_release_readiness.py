@@ -39,8 +39,6 @@ def _write_release_repo(tmp_path: Path, *, version: str = "0.2.6") -> Path:
             version = "{version}"
             dependencies = [
                 "datus-db-core>=0.1.3",
-                "datus-bi-core>=0.1.2",
-                "datus-scheduler-core>=0.1.1",
             ]
             """
         ).strip(),
@@ -50,8 +48,6 @@ def _write_release_repo(tmp_path: Path, *, version: str = "0.2.6") -> Path:
         dedent(
             """
             datus-db-core>=0.1.3
-            datus-bi-core>=0.1.2
-            datus-scheduler-core>=0.1.1
             """
         ).strip(),
         encoding="utf-8",
@@ -225,7 +221,7 @@ def test_requirements_match_pyproject_reports_dependencies_missing_from_either_s
     repo_root = _write_release_repo(tmp_path)
     requirements = (repo_root / "requirements.txt").read_text(encoding="utf-8")
     (repo_root / "requirements.txt").write_text(
-        requirements.replace("datus-bi-core>=0.1.2\n", "") + "\nleftover-package>=1.0\n",
+        requirements.replace("datus-db-core>=0.1.3", "") + "\nleftover-package>=1.0\n",
         encoding="utf-8",
     )
 
@@ -234,7 +230,7 @@ def test_requirements_match_pyproject_reports_dependencies_missing_from_either_s
     # Both directions are reported, each naming the file it is missing from —
     # a one-way check would let a dependency added to only pyproject slip past.
     assert len(errors) == 2
-    dropped = next(error for error in errors if "datus-bi-core" in error)
+    dropped = next(error for error in errors if "datus-db-core" in error)
     assert "missing from requirements.txt" in dropped
     stale = next(error for error in errors if "leftover-package" in error)
     assert "missing from pyproject.toml" in stale
@@ -248,8 +244,6 @@ def test_adapter_dependency_consistency_accepts_matching_lower_bounds(tmp_path, 
     assert errors == []
     assert {check.name: check.pyproject_lower_bound for check in checks} == {
         "datus-db-core": Version("0.1.3"),
-        "datus-bi-core": Version("0.1.2"),
-        "datus-scheduler-core": Version("0.1.1"),
     }
 
 
@@ -259,8 +253,6 @@ def test_adapter_dependency_consistency_rejects_mismatched_requirements_lower_bo
         dedent(
             """
             datus-db-core>=0.1.2
-            datus-bi-core>=0.1.2
-            datus-scheduler-core>=0.1.1
             """
         ).strip(),
         encoding="utf-8",
@@ -290,8 +282,6 @@ def test_adapter_latest_check_rejects_stale_lower_bound(tmp_path, check_release_
         checks,
         lambda package_name: {
             "datus-db-core": Version("0.1.4"),
-            "datus-bi-core": Version("0.1.2"),
-            "datus-scheduler-core": Version("0.1.1"),
         }[package_name],
     )
 

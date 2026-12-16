@@ -149,7 +149,6 @@ Run the same gates that protect ordinary PRs before pushing, and keep extra full
 | Nightly | `@pytest.mark.nightly` | Provide the real services, credentials, and fixtures required by the selected tests. Mock unstable services as appropriate. |
 | Regression | `@pytest.mark.regression` | Provide the required real services and fixtures. Gate missing credentials with `@pytest.mark.skipif`. |
 
-PR tests that touch optional integrations such as `datus-bi-superset` or `datus-bi-grafana` must work with or without the optional package installed. `datus-bi-core` is a required dependency.
 
 ### File naming and location
 

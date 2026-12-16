@@ -14,8 +14,7 @@ The three profiles embody three security postures:
 * ``normal``:    read-only tools, semantic tools, and skill loading allowed,
   all other writes ASK, named destructive tools DENY. SQL reads auto-allow,
   every other statement class ASK. Default for new installs.
-* ``auto``:      Normal + workspace writes auto-execute, BI/scheduler
-  non-trigger writes auto, SQL non-destructive writes auto — destructive
+* ``auto``:      Normal + workspace writes and non-destructive SQL writes auto-execute — destructive
   statements (UPDATE/DELETE/MERGE/DROP/TRUNCATE/ALTER/REPLACE) still ASK.
 * ``dangerous``: everything ALLOW, including EXTERNAL filesystem paths in
   interactive mode. Workflow (non-interactive) flows still fail closed on
@@ -99,10 +98,6 @@ _NORMAL_RULES = [
     # through to ``default=ASK`` would prompt for what is effectively "open the
     # file the user just asked about".
     _rule("db_tools", "load_file_as_table", PermissionLevel.ALLOW),
-    # bi read + destructive deny
-    _rule("bi_tools", "list_*", PermissionLevel.ALLOW),
-    _rule("bi_tools", "get_*", PermissionLevel.ALLOW),
-    _rule("bi_tools", "delete_*", PermissionLevel.DENY),
     # semantic read
     _rule("semantic_tools", "list_*", PermissionLevel.ALLOW),
     _rule("semantic_tools", "search_*", PermissionLevel.ALLOW),
@@ -124,10 +119,6 @@ _NORMAL_RULES = [
             "find_concept_paths",
         )
     ],
-    # scheduler read + destructive deny
-    _rule("scheduler_tools", "list_*", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "get_*", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "delete_job", PermissionLevel.DENY),
     # filesystem read. Writes are handled by the zone × profile gate in
     # ``PermissionHooks._handle_filesystem_zone`` — see this file's docstring
     # for the full decision matrix. Patterns here must match a real
@@ -323,7 +314,7 @@ NORMAL = PermissionConfig(
 )
 
 # --- Auto --------------------------------------------------------------------
-# Normal's rules + workspace writes + BI create/update + scheduler non-trigger.
+# Normal's rules + workspace writes.
 # DB writes remain ASK (no env detection in MVP). Named destructives are
 # *downgraded* from DENY to ASK — the user is already in a productive
 # posture, so forcing them to switch to ``dangerous`` just to remove one
@@ -358,16 +349,6 @@ _AUTO_EXTRA_RULES = [
     _rule("tools", "todo_write", PermissionLevel.ALLOW),
     _rule("tools", "todo_update", PermissionLevel.ALLOW),
     _rule("semantic_tools", "validate_semantic", PermissionLevel.ALLOW),
-    # bi write (excluding delete_*, which stays DENY from NORMAL via earlier rule)
-    _rule("bi_tools", "create_*", PermissionLevel.ALLOW),
-    _rule("bi_tools", "update_*", PermissionLevel.ALLOW),
-    _rule("bi_tools", "add_*", PermissionLevel.ALLOW),
-    # scheduler non-trigger writes
-    _rule("scheduler_tools", "submit_*", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "update_job", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "pause_job", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "resume_job", PermissionLevel.ALLOW),
-    _rule("scheduler_tools", "trigger_*", PermissionLevel.ASK),
     # db statements: gated dynamically by ``PermissionHooks._handle_sql_permission``
     # via auto's ``sql_statements`` ruleset below (reads + non-destructive writes
     # auto-allow, destructive statements ASK), so only the standalone cross-DB
@@ -376,8 +357,6 @@ _AUTO_EXTRA_RULES = [
     # Named destructives — downgrade NORMAL's DENY to ASK in Auto. The user
     # can confirm at the prompt; DENY would force a profile switch to
     # ``dangerous`` (which is far more permissive than just ``delete``).
-    _rule("bi_tools", "delete_*", PermissionLevel.ASK),
-    _rule("scheduler_tools", "delete_job", PermissionLevel.ASK),
 ]
 
 AUTO = PermissionConfig(

@@ -317,16 +317,6 @@ def _apply_project_override(agent_raw: Dict[str, Any]) -> None:
         # static rule cannot express a per-kind grant. The raw kind list feeds
         # PermissionManager's exact-match grant set only.
         agent_raw["project_sql_allow"] = list(override.sql_allow)
-    # ``dashboard`` / ``scheduler`` overrides reach AgentConfig through
-    # dedicated kwargs so the project-level pin is consulted between the
-    # explicit call-site argument and the global default flag at lookup
-    # time. Validation is deferred to the consumer (``BIFuncTool`` /
-    # ``get_scheduler_config``) since the named service may be added later
-    # in the same process; failing here would block CLI startup.
-    if override.dashboard is not None:
-        agent_raw["active_dashboard"] = override.dashboard
-    if override.scheduler is not None:
-        agent_raw["active_scheduler"] = override.scheduler
     # ``plugins`` declares per-plugin activation for this project (enabled +
     # active_profile list). Forwarded to AgentConfig as ``active_plugins``,
     # which gates which plugins are loaded (CLI/skills/prompt/transformers) and
