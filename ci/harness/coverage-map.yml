@@ -834,7 +834,7 @@ flow_groups:
               - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
               - tests/integration/agent/test_scheduler_agentic.py::TestSchedulerAgenticExecution::test_list_jobs
-              - tests/integration/agent/test_scheduler_agentic.py::test_chat_reads_live_airflow_version_through_plugin
+              - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
               - tests/integration/agent/test_core_live.py::test_job_transfers_rows_between_datasources
               - tests/integration/tools/test_bi_grafana.py::TestGrafanaBIFuncTool::test_dashboard_crud_uses_real_grafana_adapter
             nodeids:
@@ -2990,7 +2990,7 @@ execution:
       live_targets: [tests/integration/agent/test_gen_visual_dashboard_agentic.py]
     - id: node-scheduler
       paths: [datus/agent/node/scheduler_agentic_node.py, tests/integration/agent/test_scheduler_agentic.py]
-      live_targets: [tests/integration/agent/test_scheduler_agentic.py]
+      live_targets: [tests/integration/agent/test_scheduler_agentic.py, tests/integration/plugins/test_airflow_plugin.py]
       nightly_groups: [Airflow Nightly Tests]
     - id: node-sql_summary
       paths: [datus/agent/node/sql_summary_agentic_node.py, tests/integration/agent/test_sql_summary_agentic.py]
