@@ -43,14 +43,14 @@ def _validate_presentation(labels: dict[str, Any], view: dict[str, Any]) -> None
     for key, param in display.parameters.items():
         if param.format == "percent" and schema[key]["type"] != "number":
             raise ValueError(f"Percent requires a numeric parameter: {key}")
-        # An inclusive phrase next to a strict threshold contradicts the input control.
+        # A fallback can describe the inclusive complement of a strict condition.
         if param.comparison in {"gt", "lt"}:
             placeholder = re.escape("{" + key + "}")
             inclusive = (
                 rf"(?:至少|至多|不少于|不超过|不低于|不高于|\bat (?:least|most))\s*{placeholder}"
                 rf"|{placeholder}\s*(?:以上|以下|或更多|or more\b|or less\b)"
             )
-            if any(re.search(inclusive, text, re.IGNORECASE) for text in display.rules.values()):
+            if any(re.search(inclusive, display.rules[branch], re.IGNORECASE) for branch in conditions):
                 raise ValueError(
                     f"Use strict wording for {key} ({param.comparison}) in rules. Equality does not count."
                 )

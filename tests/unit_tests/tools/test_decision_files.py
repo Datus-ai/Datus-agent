@@ -336,6 +336,7 @@ def test_evaluate_validates_sample_against_saved_definition(store):
         ({"names": {"LOW": "Reorder"}}, "OK"),
         ({"rules": {"2": "Below target"}}, "ordered condition IDs"),
         ({"rules": {"1": "Below {missing}"}}, "placeholder"),
+        ({"rules": {"1": "Below {limit}", "else": "At least {missing}"}}, "placeholder"),
         ({"rules": {"1": "Stock at most {limit}"}}, "strict wording"),
         ({"rules": {"1": "库存为 {limit} 以下"}}, "strict wording"),
         (
@@ -373,7 +374,7 @@ def test_fresh_session_revises_decision_by_display_name(store):
     labels = {
         "names": {**initial["labels"]["names"], "LOW": "Reorder"},
         "parameters": {"floor": {"label": "Minimum Quantity", "comparison": "lt"}},
-        "rules": {"1": "Fewer than {floor} units remain."},
+        "rules": {"1": "Fewer than {floor} units remain.", "else": "At least {floor} units remain."},
     }
     args = (current["slug"], code, current["models"][0]["path"], labels, current["fileDigest"])
     missing = tools.save_decision(*args)
