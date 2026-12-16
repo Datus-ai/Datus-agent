@@ -1033,18 +1033,20 @@ class SubAgentTaskTool:
                     )
                     terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
                 finally:
-                    await drain_cleanup(stream.aclose(), logger=logger, message="Failed to close subagent stream")
-                    if terminal_failure is not None:
-                        final_output = terminal_failure
-                        subagent_status = ActionStatus.FAILED
-                    self._emit_complete_action(
-                        subagent_type,
-                        call_id,
-                        stream_start_time,
-                        tool_count,
-                        subagent_status,
-                        error=terminal_failure["error"] if terminal_failure is not None else None,
-                    )
+                    try:
+                        await drain_cleanup(stream.aclose(), logger=logger, message="Failed to close subagent stream")
+                    finally:
+                        if terminal_failure is not None:
+                            final_output = terminal_failure
+                            subagent_status = ActionStatus.FAILED
+                        self._emit_complete_action(
+                            subagent_type,
+                            call_id,
+                            stream_start_time,
+                            tool_count,
+                            subagent_status,
+                            error=terminal_failure["error"] if terminal_failure is not None else None,
+                        )
             finally:
                 await drain_cleanup(node.aclose(), logger=logger, message="Failed to close subagent node")
 

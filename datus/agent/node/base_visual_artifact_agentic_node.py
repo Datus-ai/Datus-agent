@@ -44,8 +44,8 @@ from datus.agent.node.visual_artifact._visual_artifact_finalize import (
 )
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+from datus.tools.db_tools.connection_scope import connection_scope
 from datus.utils.artifact_output import artifact_output_root
-from datus.utils.async_utils import drain_cleanup
 from datus.utils.language_utils import build_fallback_directive
 
 if TYPE_CHECKING:
@@ -538,6 +538,16 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
             logger.warning("Finalize stage crashed for %s/%s: %s", self.ARTIFACT_KIND, artifact_slug, exc)
             return {"ok": False, "warnings": [], "error": f"finalize crashed: {exc}"}
 
+    @connection_scope(owner_attr="db_func_tool")
+    def _run_finalize_scoped(
+        self,
+        artifact_slug: str,
+        actions: List[ActionHistory],
+        on_progress: Optional[Any],
+        skip_narrative: bool,
+    ) -> Dict[str, Any]:
+        return self._run_finalize(artifact_slug, actions, on_progress, skip_narrative)
+
     # ── Artifact tools wiring ─────────────────────────────────────────────
 
     def _make_artifact_tools(self, user_input: InputT) -> Any:
@@ -912,41 +922,43 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
 
         async def _run_finalize_off_thread() -> Dict[str, Any]:
             try:
-                return await asyncio.to_thread(self._run_finalize, slug, all_actions, progress_cb, skip_narrative)
-            finally:
-                loop.call_soon_threadsafe(progress_queue.put_nowait, sentinel)
+                return await asyncio.to_thread(
+                    self._run_finalize_scoped, slug, all_actions, progress_cb, skip_narrative
+                )
+            except RuntimeError as exc:
+                if str(exc) != "Database tool is closed":
+                    raise
+                return {"ok": False, "warnings": [], "error": str(exc)}
 
+        def _finalize_done(task: asyncio.Task[Dict[str, Any]]) -> None:
+            progress_queue.put_nowait(sentinel)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                logger.error("Visual finalizer failed", exc_info=error)
+
+        # The database scope pins leases if the stream closes while the worker runs.
+        # Node cleanup waits for that scope up to its database close timeout.
         finalize_task = asyncio.create_task(_run_finalize_off_thread())
+        finalize_task.add_done_callback(_finalize_done)
 
         progress_action_id = str(uuid.uuid4())
 
-        async def wait_for_finalize() -> None:
-            await finalize_task
-
-        reached_end = False
-        try:
-            while True:
-                item = await progress_queue.get()
-                if item is sentinel:
-                    reached_end = True
-                    break
-                stage = int(item) if isinstance(item, int) else 0
-                text = finalize_stage_text(stage, getattr(self.agent_config, "language", None))
-                if not text:
-                    continue
-                yield ActionHistory(
-                    action_id=progress_action_id,
-                    role=ActionRole.ASSISTANT,
-                    action_type="finalize_progress",
-                    messages="",
-                    input={"stage": stage},
-                    output={"stage": stage, "text": text},
-                    status=ActionStatus.SUCCESS,
-                )
-        finally:
-            if not reached_end:
-                # The worker may still describe tables using the node's database tool.
-                await drain_cleanup(wait_for_finalize(), logger=logger, message="Visual finalizer failed during close")
+        while True:
+            item = await progress_queue.get()
+            if item is sentinel:
+                break
+            stage = int(item) if isinstance(item, int) else 0
+            text = finalize_stage_text(stage, getattr(self.agent_config, "language", None))
+            if not text:
+                continue
+            yield ActionHistory(
+                action_id=progress_action_id,
+                role=ActionRole.ASSISTANT,
+                action_type="finalize_progress",
+                messages="",
+                input={"stage": stage},
+                output={"stage": stage, "text": text},
+                status=ActionStatus.SUCCESS,
+            )
 
         finalize_summary = await finalize_task
         if hasattr(result, "finalize_warnings") and finalize_summary.get("warnings"):

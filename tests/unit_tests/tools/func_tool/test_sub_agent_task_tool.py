@@ -3651,9 +3651,12 @@ async def test_task_releases_owned_node_and_reopens_nested_history(
 
 
 @pytest.mark.asyncio
-async def test_task_closes_stream_before_node_on_consumer_failure(task_tool):
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+async def test_task_closes_stream_before_node_on_consumer_failure(task_tool, cancel_during_close):
     node = _build_persistent_mock_node()
     seen = []
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
 
     async def stream(_):
         try:
@@ -3661,6 +3664,8 @@ async def test_task_closes_stream_before_node_on_consumer_failure(task_tool):
                 role=ActionRole.ASSISTANT, action_type="response", messages="Done", input_data={}
             )
         finally:
+            close_started.set()
+            await release_close.wait()
             seen.append("stream closed")
 
     async def close():
@@ -3673,17 +3678,35 @@ async def test_task_closes_stream_before_node_on_consumer_failure(task_tool):
     def fail_on_response(action):
         if action.action_type == "response":
             raise RuntimeError("Consumer failed")
+        if action.action_type == SUBAGENT_COMPLETE_ACTION_TYPE:
+            seen.append(action.status)
 
     task_tool._action_bus.put.side_effect = fail_on_response
     with patch.object(task_tool, "_create_node", return_value=node):
-        result = await task_tool.task(type="gen_sql", prompt="Inspect the database.")
-        assert result.success == 0
-        assert "Consumer failed" in result.error
-        assert seen == ["stream closed", "node closed"]
+        runner = asyncio.create_task(task_tool.task(type="gen_sql", prompt="Inspect the database."))
+        try:
+            await asyncio.wait_for(close_started.wait(), timeout=3)
+            if cancel_during_close:
+                runner.cancel()
+                release_close.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner
+            else:
+                release_close.set()
+                result = await runner
+                assert result.success == 0
+                assert "Consumer failed" in result.error
+            assert seen == ["stream closed", ActionStatus.FAILED, "node closed"]
+        finally:
+            release_close.set()
+            await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
-async def test_visual_task_drains_finalizer_before_closing_database(real_agent_config, mock_llm_create, monkeypatch):
+@pytest.mark.parametrize("close_timeout", [False, True], ids=["drains", "times-out"])
+async def test_visual_task_drains_finalizer_before_closing_database(
+    real_agent_config, mock_llm_create, monkeypatch, close_timeout
+):
     import threading
 
     from datus.tools.db_tools import db_manager
@@ -3692,6 +3715,8 @@ async def test_visual_task_drains_finalizer_before_closing_database(real_agent_c
     config = real_agent_config
     pool = db_manager.DBManager(config.datasource_configs)
     monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    if close_timeout:
+        monkeypatch.setattr("datus.agent.node.agentic_node._DATABASE_CLOSE_TIMEOUT", 0.05)
     mock_llm_create.reset(responses=[MockLLMResponse(content="Report ready")])
     tool = SubAgentTaskTool(config, allowed_subagents=["gen_visual_report"])
     create = tool._create_node
@@ -3734,11 +3759,19 @@ async def test_visual_task_drains_finalizer_before_closing_database(real_agent_c
         for _ in range(2):
             runner.cancel()
             await asyncio.sleep(0)
-        done, _ = await asyncio.wait({runner}, timeout=0.05)
-        assert not done
-        release.set()
+        done, _ = await asyncio.wait({runner}, timeout=1 if close_timeout else 0.05)
+        assert bool(done) is close_timeout
+        if not close_timeout:
+            release.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(runner, timeout=3)
+            await asyncio.wait_for(asyncio.shield(runner), timeout=3)
+        db_tool = nodes[0].db_func_tool
+        assert db_tool._connection_lifetime.closed
+        assert finished.is_set() is not close_timeout
+        assert (sum(pool._leases.values()) > 0) is close_timeout
+        release.set()
+        _, close_job = nodes[0]._database_close_jobs[id(db_tool)]
+        await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(close_job)), timeout=3)
         assert finished.is_set()
         assert descriptions[0].success == 1, descriptions[0].error
         assert sum(pool._leases.values()) == 0

@@ -1244,6 +1244,7 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
     monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
     nodes = []
     summary_started = asyncio.Event()
+    release_summary = asyncio.Event()
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
     close = ChatAgenticNode.aclose
@@ -1259,7 +1260,7 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
         if outcome == "summary_error":
             raise RuntimeError("Summary failed")
         if outcome == "cancel_summary":
-            await asyncio.Future()
+            await release_summary.wait()
         return "Summary of prior context", 5
 
     async def close_node(node):
@@ -1314,6 +1315,7 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
         assert sum(pool._leases.values()) == 0
         assert db_manager.db_manager_instance(config.datasource_configs) is pool
     finally:
+        release_summary.set()
         release_cleanup.set()
         await asyncio.gather(runner, return_exceptions=True)
         for node in nodes:

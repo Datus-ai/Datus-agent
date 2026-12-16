@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 import threading
 from unittest.mock import MagicMock, patch
@@ -337,9 +338,13 @@ async def test_drain_to_thread_waits_for_actual_worker_after_cancellation():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
-async def test_drain_cleanup_preserves_outcome(cancel, fail, caplog):
+async def test_drain_cleanup_preserves_outcome(cancel, fail, caplog, monkeypatch):
     from datus.utils.async_utils import drain_cleanup
 
+    monkeypatch.setattr(logging.getLogger("datus"), "propagate", False)
+    test_logger = logging.getLogger("test_drain_cleanup")
+    monkeypatch.setattr(test_logger, "propagate", True)
+    caplog.set_level(logging.ERROR, logger=test_logger.name)
     entered = asyncio.Event()
     release = asyncio.Event()
     finished = asyncio.Event()
@@ -351,7 +356,7 @@ async def test_drain_cleanup_preserves_outcome(cancel, fail, caplog):
         if fail:
             raise ValueError("Close failed")
 
-    runner = asyncio.create_task(drain_cleanup(cleanup(), message="Cleanup error"))
+    runner = asyncio.create_task(drain_cleanup(cleanup(), logger=test_logger, message="Cleanup error"))
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
         if cancel:

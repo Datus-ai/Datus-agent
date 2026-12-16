@@ -4751,6 +4751,6 @@ async def test_chat_interruption_returns_real_database_leases(real_agent_config,
         release_cleanup.set()
         release_worker.set()
         await manager.shutdown()
-        if task is not None and cleanup_started.is_set():
+        if task is not None:
             await asyncio.wait_for(lease_returned.wait(), timeout=3)
         pool.close()
