@@ -19,6 +19,10 @@ Before drafting or revising the rule, use `read_file` to open [the decision lang
 5. Save the definition and labels in one `save_decision` call with the current file digest and model path. For revisions use the returned slug and model binding. Pass `description` for branch changes and whenever the previous summary would be stale, preserve the title unless a rename was requested, and keep unaffected labels. Rebuild rule IDs after inserting or removing branches, including any fallback wording. On conflict, reread and reconcile before saving.
 6. Return the saved project path. For a requested trial, use `preview_decision` with the saved fileDigest, verified keys and explicit as-of date. Use one call per composite key. Report only observed subjects, outcomes and matched conditions. If unavailable, identify the missing access or inputs and point to Trial Run in the IDE.
 
+## Resetting experimental files
+
+Flat labels from the earlier local prototype are unsupported. If a project owner needs to reset a test decision, have them back up its directory and move the old `labels.json` outside the project. Then read the decision again by slug and regenerate structured labels from the existing definition and model. Never remove files or replace a decision automatically after a validation error.
+
 ## Writing labels for people who do not read code
 
 For the growth_check example in the reference, pass this object as `labels` (translate the values into the requested language).

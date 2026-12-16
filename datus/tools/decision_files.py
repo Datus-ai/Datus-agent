@@ -58,7 +58,7 @@ def _text(value: str, limit: int) -> str:
     return value.strip()
 
 
-def _validate_labels(default_locale: str, labels_by_locale: dict[str, dict[str, Any]]) -> None:
+def _validated_labels(default_locale: str, labels_by_locale: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     if (
         not isinstance(default_locale, str)
         or not isinstance(labels_by_locale, dict)
@@ -70,11 +70,13 @@ def _validate_labels(default_locale: str, labels_by_locale: dict[str, dict[str, 
     ):
         raise ValueError("Invalid decision labels. Expected a label map for each locale, including the default.")
 
-    for labels in labels_by_locale.values():
-        try:
-            DecisionLabels.model_validate(labels)
-        except ValueError as exc:
-            raise ValueError(f"Invalid decision labels: {exc}") from exc
+    try:
+        return {
+            locale: DecisionLabels.model_validate(labels).model_dump(exclude_unset=True)
+            for locale, labels in labels_by_locale.items()
+        }
+    except ValueError as exc:
+        raise ValueError(f"Invalid decision labels: {exc}") from exc
 
 
 class DecisionFiles:
@@ -97,7 +99,8 @@ class DecisionFiles:
         # Local projects can share one global configuration home.
         return self.root
 
-    def _checked_directory(self, slug: str) -> Path:
+    @contextmanager
+    def _locked(self, slug: str) -> Iterator[tuple[Path, Path]]:
         self._require_author_context()
         if not SLUG.fullmatch(slug):
             raise ValueError("Invalid decision slug.")
@@ -106,11 +109,6 @@ class DecisionFiles:
             path = safe_path(self.root, directory / name)
             if self.scope and not self.scope.allows_file(path):
                 raise ValueError("Decision is outside the current file scope.")
-        return directory
-
-    @contextmanager
-    def _locked(self, slug: str) -> Iterator[tuple[Path, Path]]:
-        directory = self._checked_directory(slug)
         state = safe_path(self._state_root(), ".datus")
         state.mkdir(exist_ok=True)
         journal = safe_path(state, f"decision-{slug}.txn")
@@ -141,7 +139,7 @@ class DecisionFiles:
             if not isinstance(display, dict):
                 raise ValueError("Invalid decision labels.")
             default_locale, labels_by_locale = display.get("defaultLocale"), display.get("labelsByLocale")
-            _validate_labels(default_locale, labels_by_locale)
+            labels_by_locale = _validated_labels(default_locale, labels_by_locale)
         return {
             **manifest.model_dump(),
             "defaultLocale": default_locale,
@@ -181,8 +179,9 @@ class DecisionFiles:
         for entry in safe_path(self.root, "decisions").glob("*/manifest.json"):
             slug = entry.parent.name
             try:
-                directory = self._checked_directory(slug)
-                manifest = DecisionManifest.model_validate_json((directory / FILES[0]).read_bytes())
+                # Replay pending renames before deciding whether this title is unique.
+                with self._locked(slug) as (directory, _):
+                    manifest = DecisionManifest.model_validate_json((directory / FILES[0]).read_bytes())
             except (FileNotFoundError, ValueError):
                 # Out-of-scope or invalid entries are not candidates.
                 continue
@@ -234,7 +233,7 @@ class DecisionFiles:
         description: str | None = None,
     ) -> dict[str, Any]:
         """Commit a checked definition and its exact model binding together."""
-        _validate_labels(default_locale, labels_by_locale)
+        labels_by_locale = _validated_labels(default_locale, labels_by_locale)
         source = self._model_datasource(Path(binding.path))
         with self._locked(slug) as (directory, journal):
             current = self.read_directory(directory)

@@ -408,3 +408,33 @@ def test_resolve_title_requires_one_visible_match(store):
     assert resolved.success and resolved.result["slug"] == "sales"
     store.scope = SimpleNamespace(allows_file=lambda p: False)
     assert not tools.read_decision(decision_name="商品推广").success
+
+
+def test_title_lookup_recovers_interrupted_rename_before_resolving_duplicates(store):
+    initial = create(store)
+    manifest = store.root / "decisions/stock/manifest.json"
+    journal = store.root / ".datus/decision-stock.txn"
+    pending = {**json.loads(manifest.read_text()), "name": "Replenishment"}
+    journal.write_text(json.dumps({"manifest.json": json.dumps(pending)}))
+    store.create(slug="other", name="Replenishment", description="Other products")
+
+    tools = DecisionAuthoringTools(store)
+    result = tools.read_decision(decision_name="Replenishment")
+    assert result.success == 0
+    assert "Multiple decisions" in result.error
+    assert not journal.exists()
+    assert store.read_files(initial["slug"])["name"] == "Replenishment"
+    assert tools.read_decision(decision_name="Stock").success == 0
+
+
+def test_validated_labels_match_saved_files_and_manual_reads(store):
+    saved = create(store)
+    padded = {"names": {" OK ": " Available "}, "parameters": {" floor ": {"label": " Minimum Quantity "}}, "rules": {}}
+    tools = DecisionAuthoringTools(store)
+    revised = tools.save_decision("stock", saved["code"], saved["models"][0]["path"], padded, saved["fileDigest"])
+    assert revised.success == 1, revised.error
+    assert revised.result["labels"] == saved["labels"]
+    path = store.root / "decisions/stock/labels.json"
+    assert json.loads(path.read_text())["labelsByLocale"]["en"] == saved["labels"]
+    path.write_text(json.dumps({"defaultLocale": "en", "labelsByLocale": {"en": padded}}))
+    assert store.read_files("stock")["labelsByLocale"]["en"] == saved["labels"]

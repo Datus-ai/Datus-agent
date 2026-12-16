@@ -130,7 +130,7 @@ class DecisionAuthoringTools:
                 name=name,
                 description=description,
             )
-            return {**saved, **view, "labels": labels}
+            return {**saved, **view, "labels": saved["labelsByLocale"][self.locale]}
 
         return self._call(save)
 
