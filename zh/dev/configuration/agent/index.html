@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/agent/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/agent/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5569,7 +5563,9 @@
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">agent</span><span class="p">:</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">  </span><span class="nt">logging</span><span class="p">:</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">    </span><span class="nt">level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">INFO</span><span class="w">     </span><span class="c1"># DEBUG、INFO、WARNING、ERROR、CRITICAL；不区分大小写</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">    </span><span class="nt">timezone</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Asia/Shanghai</span><span class="w">  </span><span class="c1"># 可选；默认 UTC</span>
 </span></code></pre></div>
+<p><code>agent.logging.timezone</code> 指定日志行首的显示时区，与服务器或容器的时区无关。填写 IANA 时区名（例如 <code>Asia/Shanghai</code> 或 <code>America/New_York</code>）后，日志会显示对应的 UTC 偏移量（例如 <code>10:02:44 +0800</code>），并自动处理夏令时。不配置或设为 <code>UTC</code> 时保留原有 UTC 格式，不带偏移量。事件正文和链路追踪里的时间戳不变。</p>
 <p>级别优先级为显式 <code>--log-level</code> / <code>--debug</code> → <code>DATUS_LOG_LEVEL</code> → <code>agent.logging.level</code> → <code>INFO</code>。<code>--debug</code> 等价于 <code>--log-level DEBUG</code>，两者不能同时指定。例如，<code>datus-api --config conf/agent.yml --log-level WARNING</code> 会同时将 API 和 Agent 业务日志设为 WARNING。CLI、API、Gateway、MCP 服务、Web Chatbot 和 benchmark 使用相同的解析规则；API 子进程继承最终级别，重建 Agent 不会重置级别。嵌入式应用可在启动时调用 <code>configure_logging(agent_config=config)</code>。</p>
 <p>文件 handler 同样执行级别过滤，第三方库原有的降噪策略继续保留。日志文件统一使用纯文本格式，事件字段以键值对展示；交互式控制台输出到 stderr。日志与 tracing 独立。可选的 <code>agent.logging.redact</code> 支持 <code>enabled</code>、<code>fields</code> 和正则 <code>patterns</code>，默认开启凭据字段脱敏。事件及 trace 采集控制详见<a href="../../develop/observability/">可观测性</a>。</p>
 <h3 id="target">目标模型（target）<a class="headerlink" href="#target" title="Permanent link">&para;</a></h3>
