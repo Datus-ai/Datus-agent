@@ -8,16 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from ci.bi_gate import NODEIDS as BI_GATE_NODEIDS
-
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "ci/run-nightly-tests.sh"
-GROUPS = ["Superset Product Tests - " + suffix for suffix in ("Chart Lifecycle", "Bootstrap", "Shortcut", "Dashboard")]
+GROUPS = ["Superset Product Tests - " + suffix for suffix in ("Bootstrap", "Manifest", "Shortcut")]
 
 NODEIDS = [
-    *BI_GATE_NODEIDS[:2],
-    "tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair",
-    *BI_GATE_NODEIDS[2:],
+    f"tests/integration/plugins/test_dashboard_bootstrap_plugin.py::{name}"
+    for name in (
+        "test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries",
+        "test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest",
+        "test_bootstrap_bi_shortcut_persists_queryable_agent_pair",
+    )
 ]
 
 
@@ -34,14 +35,14 @@ def run_suites(tmp_path, group_filter="", failure="", targeted=False):
         "args=sys.argv[1:]; report=Path(args[args.index('--gate-report')+1])\n"
         "report.write_text(json.dumps({'nodeids':[x for x in args if x.startswith('tests/')]})+'\\n')\n"
         "with open(os.environ['EVENTS'],'a') as f:f.write(json.dumps({'action':'pytest','group':os.environ['DATUS_NIGHTLY_SUITE_NAME'],'home':os.environ['DATUS_TEST_HOME'],'workspace':os.environ['FAKE_WORKSPACE'],'report':str(report),'trace':os.environ['DATUS_NIGHTLY_TRACE_EXPECTED'],'args':args})+'\\n')\n"
-        "sys.exit(7 if os.environ['FAILURE'] in ('pytest','pytest-cleanup') and os.environ['DATUS_NIGHTLY_SUITE_NAME'].endswith('Chart Lifecycle') else 0)\n"
+        "sys.exit(7 if os.environ['FAILURE'] in ('pytest','pytest-cleanup') and os.environ['DATUS_NIGHTLY_SUITE_NAME'].endswith('Bootstrap') else 0)\n"
     )
     dispatch = SCRIPT.read_text().split("# Scheduled Nightly runs the explicit Superset", 1)[1]
     dispatch = dispatch[dispatch.index('if [ -n "${PRODUCT_TEST_BASE_REF:-}" ]; then') :]
-    dispatch = dispatch.split('run_compose_suite "BI Orchestration Contracts"', 1)[0]
+    dispatch = dispatch.split('run_compose_suite "Airflow Nightly Tests"', 1)[0]
     harness = "\n".join(
         [
-            "set -uo pipefail; test_exit_code=0; last_command_exit_code=0; chart_down_calls=0",
+            "set -uo pipefail; test_exit_code=0; last_command_exit_code=0; bootstrap_down_calls=0",
             "utc_now() { echo now; }; log() { :; }",
             'event() { printf \'["%s","%s"]\\n\' "$1" "$2" >> "$EVENTS"; }',
             'manifest_record_suite() { event "suite:$1" "$4"; }; manifest_record_compose_project() { :; }; manifest_update() { :; }',
@@ -49,8 +50,8 @@ def run_suites(tmp_path, group_filter="", failure="", targeted=False):
             'run_with_agent_home() { export DATUS_TEST_HOME="$1" FAKE_WORKSPACE="$2"; shift 2; "$@"; }',
             'env() { export "$1"; shift; "$@"; }',
             'uv() { shift; "$PYTHON" "$OBSERVER" "$@"; }',
-            'compose_cmd() { [ "$3 $4 $5" = "down -v --remove-orphans" ] || return 97; event down "$1"; if [[ "$1" = *chart-lifecycle* ]]; then chart_down_calls=$((chart_down_calls + 1)); if [[ ( "$FAILURE" = cleanup || "$FAILURE" = pytest-cleanup ) && "$chart_down_calls" = 2 || "$FAILURE" = stale && "$chart_down_calls" = 1 ]]; then return 8; fi; fi; }',
-            'compose_up() { event up "$1"; if [[ "$FAILURE" = service && "$1" = *chart-lifecycle* ]]; then test_exit_code=5; return 5; fi; }',
+            'compose_cmd() { [ "$3 $4 $5" = "down -v --remove-orphans" ] || return 97; event down "$1"; if [[ "$1" = *bootstrap* ]]; then bootstrap_down_calls=$((bootstrap_down_calls + 1)); if [[ ( "$FAILURE" = cleanup || "$FAILURE" = pytest-cleanup ) && "$bootstrap_down_calls" = 2 || "$FAILURE" = stale && "$bootstrap_down_calls" = 1 ]]; then return 8; fi; fi; }',
+            'compose_up() { event up "$1"; if [[ "$FAILURE" = service && "$1" = *bootstrap* ]]; then test_exit_code=5; return 5; fi; }',
             'wait_for_service_health() { event "health:$3" "$1"; }',
             "check_compose_host_ports_available() { return 0; }; dump_compose_diagnostics() { :; }",
             'wait_for_http_readiness() { event http "$1"; }',
@@ -138,7 +139,7 @@ def test_failed_superset_case_cleans_its_project_and_does_not_suppress_other_cas
 def test_exact_child_filter_starts_only_that_superset_case(tmp_path):
     result, events = run_suites(tmp_path, "^Superset Product Tests - Bootstrap$")
     assert result.returncode == 0, result.stderr
-    assert [event["group"] for event in events if isinstance(event, dict)] == [GROUPS[1]]
+    assert [event["group"] for event in events if isinstance(event, dict)] == [GROUPS[0]]
     assert len([event for event in events if isinstance(event, list) and event[0] == "up"]) == 1
 
 
@@ -187,5 +188,5 @@ def test_cleanup_recognizes_each_superset_child_and_removes_only_its_project(tmp
     assert result.returncode == 0, result.stderr
     assert [line for line in result.stdout.splitlines() if "|" in line] == [
         f"owned-superset-{suffix}|{compose}|down|-v|--remove-orphans"
-        for suffix in ("chart-lifecycle", "bootstrap", "shortcut", "dashboard")
+        for suffix in ("bootstrap", "manifest", "shortcut")
     ]

@@ -35,10 +35,8 @@ Subagent 可以是：
 10. `gen_skill`：skill 创建与优化
 11. `gen_visual_dashboard`：在 `dashboards/<slug>/` 下产出参数化可视化看板
 
-Airflow 调度及 Superset 等外部 BI 操作不再属于 subagent 类型，而是由主
-agent 直接使用已安装 plugin 及其内置 skill 完成。代码中暂时保留
-`SchedulerAgenticNode` 和 `GenDashboardAgenticNode` 的旧实现，但它们不能再
-作为内置或自定义 subagent 被发现和执行。
+主 agent 通过已安装的 plugin 及其内置 skill 执行
+[Airflow 调度](../plugin/airflow.zh.md)和 Superset 等外部 BI 操作。
 
 详细说明见 [内置 subagent](./builtin_subagents.zh.md)。
 

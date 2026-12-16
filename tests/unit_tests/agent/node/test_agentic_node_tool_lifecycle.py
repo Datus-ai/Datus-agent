@@ -24,7 +24,6 @@ from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgen
 from datus.agent.node.deliverable_node import DeliverableAgenticNode
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
-from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
 from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
@@ -32,7 +31,6 @@ from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
 from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
 from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
 from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
-from datus.agent.node.scheduler_agentic_node import SchedulerAgenticNode
 from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
 from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
@@ -117,8 +115,6 @@ _NODE_POLICY_CASES = (
     ),
     pytest.param(GenTableAgenticNode, (True, False, False, True, False), id="gen_table"),
     pytest.param(GenJobAgenticNode, (True, False, False, True, False), id="gen_job"),
-    pytest.param(SchedulerAgenticNode, (True, False, False, True, False), id="scheduler"),
-    pytest.param(GenDashboardAgenticNode, (False, False, False, True, False), id="gen_dashboard"),
     pytest.param(SemanticModelingAgenticNode, (False, False, True, True, False), id="semantic_modeling"),
     pytest.param(SkillCreatorAgenticNode, (True, False, True, True, False), id="gen_skill"),
 )

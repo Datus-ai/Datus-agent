@@ -28,13 +28,9 @@ configurable via ``agent.validation.max_retries`` (default 3).
 
 from datus.validation.hook import ValidationHook
 from datus.validation.report import (
-    ChartTarget,
     CheckResult,
-    DashboardTarget,
-    DatasetTarget,
     DBRef,
     DeliverableTarget,
-    SchedulerJobTarget,
     SessionTarget,
     TableTarget,
     TargetFilter,
@@ -43,13 +39,9 @@ from datus.validation.report import (
 )
 
 __all__ = [
-    "ChartTarget",
     "CheckResult",
-    "DashboardTarget",
-    "DatasetTarget",
     "DBRef",
     "DeliverableTarget",
-    "SchedulerJobTarget",
     "SessionTarget",
     "TableTarget",
     "TargetFilter",

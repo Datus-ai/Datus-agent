@@ -377,10 +377,6 @@ main agent through installed plugins and their bundled skills. They are not
 available through the `task()` tool, slash commands, the agent API, or custom
 aliases.
 
-The legacy node implementations remain in the codebase temporarily for
-compatibility only. See [BI Dashboard Node (Legacy)](gen_dashboard.md) and
-[Scheduler Node (Legacy)](scheduler.md) for migration guidance.
-
 ---
 
 ## Summary

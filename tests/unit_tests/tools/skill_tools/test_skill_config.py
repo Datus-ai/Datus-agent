@@ -576,11 +576,11 @@ class TestAllowedAgents:
             {
                 "name": "scoped",
                 "description": "only for one agent",
-                "allowed_agents": ["gen_dashboard", "gen_table"],
+                "allowed_agents": ["gen_visual_dashboard", "gen_table"],
             },
             Path("/skills/scoped"),
         )
-        assert metadata.allowed_agents == ["gen_dashboard", "gen_table"]
+        assert metadata.allowed_agents == ["gen_visual_dashboard", "gen_table"]
 
     def test_from_frontmatter_defaults_when_absent(self):
         metadata = SkillMetadata.from_frontmatter(
@@ -606,23 +606,23 @@ class TestAllowedAgents:
             location=Path("/test"),
         )
         assert metadata.is_allowed_for("chat") is True
-        assert metadata.is_allowed_for("gen_dashboard") is True
+        assert metadata.is_allowed_for("gen_visual_dashboard") is True
 
     def test_is_allowed_for_hit(self):
         metadata = SkillMetadata(
             name="scoped",
             description="scoped",
             location=Path("/test"),
-            allowed_agents=["gen_dashboard"],
+            allowed_agents=["gen_visual_dashboard"],
         )
-        assert metadata.is_allowed_for("gen_dashboard") is True
+        assert metadata.is_allowed_for("gen_visual_dashboard") is True
 
     def test_is_allowed_for_miss(self):
         metadata = SkillMetadata(
             name="scoped",
             description="scoped",
             location=Path("/test"),
-            allowed_agents=["gen_dashboard"],
+            allowed_agents=["gen_visual_dashboard"],
         )
         assert metadata.is_allowed_for("chat") is False
 
@@ -632,10 +632,10 @@ class TestAllowedAgents:
             name="scoped",
             description="scoped",
             location=Path("/test"),
-            allowed_agents=["gen_dashboard"],
+            allowed_agents=["gen_visual_dashboard"],
         )
         # Alias not in whitelist, but class is → allowed.
-        assert metadata.is_allowed_for("my_dashboard", "gen_dashboard") is True
+        assert metadata.is_allowed_for("my_dashboard", "gen_visual_dashboard") is True
         # Neither alias nor class is whitelisted → denied.
         assert metadata.is_allowed_for("my_dashboard", "gen_table") is False
 
@@ -644,7 +644,7 @@ class TestAllowedAgents:
             name="scoped",
             description="scoped",
             location=Path("/test"),
-            allowed_agents=["gen_dashboard"],
+            allowed_agents=["gen_visual_dashboard"],
         )
-        assert metadata.is_allowed_for("gen_dashboard", None) is True
+        assert metadata.is_allowed_for("gen_visual_dashboard", None) is True
         assert metadata.is_allowed_for(None, "chat") is False

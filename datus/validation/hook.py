@@ -36,18 +36,13 @@ from datus.utils.loggings import get_logger
 from datus.validation.builtin_checks import run_session_builtin_checks
 from datus.validation.llm_runner import run_llm_validator
 from datus.validation.report import (
-    ChartTarget,
-    DashboardTarget,
-    DatasetTarget,
     DeliverableTarget,
-    SchedulerJobTarget,
     SessionTarget,
     TableTarget,
     TransferTarget,
     ValidationReport,
     skill_matches_target,
 )
-from datus.validation.scheduler_runtime import run_scheduler_runtime_validation
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.database import DBFuncTool
@@ -70,8 +65,6 @@ class ValidationHook(AgentHooks):
         registry: "SkillRegistry",
         model: Any,
         db_func_tool: Optional["DBFuncTool"] = None,
-        bi_tool: Optional[Any] = None,
-        scheduler_tool: Optional[Any] = None,
         skill_validators_enabled: bool = True,
         node_class: Optional[str] = None,
     ):
@@ -80,8 +73,6 @@ class ValidationHook(AgentHooks):
         self.registry = registry
         self.model = model
         self.db_func_tool = db_func_tool
-        self.bi_tool = bi_tool
-        self.scheduler_tool = scheduler_tool
         self.skill_validators_enabled = skill_validators_enabled
 
         # Per-run state — reset() must be called at run boundaries.
@@ -128,66 +119,10 @@ class ValidationHook(AgentHooks):
         runs at ``on_end`` against the accumulated session.
         """
         envelope = result if isinstance(result, dict) else {}
-        payload = getattr(result, "result", envelope.get("result"))
-        success = getattr(result, "success", envelope.get("success", 1))
-        if isinstance(payload, dict) and success and payload.get("deleted") is True:
-            deleted = payload.get("deleted_deliverable")
-            if isinstance(deleted, dict) and deleted.get("type") == "chart":
-                try:
-                    target = ChartTarget.model_validate(deleted)
-                except ValueError:
-                    return
-                self._session_targets = [
-                    existing
-                    for existing in self._session_targets
-                    if not (
-                        isinstance(existing, ChartTarget)
-                        and existing.platform == target.platform
-                        and existing.chart_id == target.chart_id
-                    )
-                ]
-            return
-        if not success:
+        if not getattr(result, "success", envelope.get("success", 1)):
             return
         target = self._extract_target(result)
         if target is None:
-            return
-        self._merge_session_target(target)
-
-    def _merge_session_target(self, target: DeliverableTarget) -> None:
-        """Add a target, replacing weaker BI chart context when available.
-
-        A chart can be created before it is attached to a dashboard. In that
-        case the first ``ChartTarget`` has no ``dashboard_id``; the later
-        ``add_chart_to_dashboard`` target should enrich that same chart instead
-        of making validation run twice for the same deliverable.
-        """
-        if isinstance(target, ChartTarget):
-            merged = []
-            found = False
-            for existing in self._session_targets:
-                if (
-                    isinstance(existing, ChartTarget)
-                    and existing.platform == target.platform
-                    and existing.chart_id == target.chart_id
-                ):
-                    if (
-                        not existing.dashboard_id
-                        or not target.dashboard_id
-                        or existing.dashboard_id == target.dashboard_id
-                    ):
-                        found = True
-                        existing = target.model_copy(
-                            update={
-                                "dashboard_id": target.dashboard_id or existing.dashboard_id,
-                                "chart_name": target.chart_name or existing.chart_name,
-                            }
-                        )
-                if existing not in merged:
-                    merged.append(existing)
-            if not found:
-                merged.append(target)
-            self._session_targets = merged
             return
         self._session_targets.append(target)
 
@@ -206,8 +141,6 @@ class ValidationHook(AgentHooks):
             a_report = await run_session_builtin_checks(
                 session,
                 db_func_tool=self.db_func_tool,
-                bi_tool=self.bi_tool,
-                scheduler_tool=self.scheduler_tool,
             )
             combined.checks.extend(a_report.checks)
             combined.warnings.extend(a_report.warnings)
@@ -220,21 +153,6 @@ class ValidationHook(AgentHooks):
             # (the agent has already decided it's done). execute_stream reads
             # self.final_report after the run and acts on blocking failures
             # there.
-            self._final_report = combined
-            return
-
-        try:
-            runtime_report = await run_scheduler_runtime_validation(
-                session,
-                scheduler_tool=self.scheduler_tool,
-            )
-            combined.checks.extend(runtime_report.checks)
-            combined.warnings.extend(runtime_report.warnings)
-        except Exception as e:
-            logger.exception("Scheduler runtime validation raised")
-            combined.add_warning({"type": "scheduler_runtime_validation_error", "error": str(e)})
-
-        if combined.has_blocking_failure():
             self._final_report = combined
             return
 
@@ -272,14 +190,6 @@ class ValidationHook(AgentHooks):
                 return TableTarget.model_validate(target_dict)
             if target_type == "transfer":
                 return TransferTarget.model_validate(target_dict)
-            if target_type == "dashboard":
-                return DashboardTarget.model_validate(target_dict)
-            if target_type == "chart":
-                return ChartTarget.model_validate(target_dict)
-            if target_type == "dataset":
-                return DatasetTarget.model_validate(target_dict)
-            if target_type == "scheduler_job":
-                return SchedulerJobTarget.model_validate(target_dict)
         except Exception as e:
             logger.warning("Failed to validate deliverable_target payload: %s", e)
             return None
@@ -314,8 +224,6 @@ class ValidationHook(AgentHooks):
                     target=target,
                     model=self.model,
                     db_func_tool=self.db_func_tool,
-                    bi_tool=self.bi_tool,
-                    scheduler_tool=self.scheduler_tool,
                     precheck_context=precheck_context,
                     parent_session=self._parent_session,
                 )

@@ -789,7 +789,6 @@ jobs:
             ci/product-execution-coverage.json
             nightly-failure-classification.json
             provider-coverage-manifest.json
-            nightly-bi-evidence/*.json
             nightly-vision-evidence/**/evidence.json
             nightly-vision-evidence/**/server.log
             nightly-trace-references.jsonl

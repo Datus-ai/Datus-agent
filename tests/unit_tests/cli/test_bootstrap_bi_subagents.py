@@ -6,29 +6,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 
 from datus.cli.bootstrap_bi_subagents import (
-    build_sql_comment_lines,
     build_sub_agent_name,
-    clean_comment_text,
-    dedupe_values,
-    ensure_file_name,
     normalize_identifier,
-    parse_subject_path_for_metrics,
-    qualify_table_names,
     stream_bi_save_subagents,
-    write_chart_sql_files,
-    write_metrics_csv,
 )
 from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.schemas.agent_models import ScopedContext, SubAgentConfig
-from datus.tools.bi_tools.dashboard_assembler import SelectedSqlCandidate
 
 # ─────────────────────────────────────────────────────────────────
 # normalize_identifier / build_sub_agent_name
@@ -74,27 +63,9 @@ def test_build_sub_agent_name_prefixes_when_starts_with_digit() -> None:
 # ─────────────────────────────────────────────────────────────────
 
 
-def test_parse_subject_path_for_metrics_extracts_dotted_path() -> None:
-    tags = ["unrelated", "subject_tree:superset/sales/q1"]
-    assert parse_subject_path_for_metrics(tags) == "superset.sales.q1"
-
-
-def test_parse_subject_path_for_metrics_returns_none_when_missing() -> None:
-    assert parse_subject_path_for_metrics([]) is None
-    assert parse_subject_path_for_metrics(["other:tag"]) is None
-
-
 # ─────────────────────────────────────────────────────────────────
 # dedupe_values / clean_comment_text
 # ─────────────────────────────────────────────────────────────────
-
-
-def test_dedupe_values_strips_and_preserves_order() -> None:
-    assert dedupe_values([" a", "b", "a", "", "c", " b "]) == ["a", "b", "c"]
-
-
-def test_clean_comment_text_collapses_whitespace_and_newlines() -> None:
-    assert clean_comment_text("foo\n\tbar  baz") == "foo bar baz"
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -102,95 +73,9 @@ def test_clean_comment_text_collapses_whitespace_and_newlines() -> None:
 # ─────────────────────────────────────────────────────────────────
 
 
-def test_qualify_table_names_fills_missing_qualifiers() -> None:
-    agent_config = SimpleNamespace(db_type="duckdb")
-    out = qualify_table_names(
-        ["orders", "shop.orders"],
-        agent_config,
-        catalog="",
-        database="prod",
-        schema="public",
-    )
-    # duckdb dialect uses database.schema.table; ``orders`` gets prefixed,
-    # ``shop.orders`` keeps its own schema and only gets the database filled in.
-    assert out == ["prod.public.orders", "prod.shop.orders"]
-
-
-def test_qualify_table_names_skips_blank_entries() -> None:
-    agent_config = SimpleNamespace(db_type="duckdb")
-    assert qualify_table_names(["", "  "], agent_config, catalog="", database="d", schema="s") == []
-
-
 # ─────────────────────────────────────────────────────────────────
 # ensure_file_name / write_chart_sql_files / write_metrics_csv
 # ─────────────────────────────────────────────────────────────────
-
-
-def _agent_config_with_path(tmp_path: Path) -> SimpleNamespace:
-    """Build a minimal AgentConfig stub exposing the path_manager API used by these helpers."""
-    pm = SimpleNamespace(dashboard_path=lambda: tmp_path)
-    return SimpleNamespace(path_manager=pm)
-
-
-def test_ensure_file_name_creates_platform_subdir(tmp_path: Path) -> None:
-    cfg = _agent_config_with_path(tmp_path)
-    out = ensure_file_name(cfg, "superset", "Sales Overview")
-    assert out.parent == tmp_path / "superset"
-    assert out.parent.exists()
-    assert out.suffix == ".sql"
-    assert "superset_sales_overview" in out.name
-
-
-def test_write_chart_sql_files_groups_by_chart_and_writes_comments(tmp_path: Path) -> None:
-    cfg = _agent_config_with_path(tmp_path)
-    sqls = [
-        SelectedSqlCandidate(chart_id=1, chart_name="A", description="desc", sql="select 1"),
-        SelectedSqlCandidate(chart_id=1, chart_name="A", description=None, sql="select 2;"),
-        SelectedSqlCandidate(chart_id=2, chart_name="B", description=None, sql="select 3"),
-    ]
-    out = write_chart_sql_files(sqls, platform="superset", dashboard_name="Sales", agent_config=cfg)
-    text = out.read_text(encoding="utf-8")
-    # Comment + trailing semicolon normalization.
-    assert "-- Dashboard=Sales;" in text
-    assert "select 1;" in text
-    assert "select 2;" in text  # already had trailing semicolon, preserved
-    assert "select 3;" in text  # trailing semicolon added
-
-
-def test_write_chart_sql_files_returns_none_when_empty(tmp_path: Path) -> None:
-    cfg = _agent_config_with_path(tmp_path)
-    assert write_chart_sql_files([], platform="x", dashboard_name="y", agent_config=cfg) is None
-
-
-def test_write_metrics_csv_creates_question_sql_columns(tmp_path: Path) -> None:
-    cfg = _agent_config_with_path(tmp_path)
-    sqls = [
-        SelectedSqlCandidate(chart_id=10, chart_name="orders", description="day", sql="select count(*)"),
-        SelectedSqlCandidate(chart_id=11, chart_name="users", description=None, sql="select 1"),
-    ]
-    out = write_metrics_csv(sqls, platform="superset", dashboard_name="Sales", agent_config=cfg)
-    assert out.suffix == ".csv"
-    df = pd.read_csv(out)
-    assert list(df.columns) == ["question", "sql"]
-    assert "Dashboard=Sales" in df.iloc[0]["question"]
-    assert "Description=day" in df.iloc[0]["question"]
-
-
-def test_write_metrics_csv_is_idempotent(tmp_path: Path) -> None:
-    cfg = _agent_config_with_path(tmp_path)
-    out = ensure_file_name(cfg, "superset", "Sales", suffix=".csv")
-    out.write_text("preserved", encoding="utf-8")
-    sqls = [SelectedSqlCandidate(chart_id=1, chart_name="x", description=None, sql="select 1")]
-    again = write_metrics_csv(sqls, platform="superset", dashboard_name="Sales", agent_config=cfg)
-    # Existing file is untouched (semantic_model and metrics share the same file).
-    assert again.read_text(encoding="utf-8") == "preserved"
-
-
-def test_build_sql_comment_lines_skips_description_when_blank() -> None:
-    item = SelectedSqlCandidate(chart_id=1, chart_name="A", description=None, sql="select 1")
-    lines = build_sql_comment_lines(item, "Dashboard")
-    assert "-- Dashboard=Dashboard;" in lines
-    assert all("Description=" not in line for line in lines)
 
 
 # ─────────────────────────────────────────────────────────────────

@@ -298,7 +298,7 @@ class SkillMetadata(BaseModel):
         disable_model_invocation: false
         user_invocable: true
         allowed_agents:
-          - gen_dashboard
+          - gen_visual_dashboard
         context: fork
         agent: Explore
         requires_mutable_config: false
@@ -480,7 +480,7 @@ class SkillMetadata(BaseModel):
         whitelist matched against *any* of the supplied identifiers — callers
         typically pass both the node alias (``get_node_name()``) and the
         canonical class name (``get_node_class_name()``) so that a custom
-        subagent alias (e.g. ``my_dashboard`` with ``node_class: gen_dashboard``)
+        subagent alias (e.g. ``my_dashboard`` with ``node_class: gen_visual_dashboard``)
         still matches a whitelist written in terms of the class name.
 
         Args:

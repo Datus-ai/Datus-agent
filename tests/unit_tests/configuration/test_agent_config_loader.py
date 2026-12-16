@@ -8,6 +8,7 @@ Unit tests for datus/configuration/agent_config_loader.py
 CI-level: zero external dependencies, all file I/O is mocked or uses tmp_path.
 """
 
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -546,6 +547,41 @@ class TestLoadAgentConfigResolution:
         )
         (tmp_path / "workspace").mkdir(exist_ok=True)
         return cfg
+
+    @pytest.mark.parametrize(
+        "retired_nodes,expected_models,expected_warnings",
+        [
+            (
+                {"gen_dashboard": {}, "scheduler": {}, "chat": {"model": "mock"}},
+                {"chat": "mock"},
+                ("gen_dashboard", "scheduler"),
+            ),
+            ("scheduler", {}, ("scheduler",)),
+        ],
+    )
+    def test_warns_and_ignores_retired_nodes(
+        self, tmp_path, reset_global_singletons, caplog, retired_nodes, expected_models, expected_warnings
+    ):
+        cfg = self._write_base_yaml(tmp_path, {"school": {"type": "sqlite", "uri": ":memory:"}})
+        document = yaml.safe_load(cfg.read_text())
+        document["agent"]["nodes"] = retired_nodes
+        cfg.write_text(yaml.safe_dump(document))
+
+        with caplog.at_level(logging.WARNING, logger="datus.configuration.agent_config_loader"):
+            agent_config = load_agent_config(config=str(cfg), reload=True)
+
+        assert agent_config.current_datasource == "school"
+        assert {name: node.model for name, node in agent_config.nodes.items()} == expected_models
+        assert all(f"agent.nodes.{name}" in caplog.text for name in expected_warnings)
+
+    def test_unknown_node_type_is_still_invalid(self, tmp_path, reset_global_singletons):
+        cfg = self._write_base_yaml(tmp_path, {})
+        document = yaml.safe_load(cfg.read_text())
+        document["agent"]["nodes"] = {"scheduler": {}, "unknown_node": {}}
+        cfg.write_text(yaml.safe_dump(document))
+
+        with pytest.raises(DatusException, match="unknown_node"):
+            load_agent_config(config=str(cfg), reload=True)
 
     def test_resolves_from_default_flag(self, tmp_path, reset_global_singletons):
         """base has two DBs, one marked ``default: true`` → selected at bootstrap."""

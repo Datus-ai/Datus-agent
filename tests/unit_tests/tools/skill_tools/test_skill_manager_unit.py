@@ -69,16 +69,16 @@ class TestGetAvailableSkills:
     def test_allowed_agents_hides_from_other_agent(self):
         registry = MagicMock()
         registry.get_skill_count.return_value = 1
-        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_dashboard"])]
+        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_visual_dashboard"])]
         manager = SkillManager(registry=registry)
         assert manager.get_available_skills("chat") == []
 
     def test_allowed_agents_exposes_to_listed_agent(self):
         registry = MagicMock()
         registry.get_skill_count.return_value = 1
-        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_dashboard"])]
+        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_visual_dashboard"])]
         manager = SkillManager(registry=registry)
-        skills = manager.get_available_skills("gen_dashboard")
+        skills = manager.get_available_skills("gen_visual_dashboard")
         assert len(skills) == 1
         assert skills[0].name == "test-skill"
 
@@ -88,21 +88,21 @@ class TestGetAvailableSkills:
         registry.list_skills.return_value = [_make_skill(allowed_agents=[])]
         manager = SkillManager(registry=registry)
         assert len(manager.get_available_skills("chat")) == 1
-        assert len(manager.get_available_skills("gen_dashboard")) == 1
+        assert len(manager.get_available_skills("gen_visual_dashboard")) == 1
 
     def test_allowed_agents_matches_via_node_class(self):
         """Alias mismatch should still pass when the canonical class matches."""
         registry = MagicMock()
         registry.get_skill_count.return_value = 1
-        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_dashboard"])]
+        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_visual_dashboard"])]
         manager = SkillManager(registry=registry)
-        skills = manager.get_available_skills("my_dashboard", node_class="gen_dashboard")
+        skills = manager.get_available_skills("my_dashboard", node_class="gen_visual_dashboard")
         assert len(skills) == 1
 
     def test_allowed_agents_hidden_when_both_identifiers_miss(self):
         registry = MagicMock()
         registry.get_skill_count.return_value = 1
-        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_dashboard"])]
+        registry.list_skills.return_value = [_make_skill(allowed_agents=["gen_visual_dashboard"])]
         manager = SkillManager(registry=registry)
         skills = manager.get_available_skills("my_table", node_class="gen_table")
         assert skills == []
@@ -241,13 +241,13 @@ class TestLoadSkill:
         """Alias mismatch with whitelisted class should still pass."""
         registry = MagicMock()
         registry.get_skill_count.return_value = 1
-        registry.get_skill.return_value = _make_skill(allowed_agents=["gen_dashboard"])
+        registry.get_skill.return_value = _make_skill(allowed_agents=["gen_visual_dashboard"])
         registry.load_skill_content.return_value = "# OK"
         manager = SkillManager(registry=registry)
         ok, _msg, content = manager.load_skill(
             "test-skill",
             "my_dashboard",
-            node_class="gen_dashboard",
+            node_class="gen_visual_dashboard",
         )
         assert ok is True
         assert content == "# OK"

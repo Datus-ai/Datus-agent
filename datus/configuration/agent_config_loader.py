@@ -16,6 +16,7 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+_RETIRED_NODE_TYPES = frozenset({"gen_dashboard", "scheduler"})
 
 
 def load_node_config(node_type: str, data: dict) -> NodeConfig:
@@ -388,17 +389,13 @@ def load_agent_config(reload: bool = False, create_if_missing: bool = False, **k
     if "nodes" in agent_raw:
         nodes_raw = agent_raw["nodes"]
         if isinstance(nodes_raw, str):
-            if nodes_raw not in NodeType.ACTION_TYPES:
-                raise DatusException(
-                    ErrorCode.COMMON_FIELD_INVALID,
-                    message_args={
-                        "field_name": "Node Type",
-                        "except_values": set(NodeType.ACTION_TYPES),
-                        "your_value": nodes_raw,
-                    },
-                )
             nodes_raw = {nodes_raw: {}}
         for node_type, cfg in nodes_raw.items():
+            if node_type in _RETIRED_NODE_TYPES:
+                logger.warning(
+                    "Ignoring retired agent.nodes.%s. Use the corresponding managed plugin instead.", node_type
+                )
+                continue
             if node_type not in NodeType.ACTION_TYPES:
                 raise DatusException(
                     ErrorCode.COMMON_FIELD_INVALID,

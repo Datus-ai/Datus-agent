@@ -566,7 +566,7 @@ def scoped_skill_manager(tmp_path, permission_manager):
     skills_dir = tmp_path / "scoped_skills"
     skills_dir.mkdir()
 
-    # Skill only for the "gen_dashboard" subagent.
+    # Skill only for the "gen_visual_dashboard" subagent.
     scoped = skills_dir / "scoped-dashboard"
     scoped.mkdir()
     (scoped / "SKILL.md").write_text(
@@ -574,7 +574,7 @@ def scoped_skill_manager(tmp_path, permission_manager):
 name: scoped-dashboard
 description: Scoped dashboard workflow
 allowed_agents:
-  - gen_dashboard
+  - gen_visual_dashboard
 ---
 
 # Scoped Dashboard
@@ -621,11 +621,11 @@ class TestAllowedAgentsInAgenticNode:
         assert "shared-helper" in xml
 
     def test_allowed_agent_sees_scoped_skill(self, mock_agent_config, scoped_skill_manager):
-        mock_agent_config.agentic_nodes = {"gen_dashboard": {"skills": "*"}}
+        mock_agent_config.agentic_nodes = {"gen_visual_dashboard": {"skills": "*"}}
 
         class DashboardNode(MinimalAgenticNode):
             def get_node_name(self) -> str:
-                return "gen_dashboard"
+                return "gen_visual_dashboard"
 
         node = DashboardNode(
             node_id="scoped2",
@@ -705,7 +705,7 @@ allowed_agents:
         mock_agent_config.agentic_nodes = {"my_dashboard": {"skills": "*"}}
 
         class AliasedDashboardNode(MinimalAgenticNode):
-            NODE_NAME = "gen_dashboard"
+            NODE_NAME = "gen_visual_dashboard"
 
             def get_node_name(self) -> str:
                 return "my_dashboard"
@@ -872,12 +872,6 @@ class TestBuiltinNodeDefaultSkills:
         assert SemanticModelingAgenticNode.DEFAULT_SKILLS is None
         assert SemanticModelingAgenticNode.REQUIRED_SKILLS is None
 
-    def test_gen_dashboard_leaves_defaults_unset(self):
-        """gen_dashboard injects {platform}-dashboard dynamically in setup, not via DEFAULT_SKILLS."""
-        from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
-
-        assert GenDashboardAgenticNode.DEFAULT_SKILLS is None
-
     def test_gen_skill_defaults(self):
         from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 
@@ -917,7 +911,7 @@ class TestSkillAllowedAgentsConsistency:
     """Every skill referenced by a built-in node must whitelist that node.
 
     The node may expose the skill via ``DEFAULT_SKILLS`` (static) or inject it
-    at runtime (e.g. ``gen_dashboard`` picks ``{platform}-dashboard``). In both
+    at runtime. In both
     cases, ``SKILL.md``'s ``allowed_agents`` is the authoritative permission
     gate — a mismatch here means ``load_skill`` gets denied.
     """
@@ -941,9 +935,7 @@ class TestSkillAllowedAgentsConsistency:
             ("gen_job", ["gen-table", "table-validation", "data-migration"]),
             ("gen_table", ["gen-table", "table-validation"]),
             ("semantic_modeling", ["dosi-semantic-authoring"]),
-            ("gen_dashboard", ["bi-validation", "grafana-dashboard", "superset-dashboard"]),
             ("gen_skill", ["create-skill"]),
-            ("scheduler", ["airflow-workflow", "scheduler-validation"]),
         ],
     )
     def test_skill_frontmatter_whitelists_expected_node(self, node_name, skills):
@@ -951,23 +943,6 @@ class TestSkillAllowedAgentsConsistency:
             fm = self._read_skill_frontmatter(skill)
             allowed = fm.get("allowed_agents") or []
             assert node_name in allowed, f"Skill '{skill}' must list '{node_name}' in allowed_agents — got {allowed}"
-
-    def test_dashboard_router_skill_is_not_exposed_to_chat(self):
-        """Dashboard routing is handled by task(type="gen_dashboard"), not a chat-visible skill."""
-        import pathlib
-
-        project_root = pathlib.Path(__file__).resolve().parents[4]
-        skills_dir = project_root / "datus" / "resources" / "skills"
-        manager = SkillManager(config=SkillConfig(directories=[str(skills_dir)]))
-
-        chat_names = {skill.name for skill in manager.get_available_skills("chat")}
-        assert "gen-dashboard" not in chat_names
-        assert "superset-dashboard" not in chat_names
-        assert "grafana-dashboard" not in chat_names
-
-        dashboard_names = {skill.name for skill in manager.get_available_skills("gen_dashboard")}
-        assert "superset-dashboard" in dashboard_names
-        assert "grafana-dashboard" in dashboard_names
 
 
 class BashEnabledNode(MinimalAgenticNode):

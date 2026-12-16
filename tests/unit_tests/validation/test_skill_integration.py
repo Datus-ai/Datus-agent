@@ -14,6 +14,7 @@ import pytest
 from datus.tools.skill_tools.skill_config import SkillConfig, SkillMetadata
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.tools.skill_tools.skill_registry import SkillRegistry
+from datus.validation.report import DBRef, TableTarget, TransferTarget, skill_matches_target
 
 
 class TestSkillMetadataValidatorFields:
@@ -47,6 +48,25 @@ class TestSkillMetadataValidatorFields:
         # Second filter: schema alias → db_schema
         assert m.targets[1].db_schema == "public"
         assert m.targets[1].table_pattern == "rev_*"
+
+    @pytest.mark.parametrize("target_types,matches_table", [(["table", "dashboard"], True), (["dashboard"], False)])
+    def test_retired_target_filters_preserve_validator_scope(self, tmp_path, target_types, matches_table):
+        skill_dir = tmp_path / "validate_delivery"
+        skill_dir.mkdir()
+        targets = "".join(f"  - type: {target_type}\n" for target_type in target_types)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: validate_delivery\ndescription: Validate delivery\nkind: validator\n"
+            "allowed_agents: [gen_table, gen_job]\ntargets:\n"
+            f"{targets}---\nCheck the delivered asset.\n",
+            encoding="utf-8",
+        )
+        registry = SkillRegistry(config=SkillConfig(directories=[str(tmp_path)]))
+        (skill,) = registry.get_validators("gen_table")
+        table = TableTarget(database="warehouse", table="sales")
+        transfer = TransferTarget(source=DBRef(name="staging"), target=table)
+
+        assert skill_matches_target(skill.targets, table) is matches_table
+        assert skill_matches_target(skill.targets, transfer) is False
 
     def test_stray_trigger_key_ignored(self):
         """Legacy `trigger:` in frontmatter is silently dropped (no longer a SkillMetadata field)."""
@@ -140,7 +160,7 @@ body
         assert names == ["v1", "v2"]
 
     def test_allowed_agents_respected(self, registry):
-        names = [s.name for s in registry.get_validators("gen_dashboard")]
+        names = [s.name for s in registry.get_validators("gen_visual_dashboard")]
         assert names == []
 
     def test_off_severity_excluded(self, registry):

@@ -361,7 +361,7 @@ codex:
 
 这部分配置会被用于：
 
-- `chat`、`explore`、`gen_sql`、`gen_visual_report`、`gen_dashboard`、`scheduler` 等内置 agentic 节点
+- `chat`、`explore`、`gen_sql`、`gen_visual_report`、`gen_visual_dashboard`、`gen_job` 等内置 agentic 节点
 - 通过统一 agent TUI（`/agent` 或 `/subagent`）创建的自定义 subagent
 - 把自定义名称 alias 到某个内置节点类的高级手工配置
 
@@ -371,7 +371,7 @@ codex:
 
 - `model`：引用 `agent.models` 中的 provider key
 - `system_prompt`：subagent 名称 / 提示词模板基名
-- `node_class`：要使用的节点实现，例如 `gen_sql`、`gen_visual_report`、`explore`、`gen_table`、`gen_skill`、`gen_dashboard`、`scheduler`
+- `node_class`：要使用的节点实现，例如 `gen_sql`、`gen_visual_report`、`explore`、`gen_table`、`gen_skill`、`gen_visual_dashboard`、`gen_job`
 - `prompt_version`、`prompt_language`
 - `agent_description`
 - `tools`、`mcp`、`skills`
@@ -440,21 +440,10 @@ agent:
         metrics: '@Metrics finance.revenue.daily_revenue'
         sqls: '@Sql finance.revenue.region_rollup'
 
-    sales_dashboard:
-      node_class: gen_dashboard
-      model: claude
-      bi_platform: superset
-      max_turns: 30
-
     semantic_modeling:
       model: claude
       max_turns: 30
 
-    etl_scheduler:
-      node_class: scheduler
-      model: claude
-      scheduler_service: airflow_prod
-      max_turns: 30
 ```
 
 > 上下文压缩（在长会话中自动运行的 minor/major 压缩，使会话保持在模型上下文窗口内）通过 `agent.compact` 配置。其工作方式与可调参数见[上下文压缩](compact.md)。

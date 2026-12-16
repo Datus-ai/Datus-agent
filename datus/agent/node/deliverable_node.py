@@ -4,7 +4,7 @@
 
 """
 Shared base class for deliverable-producing subagents — ``gen_table`` and
-``gen_job`` today; ``gen_dashboard`` and ``scheduler`` join in follow-up chunks.
+``gen_job``.
 
 Centralizes ~85 % of the boilerplate that used to be copy-pasted across nodes:
 tool / filesystem / prompt setup, the stream loop, session handling, and
@@ -37,7 +37,7 @@ class ValidationHookRetryPolicy:
     """:class:`~datus.agent.node.retry_policy.RetryPolicy` driven by ``ValidationHook``.
 
     Used exclusively by :class:`DeliverableAgenticNode` and its subclasses
-    (gen_dashboard, scheduler, gen_table, gen_job). After each stream
+    (gen_table and gen_job). After each stream
     completes, the policy inspects ``hook.final_report`` and reschedules
     with a context-aware retry prompt when a blocking failure is recorded.
 
@@ -97,7 +97,7 @@ class ValidationHookRetryPolicy:
 
 class DeliverableAgenticNode(AgenticNode):
     """Base class for subagents that produce validation-worthy deliverables
-    (tables, transfers, dashboards, charts, datasets, scheduler jobs, ...).
+    (tables and transfers).
 
     Subclasses must set the four class constants below and implement
     :meth:`_setup_domain_tools`. Everything else (including the validation retry
@@ -135,7 +135,6 @@ class DeliverableAgenticNode(AgenticNode):
     DEFAULT_MAX_TURNS: ClassVar[int] = 100
 
     # Default ``result_class`` — gen_table / gen_job use SemanticNodeResult;
-    # gen_dashboard / scheduler override with their specialised models.
     result_class = SemanticNodeResult
 
     # ── constructor ───────────────────────────────────────────────────
@@ -238,8 +237,6 @@ class DeliverableAgenticNode(AgenticNode):
                 registry=registry,
                 model=self.model,
                 db_func_tool=self.db_func_tool,
-                bi_tool=getattr(self, "bi_func_tool", None),
-                scheduler_tool=getattr(self, "scheduler_func_tool", None),
                 skill_validators_enabled=enabled,
             )
 
@@ -366,8 +363,6 @@ class DeliverableAgenticNode(AgenticNode):
         )
 
     def _build_error_result(self, exc: BaseException, ctx: StreamRunContext) -> Any:
-        # Deliverable subclasses (gen_dashboard / scheduler) override
-        # ``_make_error_result`` to return their typed NodeResult.
         return self._make_error_result(
             error=self._format_execution_error(exc),
             action_history_manager=ctx.action_history_manager,
@@ -376,11 +371,6 @@ class DeliverableAgenticNode(AgenticNode):
 
     # ── result construction hooks ─────────────────────────────────────
     #
-    # Subclasses with their own *NodeResult schema (gen_dashboard →
-    # GenDashboardNodeResult, scheduler → SchedulerNodeResult) override these
-    # two hooks. The default returns a :class:`SemanticNodeResult` so gen_table
-    # and gen_job keep working unchanged.
-
     def _make_success_result(
         self,
         *,
@@ -423,8 +413,7 @@ class DeliverableAgenticNode(AgenticNode):
         run the base plan-mode flow, so this stays a focused override) and
         appends any @Table/@Metric/@Sql/@Knowledge references via the shared
         :meth:`AgenticNode._render_at_context_parts`. ``getattr`` keeps it safe
-        for subclasses with narrower Input schemas (e.g. ``GenDashboardNodeInput``
-        omits ``catalog`` / ``db_schema``).
+        for subclasses with narrower input schemas.
         """
         from datus.utils.message_utils import build_structured_content
         from datus.utils.node_utils import resolve_database_name_for_prompt
@@ -432,8 +421,8 @@ class DeliverableAgenticNode(AgenticNode):
         enhanced_parts = []
         # Per-turn datasource/dialect line — the frozen system prompt never
         # carries the current selection. The reminder already merges
-        # catalog/database/schema, superseding the legacy Context line; nodes
-        # without a DB tool (gen_dashboard, scheduler) get an empty reminder
+        # catalog/database/schema, superseding the legacy Context line. Nodes
+        # without a DB tool get an empty reminder
         # and keep the legacy fallback below.
         datasource_reminder = self._build_datasource_reminder(user_input)
         if datasource_reminder:

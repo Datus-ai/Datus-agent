@@ -105,7 +105,7 @@ class SkillManager:
         Args:
             node_name: Agent node name (alias).
             patterns: Optional glob patterns to filter skills (e.g., ``["sql-*"]``).
-            node_class: Canonical node class identifier (e.g. ``gen_dashboard``
+            node_class: Canonical node class identifier (e.g. ``gen_visual_dashboard``
                 for a subagent aliased as ``my_dashboard``). Passed alongside
                 ``node_name`` when matching ``allowed_agents`` so class-level
                 scoping applies to custom aliases.
@@ -175,7 +175,7 @@ class SkillManager:
                 pass False so they can read scoped skills for editing.
             node_class: Canonical class identifier for the current agent,
                 matched against ``allowed_agents`` alongside ``node_name`` so
-                scope rules written in terms of the class (e.g. ``gen_dashboard``)
+                scope rules written in terms of the class (e.g. ``gen_visual_dashboard``)
                 apply to custom aliases.
 
         Returns:

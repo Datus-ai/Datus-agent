@@ -13,8 +13,6 @@ deliverable 之后自动运行。
 |----------|---------------|----------|-----------------|
 | `gen_table` | `execute_ddl` 产出的表 | 表存在 | `table-validation` |
 | `gen_job` | DDL、DML、`transfer_query_result` 产出的表和跨库传输 | 表存在、传输行数一致 | `table-validation`、`transfer-reconciliation` |
-| `gen_dashboard` | BI 工具产出的 dashboard、chart、dataset | BI 资源存在 | `bi-validation` |
-| `scheduler` | submit/update 工具产出的 scheduler job | job 存在且状态不是 failed；如果 runtime 工具可用，还会确定性触发并轮询一次 | `scheduler-validation` |
 
 语义模型和指标生成走自己的发布门禁：`validate_semantic`，以及指标场景里的
 `query_metrics(..., dry_run=True)`。这些流程不使用 `ValidationHook` target。
@@ -25,9 +23,8 @@ deliverable 之后自动运行。
 2. `ValidationHook.on_tool_end` 读取这个 target，加入当前 session。hook 累积的是整次运行，不只是最后一次工具调用。
 3. agent 结束时，`ValidationHook.on_end` 把所有 target 包成一个 `SessionTarget`。
 4. Layer A 运行确定性的代码检查。即使关闭 LLM validator skill，这一层也始终执行。
-5. 对 scheduler job，如果 scheduler 工具暴露 trigger 和 run-history API，hook 会额外执行确定性的 runtime 检查：触发刚提交的 job、轮询对应 run，并在失败时附上日志。
-6. 当 `agent.validation.skill_validators_enabled` 为 true 时，Layer B 会运行匹配的 validator skill。
-7. 只要有 blocking 检查失败，拥有这个 hook 的 subagent 会把一份精简的 validation 失败报告作为下一轮 prompt 继续重试。重试次数由 `agent.validation.max_retries` 限制。重试后仍失败时，节点返回 `success=false`，并带上 `validation_report`。
+5. 当 `agent.validation.skill_validators_enabled` 为 true 时，Layer B 会运行匹配的 validator skill。
+6. 只要有 blocking 检查失败，拥有这个 hook 的 subagent 会把一份精简的 validation 失败报告作为下一轮 prompt 继续重试。重试次数由 `agent.validation.max_retries` 限制。重试后仍失败时，节点返回 `success=false`，并带上 `validation_report`。
 
 Advisory 级别的失败和 warning 会被报告出来，但不会触发重试。
 
@@ -38,8 +35,6 @@ Layer A 是代码层基础设施，用来验证每次运行都应该满足的硬
 - table target 可以被 `describe_table`
 - transfer 的目标表存在
 - 当 transfer 工具上报 source/target 行数时，两边行数一致
-- BI dashboard、chart、dataset 可达
-- scheduler job 存在，且不是已失败状态
 
 Layer B 是用户可扩展的规则层，由 frontmatter 中 `kind: validator` 的 skill 实现。
 Validator skill 不会通过 `load_skill` 加载，也不会作为普通 skill 暴露给主 agent；
@@ -48,11 +43,8 @@ Validator skill 不会通过 `load_skill` 加载，也不会作为普通 skill �
 Validator 子 agent 只能使用只读工具：
 
 - 数据库只读工具，例如 `describe_table`、`read_query`
-- BI 只读工具，例如 `get_dashboard`、`get_chart`、`get_chart_data`、`get_dataset`
-- Scheduler 只读工具，例如 `get_scheduler_job`、`list_job_runs`、`get_run_log`
 
-写入工具和递归 subagent 工具不会暴露给 validator。Scheduler validator 也不应该调用
-`trigger_scheduler_job`；确定性的触发和轮询由 hook 负责。
+写入工具和递归 subagent 工具不会暴露给 validator。
 
 ## 配置 validation
 
@@ -148,10 +140,6 @@ hook 会自动追加 JSON 输出契约。validator 的回答里需要包含一�
 
 - `table`
 - `transfer`
-- `dashboard`
-- `chart`
-- `dataset`
-- `scheduler_job`
 
 表类 target 还支持：
 
@@ -174,14 +162,10 @@ targets:
   - type: table
     schema: marts
     table_pattern: rev_*
-
-# gen_dashboard 产出的任意 dashboard/chart/dataset。
-allowed_agents: [gen_dashboard]
-targets: []
 ```
 
 `allowed_agents` 可以写具体配置出来的 subagent alias，也可以写规范的节点类名，
-例如 `gen_job`、`gen_dashboard`、`scheduler`。
+例如 `gen_job` 或 `gen_table`。
 
 ## 修改内置 validation 规则
 
@@ -190,8 +174,6 @@ targets: []
 
 ```text
 ./.datus/skills/table-validation/SKILL.md
-./.datus/skills/bi-validation/SKILL.md
-./.datus/skills/scheduler-validation/SKILL.md
 ./.datus/skills/transfer-reconciliation/SKILL.md
 ```
 
