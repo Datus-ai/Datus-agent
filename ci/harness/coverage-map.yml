@@ -1939,6 +1939,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/plugins/
         - tests/unit_tests/prompts/
         - tests/unit_tests/schemas/
@@ -2015,6 +2016,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/plugins/
         - tests/unit_tests/prompts/
         - tests/unit_tests/schemas/
@@ -2094,6 +2096,7 @@ execution:
       targets:
         - tests/unit_tests/tools/registry/
         - tests/unit_tests/api/services/test_mcp_service.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/utils/test_mcp_decorators.py
@@ -2219,6 +2222,7 @@ execution:
         - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
         - tests/unit_tests/agent/node/test_sql_summary_agentic_node.py
         - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/storage/reference_template/
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/func_tool/test_reference_template_tools.py
@@ -2229,6 +2233,7 @@ execution:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
@@ -2333,6 +2338,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
@@ -2347,6 +2353,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/schemas/
         - tests/unit_tests/storage/
         - tests/unit_tests/test_mcp_server.py
