@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/agent/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5643,7 +5637,9 @@
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">agent</span><span class="p">:</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">  </span><span class="nt">logging</span><span class="p">:</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">    </span><span class="nt">level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">INFO</span><span class="w">     </span><span class="c1"># DEBUG, INFO, WARNING, ERROR, CRITICAL; case insensitive</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">    </span><span class="nt">timezone</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Asia/Shanghai</span><span class="w">  </span><span class="c1"># optional; defaults to UTC</span>
 </span></code></pre></div>
+<p><code>agent.logging.timezone</code> sets the display time zone for log prefixes, independently of the host or container timezone. Set an IANA name such as <code>Asia/Shanghai</code> or <code>America/New_York</code> to include the numeric UTC offset (e.g. <code>10:02:44 +0800</code>); daylight saving changes are applied automatically. Omitting the setting or using <code>UTC</code> retains the existing UTC format without an offset. Event payload and trace timestamps are unchanged.</p>
 <p>The level priority is explicit <code>--log-level</code> / <code>--debug</code> → <code>DATUS_LOG_LEVEL</code> → <code>agent.logging.level</code> → <code>INFO</code>. <code>--debug</code> means <code>--log-level DEBUG</code>; specifying both is an error. For example, <code>datus-api --config conf/agent.yml --log-level WARNING</code> applies WARNING to both API and Agent business logs. The CLI, API, Gateway, MCP server, web chatbot, and benchmark entrypoints share this resolution. API workers inherit the selected level; rebuilding an Agent does not reset it. Embedded applications can call <code>configure_logging(agent_config=config)</code> at startup.</p>
 <p>The file handler enforces the selected threshold even for third-party loggers. Existing third-party noise suppression remains. Log files use plain text with event fields rendered as key-value pairs; interactive console output writes to stderr. Logging is independent of tracing. Optional <code>agent.logging.redact</code> accepts <code>enabled</code>, <code>fields</code>, and regex <code>patterns</code>, with credential-field redaction enabled by default. See <a href="../../develop/observability/#model-calls-and-available-tools">model-call and tool observability</a> for the collected events and trace controls.</p>
 <h3 id="llm-configuration-two-tier-provider-model">LLM Configuration (Two-Tier Provider Model)<a class="headerlink" href="#llm-configuration-two-tier-provider-model" title="Permanent link">&para;</a></h3>
