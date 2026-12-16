@@ -105,16 +105,26 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def dedupe_trace_refs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the latest row per suite/nodeid/trace-id combination."""
+    """Keep the latest row per suite/nodeid/attempt/trace-id combination.
 
-    selected: dict[tuple[str, str, str], dict[str, Any]] = {}
+    Each pytest-rerunfailures attempt keeps its own row. Token usage is
+    de-duplicated by trace ID separately in ``summarize_rows``.
+    """
+
+    selected: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     for row in rows:
         suite = str(row.get("suite") or "")
         nodeid = str(row.get("nodeid") or "")
         trace_id = str(row.get("trace_id") or "")
-        key = (suite, nodeid, trace_id)
+        key = (suite, nodeid, attempt_number(row.get("attempt")), trace_id)
         selected[key] = row
-    return [selected[key] for key in sorted(selected, key=lambda item: (item[0], item[1], item[2]))]
+    return [selected[key] for key in sorted(selected)]
+
+
+def attempt_number(value: Any) -> int:
+    """Normalize a pytest attempt counter; missing or invalid values mean the first attempt."""
+
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
 
 
 def default_time_bounds(from_start_time: str, to_start_time: str) -> tuple[str, str]:
@@ -194,6 +204,7 @@ def summarize_trace(
         "trace_fetch_status": "fetched",
         **summarize_observations(observations, slow_span_threshold_seconds=slow_span_threshold_seconds),
     }
+    row["trace_observed"] = row["observation_count"] > 0
     if not row.get("trace_url") and row.get("trace_id") and project_id:
         row["trace_url"] = f"{base_url.rstrip('/')}/project/{project_id}/traces/{row['trace_id']}"
     return row
@@ -274,12 +285,20 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     durations: list[float] = []
     tool_spans = generation_spans = agent_spans = failed_spans = observations = 0
     trace_refs = 0
+    trace_expected = trace_observed = missing_expected = 0
     recorded_tokens = []
     seen_traces = set()
+    usage_traces = set()
 
     for row in rows:
         status = str(row.get("trace_fetch_status") or "unknown")
         fetch_status_counts[status] += 1
+        if row.get("trace_expected"):
+            trace_expected += 1
+            if not row.get("trace_id"):
+                missing_expected += 1
+        if row.get("trace_observed"):
+            trace_observed += 1
         if row.get("trace_id"):
             trace_refs += 1
             if row["trace_id"] not in seen_traces and row.get("recorded_tokens") is not None:
@@ -295,17 +314,31 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             durations.append(float(duration))
         for key, value in (row.get("finding_type_counts") or {}).items():
             finding_type_counts[str(key)] += int(value or 0)
-        for key, value in (row.get("token_usage") or {}).items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                token_usage[str(key)] += int(value)
+        # Rerun attempts can share a trace; count the first available usage once.
+        usage = {
+            str(key): int(value)
+            for key, value in (row.get("token_usage") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        usage_key = row.get("trace_id")
+        if not usage or (usage_key and usage_key in usage_traces):
+            continue
+        if usage_key:
+            usage_traces.add(usage_key)
+        token_usage.update(usage)
 
     return {
+        # One row per attempt and trace reference; reruns are counted separately.
         "case_count": len(rows),
+        "unique_case_count": len({(row.get("suite"), row.get("nodeid")) for row in rows}),
         "recorded_tokens": sum(recorded_tokens) if recorded_tokens else None,
         "token_usage_partial": any(
             row.get("token_usage_partial") or row.get("recorded_tokens") is None for row in rows
         ),
         "trace_reference_count": trace_refs,
+        "trace_expected_count": trace_expected,
+        "trace_observed_count": trace_observed,
+        "expected_trace_missing_count": missing_expected,
         "trace_fetch_status_counts": dict(sorted(fetch_status_counts.items())),
         "finding_type_counts": dict(sorted(finding_type_counts.items())),
         "observation_count": observations,
@@ -336,7 +369,11 @@ def _base_trace_row(ref: dict[str, Any]) -> dict[str, Any]:
         "nodeid": ref.get("nodeid"),
         "outcome": ref.get("outcome"),
         "pytest_duration_seconds": ref.get("duration_seconds"),
+        "attempt": attempt_number(ref.get("attempt")),
+        "worker": ref.get("worker"),
         "trace_expected": bool(ref.get("trace_expected")),
+        "trace_reference_captured": bool(ref.get("trace_id")),
+        "trace_observed": False,
         "trace_id": ref.get("trace_id"),
         "trace_url": ref.get("trace_url"),
         "trace_provider": ref.get("trace_provider"),

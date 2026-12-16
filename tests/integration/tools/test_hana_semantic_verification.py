@@ -2,17 +2,21 @@
 
 import os
 from pathlib import Path
+from time import perf_counter
 from unittest.mock import patch
 
 import pytest
+from pydantic import BaseModel
 
 from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.tools.func_tool import DBFuncTool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
+from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import parse_query_result_text
 
+logger = get_logger(__name__)
 pytestmark = [pytest.mark.integration, pytest.mark.nightly]
 
 MODEL = """
@@ -39,17 +43,13 @@ metrics:
 """
 
 
-def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkeypatch):
-    if not os.environ.get("HANA_HOST") or not os.environ.get("HANA_USER") or not os.environ.get("HANA_PASSWORD"):
-        pytest.skip("HANA_HOST, HANA_USER and HANA_PASSWORD are required")
-    testing = pytest.importorskip("datus_hana.testing")
-    if driver := os.environ.get("HANA_TEST_ODBC_DRIVER"):
-        monkeypatch.setenv("DOSI_HANA_ODBC_DRIVER", driver)
-    # config_from_env sets a short connection deadline for readiness probes.
-    # Dosi also uses this field as its query budget. Load the production
-    # datasource default when exercising a cold native metrics query.
-    datasource = testing.config_from_env().model_dump(by_alias=True, exclude={"timeout_seconds"})
-    datasource.update(type="hana", default=True)
+def _verification_config(tmp_path: Path, probe: BaseModel) -> AgentConfig:
+    # The readiness probe has a short connect timeout. Omitting it gives Dosi a
+    # separate 30s execution deadline, shorter than HANA's communication budget.
+    # Use that budget for both native reads rather than racing a still-running
+    # ODBC operation with a retry. This profile belongs only to this live test.
+    datasource = probe.model_dump(by_alias=True)
+    datasource.update(type="hana", default=True, timeout_seconds=datasource["communication_timeout_seconds"])
     config = AgentConfig(
         nodes={"semantic": NodeConfig(model="mock", input=None)},
         home=str(tmp_path / "home"),
@@ -60,6 +60,16 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
         services={"datasources": {"hana_regression": datasource}},
     )
     config.current_datasource = "hana_regression"
+    return config
+
+
+def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkeypatch):
+    if not os.environ.get("HANA_HOST") or not os.environ.get("HANA_USER") or not os.environ.get("HANA_PASSWORD"):
+        pytest.skip("HANA_HOST, HANA_USER and HANA_PASSWORD are required")
+    testing = pytest.importorskip("datus_hana.testing")
+    if driver := os.environ.get("HANA_TEST_ODBC_DRIVER"):
+        monkeypatch.setenv("DOSI_HANA_ODBC_DRIVER", driver)
+    config = _verification_config(tmp_path, testing.config_from_env())
     model_dir = Path(config.project_root) / "subject/semantic_models/hana_regression"
     model_dir.mkdir(parents=True)
     artifact = model_dir / "model.yaml"
@@ -68,12 +78,19 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
     with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
         semantic = SemanticTools(agent_config=config)
 
+    started = perf_counter()
     queried = semantic.query_metrics(metrics=["average_order"], dimensions=["sales.region"], order_by=["region"])
-    assert queried.success, queried.error
+    logger.info(
+        "HANA binding query: success=%s elapsed=%.2fs budget=%.1fs",
+        queried.success,
+        perf_counter() - started,
+        semantic.runtime_connection_config().timeout_seconds,
+    )
+    assert queried.success == 1, queried.error
     parsed = parse_query_result_text(queried.result)
     assert parsed and parsed.result_id
     cached = semantic.get_cached_query_metrics_result(parsed.result_id)
-    assert cached is not None
+    assert isinstance(cached, dict)
     assert cached["columns"] == ["region", "average_order"]
     assert cached["metadata"]["outputs"][0]["column"] == "average_order"
 
@@ -91,7 +108,14 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
             }
         ]
     )
-    assert result.success, result.error
+    assert result.success == 1, result.error
     check = result.result["checks"][0]
-    assert check["status"] == "passed", check
+    logger.info(
+        "HANA verification: metric=%s reference=%s comparison=%s elapsed=%.2fs",
+        check["query_status"],
+        check["reference_status"],
+        check["status"],
+        check["wall_clock_seconds"],
+    )
+    assert check["status"] == "passed", result.result["summary"]["common_reasons"]
     assert check["reference_groups"] == check["metric_groups"] == 1

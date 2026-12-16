@@ -380,6 +380,8 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
         )
         + "Read README.md and metrics.sql. "
         "Document useful order and customer guidance, including order_revenue and its booked filter. "
+        "In the published guidance, cite README.md for both sales and CRM, and metrics.sql for sales. "
+        "Use the exact filenames including extensions, even when citing line numbers. "
         "Summarize with source references and note important unknowns. Do not inspect unrelated_events."
     )
     context = contexts[0]
