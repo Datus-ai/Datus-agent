@@ -982,18 +982,21 @@ class TestInteractionBrokerAllowFreeText:
                     await broker.submit(action_id, [["confirm"]])
                     return
 
-        asyncio.create_task(submit_anything())
-        await broker.request(
-            [
-                InteractionEvent(
-                    title="Plan",
-                    content="...",
-                    choices={"confirm": "Confirm"},
-                    default_choice="confirm",
-                    allow_free_text=True,
-                )
-            ]
-        )
+        async with asyncio.TaskGroup() as tasks:
+            submit_task = tasks.create_task(submit_anything())
+            await broker.request(
+                [
+                    InteractionEvent(
+                        title="Plan",
+                        content="...",
+                        choices={"confirm": "Confirm"},
+                        default_choice="confirm",
+                        allow_free_text=True,
+                    )
+                ],
+                timeout_seconds=1.0,
+            )
+            await submit_task
 
         action = broker._output_queue.get_nowait()
         events = action.input.get("events", []) if isinstance(action.input, dict) else []
