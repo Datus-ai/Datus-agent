@@ -994,6 +994,7 @@ flow_groups:
               - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
             notes: >
               The managed-plugin tests install real source packages only into isolated managed plugin stores (with no
               globally installed fallback), exercise fresh-process entry-point discovery and CLI
