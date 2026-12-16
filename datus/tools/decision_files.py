@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from filelock import FileLock
 
 from datus.schemas.artifact_manifest import ARTIFACT_SLUG_RE
-from datus.schemas.decision import DecisionManifest, DecisionModel
+from datus.schemas.decision import DecisionLabels, DecisionManifest, DecisionModel
 from datus.schemas.decision import model_path as validate_model_path
 from datus.storage.semantic_model.artifact_file import atomic_write_bytes
 from datus.tools.func_tool._visual_artifact_helpers import utc_now_iso
@@ -58,21 +58,23 @@ def _text(value: str, limit: int) -> str:
     return value.strip()
 
 
-def _validate_labels(default_locale: str, labels_by_locale: dict[str, dict[str, str]]) -> None:
+def _validate_labels(default_locale: str, labels_by_locale: dict[str, dict[str, Any]]) -> None:
     if (
         not isinstance(default_locale, str)
         or not isinstance(labels_by_locale, dict)
         or default_locale not in labels_by_locale
         or not all(
-            isinstance(locale, str)
-            and len(locale) <= 40
-            and _LOCALE_TAG.fullmatch(locale)
-            and isinstance(labels, dict)
-            and all(isinstance(key, str) and isinstance(value, str) and value.strip() for key, value in labels.items())
-            for locale, labels in labels_by_locale.items()
+            isinstance(locale, str) and len(locale) <= 40 and _LOCALE_TAG.fullmatch(locale)
+            for locale in labels_by_locale
         )
     ):
         raise ValueError("Invalid decision labels. Expected a label map for each locale, including the default.")
+
+    for labels in labels_by_locale.values():
+        try:
+            DecisionLabels.model_validate(labels)
+        except ValueError as exc:
+            raise ValueError(f"Invalid decision labels: {exc}") from exc
 
 
 class DecisionFiles:
@@ -95,8 +97,7 @@ class DecisionFiles:
         # Local projects can share one global configuration home.
         return self.root
 
-    @contextmanager
-    def _locked(self, slug: str) -> Iterator[tuple[Path, Path]]:
+    def _checked_directory(self, slug: str) -> Path:
         self._require_author_context()
         if not SLUG.fullmatch(slug):
             raise ValueError("Invalid decision slug.")
@@ -105,6 +106,11 @@ class DecisionFiles:
             path = safe_path(self.root, directory / name)
             if self.scope and not self.scope.allows_file(path):
                 raise ValueError("Decision is outside the current file scope.")
+        return directory
+
+    @contextmanager
+    def _locked(self, slug: str) -> Iterator[tuple[Path, Path]]:
+        directory = self._checked_directory(slug)
         state = safe_path(self._state_root(), ".datus")
         state.mkdir(exist_ok=True)
         journal = safe_path(state, f"decision-{slug}.txn")
@@ -167,6 +173,32 @@ class DecisionFiles:
                 staged.rename(directory)
             return self.read_directory(directory)
 
+    def read_by_name(self, name: str) -> dict[str, Any]:
+        """Resolve an exact project display name without guessing a slug or reading unrelated definitions."""
+        self._require_author_context()
+        target = _text(name, 200).casefold()
+        matches: list[DecisionManifest] = []
+        for entry in safe_path(self.root, "decisions").glob("*/manifest.json"):
+            slug = entry.parent.name
+            try:
+                directory = self._checked_directory(slug)
+                manifest = DecisionManifest.model_validate_json((directory / FILES[0]).read_bytes())
+            except (FileNotFoundError, ValueError):
+                # Out-of-scope or invalid entries are not candidates.
+                continue
+            if manifest.slug == slug and manifest.name.casefold() == target:
+                matches.append(manifest)
+        if not matches:
+            raise ValueError("No accessible decision has that exact name. Ask which existing decision to edit.")
+        if len(matches) > 1:
+            choices = [{"slug": m.slug, "description": m.description} for m in matches]
+            raise ValueError(f"Multiple decisions have that name. Ask which to use before editing: {_json(choices)}")
+        # Re-read the complete file set under lock, including any interrupted save.
+        current = self.read_files(matches[0].slug)
+        if current["name"].casefold() != target:
+            raise DecisionConflict("Decision name changed. Resolve the requested name again.")
+        return current
+
     def read_files(self, slug: str) -> dict[str, Any]:
         with self._locked(slug) as (directory, _):
             return self.read_directory(directory)
@@ -196,7 +228,7 @@ class DecisionFiles:
         code: str,
         binding: DecisionModel,
         default_locale: str,
-        labels_by_locale: dict[str, dict[str, str]],
+        labels_by_locale: dict[str, dict[str, Any]],
         base_digest: str,
         name: str | None = None,
         description: str | None = None,
@@ -214,9 +246,22 @@ class DecisionFiles:
                 previous = current["models"][0]
                 if Path(previous["path"]).parts[2] == source and previous["datasource_id"] != binding.datasource_id:
                     raise ValueError("The decision datasource binding changed.")
+            # A new branch can make a list of outcomes in the old summary misleading.
+            # Require the author to review it, but allow an explicitly retained generic description.
+            original = current["labelsByLocale"].get(current["defaultLocale"])
+            if original and current["code"] != code and description is None:
+                before = original["rules"].keys() - {"else"}
+                after = labels_by_locale[default_locale]["rules"].keys() - {"else"}
+                if before != after:
+                    raise ValueError(
+                        "Decision branches changed. Retry save_decision with a description reflecting the new rules. "
+                        "Pass the previous description explicitly only if it still applies."
+                    )
+            # Branch paths and parameter units belong to one definition.
+            previous_labels = current["labelsByLocale"] if current["code"] == code else {}
             display = {
                 "defaultLocale": default_locale,
-                "labelsByLocale": {**current["labelsByLocale"], **labels_by_locale},
+                "labelsByLocale": {**previous_labels, **labels_by_locale},
             }
             manifest = DecisionManifest(
                 kind="decision",

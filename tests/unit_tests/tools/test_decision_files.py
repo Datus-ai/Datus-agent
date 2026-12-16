@@ -59,7 +59,7 @@ def create(store):
         "stock",
         "decision stock for items\n  param floor = 10 range 0..100\n  OK\n",
         "subject/semantic_models/retail/items.yml",
-        {"OK": "Available", "floor": "Minimum Quantity"},
+        {"names": {"OK": "Available"}, "parameters": {"floor": {"label": "Minimum Quantity"}}, "rules": {}},
         draft["fileDigest"],
     )
     assert saved.success == 1, saved.error
@@ -77,13 +77,13 @@ def test_save_uses_request_locale_and_reports_conflicts(store, language, locale,
         "reorder",
         "decision reorder for items\n  REVIEW",
         "subject/semantic_models/retail/items.yml",
-        {"REVIEW": label},
+        {"names": {"REVIEW": label}, "parameters": {}, "rules": {}},
         draft["fileDigest"],
     )
     saved = tools.save_decision(*args)
     assert saved.success == 1, saved.error
     assert saved.result["defaultLocale"] == locale
-    assert saved.result["labelsByLocale"] == {locale: {"REVIEW": label}}
+    assert saved.result["labelsByLocale"] == {locale: {"names": {"REVIEW": label}, "parameters": {}, "rules": {}}}
     conflict = tools.save_decision(*args)
     assert conflict.success == 0
     assert "files changed" in conflict.error
@@ -103,7 +103,9 @@ def test_decision_manifest_tracks_saved_model_and_times(store, monkeypatch):
     tools = DecisionAuthoringTools(store)
     code = "decision stock for items\n  OK\n"
     path = "subject/semantic_models/retail/items.yml"
-    saved = tools.save_decision("stock", code, path, {}, draft["fileDigest"]).result
+    saved = tools.save_decision(
+        "stock", code, path, {"names": {"OK": "Available"}, "parameters": {}, "rules": {}}, draft["fileDigest"]
+    ).result
     assert json.loads(manifest.read_text()) == {
         **initial,
         "updated_at": "2026-11-19T10:22:40Z",
@@ -112,7 +114,7 @@ def test_decision_manifest_tracks_saved_model_and_times(store, monkeypatch):
     }
     other = "subject/semantic_models/retail/other.yaml"
     (store.root / other).write_text((store.root / path).read_text().replace("primary_key: [id]", "primary_key: [qty]"))
-    assert tools.save_decision("stock", code, other, {}, saved["fileDigest"]).success == 1
+    assert tools.save_decision("stock", code, other, saved["labels"], saved["fileDigest"]).success == 1
     assert json.loads(manifest.read_text()) == {
         **initial,
         "updated_at": "2026-11-20T01:00:00Z",
@@ -128,14 +130,16 @@ def test_file_contract_and_concurrent_edits(store):
     assert saved["name"] == "Stock" and saved["decisionName"] == "stock"
     assert saved["defaultLocale"] == "en"
     assert saved["labels"] == saved["labelsByLocale"]["en"]
-    assert saved["labelsByLocale"] == {"en": {"OK": "Available", "floor": "Minimum Quantity"}}
+    assert saved["labelsByLocale"] == {
+        "en": {"names": {"OK": "Available"}, "parameters": {"floor": {"label": "Minimum Quantity"}}, "rules": {}}
+    }
     assert set(p.name for p in (store.root / "decisions/stock").iterdir()) == set(files.FILES)
     tools = DecisionAuthoringTools(store)
     assert not tools.start_new_decision("stock", "Other", "Other").success
 
     def update(name):
         return tools.save_decision(
-            "stock", saved["code"], saved["models"][0]["path"], {}, saved["fileDigest"], name=name
+            "stock", saved["code"], saved["models"][0]["path"], saved["labels"], saved["fileDigest"], name=name
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -188,7 +192,7 @@ def test_manual_labels_cannot_override_project_binding(store):
     saved = create(store)
     labels = store.root / "decisions/stock/labels.json"
     labels.write_text(
-        '{"defaultLocale":"en","labelsByLocale":{"en":{"OK":"Available"}},"slug":"other","models":[{"datasource_id":"other","path":"other.yml"}]}'
+        '{"defaultLocale":"en","labelsByLocale":{"en":{"names": {"OK":"Available"}, "parameters": {}, "rules": {}}},"slug":"other","models":[{"datasource_id":"other","path":"other.yml"}]}'
     )
     read = store.read_files("stock")
     assert read["slug"] == "stock" and read["models"] == saved["models"]
@@ -241,7 +245,17 @@ def test_installed_engine_project_decision(store):
     tools = DecisionAuthoringTools(store)
     draft = tools.start_new_decision("stock", "Stock", "Review low stock").result
     code = "decision stock for items\n  param floor = 10\n  if quantity() < floor then LOW\n  else OK\n  expect LOW.share <= 0.5\n"
-    saved = tools.save_decision("stock", code, relative, {}, draft["fileDigest"])
+    saved = tools.save_decision(
+        "stock",
+        code,
+        relative,
+        {
+            "names": {"LOW": "Reorder", "OK": "Available"},
+            "parameters": {"floor": {"label": "Stock", "comparison": "lt"}},
+            "rules": {"1": "Stock below {floor}"},
+        },
+        draft["fileDigest"],
+    )
     assert saved.success == 1, saved.error
     detail = decision.detail(store, "stock")
     sample = Preview(digest=detail["previewDigest"], as_of="2026-12-01", keys={"id": [1, 2]})
@@ -314,3 +328,83 @@ def test_evaluate_validates_sample_against_saved_definition(store):
     for keys in ({"other": 1}, {"id": []}, {"id": list(range(101))}):
         with pytest.raises(ValueError, match="keys|key fields"):
             decision.evaluate(store, "stock", sample.model_copy(update={"keys": keys}), {})
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"names": {"LOW": "Reorder"}}, "OK"),
+        ({"rules": {"2": "Below target"}}, "ordered condition IDs"),
+        ({"rules": {"1": "Below {missing}"}}, "placeholder"),
+        ({"rules": {"1": "Stock at most {limit}"}}, "strict wording"),
+        ({"rules": {"1": "库存为 {limit} 以下"}}, "strict wording"),
+        (
+            {"rules": {"1": "增加 {limit} 以上"}, "parameters": {"limit": {"label": "增幅", "comparison": "gt"}}},
+            "strict wording",
+        ),
+        ({"parameters": {}}, "labels.parameters"),
+        ({"parameters": {"limit": {"label": "Amount", "format": "percent", "unit": "%"}}}, "unit"),
+        ({"parameters": {"limit": {"label": "Amount", "comparison": "<"}}}, "comparison"),
+    ],
+)
+def test_invalid_presentation_does_not_write(store, change, expected):
+    tools = DecisionAuthoringTools(store)
+    draft = tools.start_new_decision("stock", "Stock", "Check").result
+    labels = {
+        "names": {"LOW": "Reorder", "OK": "Stock available"},
+        "rules": {"1": "Stock below {limit}"},
+        "parameters": {"limit": {"label": "Stock", "comparison": "lt"}},
+        **change,
+    }
+    code = "decision stock for items\n  param limit = 10\n  if quantity() < limit then LOW\n  else OK\n"
+    result = tools.save_decision("stock", code, "subject/semantic_models/retail/items.yml", labels, draft["fileDigest"])
+    assert not result.success
+    assert expected in result.error
+    assert store.read_files("stock")["fileDigest"] == draft["fileDigest"]
+
+
+def test_fresh_session_revises_decision_by_display_name(store):
+    initial = create(store)
+    tools = DecisionAuthoringTools(store)
+    current = tools.read_decision(decision_name="Stock").result
+    assert current["slug"] == "stock"
+    assert current["fileDigest"] == initial["fileDigest"]
+    code = "decision stock for items\n  param floor = 20\n  if quantity() < floor then LOW\n  else OK\n"
+    labels = {
+        "names": {**initial["labels"]["names"], "LOW": "Reorder"},
+        "parameters": {"floor": {"label": "Minimum Quantity", "comparison": "lt"}},
+        "rules": {"1": "Fewer than {floor} units remain."},
+    }
+    args = (current["slug"], code, current["models"][0]["path"], labels, current["fileDigest"])
+    missing = tools.save_decision(*args)
+    assert not missing.success and "description" in missing.error
+    assert store.read_files("stock") == current
+
+    description = "Flag items to reorder when stock falls below the minimum."
+    revised = tools.save_decision(*args, description=description)
+    assert revised.success == 1, revised.error
+    saved = store.read_files("stock")
+    assert saved["code"] == code
+    assert saved["description"] == description
+    assert saved["labelsByLocale"] == {"en": labels}
+    assert saved["fileDigest"] != initial["fileDigest"]
+    for field in ("slug", "name", "created_at", "models", "datasource_ids"):
+        assert saved[field] == current[field]
+    assert not tools.save_decision(*args, description="Stale edit").success
+    assert store.read_files("stock") == saved
+
+
+def test_resolve_title_requires_one_visible_match(store):
+    tools = DecisionAuthoringTools(store)
+    tools.start_new_decision("sales", "商品推广", "Retail")
+    tools.start_new_decision("others", "商品推广", "Online")
+    assert not tools.read_decision(decision_name="推广").success
+    assert not tools.read_decision("sales", "商品推广").success
+    ambiguous = tools.read_decision(decision_name="商品推广")
+    assert not ambiguous.success
+    assert "Retail" in ambiguous.error and "Online" in ambiguous.error
+    store.scope = SimpleNamespace(allows_file=lambda p: p.parent.name == "sales")
+    resolved = tools.read_decision(decision_name="商品推广")
+    assert resolved.success and resolved.result["slug"] == "sales"
+    store.scope = SimpleNamespace(allows_file=lambda p: False)
+    assert not tools.read_decision(decision_name="商品推广").success

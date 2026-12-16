@@ -64,6 +64,12 @@ async def test_system_prompt_separates_replies_from_saved_label_values(real_agen
     node = create_interactive_node("decision_analysis", real_agent_config)
     try:
         instructions, response_language = node._get_system_prompt().split("# Response Language")
+        assert "empty sample keys never mean all subjects" in instructions
+        assert "without requiring database IDs" in instructions
+        assert "read_decision with decision_name" in instructions
+        assert "skip the new-decision interview" in instructions
+        assert "unique exact match" in instructions
+        assert "original trial date, raw parameters and fileDigest" in instructions
         assert "directive for replies, explanatory prose" in instructions
         assert "saved label values in the locale specified by save_decision" in instructions
         assert "Chinese (zh-CN)" in response_language

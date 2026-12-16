@@ -178,7 +178,7 @@ def detail(
     requested = next(
         (labels for tag, labels in labels_by_locale.items() if locale and tag.lower() == locale.lower()), {}
     )
-    view["labels"] = {**labels_by_locale.get(default_locale, {}), **requested}
+    view["labels"] = requested or labels_by_locale.get(default_locale, {"names": {}, "parameters": {}, "rules": {}})
     if resolve_catalog_types and catalog:
         table, fields = catalog
         # Read metadata only for the resolved datasource, outside the plan cache.
