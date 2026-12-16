@@ -82,3 +82,29 @@ class Evaluation(BaseModel):
 
 class Preview(Evaluation):
     digest: str
+
+
+class ParameterLabel(BaseModel):
+    """A comparison describes the business quantity, e.g. a relative decline."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1)
+    label: str
+    comparison: Literal["gt", "gte", "lt", "lte", "eq", "ne"] | None = None
+    format: Literal["percent", "number"] = "number"
+    unit: str | None = None
+    advanced: bool = False
+
+    @model_validator(mode="after")
+    def validate_unit(self) -> "ParameterLabel":
+        if self.format == "percent" and self.unit:
+            raise ValueError("Percent already includes its unit. Omit unit.")
+        return self
+
+
+class DecisionLabels(BaseModel):
+    """Localized presentation of a complete, ordered decision."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1)
+    names: dict[str, str]
+    rules: dict[str, str]
+    parameters: dict[str, ParameterLabel]

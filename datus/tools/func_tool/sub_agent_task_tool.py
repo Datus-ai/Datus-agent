@@ -120,8 +120,12 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "Returns JSON with {response, markdown_report, tokens_used}."
     ),
     "decision_analysis": (
-        "Create, revise and preview a saved decision. Pass decision_datasource with the exact project "
-        "datasource identifier, including on resume. Supply verified sample keys and the as-of date for trials. "
+        "Create, revise and preview a saved decision. For edits, delegate the original title and requested "
+        "changes directly. The specialist can resolve the exact title via read_decision(decision_name=...). "
+        "Pass decision_datasource with the exact project "
+        "datasource identifier, including on resume. For trials without subjects, first ask which names to check. "
+        "Resolve names via authorized read-only lookups on the bound datasource. Clarify ambiguous matches, "
+        "never guess IDs or default to all. Pass verified keys, original date, raw parameters and fileDigest. "
         "Keep fixed time windows literal unless the user explicitly requests adjustable periods."
     ),
     "gen_visual_report": (

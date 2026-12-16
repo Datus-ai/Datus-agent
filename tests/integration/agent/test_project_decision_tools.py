@@ -59,12 +59,14 @@ datasets:
             decision_slug=draft["slug"],
             code="decision stock for items\n  OK",
             model_path="subject/semantic_models/stock/items.yml",
-            labels={"OK": "在庫あり"},
+            labels={"names": {"OK": "在庫あり"}, "parameters": {}, "rules": {}},
             base_digest=draft["fileDigest"],
         )
         assert saved["defaultLocale"] == "ja"
-        assert saved["labelsByLocale"] == {"ja": {"OK": "在庫あり"}}
+        assert saved["labelsByLocale"] == {"ja": {"names": {"OK": "在庫あり"}, "parameters": {}, "rules": {}}}
+        by_name = await invoke("read_decision", decision_name="Stock")
         read = await invoke("read_decision", decision_slug="stock")
+        assert by_name == read
         assert read["fileDigest"] == saved["fileDigest"]
         assert read["code"] == saved["code"]
         folder = tmp_path / "decisions/stock"

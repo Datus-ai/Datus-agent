@@ -473,6 +473,12 @@ class TestResolveNodeType:
         assert node_type == NodeType.TYPE_ASK_METRICS
         assert node_name == "ask_metrics"
 
+    def test_decision_trials_resolve_names_before_delegation(self, task_tool):
+        description = BUILTIN_SUBAGENT_DESCRIPTIONS["decision_analysis"]
+        assert "authorized read-only lookups" in description
+        assert "never guess IDs or default to all" in description
+        assert description in task_tool.available_tools()[0].description
+
     def test_semantic_modeling_description_is_advertised(self, task_tool):
         semantic_description = BUILTIN_SUBAGENT_DESCRIPTIONS["semantic_modeling"]
         assert "Dosi" in semantic_description
