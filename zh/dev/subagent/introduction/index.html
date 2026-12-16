@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/introduction/">
       
       
         <link rel="prev" href="../../cli/other_commands/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4505,10 +4499,6 @@
       
         
       
-        
-      
-        
-      
     
     
     
@@ -4567,62 +4557,6 @@
     
   
     数据库适配器
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/bi_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    BI 适配器
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/scheduler_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Scheduler 适配器
   
 
     
@@ -5327,10 +5261,8 @@
 <li><code>gen_skill</code>：skill 创建与优化</li>
 <li><code>gen_visual_dashboard</code>：在 <code>dashboards/&lt;slug&gt;/</code> 下产出参数化可视化看板</li>
 </ol>
-<p>Airflow 调度及 Superset 等外部 BI 操作不再属于 subagent 类型，而是由主
-agent 直接使用已安装 plugin 及其内置 skill 完成。代码中暂时保留
-<code>SchedulerAgenticNode</code> 和 <code>GenDashboardAgenticNode</code> 的旧实现，但它们不能再
-作为内置或自定义 subagent 被发现和执行。</p>
+<p>主 agent 通过已安装的 plugin 及其内置 skill 执行
+<a href="../../plugin/airflow/">Airflow 调度</a>和 Superset 等外部 BI 操作。</p>
 <p>详细说明见 <a href="../builtin_subagents/">内置 subagent</a>。</p>
 <h2 id="subagent_3">自定义 Subagent<a class="headerlink" href="#subagent_3" title="Permanent link">&para;</a></h2>
 <p>自定义 subagent 配置在 <code>agent.agentic_nodes</code> 下。</p>

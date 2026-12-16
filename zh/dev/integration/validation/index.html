@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/integration/validation/">
       
       
         <link rel="prev" href="../mcp/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/integration/validation/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/integration/validation/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/integration/validation/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/integration/validation/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4351,10 +4345,6 @@
       
         
       
-        
-      
-        
-      
     
     
     
@@ -4413,62 +4403,6 @@
     
   
     数据库适配器
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/bi_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    BI 适配器
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adapters/scheduler_adapters/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Scheduler 适配器
   
 
     
@@ -5268,18 +5202,6 @@ deliverable 之后自动运行。</p>
 <td>表存在、传输行数一致</td>
 <td><code>table-validation</code>、<code>transfer-reconciliation</code></td>
 </tr>
-<tr>
-<td><code>gen_dashboard</code></td>
-<td>BI 工具产出的 dashboard、chart、dataset</td>
-<td>BI 资源存在</td>
-<td><code>bi-validation</code></td>
-</tr>
-<tr>
-<td><code>scheduler</code></td>
-<td>submit/update 工具产出的 scheduler job</td>
-<td>job 存在且状态不是 failed；如果 runtime 工具可用，还会确定性触发并轮询一次</td>
-<td><code>scheduler-validation</code></td>
-</tr>
 </tbody>
 </table>
 <p>语义模型和指标生成走自己的发布门禁：<code>validate_semantic</code>，以及指标场景里的
@@ -5290,7 +5212,6 @@ deliverable 之后自动运行。</p>
 <li><code>ValidationHook.on_tool_end</code> 读取这个 target，加入当前 session。hook 累积的是整次运行，不只是最后一次工具调用。</li>
 <li>agent 结束时，<code>ValidationHook.on_end</code> 把所有 target 包成一个 <code>SessionTarget</code>。</li>
 <li>Layer A 运行确定性的代码检查。即使关闭 LLM validator skill，这一层也始终执行。</li>
-<li>对 scheduler job，如果 scheduler 工具暴露 trigger 和 run-history API，hook 会额外执行确定性的 runtime 检查：触发刚提交的 job、轮询对应 run，并在失败时附上日志。</li>
 <li>当 <code>agent.validation.skill_validators_enabled</code> 为 true 时，Layer B 会运行匹配的 validator skill。</li>
 <li>只要有 blocking 检查失败，拥有这个 hook 的 subagent 会把一份精简的 validation 失败报告作为下一轮 prompt 继续重试。重试次数由 <code>agent.validation.max_retries</code> 限制。重试后仍失败时，节点返回 <code>success=false</code>，并带上 <code>validation_report</code>。</li>
 </ol>
@@ -5301,8 +5222,6 @@ deliverable 之后自动运行。</p>
 <li>table target 可以被 <code>describe_table</code></li>
 <li>transfer 的目标表存在</li>
 <li>当 transfer 工具上报 source/target 行数时，两边行数一致</li>
-<li>BI dashboard、chart、dataset 可达</li>
-<li>scheduler job 存在，且不是已失败状态</li>
 </ul>
 <p>Layer B 是用户可扩展的规则层，由 frontmatter 中 <code>kind: validator</code> 的 skill 实现。
 Validator skill 不会通过 <code>load_skill</code> 加载，也不会作为普通 skill 暴露给主 agent；
@@ -5310,11 +5229,8 @@ Validator skill 不会通过 <code>load_skill</code> 加载，也不会作为普
 <p>Validator 子 agent 只能使用只读工具：</p>
 <ul>
 <li>数据库只读工具，例如 <code>describe_table</code>、<code>read_query</code></li>
-<li>BI 只读工具，例如 <code>get_dashboard</code>、<code>get_chart</code>、<code>get_chart_data</code>、<code>get_dataset</code></li>
-<li>Scheduler 只读工具，例如 <code>get_scheduler_job</code>、<code>list_job_runs</code>、<code>get_run_log</code></li>
 </ul>
-<p>写入工具和递归 subagent 工具不会暴露给 validator。Scheduler validator 也不应该调用
-<code>trigger_scheduler_job</code>；确定性的触发和轮询由 hook 负责。</p>
+<p>写入工具和递归 subagent 工具不会暴露给 validator。</p>
 <h2 id="validation">配置 validation<a class="headerlink" href="#validation" title="Permanent link">&para;</a></h2>
 <p>在 <code>agent.yml</code> 中配置：</p>
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">agent</span><span class="p">:</span>
@@ -5390,10 +5306,6 @@ Validator skill 不会通过 <code>load_skill</code> 加载，也不会作为普
 <ul>
 <li><code>table</code></li>
 <li><code>transfer</code></li>
-<li><code>dashboard</code></li>
-<li><code>chart</code></li>
-<li><code>dataset</code></li>
-<li><code>scheduler_job</code></li>
 </ul>
 <p>表类 target 还支持：</p>
 <ul>
@@ -5414,20 +5326,14 @@ Validator skill 不会通过 <code>load_skill</code> 加载，也不会作为普
 </span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">table</span>
 </span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a><span class="w">    </span><span class="nt">schema</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">marts</span>
 </span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a><span class="w">    </span><span class="nt">table_pattern</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">rev_*</span>
-</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>
-</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a><span class="c1"># gen_dashboard 产出的任意 dashboard/chart/dataset。</span>
-</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="nt">allowed_agents</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">gen_dashboard</span><span class="p p-Indicator">]</span>
-</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="nt">targets</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[]</span>
 </span></code></pre></div>
 <p><code>allowed_agents</code> 可以写具体配置出来的 subagent alias，也可以写规范的节点类名，
-例如 <code>gen_job</code>、<code>gen_dashboard</code>、<code>scheduler</code>。</p>
+例如 <code>gen_job</code> 或 <code>gen_table</code>。</p>
 <h2 id="validation_1">修改内置 validation 规则<a class="headerlink" href="#validation_1" title="Permanent link">&para;</a></h2>
 <p>如果只想在某个项目里修改内置 validator，把内置 skill 复制到项目级 skill 目录，并保持相同
 <code>name</code>：</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>./.datus/skills/table-validation/SKILL.md
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>./.datus/skills/bi-validation/SKILL.md
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>./.datus/skills/scheduler-validation/SKILL.md
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>./.datus/skills/transfer-reconciliation/SKILL.md
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>./.datus/skills/transfer-reconciliation/SKILL.md
 </span></code></pre></div>
 <p>修改时保留 <code>kind: validator</code>、正确的 <code>allowed_agents</code>，以及符合预期的 <code>targets</code>
 过滤条件。改完后重启 Datus 或重新打开对应 subagent，让 skill registry 重新扫描文件。</p>
