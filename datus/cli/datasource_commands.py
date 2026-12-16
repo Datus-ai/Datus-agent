@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from datus.cli.cli_styles import print_error, print_info, print_success, print_warning
 from datus.cli.datasource_app import DatasourceApp, DatasourceSelection
-from datus.cli.datasource_manager import serialize_services_section
+from datus.cli.datasource_manager import save_datasources
 from datus.cli.init_util import detect_db_connectivity
 from datus.configuration.agent_config import DbConfig
 from datus.utils.loggings import get_logger
@@ -303,8 +303,7 @@ class DatasourceCommands:
             from datus.configuration.agent_config_loader import configuration_manager
 
             mgr = configuration_manager()
-            services_section = serialize_services_section(self.cli.agent_config.services)
-            mgr.update(updates={"services": services_section}, delete_old_key=True)
+            save_datasources(mgr, self.cli.agent_config.services)
             return True
         except Exception as e:
             print_error(self.console, f"Failed to save configuration: {e}")

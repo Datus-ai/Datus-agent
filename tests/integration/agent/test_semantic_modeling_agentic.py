@@ -220,9 +220,8 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert len(rows) == 1
     assert float(rows[0]["revenue"]) == 450.0
 
-    from datus.cli.bootstrap_bi_streams import _validate_semantic_model_sync
-
-    assert _validate_semantic_model_sync(config) == (True, None)
+    validated = node.semantic_tools.validate_semantic(scope="all")
+    assert validated.success == 1, validated.error
 
     semantic_rag = SemanticDatasetRAG(config)
     metric_rag = MetricRAG(config)

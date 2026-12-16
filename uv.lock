@@ -586,9 +586,7 @@ dependencies = [
     { name = "beautifulsoup4" },
     { name = "charset-normalizer" },
     { name = "cuid2" },
-    { name = "datus-bi-core" },
     { name = "datus-db-core" },
-    { name = "datus-scheduler-core" },
     { name = "datus-storage-base" },
     { name = "defusedxml" },
     { name = "dosi-engine" },
@@ -676,9 +674,7 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "charset-normalizer", specifier = ">=3.4.2" },
     { name = "cuid2", specifier = ">=2.0.1,<3" },
-    { name = "datus-bi-core", specifier = ">=0.1.2" },
     { name = "datus-db-core", specifier = ">=0.1.13" },
-    { name = "datus-scheduler-core", specifier = ">=0.1.1" },
     { name = "datus-storage-base", specifier = ">=0.1.8,<0.2.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "dosi-engine", specifier = "==0.2.3" },
@@ -759,18 +755,6 @@ dev = [
     { name = "xlwt", specifier = ">=1.3.0" },
 ]
 
-[[package]]
-name = "datus-bi-core"
-version = "0.1.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "httpx" },
-    { name = "pydantic" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/16/27/3816880d04d41e850b7971c0874fe144b3275fe85e8143fd603d8b3a89ef/datus_bi_core-0.1.2.tar.gz", hash = "sha256:cbd3c5a76ae6331eb50dac416cf767a043f59b56c55bed5774850cdf21ed9204", size = 5829, upload-time = "2026-04-24T09:44:40.843Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/27/a7/957f95842b4b59e03660aedcf37fb8d7e11afec65b0383477a5e5a1e9c32/datus_bi_core-0.1.2-py3-none-any.whl", hash = "sha256:eb964a4c40ec1e5f7a68814032eb5fbbc21f572a600bae146a8e9a43b7fa90a6", size = 6490, upload-time = "2026-04-24T09:44:39.764Z" },
-]
 
 [[package]]
 name = "datus-db-core"
@@ -785,17 +769,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/80/35/d5169d5e42ee9b13903165e5046bb65724d3542c2203274fd082d93e7b98/datus_db_core-0.1.13-py3-none-any.whl", hash = "sha256:6e555b482332e23d3cf11b09f45fb4e0da6feb0764f311e958c17be183f2579b", size = 46079, upload-time = "2026-12-04T04:56:58.198Z" },
 ]
 
-[[package]]
-name = "datus-scheduler-core"
-version = "0.1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pydantic" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c2/07/122db09074a25db1dc29475044abc5fb2eb5dbd4a461063738c5762f492a/datus_scheduler_core-0.1.1.tar.gz", hash = "sha256:15eb35fbec842c6ba60f6e7d36ab105a581cd8e3739061313e1c0df946e62b73", size = 9252, upload-time = "2026-04-24T09:33:20.306Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/c6/8de2c93f13b243993bd5830a6f4149ce41b6f8fe1fc8f4c6bd04a791f6ec/datus_scheduler_core-0.1.1-py3-none-any.whl", hash = "sha256:87072bbc88844726876b0e5347f08d919c322cc91398bdd069fbfdebaf165903", size = 11953, upload-time = "2026-04-24T09:33:18.889Z" },
-]
 
 [[package]]
 name = "datus-storage-base"

@@ -378,21 +378,10 @@ Live core uses `CI_DEEPSEEK_MODEL_NAME`. The workflow exports the GitHub secret 
   entry were replaced by the production-loop HTTP acceptance test. Other plan
   interaction tests remain.
 
-### BI repair acceptance
+### Managed plugin acceptance
 
-Changes to BI tools, validation, Superset authoring/validation skills, their tests,
-dependencies, or CI select `Superset Product Tests` in the product test plan. Scheduled
-Nightly runs this group; it is not a merge-queue dependency. The PR-only `Code Quality`
-workflow publishes the lightweight `Merge Queue Gate` context in a job without a
-checkout or reusable workflow call. The local `ci/bi_gate.py` diagnostic tool uses
-pinned BI and plugin fixtures and dynamically allocated loopback Docker ports;
-its reusable GitHub Actions workflow has been removed.
-It runs the deterministic chart repair/delete contract, managed plugin installation,
-and real-model dashboard creation. Missing, skipped, or failed execution receipts fail the gate.
-
-Nightly runs the same deterministic repair contract. Its trace plugin captures BI
-session references inside child tasks and writes resource coordinates, tool result
-shapes, validation targets/checks, and outcomes to `nightly-bi-evidence/`. Prompts,
-SQL text, Bash arguments, credentials, and data rows are excluded. Local execution
-can use `.venv/bin/python ci/bi_gate.py run --work /absolute/new/directory`; installed
-BI packages and Chromium, Docker, source fixtures, and `DEEPSEEK_API_KEY` are required.
+The Superset nightly suites install the managed plugin and verify SQL export,
+the dashboard-bootstrap confirmation boundary, and the persisted agent pair.
+The Airflow nightly suite verifies the version returned through chat against
+the server's REST API. Both use Docker Compose definitions from the adapter
+checkouts and record pytest results with the nightly trace reference plugin.

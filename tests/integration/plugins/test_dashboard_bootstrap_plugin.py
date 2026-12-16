@@ -11,24 +11,18 @@ import importlib.util
 import io
 import json
 import os
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import requests
 import yaml
-from datus_bi_core import ChartSpec, DashboardSpec, DatasetSpec
-from rich.console import Console
 
-from datus.cli.bootstrap_bi_picker import BootstrapBiPicker
 from datus.cli.bootstrap_bi_subagents import build_sub_agent_name
 from datus.configuration.agent_config_loader import load_agent_config
 from tests.conftest import TEST_CONF_DIR
-from tests.integration.tools.test_bi_dashboard import (
-    _create_adapter,
-    _ensure_seed_dashboard,
-    _find_superset_database_id,
-)
 
 
 def _print_mode_tool_calls(stdout: str) -> list[dict]:
@@ -101,45 +95,115 @@ def _llm_agent_document(home: Path, workspace: Path, superset_url: str) -> dict:
         "schema": "public",
         "default": True,
     }
-    agent["services"]["bi_platforms"]["superset"]["api_base_url"] = superset_url
     return document
 
 
-def _seed_dashboard(superset_url: str) -> tuple[int, str]:
-    config = load_agent_config(
-        config=str(TEST_CONF_DIR / "agent.yml"),
-        datasource="superset",
-        reload=True,
-        force=True,
-        yes=True,
-    )
-    config.dashboard_config["superset"].api_base_url = superset_url
+@contextmanager
+def _seed_dashboard(
+    superset_url: str,
+    title: str,
+    charts: list[tuple[str, str, str]],
+    *,
+    postgres_host: str = "postgres",
+    postgres_port: int = 5432,
+) -> Iterator[tuple[int, str]]:
+    """Create and clean up the Superset objects owned by this test."""
+    with requests.Session() as session, ExitStack() as cleanup:
 
-    database = config.services.datasources["superset"]
-    database.host = os.environ.get("SUPERSET_POSTGRES_HOST", database.host)
-    database.port = os.environ.get("SUPERSET_POSTGRES_PORT", "5433")
-    database.username = "superset"
-    database.password = "superset"
-    database.database = "superset_examples"
-    database.schema = "public"
+        def request(method: str, path: str, **kwargs) -> dict:
+            response = session.request(method, f"{superset_url}/api/v1/{path}", timeout=30, **kwargs)
+            response.raise_for_status()
+            return response.json() if response.content else {}
 
-    item = {
-        "platform": "superset",
-        "api_base_url": superset_url,
-        "dashboard_url": f"{superset_url}/superset/dashboard/datus-nightly-placeholder/",
-        "dialect": "postgresql",
-        "seed_dashboard": True,
-    }
-    picker = BootstrapBiPicker(config, Console(log_path=False, force_terminal=False))
-    adapter = _create_adapter(picker, config, item)
-    try:
-        _ensure_seed_dashboard(adapter, item)
-        dashboard_id = int(adapter.parse_dashboard_id(item["dashboard_url"]))
-        dashboard = adapter.get_dashboard_info(dashboard_id)
-        assert int(dashboard.id) == dashboard_id
-        return dashboard_id, dashboard.name
-    finally:
-        adapter.close()
+        login = request("POST", "security/login", json={"username": "admin", "password": "admin", "provider": "db"})
+        session.headers.update(Authorization=f"Bearer {login['access_token']}", Referer=superset_url)
+        session.headers["X-CSRFToken"] = request("GET", "security/csrf_token/")["result"]
+
+        def create(resource: str, payload: dict) -> int:
+            response = request("POST", f"{resource}/", json=payload)
+            entity_id = response.get("id") or response.get("result", {}).get("id")
+            if entity_id is None and resource == "database":
+                matches = request(
+                    "GET",
+                    "database/",
+                    params={
+                        "q": json.dumps(
+                            {"filters": [{"col": "database_name", "opr": "eq", "value": payload["database_name"]}]}
+                        )
+                    },
+                )["result"]
+                (match,) = matches
+                entity_id = match["id"]
+            assert entity_id, f"Missing id on created {resource}"
+            cleanup.callback(request, "DELETE", f"{resource}/{entity_id}")
+            return int(entity_id)
+
+        db_id = create(
+            "database",
+            {
+                "database_name": f"nightly_bootstrap_{uuid4().hex[:10]}",
+                "sqlalchemy_uri": f"postgresql+psycopg2://superset:superset@{postgres_host}:{postgres_port}/superset_examples",
+                "expose_in_sqllab": True,
+            },
+        )
+        dataset_id = create("dataset", {"table_name": "datus_nightly_bi_sales", "database": db_id, "schema": "public"})
+        dashboard_id = create("dashboard", {"dashboard_title": title, "published": True})
+        layout = {
+            "DASHBOARD_VERSION_KEY": "v2",
+            "ROOT_ID": {"type": "ROOT", "id": "ROOT_ID", "children": ["GRID_ID"]},
+            "GRID_ID": {"type": "GRID", "id": "GRID_ID", "children": ["ROW-test"], "parents": ["ROOT_ID"]},
+            "ROW-test": {"type": "ROW", "id": "ROW-test", "children": [], "parents": ["ROOT_ID", "GRID_ID"]},
+        }
+        for chart_title, metric, dimension in charts:
+            form_data = {
+                "viz_type": "table",
+                "datasource": f"{dataset_id}__table",
+                "groupby": [dimension],
+                "metrics": [
+                    {
+                        "aggregate": "SUM",
+                        "column": {"column_name": metric},
+                        "expressionType": "SIMPLE",
+                        "label": f"SUM({metric})",
+                        "optionName": f"metric_sum_{metric}",
+                    }
+                ],
+            }
+            chart_id = create(
+                "chart",
+                {
+                    "slice_name": chart_title,
+                    "viz_type": "table",
+                    "datasource_id": dataset_id,
+                    "datasource_type": "table",
+                    "params": json.dumps(form_data),
+                },
+            )
+            request("PUT", f"chart/{chart_id}", json={"dashboards": [dashboard_id]})
+            key = f"CHART-{chart_id}"
+            layout["ROW-test"]["children"].append(key)
+            layout[key] = {
+                "type": "CHART",
+                "id": key,
+                "children": [],
+                "parents": ["ROOT_ID", "GRID_ID", "ROW-test"],
+                "meta": {"chartId": chart_id, "width": 6, "height": 18},
+            }
+        request("PUT", f"dashboard/{dashboard_id}", json={"position_json": json.dumps(layout)})
+        dashboard = request("GET", f"dashboard/{dashboard_id}")["result"]
+        assert int(dashboard["id"]) == dashboard_id
+        yield dashboard_id, dashboard["dashboard_title"]
+
+
+@pytest.fixture
+def sales_dashboard() -> Iterator[tuple[str, int, str]]:
+    url = os.environ.get("SUPERSET_URL", "http://127.0.0.1:8088").rstrip("/")
+    with _seed_dashboard(
+        url,
+        "Datus Nightly BI Dashboard",
+        [("Datus Revenue by Region", "revenue", "region"), ("Datus Orders by Channel", "orders", "channel")],
+    ) as (dashboard_id, title):
+        yield url, dashboard_id, title
 
 
 @pytest.mark.nightly
@@ -147,14 +211,14 @@ def _seed_dashboard(superset_url: str) -> tuple[int, str]:
 def test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries(
     superset_plugin_source,
     managed_plugin_runtime,
+    sales_dashboard,
     tmp_path,
 ):
     """Exercise source install, discovery, real Superset export, and manifest integrity."""
     assert importlib.util.find_spec("datus_superset_plugin") is None, (
         "P0 must not have a globally installed datus-superset-plugin fallback"
     )
-    superset_url = os.environ.get("SUPERSET_URL", "http://127.0.0.1:8088").rstrip("/")
-    dashboard_id, dashboard_name = _seed_dashboard(superset_url)
+    superset_url, dashboard_id, dashboard_name = sales_dashboard
 
     installed = managed_plugin_runtime.install(superset_plugin_source)
     assert "superset" in installed.stdout
@@ -241,6 +305,7 @@ def test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queri
 def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
     superset_plugin_source,
     managed_plugin_runtime,
+    sales_dashboard,
     tmp_path,
 ):
     """Manual real-model evaluation of the skill's confirmation boundary."""
@@ -248,8 +313,7 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
     assert importlib.util.find_spec("datus_superset_plugin") is None, (
         "P0 must not have a globally installed datus-superset-plugin fallback"
     )
-    superset_url = os.environ.get("SUPERSET_URL", "http://127.0.0.1:8088").rstrip("/")
-    dashboard_id, dashboard_name = _seed_dashboard(superset_url)
+    superset_url, dashboard_id, dashboard_name = sales_dashboard
     managed_plugin_runtime.install(superset_plugin_source)
 
     datus_home = managed_plugin_runtime.home / ".datus"
@@ -315,41 +379,14 @@ def revenue_dashboard():
         )
         host, port, revenue, orders = cur.fetchone()
     assert host and port and revenue is not None and orders is not None
-    config = load_agent_config(config=str(TEST_CONF_DIR / "agent.yml"), datasource="superset", reload=True, yes=True)
-    adapter = _create_adapter(
-        BootstrapBiPicker(config, Console()),
-        config,
-        {"platform": "superset", "dashboard_url": url, "api_base_url": url},
-    )
-    label = uuid4().hex[:10]
-    db_name = f"nightly_bootstrap_{label}"
-    title = f"Revenue Bootstrap {label}"
-    with ExitStack() as cleanup:
-        cleanup.callback(adapter.close)
-        db = adapter.register_database(
-            db_name, f"postgresql+psycopg2://superset:superset@{host}:{port}/superset_examples"
-        )
-        db_id = db.get("id") or _find_superset_database_id(adapter, db_name)
-        assert int(db_id) > 0
-        cleanup.callback(adapter._request_json, "DELETE", f"database/{db_id}")
-        dataset = adapter.create_dataset(
-            DatasetSpec(name="datus_nightly_bi_sales", database_id=db_id, db_schema="public")
-        )
-        cleanup.callback(adapter._request_json, "DELETE", f"dataset/{dataset.id}")
-        dashboard = adapter.create_dashboard(DashboardSpec(title=title))
-        cleanup.callback(adapter.delete_dashboard, dashboard.id)
-        chart = adapter.create_chart(
-            ChartSpec(
-                chart_type="table",
-                title="Revenue by region",
-                dataset_id=dataset.id,
-                metrics=["SUM(revenue)"],
-                dimensions=["region"],
-            )
-        )
-        cleanup.callback(adapter.delete_chart, chart.id)
-        adapter.add_chart_to_dashboard(dashboard.id, chart.id)
-        yield url, dashboard.id, title, host, port, revenue, orders
+    with _seed_dashboard(
+        url,
+        f"Revenue Bootstrap {uuid4().hex[:10]}",
+        [("Revenue by region", "revenue", "region")],
+        postgres_host=host,
+        postgres_port=port,
+    ) as (dashboard_id, title):
+        yield url, dashboard_id, title, host, port, revenue, orders
 
 
 def _publish_order_metric(config, subject_path: list[str]) -> str:

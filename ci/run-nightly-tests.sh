@@ -20,7 +20,6 @@ PROVIDER_COVERAGE_MANIFEST_ENABLED="${PROVIDER_COVERAGE_MANIFEST_ENABLED:-1}"
 PROVIDER_COVERAGE_MANIFEST_FINALIZED=0
 NIGHTLY_TRACE_REFERENCES_FILE="${NIGHTLY_TRACE_REFERENCES_FILE:-nightly-trace-references.jsonl}"
 NIGHTLY_TRACE_SUMMARY_FILE="${NIGHTLY_TRACE_SUMMARY_FILE:-nightly-trace-summary.jsonl}"
-export DATUS_NIGHTLY_BI_EVIDENCE_DIR="${DATUS_NIGHTLY_BI_EVIDENCE_DIR:-${PWD}/nightly-bi-evidence}"
 NIGHTLY_PROCESS_DIAGNOSTICS_FILE="${NIGHTLY_PROCESS_DIAGNOSTICS_FILE:-nightly-process-diagnostics.json}"
 NIGHTLY_TRACE_DIAGNOSTICS_FINALIZED=0
 test_exit_code=0
@@ -108,7 +107,6 @@ SPARK_COMPOSE="${SPARK_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-spark/docker-compose.y
 GAUSSDB_COMPOSE="${GAUSSDB_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-gaussdb/docker-compose.yml}"
 HANA_COMPOSE="${HANA_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-hana/docker-compose.yml}"
 SUPERSET_COMPOSE="${SUPERSET_COMPOSE:-${BI_ADAPTERS_ROOT}/datus-bi-superset/tests/integration/docker-compose.yml}"
-GRAFANA_COMPOSE="${GRAFANA_COMPOSE:-${BI_ADAPTERS_ROOT}/datus-bi-grafana/tests/integration/docker-compose.yml}"
 AIRFLOW_COMPOSE="${AIRFLOW_COMPOSE:-${SCHEDULER_ADAPTERS_ROOT}/datus-scheduler-airflow/tests/integration/docker-compose.yml}"
 
 COMPOSE_FILES=(
@@ -123,18 +121,14 @@ COMPOSE_FILES=(
   "$SPARK_COMPOSE"
   "$GAUSSDB_COMPOSE"
   "$SUPERSET_COMPOSE"
-  "$GRAFANA_COMPOSE"
   "$AIRFLOW_COMPOSE"
 )
 
 COMPOSE_GROUPS=(
   "Superset Product Tests"
-  "Superset Product Tests - Chart Lifecycle"
   "Superset Product Tests - Bootstrap"
+  "Superset Product Tests - Manifest"
   "Superset Product Tests - Shortcut"
-  "Superset Product Tests - Dashboard"
-  "BI Orchestration Contracts"
-  "Grafana Nightly Tests"
   "Airflow Nightly Tests"
   "PostgreSQL Adapter Tests"
   "MySQL Adapter Tests"
@@ -545,12 +539,10 @@ compose_project_slug() {
   local group_name="$1"
 
   case "$group_name" in
-    "Superset Product Tests - Chart Lifecycle") echo "superset-chart-lifecycle" ;;
+    "Superset Product Tests - Manifest") echo "superset-manifest" ;;
     "Superset Product Tests - Bootstrap") echo "superset-bootstrap" ;;
     "Superset Product Tests - Shortcut") echo "superset-shortcut" ;;
-    "Superset Product Tests - Dashboard") echo "superset-dashboard" ;;
-    "Superset Product Tests" | "BI Orchestration Contracts") echo "superset" ;;
-    "Grafana Nightly Tests") echo "grafana" ;;
+    "Superset Product Tests") echo "superset" ;;
     "Airflow Nightly Tests") echo "airflow" ;;
     "PostgreSQL Adapter Tests") echo "postgresql" ;;
     "MySQL Adapter Tests") echo "mysql" ;;
@@ -623,8 +615,7 @@ cleanup_all_compose() {
       continue
     fi
     case "$group_name" in
-      "Superset Product Tests" | "Superset Product Tests - "* | "BI Orchestration Contracts") compose_file="$SUPERSET_COMPOSE" ;;
-      "Grafana Nightly Tests") compose_file="$GRAFANA_COMPOSE" ;;
+      "Superset Product Tests" | "Superset Product Tests - "*) compose_file="$SUPERSET_COMPOSE" ;;
       "Airflow Nightly Tests") compose_file="$AIRFLOW_COMPOSE" ;;
       "PostgreSQL Adapter Tests") compose_file="$POSTGRES_COMPOSE" ;;
       "MySQL Adapter Tests") compose_file="$MYSQL_COMPOSE" ;;
@@ -771,7 +762,6 @@ nightly_trace_expected_for_group() {
       "Product E2E Nightly Tests" | \
       "Superset Product Tests" | \
       "Superset Product Tests - "* | \
-      "Grafana Nightly Tests" | \
       "Airflow Nightly Tests" | \
       "HANA Agent Tests" | \
       "Self-hosted Vision Tests" | \
@@ -1519,11 +1509,8 @@ compose_host_port_specs() {
   local group_name="$1"
 
   case "$group_name" in
-    "Superset Product Tests" | "Superset Product Tests - "* | "BI Orchestration Contracts")
+    "Superset Product Tests" | "Superset Product Tests - "*)
       printf 'Superset web:%s\nSuperset PostgreSQL:%s\n' "${SUPERSET_PORT:-18088}" "${SUPERSET_POSTGRES_PORT:-15433}"
-      ;;
-    "Grafana Nightly Tests")
-      printf 'Grafana web:%s\nGrafana PostgreSQL:%s\n' "${GRAFANA_PORT:-13000}" "${GRAFANA_POSTGRES_PORT:-15435}"
       ;;
     "Airflow Nightly Tests")
       printf 'Airflow web:%s\n' "${AIRFLOW_HOST_PORT:-18080}"
@@ -1895,11 +1882,8 @@ wait_for_compose_client_readiness() {
   local airflow_base
 
   case "$group_name" in
-    "Superset Product Tests" | "Superset Product Tests - "* | "BI Orchestration Contracts")
+    "Superset Product Tests" | "Superset Product Tests - "*)
       wait_for_http_readiness "Superset" "${SUPERSET_URL%/}/health" 300
-      ;;
-    "Grafana Nightly Tests")
-      wait_for_http_readiness "Grafana" "${GRAFANA_URL%/}/api/health" 300
       ;;
     "Airflow Nightly Tests")
       airflow_base="${AIRFLOW_URL%/}"
@@ -2285,15 +2269,11 @@ NIGHTLY_DEDICATED_SUITE_DESELECTS=(
   --deselect tests/integration/models/test_deepseek_capacity_live.py
   --deselect tests/integration/tools/test_mcp_server.py
   --deselect tests/integration/agent/test_semantic_modeling_agentic.py
-  --deselect tests/integration/agent/test_gen_dashboard_agentic.py
-  --deselect tests/integration/agent/test_scheduler_agentic.py
-  --deselect tests/integration/tools/test_bi_dashboard.py
-  --deselect tests/integration/tools/test_bi_chart_lifecycle.py
+  --deselect tests/integration/plugins/test_airflow_plugin.py
   --deselect tests/integration/plugins/test_dashboard_bootstrap_plugin.py
   --deselect tests/integration/plugins/test_sql_policy_plugin.py
   --deselect tests/integration/storage/test_postgresql_semantic_kb.py
   --deselect tests/integration/storage/test_postgresql_feedback_store.py
-  --deselect tests/integration/tools/test_bi_grafana.py
   --deselect tests/integration/tools/test_reference_template.py
   --deselect tests/integration/adapters/test_postgresql.py
   --deselect tests/integration/adapters/test_mysql.py
@@ -2324,21 +2304,18 @@ run_logged "Product E2E Nightly Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIG
 # Scheduled Nightly runs the explicit Superset export/bootstrap
 # contracts. A targeted evaluation also retains the other affected node cases.
 if [ -n "${PRODUCT_TEST_BASE_REF:-}" ]; then
-  run_compose_suite "Superset Product Tests" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run python -m pytest -m "$DASHBOARD_MARK_EXPR" tests/integration/tools/test_bi_chart_lifecycle.py tests/integration/plugins/test_dashboard_bootstrap_plugin.py tests/integration/agent/test_gen_dashboard_agentic.py tests/integration/tools/test_bi_dashboard.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread
+  run_compose_suite "Superset Product Tests" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run python -m pytest -m "$DASHBOARD_MARK_EXPR" tests/integration/plugins/test_dashboard_bootstrap_plugin.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread
 else
   # Each contract gets a fresh global limiter bucket, metadata DB and volumes.
   # Keep Superset's production 50/s limit; earlier contracts must not consume
   # the next contract's budget or leak persisted dashboard/plugin state.
-  run_compose_suite "Superset Product Tests - Chart Lifecycle" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-chart-lifecycle/home" "${NIGHTLY_HOME}/superset-chart-lifecycle/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/tools/test_bi_chart_lifecycle.py::test_table_grouping_repair_and_deleted_chart_validation -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-chart-lifecycle"
   run_compose_suite "Superset Product Tests - Bootstrap" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-bootstrap/home" "${NIGHTLY_HOME}/superset-bootstrap/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-bootstrap"
+  run_compose_suite "Superset Product Tests - Manifest" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-manifest/home" "${NIGHTLY_HOME}/superset-manifest/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-manifest"
   run_compose_suite "Superset Product Tests - Shortcut" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-shortcut/home" "${NIGHTLY_HOME}/superset-shortcut/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-shortcut"
-  run_compose_suite "Superset Product Tests - Dashboard" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "${NIGHTLY_HOME}/superset-dashboard/home" "${NIGHTLY_HOME}/superset-dashboard/workspace" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread "--basetemp=${NIGHTLY_PYTEST_BASETEMP}/superset-dashboard"
 fi
-run_compose_suite "BI Orchestration Contracts" "$SUPERSET_COMPOSE" "postgres:300" "superset:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run python -m pytest tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm --tb=short --verbose --timeout=600 --timeout-method=thread
 
-run_compose_suite "Grafana Nightly Tests" "$GRAFANA_COMPOSE" "postgres:300" "grafana:600" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/tools/test_bi_grafana.py --tb=short --verbose --timeout=300 --timeout-method=thread --reruns 1 --reruns-delay 5
 
-run_compose_suite "Airflow Nightly Tests" "$AIRFLOW_COMPOSE" "airflow:900" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/agent/test_scheduler_agentic.py "${PRODUCT_REQUIRED_ARGS[@]}" --tb=short --verbose --timeout=600 --timeout-method=thread --reruns 1 --reruns-delay 5
+run_compose_suite "Airflow Nightly Tests" "$AIRFLOW_COMPOSE" "airflow:900" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/plugins/test_airflow_plugin.py "${PRODUCT_REQUIRED_ARGS[@]}" --tb=short --verbose --timeout=600 --timeout-method=thread --reruns 1 --reruns-delay 5
 
 run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env DATUS_TEST_LAYER=nightly uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests" --tb=short --verbose --timeout=300 --timeout-method=thread
 run_compose_suite "PostgreSQL Adapter Tests" "$POSTGRES_COMPOSE" "postgres:300" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_postgresql.py --tb=short --verbose --timeout=300 --timeout-method=thread

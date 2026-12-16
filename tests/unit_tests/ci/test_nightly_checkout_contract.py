@@ -26,13 +26,16 @@ def _bash_function_source(name: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "node,expected",
-    [("gen_dashboard", "nightly"), ("semantic_modeling", "nightly and not product_e2e")],
+    "path,expected",
+    [
+        ("tests/integration/plugins/test_dashboard_bootstrap_plugin.py", "nightly"),
+        ("datus/agent/node/semantic_modeling_agentic_node.py", "nightly and not product_e2e"),
+    ],
 )
-def test_targeted_service_selection_keeps_dashboard_product_cases(node, expected):
+def test_targeted_service_selection_keeps_dashboard_product_cases(path, expected):
     from ci.harness.test_plan import impact_plan
 
-    plan = impact_plan([f"datus/agent/node/{node}_agentic_node.py"])
+    plan = impact_plan([path])
     groups = ["Product E2E Nightly Tests", *plan["nightly_groups"]]
     group_filter = "^(" + "|".join(re.escape(group) for group in groups) + ")$"
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
@@ -430,7 +433,6 @@ def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expe
 
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
-    from ci.bi_gate import NODEIDS as bi_nodeids
     from ci.harness.test_plan import covers, load_map
     from ci.sql_policy_gate import NODEIDS as policy_nodeids
 
@@ -449,7 +451,11 @@ def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
         "Semantic Modeling Product Tests": [
             "tests/integration/agent/test_semantic_modeling_agentic.py::test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm",
         ],
-        "Superset Product Tests": bi_nodeids,
+        "Superset Product Tests": next(
+            entry["required_targets"]
+            for entry in load_map()["execution"]["impact_rules"]
+            if entry["id"] == "superset-plugin"
+        ),
     }
     script = NIGHTLY_SCRIPT.read_text()
     for group, nodeids in required.items():

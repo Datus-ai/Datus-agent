@@ -318,36 +318,6 @@ agent:
         password: ${STARROCKS_PASSWORD}
         database: ${STARROCKS_DATABASE}
     # Dosi is the built-in semantic runtime.
-    # Default selection across BI and Scheduler follows one rule:
-    # explicit call-site arg → ``./.datus/config.yml`` project pin → YAML
-    # ``default: true`` flag → single-entry shortcut → raise on ambiguity.
-    # Mark at most one entry per section with ``default: true``.
-    bi_platforms:
-      superset:
-        type: superset
-        api_base_url: http://localhost:8088
-        username: admin
-        password: admin
-        # default: true             # uncomment to make this the global default BI
-        extra: # Special configurations for different platforms
-          provider: db
-    schedulers:
-      airflow_local:
-        name: airflow_local
-        type: airflow
-        api_base_url: http://localhost:8080/api/v1
-        username: ${AIRFLOW_USERNAME}
-        password: ${AIRFLOW_PASSWORD}
-        # default: true             # uncomment to make this the global default scheduler
-        dags_folder: /path/to/airflow/dags
-        dag_discovery_timeout: 60
-        dag_discovery_poll_interval: 5
-        # Available Airflow Connection IDs for scheduled jobs.
-        # Create these connections in Airflow (Admin > Connections) first,
-        # then list them here so the agent knows which conn_id to use.
-        connections:
-          starrocks_default: "StarRocks production database"
-          # pg_analytics: "PostgreSQL analytics warehouse"
 
   storage:
     # Data path is now fixed at {agent.home}/data

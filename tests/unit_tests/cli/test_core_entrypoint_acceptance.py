@@ -15,7 +15,6 @@ import pytest
 from rich.console import Console
 
 from datus.cli.bootstrap_bi_commands import _DASHBOARD_BOOTSTRAP_PROMPT, BootstrapBiCommands
-from datus.cli.bootstrap_bi_picker import BootstrapBiPlan, DashboardCliOptions
 from datus.cli.bootstrap_streams import stream_semantic_modeling
 from datus.cli.build_kb_commands import BuildKbCommands
 from datus.cli.datasource_commands import DatasourceCommands
@@ -79,8 +78,6 @@ def _build_core_cli() -> DatusCLI:
     cli.chat_commands = MagicMock()
     cli.chat_commands.update_chat_node_tools = MagicMock()
     cli.bg_sync = MagicMock()
-    cli.service_commands = MagicMock()
-    cli.service_commands.dispatch = MagicMock(return_value=False)
     cli.session_summarize_commands = MagicMock()
     cli.memory_organize_commands = MagicMock()
 
@@ -315,137 +312,3 @@ async def test_bootstrap_semantic_modeling_stream_propagates_expected_failure() 
     )
     assert actions[-1].action_id.startswith("complete_")
     assert actions[-1].status == ActionStatus.FAILED.value
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_bi_extracts_context_and_hands_it_to_save_stream() -> None:
-    agent_config = SimpleNamespace(
-        current_datasource="local",
-        db_type="duckdb",
-        agentic_nodes={},
-        path_manager=SimpleNamespace(),
-        current_db_config=lambda *_a, **_k: SimpleNamespace(catalog="cat", database="db", schema="public"),
-    )
-    plan = BootstrapBiPlan(
-        options=DashboardCliOptions(
-            platform="superset",
-            dashboard_url="http://bi.example/d/1",
-            api_base_url="http://bi.example",
-            auth_params=None,
-            dialect="duckdb",
-        ),
-        adapter=MagicMock(),
-        dashboard=SimpleNamespace(id=1, name="Sales Performance", description="sales dashboard"),
-        dashboard_id=1,
-        chart_selections_ref=[MagicMock()],
-        chart_selections_metrics=[MagicMock()],
-        assembled=SimpleNamespace(
-            tables=["orders"],
-            reference_sqls=[MagicMock()],
-            metric_sqls=[MagicMock()],
-        ),
-        pool_size=2,
-    )
-    cmd = BootstrapBiCommands(agent_config, _console())
-    saved: dict[str, object] = {}
-
-    async def metadata_stream(*_args, **_kwargs):
-        yield _action("metadata crawled", action_type="schema_crawl")
-
-    async def reference_sql_stream(*_args, state, **_kwargs):
-        state.ref_sqls.append("superset.sales.orders_by_month")
-        yield _action("reference sql indexed", action_type="sql_summary_response")
-
-    async def semantic_model_stream(*_args, state, **_kwargs):
-        state.semantic_ok = True
-        state.metrics.append("superset.sales.total_orders")
-        yield _action("semantic layer ready", action_type="semantic_modeling")
-
-    async def save_stream(*_args, sub_agent_name, scoped_context, **_kwargs):
-        saved["sub_agent_name"] = sub_agent_name
-        saved["scoped_context"] = scoped_context
-        yield _action("subagents saved", action_type="save_subagents")
-
-    actions: list[ActionHistory] = []
-    with (
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_metadata", side_effect=metadata_stream),
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_reference_sql", side_effect=reference_sql_stream),
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_semantic_model", side_effect=semantic_model_stream),
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_save_subagents", side_effect=save_stream),
-        patch("datus.cli.bootstrap_bi_commands.qualify_table_names", return_value=["cat.db.public.orders"]),
-        patch("datus.cli.bootstrap_bi_commands.SubAgentManager"),
-        patch("datus.cli.bootstrap_bi_commands.configuration_manager"),
-    ):
-        await cmd._run_plan(plan, actions)
-
-    scoped_context = saved["scoped_context"]
-    assert saved["sub_agent_name"] == "superset_sales_performance"
-    assert scoped_context.tables == "cat.db.public.orders"
-    assert scoped_context.sqls == "superset.sales.orders_by_month"
-    assert scoped_context.metrics == "superset.sales.total_orders"
-    assert [
-        action.action_type for action in actions if action.action_type in {"schema_crawl", "sql_summary_response"}
-    ] == [
-        "schema_crawl",
-        "sql_summary_response",
-    ]
-    assert any(action.action_type == "semantic_modeling" for action in actions)
-    assert any(action.action_type == "save_subagents" for action in actions)
-
-
-@pytest.mark.asyncio
-async def test_bootstrap_bi_missing_table_context_fails_before_subagent_save() -> None:
-    agent_config = SimpleNamespace(
-        current_datasource="local",
-        db_type="duckdb",
-        agentic_nodes={},
-        path_manager=SimpleNamespace(),
-        current_db_config=lambda *_a, **_k: SimpleNamespace(catalog="cat", database="db", schema="public"),
-    )
-    plan = BootstrapBiPlan(
-        options=DashboardCliOptions(
-            platform="superset",
-            dashboard_url="http://bi.example/d/1",
-            api_base_url="http://bi.example",
-            auth_params=None,
-            dialect="duckdb",
-        ),
-        adapter=MagicMock(),
-        dashboard=SimpleNamespace(id=1, name="Broken Dashboard", description="missing table metadata"),
-        dashboard_id=1,
-        chart_selections_ref=[MagicMock()],
-        chart_selections_metrics=[],
-        assembled=SimpleNamespace(tables=[], reference_sqls=[], metric_sqls=[]),
-        pool_size=2,
-    )
-    cmd = BootstrapBiCommands(agent_config, _console())
-    save_calls: list[object] = []
-
-    async def metadata_stream(*_args, table_names, **_kwargs):
-        assert table_names == []
-        yield _action(
-            "No tables in scope; skipping metadata crawl.",
-            action_type="missing_table_metadata",
-            status=ActionStatus.FAILED,
-        )
-
-    async def save_stream(*_args, **_kwargs):
-        save_calls.append(True)
-        yield _action("unexpected save", action_type="save_subagents")
-
-    actions: list[ActionHistory] = []
-    with (
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_metadata", side_effect=metadata_stream),
-        patch("datus.cli.bootstrap_bi_commands.stream_bi_save_subagents", side_effect=save_stream),
-        patch("datus.cli.bootstrap_bi_commands.qualify_table_names", return_value=[]),
-        patch("datus.cli.bootstrap_bi_commands.SubAgentManager"),
-        patch("datus.cli.bootstrap_bi_commands.configuration_manager"),
-    ):
-        await cmd._run_plan(plan, actions)
-
-    assert save_calls == []
-    assert any(
-        action.action_type == "missing_table_metadata" and action.status == ActionStatus.FAILED.value
-        for action in actions
-    )
-    assert any("No scoped context derived" in action.messages for action in actions)

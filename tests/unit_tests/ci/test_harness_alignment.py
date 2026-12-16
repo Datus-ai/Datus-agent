@@ -141,7 +141,8 @@ def test_test_only_changes_do_not_add_core_or_application_coverage():
 
 def test_bulk_and_spool_keep_indirect_callers_without_selecting_the_whole_tools_package():
     plan = pr_test_plan(["datus/tools/db_tools/query_spool.py", "datus/tools/func_tool/bulk_query_tools.py"])
-    assert len(plan["targets"]) == 64
+    assert plan["broadening_reasons"] == []
+    assert all(target.endswith(".py") for target in plan["targets"])
     assert "tests/unit_tests/configuration/test_agent_config.py" in plan["targets"]
     assert "tests/unit_tests/tools/registry/test_capabilities.py" in plan["targets"]
     assert "tests/unit_tests/tools/func_tool/test_database.py" in plan["targets"]

@@ -16,6 +16,7 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+_RETIRED_NODE_TYPES = frozenset({"gen_dashboard", "scheduler"})
 
 
 def load_node_config(node_type: str, data: dict) -> NodeConfig:
@@ -316,16 +317,6 @@ def _apply_project_override(agent_raw: Dict[str, Any]) -> None:
         # static rule cannot express a per-kind grant. The raw kind list feeds
         # PermissionManager's exact-match grant set only.
         agent_raw["project_sql_allow"] = list(override.sql_allow)
-    # ``dashboard`` / ``scheduler`` overrides reach AgentConfig through
-    # dedicated kwargs so the project-level pin is consulted between the
-    # explicit call-site argument and the global default flag at lookup
-    # time. Validation is deferred to the consumer (``BIFuncTool`` /
-    # ``get_scheduler_config``) since the named service may be added later
-    # in the same process; failing here would block CLI startup.
-    if override.dashboard is not None:
-        agent_raw["active_dashboard"] = override.dashboard
-    if override.scheduler is not None:
-        agent_raw["active_scheduler"] = override.scheduler
     # ``plugins`` declares per-plugin activation for this project (enabled +
     # active_profile list). Forwarded to AgentConfig as ``active_plugins``,
     # which gates which plugins are loaded (CLI/skills/prompt/transformers) and
@@ -388,17 +379,13 @@ def load_agent_config(reload: bool = False, create_if_missing: bool = False, **k
     if "nodes" in agent_raw:
         nodes_raw = agent_raw["nodes"]
         if isinstance(nodes_raw, str):
-            if nodes_raw not in NodeType.ACTION_TYPES:
-                raise DatusException(
-                    ErrorCode.COMMON_FIELD_INVALID,
-                    message_args={
-                        "field_name": "Node Type",
-                        "except_values": set(NodeType.ACTION_TYPES),
-                        "your_value": nodes_raw,
-                    },
-                )
             nodes_raw = {nodes_raw: {}}
         for node_type, cfg in nodes_raw.items():
+            if node_type in _RETIRED_NODE_TYPES:
+                logger.warning(
+                    "Ignoring retired agent.nodes.%s. Use the corresponding managed plugin instead.", node_type
+                )
+                continue
             if node_type not in NodeType.ACTION_TYPES:
                 raise DatusException(
                     ErrorCode.COMMON_FIELD_INVALID,

@@ -72,11 +72,11 @@ def create_parser() -> argparse.ArgumentParser:
     # service command
     service_parser = subparsers.add_parser(
         "service",
-        help="Manage services (databases, BI tools, schedulers)",
+        help="Manage datasources",
         parents=[global_parser],
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    service_parser.add_argument("command", help="Service management command", choices=["list", "add", "delete"])
+    service_parser.add_argument("command", help="Datasource management command", choices=["list", "add", "delete"])
 
     # probe-llm command
     probe_parser = subparsers.add_parser(

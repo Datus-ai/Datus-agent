@@ -90,9 +90,9 @@ jobs:
       NIGHTLY_GROUP_FILTER: ${{ inputs.nightly_group_filter || '' }}
       PRODUCT_TEST_BASE_REF: ${{ inputs.product_test_base_ref || '' }}
       DATUS_TEST_RUN_ID: datus-agent-${{ github.run_id }}-${{ github.run_attempt }}
-      # DB, BI, scheduler, and storage adapter checkouts are installed after
-      # the locked sync. Do not let later `uv run` commands restore their
-      # registry builds from uv.lock over those checkout packages.
+      # DB and storage adapter checkouts are installed after the locked sync.
+      # Keep later `uv run` commands from restoring their registry builds.
+      # The BI and scheduler checkouts supply Compose definitions.
       UV_NO_SYNC: "1"
     steps:
       - name: Select weekly warehouse regression
@@ -317,12 +317,7 @@ jobs:
             ./external/datus-db-adapters/datus-spark \
             ./external/datus-db-adapters/datus-gaussdb \
             ./external/datus-db-adapters/datus-dws \
-            ./external/datus-db-adapters/datus-hana \
-            ./external/datus-bi-adapters/datus-bi-core \
-            ./external/datus-bi-adapters/datus-bi-superset \
-            ./external/datus-bi-adapters/datus-bi-grafana \
-            ./external/datus-scheduler-adapters/datus-scheduler-core \
-            ./external/datus-scheduler-adapters/datus-scheduler-airflow
+            ./external/datus-db-adapters/datus-hana
           uv run --no-sync python ci/verify_nightly_adapter_sources.py \
             --external-repos-root "$GITHUB_WORKSPACE/external"
           uv pip check
@@ -789,7 +784,6 @@ jobs:
             ci/product-execution-coverage.json
             nightly-failure-classification.json
             provider-coverage-manifest.json
-            nightly-bi-evidence/*.json
             nightly-vision-evidence/**/evidence.json
             nightly-vision-evidence/**/server.log
             nightly-trace-references.jsonl

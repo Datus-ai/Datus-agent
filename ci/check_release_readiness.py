@@ -25,11 +25,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-ADAPTER_CORE_PACKAGES = (
-    "datus-db-core",
-    "datus-bi-core",
-    "datus-scheduler-core",
-)
+ADAPTER_CORE_PACKAGES = ("datus-db-core",)
 CONSOLE_VERSION_COMMANDS = ("datus", "datus-agent", "datus-api", "datus-gateway")
 
 

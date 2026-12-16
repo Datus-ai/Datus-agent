@@ -6,10 +6,8 @@ import pytest
 import pytest_asyncio
 
 from datus.agent.node.deliverable_node import DeliverableAgenticNode
-from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
 from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
-from datus.agent.node.scheduler_agentic_node import SchedulerAgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.prompts.prompt_manager import PromptManager
 from datus.schemas.action_history import ActionHistoryManager
@@ -18,8 +16,6 @@ from datus.utils.path_manager import DatusPathManager
 
 DELIVERABLE_NODES = {
     "gen_job": GenJobAgenticNode,
-    "scheduler": SchedulerAgenticNode,
-    "gen_dashboard": GenDashboardAgenticNode,
 }
 NATIVE_TOOL_NAMES = {tool_id.split(".", 1)[1] for tool_id in TOOL_CAPABILITIES}
 TOOL_CALL = re.compile(r"`([a-z_]\w*)\(([^\n`]*)\)`")
@@ -60,8 +56,6 @@ MIGRATION_HELPERS = {"get_migration_capabilities", "suggest_table_layout", "vali
         ("explore", "workflow", None, True),
         ("gen_job", "interactive", None, False),
         ("gen_job", "workflow", None, False),
-        ("scheduler", "workflow", None, False),
-        ("gen_dashboard", "interactive", None, False),
         ("ask_metrics", "workflow", None, False),
         (
             "ask_metrics",
@@ -81,8 +75,6 @@ MIGRATION_HELPERS = {"get_migration_capabilities", "suggest_table_layout", "vali
         "explore-scoped",
         "gen-job-interactive",
         "gen-job-workflow",
-        "scheduler-workflow",
-        "dashboard-without-bi",
         "ask-metrics-default",
         "ask-metrics-search-only-discovery",
     ],
@@ -94,12 +86,6 @@ async def rendered_turn(request, real_agent_config, mock_llm_create):
     config.agentic_nodes.setdefault(name, {})
     if patterns:
         config.agentic_nodes[name]["tools"] = patterns
-    if name == "scheduler":
-        config.init_scheduler_services({"test_scheduler": {"type": "airflow"}})
-    if name == "gen_dashboard":
-        config.dashboard_config = {}
-        config.agentic_nodes[name]["bi_platform"] = None
-
     if name in DELIVERABLE_NODES:
         node = DELIVERABLE_NODES[name](agent_config=config, execution_mode=mode)
     else:
@@ -169,13 +155,12 @@ def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
         text for text, tool in tool_instructions.items() if tool in tools
     }
 
-    expected_asks = {"chat", "gen_job", "gen_dashboard"}
+    expected_asks = {"chat", "gen_job"}
     assert ("ask_user" in tools) is (name in expected_asks and mode == "interactive")
 
     required_tools = {
         "explore": {"describe_table", "execute_sql"} | (set() if scoped else {"list_tables"}),
         "ask_metrics": {"get_metric", "query_metrics", "search_metrics"},
-        "scheduler": {"update_job", "trigger_scheduler_job"},
     }.get(name, set())
     assert required_tools <= (calls | mentions)
 
@@ -187,10 +172,6 @@ def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
 
     required_guidance = {
         "gen_job": r"explicit authorization[^\n]+before (?:passing|using) `target_table`",
-        "scheduler": (
-            r"### Troubleshoot Failures\n[^#]+update_job\(\)[^#]+[Dd]eterministic validation"
-            r"[^#]+only if the user explicitly asks for an immediate run"
-        ),
         "ask_metrics": (
             r"## Subject Tree\s+No subject tree entries were available at startup\.\s+Use `search_metrics` to find metrics\."
             if patterns
@@ -198,7 +179,6 @@ def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
         ),
     }
     assert re.search(required_guidance.get(name, r"\A"), prompt)
-    assert ("**Read Operations**" in prompt) is ("list_dashboards" in tools)
 
 
 def test_tool_call_keyword_arguments_match_mounted_schema(rendered_turn):

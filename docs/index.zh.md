@@ -43,7 +43,7 @@ Agent 读取数据库 schema 和历史 SQL，自动生成 [OSI](https://dosi.dat
 为一个业务领域配好上下文、工具和规则，打包成[专属聊天机器人](subagent/customized_subagent.zh.md)，交付给分析师直接使用。
 
 - 分析师在浏览器、Slack/飞书或 IDE 里提问，[报告和看板](subagent/gen_visual_report.zh.md)在对话里生成，本地即可预览，不依赖任何 SaaS 后端。
-- [内置 subagent](subagent/builtin_subagents.zh.md) 还覆盖跨库迁移、ETL 作业生成和宽表构建等工程任务，可编排 [Airflow](adapters/scheduler_adapters.zh.md) 调度。
+- [内置 subagent](subagent/builtin_subagents.zh.md) 还覆盖跨库迁移、ETL 作业生成和宽表构建等工程任务，可编排 [Airflow](plugin/airflow.zh.md) 调度。
 
 ![创建 subagent，并通过六种入口交付](assets/subagent_delivery_session.svg)
 

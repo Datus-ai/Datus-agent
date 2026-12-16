@@ -224,24 +224,6 @@ agent:
         username: superset
         password: superset
         database: examples
-    bi_platforms:
-      superset:
-        type: superset
-        api_base_url: http://localhost:8088
-        username: admin
-        password: admin
-        extra:
-          provider: db
-    schedulers:
-      airflow_local:
-        name: airflow_local
-        type: airflow
-        api_base_url: http://localhost:8080/api/v1
-        username: admin
-        password: admin123
-        dags_folder: /tmp/dags
-        dag_discovery_timeout: 60
-        dag_discovery_poll_interval: 5
   storage:
     base_path: data
     embedding_device_type: cpu

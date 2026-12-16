@@ -65,7 +65,6 @@ class TestPermissionCategoryDeclarations:
             ("datus.tools.func_tool.generation_tools", "GenerationTools", "semantic_tools"),
             ("datus.tools.func_tool.semantic_discovery_tools", "SemanticDiscoveryTools", "semantic_tools"),
             ("datus.tools.func_tool.context_search", "ContextSearchTools", "context_search_tools"),
-            ("datus.tools.func_tool.bi_tools", "BIFuncTool", "bi_tools"),
             (
                 "datus.tools.func_tool.reference_template_tools",
                 "ReferenceTemplateTools",
@@ -79,7 +78,6 @@ class TestPermissionCategoryDeclarations:
                 "filesystem_tools",
             ),
             ("datus.tools.func_tool.memory_tools", "MemoryFuncTool", "memory_tools"),
-            ("datus.tools.func_tool.scheduler_tools", "SchedulerTools", "scheduler_tools"),
             ("datus.tools.func_tool.bash_tool", "BashTool", "bash_tools"),
             ("datus.tools.func_tool.date_parsing_tools", "DateParsingTools", "date_parsing_tools"),
             ("datus.tools.func_tool.sub_agent_task_tool", "SubAgentTaskTool", "sub_agent_tools"),

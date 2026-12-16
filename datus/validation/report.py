@@ -94,53 +94,9 @@ class TransferTarget(BaseModel):
         return self.target.database
 
 
-class DashboardTarget(BaseModel):
-    """Deliverable target: a BI dashboard created or updated by a mutating BI tool."""
-
-    type: Literal["dashboard"] = "dashboard"
-    platform: str = Field(..., description="BI platform key (e.g. superset, grafana)")
-    dashboard_id: str = Field(..., description="Dashboard id reported by the BI adapter")
-    dashboard_name: Optional[str] = None
-
-
-class ChartTarget(BaseModel):
-    """Deliverable target: a single BI chart created or updated by a mutating BI tool."""
-
-    type: Literal["chart"] = "chart"
-    platform: str = Field(..., description="BI platform key (e.g. superset, grafana)")
-    chart_id: str = Field(..., description="Chart id reported by the BI adapter")
-    chart_name: Optional[str] = None
-    dashboard_id: Optional[str] = Field(default=None, description="Parent dashboard id if the chart is embedded there")
-
-
-class DatasetTarget(BaseModel):
-    """Deliverable target: a BI dataset created or updated by a mutating BI tool."""
-
-    type: Literal["dataset"] = "dataset"
-    platform: str = Field(..., description="BI platform key (e.g. superset, grafana)")
-    dataset_id: str = Field(..., description="Dataset id reported by the BI adapter")
-    dataset_name: Optional[str] = None
-
-
-class SchedulerJobTarget(BaseModel):
-    """Deliverable target: a scheduler job submitted or updated by a mutating scheduler tool."""
-
-    type: Literal["scheduler_job"] = "scheduler_job"
-    platform: str = Field(..., description="Scheduler platform key (e.g. airflow, dolphinscheduler)")
-    job_id: str = Field(..., description="Scheduler job id")
-    job_name: Optional[str] = None
-
-
-# Discriminated union used by tools to report the deliverable produced by a
-# single mutating tool call. ``DeliverableTarget.model_validate(dict)`` will
-# pick the right subclass based on the ``type`` discriminator.
 DeliverableTarget = Union[
     TableTarget,
     TransferTarget,
-    DashboardTarget,
-    ChartTarget,
-    DatasetTarget,
-    SchedulerJobTarget,
 ]
 
 
@@ -156,20 +112,12 @@ class SessionTarget(BaseModel):
         Union[
             TableTarget,
             TransferTarget,
-            DashboardTarget,
-            ChartTarget,
-            DatasetTarget,
-            SchedulerJobTarget,
         ]
     ] = Field(default_factory=list)
 
     @property
     def database(self) -> Optional[str]:
-        """Convenience: the database of the first table-bearing target, if any.
-
-        Non-db targets (dashboard / chart / dataset / scheduler_job) don't have
-        a database, so they are skipped.
-        """
+        """Convenience: the database of the first table-bearing target, if any."""
         for t in self.targets:
             if isinstance(t, (TableTarget, TransferTarget)):
                 return t.database
@@ -183,15 +131,11 @@ class TargetFilter(BaseModel):
     field is a wildcard. A skill with an empty ``targets: []`` matches every
     target.
 
-    For BI / scheduler target types (``dashboard`` / ``chart`` / ``dataset`` /
-    ``scheduler_job``) the table-oriented fields (``database`` / ``db_schema``
-    / ``table`` / ``table_pattern``) are exclusive to table-like targets. If
-    any table-oriented field is set, the filter will not match BI / scheduler
-    targets — skill authors typically just filter by ``type``.
     """
 
     model_config = ConfigDict(protected_namespaces=(), populate_by_name=True)
 
+    # Retired types still parse as non-matching filters in existing validator skills.
     type: Optional[Literal["table", "transfer", "dashboard", "chart", "dataset", "scheduler_job"]] = None
     database: Optional[str] = None
     db_schema: Optional[str] = Field(default=None, alias="schema")
@@ -218,10 +162,6 @@ class ValidationReport(BaseModel):
         Union[
             TableTarget,
             TransferTarget,
-            DashboardTarget,
-            ChartTarget,
-            DatasetTarget,
-            SchedulerJobTarget,
             SessionTarget,
         ]
     ] = Field(default=None, description="The deliverable this report concerns")
@@ -241,10 +181,6 @@ class ValidationReport(BaseModel):
             Union[
                 TableTarget,
                 TransferTarget,
-                DashboardTarget,
-                ChartTarget,
-                DatasetTarget,
-                SchedulerJobTarget,
                 SessionTarget,
             ]
         ] = None,
@@ -304,9 +240,6 @@ class ValidationReport(BaseModel):
                 lines.append(f"**Target:** transfer `{tgt.source.name}` → `{tgt.target.database}.{tgt.target.fqn}`")
             elif isinstance(tgt, SessionTarget):
                 lines.append(f"**Target:** session with {len(tgt.targets)} deliverable(s)")
-            else:
-                # BI / scheduler targets share the same descriptor as describe_target().
-                lines.append(f"**Target:** {describe_target(tgt)}")
 
         failed = [c for c in self.checks if not c.passed]
         passed = [c for c in self.checks if c.passed]
@@ -343,10 +276,6 @@ def skill_matches_target(
     target: Union[
         TableTarget,
         TransferTarget,
-        DashboardTarget,
-        ChartTarget,
-        DatasetTarget,
-        SchedulerJobTarget,
         SessionTarget,
     ],
 ) -> bool:
@@ -376,10 +305,6 @@ def skill_matches_target(
 _FilterableTarget = Union[
     TableTarget,
     TransferTarget,
-    DashboardTarget,
-    ChartTarget,
-    DatasetTarget,
-    SchedulerJobTarget,
 ]
 
 
@@ -394,13 +319,7 @@ def _filter_any_match(
 
 
 def _filter_matches(flt: TargetFilter, target: _FilterableTarget) -> bool:
-    """Single filter vs single target match. All set fields must match.
-
-    Non-table targets (dashboard / chart / dataset / scheduler_job) don't have
-    ``database`` / ``db_schema`` / ``table`` fields. Table-oriented filter
-    fields are exclusive to table-like targets, so setting any of them makes
-    the filter inapplicable to non-table targets.
-    """
+    """Single filter vs single target match. All set fields must match."""
     if flt.type and flt.type != target.type:
         return False
 
@@ -416,13 +335,6 @@ def _filter_matches(flt: TargetFilter, target: _FilterableTarget) -> bool:
         table_name = target.target.table
         schema_name = target.target.db_schema
         database_name = target.database
-    else:
-        # Non-table target (dashboard / chart / dataset / scheduler_job): the
-        # table-oriented filter fields are not applicable. If any of them are
-        # set, the filter cannot match.
-        if flt.database or flt.db_schema or flt.table or flt.table_pattern:
-            return False
-        return True
 
     if flt.database and flt.database != database_name:
         return False
@@ -440,10 +352,6 @@ def describe_target(
     target: Union[
         TableTarget,
         TransferTarget,
-        DashboardTarget,
-        ChartTarget,
-        DatasetTarget,
-        SchedulerJobTarget,
         SessionTarget,
     ],
 ) -> str:
@@ -454,19 +362,6 @@ def describe_target(
     if isinstance(target, TransferTarget):
         prefix = f"{target.target.catalog}." if target.target.catalog else ""
         return f"transfer {target.source.name} -> {prefix}{target.target.database}.{target.target.fqn}"
-    if isinstance(target, DashboardTarget):
-        name = f" '{target.dashboard_name}'" if target.dashboard_name else ""
-        return f"dashboard {target.platform}:{target.dashboard_id}{name}"
-    if isinstance(target, ChartTarget):
-        name = f" '{target.chart_name}'" if target.chart_name else ""
-        parent = f" in dashboard {target.dashboard_id}" if target.dashboard_id else ""
-        return f"chart {target.platform}:{target.chart_id}{name}{parent}"
-    if isinstance(target, DatasetTarget):
-        name = f" '{target.dataset_name}'" if target.dataset_name else ""
-        return f"dataset {target.platform}:{target.dataset_id}{name}"
-    if isinstance(target, SchedulerJobTarget):
-        name = f" '{target.job_name}'" if target.job_name else ""
-        return f"scheduler_job {target.platform}:{target.job_id}{name}"
     if isinstance(target, SessionTarget):
         return f"session[{len(target.targets)}]"
     return repr(target)
@@ -481,31 +376,6 @@ def _repair_hint_for(target: _FilterableTarget) -> str:
         )
     if isinstance(target, TransferTarget):
         return "re-check the source query and either re-transfer the missing rows or rewrite the filter."
-    if isinstance(target, DashboardTarget):
-        return (
-            "inspect it with get_dashboard and compare chart membership "
-            "against the failed check. If a concrete mismatch remains, apply "
-            "the smallest supported dashboard or chart update."
-        )
-    if isinstance(target, ChartTarget):
-        return (
-            "inspect with get_chart and get_chart_data. If the chart is "
-            "reachable and data returns successfully, preserve it and report "
-            "the validated state; if a concrete mismatch remains, apply the "
-            "smallest supported chart update."
-        )
-    if isinstance(target, DatasetTarget):
-        return (
-            "inspect with get_dataset and reuse reachable datasets that match "
-            "the expected schema or SQL. If a concrete mismatch remains, "
-            "create or update a dataset with the expected definition."
-        )
-    if isinstance(target, SchedulerJobTarget):
-        return (
-            "the job exists but may have the wrong SQL / schedule — inspect "
-            "with get_scheduler_job and re-run update_job. If a run already "
-            "failed, check get_run_log for the error."
-        )
     return ""
 
 

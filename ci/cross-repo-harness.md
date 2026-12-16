@@ -36,37 +36,19 @@ cross-repository integration contract changes.
 
 ## Dashboard Bootstrap Nightly Scope
 
-The Superset product suite runs chart repair/deletion, managed plugin installation
-with verified SQL export, and real-model dashboard creation.
-Default full nightly runs these as three separate `Superset Product Tests -
-Chart Lifecycle`, `- Bootstrap`, and `- Dashboard` groups. Each starts and removes
-its own Compose project and volumes and uses a separate Agent home, workspace,
-pytest base directory, and execution receipt. Superset retains its production
-50 requests/second limit; one contract's requests cannot consume the next
-contract's global limiter budget. The legacy `^Superset Product Tests$` filter
-selects all three children; an exact child filter selects only that contract.
-Evaluations with `PRODUCT_TEST_BASE_REF` retain the existing combined parent
-suite and affected-case selection.
-Compose volume cleanup failures now fail the nightly receipt and cleanup-only
-entry point while cleanup continues for the remaining owned projects. A failed
-pre-start cleanup prevents reuse of stale service state; a teardown error never
-replaces an earlier test failure code.
-Creation runs through GenDashboardAgenticNode, reloads persisted dashboard/chart
-objects through the BI adapter, and compares chart data with independently computed
-source-table aggregates. Full skill-driven bootstrap remains a documented coverage gap. It requires provider
-credentials. Fixed-result orchestration runs in the ordinary BI group; node/tool
-initialization is covered by the component suite.
+The Superset product suite verifies managed plugin installation and SQL export,
+the dashboard-bootstrap confirmation boundary, and the persisted agent pair.
+Full nightly runs each in a separate Compose project with its own volumes,
+Agent home, workspace, pytest base directory, and execution receipt. Use
+`^Superset Product Tests$` to select all three or an exact child filter for
+`Bootstrap`, `Manifest`, or `Shortcut`. Evaluations with
+`PRODUCT_TEST_BASE_REF` run the combined group.
 
-Real-model dashboard workflows are explicit evaluations when changing a skill,
-prompt, or model. They are not warn-only nightly checks. With the normal integration
-environment prepared (test configuration/data, source checkouts, adapter packages,
-Superset/PostgreSQL, and provider credentials), run:
+With the nightly integration environment prepared, including Superset,
+PostgreSQL, and DeepSeek credentials, run:
 
 ```bash
-uv run pytest -m product_e2e \
-  tests/integration/plugins/test_dashboard_bootstrap_plugin.py \
-  tests/integration/agent/test_gen_dashboard_agentic.py \
-  tests/integration/tools/test_bi_dashboard.py
+uv run pytest -m nightly tests/integration/plugins/test_dashboard_bootstrap_plugin.py
 ```
 
 Evaluation failures retain pytest's nonzero exit status. Core acceptance, live SQL,

@@ -33,8 +33,6 @@ def test_every_declared_reader_is_allowed_by_default(profile):
         "db_tools.get_table_ddl",
         "db_tools.get_migration_capabilities",
         "db_tools.suggest_table_layout",
-        "bi_tools.get_chart_data",
-        "scheduler_tools.get_run_log",
         "semantic_tools.list_existing_osi_semantic_models",
         "semantic_tools.verify_semantic_outputs",
         "web_tool.web_fetch",
@@ -74,7 +72,7 @@ class TestProfileRegistry:
 
 class TestNormalProfile:
     def test_read_tools_allowed(self):
-        """Normal allows context search, date parsing, and DB/BI/FS reads."""
+        """Normal allows context search, date parsing, and database and filesystem reads."""
         config = NORMAL
         assert _resolve(config, "context_search_tools", "search_metrics") == PermissionLevel.ALLOW
         # ``execute_sql`` has no static rule — its read-vs-write gating lives in
@@ -85,7 +83,6 @@ class TestNormalProfile:
         assert _resolve(config, "db_tools", "execute_sql") == PermissionLevel.ASK
         assert _resolve(config, "db_tools", "list_tables") == PermissionLevel.ALLOW
         assert _resolve(config, "db_tools", "search_table") == PermissionLevel.ALLOW
-        assert _resolve(config, "bi_tools", "list_dashboards") == PermissionLevel.ALLOW
         assert _resolve(config, "filesystem_tools", "read_file") == PermissionLevel.ALLOW
         assert _resolve(config, "filesystem_tools", "glob") == PermissionLevel.ALLOW
         assert _resolve(config, "filesystem_tools", "grep") == PermissionLevel.ALLOW
@@ -109,13 +106,6 @@ class TestNormalProfile:
         assert _resolve(NORMAL, "lineage_tools", "query_lineage") == PermissionLevel.ALLOW
         assert _resolve(NORMAL, "lineage_tools", "upsert_lineage") == PermissionLevel.ASK
         assert _resolve(NORMAL, "lineage_tools", "delete_lineage") == PermissionLevel.ASK
-
-    def test_named_destructive_denied(self):
-        """Normal DENYs named destructive BI and scheduler tools."""
-        config = NORMAL
-        assert _resolve(config, "bi_tools", "delete_dashboard") == PermissionLevel.DENY
-        assert _resolve(config, "bi_tools", "delete_chart") == PermissionLevel.DENY
-        assert _resolve(config, "scheduler_tools", "delete_job") == PermissionLevel.DENY
 
     def test_mcp_asks_skill_loading_allowed(self):
         config = NORMAL
@@ -217,23 +207,6 @@ class TestAutoProfile:
         assert _resolve(AUTO, "lineage_tools", "upsert_lineage") == PermissionLevel.ALLOW
         assert _resolve(AUTO, "lineage_tools", "delete_lineage") == PermissionLevel.ASK
 
-    def test_bi_write_allowed_delete_asks(self):
-        """Auto downgrades NORMAL's DENY on destructives to ASK — user is
-        already in productive mode, force-switch to Dangerous would be hostile."""
-        config = AUTO
-        assert _resolve(config, "bi_tools", "create_dashboard") == PermissionLevel.ALLOW
-        assert _resolve(config, "bi_tools", "update_chart") == PermissionLevel.ALLOW
-        assert _resolve(config, "bi_tools", "delete_dashboard") == PermissionLevel.ASK
-        assert _resolve(config, "bi_tools", "delete_chart") == PermissionLevel.ASK
-        assert _resolve(config, "bi_tools", "delete_dataset") == PermissionLevel.ASK
-
-    def test_scheduler_trigger_still_asks(self):
-        config = AUTO
-        assert _resolve(config, "scheduler_tools", "submit_sql_job") == PermissionLevel.ALLOW
-        assert _resolve(config, "scheduler_tools", "trigger_scheduler_job") == PermissionLevel.ASK
-        # destructive also downgraded from DENY to ASK
-        assert _resolve(config, "scheduler_tools", "delete_job") == PermissionLevel.ASK
-
     def test_db_writes_still_ask(self):
         """No env detection in MVP — all DB writes always ASK. ``execute_sql``
         writes resolve to the profile default ASK (the hook auto-allows only
@@ -253,8 +226,6 @@ class TestDangerousProfile:
     def test_everything_allowed_by_default(self):
         config = DANGEROUS
         assert _resolve(config, "db_tools", "execute_sql") == PermissionLevel.ALLOW
-        assert _resolve(config, "bi_tools", "delete_dashboard") == PermissionLevel.ALLOW
-        assert _resolve(config, "scheduler_tools", "delete_job") == PermissionLevel.ALLOW
         assert _resolve(config, "mcp.anything", "whatever") == PermissionLevel.ALLOW
         assert _resolve(config, "skills", "any-skill") == PermissionLevel.ALLOW
 

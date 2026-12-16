@@ -1290,16 +1290,16 @@ class AgenticNode(Node):
         """Canonical identifier for this node's underlying class.
 
         ``get_node_name()`` may return a per-instance alias when a subagent is
-        registered under a custom id (e.g. ``my_dashboard`` backed by
-        ``GenDashboardAgenticNode``). Scoping mechanisms like
+        registered under a custom id (e.g. ``my_report`` backed by
+        ``GenVisualReportAgenticNode``). Scoping mechanisms like
         ``SkillMetadata.allowed_agents`` need a stable class-level identifier so
-        a whitelist written against the canonical class (``gen_dashboard``)
+        a whitelist written against the canonical class (``gen_visual_report``)
         still applies to all aliases of that class.
 
         Resolution order:
         1. ``type(self).NODE_NAME`` if the subclass declares it — the
-           recommended form, used by ``gen_dashboard``, ``gen_table``,
-           ``scheduler``, ``gen_skill`` etc.
+           recommended form, used by ``gen_visual_report``, ``gen_table``,
+           ``gen_skill`` etc.
         2. Otherwise derive from the class name via the *base*
            ``AgenticNode.get_node_name`` (e.g. ``ExploreAgenticNode`` →
            ``explore``). This is the safety net for alias-capable subclasses
@@ -2981,8 +2981,6 @@ class AgenticNode(Node):
             "concept_catalog_prompt_limit",
             "sql_file_threshold",
             "sql_preview_lines",
-            "bi_platform",
-            "scheduler_service",
             "subagents",
             # Read by ask_report / ask_dashboard nodes to resolve the
             # bound artifact directory at startup.
@@ -3078,7 +3076,7 @@ class AgenticNode(Node):
         The permission manager uses global config from agent.yml and node-specific
         overrides to control access to tools/MCP/skills with allow/deny/ask levels.
 
-        ``execution_mode="workflow"`` nodes (``/bootstrap``, scheduler subagents,
+        ``execution_mode="workflow"`` nodes (``/bootstrap``, job subagents,
         ``auto_create``, etc.) ignore the user's profile and run under a fresh
         ``dangerous`` profile. Combined with the non-interactive ``PermissionHooks``
         gate (see :meth:`_ensure_permission_hooks`), this means workflow flows
@@ -3099,7 +3097,7 @@ class AgenticNode(Node):
             # setting ``agent_config.workflow_permission_profile`` (the
             # configured or ``--permission-mode`` profile), so ``datus -p``
             # only auto-runs what the profile's allow rules cover. Unattended
-            # flows (bootstrap, scheduler, benchmarks) leave it ``None`` and
+            # flows (bootstrap, jobs, benchmarks) leave it ``None`` and
             # keep the historical dangerous baseline. isinstance guards
             # against mocked agent_configs in tests.
             workflow_profile = getattr(self.agent_config, "workflow_permission_profile", None)
@@ -3367,12 +3365,6 @@ class AgenticNode(Node):
     @staticmethod
     def _merge_skill_patterns(existing_skills: Any, injected_skills: List[str]) -> str:
         """Merge runtime-injected skill patterns into the user's configured list.
-
-        Platform-aware subagents (``scheduler``, ``gen_dashboard``, etc.) need to
-        append a ``{platform}-*`` skill based on config without overriding the
-        user's ``skills:`` yml entry. This helper merges the two sources,
-        deduplicates, and returns the canonical comma-separated string that
-        ``_setup_skill_func_tools`` expects.
 
         Args:
             existing_skills: Value of ``node_config["skills"]`` — either a

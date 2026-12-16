@@ -43,7 +43,7 @@ The [context engine](getting_started/contextual_data_engineering.md) gathers sch
 Curate context, tools, and rules for one business domain and package them as a [dedicated chatbot](subagent/customized_subagent.md) that analysts use directly.
 
 - Analysts ask from the browser, Slack/Feishu, or the IDE; [reports and dashboards](subagent/gen_visual_report.md) are generated in the conversation and previewed locally, with no SaaS backend.
-- [Built-in subagents](subagent/builtin_subagents.md) also cover engineering tasks such as cross-database migration, ETL job generation, and wide-table builds, with [Airflow](adapters/scheduler_adapters.md) orchestration.
+- [Built-in subagents](subagent/builtin_subagents.md) also cover engineering tasks such as cross-database migration, ETL job generation, and wide-table builds, with [Airflow](plugin/airflow.md) orchestration.
 
 ![Create a subagent and serve it through six entry points](assets/subagent_delivery_session.svg)
 

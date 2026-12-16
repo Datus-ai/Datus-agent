@@ -14,8 +14,6 @@ hook runs after mutating tools report what they delivered.
 |----------|-------------------|-----------------|------------------|
 | `gen_table` | Tables from `execute_ddl` | Table exists | `table-validation` |
 | `gen_job` | Tables and transfers from DDL, DML, and `transfer_query_result` | Table exists, transfer row-count parity | `table-validation`, `transfer-reconciliation` |
-| `gen_dashboard` | Dashboards, charts, and datasets from BI tools | BI resource exists | `bi-validation` |
-| `scheduler` | Scheduler jobs from submit/update tools | Job exists and status is not failed, plus deterministic runtime trigger/poll when runtime tools are available | `scheduler-validation` |
 
 Semantic model and metric generation use their own publish gate:
 `validate_semantic` and, for metrics, `query_metrics(..., dry_run=True)`.
@@ -31,12 +29,9 @@ Those flows do not use `ValidationHook` targets.
    in a `SessionTarget`.
 4. Layer A runs deterministic code checks. These are always enforced, even if
    LLM validator skills are disabled.
-5. Scheduler jobs get an extra deterministic runtime check when the scheduler
-   tool exposes trigger and run-history APIs: the hook triggers the delivered
-   job once, polls the matching run, and attaches logs for failures.
-6. Layer B runs matching validator skills when
+5. Layer B runs matching validator skills when
    `agent.validation.skill_validators_enabled` is true.
-7. If any blocking check fails, the owning subagent retries with a compact
+6. If any blocking check fails, the owning subagent retries with a compact
    validation failure report as the next prompt. Retry count is capped by
    `agent.validation.max_retries`. If blocking failures remain, the node
    returns `success=false` with the `validation_report`.
@@ -51,8 +46,6 @@ for every run:
 - table targets can be described
 - transfer target tables exist
 - source and transferred row counts match when the transfer tool reported both
-- BI dashboards, charts, and datasets are reachable
-- scheduler jobs exist and are not already failed
 
 Layer B is the user-extensible rule layer. It is implemented with skills whose
 frontmatter has `kind: validator`. Validator skills are not loaded with
@@ -62,14 +55,8 @@ only by `ValidationHook` at the end of a matching subagent run.
 Validator subagents receive only a read-only tool surface:
 
 - database read tools such as `describe_table` and `read_query`
-- BI read tools such as `get_dashboard`, `get_chart`, `get_chart_data`, and
-  `get_dataset`
-- scheduler read tools such as `get_scheduler_job`, `list_job_runs`, and
-  `get_run_log`
 
-Write tools and recursive subagent tools are intentionally excluded. Scheduler
-validators must not call `trigger_scheduler_job`; deterministic trigger/poll is
-owned by the hook.
+Write tools and recursive subagent tools are intentionally excluded.
 
 ## Configure validation
 
@@ -171,10 +158,6 @@ Supported target types:
 
 - `table`
 - `transfer`
-- `dashboard`
-- `chart`
-- `dataset`
-- `scheduler_job`
 
 Table-like targets also support:
 
@@ -197,14 +180,10 @@ targets:
   - type: table
     schema: marts
     table_pattern: rev_*
-
-# Any dashboard/chart/dataset delivered by gen_dashboard.
-allowed_agents: [gen_dashboard]
-targets: []
 ```
 
 `allowed_agents` can name either a concrete configured subagent alias or the
-canonical node class such as `gen_job`, `gen_dashboard`, or `scheduler`.
+canonical node class such as `gen_job` or `gen_table`.
 
 ## Modify built-in validation rules
 
@@ -213,8 +192,6 @@ project-local skill directory with the same `name` and edit it there:
 
 ```text
 ./.datus/skills/table-validation/SKILL.md
-./.datus/skills/bi-validation/SKILL.md
-./.datus/skills/scheduler-validation/SKILL.md
 ./.datus/skills/transfer-reconciliation/SKILL.md
 ```
 

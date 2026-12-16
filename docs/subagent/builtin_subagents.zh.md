@@ -375,10 +375,6 @@ Airflow 调度和 Superset 等外部 BI authoring 由主 agent 直接使用已�
 及其内置 skill 完成，不能通过 `task()`、斜杠命令、agent API 或自定义 alias
 调用。
 
-旧 Node 实现暂时保留在代码中，仅用于兼容。迁移说明见
-[BI Dashboard 节点（旧版兼容）](gen_dashboard.zh.md)和
-[Scheduler 节点（旧版兼容）](scheduler.zh.md)。
-
 ---
 
 ## 总结

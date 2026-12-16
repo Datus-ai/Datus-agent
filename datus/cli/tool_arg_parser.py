@@ -4,19 +4,17 @@
 
 """Shared CLI argument parsing for JSON-schema-backed ``FunctionTool`` calls.
 
-Both the ``/<service>.<method>`` handler (:mod:`datus.cli.service_commands`) and
-the ``!<tool> [args...]`` handler (:mod:`datus.cli.bang_command`) invoke a
-``FunctionTool`` by name from the CLI. They share the same minimal argument
-grammar — positional args in schema order plus ``--key=value`` named
-overrides — coerced against the tool's ``params_json_schema``:
+The ``!<tool> [args...]`` handler (:mod:`datus.cli.bang_command`) coerces
+positional arguments and ``--key=value`` overrides against the tool's
+``params_json_schema``:
 
-- Positional, in schema order: ``get_dashboard 1``
-- Named overrides: ``get_chart_data 42 --limit=100``
+- Positional, in schema order: ``describe_table orders``
+- Named overrides: ``list_tables --limit=100``
 - Lists: ``--subject_path=a,b`` or ``--subject_path=['a','b']``
 - Bare boolean flags: ``--simple_sample_data`` means ``=true``
 
 JSON-blob input is deliberately out of scope. This module keeps the parsing
-free of any service/tool-registry coupling so both callers behave identically.
+independent of the tool registry.
 """
 
 from __future__ import annotations

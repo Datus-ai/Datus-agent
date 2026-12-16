@@ -16,10 +16,10 @@ from rich.console import Console
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from datus.cli.datasource_manager import save_datasources
 from datus.cli.init_util import detect_db_connectivity
 from datus.configuration.agent_config import DbConfig
 from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
-from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.path_manager import get_path_manager
@@ -51,7 +51,7 @@ def _validate_port(port_str: str) -> tuple[bool, str]:
 
 
 class ServiceManager:
-    """Manage services (databases, BI tools, schedulers) in agent.yml."""
+    """Manage datasource services in agent.yml."""
 
     def __init__(self, config_path: str):
         self.config_path = config_path
@@ -109,18 +109,6 @@ class ServiceManager:
             table.add_row(db_name, db_config.type, connection, is_default)
 
         console.print(table)
-
-        bi_platforms = self.agent_config.services.bi_platforms
-        if bi_platforms:
-            console.print("\n[bold yellow]BI Platforms:[/bold yellow]")
-            for name, cfg in bi_platforms.items():
-                console.print(f"  {name}: {cfg}")
-
-        schedulers = self.agent_config.services.schedulers
-        if schedulers:
-            console.print("\n[bold yellow]Schedulers:[/bold yellow]")
-            for name, cfg in schedulers.items():
-                console.print(f"  {name}: {cfg}")
 
         return 0
 
@@ -271,32 +259,7 @@ class ServiceManager:
         """Save services configuration to the agent.yml file."""
         try:
             configure_manager = configuration_manager(config_path=self.config_path, reload=True)
-            datasources_section = {}
-
-            for db_name, db_config in self.agent_config.services.datasources.items():
-                if db_config.type in (DBType.SQLITE, DBType.DUCKDB):
-                    entry = {
-                        "type": db_config.type,
-                        "uri": db_config.uri,
-                    }
-                else:
-                    entry = {k: v for k, v in db_config.to_dict().items() if v}
-                    # Remove internal fields
-                    for key in ("path_pattern", "extra", "default"):
-                        entry.pop(key, None)
-
-                if db_config.default:
-                    entry["default"] = True
-
-                datasources_section[db_name] = entry
-
-            services_section = {
-                "datasources": datasources_section,
-                "bi_platforms": dict(self.agent_config.services.bi_platforms),
-                "schedulers": dict(self.agent_config.services.schedulers),
-            }
-
-            configure_manager.update(updates={"services": services_section}, delete_old_key=True)
+            save_datasources(configure_manager, self.agent_config.services)
             console.print(f"Configuration saved to {configure_manager.config_path}")
             return True
         except Exception as e:

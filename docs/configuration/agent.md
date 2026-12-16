@@ -444,7 +444,7 @@ With the new provider-level configuration, you only need to set credentials. All
 
 This section is used for:
 
-- built-in agentic nodes such as `chat`, `explore`, `gen_sql`, `gen_visual_report`, `gen_dashboard`, and `scheduler`
+- built-in agentic nodes such as `chat`, `explore`, `gen_sql`, `gen_visual_report`, `gen_visual_dashboard`, and `gen_job`
 - custom subagents created with the unified agent TUI (`/agent` or `/subagent`)
 - advanced manual aliases that point a custom name at a built-in node class
 
@@ -454,7 +454,7 @@ The runtime currently reads these commonly used fields from `agentic_nodes` entr
 
 - `model`: provider key from `agent.models` (custom entries only; omit to inherit the active provider/model)
 - `system_prompt`: subagent name / prompt template base name
-- `node_class`: node implementation to use, such as `gen_sql`, `gen_visual_report`, `explore`, `gen_table`, `gen_skill`, `gen_dashboard`, or `scheduler`
+- `node_class`: node implementation to use, such as `gen_sql`, `gen_visual_report`, `explore`, `gen_table`, `gen_skill`, `gen_visual_dashboard`, or `gen_job`
 - `prompt_version`, `prompt_language`
 - `agent_description`
 - `tools`, `mcp`, `skills`
@@ -463,8 +463,6 @@ The runtime currently reads these commonly used fields from `agentic_nodes` entr
 - `workspace_root`
 - `scoped_context`
 - `subagents`
-- `bi_platform` for dashboard agents
-- `scheduler_service` for scheduler agents
 
 Dosi is the built-in semantic engine and needs no engine selection. An old `agent.services.semantic_layer` entry is ignored with a warning.
 
@@ -522,21 +520,10 @@ agent:
         metrics: '@Metrics finance.revenue.daily_revenue'
         sqls: '@Sql finance.revenue.region_rollup'
 
-    sales_dashboard:
-      node_class: gen_dashboard
-      model: claude
-      bi_platform: superset
-      max_turns: 30
-
     semantic_modeling:
       model: claude
       max_turns: 30
 
-    etl_scheduler:
-      node_class: scheduler
-      model: claude
-      scheduler_service: airflow_prod
-      max_turns: 30
 ```
 
 > Context compaction (automatic minor/major passes that keep a long session within the model's context window) is configured under `agent.compact`. See [Context Compaction](compact.md) for how it works and the tunable parameters.
