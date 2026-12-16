@@ -12,7 +12,10 @@ Agent 配置定义 Datus Agent 的核心设置，包括默认目标模型与整�
 agent:
   logging:
     level: INFO     # DEBUG、INFO、WARNING、ERROR、CRITICAL；不区分大小写
+    timezone: Asia/Shanghai  # 可选；默认 UTC
 ```
+
+`agent.logging.timezone` 指定日志行首的显示时区，与服务器或容器的时区无关。填写 IANA 时区名（例如 `Asia/Shanghai` 或 `America/New_York`）后，日志会显示对应的 UTC 偏移量（例如 `10:02:44 +0800`），并自动处理夏令时。不配置或设为 `UTC` 时保留原有 UTC 格式，不带偏移量。事件正文和链路追踪里的时间戳不变。
 
 级别优先级为显式 `--log-level` / `--debug` → `DATUS_LOG_LEVEL` → `agent.logging.level` → `INFO`。`--debug` 等价于 `--log-level DEBUG`，两者不能同时指定。例如，`datus-api --config conf/agent.yml --log-level WARNING` 会同时将 API 和 Agent 业务日志设为 WARNING。CLI、API、Gateway、MCP 服务、Web Chatbot 和 benchmark 使用相同的解析规则；API 子进程继承最终级别，重建 Agent 不会重置级别。嵌入式应用可在启动时调用 `configure_logging(agent_config=config)`。
 

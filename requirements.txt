@@ -12,6 +12,7 @@ packaging>=21.0
 lancedb==0.34.0
 fastembed==0.8.1
 structlog>=23.1.0
+tzdata
 # OpenAI 2.45 makes cache_write_tokens a first-class InputTokensDetails
 # field, so AdvancedSQLiteSession persists it without a Datus-side patch.
 openai>=2.45.0,<3.0.0

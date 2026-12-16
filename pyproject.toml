@@ -36,6 +36,7 @@ dependencies = [
     "pyyaml==6.0.1",
     "packaging>=21.0",
     "structlog>=23.1.0",
+    "tzdata",  # zoneinfo fallback for platforms without an IANA database
     # OpenAI 2.45 makes cache_write_tokens a first-class InputTokensDetails
     # field, so AdvancedSQLiteSession persists it without a Datus-side patch.
     "openai>=2.45.0,<3.0.0",
