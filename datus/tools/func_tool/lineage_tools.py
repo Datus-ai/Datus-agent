@@ -9,6 +9,8 @@ from __future__ import annotations
 import glob
 import os
 import re
+import threading
+from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,9 +43,10 @@ _REBUILD_HINT = (
     "to rebuild it."
 )
 
-# Digest of each file keyed by the (size, mtime) it had when read. The lineage file keeps only
-# content facts, so this machine-local shortcut lives in memory and spares re-hashing unchanged files.
-_DIGESTS: Dict[Path, Tuple[Tuple[int, int], str]] = {}
+# The lineage file keeps only content facts. This process-local cache spares re-hashing unchanged files.
+_MAX_DIGEST_ENTRIES = 2048
+_DIGESTS: OrderedDict[Path, Tuple[Tuple[int, int, int, int], str]] = OrderedDict()
+_DIGESTS_LOCK = threading.Lock()
 
 
 @dataclass
@@ -207,6 +210,8 @@ class LineageTools:
                 ]
                 stale = sorted(sid for sid, record in document.sources.items() if not _analyzed_with(record, settings))
                 nodes_after, edges_after = graph_keys(document)
+            if removed:
+                _evict_digests(self._source_path(sid) for sid in removed)
             result = {
                 "added": added,
                 "updated": updated,
@@ -248,9 +253,12 @@ class LineageTools:
             with self.store.edit() as document:
                 nodes_before, edges_before = graph_keys(document)
                 removed = [sid for sid in document.sources if any(matches(sid, *p) for p in patterns)]
+                removed_files = [self._source_path(sid) for sid in removed if document.sources[sid].kind == "file"]
                 for sid in removed:
                     remove_source(document, sid)
                 nodes_after, edges_after = graph_keys(document)
+            if removed_files:
+                _evict_digests(removed_files)
             not_found = [raw for raw, normalized in patterns if not any(matches(s, raw, normalized) for s in removed)]
             result = {
                 "removed": removed,
@@ -632,24 +640,48 @@ def _analyzed_with(record: SourceRecord, settings: AnalysisSettings) -> bool:
     return record.dialect == settings.dialect and record.default_database == settings.default_database
 
 
+def _digest_key(path: Path) -> Path:
+    # Source IDs already use resolved paths. Keep the saved path as the key even if it becomes a symlink.
+    return Path(os.path.abspath(path))
+
+
+def _digest_fingerprint(stat: os.stat_result) -> Tuple[int, int, int, int]:
+    return stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_dev
+
+
+def _evict_digests(paths: Iterable[Path]) -> None:
+    keys = [_digest_key(path) for path in paths]
+    with _DIGESTS_LOCK:
+        for key in keys:
+            _DIGESTS.pop(key, None)
+
+
 def _read_with_digest(path: Path) -> Tuple[str, str]:
-    """Read ``path`` and remember its digest under the (size, mtime) it had before the read.
+    """Read ``path`` and remember its digest under its stat fingerprint before the read.
 
     Taking the stat first means a write racing the read leaves a stale key, which the next check
     re-hashes, rather than a fresh key paired with old content.
     """
-    stat = path.stat()
+    key = _digest_key(path)
+    fingerprint = _digest_fingerprint(path.stat())
     text = path.read_text(encoding="utf-8", errors="replace")
     digest = content_digest(text)
-    _DIGESTS[path] = ((stat.st_size, stat.st_mtime_ns), digest)
+    with _DIGESTS_LOCK:
+        _DIGESTS[key] = (fingerprint, digest)
+        _DIGESTS.move_to_end(key)
+        while len(_DIGESTS) > _MAX_DIGEST_ENTRIES:
+            _DIGESTS.popitem(last=False)
     return text, digest
 
 
 def _cached_digest(path: Path) -> str:
-    stat = path.stat()
-    cached = _DIGESTS.get(path)
-    if cached is not None and cached[0] == (stat.st_size, stat.st_mtime_ns):
-        return cached[1]
+    key = _digest_key(path)
+    fingerprint = _digest_fingerprint(path.stat())
+    with _DIGESTS_LOCK:
+        cached = _DIGESTS.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            _DIGESTS.move_to_end(key)
+            return cached[1]
     return _read_with_digest(path)[1]
 
 
