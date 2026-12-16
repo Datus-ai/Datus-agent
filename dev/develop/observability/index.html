@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/develop/observability/">
       
       
         <link rel="prev" href="../">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/develop/observability/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/develop/observability/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/develop/observability/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/develop/observability/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -4979,6 +4973,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#standalone-mcp-tool-latency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Standalone MCP tool latency
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#langsmith" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5261,6 +5266,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#standalone-mcp-tool-latency" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Standalone MCP tool latency
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#langsmith" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5485,7 +5501,7 @@
 </span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">token</span>
 </span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secret</span>
 </span></code></pre></div>
-<p><code>capture_content</code> defaults to <code>true</code> to preserve current debugging behavior. Set it to <code>false</code>, or override individual fields under <code>capture</code>, when you need stricter content collection.</p>
+<p><code>capture_content</code> defaults to <code>true</code>. Explicit fields under <code>capture</code> take precedence over <code>capture_content</code>, even when it is <code>false</code>.</p>
 <h2 id="langfuse">Langfuse<a class="headerlink" href="#langfuse" title="Permanent link">&para;</a></h2>
 <p>Langfuse is the default adapter when <code>tracing.enabled: true</code> is set and <code>adapters</code> is omitted.</p>
 <p>Environment variables:</p>
@@ -5504,6 +5520,15 @@
 </span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">langfuse</span>
 </span></code></pre></div>
 <p>Datus generates the Langfuse Basic Auth header from <code>LANGFUSE_PUBLIC_KEY</code> and <code>LANGFUSE_SECRET_KEY</code>. You do not need to set <code>LANGFUSE_AUTH_STRING</code>.</p>
+<h2 id="standalone-mcp-tool-latency">Standalone MCP tool latency<a class="headerlink" href="#standalone-mcp-tool-latency" title="Permanent link">&para;</a></h2>
+<p>Enable Langfuse tracing in the <strong>datus-mcp process</strong> to see a <code>mcp.tools/call &lt;tool&gt;</code> trace per registered tool invocation, regardless of the client. Clients do not need Langfuse credentials. Calls are not grouped by MCP session. Timing starts at the registered tool entry and ends at the formatted tool result; it excludes transport, protocol validation and cold datasource initialization.</p>
+<ul>
+<li>The root <code>chain</code> records <code>datus.mcp.queue_wait_ms</code> (first dispatch to worker start); the <code>tool</code> child measures execution. Both returned failures (<code>success=0</code>) and exceptions are errors. Cancelling the waiter does not imply the DB driver stopped.</li>
+<li>For <code>execute_reference_template</code>, inspect <code>template.lookup</code>, <code>template.render</code>, connector resolution, SQL validation/policy, <code>db.query</code>, result policy and <code>result.compress</code>. Stages appear only if executed; DB time includes driver/fetch time, not just engine execution.</li>
+<li>Actual model calls reuse their generation spans; a plain SQL tool does not fabricate a generation or agent. The new MCP spans do not record raw SQL, arguments, rows or exception messages.</li>
+<li>For latency-only monitoring, set <code>capture_content: false</code> and remove the <code>capture</code> block or set all its fields to <code>false</code>. Leaving <code>capture.prompts: true</code> in the example above still records prompts in model spans.</li>
+<li>Default redaction masks values by field name, not secrets in free-form prompt text. Set <code>capture.prompts: false</code> to omit prompts. If you need to capture them, keep <code>redact.enabled: true</code> and configure and test <code>redact.patterns</code> for the sensitive text you expect. Only matching text is masked.</li>
+</ul>
 <h2 id="langsmith">LangSmith<a class="headerlink" href="#langsmith" title="Permanent link">&para;</a></h2>
 <p>LangSmith uses <code>LANGSMITH_API_KEY</code> or <code>LANGCHAIN_API_KEY</code>. <code>LANGSMITH_PROJECT</code> is optional.</p>
 <p>Environment variables:</p>
