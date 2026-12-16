@@ -36,6 +36,7 @@ from datus.schemas.agent_models import ScopedContext, SubAgentConfig
 from datus.schemas.at_context import apply_at_context
 from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, write_back_tool_args
 from datus.tools.registry.contracts import definition_from_callable, registered_function_tool, tool_contract
+from datus.utils.async_utils import drain_cleanup
 from datus.utils.constants import SYS_SUB_AGENTS
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
@@ -847,210 +848,205 @@ class SubAgentTaskTool:
                     )
 
             node = self._create_node(subagent_type, session_id=session_id)
-
-            # Nest this subagent's session under the launching main session so the
-            # parent LLM can later resume by passing back the returned session_id.
-            # Path: {sessions_dir}/{user_scope}/{parent_session_id}/{subagent_session_id}.db
-            parent_sid = getattr(self._parent_node, "session_id", None)
-            if isinstance(parent_sid, str) and parent_sid:
-                try:
-                    SessionManager._validate_session_id(parent_sid)
-                except ValueError:
-                    logger.warning(
-                        "Parent session_id %r failed validation; falling back to flat layout",
-                        parent_sid,
-                    )
-                else:
-                    self._nest_session(node, parent_sid)
-
-            # Verify the .db file actually exists after session_subdir is wired up
-            # — session_manager resolves the nested directory layout per
-            # ``AgenticNode.session_manager``.
-            if session_id is not None and not node.session_manager.session_exists(session_id):
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        f"session_id {session_id!r} not found on disk under the current "
-                        "main session. It may have been cleaned up or never existed."
-                    ),
-                )
-
-            # Set input on the node, then refresh DB-backed tools so connector
-            # routing follows the inherited physical database as well.
-            # Physical coordinates from the parent do not belong to a different source.
-            db_ctx = (
-                {}
-                if decision_datasource and decision_datasource != self.agent_config.current_datasource
-                else self._parent_db_context()
-            )
-            node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
-            if session_id is not None:
-                from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
-
-                if isinstance(node, GenTableAgenticNode):
-                    target_error = node.continuation_target_error()
-                    if target_error:
-                        return self._convert_to_func_result(
-                            {"success": False, "error": target_error, "blocker_code": "table_target_unverified"},
-                            session_id=session_id,
-                            subagent_type=subagent_type,
-                            configurable=False,
-                        )
-            self._refresh_node_db_tools(node, db_ctx)
-
-            # Inject parent's InteractionBroker so that sub-agent INTERACTION
-            # actions are routed through the parent's broker queue.  When injected,
-            # we call execute_stream() (not execute_stream_with_interactions()) to
-            # avoid dual-consuming the same broker.fetch() stream.
-            if self._interaction_broker is not None:
-                self._inject_broker(node, self._interaction_broker)
-
-            self._inherit_pending_input_queue(node)
-
-            # Propagate proxy tool config from parent node so sub-agent tools are
-            # also proxied.  Uses the parent's tool_channel so stdin dispatch can
-            # resolve futures for both parent and sub-agent tools.
-            # Note: apply_proxy_tools internally detects fs-dependent nodes and
-            # excludes their filesystem_tools category from proxying.
-            if self._parent_node and self._parent_node.proxy_tool_patterns:
-                from datus.tools.proxy.proxy_tool import apply_proxy_tools
-
-                apply_proxy_tools(node, self._parent_node.proxy_tool_patterns, channel=self._parent_node.tool_channel)
-
-            from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
-
-            review_context = getattr(self._parent_node, "semantic_plan_review_context", None)
-            if isinstance(review_context, SemanticPlanReviewContext):
-                apply_semantic_plan_review(node, context=review_context)
-
-            # Iterate the async generator directly (we're already in async context)
-            action_history_manager = ActionHistoryManager()
-            final_output = None
-            terminal_failure = None
-            task_label = (description or "").strip() or subagent_type
-
-            # When parent broker is injected, INTERACTION actions flow through the
-            # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
-            # the sub-agent's own broker (that would dual-consume the injected
-            # stream). We still merge the sub-agent's ``action_bus`` though: hook-
-            # enqueued actions — notably ``TokenUsageHook``'s per-call
-            # ``token_usage`` — are delivered via ``action_bus.put`` and would
-            # otherwise never be yielded by the bare ``execute_stream`` (which only
-            # surfaces ``_stream_once`` output). Without this merge the parent never
-            # sees the sub-agent's token usage and its pinned-header counter stays 0.
-            if self._interaction_broker is not None:
-                node.action_bus.reset()
-                stream = node.action_bus.merge(node.execute_stream(action_history_manager))
-            else:
-                stream = node.execute_stream_with_interactions(action_history_manager)
-
-            stream_start_time = datetime.now()
-            tool_count = 0
-            subagent_status = ActionStatus.SUCCESS
-            first_user_seen = False
-
             try:
-                async for action in stream:
-                    # Inject _task_description into the first USER action for display
-                    if not first_user_seen and action.role == ActionRole.USER:
-                        if description:
-                            if action.input is None:
-                                action.input = {}
-                            if isinstance(action.input, dict):
-                                action.input["_task_description"] = description
-                        first_user_seen = True
-
-                    terminal_error = (
-                        action.role == ActionRole.ASSISTANT
-                        and action.status == ActionStatus.FAILED
-                        and getattr(action, "depth", 0) == 0
-                    )
-                    if terminal_error:
-                        output = action.output if isinstance(action.output, dict) else {}
-                        detail = output.get("error") or action.messages or "The subagent did not complete the task."
-                        terminal_failure = self._task_failure(task_label, detail, output)
-
-                    # Forward sub-action to the ActionBus (real-time CoT streaming)
-                    if self._action_bus is not None:
-                        # The yielded action is also stored in the child node's
-                        # ActionHistoryManager. Keep that root-level history
-                        # intact so child-local accounting (for example,
-                        # _extract_total_tokens) can still find depth=0 actions.
-                        forwarded_action = action.model_copy()
-                        if (
-                            getattr(node.agent_config, "_client_source", None) == "web"
-                            and action.role == ActionRole.TOOL
-                            and isinstance(action.input, dict)
-                            and "_proxied" not in action.input
-                        ):
-                            # Preserve the producing node's executor through parent forwarding.
-                            forwarded_action.input = {
-                                **action.input,
-                                "_proxied": action.input.get("function_name") in node.proxied_tool_names,
-                            }
-                        if terminal_error:
-                            forwarded_action.output = terminal_failure
-                            forwarded_action.input = {
-                                **(action.input if isinstance(action.input, dict) else {}),
-                                "_error_reported_by_task_result": True,
-                            }
-                        forwarded_action.depth = 1
-                        if call_id:
-                            forwarded_action.parent_action_id = call_id
-                        logger.debug(
-                            "SubAgentTaskTool bus.put",
-                            action_type=forwarded_action.action_type,
-                            role=str(forwarded_action.role),
-                            status=str(forwarded_action.status),
+                # Nest this subagent's session under the launching main session so the
+                # parent LLM can later resume by passing back the returned session_id.
+                # Path: {sessions_dir}/{user_scope}/{parent_session_id}/{subagent_session_id}.db
+                parent_sid = getattr(self._parent_node, "session_id", None)
+                if isinstance(parent_sid, str) and parent_sid:
+                    try:
+                        SessionManager._validate_session_id(parent_sid)
+                    except ValueError:
+                        logger.warning(
+                            "Parent session_id %r failed validation; falling back to flat layout",
+                            parent_sid,
                         )
-                        self._action_bus.put(forwarded_action)
+                    else:
+                        self._nest_session(node, parent_sid)
 
-                    if action.role == ActionRole.TOOL:
-                        tool_count += 1
+                # Verify the .db file actually exists after session_subdir is wired up
+                # — session_manager resolves the nested directory layout per
+                # ``AgenticNode.session_manager``.
+                if session_id is not None and not node.session_manager.session_exists(session_id):
+                    return FuncToolResult(
+                        success=0,
+                        error=(
+                            f"session_id {session_id!r} not found on disk under the current "
+                            "main session. It may have been cleaned up or never existed."
+                        ),
+                    )
 
-                    if action.status == ActionStatus.FAILED:
-                        subagent_status = ActionStatus.FAILED
-                        if action.output:
-                            final_output = action.output
-                    elif action.status == ActionStatus.SUCCESS and action.output:
-                        final_output = action.output
-                        subagent_status = ActionStatus.SUCCESS
-            except Exception as e:
-                # Surface the failure as an envelope (not a re-raise) so the
-                # parent agent can resume the partial subagent session via
-                # the returned session_id — e.g. when MaxTurnsExceeded
-                # interrupts a long workflow mid-task.
-                subagent_status = ActionStatus.FAILED
-                logger.error(
-                    "Subagent stream error (type=%s, session_id=%s): %s",
-                    subagent_type,
-                    getattr(node, "session_id", None),
-                    e,
-                    exc_info=True,
+                # Set input on the node, then refresh DB-backed tools so connector
+                # routing follows the inherited physical database as well.
+                # Physical coordinates from the parent do not belong to a different source.
+                db_ctx = (
+                    {}
+                    if decision_datasource and decision_datasource != self.agent_config.current_datasource
+                    else self._parent_db_context()
                 )
-                terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
-            finally:
-                if terminal_failure is not None:
-                    final_output = terminal_failure
-                    subagent_status = ActionStatus.FAILED
-                self._emit_complete_action(
-                    subagent_type,
-                    call_id,
-                    stream_start_time,
-                    tool_count,
-                    subagent_status,
-                    error=terminal_failure["error"] if terminal_failure is not None else None,
-                )
-                # Release in-memory handles WITHOUT deleting the .db file — the parent
-                # LLM may resume this session_id on a later turn.
+                node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
+                if session_id is not None:
+                    from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
+
+                    if isinstance(node, GenTableAgenticNode):
+                        target_error = node.continuation_target_error()
+                        if target_error:
+                            return self._convert_to_func_result(
+                                {"success": False, "error": target_error, "blocker_code": "table_target_unverified"},
+                                session_id=session_id,
+                                subagent_type=subagent_type,
+                                configurable=False,
+                            )
+                self._refresh_node_db_tools(node, db_ctx)
+
+                # Inject parent's InteractionBroker so that sub-agent INTERACTION
+                # actions are routed through the parent's broker queue.  When injected,
+                # we call execute_stream() (not execute_stream_with_interactions()) to
+                # avoid dual-consuming the same broker.fetch() stream.
+                if self._interaction_broker is not None:
+                    self._inject_broker(node, self._interaction_broker)
+
+                self._inherit_pending_input_queue(node)
+
+                # Propagate proxy tool config from parent node so sub-agent tools are
+                # also proxied.  Uses the parent's tool_channel so stdin dispatch can
+                # resolve futures for both parent and sub-agent tools.
+                # Note: apply_proxy_tools internally detects fs-dependent nodes and
+                # excludes their filesystem_tools category from proxying.
+                if self._parent_node and self._parent_node.proxy_tool_patterns:
+                    from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+                    apply_proxy_tools(
+                        node, self._parent_node.proxy_tool_patterns, channel=self._parent_node.tool_channel
+                    )
+
+                from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
+
+                review_context = getattr(self._parent_node, "semantic_plan_review_context", None)
+                if isinstance(review_context, SemanticPlanReviewContext):
+                    apply_semantic_plan_review(node, context=review_context)
+
+                # Iterate the async generator directly (we're already in async context)
+                action_history_manager = ActionHistoryManager()
+                final_output = None
+                terminal_failure = None
+                task_label = (description or "").strip() or subagent_type
+
+                # When parent broker is injected, INTERACTION actions flow through the
+                # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
+                # the sub-agent's own broker (that would dual-consume the injected
+                # stream). We still merge the sub-agent's ``action_bus`` though: hook-
+                # enqueued actions — notably ``TokenUsageHook``'s per-call
+                # ``token_usage`` — are delivered via ``action_bus.put`` and would
+                # otherwise never be yielded by the bare ``execute_stream`` (which only
+                # surfaces ``_stream_once`` output). Without this merge the parent never
+                # sees the sub-agent's token usage and its pinned-header counter stays 0.
+                if self._interaction_broker is not None:
+                    node.action_bus.reset()
+                    stream = node.action_bus.merge(node.execute_stream(action_history_manager))
+                else:
+                    stream = node.execute_stream_with_interactions(action_history_manager)
+
+                stream_start_time = datetime.now()
+                tool_count = 0
+                subagent_status = ActionStatus.SUCCESS
+                first_user_seen = False
+
                 try:
-                    if node.type in NodeType.CONFIGURABLE_TYPES:
-                        await node.aclose()
-                    elif node._session_manager is not None:
-                        await node._session_manager.aclose_all_sessions()
-                    node._session = None
-                except Exception:
-                    logger.debug("Failed to release sub-agent session handle", exc_info=True)
+                    async for action in stream:
+                        # Inject _task_description into the first USER action for display
+                        if not first_user_seen and action.role == ActionRole.USER:
+                            if description:
+                                if action.input is None:
+                                    action.input = {}
+                                if isinstance(action.input, dict):
+                                    action.input["_task_description"] = description
+                            first_user_seen = True
+
+                        terminal_error = (
+                            action.role == ActionRole.ASSISTANT
+                            and action.status == ActionStatus.FAILED
+                            and getattr(action, "depth", 0) == 0
+                        )
+                        if terminal_error:
+                            output = action.output if isinstance(action.output, dict) else {}
+                            detail = output.get("error") or action.messages or "The subagent did not complete the task."
+                            terminal_failure = self._task_failure(task_label, detail, output)
+
+                        # Forward sub-action to the ActionBus (real-time CoT streaming)
+                        if self._action_bus is not None:
+                            # The yielded action is also stored in the child node's
+                            # ActionHistoryManager. Keep that root-level history
+                            # intact so child-local accounting (for example,
+                            # _extract_total_tokens) can still find depth=0 actions.
+                            forwarded_action = action.model_copy()
+                            if (
+                                getattr(node.agent_config, "_client_source", None) == "web"
+                                and action.role == ActionRole.TOOL
+                                and isinstance(action.input, dict)
+                                and "_proxied" not in action.input
+                            ):
+                                # Preserve the producing node's executor through parent forwarding.
+                                forwarded_action.input = {
+                                    **action.input,
+                                    "_proxied": action.input.get("function_name") in node.proxied_tool_names,
+                                }
+                            if terminal_error:
+                                forwarded_action.output = terminal_failure
+                                forwarded_action.input = {
+                                    **(action.input if isinstance(action.input, dict) else {}),
+                                    "_error_reported_by_task_result": True,
+                                }
+                            forwarded_action.depth = 1
+                            if call_id:
+                                forwarded_action.parent_action_id = call_id
+                            logger.debug(
+                                "SubAgentTaskTool bus.put",
+                                action_type=forwarded_action.action_type,
+                                role=str(forwarded_action.role),
+                                status=str(forwarded_action.status),
+                            )
+                            self._action_bus.put(forwarded_action)
+
+                        if action.role == ActionRole.TOOL:
+                            tool_count += 1
+
+                        if action.status == ActionStatus.FAILED:
+                            subagent_status = ActionStatus.FAILED
+                            if action.output:
+                                final_output = action.output
+                        elif action.status == ActionStatus.SUCCESS and action.output:
+                            final_output = action.output
+                            subagent_status = ActionStatus.SUCCESS
+                except Exception as e:
+                    # Surface the failure as an envelope (not a re-raise) so the
+                    # parent agent can resume the partial subagent session via
+                    # the returned session_id — e.g. when MaxTurnsExceeded
+                    # interrupts a long workflow mid-task.
+                    subagent_status = ActionStatus.FAILED
+                    logger.error(
+                        "Subagent stream error (type=%s, session_id=%s): %s",
+                        subagent_type,
+                        getattr(node, "session_id", None),
+                        e,
+                        exc_info=True,
+                    )
+                    terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
+                finally:
+                    await drain_cleanup(stream.aclose(), logger=logger, message="Failed to close subagent stream")
+                    if terminal_failure is not None:
+                        final_output = terminal_failure
+                        subagent_status = ActionStatus.FAILED
+                    self._emit_complete_action(
+                        subagent_type,
+                        call_id,
+                        stream_start_time,
+                        tool_count,
+                        subagent_status,
+                        error=terminal_failure["error"] if terminal_failure is not None else None,
+                    )
+            finally:
+                await drain_cleanup(node.aclose(), logger=logger, message="Failed to close subagent node")
 
         return self._convert_to_func_result(
             final_output,

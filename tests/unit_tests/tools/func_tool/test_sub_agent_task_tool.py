@@ -1209,7 +1209,7 @@ class TestTaskExecution:
             "success": True,
         }
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         # Make execute_stream an async generator
         async def mock_stream(ahm):
@@ -1241,7 +1241,7 @@ class TestTaskExecution:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 1, "success": True}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1264,7 +1264,7 @@ class TestTaskExecution:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 1, "success": True}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1316,7 +1316,7 @@ class TestTaskExecution:
         mock_action.role = ActionRole.ASSISTANT
         mock_action.output = {"response": "Sales report", "tokens_used": 50, "success": True}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1347,7 +1347,7 @@ class TestTaskExecution:
         mock_action.role = ActionRole.ASSISTANT
         mock_action.output = None
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1392,7 +1392,7 @@ class TestActionBusIntegration:
         mock_action.role = ActionRole.TOOL  # Non-USER role so it's forwarded
         mock_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1419,7 +1419,7 @@ class TestActionBusIntegration:
         bus = ActionBus()
         task_tool.set_action_bus(bus)
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
         mock_node.session_id = None
 
         async def mock_stream(
@@ -1488,7 +1488,7 @@ class TestActionBusIntegration:
         mock_action.role = ActionRole.TOOL  # Non-USER role so it's forwarded
         mock_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1514,7 +1514,7 @@ class TestActionBusIntegration:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1625,7 +1625,7 @@ class TestInteractionBrokerPassthrough:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
         # Real ActionBus so the merge path yields the primary stream (and would
         # surface any bus.put() items).
         mock_node.action_bus = ActionBus()
@@ -1677,7 +1677,7 @@ class TestInteractionBrokerPassthrough:
         )
 
         node_bus = ActionBus()
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
         mock_node.action_bus = node_bus
 
         async def mock_stream(ahm):
@@ -1706,7 +1706,7 @@ class TestInteractionBrokerPassthrough:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -1738,7 +1738,7 @@ class TestInteractionBrokerPassthrough:
 
         from datus.schemas.action_bus import ActionBus
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
         mock_node.hooks = None
         mock_node.permission_hooks = None
         mock_node.plan_hooks = None
@@ -2285,7 +2285,7 @@ class TestTaskExecutionBuiltIn:
             "tokens_used": 400,
         }
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2311,7 +2311,7 @@ class TestTaskExecutionBuiltIn:
             "tokens_used": 250,
         }
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2349,7 +2349,7 @@ class TestCompleteAction:
         mock_action.role = ActionRole.TOOL
         mock_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2379,7 +2379,7 @@ class TestCompleteAction:
         bus = ActionBus()
         task_tool.set_action_bus(bus)
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield Mock(
@@ -2509,7 +2509,7 @@ class TestCompleteAction:
         tool_action_2.role = ActionRole.TOOL
         tool_action_2.action_type = "read_query"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield tool_action_1
@@ -2578,7 +2578,7 @@ class TestDescriptionParameter:
         tool_action.parent_action_id = None
         tool_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield user_action
@@ -2621,7 +2621,7 @@ class TestDescriptionParameter:
         tool_action.parent_action_id = None
         tool_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield user_action
@@ -2672,7 +2672,7 @@ class TestDescriptionParameter:
         tool_action.parent_action_id = None
         tool_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield user_action_1
@@ -2714,7 +2714,7 @@ class TestDescriptionParameter:
         tool_action.parent_action_id = None
         tool_action.action_type = "tool_call"
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield user_action
@@ -2769,7 +2769,7 @@ class TestProxyToolPropagation:
             params_json_schema={"type": "object"},
             on_invoke_tool=AsyncMock(return_value={"success": 1}),
         )
-        node = MagicMock()
+        node = MagicMock(aclose=AsyncMock())
         node.agent_config = SimpleNamespace(_client_source="web")
         node.get_node_name.return_value = node_name
         node.tools = [original]
@@ -2816,7 +2816,7 @@ class TestProxyToolPropagation:
         for _ in range(3):
             bus = ActionBus()
             task_tool.set_action_bus(bus)
-            node = MagicMock()
+            node = MagicMock(aclose=AsyncMock())
             node.agent_config = SimpleNamespace(_client_source="web")
             node.proxied_tool_names = set() if owner else {"write_file"}
 
@@ -2849,7 +2849,7 @@ class TestProxyToolPropagation:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2876,7 +2876,7 @@ class TestProxyToolPropagation:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2901,7 +2901,7 @@ class TestProxyToolPropagation:
         mock_action.role = ActionRole.TOOL
         mock_action.output = {"sql": "SELECT 1", "response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2935,7 +2935,7 @@ class TestProxyToolPropagation:
         mock_action.role = ActionRole.ASSISTANT
         mock_action.output = {"response": "ok", "tokens_used": 10}
 
-        mock_node = MagicMock()
+        mock_node = MagicMock(aclose=AsyncMock())
 
         async def mock_stream(ahm):
             yield mock_action
@@ -2983,6 +2983,7 @@ def _build_persistent_mock_node(
     mock_node._session = None
     mock_node._session_manager = MagicMock()
     mock_node._session_manager.aclose_all_sessions = AsyncMock()
+    mock_node.aclose = AsyncMock()
     mock_node.session_manager = mock_node._session_manager
     mock_node.session_manager.session_exists.return_value = True
     mock_node.get_node_name.return_value = node_name
@@ -3073,11 +3074,20 @@ class TestSessionPersistence:
             original[changed_coordinate] = f"original_{changed_coordinate}"
             node.session_manager.save_session_meta(sid, EXECUTION_CONTEXT_META_KEY, json.dumps(original))
 
-        result = await tool.task(type="gen_table", session_id=sid, prompt="Insert one row into the table.")
+        try:
+            with patch.object(tool, "_create_node", return_value=node):
+                result = await tool.task(type="gen_table", session_id=sid, prompt="Insert one row into the table.")
 
-        assert result.success == 0
-        assert result.result == {"blocker_code": "table_target_unverified", "session_id": sid, "type": "gen_table"}
-        assert await session.get_items() == history
+            assert result.success == 0
+            assert result.result == {"blocker_code": "table_target_unverified", "session_id": sid, "type": "gen_table"}
+            assert node._session_manager is None
+            reopened = SessionManager(session_dir=real_agent_config.session_dir)
+            try:
+                assert await reopened.get_session(sid).get_items() == history
+            finally:
+                await reopened.aclose_all_sessions()
+        finally:
+            await node.aclose()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("subagent_type", ["gen_sql", "sales_analyst"])
@@ -3191,6 +3201,7 @@ class TestSessionPersistence:
                 result = await task_tool.task(type="gen_sql", prompt="x", session_id="gen_sql_session_missing1")
         assert result.success == 0
         assert "not found on disk" in result.error
+        node.aclose.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_failure_envelope_carries_session_id(self, task_tool):
@@ -3238,7 +3249,7 @@ class TestSessionPersistence:
             "task_description": "gen_sql",
         }
         # Session handle release still ran in finally — partial .db survives on disk.
-        node._session_manager.aclose_all_sessions.assert_awaited_once()
+        node.aclose.assert_awaited_once()
         node._session_manager.delete_session.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3263,7 +3274,7 @@ class TestSessionPersistence:
         node.delete_session.assert_not_called()
         node._session_manager.delete_session.assert_not_called()
         # Releasing the in-memory handle IS expected, off the event loop.
-        node._session_manager.aclose_all_sessions.assert_awaited_once()
+        node.aclose.assert_awaited_once()
         node._session_manager.close_all_sessions.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3457,7 +3468,7 @@ async def test_task_delegation_reviews_plans_through_the_parent_session(task_too
     apply_semantic_plan_review(parent)
     task_tool.set_parent_node(parent)
     writer = plan_writer(tmp_path)
-    child = MagicMock()
+    child = MagicMock(aclose=AsyncMock())
     child.semantic_plan_file_tool = writer
     child.tools = writer.available_tools()
     child.proxied_tool_names = set()
@@ -3559,3 +3570,269 @@ def test_explicit_parent_slug_falls_back_after_studio_context(task_tool, tmp_pat
     child = task_tool._create_builtin_node(f"gen_visual_{kind}")
     result = task_tool._build_node_input(child, "Update", db_ctx={})
     assert getattr(result, f"{kind}_slug") == ("requested" if target == "request" else "studio")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_name", ["gen_sql", "gen_visual_report", "gen_table", "ask_metrics", "research"])
+async def test_task_releases_owned_node_and_reopens_nested_history(
+    real_agent_config, mock_llm_create, monkeypatch, agent_name
+):
+    from datus.tools.db_tools import db_manager
+    from tests.unit_tests.mock_llm_model import MockLLMResponse
+
+    config = real_agent_config
+    config.agentic_nodes["ask_metrics"] = {"system_prompt": "ask_metrics", "tools": "db_tools.*"}
+    config.agentic_nodes["research"] = {
+        "node_class": "configurable",
+        "description": "Research the supplied evidence.",
+        "instructions": "Use supplied evidence.",
+    }
+    pool = db_manager.DBManager(config.datasource_configs)
+    monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    tool = SubAgentTaskTool(config, allowed_subagents=[agent_name])
+    tool._parent_node = SimpleNamespace(
+        session_id="chat_session_parent01",
+        scope="alice",
+        proxy_tool_patterns=None,
+        input=SimpleNamespace(database="california_schools") if agent_name in {"gen_sql", "ask_metrics"} else None,
+    )
+    nodes = []
+    histories = []
+    original_tools = []
+    original_create = tool._create_node
+
+    def create(*args, **kwargs):
+        node = original_create(*args, **kwargs)
+        nodes.append(node)
+        assert (sum(pool._leases.values()) > 0) is (agent_name != "research")
+        if agent_name != "research":
+            original_tools.append(node.db_func_tool)
+            node.execute_stream = run_child.__get__(node)
+        return node
+
+    async def run_child(node, *_):
+        session = node._get_or_create_session()
+        histories.append(await session.get_items())
+        await session.add_items([{"role": "user", "content": "Prior nested prompt"}])
+        yield ActionHistory.create_action(
+            role=ActionRole.ASSISTANT,
+            action_type="response",
+            status=ActionStatus.SUCCESS,
+            messages="Done",
+            input_data={},
+            output_data={"success": True, "response": "Done"},
+        )
+
+    monkeypatch.setattr(tool, "_create_node", create)
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Done")])
+    try:
+        result = await tool.task(type=agent_name, prompt="Inspect the available evidence.")
+        assert result.success == 1, result.error
+        assert sum(pool._leases.values()) == 0
+        assert nodes[0]._session_manager is None
+        sid = result.result["session_id"]
+        nested_dir = Path(config.session_dir) / "alice" / "chat_session_parent01"
+        assert (nested_dir / f"{sid}.db").is_file()
+
+        results = [result]
+        if agent_name == "gen_sql":
+            results.append(await tool.task(type=agent_name, prompt="Continue.", session_id=sid))
+        assert all(item.success == 1 for item in results), [item.error for item in results]
+        assert {item.result["session_id"] for item in results} == {sid}
+        expected_histories = {"gen_sql": [[], [{"role": "user", "content": "Prior nested prompt"}]], "research": []}
+        assert histories == expected_histories.get(agent_name, [[]])
+        assert sum(pool._leases.values()) == 0
+    finally:
+        for node in nodes:
+            await node.aclose()
+        for db_tool in original_tools:
+            db_tool.close()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_task_closes_stream_before_node_on_consumer_failure(task_tool):
+    node = _build_persistent_mock_node()
+    seen = []
+
+    async def stream(_):
+        try:
+            yield ActionHistory.create_action(
+                role=ActionRole.ASSISTANT, action_type="response", messages="Done", input_data={}
+            )
+        finally:
+            seen.append("stream closed")
+
+    async def close():
+        seen.append("node closed")
+
+    node.execute_stream_with_interactions = stream
+    node.aclose = AsyncMock(side_effect=close)
+    task_tool._action_bus = Mock()
+
+    def fail_on_response(action):
+        if action.action_type == "response":
+            raise RuntimeError("Consumer failed")
+
+    task_tool._action_bus.put.side_effect = fail_on_response
+    with patch.object(task_tool, "_create_node", return_value=node):
+        result = await task_tool.task(type="gen_sql", prompt="Inspect the database.")
+        assert result.success == 0
+        assert "Consumer failed" in result.error
+        assert seen == ["stream closed", "node closed"]
+
+
+@pytest.mark.asyncio
+async def test_visual_task_drains_finalizer_before_closing_database(real_agent_config, mock_llm_create, monkeypatch):
+    import threading
+
+    from datus.tools.db_tools import db_manager
+    from tests.unit_tests.mock_llm_model import MockLLMResponse
+
+    config = real_agent_config
+    pool = db_manager.DBManager(config.datasource_configs)
+    monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Report ready")])
+    tool = SubAgentTaskTool(config, allowed_subagents=["gen_visual_report"])
+    create = tool._create_node
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    nodes = []
+    descriptions = []
+
+    def create_node(*args, **kwargs):
+        node = create(*args, **kwargs)
+        nodes.append(node)
+        node._run_finalize = finalize.__get__(node)
+        node._build_success_result = lambda ctx: build_result(node, ctx)
+        return node
+
+    def build_result(node, ctx):
+        result = node.result_class(success=True, response="Report ready", tokens_used=0)
+        node._active_artifact_slug = "test-report"
+        ctx.extras["artifact_app_jsx_rel_path"] = "app.jsx"
+        return result
+
+    def finalize(node, slug, actions, progress, skip_narrative):
+        loop.call_soon_threadsafe(started.set)
+        try:
+            assert release.wait(timeout=5)
+            descriptions.append(node.db_func_tool.describe_table("schools"))
+            return {}
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(tool, "_create_node", create_node)
+    runner = asyncio.create_task(tool.task(type="gen_visual_report", prompt="Build a schools report."))
+    waiter = asyncio.create_task(started.wait())
+    try:
+        await asyncio.wait({runner, waiter}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+        assert started.is_set(), runner.result() if runner.done() else "Finalizer did not start"
+        assert sum(pool._leases.values()) > 0
+        for _ in range(2):
+            runner.cancel()
+            await asyncio.sleep(0)
+        done, _ = await asyncio.wait({runner}, timeout=0.05)
+        assert not done
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner, timeout=3)
+        assert finished.is_set()
+        assert descriptions[0].success == 1, descriptions[0].error
+        assert sum(pool._leases.values()) == 0
+    finally:
+        release.set()
+        waiter.cancel()
+        await asyncio.gather(waiter, runner, return_exceptions=True)
+        if started.is_set():
+            await asyncio.wait_for(finished.wait(), timeout=3)
+        for node in nodes:
+            await node.aclose()
+        pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_name", ["gen_sql", "ask_metrics", "chat", "explore"])
+async def test_database_refresh_retires_previous_tools(real_agent_config, mock_llm_create, monkeypatch, node_name):
+    import threading
+
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.tools.db_tools import db_manager
+
+    config = real_agent_config
+    config.agentic_nodes["gen_sql"]["tools"] = "db_tools.*,reference_template_tools.*"
+    config.agentic_nodes["ask_metrics"] = {"system_prompt": "ask_metrics", "tools": "db_tools.*"}
+    pool = db_manager.DBManager(config.datasource_configs)
+    monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    if node_name == "chat":
+        node = ChatAgenticNode(node_id="chat", description="Chat", node_type="chat", agent_config=config)
+    else:
+        node = SubAgentTaskTool(config)._create_node(node_name)
+    original = node.db_func_tool
+    close_original = original.close
+    close_started = asyncio.Event()
+    unblock_close = threading.Event()
+    loop = asyncio.get_running_loop()
+    closed = []
+    intermediate = None
+    switched_alias = None
+    runner = None
+
+    def close():
+        closed.append(original)
+        loop.call_soon_threadsafe(close_started.set)
+        assert unblock_close.wait(timeout=5)
+        close_original()
+
+    monkeypatch.setattr(original, "close", close)
+    try:
+        assert sum(pool._leases.values()) == 1
+        if node_name in {"gen_sql", "chat"}:
+            node._update_database_connection("california_schools")
+            intermediate = node.db_func_tool
+            switched_alias = node.reference_template_tools.db_func_tool
+        assert switched_alias is intermediate
+        if node_name == "explore":
+            node._setup_db_tools()
+        else:
+            node.setup_tools()
+        template_tool = getattr(getattr(node, "reference_template_tools", None), "db_func_tool", None)
+        assert template_tool is (node.db_func_tool if node_name in {"gen_sql", "chat"} else None)
+        runner = asyncio.create_task(node.aclose())
+        await asyncio.wait_for(close_started.wait(), timeout=2)
+        done, _ = await asyncio.wait({runner}, timeout=0.05)
+        assert not done
+        unblock_close.set()
+        await asyncio.wait_for(runner, timeout=3)
+        assert closed == [original]
+        assert sum(pool._leases.values()) == 0
+    finally:
+        unblock_close.set()
+        if runner is not None:
+            await asyncio.gather(runner, return_exceptions=True)
+        close_original()
+        if intermediate is not None:
+            intermediate.close()
+        await node.aclose()
+        pool.close()
+
+
+@pytest.mark.asyncio
+async def test_node_closes_distinct_template_database_tool(real_agent_config, mock_llm_create):
+    from datus.tools.func_tool.database import DBFuncTool
+
+    config = real_agent_config
+    config.agentic_nodes["gen_sql"]["tools"] = "db_tools.*,reference_template_tools.*"
+    node = SubAgentTaskTool(config)._create_node("gen_sql")
+    standalone = DBFuncTool(agent_config=config)
+    node.reference_template_tools.db_func_tool = standalone
+    pool = standalone._db_manager
+    try:
+        assert sum(pool._leases.values()) == 2
+        await node.aclose()
+        assert sum(pool._leases.values()) == 0
+    finally:
+        standalone.close()
+        await node.aclose()
