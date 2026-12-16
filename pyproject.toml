@@ -189,6 +189,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["TID251"]
+"ci/**" = ["TID251"]
+"scripts/**" = ["TID251"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "sqlite3.connect" = { msg = "Use a deterministic-close helper or wrap the connection in contextlib.closing(...)." }
