@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/develop/observability/">
       
       
         <link rel="prev" href="../">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/develop/observability/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/develop/observability/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/develop/observability/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/develop/observability/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5039,6 +5033,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        独立 MCP 服务的耗时
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#langsmith" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5321,6 +5326,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        独立 MCP 服务的耗时
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#langsmith" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5545,7 +5561,7 @@
 </span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">token</span>
 </span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a><span class="w">          </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">secret</span>
 </span></code></pre></div>
-<p><code>capture_content</code> 默认是 <code>true</code>，以保持当前调试体验。需要更严格的内容采集策略时，可以设置为 <code>false</code>，或在 <code>capture</code> 下覆盖单个字段。</p>
+<p><code>capture_content</code> 默认为 <code>true</code>。即使将它设为 <code>false</code>，<code>capture</code> 下显式设置的字段仍然优先。</p>
 <h2 id="langfuse">Langfuse<a class="headerlink" href="#langfuse" title="Permanent link">&para;</a></h2>
 <p>设置 <code>tracing.enabled: true</code> 且省略 <code>adapters</code> 时，Datus 默认使用 Langfuse adapter。</p>
 <p>环境变量：</p>
@@ -5564,6 +5580,15 @@
 </span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="w">        </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">langfuse</span>
 </span></code></pre></div>
 <p>Datus 会根据 <code>LANGFUSE_PUBLIC_KEY</code> 和 <code>LANGFUSE_SECRET_KEY</code> 在内部生成 Langfuse Basic Auth header，不需要单独设置 <code>LANGFUSE_AUTH_STRING</code>。</p>
+<h2 id="mcp">独立 MCP 服务的耗时<a class="headerlink" href="#mcp" title="Permanent link">&para;</a></h2>
+<p>在 <strong>datus-mcp 进程</strong>的配置中开启 Langfuse tracing 后，任意客户端对已注册工具的一次调用都会创建 <code>mcp.tools/call &lt;工具名&gt;</code> trace，无需向客户端分发 Langfuse 密钥。多个工具请求不会按 MCP session 合并。计时从注册的工具入口开始，到服务端得到 MCP 工具结果为止，不含网络往返、协议校验或动态数据源首次初始化。</p>
+<ul>
+<li>根节点是 <code>chain</code>；<code>datus.mcp.queue_wait_ms</code> 是首次派发到工作线程开始的毫秒数，<code>tool</code> 子节点是工具实际执行。失败返回（<code>success=0</code>）和异常都会标为错误。取消等待不会假定数据库已停止。</li>
+<li>对 <code>execute_reference_template</code>，按顺序看 <code>template.lookup</code>、<code>template.render</code>、<code>db.resolve_connector</code>、<code>sql.validate</code>、<code>sql.policy</code>、<code>db.query</code>、<code>sql.result_policy</code>、<code>result.compress</code>。只有实际执行的步骤才出现；<code>db.query</code> 包含驱动和取数时间，不是数据库内部的纯执行时间。</li>
+<li>工具调用模型时复用实际的 <code>generation</code>；只执行 SQL 不会生成模型或 Agent 节点。新加的 MCP 节点不记录原始 SQL、参数、结果行或异常正文。</li>
+<li>如果只看耗时，请设置 <code>capture_content: false</code>，并删除 <code>capture</code> 配置块或将其中的字段全部设为 <code>false</code>。若保留上例中的 <code>capture.prompts: true</code>，模型 span 仍会记录提示词。</li>
+<li>默认脱敏只按字段名遮盖对应的值，不会自动识别提示词正文中的密码等敏感信息。建议设置 <code>capture.prompts: false</code> 关闭提示词采集。如需采集，请保持 <code>redact.enabled: true</code>，并针对可能出现的敏感内容配置和测试 <code>redact.patterns</code>。只有匹配规则的文本才会被遮盖。</li>
+</ul>
 <h2 id="langsmith">LangSmith<a class="headerlink" href="#langsmith" title="Permanent link">&para;</a></h2>
 <p>LangSmith 使用 <code>LANGSMITH_API_KEY</code> 或 <code>LANGCHAIN_API_KEY</code>；<code>LANGSMITH_PROJECT</code> 可选。</p>
 <p>环境变量：</p>
