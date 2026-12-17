@@ -1256,17 +1256,18 @@ async def test_run_query_cancellation_keeps_lease_until_sql_worker_exits_then_un
     from datus.schemas.database_context import DatabaseExecutionContext
 
     saved_coords = DatabaseExecutionContext.from_mapping({"datasource": "warehouse", "database": "selected"})
+    selected_lease_key = ("warehouse", ("selected", "", ""))
     with manager.acquire_conn("warehouse", "selected", context=saved_coords) as conn:
         conn.connect()
         conn.connection.create_function("hold_query", 0, hold_query)
 
     close_waiting = threading.Event()
     close_done = threading.Event()
-    leases_seen_by_closer: list[int] = []
+    leases_seen_by_closer: list[set[tuple]] = []
     original_wait = manager._condition.wait
 
     def observing_wait(*args, **kwargs):
-        leases_seen_by_closer.append(len(manager._leases))
+        leases_seen_by_closer.append(set(manager._leases))
         close_waiting.set()
         return original_wait(*args, **kwargs)
 
@@ -1292,10 +1293,10 @@ async def test_run_query_cancellation_keeps_lease_until_sql_worker_exits_then_un
         # While the SQL worker is still blocked inside hold_query(), the lease must remain held
         # and manager.close() must wait on active leases rather than closing under the worker.
         assert not exited.is_set()
-        assert any(key[0] == "warehouse" for key in manager._leases)
+        assert selected_lease_key in manager._leases
         closer.start()
         assert await asyncio.to_thread(close_waiting.wait, 5.0), "manager.close() did not wait for active SQL lease"
-        assert leases_seen_by_closer[0] > 0
+        assert selected_lease_key in leases_seen_by_closer[0]
         assert not close_done.is_set()
 
         # Once the SQL worker finishes, the worker's finally block releases the lease and unblocks close().
