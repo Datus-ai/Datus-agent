@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/compact/">
       
       
         <link rel="prev" href="../agent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/compact/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5186,7 +5180,7 @@
 <tr>
 <td>是否触及最近轮次</td>
 <td>否（轮次开始）/ 只触及本轮较早的工具输出（轮次中途）</td>
-<td>是 —— 替换全部历史</td>
+<td>保留近期用户原文和摘要</td>
 </tr>
 <tr>
 <td>可恢复</td>
@@ -5207,12 +5201,12 @@
 </ul>
 <h2 id="major-compact">Major compact<a class="headerlink" href="#major-compact" title="Permanent link">&para;</a></h2>
 <p><strong>触发条件</strong> —— 每次请求前，Datus 估算即将发送的输入大小，并预留回复空间。达到 <code>major.token_threshold</code>（默认 <code>0.9</code>）时，先尝试适用的归档策略，再判断是否需要摘要。有本轮最近一次调用的有效统计时，在它的基础上加上新增消息的估算；否则估算完整消息、系统指令和工具定义。手动 <code>/compact</code> 不受这个阈值限制。</p>
-<p><strong>做什么</strong> —— 由模型把<strong>整个</strong>对话记录总结成一段摘要；随后用该摘要替换历史作为新的起点，对话由此继续。压缩前的完整历史会被转存为一个 JSONL 文件，并在摘要末尾附上指向它的指针，使 agent 能通过 <code>read_file</code> 找回任意具体细节。</p>
+<p><strong>保留哪些内容</strong> —— 自动压缩和手动 <code>/compact</code> 都会在摘要前按时间顺序保留近期用户原文。Datus 从最新消息往前选取完整消息，遇到下一条放不下时停止。历史原文总长度由 <code>major.user_message_max_chars</code> 控制，默认 10,000 个字符。工具结果、系统附加的上下文和自动生成的继续执行指令都不计入历史原文。任务执行中，本轮请求和中途追加的指令始终完整保留，不占这个额度。</p>
+<p>Datus 会把压缩前的会话记录归档为 JSONL，并在摘要后附上文件路径和可用的分页参数。Agent 优先根据摘要和用户原文继续任务。需要下一页数据时，继续调用原工具。只有缺少影响下一步的具体信息时，才查阅归档中的相关片段。</p>
 <p><strong>产生的行为</strong></p>
 <ul>
 <li>它是<strong>同步、阻塞</strong>的：循环会等待摘要生成后再发出下一次模型调用，因为那次调用必须看到压缩后的历史，而不是已超限的历史。</li>
-<li>可见对话被折叠 —— 较早的轮次被摘要替换。在 CLI 中会先显示 <code>Compacting context…</code> 提示，随后展示摘要面板；在 API/print 流中则作为一条 <code>compact_summary</code> markdown 消息到达。</li>
-<li>以一定的细节换取空间：摘要是精炼的，因此细粒度内容此时只存在于 JSONL 转存中（仍可通过 <code>read_file</code> 获取）。</li>
+<li>CLI 先显示 <code>Compacting context…</code>，随后展示摘要面板。API 和 print 流会返回一条 <code>compact_summary</code> Markdown 消息。</li>
 <li>一次 major compact 会额外消耗一次 LLM 调用（用于摘要），因此较为少见，只在接近上下文上限时触发。</li>
 </ul>
 <h2 id="_1">轮次中途的压缩<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
@@ -5222,12 +5216,13 @@
 <li><strong>归档阶段（minor）</strong> —— 达到 <code>minor.mid_turn_token_threshold</code>（默认 <code>0.75</code>）时：把本轮里比最近 <code>keep_recent_tool_results</code>（默认 5）个更早的工具输出移到磁盘归档，做法与轮次开始时对较早轮次的 minor 压缩完全相同。marker（路径 + 预览）不比原文短的输出不会被替换。不调用 LLM。如果这样已经把估算拉回到 major 阈值以下，就到此为止。</li>
 <li><strong>摘要阶段（major）</strong> —— 如果估算仍不低于 <code>major.token_threshold</code>：对（已归档的）对话记录做摘要，并把历史重建为</li>
 </ol>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[user]      你在本轮的原始请求（原样）
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>[user]      你在本轮运行期间插入的消息（原样，若有）
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>[assistant] 摘要，附带 JSONL 恢复指针
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>[user]      一条简短指令：从摘要处继续，不要询问、不要重做已完成的工作
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[user]      字符上限内的历史用户原文
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>[user]      你在本轮的原始请求（原样）
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>[user]      你在本轮运行期间插入的消息（原样，若有）
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>[assistant] 摘要、可用的工具结果引用和 JSONL 归档路径
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>[user]      一条简短指令：从摘要处继续，不要询问、不要重做已完成的工作
 </span></code></pre></div>
-<p>改写后的历史以你的请求开头、以一条指令结尾，因此模型会接着做任务，而不是去回应摘要。这条指令是合成的，不会出现在 CLI 与 API 展示的对话历史里。</p>
+<p>最后一条指令由 Datus 自动生成，提醒模型继续执行任务。CLI 和 API 展示的对话历史中不会出现这条指令。</p>
 <p><strong>你会看到什么</strong></p>
 <ul>
 <li>改写后状态栏的上下文占用显示为 0，直到下一次模型响应提供实际输入 token 数；<code>Compacting context…</code> 提示与摘要面板会在轮次中途出现。</li>
@@ -5263,6 +5258,12 @@
 <td>float</td>
 <td><code>0.9</code></td>
 <td>上下文窗口占用比例达到该值时执行 major（轮次开始与轮次中途均适用）。</td>
+</tr>
+<tr>
+<td><code>compact.major.user_message_max_chars</code></td>
+<td>int</td>
+<td><code>10000</code></td>
+<td>历史用户原文的字符上限。设为 <code>0</code> 时，仅保留正在执行的本轮用户消息和摘要。</td>
 </tr>
 <tr>
 <td><code>compact.major.mid_turn_enabled</code></td>
@@ -5319,15 +5320,16 @@
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">    </span><span class="nt">major</span><span class="p">:</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">      </span><span class="nt">token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.9</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">minor</span><span class="p">:</span>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">      </span><span class="nt">keep_recent_user_turns</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="nt">archive_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">      </span><span class="nt">archive_preview_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">      </span><span class="nt">mid_turn_token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.75</span>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">      </span><span class="nt">keep_recent_tool_results</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">      </span><span class="nt">user_message_max_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10000</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="nt">minor</span><span class="p">:</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="nt">keep_recent_user_turns</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">      </span><span class="nt">archive_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="nt">archive_preview_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">      </span><span class="nt">mid_turn_token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.75</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="w">      </span><span class="nt">keep_recent_tool_results</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
 </span></code></pre></div>
 <p>如需完全关闭自动压缩，将 <code>major.enabled</code> 与 <code>minor.enabled</code> 都设为 <code>false</code>。即使 <code>major.enabled</code> 为 <code>false</code>，仍可手动运行 <code>/compact</code>。</p>
 <h2 id="_3">注意事项<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h2>
