@@ -1,7 +1,9 @@
 """Real SQLite contracts for bounded history and stateless large-result references."""
 
+import gc
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,9 +12,11 @@ import pytest
 from datus.api.services.chat_service import ChatService
 from datus.api.services.history_pagination import (
     HistoryChangedError,
+    _window,
     get_history_content,
     get_history_page,
     subagent_run_offsets,
+    subagent_run_window,
 )
 from datus.models.session_manager import SessionManager
 from datus.utils.tool_archive import ToolArchive
@@ -84,6 +88,83 @@ def child_tool_calls(data):
         for part in message.content
         if part.type == "call-tool"
     ]
+
+
+@contextmanager
+def _track_sqlite_connections(monkeypatch, *, authorizer=None):
+    connect = sqlite3.connect
+    open_connections = set()
+
+    class TrackingConnection(sqlite3.Connection):
+        def close(self) -> None:
+            super().close()
+            open_connections.remove(self)
+
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=TrackingConnection)
+        open_connections.add(conn)
+        if authorizer is not None:
+            conn.set_authorizer(authorizer)
+        return conn
+
+    gc_was_enabled = gc.isenabled()
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", tracked_connect)
+        gc.disable()
+        try:
+            yield open_connections
+        finally:
+            for conn in open_connections.copy():
+                conn.close()
+            if gc_was_enabled:
+                gc.enable()
+
+
+@pytest.mark.parametrize(
+    "read,expected",
+    [
+        pytest.param(lambda sm, sid: _window(sm, sid, 10, None, None)[0], (1, 4), id="_window"),
+        pytest.param(lambda sm, sid: subagent_run_window(sm, sid, 0, 1), (1, 4), id="subagent_run_window"),
+        pytest.param(lambda sm, sid: subagent_run_window(sm, sid, 1, 1), None, id="subagent_run_window_early_return"),
+        pytest.param(lambda sm, sid: subagent_run_offsets(sm, sid, 5), {"child": 1}, id="subagent_run_offsets"),
+    ],
+)
+def test_history_reads_close_sqlite_immediately(history, monkeypatch, read, expected):
+    service, write = history
+    session_id = "chat_close"
+    write(session_id, [*turn(1), *tool("task", "task", {"session_id": "child"})])
+    manager = SessionManager(session_dir=service._session_dir, scope="alice")
+
+    with _track_sqlite_connections(monkeypatch) as open_connections:
+        assert read(manager, session_id) == expected
+        assert len(open_connections) == 0
+
+
+def test_history_window_closes_sqlite_on_invalid_cursor(history, monkeypatch):
+    service, write = history
+    session_id = "chat_invalid_cursor"
+    write(session_id, turn(1))
+    manager = SessionManager(session_dir=service._session_dir, scope="alice")
+
+    with _track_sqlite_connections(monkeypatch) as open_connections:
+        with pytest.raises(ValueError, match="Invalid history reference"):
+            _window(manager, session_id, 10, "!", None)
+        assert len(open_connections) == 0
+
+
+def test_history_window_closes_sqlite_when_query_only_setup_fails(history, monkeypatch):
+    service, write = history
+    session_id = "chat_failed_setup"
+    write(session_id, turn(1))
+    manager = SessionManager(session_dir=service._session_dir, scope="alice")
+
+    def deny_query_only(action, arg1, _arg2, _database, _source):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA and arg1 == "query_only" else sqlite3.SQLITE_OK
+
+    with _track_sqlite_connections(monkeypatch, authorizer=deny_query_only) as open_connections:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            _window(manager, session_id, 10, None, None)
+        assert len(open_connections) == 0
 
 
 def test_recent_ten_turns_page_back_without_gaps_or_duplicates_while_new_turns_arrive(history):

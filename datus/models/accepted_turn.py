@@ -49,7 +49,7 @@ class AcceptedTurnStore:
         """Return the persisted receipt, or None when acceptance has not occurred."""
         if not self.path.is_file():
             return None
-        with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)) as conn:
+        with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)) as conn:  # noqa: TID251
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_meta'").fetchone():
                 return None
             row = conn.execute(
@@ -141,7 +141,7 @@ class AcceptedTurnStore:
         """Atomically update an existing receipt status and safe error code."""
         if not self.path.is_file():
             raise _invalid("Accepted turn is unavailable")
-        with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=10)) as conn, conn:
+        with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=10)) as conn, conn:  # noqa: TID251
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT value FROM session_meta WHERE session_id=? AND key=?", (self.session_id, self.namespace)

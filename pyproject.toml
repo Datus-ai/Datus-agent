@@ -171,6 +171,7 @@ select = [
     "ASYNC221", # waiting for a process with a blocking API in an async function
     "ASYNC222", # blocking process method in an async function
     "ASYNC251", # blocking sleep in an async function
+    "TID251", # flake8-tidy-imports (enforce SQLite connection ownership)
 ]
 ignore = [
     "E203", # whitespace before ':'
@@ -185,6 +186,14 @@ ignore = [
     "B024", # abstract base class without abstract method
     "T201", # print found (63 existing violations, clean up incrementally)
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["TID251"]
+"ci/**" = ["TID251"]
+"scripts/**" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"sqlite3.connect" = { msg = "Use a deterministic-close helper, or wrap an explicitly owned connection in contextlib.closing(...) with `# noqa: TID251`." }
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
