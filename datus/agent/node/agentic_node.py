@@ -4006,10 +4006,26 @@ class AgenticNode(Node):
             prompt_version = getattr(self.input, "prompt_version", None)
             # Served from a per-session snapshot when available; rebuilt and
             # re-persisted on a cache miss or when the snapshot meta is stale.
-            ctx.system_instruction = self._get_session_system_prompt(
-                prompt_version=prompt_version,
-                template_context=template_context,
+            prompt_task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._get_session_system_prompt,
+                    prompt_version=prompt_version,
+                    template_context=template_context,
+                )
             )
+            cancelled = False
+            while not prompt_task.done():
+                try:
+                    # The worker updates skill state and can write the session snapshot.
+                    # Finish those writes before releasing the node, even after repeated cancellation.
+                    await asyncio.wait({prompt_task})
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                if not prompt_task.cancelled():
+                    prompt_task.exception()
+                raise asyncio.CancelledError
+            ctx.system_instruction = prompt_task.result()
 
             # Compose the user prompt with a per-run override, if supplied.
             # Compare uses this to render its SQL evidence while preserving
