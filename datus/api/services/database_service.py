@@ -304,8 +304,6 @@ class DatasourceService:
         connector,
         ds_id: str,
         request: ListDatabasesInput,
-        *,
-        has_siblings: bool = False,
     ) -> List[DatabaseInfo]:
         """Get connection information for a database connector.
 
@@ -321,7 +319,7 @@ class DatasourceService:
         now = now_utc_iso()
         schema_root = has_schema and not supports_namespace("database", connector=connector, dialect=dialect)
 
-        def _disconnected(db_name: str) -> DatabaseInfo:
+        def _disconnected(db_name: str, error: Optional[str] = None) -> DatabaseInfo:
             return DatabaseInfo(
                 name=db_name,
                 uri=_get_uri(connector),
@@ -332,6 +330,7 @@ class DatasourceService:
                 connection_status="disconnected",
                 tables_count=None,
                 last_accessed=now,
+                error=error,
             )
 
         def _listing_failed(
@@ -365,8 +364,8 @@ class DatasourceService:
             if not connector.test_connection():
                 return [_disconnected(connector.database_name)]
         except Exception as exc:
-            if not has_siblings and isinstance(exc, DatusException) and exc.code is DbErrorCode.DB_FILE_LOCKED:
-                raise
+            if isinstance(exc, DatusException) and exc.code is DbErrorCode.DB_FILE_LOCKED:
+                return [_disconnected(connector.database_name, str(exc))]
             logger.exception("Connection test failed for %s", connector.database_name)
             return [_disconnected(connector.database_name)]
 
@@ -576,7 +575,7 @@ class DatasourceService:
             # Handle both single connector and dictionary of connectors
             if isinstance(connections, dict):
                 for _db_name, connector in connections.items():
-                    db_info = self._get_connection_info(connector, _db_name, request, has_siblings=len(connections) > 1)
+                    db_info = self._get_connection_info(connector, _db_name, request)
                     databases.extend(db_info)
             else:
                 # Single connector case

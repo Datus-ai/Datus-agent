@@ -115,6 +115,7 @@ class CLIService:
 
         # Initialize database connection
         self.current_db_connector = None
+        self._file_locked = False
         # Connectors for the project's other bound datasources, opened on first
         # use. The IDE console addresses one by name per request, and opening
         # every bound warehouse at startup would cost seconds per project.
@@ -152,7 +153,6 @@ class CLIService:
             try:
                 db_name, connector = self.db_manager.first_conn_with_name(self.current_datasource)
                 self.current_db_connector = connector
-                self._file_locked = False
                 self.current_db_name = db_name
 
                 # Update CLI context with connection info
@@ -162,10 +162,14 @@ class CLIService:
                         db_name=db_name or "",
                         schema=getattr(connector, "schema_name", ""),
                     )
+                self._file_locked = False
             except Exception as e:
-                self._file_locked = isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED
-                if retry and self._file_locked:
-                    raise
+                # A cancelled retry may surface as DB_CONNECTION_FAILED. Only a
+                # successful open clears the need to recover the cached service.
+                if isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED:
+                    self._file_locked = True
+                    if retry:
+                        raise
                 logger.warning(f"Failed to initialize database connection: {e}")
 
     def _execution_target(self, datasource: Optional[str] = None) -> tuple[str, Any]:

@@ -913,6 +913,7 @@ class TestCLIServiceReadOnlyDeployment:
 
 
 def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypatch):
+    import threading
     from types import SimpleNamespace
 
     import duckdb
@@ -945,6 +946,14 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
         with pytest.raises(DatusException) as exc:
             cli._execution_target()
         assert exc.value.code is ErrorCode.DB_FILE_LOCKED
+        # Stop an actual retry during backoff, then reuse this service once free.
+        cancelled = threading.Event()
+        with patch.object(cancelled, "wait", side_effect=lambda _: cancelled.set()):
+            stopped = cli._execute_sql_sync(
+                ExecuteSQLInput(sql_query="CREATE TABLE cancelled(id INT)"), "cancel", cancelled=cancelled
+            )
+        assert cancelled.is_set()
+        assert stopped.success is False
         with pytest.raises(DatusException) as exc:
             catalog._connector_for()
         assert exc.value.code is ErrorCode.DB_FILE_LOCKED
@@ -953,15 +962,18 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
             assert catalog.get_tables_columns(["orders", "items"]).data.tables == []
             assert opening.call_count == 1
     try:
-        _, writer = cli._execution_target()
-        assert writer.execute_ddl("CREATE TABLE orders(id INT)").success is True
+        retried = cli._execute_sql_sync(ExecuteSQLInput(sql_query="CREATE TABLE orders(id INT)"), "retry")
+        assert retried.success is True
+        assert cli._file_locked is False
         reader, _ = catalog._connector_for()
         assert reader.get_tables() == ["warehouse.main.orders"]
         with monkeypatch.context() as patcher:
             patcher.setattr(duckdb, "connect", busy)
             result = catalog.list_databases(ListDatabasesInput(datasource_id="warehouse"))
-            assert result.success is False
-            assert ErrorCode.DB_FILE_LOCKED.code in result.errorMessage
+            assert result.success is True
+            (row,) = result.data.databases
+            assert (row.name, row.connection_status) == ("warehouse", "disconnected")
+            assert ErrorCode.DB_FILE_LOCKED.code in row.error
     finally:
         cli.close()
         catalog.close()

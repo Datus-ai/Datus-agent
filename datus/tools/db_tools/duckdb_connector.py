@@ -10,7 +10,7 @@ import random
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -166,6 +166,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             and not self.iceberg_config
         )
         self._default_schema = config.schema_name or ("" if self.iceberg_config else "main")
+        self._bound_schema: ContextVar[str | None] = ContextVar("duckdb_bound_schema", default=None)
 
         # Set the context-independent default (``_default_database``), NOT the
         # ContextVar-backed ``database_name`` property. The connector is cached
@@ -251,6 +252,10 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 else:
                     cancelled.wait(wait)
 
+    def _bind_schema(self, schema: str) -> None:
+        identifier = '"' + schema.replace('"', '""') + '"'
+        self.connection.execute(f"SET schema={self._sql_literal(identifier)}")
+
     def _connect_locked(self, *, deadline: float | None) -> None:
         try:
             # Align with the `custom_user_agent` that duckdb_engine auto-injects on every connect:
@@ -296,8 +301,21 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             # connector. ContextVars alone cannot change unqualified SQL reads.
             schema = self.schema_name if self._close_after_use else self.config.schema_name
             if schema:
-                schema_identifier = '"' + schema.replace('"', '""') + '"'
-                self.connection.execute(f"SET schema={self._sql_literal(schema_identifier)}")
+                try:
+                    self._bind_schema(schema)
+                except duckdb.CatalogException:
+                    # A writer may have dropped a previously selected schema between
+                    # opens. Never mask an invalid new or configured binding.
+                    if (
+                        not self._close_after_use
+                        or schema == self._default_schema
+                        or schema != self._bound_schema.get()
+                    ):
+                        raise
+                    self._bind_schema(self._default_schema)
+                    self.schema_name = self._default_schema
+                if self._close_after_use:
+                    self._bound_schema.set(self.schema_name)
 
         except Exception as e:
             if self.connection is not None:
@@ -310,6 +328,10 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 ErrorCode.DB_CONNECTION_FAILED,
                 message_args={"error_message": detail},
             ) from e
+
+    def guarded_read_scope(self):
+        """Keep the file open from the plan check through the enforced read."""
+        return self._operation() if self._close_after_use else nullcontext()
 
     @contextmanager
     def exclusive_connection(self):
@@ -817,6 +839,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             # DROP SCHEMA can move the native session back to main. Persist the
             # effective schema before the outer operation releases this session.
             self.schema_name = self.connection.execute("SELECT current_schema()").fetchone()[0]
+            self._bound_schema.set(self.schema_name)
         return result
 
     @override

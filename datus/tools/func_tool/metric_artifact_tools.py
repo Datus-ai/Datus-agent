@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -206,12 +207,15 @@ def execute_metric_artifact_query(
     connector = (
         db_tool.connector_for_execution_context(coordinates) if coordinates else db_tool._get_connector(datasource)
     )
-    oversize = db_tool.guard_estimated_rows(sql, connector)
-    if oversize is not None:
-        raise ValueError(oversize.error)
-    result = db_tool.execute_read_enforced(
-        sql, connector, datasource=datasource, result_format="arrow", policy_context=effective_policy_context
-    )
+    # A file-backed connector may release its lock after every operation.
+    # Keep the successful EXPLAIN and the read on the same file state.
+    with getattr(connector, "guarded_read_scope", nullcontext)():
+        oversize = db_tool.guard_estimated_rows(sql, connector)
+        if oversize is not None:
+            raise ValueError(oversize.error)
+        result = db_tool.execute_read_enforced(
+            sql, connector, datasource=datasource, result_format="arrow", policy_context=effective_policy_context
+        )
     if not result.success:
         if getattr(result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
             raise DatusException(ErrorCode.DB_FILE_LOCKED)

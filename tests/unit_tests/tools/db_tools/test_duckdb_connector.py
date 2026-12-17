@@ -860,3 +860,30 @@ def test_reopen_after_dropping_current_schema(db_path, switch):
         invalid.connect()
     assert exc.value.code is ErrorCode.DB_CONNECTION_FAILED
     assert invalid.connection is None
+
+
+@pytest.mark.parametrize("reselect", [False, True])
+def test_reopen_after_external_writer_drops_runtime_schema(db_path, reselect):
+    with duckdb.connect(db_path) as writer:
+        writer.execute("CREATE SCHEMA base; CREATE SCHEMA analytics; CREATE TABLE base.orders AS SELECT 1 AS id")
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True, schema_name="base"))
+    assert connector.execute_content_set("SET schema='analytics'").success is True
+    with duckdb.connect(db_path) as writer:
+        writer.execute("DROP SCHEMA analytics")
+    if reselect:
+        assert connector.execute_content_set("SET schema='main'").success is True
+        assert connector.schema_name == "main"
+    else:
+        assert connector.execute_query("SELECT id FROM base.orders", "list").sql_return == [{"id": 1}]
+        assert connector.schema_name == "base"
+        assert connector.execute_query("SELECT id FROM orders", "list").sql_return == [{"id": 1}]
+    assert connector.connection is None
+
+
+def test_reopen_never_falls_back_for_unverified_schema(db_path):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    assert connector.execute_ddl("CREATE TABLE orders AS SELECT 1 AS id").success is True
+    connector.switch_context(schema_name="missing")
+    with pytest.raises(DatusException, match="missing"):
+        connector.connect()
+    assert connector.connection is None
