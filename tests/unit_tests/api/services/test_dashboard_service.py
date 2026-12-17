@@ -19,11 +19,13 @@ through its own ``tests/unit/test_dashboard_service_run_query.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import duckdb
 import pytest
 
@@ -334,6 +336,54 @@ async def test_get_detail_returns_bundle_and_templates(tmp_path: Path):
     assert not hasattr(detail, "dashboard_id")
     assert not hasattr(detail, "published_version")
     assert not hasattr(detail, "published_at")
+
+
+@pytest.mark.asyncio
+async def test_get_detail_batches_file_reads_into_constant_thread_dispatches(tmp_path: Path, monkeypatch):
+    def build_dashboard(slug: str, extra_components: int, extra_queries: int) -> None:
+        root = _write_dashboard(tmp_path, dashboard_slug=slug)
+        for idx in range(extra_components):
+            (root / "render" / f"widget_{idx}.jsx").write_text(f"export const W{idx} = () => null;\n", encoding="utf-8")
+        for idx in range(extra_queries):
+            qslug = f"metric_{idx}"
+            (root / "queries" / f"{qslug}.sql.j2").write_text(_SAMPLE_SQL_J2, encoding="utf-8")
+            (root / "queries" / f"{qslug}.params.json").write_text(
+                json.dumps({**_SAMPLE_META, "slug": qslug}), encoding="utf-8"
+            )
+
+    build_dashboard("small_dash", extra_components=1, extra_queries=1)
+    build_dashboard("large_dash", extra_components=12, extra_queries=6)
+
+    dispatches = 0
+    real_asyncio_to_thread = asyncio.to_thread
+    real_anyio_run_sync = anyio.to_thread.run_sync
+
+    async def counting_asyncio_to_thread(func, /, *args, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        return await real_asyncio_to_thread(func, *args, **kwargs)
+
+    async def counting_anyio_run_sync(func, *args, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        return await real_anyio_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", counting_asyncio_to_thread)
+    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_anyio_run_sync)
+
+    service = DashboardService(agent_config=None)
+    small = await service.get_detail(project_files_root=tmp_path, dashboard_slug="small_dash")
+    small_dispatches = dispatches
+
+    dispatches = 0
+    large = await service.get_detail(project_files_root=tmp_path, dashboard_slug="large_dash")
+    large_dispatches = dispatches
+
+    assert small.success is True, small.errorMessage
+    assert large.success is True, large.errorMessage
+    assert len(small.data.templates) == 2
+    assert len(large.data.templates) == 7
+    assert (small_dispatches, large_dispatches) == (1, 1)
 
 
 @pytest.mark.asyncio
