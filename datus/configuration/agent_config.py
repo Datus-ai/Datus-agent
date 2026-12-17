@@ -467,6 +467,8 @@ class ModelConfig:
     max_tokens: Optional[int] = None
     tokenizer_ref: Optional[str] = None
     supports_image_input: Optional[bool] = None
+    # Catalog identity is independent of the wire protocol (e.g. several providers use "claude").
+    provider_name: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.supports_image_input is not None and not isinstance(self.supports_image_input, bool):
@@ -2313,6 +2315,7 @@ class AgentConfig:
 
         return ModelConfig(
             type=str(model_type),
+            provider_name=provider,
             api_key=api_key,
             model=model_name,
             base_url=str(base_url) if base_url else None,
@@ -2820,6 +2823,7 @@ def load_model_config(data: dict) -> ModelConfig:
 
     return ModelConfig(
         type=data["type"],
+        provider_name=data.get("provider_name"),
         base_url=resolve_env(data["base_url"]) if "base_url" in data else None,
         api_key=resolve_env(data.get("api_key", "")),
         model=resolve_env(data["model"]),
