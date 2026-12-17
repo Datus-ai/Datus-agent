@@ -1029,3 +1029,26 @@ async def test_sql_dashboard_legacy_default_and_saved_context_use_the_actual_dat
     finally:
         tool.close()
         manager.close()
+
+
+@pytest.mark.asyncio
+async def test_cached_dashboard_connector_reports_busy_when_reopening(tmp_path, monkeypatch):
+    _write_dashboard(tmp_path)
+    path = str(tmp_path / "shared.duckdb")
+    connector = DuckdbConnector(DuckDBConfig(db_path=path, close_after_use=True))
+    connector.connect()
+
+    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector.time.sleep", lambda _: None)
+
+    def busy(*args, **kwargs):
+        raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 42.')
+
+    monkeypatch.setattr(duckdb, "connect", busy)
+    failed = connector.execute_query("SELECT 1", "list")
+    _patch_failing_executor(monkeypatch, exec_result=failed)
+    result = await DashboardService(agent_config=_artifact_config()).run_query(
+        project_files_root=tmp_path, dashboard_slug="demo", query_slug="by_region", params={"region": "APAC"}
+    )
+    assert not result.success
+    assert result.errorCode == "DATASOURCE_BUSY"
+    assert path not in result.errorMessage
