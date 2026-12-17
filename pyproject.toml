@@ -193,7 +193,7 @@ ignore = [
 "scripts/**" = ["TID251"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"sqlite3.connect" = { msg = "Use a deterministic-close helper or wrap the connection in contextlib.closing(...)." }
+"sqlite3.connect" = { msg = "Use a deterministic-close helper, or wrap an explicitly owned connection in contextlib.closing(...) with `# noqa: TID251`." }
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
