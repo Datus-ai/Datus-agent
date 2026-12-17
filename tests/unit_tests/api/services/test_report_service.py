@@ -21,12 +21,14 @@ Datus-backend SaaS wrapper and exercised by its own
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import anyio
 import pytest
 
+from datus.api.services import report_service
 from datus.api.services.report_service import ReportService
 
 _SAMPLE_APP_JSX = """\
@@ -139,6 +141,59 @@ async def test_get_detail_returns_flat_files(tmp_path: Path):
     assert not hasattr(payload, "report_id")
     assert not hasattr(payload, "published_version")
     assert not hasattr(payload, "published_at")
+
+
+@pytest.mark.asyncio
+async def test_report_get_detail_batches_file_reads_into_constant_thread_dispatches(tmp_path: Path, monkeypatch):
+    """Report detail dispatches a constant number of worker jobs as the bundle grows."""
+    _write_report(
+        tmp_path,
+        report_slug="small_rep",
+        render_files={"app.jsx": _SAMPLE_APP_JSX, "kpi-banner.jsx": _SAMPLE_KPI_BANNER_JSX},
+        queries={"q0.sql": "SELECT 1", "q0.json": '{"row_count":0,"rows":[]}'},
+    )
+    _write_report(
+        tmp_path,
+        report_slug="large_rep",
+        render_files={
+            "app.jsx": _SAMPLE_APP_JSX,
+            **{f"card_{idx}.jsx": _SAMPLE_KPI_BANNER_JSX for idx in range(12)},
+        },
+        queries={
+            **{f"q{idx}.sql": f"SELECT {idx}" for idx in range(6)},
+            **{f"q{idx}.json": '{"row_count":0,"rows":[]}' for idx in range(6)},
+        },
+    )
+
+    dispatches = 0
+    real_asyncio_to_thread = asyncio.to_thread
+    real_anyio_run_sync = anyio.to_thread.run_sync
+
+    async def counting_asyncio_to_thread(func, /, *args, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        return await real_asyncio_to_thread(func, *args, **kwargs)
+
+    async def counting_anyio_run_sync(func, *args, **kwargs):
+        nonlocal dispatches
+        dispatches += 1
+        return await real_anyio_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", counting_asyncio_to_thread)
+    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_anyio_run_sync)
+
+    service = ReportService()
+    small = await service.get_detail(project_files_root=tmp_path, report_slug="small_rep")
+    small_dispatches = dispatches
+
+    dispatches = 0
+    large = await service.get_detail(project_files_root=tmp_path, report_slug="large_rep")
+    large_dispatches = dispatches
+
+    assert small.success is True, small.errorMessage
+    assert large.success is True, large.errorMessage
+    assert len(large.data.files) > len(small.data.files) + 10
+    assert (small_dispatches, large_dispatches) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -507,10 +562,66 @@ async def test_query_preserves_saved_rows_when_optional_metric_sql_is_invalid(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("third_read", ["detail", "query"])
-async def test_report_reads_share_capacity_across_service_instances(tmp_path, monkeypatch, third_read):
-    from datus.api.services import report_service
+async def test_report_saved_query_is_not_blocked_by_saturated_detail_capacity(tmp_path: Path, monkeypatch):
+    """A saved-result query completes while both detail permits are held."""
+    _write_report(
+        tmp_path,
+        queries={
+            "q.json": json.dumps(
+                {
+                    "executed_at": "2026-11-30",
+                    "datasource_id": "ds",
+                    "row_count": 1,
+                    "columns": [{"name": "value", "type": "integer"}],
+                    "rows": [{"value": 7}],
+                }
+            )
+        },
+    )
 
+    entered = 0
+    both_details_in_flight = anyio.Event()
+    release_details = anyio.Event()
+    real_read_detail = ReportService._read_detail
+
+    async def paused_detail(root, slug, include_query_results):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_details_in_flight.set()
+        await release_details.wait()
+        return await real_read_detail(root, slug, include_query_results)
+
+    monkeypatch.setattr(ReportService, "_read_detail", staticmethod(paused_detail))
+
+    detail_tasks = [
+        asyncio.create_task(ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001"))
+        for _ in range(2)
+    ]
+    try:
+        with anyio.fail_after(5):
+            await both_details_in_flight.wait()
+            detail_tasks.append(
+                asyncio.create_task(ReportService().get_detail(project_files_root=tmp_path, report_slug="demo_001"))
+            )
+            await anyio.wait_all_tasks_blocked()
+            assert entered == 2
+            assert report_service._report_slots_for_loop().statistics().tasks_waiting == 1
+
+            query_result = await asyncio.wait_for(
+                ReportService().run_query(project_files_root=tmp_path, report_slug="demo_001", query_slug="q"),
+                timeout=1.0,
+            )
+            assert query_result.success is True, query_result.errorMessage
+            assert query_result.data["rows"] == [{"value": 7}]
+    finally:
+        release_details.set()
+        await asyncio.gather(*detail_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, permits", [("detail", 2), ("query", 4)])
+async def test_report_reads_share_capacity_across_service_instances(tmp_path, monkeypatch, mode, permits):
     _write_report(
         tmp_path,
         queries={
@@ -526,38 +637,58 @@ async def test_report_reads_share_capacity_across_service_instances(tmp_path, mo
         },
     )
     entered = 0
-    both_reading = anyio.Event()
+    all_permits_in_use = anyio.Event()
     release = anyio.Event()
-    load = ReportService._read_detail
     results = []
 
-    async def paused_load(root, slug, include_query_results):
+    async def pause_read():
         nonlocal entered
         entered += 1
-        if entered == 2:
-            both_reading.set()
+        if entered == permits:
+            all_permits_in_use.set()
         await release.wait()
-        return await load(root, slug, include_query_results)
 
-    async def read(mode):
+    if mode == "detail":
+        real_read_detail = ReportService._read_detail
+
+        async def paused_detail(root, slug, include_query_results):
+            await pause_read()
+            return await real_read_detail(root, slug, include_query_results)
+
+        monkeypatch.setattr(ReportService, "_read_detail", staticmethod(paused_detail))
+        slots = report_service._report_slots_for_loop()
+        other_mode = "query"
+    else:
+        real_query_result = report_service.report_query_result
+
+        def paused_query(files, query_slug):
+            anyio.from_thread.run(pause_read)
+            return real_query_result(files, query_slug)
+
+        monkeypatch.setattr(report_service, "report_query_result", paused_query)
+        slots = report_service._report_query_slots_for_loop()
+        other_mode = "detail"
+
+    async def read(read_mode):
         args = dict(project_files_root=tmp_path, report_slug="demo_001")
-        if mode == "query":
+        if read_mode == "query":
             result = await ReportService().run_query(**args, query_slug="q")
         else:
             result = await ReportService().get_detail(**args)
         results.append(result.success)
 
-    monkeypatch.setattr(ReportService, "_read_detail", staticmethod(paused_load))
     async with anyio.create_task_group() as group:
-        for _ in range(2):
-            group.start_soon(read, "detail")
+        for _ in range(permits):
+            group.start_soon(read, mode)
         try:
             with anyio.fail_after(5):
-                await both_reading.wait()
-                group.start_soon(read, third_read)
+                await all_permits_in_use.wait()
+                group.start_soon(read, mode)
                 await anyio.wait_all_tasks_blocked()
-            assert entered == 2
-            assert report_service._report_slots_for_loop().statistics().tasks_waiting == 1
+                assert entered == permits
+                assert slots.statistics().tasks_waiting == 1
+                await read(other_mode)
+                assert results == [True]
         finally:
             release.set()
-    assert results == [True, True, True]
+    assert results == [True] * (permits + 2)

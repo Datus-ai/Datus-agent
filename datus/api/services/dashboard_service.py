@@ -242,6 +242,10 @@ class DashboardService:
         host that needs publication-side fields layers them on via its
         own subclass.
         """
+        return await asyncio.to_thread(self._read_detail, project_files_root, dashboard_slug)
+
+    @staticmethod
+    def _read_detail(project_files_root: Path, dashboard_slug: str) -> Result[DashboardDetail]:
         dashboard_dir = _resolve_dashboard_dir(project_files_root, dashboard_slug)
         if dashboard_dir is None:
             return Result(
@@ -256,16 +260,14 @@ class DashboardService:
         app_jsx_path = render_dir / "app.jsx"
         manifest_path = dashboard_dir / "manifest.json"
 
-        exists = await asyncio.to_thread(app_jsx_path.is_file)
-        if not exists:
+        if not app_jsx_path.is_file():
             return Result(
                 success=False,
                 errorCode="DASHBOARD_NOT_FOUND",
                 errorMessage=f"dashboard {dashboard_slug!r} not found",
             )
 
-        manifest_exists = await asyncio.to_thread(manifest_path.is_file)
-        if not manifest_exists:
+        if not manifest_path.is_file():
             return Result(
                 success=False,
                 errorCode="DASHBOARD_NOT_FOUND",
@@ -273,7 +275,7 @@ class DashboardService:
             )
 
         try:
-            manifest_text = await asyncio.to_thread(manifest_path.read_text, "utf-8")
+            manifest_text = manifest_path.read_text("utf-8")
             manifest = ArtifactManifest.model_validate(json.loads(manifest_text))
         except Exception as exc:
             logger.exception("Corrupt manifest.json for %s: %s", dashboard_slug, exc)
@@ -284,7 +286,7 @@ class DashboardService:
             )
 
         try:
-            file_paths: List[Path] = await asyncio.to_thread(_iter_artifact_files, dashboard_dir)
+            file_paths = _iter_artifact_files(dashboard_dir)
         except OSError as exc:
             logger.exception("Failed walking dashboards/%s: %s", dashboard_slug, exc)
             return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
@@ -294,7 +296,7 @@ class DashboardService:
 
         for path in file_paths:
             try:
-                content = (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
+                content = path.read_bytes().decode("utf-8")
             except OSError as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, dashboard_slug, exc)
                 return Result(success=False, errorCode="DASHBOARD_NOT_FOUND", errorMessage=str(exc))
@@ -316,7 +318,7 @@ class DashboardService:
             )
 
         try:
-            mtime = await asyncio.to_thread(lambda: app_jsx_path.stat().st_mtime)
+            mtime = app_jsx_path.stat().st_mtime
             created_at: Optional[str] = _dt.datetime.fromtimestamp(mtime, tz=_dt.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )
@@ -325,13 +327,11 @@ class DashboardService:
 
         templates: List[QueryTemplateMetaFile] = []
         queries_dir = dashboard_dir / "queries"
-        if await asyncio.to_thread(queries_dir.is_dir):
-            entries = await asyncio.to_thread(
-                lambda: sorted(p for p in queries_dir.iterdir() if p.is_file() and p.name.endswith(".params.json")),
-            )
+        if queries_dir.is_dir():
+            entries = sorted(p for p in queries_dir.iterdir() if p.is_file() and p.name.endswith(".params.json"))
             for path in entries:
                 try:
-                    content = await asyncio.to_thread(path.read_text, "utf-8")
+                    content = path.read_text("utf-8")
                     meta = QueryTemplateMetaFile.model_validate(json.loads(content))
                 except Exception as exc:
                     logger.warning("Skipping malformed template meta %s: %s", path, exc)
