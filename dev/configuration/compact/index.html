@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/compact/">
       
       
         <link rel="prev" href="../agent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/compact/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5126,7 +5120,7 @@
 <tr>
 <td>Touches recent turns</td>
 <td>No (turn start) / only this turn's older tool outputs (mid-turn)</td>
-<td>Yes — replaces all history</td>
+<td>Keeps recent user text alongside a summary</td>
 </tr>
 <tr>
 <td>Recoverable</td>
@@ -5147,12 +5141,12 @@
 </ul>
 <h2 id="major-compact">Major compact<a class="headerlink" href="#major-compact" title="Permanent link">&para;</a></h2>
 <p><strong>What triggers it</strong> — Before each request, Datus estimates its input size and reserves room for the reply. When that budget reaches <code>major.token_threshold</code> of the context window (default <code>0.9</code>), Datus first tries any eligible archive pass, then summarizes if needed. With a fresh per-call measurement, the estimate adds newly appended messages to that measurement. Otherwise it estimates the full messages, system instruction and tool definitions. <code>/compact</code> triggers summarization manually regardless of the estimate.</p>
-<p><strong>What it does</strong> — The model is asked to summarize the <strong>entire</strong> transcript into a single recap. The history is then replaced by that summary as the new starting point, and the conversation continues from there. The complete pre-compact history is dumped to a JSONL file, and a pointer to it is appended to the summary so the agent can <code>read_file</code> it to recover any specific detail.</p>
+<p><strong>What it keeps</strong> — Both automatic compaction and manual <code>/compact</code> keep recent user text in chronological order before the summary. Datus selects whole messages from newest to oldest and stops when the next one would exceed <code>major.user_message_max_chars</code> (default 10,000 characters). Tool results, injected context and synthetic resume instructions are excluded. During a running turn, the original request and any live updates are kept in full outside this limit.</p>
+<p>Datus saves the pre-compaction history as JSONL and appends its path and any available pagination references to the summary. The agent continues from the summary and user messages, using the original tool for further pages. It should retrieve only relevant excerpts from the archive when a specific missing detail blocks progress.</p>
 <p><strong>Resulting behavior</strong></p>
 <ul>
 <li>It is <strong>synchronous and blocking</strong>: the loop waits for the summary before issuing the next model call, because that call must see the compacted history rather than the over-limit one.</li>
-<li>The visible conversation is collapsed — earlier turns are replaced by the recap. In the CLI this shows a <code>Compacting context…</code> hint followed by a summary panel; over the API/print stream it arrives as a <code>compact_summary</code> markdown message.</li>
-<li>Some fidelity is traded for room: the summary is concise, so fine detail now lives only in the JSONL dump (still reachable via <code>read_file</code>).</li>
+<li>The CLI shows a <code>Compacting context…</code> hint followed by a summary panel. The API and print streams emit a <code>compact_summary</code> Markdown message.</li>
 <li>A major compact spends one extra LLM call (the summarization), so it is rarer and only triggers near the context limit.</li>
 </ul>
 <h2 id="mid-turn-compaction">Mid-turn compaction<a class="headerlink" href="#mid-turn-compaction" title="Permanent link">&para;</a></h2>
@@ -5162,12 +5156,13 @@
 <li><strong>Archive stage (minor)</strong> — at <code>minor.mid_turn_token_threshold</code> (default <code>0.75</code>): the tool outputs of the turn in progress that are older than the most recent <code>keep_recent_tool_results</code> (default 5) are moved to the on-disk archive, exactly like the turn-start minor pass does for older turns. Outputs whose marker (path + preview) would not be shorter than the text are left alone. No LLM call. If this brings the estimate back under the major threshold, nothing else happens.</li>
 <li><strong>Summary stage (major)</strong> — if the estimate is still at or above <code>major.token_threshold</code>: the (archived) transcript is summarized and the history is rebuilt as</li>
 </ol>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[user]      your original request for this turn (verbatim)
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>[user]      any message you typed while the turn was running (verbatim)
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>[assistant] the summary, plus the JSONL recovery pointer
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>[user]      a short instruction to continue from the summary without asking or repeating work
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>[user]      recent earlier messages within the character limit
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>[user]      your original request for this turn (verbatim)
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>[user]      any message you typed while the turn was running (verbatim)
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>[assistant] the summary, available result references and JSONL path
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>[user]      a short instruction to continue from the summary without asking or repeating work
 </span></code></pre></div>
-<p>The rewrite starts with your request and ends with an instruction, so the model resumes the task instead of replying to the summary. The instruction is synthetic and is hidden from the conversation history shown in the CLI and API.</p>
+<p>The final instruction tells the model to resume the task. The CLI and API hide this synthetic message from the displayed history.</p>
 <p><strong>What you will notice</strong></p>
 <ul>
 <li>The status bar shows zero context usage immediately after the rewrite until the next model response supplies an actual input-token count, and the <code>Compacting context…</code> hint / summary panel appear mid-turn.</li>
@@ -5203,6 +5198,12 @@
 <td>float</td>
 <td><code>0.9</code></td>
 <td>Fraction of the context window at which a major compact runs (turn start and mid-turn).</td>
+</tr>
+<tr>
+<td><code>compact.major.user_message_max_chars</code></td>
+<td>int</td>
+<td><code>10000</code></td>
+<td>Maximum characters of earlier user text to retain. Set to <code>0</code> to keep only the active turn's user messages alongside the summary.</td>
 </tr>
 <tr>
 <td><code>compact.major.mid_turn_enabled</code></td>
@@ -5259,15 +5260,16 @@
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">    </span><span class="nt">major</span><span class="p">:</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">      </span><span class="nt">token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.9</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">minor</span><span class="p">:</span>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">      </span><span class="nt">keep_recent_user_turns</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="nt">archive_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">      </span><span class="nt">archive_preview_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">      </span><span class="nt">mid_turn_token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.75</span>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">      </span><span class="nt">keep_recent_tool_results</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">      </span><span class="nt">user_message_max_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10000</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="nt">minor</span><span class="p">:</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">      </span><span class="nt">keep_recent_user_turns</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">      </span><span class="nt">archive_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">      </span><span class="nt">archive_preview_chars</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1000</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">      </span><span class="nt">mid_turn_enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">      </span><span class="nt">mid_turn_token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.75</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="w">      </span><span class="nt">keep_recent_tool_results</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
 </span></code></pre></div>
 <p>To disable automatic compaction entirely, set both <code>major.enabled</code> and <code>minor.enabled</code> to <code>false</code>. You can still run <code>/compact</code> manually even when <code>major.enabled</code> is <code>false</code>.</p>
 <h2 id="notes">Notes<a class="headerlink" href="#notes" title="Permanent link">&para;</a></h2>
