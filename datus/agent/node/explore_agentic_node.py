@@ -20,7 +20,6 @@ from datus.agent.workflow import Workflow
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionRole, ActionStatus
 from datus.schemas.explore_agentic_node_models import ExploreNodeInput, ExploreNodeResult
-from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool import ContextSearchTools, DBFuncTool, FilesystemFuncTool
 from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 from datus.utils.loggings import get_logger
@@ -172,7 +171,7 @@ class ExploreAgenticNode(AgenticNode):
             logger.warning(f"Failed to setup database tools, continuing without: {e}")
         finally:
             if previous is not None and previous is not self.db_func_tool:
-                DATABASE_CLEANUP.submit(previous.close)
+                self._retire_db_func_tool(previous)
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         if self.agent_config and self._db_tool_context_for_input() != self._db_tool_context:

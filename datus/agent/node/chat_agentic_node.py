@@ -225,6 +225,8 @@ class ChatAgenticNode(AgenticNode):
         selected = self._selected_tool_families()
         node_name = self.get_node_name()
         if self._family_enabled(selected, "db_tools"):
+            previous = self.db_func_tool
+            previous_template = getattr(self.reference_template_tools, "db_func_tool", None)
             self.db_func_tool = DBFuncTool(
                 agent_config=self.agent_config,
                 sub_agent_name=node_name,
@@ -234,6 +236,9 @@ class ChatAgenticNode(AgenticNode):
                 # from glob resolves identically inside load_file_as_table.
                 filesystem_root=self._resolve_workspace_root(),
             )
+            if self.reference_template_tools is not None:
+                self.reference_template_tools.db_func_tool = self.db_func_tool
+            self._retire_db_func_tool(previous, previous_template)
         if self._family_enabled(selected, "context_search_tools"):
             self._setup_context_search_tools()
         # Artifact ask subclasses build semantic tools only through their own
@@ -241,7 +246,10 @@ class ChatAgenticNode(AgenticNode):
         if self.HONOURS_CONFIGURED_TOOLS and self._family_enabled(selected, "semantic_tools"):
             self._setup_semantic_tools()
         if self._family_enabled(selected, "reference_template_tools"):
+            previous_template = getattr(self.reference_template_tools, "db_func_tool", None)
             self._setup_reference_template_tools()
+            if previous_template is not self.db_func_tool:
+                self._retire_db_func_tool(previous_template)
         if self._family_enabled(selected, "date_parsing_tools"):
             self._setup_date_parsing_tools()
         if self._family_enabled(selected, "filesystem_tools"):
@@ -545,6 +553,8 @@ class ChatAgenticNode(AgenticNode):
         glob datasource; sets the database in the URI for PG/server DBs). Remembering it on the
         node keeps subsequent ``setup_tools()`` rebuilds bound to the same database.
         """
+        previous = self.db_func_tool
+        previous_template = getattr(self.reference_template_tools, "db_func_tool", None)
         self.active_database = database_name or ""
         self.db_func_tool = DBFuncTool(
             agent_config=self.agent_config,
@@ -553,6 +563,9 @@ class ChatAgenticNode(AgenticNode):
             read_only=type(self).DB_READ_ONLY,
             filesystem_root=self._resolve_workspace_root(),
         )
+        if self.reference_template_tools is not None:
+            self.reference_template_tools.db_func_tool = self.db_func_tool
+        self._retire_db_func_tool(previous, previous_template)
         self._rebuild_tools()
 
     # ── Permission Helpers ──────────────────────────────────────────────

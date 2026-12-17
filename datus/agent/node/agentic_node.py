@@ -35,6 +35,7 @@ from typing import (
     Set,
     Tuple,
 )
+from weakref import ref
 
 from agents import Tool
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from datus.agent.workflow import Workflow
     from datus.schemas.token_usage import TokenUsage
     from datus.storage.session_state import ContextState
+    from datus.tools.func_tool.database import DBFuncTool
     from datus.tools.func_tool.fs_path_policy import PathAllowlist
     from datus.tools.permission.permission_manager import PermissionManager
     from datus.tools.skill_tools.skill_manager import SkillManager
@@ -441,15 +443,29 @@ class AgenticNode(Node):
                 self._session_manager = SessionManager(session_dir=base_dir, scope=user_scope)
         return self._session_manager
 
+    def _retire_db_func_tool(self, *tools: Optional[DBFuncTool]) -> None:
+        """Schedule each superseded database tool for release once."""
+        jobs = {
+            identity: (tool_ref, job)
+            for identity, (tool_ref, job) in getattr(self, "_database_close_jobs", {}).items()
+            if tool_ref() is not None or not job.done()
+        }
+        self._database_close_jobs = jobs
+        for tool in tools:
+            if tool is not None and id(tool) not in jobs:
+                jobs[id(tool)] = (ref(tool), DATABASE_CLEANUP.submit(tool.close))
+
     async def aclose(self) -> None:
         """Release resources owned by this finished node, leaving shared models alone."""
-        db_tool = getattr(self, "db_func_tool", None)
-        if db_tool is not None:
-            job = getattr(self, "_database_close_job", None)
-            if job is None:
-                job = DATABASE_CLEANUP.submit(db_tool.close)
-                self._database_close_job = job
-            await AgenticNode._wait_for_database_release(job)
+        AgenticNode._retire_db_func_tool(
+            self,
+            getattr(self, "db_func_tool", None),
+            getattr(getattr(self, "reference_template_tools", None), "db_func_tool", None),
+        )
+        if self._database_close_jobs:
+            await asyncio.gather(
+                *(AgenticNode._wait_for_database_release(job) for _, job in self._database_close_jobs.values())
+            )
         from datus.models.session_manager import close_in_worker_thread
 
         session = getattr(self, "_session", None)
@@ -4045,9 +4061,10 @@ class AgenticNode(Node):
             # ``finalize_warnings``) and those mutations land in the
             # ``final_action`` dump below because ``model_dump()`` runs
             # after the hook is fully consumed.
-            async for progress_action in self._stream_post_build(ctx, result):
-                ahm.add_action(progress_action)
-                yield progress_action
+            async with aclosing(self._stream_post_build(ctx, result)) as post_build:
+                async for progress_action in post_build:
+                    ahm.add_action(progress_action)
+                    yield progress_action
 
             final_action = ActionHistory.create_action(
                 role=ActionRole.ASSISTANT,

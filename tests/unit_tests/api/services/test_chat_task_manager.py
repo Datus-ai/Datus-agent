@@ -4027,8 +4027,11 @@ class TestDirectSubagentDatasource:
         await task.asyncio_task
 
         assert request.datasource == (project_default if explicit_project_default else "analyst_source")
-        if not explicit_project_default:
-            assert (request.database, request.db_schema) == ("analyst_db", "reporting")
+        project_db = real_agent_config.current_db_config()
+        expected_target = (project_db.database or "", project_db.schema or "")
+        assert (request.database, request.db_schema) == (
+            expected_target if explicit_project_default else ("analyst_db", "reporting")
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("still_allowed", [True, False])
@@ -4366,7 +4369,7 @@ async def test_gateway_shutdown_bounds_database_release_but_drains_session_write
         persist_entered.set()
         await release_persist.wait()
 
-    node.db_func_tool = SimpleNamespace(close=close_database)
+    node.db_func_tool = MagicMock(close=close_database)
     manager._create_node = lambda *args, **kwargs: node
     manager._persist_message_contents = persist
     task = ChatTask("gateway-stalled-release", None)
@@ -4617,3 +4620,137 @@ async def test_deferred_model_result_replays_host_display(real_agent_config, ter
     history = ChatService(real_agent_config).get_history(sid)
     replay = [part for msg in history.data.messages if msg.role == "assistant" for part in msg.content]
     assert replay == live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["reconnect", "stop", "double_stop", "model_error", "sql_stop", "sql_timeout"])
+async def test_chat_interruption_returns_real_database_leases(real_agent_config, mock_llm_create, monkeypatch, outcome):
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+    from datus.tools.db_tools import db_manager
+    from datus.tools.db_tools.async_workers import run_database_operation
+
+    config = real_agent_config
+    pool = db_manager.DBManager(config.datasource_configs)
+    monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    if outcome == "sql_timeout":
+        monkeypatch.setattr("datus.agent.node.agentic_node._DATABASE_CLOSE_TIMEOUT", 0.05)
+    manager = ChatTaskManager()
+    model_started = asyncio.Event()
+    release_model = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    worker_started = asyncio.Event()
+    release_worker = threading.Event()
+    worker_finished = asyncio.Event()
+    close_started = asyncio.Event()
+    lease_returned = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    close_node = ChatAgenticNode.aclose
+    runs = []
+    sql_results = []
+    uses_sql = outcome.startswith("sql_")
+    task = None
+
+    def query(sql, connector, **kwargs):
+        loop.call_soon_threadsafe(worker_started.set)
+        assert release_worker.wait(timeout=5)
+        result = connector.execute_query(sql, result_format="list")
+        sql_results.append(result)
+        loop.call_soon_threadsafe(worker_finished.set)
+        return result
+
+    async def run(node, _):
+        runs.append(node.session_id)
+        model_started.set()
+        if uses_sql:
+            monkeypatch.setattr(node.db_func_tool, "execute_read_enforced", query)
+            await run_database_operation(node.db_func_tool.execute_sql, "SELECT 1 AS ready")
+        yield ActionHistory.create_action(
+            role=ActionRole.ASSISTANT,
+            action_type="response",
+            messages="Working",
+            input_data={},
+            output_data={"content": "Working"},
+            status=ActionStatus.SUCCESS,
+        )
+        await release_model.wait()
+        if outcome == "model_error":
+            raise RuntimeError("Model failed")
+
+    async def close(node):
+        db_tool = node.db_func_tool
+        close_tool = db_tool.close
+
+        def release_tool():
+            loop.call_soon_threadsafe(close_started.set)
+            close_tool()
+            loop.call_soon_threadsafe(lease_returned.set)
+
+        monkeypatch.setattr(db_tool, "close", release_tool)
+        cleanup_started.set()
+        await release_cleanup.wait()
+        await close_node(node)
+
+    monkeypatch.setattr(ChatAgenticNode, "execute_stream_with_interactions", run)
+    monkeypatch.setattr(ChatAgenticNode, "aclose", close)
+    try:
+        task = await manager.start_chat(config, StreamChatInput(message="Check the database", session_id="lease-turn"))
+        await asyncio.wait_for(model_started.wait(), timeout=3)
+        assert sum(pool._leases.values()) > 0
+        if outcome == "reconnect":
+            stream = manager.consume_events(task)
+            first = await asyncio.wait_for(anext(stream), timeout=3)
+            await stream.aclose()
+            assert not task.asyncio_task.done()
+            assert sum(pool._leases.values()) > 0
+            release_model.set()
+            release_cleanup.set()
+            async with asyncio.timeout(3):
+                replay = [event async for event in manager.consume_events(task, start_from=1)]
+            assert replay[-1].event == "end"
+            assert all(event.id > first.id for event in replay)
+            expected_status = "completed"
+        elif outcome == "model_error":
+            release_model.set()
+            expected_status = "error"
+        else:
+            if uses_sql:
+                await asyncio.wait_for(worker_started.wait(), timeout=3)
+            stops = [await manager.stop_task(task.session_id)]
+            await asyncio.wait_for(cleanup_started.wait(), timeout=3)
+            if outcome == "double_stop":
+                stops.append(await manager.stop_task(task.session_id))
+                await asyncio.sleep(0)
+            assert stops == [True] * (2 if outcome == "double_stop" else 1)
+            assert not task.asyncio_task.done()
+            assert not lease_returned.is_set()
+            assert sum(pool._leases.values()) > 0
+            expected_status = "cancelled"
+
+        release_cleanup.set()
+        if outcome == "sql_stop":
+            await asyncio.wait_for(close_started.wait(), timeout=3)
+            release_worker.set()
+        await asyncio.wait_for(asyncio.shield(task.asyncio_task), timeout=3)
+        assert task.status == expected_status
+        assert task.node is None
+        assert manager.get_task(task.session_id) is task
+        assert runs == [task.session_id]
+        assert task.error == ("Model failed" if outcome == "model_error" else None)
+        assert (sum(pool._leases.values()) > 0) is (outcome == "sql_timeout")
+        assert lease_returned.is_set() is (outcome != "sql_timeout")
+        release_worker.set()
+        await asyncio.wait_for(lease_returned.wait(), timeout=3)
+        assert worker_finished.is_set() is uses_sql
+        assert [result.sql_return for result in sql_results] == ([[{"ready": 1}]] if uses_sql else [])
+        assert sum(pool._leases.values()) == 0
+    finally:
+        release_model.set()
+        release_cleanup.set()
+        release_worker.set()
+        await manager.shutdown()
+        if task is not None:
+            await asyncio.wait_for(lease_returned.wait(), timeout=3)
+        pool.close()

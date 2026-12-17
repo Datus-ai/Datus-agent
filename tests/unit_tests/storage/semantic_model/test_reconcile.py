@@ -5,6 +5,7 @@
 
 import copy
 import shutil
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -414,7 +415,9 @@ def test_reconcile_retries_transient_failure_with_bounded_backoff(project, monke
     model = root / DATASOURCE / "retry.yml"
     model.write_text(_model("orders", {"order_count": ["sales"]}))
     waits = []
-    monkeypatch.setattr("time.sleep", waits.append)
+    global_sleep = time.sleep
+    monkeypatch.setattr("datus.storage.semantic_model.reconcile.sleep", waits.append)
+    assert time.sleep is global_sleep
     calls = []
 
     def unavailable(path, **kwargs):

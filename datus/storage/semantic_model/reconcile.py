@@ -24,9 +24,9 @@ the one repair entry for all of them:
 from __future__ import annotations
 
 import copy
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Set
 
 from datus.utils.loggings import get_logger
@@ -303,7 +303,7 @@ def _reconcile_datasource(
         # file's lock and re-checking its digest folds them into one sync.
         for delay in (0, 0.25, 1.0):
             if delay:
-                time.sleep(delay)
+                sleep(delay)
             with semantic_artifact_lock(path):
                 latest = load_digests(agent_config, datasource)
                 if latest is not None and latest.get(state_key(path)) == file_digest(path):

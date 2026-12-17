@@ -38,6 +38,32 @@ async def drain_to_thread(function, /, *args, **kwargs):
         raise
 
 
+async def drain_cleanup(
+    coro: Coroutine[Any, Any, Any], *, logger: logging.Logger = logger, message: str = "Cleanup failed"
+) -> None:
+    """Finish cleanup and preserve the caller's result, exception, or cancellation."""
+    cleanup = asyncio.create_task(coro)
+    caller = asyncio.current_task()
+    initial_cancels = caller.cancelling()
+    cancellation = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as exc:
+            if not cleanup.cancelled() or caller.cancelling() > initial_cancels:
+                cancellation = cancellation or exc
+        except Exception:
+            break
+
+    try:
+        cleanup.result()
+    except (asyncio.CancelledError, Exception):
+        logger.exception(message)
+
+    if cancellation is not None:
+        raise cancellation
+
+
 # Thread-local storage for tracking nested calls and loop ownership
 _local = threading.local()
 

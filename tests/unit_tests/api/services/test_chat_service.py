@@ -1221,3 +1221,98 @@ def test_interrupted_review_history_preserves_user_text_and_frozen_tool_card(cha
         + [("assistant", part["type"], part["payload"]) for part in parts]
         + ([("user", "markdown", {"content": "Next request"})] if following_turn else [])
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "summary_error", "setup_error", "cancel_summary", "cancel_cleanup"])
+async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_create, monkeypatch, outcome):
+    import gc
+
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.api.models.cli_models import CompactSessionInput
+    from datus.tools.db_tools import db_manager
+
+    config = real_agent_config
+    pool = db_manager.DBManager(config.datasource_configs)
+    monkeypatch.setattr(db_manager, "_factory", lambda _: pool)
+    nodes = []
+    summary_started = asyncio.Event()
+    release_summary = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    close = ChatAgenticNode.aclose
+
+    def create_node(**kwargs):
+        node = ChatAgenticNode(**kwargs)
+        nodes.append(node)
+        assert sum(pool._leases.values()) > 0
+        return node
+
+    async def summarize(*args, **kwargs):
+        summary_started.set()
+        if outcome == "summary_error":
+            raise RuntimeError("Summary failed")
+        if outcome == "cancel_summary":
+            await release_summary.wait()
+        return "Summary of prior context", 5
+
+    async def close_node(node):
+        if outcome == "cancel_cleanup":
+            cleanup_started.set()
+            await release_cleanup.wait()
+        await close(node)
+
+    def fail_session_setup(node):
+        raise RuntimeError("Session setup failed")
+
+    monkeypatch.setattr("datus.api.services.chat_service.ChatAgenticNode", create_node)
+    monkeypatch.setattr(ChatAgenticNode, "_summarize_items", summarize)
+    monkeypatch.setattr(ChatAgenticNode, "aclose", close_node)
+    if outcome == "setup_error":
+        monkeypatch.setattr(ChatAgenticNode, "_get_or_create_session", fail_session_setup)
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    runner = asyncio.create_task(ChatService(config).compact_session(CompactSessionInput(session_id="compact-leases")))
+    try:
+        if outcome.startswith("cancel_"):
+            barrier = summary_started if outcome == "cancel_summary" else cleanup_started
+            waiter = asyncio.create_task(barrier.wait())
+            try:
+                await asyncio.wait({runner, waiter}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+                assert barrier.is_set(), "Compaction skipped the requested lifecycle stage"
+                assert sum(pool._leases.values()) > 0
+                assert runner.cancel()
+                await asyncio.sleep(0)
+                assert not (cleanup_started.is_set() and runner.done())
+                release_cleanup.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+        else:
+            result = await runner
+            if outcome == "setup_error":
+                assert result.success is False
+                assert result.errorCode == "SESSION_COMPACT_ERROR"
+                assert result.errorMessage == "Session setup failed"
+            else:
+                assert result.success is True
+                assert result.data.success is (outcome == "success")
+                assert result.data.error == ("Compact failed" if outcome == "summary_error" else None)
+        assert nodes
+        assert sum(pool._leases.values()) == 0
+        with pool.acquire_conn(config.current_datasource) as connector:
+            assert connector.execute_query("SELECT 1 AS ready", result_format="list").sql_return == [{"ready": 1}]
+        assert sum(pool._leases.values()) == 0
+        assert db_manager.db_manager_instance(config.datasource_configs) is pool
+    finally:
+        release_summary.set()
+        release_cleanup.set()
+        await asyncio.gather(runner, return_exceptions=True)
+        for node in nodes:
+            await close(node)
+        pool.close()
+        if gc_was_enabled:
+            gc.enable()
