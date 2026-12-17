@@ -831,6 +831,29 @@ docker_compose() {
     assert result.stdout == port
 
 
+def test_nightly_isolates_starrocks_storage_only_for_its_own_compose():
+    override = REPO_ROOT / "ci/nightly-starrocks.compose.yml"
+    harness = """
+set -eu
+AIRFLOW_COMPOSE=airflow.yml
+STARROCKS_COMPOSE=starrocks.yml
+docker_compose() { printf '%s\\n' "$*"; }
+""" + _bash_function_source("compose_cmd")
+    result = subprocess.run(
+        ["bash", "-c", harness + "\ncompose_cmd sr starrocks.yml up -d\ncompose_cmd db mysql.yml up -d"],
+        env={"PATH": os.defpath, "REPO_ROOT": str(REPO_ROOT)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        f"-p sr -f starrocks.yml -f {override} up -d",
+        "-p db -f mysql.yml up -d",
+    ]
+    service = yaml.safe_load(override.read_text())["services"]["starrocks"]
+    assert service["tmpfs"] == ["/data/deploy/starrocks/be/storage:size=2g"]
+
+
 def test_trino_uses_auto_allocation_when_preferred_loopback_port_is_occupied():
     import socket
 

@@ -426,7 +426,9 @@ class TestConcurrentMemory:
         child.close()
         try:
             with parent:
-                assert parent.poll(15)
+                # Spawn imports the full tool stack before the write barrier.
+                # Budget cold imports separately from the 5s mutation checks.
+                assert parent.poll(90), f"writer did not reach write barrier (exitcode={process.exitcode})"
                 assert parent.recv() == "ready to write"
                 assert tool.add_memory("parent").success == 1
                 parent.send("finished")

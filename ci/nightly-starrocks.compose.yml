@@ -1,0 +1,6 @@
+services:
+  starrocks:
+    # Keep only disposable BE tables off the shared Docker disk. Its usage
+    # can exceed StarRocks' high watermark even with space for the fixture.
+    tmpfs:
+      - /data/deploy/starrocks/be/storage:size=2g
