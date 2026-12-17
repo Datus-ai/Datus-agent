@@ -842,3 +842,21 @@ def test_file_lock_respects_short_query_deadline_and_never_upgrades_read_only(db
     assert connector.execute_insert("INSERT INTO items VALUES (1)").success is False
     assert open_db.call_count == 2
     assert open_db.call_args.kwargs["read_only"] is True
+
+
+@pytest.mark.parametrize("switch", ["SET schema = 'analytics'", "SET schema='analytics'"])
+def test_reopen_after_dropping_current_schema(db_path, switch):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    assert connector.execute_ddl("CREATE SCHEMA analytics").success is True
+    assert connector.execute_content_set(switch).success is True
+    assert connector.execute_ddl("CREATE TABLE orders(id INT)").success is True
+    assert connector.get_tables() == ["smoke.analytics.orders"]
+    assert connector.execute_ddl("DROP SCHEMA analytics CASCADE").success is True
+    assert connector.schema_name == "main"
+    assert connector.execute_query("SELECT current_schema() AS s", "list").sql_return == [{"s": "main"}]
+    assert connector.execute_content_set("SET schema='main'").success is True
+    invalid = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True, schema_name="analytics"))
+    with pytest.raises(DatusException) as exc:
+        invalid.connect()
+    assert exc.value.code is ErrorCode.DB_CONNECTION_FAILED
+    assert invalid.connection is None

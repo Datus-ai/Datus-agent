@@ -213,6 +213,8 @@ def execute_metric_artifact_query(
         sql, connector, datasource=datasource, result_format="arrow", policy_context=effective_policy_context
     )
     if not result.success:
+        if getattr(result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
+            raise DatusException(ErrorCode.DB_FILE_LOCKED)
         if getattr(result, "error_code", None) == ErrorCode.POLICY_DENIED.code:
             raise DatusException(ErrorCode.POLICY_DENIED, result.error)
         raise ValueError(result.error or "metric query execution failed")

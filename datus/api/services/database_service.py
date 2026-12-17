@@ -45,6 +45,7 @@ from datus.storage.semantic_model.artifact_file import (
 )
 from datus.tools.db_tools.capabilities import supports_namespace
 from datus.tools.db_tools.db_manager import DBManager
+from datus.tools.db_tools.duckdb_connector import DUCKDB_OPEN_DEADLINE
 from datus.tools.semantic_tools.dosi.model import iter_semantic_models
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_int, coerce_positive_seconds
@@ -169,9 +170,14 @@ class DatasourceService:
                 self._file_locked = False
                 self.current_db_name = connector.database_name or db_name
             except Exception as e:
-                self._file_locked = isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED
-                if retry and self._file_locked:
+                # A prefetch timeout must leave the startup failure retryable.
+                if (
+                    retry
+                    and isinstance(e, DatusException)
+                    and e.code in (DbErrorCode.DB_FILE_LOCKED, DbErrorCode.DB_EXECUTION_TIMEOUT)
+                ):
                     raise
+                self._file_locked = isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED
                 logger.warning(f"Failed to initialize database connection: {e}")
                 self.current_db_connector = None
                 self.current_db_name = None
@@ -298,6 +304,8 @@ class DatasourceService:
         connector,
         ds_id: str,
         request: ListDatabasesInput,
+        *,
+        has_siblings: bool = False,
     ) -> List[DatabaseInfo]:
         """Get connection information for a database connector.
 
@@ -357,7 +365,7 @@ class DatasourceService:
             if not connector.test_connection():
                 return [_disconnected(connector.database_name)]
         except Exception as exc:
-            if isinstance(exc, DatusException) and exc.code is DbErrorCode.DB_FILE_LOCKED:
+            if not has_siblings and isinstance(exc, DatusException) and exc.code is DbErrorCode.DB_FILE_LOCKED:
                 raise
             logger.exception("Connection test failed for %s", connector.database_name)
             return [_disconnected(connector.database_name)]
@@ -568,7 +576,7 @@ class DatasourceService:
             # Handle both single connector and dictionary of connectors
             if isinstance(connections, dict):
                 for _db_name, connector in connections.items():
-                    db_info = self._get_connection_info(connector, _db_name, request)
+                    db_info = self._get_connection_info(connector, _db_name, request, has_siblings=len(connections) > 1)
                     databases.extend(db_info)
             else:
                 # Single connector case
@@ -627,13 +635,19 @@ class DatasourceService:
     def _cached_columns(self, full_path: str, datasource: Optional[str] = None) -> Optional[list[ColumnInfo]]:
         """Columns already in the cache for this reference, without touching the source."""
         try:
-            connector, default_database = self._connector_for(datasource)
+            key = self.resolve_datasource(datasource)
+            if key == self.current_datasource:
+                connector, default_database = self.current_db_connector, self.current_db_name or ""
+            else:
+                connector, default_database = self._datasource_connectors.get(key, (None, ""))
+            if connector is None:
+                return None
             identity = self._resolve_table_identity(full_path, connector, default_database)
         except Exception:
             # Unparseable name or unresolvable datasource — let the per-table
             # path report it.
             return None
-        return self._columns_cache.get(self._cache_key(self.resolve_datasource(datasource), identity))
+        return self._columns_cache.get(self._cache_key(key, identity))
 
     def get_table_schema(self, full_path: str, datasource: Optional[str] = None) -> Result[GetTableDetailData]:
         """
@@ -797,11 +811,13 @@ class DatasourceService:
             )
             return Result(success=True, data=GetTablesColumnsData(tables=results))
 
+        token = None
         try:
             budget = coerce_positive_seconds(
                 api_config.get("prefetch_budget_seconds"), _DEFAULT_PREFETCH_BUDGET_SECONDS
             )
             deadline = time.monotonic() + budget
+            token = DUCKDB_OPEN_DEADLINE.set(deadline)
             for index, full_path in enumerate(pending):
                 if time.monotonic() >= deadline:
                     logger.info(
@@ -812,10 +828,19 @@ class DatasourceService:
                     )
                     break
 
+                # Resolve once under the gate. A failed startup probe must
+                # not spend the whole batch retrying for each pending table.
+                if index == 0:
+                    try:
+                        self._connector_for(datasource)
+                    except DatusException:
+                        break
                 detail = self.get_table_schema(full_path, datasource)
                 if detail.success and detail.data is not None:
                     results.append(TableColumns(table=full_path, columns=_brief_columns(detail.data.table.columns)))
         finally:
+            if token is not None:
+                DUCKDB_OPEN_DEADLINE.reset(token)
             prefetch_gate.release()
 
         return Result(success=True, data=GetTablesColumnsData(tables=results))

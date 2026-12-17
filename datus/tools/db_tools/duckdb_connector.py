@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Set, TypeVar, override
@@ -29,6 +30,10 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+# Request-local limits must never be stored on a shared connector.
+DUCKDB_CANCEL: ContextVar[threading.Event | None] = ContextVar("duckdb_cancel", default=None)
+DUCKDB_OPEN_DEADLINE: ContextVar[float | None] = ContextVar("duckdb_open_deadline", default=None)
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -216,7 +221,14 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def _open_file(self, *, deadline: float | None, **options: Any) -> duckdb.DuckDBPyConnection:
         """Retry only an unambiguous lock failure before a native session exists."""
         delays = iter((0.1, 0.2, 0.4, 0.8) if self._close_after_use else ())
+        cancelled = DUCKDB_CANCEL.get() if self._close_after_use else None
+        if self._close_after_use and deadline is None:
+            deadline = DUCKDB_OPEN_DEADLINE.get()
         while True:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("SQL execution was cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise DatusException(ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB open deadline expired.")
             try:
                 return duckdb.connect(self.db_path, read_only=self.read_only, **options)
             except duckdb.IOException as exc:
@@ -234,11 +246,10 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                     raise DatusException(
                         ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB file lock wait exceeds query deadline."
                     ) from exc
-                time.sleep(wait)
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise DatusException(
-                        ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB file lock wait exceeded query deadline."
-                    ) from exc
+                if cancelled is None:
+                    time.sleep(wait)
+                else:
+                    cancelled.wait(wait)
 
     def _connect_locked(self, *, deadline: float | None) -> None:
         try:
@@ -796,13 +807,25 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 message_args={"sql": sql, "error_message": str(e)},
             )
 
+    def _execute_write(self, sql: str, *, refresh_schema: bool = False):
+        # Cancellation can arrive during a successful native open as well as backoff.
+        cancelled = DUCKDB_CANCEL.get()
+        if self._close_after_use and cancelled is not None and cancelled.is_set():
+            raise InterruptedError("SQL execution was cancelled")
+        result = self.connection.execute(sql)
+        if self._close_after_use and refresh_schema:
+            # DROP SCHEMA can move the native session back to main. Persist the
+            # effective schema before the outer operation releases this session.
+            self.schema_name = self.connection.execute("SELECT current_schema()").fetchone()[0]
+        return result
+
     @override
     @_serialised
     def execute_insert(self, sql: str) -> ExecuteSQLResult:
         """Execute an INSERT SQL statement."""
         try:
             self.connect()
-            result = self.connection.execute(sql)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -830,7 +853,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         """Execute an UPDATE SQL statement."""
         try:
             self.connect()
-            result = self.connection.execute(sql)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -858,7 +881,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         """Execute a DELETE SQL statement."""
         try:
             self.connect()
-            result = self.connection.execute(sql)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -892,7 +915,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         try:
             self.connect()
             try:
-                self.connection.execute(sql)
+                self._execute_write(sql, refresh_schema=True)
             except Exception as e:
                 rewritten_sql = None
                 if self.iceberg_config and "create or replace not supported in duckdb-iceberg" in str(e).lower():
@@ -1087,7 +1110,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         """Execute SET/USE commands."""
         try:
             self.connect()
-            self.connection.execute(sql_query)
+            self._execute_write(sql_query, refresh_schema=True)
 
             # Parse context switch
             from datus.utils.sql_utils import parse_context_switch
@@ -1096,7 +1119,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             if switch_context:
                 if database_name := switch_context.get("database_name"):
                     self.database_name = database_name
-                if schema_name := switch_context.get("schema_name"):
+                if not self._close_after_use and (schema_name := switch_context.get("schema_name")):
                     self.schema_name = schema_name
 
             return ExecuteSQLResult(

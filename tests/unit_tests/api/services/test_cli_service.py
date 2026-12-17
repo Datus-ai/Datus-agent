@@ -930,7 +930,12 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
 
     monkeypatch.setattr("datus.tools.db_tools.duckdb_connector.time.sleep", lambda _: None)
 
-    def busy(*args, **kwargs):
+    original = duckdb.connect
+
+    def busy(database, **kwargs):
+        # duckdb_engine can probe an in-memory connection on first import.
+        if database != path:
+            return original(database, **kwargs)
         raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 42.')
 
     with monkeypatch.context() as patcher:
@@ -943,6 +948,10 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
         with pytest.raises(DatusException) as exc:
             catalog._connector_for()
         assert exc.value.code is ErrorCode.DB_FILE_LOCKED
+        config.api_config = {"prefetch_budget_seconds": 0.03}
+        with patch.object(duckdb, "connect", wraps=busy) as opening:
+            assert catalog.get_tables_columns(["orders", "items"]).data.tables == []
+            assert opening.call_count == 1
     try:
         _, writer = cli._execution_target()
         assert writer.execute_ddl("CREATE TABLE orders(id INT)").success is True
@@ -956,3 +965,48 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
     finally:
         cli.close()
         catalog.close()
+
+
+@pytest.mark.parametrize("during_open", [False, True], ids=["retry-wait", "opened"])
+def test_cancelled_duckdb_write_never_runs_after_lock_wait(tmp_path, monkeypatch, during_open):
+    import threading
+    from types import SimpleNamespace
+
+    import duckdb
+
+    from datus.configuration.agent_config import DbConfig
+
+    path = str(tmp_path / "warehouse.duckdb")
+    config = SimpleNamespace(
+        current_datasource="warehouse",
+        datasource_configs={"warehouse": DbConfig(type="duckdb", uri=path, extra={"close_after_use": True})},
+    )
+    cli = CLIService(config)
+    cancelled = threading.Event()
+    original = duckdb.connect
+    attempts = []
+
+    def open_db(path, **kwargs):
+        attempts.append(path)
+        if len(attempts) == 1:
+            if not during_open:
+                cancelled.set()
+            raise duckdb.IOException(
+                f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 1.'
+            )
+        session = original(path, **kwargs)
+        cancelled.set()
+        return session
+
+    try:
+        assert cli.current_db_connector.execute_ddl("CREATE TABLE orders(id INT)").success is True
+        with monkeypatch.context() as patcher:
+            patcher.setattr(duckdb, "connect", open_db)
+            result = cli._execute_sql_sync(
+                ExecuteSQLInput(sql_query="INSERT INTO orders VALUES (1)"), "cancel", cancelled=cancelled
+            )
+        assert len(attempts) == (2 if during_open else 1)
+        assert result.success is False
+        assert cli.current_db_connector.execute_query("SELECT * FROM orders", "list").sql_return == []
+    finally:
+        cli.close()

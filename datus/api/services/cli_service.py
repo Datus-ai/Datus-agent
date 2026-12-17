@@ -33,6 +33,7 @@ from datus.schemas.action_history import (
 )
 from datus.tools.db_tools.capabilities import get_effective_capabilities
 from datus.tools.db_tools.db_manager import DBManager
+from datus.tools.db_tools.duckdb_connector import DUCKDB_CANCEL
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_seconds
 from datus.utils.exceptions import DatusException
@@ -252,6 +253,7 @@ class CLIService:
         cancelled: Optional[threading.Event] = None,
     ) -> Result[ExecuteSQLData]:
         """Synchronous SQL execution logic (runs in a thread)."""
+        token = DUCKDB_CANCEL.set(cancelled)
         try:
             try:
                 datasource, connector = self._execution_target(request.datasource)
@@ -363,10 +365,8 @@ class CLIService:
                     ),
                 )
             try:
-                # The one point a queued statement can still be stopped. The
-                # await in `execute_sql` is already gone by now — cancelling it
-                # never reached this thread — so without this check a write the
-                # caller was told had stopped would execute here.
+                # Cancelling the asyncio waiter cannot stop a queued worker.
+                # Check before dispatch. DuckDB also checks after file-lock waits.
                 if cancelled is not None and cancelled.is_set():
                     logger.info("SQL execution cancelled while queued for the datasource connector", task_id=task_id)
                     return Result(
@@ -400,6 +400,8 @@ class CLIService:
                 errorCode=ErrorCode.SQL_EXECUTION_ERROR,
                 errorMessage=str(e),
             )
+        finally:
+            DUCKDB_CANCEL.reset(token)
 
     def _execute_resolved_sql(
         self,
