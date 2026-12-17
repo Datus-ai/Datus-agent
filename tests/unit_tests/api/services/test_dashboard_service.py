@@ -1102,3 +1102,264 @@ async def test_cached_dashboard_connector_reports_busy_when_reopening(tmp_path, 
     assert not result.success
     assert result.errorCode == "DATASOURCE_BUSY"
     assert path not in result.errorMessage
+
+
+# ---------------------------------------------------------------------------
+# #1829 — DashboardService.run_query deterministic lease cleanup & shutdown
+# ---------------------------------------------------------------------------
+
+
+def _real_sqlite_dashboard_config(tmp_path: Path, monkeypatch):
+    """Build a real AgentConfig + isolated SQLite DBManager and track created DBFuncTools."""
+    import sqlite3
+
+    from datus.configuration.agent_config import AgentConfig, DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+    from datus.tools.func_tool import database as database_mod
+
+    for name, rows in [
+        ("configured", [("APAC", 25), ("EMEA", 40)]),
+        ("selected", [("APAC", 999), ("EMEA", 500)]),
+    ]:
+        with sqlite3.connect(tmp_path / f"{name}.sqlite") as connection:
+            connection.execute("CREATE TABLE sales(region TEXT, amount INTEGER)")
+            connection.executemany("INSERT INTO sales VALUES (?, ?)", rows)
+
+    db_configs = {
+        "warehouse": DbConfig(
+            type="sqlite",
+            path_pattern=str(tmp_path / "*.sqlite"),
+            database="configured",
+        )
+    }
+    manager = DBManager(db_configs)
+    config = AgentConfig(
+        nodes={},
+        project_root=str(tmp_path),
+        home=str(tmp_path / "datus_home"),
+    )
+    config.services.datasources = db_configs
+    config.current_datasource = "warehouse"
+    created_tools: list = []
+    real_init = database_mod.DBFuncTool.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        created_tools.append(self)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(database_mod, "db_manager_instance", lambda _cfgs: manager)
+    monkeypatch.setattr(database_mod, "SchemaWithValueRAG", lambda *_: None)
+    monkeypatch.setattr(database_mod.DBFuncTool, "__init__", tracking_init)
+    return config, manager, created_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_context", [None, {"datasource": "warehouse", "database": "selected"}])
+async def test_run_query_releases_leases_and_unblocks_manager_close_without_gc(
+    tmp_path: Path, monkeypatch, saved_context
+):
+    import asyncio
+    import threading
+
+    config, manager, created_tools = _real_sqlite_dashboard_config(tmp_path, monkeypatch)
+    dashboard = _write_dashboard(tmp_path)
+    (dashboard / "queries" / "by_region.sql.j2").write_text(
+        "-- @datus-params region:string\nSELECT SUM(amount) AS total FROM sales WHERE region = :region\n",
+        encoding="utf-8",
+    )
+    (dashboard / "queries" / "by_region.params.json").write_text(
+        json.dumps(
+            {
+                **_SAMPLE_META,
+                "columns": [{"name": "total", "type": "number"}],
+                "execution_context": saved_context,
+            }
+        ),
+        encoding="utf-8",
+    )
+    service = DashboardService(agent_config=config)
+
+    try:
+        for region in ("APAC", "EMEA", "APAC", "EMEA"):
+            result = await service.run_query(
+                project_files_root=tmp_path,
+                dashboard_slug="demo",
+                query_slug="by_region",
+                params={"region": region},
+            )
+            assert result.success is True, result.errorMessage
+            expected = (25 if region == "APAC" else 40) if saved_context is None else (999 if region == "APAC" else 500)
+            assert result.data.rows == [{"total": expected}]
+
+        # Keep strong references to every constructed DBFuncTool so refcounting
+        # and cyclic GC cannot hide a missing explicit close().
+        assert len(created_tools) == 4
+        assert manager._leases == {}
+
+        close_done = threading.Event()
+
+        def close_pool():
+            manager.close()
+            close_done.set()
+
+        closer = threading.Thread(target=close_pool, daemon=True)
+        closer.start()
+        assert await asyncio.to_thread(close_done.wait, 2.0), (
+            "manager.close() blocked waiting for retained dashboard leases"
+        )
+        closer.join(timeout=2.0)
+        assert not closer.is_alive()
+    finally:
+        for tool in created_tools:
+            tool.close()
+        manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expected_code",
+    ["DATASOURCE_UNAVAILABLE", "QUERY_EXECUTION_FAILED", "METRIC_QUERY_FAILED"],
+    ids=["resolution", "sql", "metric"],
+)
+async def test_run_query_releases_leases_on_error(tmp_path: Path, monkeypatch, expected_code: str):
+    config, manager, created_tools = _real_sqlite_dashboard_config(tmp_path, monkeypatch)
+    service = DashboardService(agent_config=config)
+
+    try:
+        if expected_code == "METRIC_QUERY_FAILED":
+            query = SimpleNamespace(
+                name="sales_metric",
+                datasource="warehouse",
+                model_path="../escape.yml",
+                use_model_snapshot=False,
+                model_snapshot=None,
+                execution_context={"datasource": "warehouse", "database": "configured"},
+                parameter_names=lambda: set(),
+            )
+            meta = SimpleNamespace(slug="sales_metric", datasource="warehouse", params=[])
+            result = await service._run_metric_query(query, meta, {}, tmp_path, None)
+        else:
+            dashboard = _write_dashboard(tmp_path)
+            if expected_code == "DATASOURCE_UNAVAILABLE":
+                database = "no_such_db"
+            else:
+                database = "selected"
+                (dashboard / "queries" / "by_region.sql.j2").write_text(
+                    "SELECT * FROM missing_sales WHERE region = :region\n", encoding="utf-8"
+                )
+            meta = {**_SAMPLE_META, "execution_context": {"datasource": "warehouse", "database": database}}
+            (dashboard / "queries" / "by_region.params.json").write_text(json.dumps(meta), encoding="utf-8")
+            result = await service.run_query(
+                project_files_root=tmp_path,
+                dashboard_slug="demo",
+                query_slug="by_region",
+                params={"region": "APAC"},
+            )
+
+        assert result.success is False
+        assert result.errorCode == expected_code
+        assert len(created_tools) == 1
+        assert manager._leases == {}
+    finally:
+        for tool in created_tools:
+            tool.close()
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_run_query_cancellation_keeps_lease_until_sql_worker_exits_then_unblocks_close(
+    tmp_path: Path, monkeypatch
+):
+    import asyncio
+    import threading
+
+    config, manager, created_tools = _real_sqlite_dashboard_config(tmp_path, monkeypatch)
+    cancel_dash = _write_dashboard(tmp_path)
+    (cancel_dash / "queries" / "by_region.sql.j2").write_text(
+        "SELECT hold_query() AS blocked, SUM(amount) AS total FROM sales WHERE region = :region\n",
+        encoding="utf-8",
+    )
+    (cancel_dash / "queries" / "by_region.params.json").write_text(
+        json.dumps(
+            {
+                **_SAMPLE_META,
+                "columns": [{"name": "blocked", "type": "number"}, {"name": "total", "type": "number"}],
+                "execution_context": {"datasource": "warehouse", "database": "selected"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def hold_query():
+        entered.set()
+        try:
+            release.wait(timeout=5.0)
+            return 1
+        finally:
+            exited.set()
+
+    # Pre-register the blocking UDF on the exact SQLite connector that the saved execution_context borrows.
+    from datus.schemas.database_context import DatabaseExecutionContext
+
+    saved_coords = DatabaseExecutionContext.from_mapping({"datasource": "warehouse", "database": "selected"})
+    selected_lease_key = ("warehouse", ("selected", "", ""))
+    with manager.acquire_conn("warehouse", "selected", context=saved_coords) as conn:
+        conn.connect()
+        conn.connection.create_function("hold_query", 0, hold_query)
+
+    close_waiting = threading.Event()
+    close_done = threading.Event()
+    leases_seen_by_closer: list[set[tuple]] = []
+    original_wait = manager._condition.wait
+
+    def observing_wait(*args, **kwargs):
+        leases_seen_by_closer.append(set(manager._leases))
+        close_waiting.set()
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(manager._condition, "wait", observing_wait)
+
+    service = DashboardService(agent_config=config)
+    task = asyncio.create_task(
+        service.run_query(
+            project_files_root=tmp_path,
+            dashboard_slug="demo",
+            query_slug="by_region",
+            params={"region": "APAC"},
+        )
+    )
+    closer = threading.Thread(target=lambda: (manager.close(), close_done.set()), daemon=True)
+
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0), "SQL worker did not enter blocking UDF"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # While the SQL worker is still blocked inside hold_query(), the lease must remain held
+        # and manager.close() must wait on active leases rather than closing under the worker.
+        assert not exited.is_set()
+        assert selected_lease_key in manager._leases
+        closer.start()
+        assert await asyncio.to_thread(close_waiting.wait, 5.0), "manager.close() did not wait for active SQL lease"
+        assert selected_lease_key in leases_seen_by_closer[0]
+        assert not close_done.is_set()
+
+        # Once the SQL worker finishes, the worker's finally block releases the lease and unblocks close().
+        release.set()
+        assert await asyncio.to_thread(exited.wait, 5.0)
+        assert await asyncio.to_thread(close_done.wait, 2.0), "manager.close() stayed blocked after SQL worker exited"
+        closer.join(timeout=2.0)
+        assert not closer.is_alive()
+        assert len(created_tools) == 1
+        assert manager._leases == {}
+    finally:
+        release.set()
+        await asyncio.to_thread(exited.wait, 5.0)
+        for tool in created_tools:
+            tool.close()
+        manager.close()

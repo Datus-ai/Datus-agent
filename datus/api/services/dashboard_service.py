@@ -61,6 +61,12 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PublishedTemplateLoader = Callable[[int], Awaitable[Result[Tuple[str | MetricQueryFile, str]]]]
 
 
+def _close_db_tool(db_tool: Any) -> None:
+    close_fn = getattr(db_tool, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
 def _resolve_dashboard_dir(project_files_root: Path, dashboard_slug: str) -> Optional[Path]:
     """Resolve ``<project_files_root>/dashboards/<slug>`` safely.
 
@@ -379,59 +385,62 @@ class DashboardService:
                 db_tool = func_tool_mod.DBFuncTool(
                     agent_config=self.agent_config, sub_agent_name="gen_visual_dashboard"
                 )
-                source_root = Path(self.agent_config.project_root).resolve()
-                use_snapshot = (
-                    published or query.use_model_snapshot or artifact_output_root(self.agent_config) != source_root
-                )
-                model_path = (source_root / query.model_path).resolve()
-                if not model_path.is_relative_to(source_root):
-                    raise ValueError("metric model path escapes project")
-                semantic_tools = SemanticTools(
-                    agent_config=self.agent_config,
-                    sub_agent_name="gen_visual_dashboard",
-                    semantic_model_path_provider=None if use_snapshot else (lambda: str(model_path)),
-                    runtime_db_context_provider=lambda: query.execution_context or {"datasource": query.datasource},
-                    policy_context_provider=lambda: (
-                        policy_context
-                        if policy_context is not None
-                        else getattr(self.agent_config, "policy_context", None) or {}
-                    ),
-                )
-                if not use_snapshot and query.model_snapshot is not None:
-                    # A shared connection can resolve in the importing project
-                    # even when its project model (or this metric) cannot.
-                    runtime = semantic_tools.runtime if model_path.is_file() else None
-                    if runtime is None:
-                        use_snapshot = True
-                    else:
-                        try:
-                            binding = runtime.artifact_metric_binding(query.metric.name)
-                            use_snapshot = Path(binding["model_path"]).resolve() != model_path
-                        except (OSError, SemanticCoreException, SemanticValidationException):
-                            use_snapshot = True
-                if use_snapshot:
-                    # The local loader hydrates the artifact-owned model snapshot.
-                    # Builder files do not share the context root used by IDE preview.
-                    return execute_published_metric_query(
-                        (
-                            resolve_metric_query_snapshot(query)
-                            if query.model_snapshot is not None and query.model_snapshot_path is None
-                            else query
+                try:
+                    source_root = Path(self.agent_config.project_root).resolve()
+                    use_snapshot = (
+                        published or query.use_model_snapshot or artifact_output_root(self.agent_config) != source_root
+                    )
+                    model_path = (source_root / query.model_path).resolve()
+                    if not model_path.is_relative_to(source_root):
+                        raise ValueError("metric model path escapes project")
+                    semantic_tools = SemanticTools(
+                        agent_config=self.agent_config,
+                        sub_agent_name="gen_visual_dashboard",
+                        semantic_model_path_provider=None if use_snapshot else (lambda: str(model_path)),
+                        runtime_db_context_provider=lambda: query.execution_context or {"datasource": query.datasource},
+                        policy_context_provider=lambda: (
+                            policy_context
+                            if policy_context is not None
+                            else getattr(self.agent_config, "policy_context", None) or {}
                         ),
-                        runtime_config=semantic_tools.runtime_connection_config(),
+                    )
+                    if not use_snapshot and query.model_snapshot is not None:
+                        # A shared connection can resolve in the importing project
+                        # even when its project model (or this metric) cannot.
+                        runtime = semantic_tools.runtime if model_path.is_file() else None
+                        if runtime is None:
+                            use_snapshot = True
+                        else:
+                            try:
+                                binding = runtime.artifact_metric_binding(query.metric.name)
+                                use_snapshot = Path(binding["model_path"]).resolve() != model_path
+                            except (OSError, SemanticCoreException, SemanticValidationException):
+                                use_snapshot = True
+                    if use_snapshot:
+                        # The local loader hydrates the artifact-owned model snapshot.
+                        # Builder files do not share the context root used by IDE preview.
+                        return execute_published_metric_query(
+                            (
+                                resolve_metric_query_snapshot(query)
+                                if query.model_snapshot is not None and query.model_snapshot_path is None
+                                else query
+                            ),
+                            runtime_config=semantic_tools.runtime_connection_config(),
+                            db_tool=db_tool,
+                            params=params,
+                            policy_context=policy_context,
+                        )
+                    return execute_metric_artifact_query(
+                        query,
+                        semantic_tools=semantic_tools,
                         db_tool=db_tool,
+                        project_root=source_root,
                         params=params,
                         policy_context=policy_context,
+                        saved=query,
                     )
-                return execute_metric_artifact_query(
-                    query,
-                    semantic_tools=semantic_tools,
-                    db_tool=db_tool,
-                    project_root=source_root,
-                    params=params,
-                    policy_context=policy_context,
-                    saved=query,
-                )
+                finally:
+                    _close_db_tool(db_tool)
 
             payload, _ = await asyncio.to_thread(execute)
             return Result(success=True, data=SqlQueryResultEnvelope(**payload.model_dump()))
@@ -569,109 +578,121 @@ class DashboardService:
             logger.exception("DBFuncTool import failed: %s", exc)
             return Result(success=False, errorCode="QUERY_EXECUTION_FAILED", errorMessage=str(exc))
 
-        try:
-            db_tool = func_tool_mod.DBFuncTool(agent_config=self.agent_config, sub_agent_name="gen_visual_dashboard")
-            connector = (
-                db_tool.connector_for_execution_context(meta.execution_context)
-                if meta.execution_context
-                else db_tool.connector_for_datasource_default(meta.datasource or None)
-            )
-        except Exception as exc:
-            logger.exception("Failed to resolve datasource for %s/%s: %s", dashboard_slug, query_slug, exc)
-            if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
-                return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
-            return Result(
-                success=False,
-                errorCode="DATASOURCE_UNAVAILABLE",
-                errorMessage=f"failed to resolve datasource {meta.datasource!r}: {exc}",
-            )
+        def _execute_sql_query() -> Result[SqlQueryResultEnvelope]:
+            db_tool = None
+            try:
+                try:
+                    db_tool = func_tool_mod.DBFuncTool(
+                        agent_config=self.agent_config, sub_agent_name="gen_visual_dashboard"
+                    )
+                    connector = (
+                        db_tool.connector_for_execution_context(meta.execution_context)
+                        if meta.execution_context
+                        else db_tool.connector_for_datasource_default(meta.datasource or None)
+                    )
+                except Exception as exc:
+                    logger.exception("Failed to resolve datasource for %s/%s: %s", dashboard_slug, query_slug, exc)
+                    if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
+                        return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=exc.detail)
+                    return Result(
+                        success=False,
+                        errorCode="DATASOURCE_UNAVAILABLE",
+                        errorMessage=f"failed to resolve datasource {meta.datasource!r}: {exc}",
+                    )
 
-        try:
-            # Enforced-read path (SQL policy + multi-statement rejection). View-time
-            # re-execution runs with live user params on every dashboard open, so an
-            # unbounded rendered statement here is the highest-blast-radius surface.
-            exec_result = await asyncio.to_thread(
-                db_tool.execute_read_enforced,
-                rendered_sql,
-                connector,
-                datasource=meta.datasource or "",
-                result_format="list",
-                policy_context=policy_context,
-            )
-        except Exception as exc:
-            logger.exception("Query execution crashed for %s/%s: %s", dashboard_slug, query_slug, exc)
-            return Result(
-                success=False,
-                errorCode="QUERY_EXECUTION_FAILED",
-                errorMessage=str(exc),
-            )
+                try:
+                    # Enforced-read path (SQL policy + multi-statement rejection). View-time
+                    # re-execution runs with live user params on every dashboard open, so an
+                    # unbounded rendered statement here is the highest-blast-radius surface.
+                    exec_result = db_tool.execute_read_enforced(
+                        rendered_sql,
+                        connector,
+                        datasource=meta.datasource or "",
+                        result_format="list",
+                        policy_context=policy_context,
+                    )
+                except Exception as exc:
+                    logger.exception("Query execution crashed for %s/%s: %s", dashboard_slug, query_slug, exc)
+                    return Result(
+                        success=False,
+                        errorCode="QUERY_EXECUTION_FAILED",
+                        errorMessage=str(exc),
+                    )
 
-        if not getattr(exec_result, "success", False):
-            error_text = getattr(exec_result, "error", None) or "unknown error"
-            # Reopening a cached file connector can race a writer after datasource resolution.
-            if getattr(exec_result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
+                if not getattr(exec_result, "success", False):
+                    error_text = getattr(exec_result, "error", None) or "unknown error"
+                    # Reopening a cached file connector can race a writer after datasource resolution.
+                    if getattr(exec_result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
+                        return Result(
+                            success=False,
+                            errorCode=ApiErrorCode.DATASOURCE_BUSY,
+                            errorMessage=ErrorCode.DB_FILE_LOCKED.desc,
+                        )
+                    # A policy refusal is not a failed query: the caller may not see
+                    # these rows, which is a different thing to say and a different
+                    # thing for a viewer to render. Passed through unwrapped — it is
+                    # already a sentence addressed to whoever is reading it, and
+                    # "query failed:" in front of it helps nobody.
+                    if getattr(exec_result, "error_code", None) == ErrorCode.POLICY_DENIED.code:
+                        return Result(success=False, errorCode="POLICY_DENIED", errorMessage=error_text)
+                    return Result(
+                        success=False,
+                        errorCode="QUERY_EXECUTION_FAILED",
+                        errorMessage=f"query failed: {error_text}",
+                    )
+
+                rows_raw = getattr(exec_result, "sql_return", None) or []
+                if not isinstance(rows_raw, list):
+                    return Result(
+                        success=False,
+                        errorCode="QUERY_EXECUTION_FAILED",
+                        errorMessage="unexpected result format from connector; expected list of dicts",
+                    )
+                if len(rows_raw) > _MAX_QUERY_ROWS:
+                    logger.warning(
+                        "Dashboard query %s/%s returned %d rows; truncating to %d",
+                        dashboard_slug,
+                        query_slug,
+                        len(rows_raw),
+                        _MAX_QUERY_ROWS,
+                    )
+                    rows_raw = rows_raw[:_MAX_QUERY_ROWS]
+
+                rows: List[Dict[str, Any]] = []
+                column_names: List[str] = []
+                for row in rows_raw:
+                    if not isinstance(row, dict):
+                        return Result(
+                            success=False,
+                            errorCode="QUERY_EXECUTION_FAILED",
+                            errorMessage="unexpected row format from connector; expected dict per row",
+                        )
+                    rows.append({k: _normalize_value(v) for k, v in row.items()})
+                    for key in row.keys():
+                        if key not in column_names:
+                            column_names.append(key)
+
+                # Prefer the column types persisted at save-time (LLM trusted them);
+                # for any new columns the query produced that the save-time render
+                # didn't see, fall back to ``string`` rather than guess.
+                saved_types = {c.name: c.type for c in meta.columns}
+                columns_meta = [QueryColumnMeta(name=c, type=saved_types.get(c, "string")) for c in column_names]
+
                 return Result(
-                    success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=ErrorCode.DB_FILE_LOCKED.desc
+                    success=True,
+                    data=SqlQueryResultEnvelope(
+                        executed_at=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        datasource=meta.datasource,
+                        row_count=len(rows),
+                        execution_context=db_tool.execution_context(connector, meta.datasource),
+                        columns=columns_meta,
+                        rows=rows,
+                        sql=rendered_sql,
+                    ),
                 )
-            # A policy refusal is not a failed query: the caller may not see
-            # these rows, which is a different thing to say and a different
-            # thing for a viewer to render. Passed through unwrapped — it is
-            # already a sentence addressed to whoever is reading it, and
-            # "query failed:" in front of it helps nobody.
-            if getattr(exec_result, "error_code", None) == ErrorCode.POLICY_DENIED.code:
-                return Result(success=False, errorCode="POLICY_DENIED", errorMessage=error_text)
-            return Result(
-                success=False,
-                errorCode="QUERY_EXECUTION_FAILED",
-                errorMessage=f"query failed: {error_text}",
-            )
+            finally:
+                _close_db_tool(db_tool)
 
-        rows_raw = getattr(exec_result, "sql_return", None) or []
-        if not isinstance(rows_raw, list):
-            return Result(
-                success=False,
-                errorCode="QUERY_EXECUTION_FAILED",
-                errorMessage="unexpected result format from connector; expected list of dicts",
-            )
-        if len(rows_raw) > _MAX_QUERY_ROWS:
-            logger.warning(
-                "Dashboard query %s/%s returned %d rows; truncating to %d",
-                dashboard_slug,
-                query_slug,
-                len(rows_raw),
-                _MAX_QUERY_ROWS,
-            )
-            rows_raw = rows_raw[:_MAX_QUERY_ROWS]
-
-        rows: List[Dict[str, Any]] = []
-        column_names: List[str] = []
-        for row in rows_raw:
-            if not isinstance(row, dict):
-                return Result(
-                    success=False,
-                    errorCode="QUERY_EXECUTION_FAILED",
-                    errorMessage="unexpected row format from connector; expected dict per row",
-                )
-            rows.append({k: _normalize_value(v) for k, v in row.items()})
-            for key in row.keys():
-                if key not in column_names:
-                    column_names.append(key)
-
-        # Prefer the column types persisted at save-time (LLM trusted them);
-        # for any new columns the query produced that the save-time render
-        # didn't see, fall back to ``string`` rather than guess.
-        saved_types = {c.name: c.type for c in meta.columns}
-        columns_meta = [QueryColumnMeta(name=c, type=saved_types.get(c, "string")) for c in column_names]
-
-        return Result(
-            success=True,
-            data=SqlQueryResultEnvelope(
-                executed_at=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                datasource=meta.datasource,
-                row_count=len(rows),
-                execution_context=db_tool.execution_context(connector, meta.datasource),
-                columns=columns_meta,
-                rows=rows,
-                sql=rendered_sql,
-            ),
-        )
+        # Keep the tool and its leases in the worker until SQL execution finishes,
+        # even if the caller cancels the await.
+        return await asyncio.to_thread(_execute_sql_query)
