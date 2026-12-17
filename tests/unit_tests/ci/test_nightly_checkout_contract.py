@@ -851,7 +851,10 @@ docker_compose() { printf '%s\\n' "$*"; }
         "-p db -f mysql.yml up -d",
     ]
     service = yaml.safe_load(override.read_text())["services"]["starrocks"]
-    assert service["tmpfs"] == ["/data/deploy/starrocks/be/storage:size=2g"]
+    assert "tmpfs" not in service  # A separate tmpfs entry collides with the adapter volume.
+    assert service["volumes"] == [
+        {"type": "tmpfs", "target": "/data/deploy/starrocks/be/storage", "tmpfs": {"size": 2 * 1024**3}}
+    ]
 
 
 def test_trino_uses_auto_allocation_when_preferred_loopback_port_is_occupied():
