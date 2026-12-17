@@ -160,14 +160,18 @@ class DatasourceService:
 
         return db_type, target_db
 
-    def _initialize_connection(self):
+    def _initialize_connection(self, *, retry: bool = False):
         """Initialize the current database connection."""
         if self.db_manager and self.current_datasource:
             try:
                 db_name, connector = self.db_manager.first_conn_with_name(self.current_datasource)
                 self.current_db_connector = connector
+                self._file_locked = False
                 self.current_db_name = connector.database_name or db_name
             except Exception as e:
+                self._file_locked = isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED
+                if retry and self._file_locked:
+                    raise
                 logger.warning(f"Failed to initialize database connection: {e}")
                 self.current_db_connector = None
                 self.current_db_name = None
@@ -215,6 +219,9 @@ class DatasourceService:
             )
 
         if key == self.current_datasource:
+            # A failed startup probe must not pin a missing connector in a cached service.
+            if self.current_db_connector is None and getattr(self, "_file_locked", False):
+                self._initialize_connection(retry=True)
             if self.current_db_connector is None:
                 raise DatusException(
                     DbErrorCode.DB_CONNECTION_FAILED,
@@ -349,7 +356,9 @@ class DatasourceService:
         try:
             if not connector.test_connection():
                 return [_disconnected(connector.database_name)]
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, DatusException) and exc.code is DbErrorCode.DB_FILE_LOCKED:
+                raise
             logger.exception("Connection test failed for %s", connector.database_name)
             return [_disconnected(connector.database_name)]
 

@@ -910,3 +910,49 @@ class TestCLIServiceReadOnlyDeployment:
         after = await writable_cli_svc.execute_sql(ExecuteSQLInput(sql_query="CREATE TABLE t_after (id INT)"))
         assert after.success is False
         assert after.errorCode == ErrorCode.SQL_READ_ONLY
+
+
+def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import duckdb
+
+    from datus.api.models.database_models import ListDatabasesInput
+    from datus.api.services.database_service import DatasourceService
+    from datus.configuration.agent_config import DbConfig
+    from datus.utils.exceptions import ErrorCode
+
+    path = str(tmp_path / "warehouse.duckdb")
+    config = SimpleNamespace(
+        current_datasource="warehouse",
+        datasource_configs={"warehouse": DbConfig(type="duckdb", uri=path, extra={"close_after_use": True})},
+    )
+
+    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector.time.sleep", lambda _: None)
+
+    def busy(*args, **kwargs):
+        raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 42.')
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(duckdb, "connect", busy)
+        cli = CLIService(config)
+        catalog = DatasourceService(config)
+        with pytest.raises(DatusException) as exc:
+            cli._execution_target()
+        assert exc.value.code is ErrorCode.DB_FILE_LOCKED
+        with pytest.raises(DatusException) as exc:
+            catalog._connector_for()
+        assert exc.value.code is ErrorCode.DB_FILE_LOCKED
+    try:
+        _, writer = cli._execution_target()
+        assert writer.execute_ddl("CREATE TABLE orders(id INT)").success is True
+        reader, _ = catalog._connector_for()
+        assert reader.get_tables() == ["warehouse.main.orders"]
+        with monkeypatch.context() as patcher:
+            patcher.setattr(duckdb, "connect", busy)
+            result = catalog.list_databases(ListDatabasesInput(datasource_id="warehouse"))
+            assert result.success is False
+            assert ErrorCode.DB_FILE_LOCKED.code in result.errorMessage
+    finally:
+        cli.close()
+        catalog.close()

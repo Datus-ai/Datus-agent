@@ -1467,3 +1467,22 @@ def test_schema_only_replay_preserves_connection_leases_and_schema_isolation():
         finally:
             manager.close()
     assert first.close_count == 1
+
+
+def test_cached_duckdb_connector_releases_file_between_operations(tmp_path):
+    path = tmp_path / "shared.duckdb"
+    config = DbConfig(type="duckdb", uri=str(path), extra={"close_after_use": True})
+    with DBManager({"shared": config}) as manager:
+        connector = manager.first_conn("shared")
+        assert connector.connection is None
+        assert connector.execute_ddl("CREATE SCHEMA analytics").success is True
+        assert connector.execute_ddl("CREATE TABLE analytics.t AS SELECT 42 AS n").success is True
+        assert connector.connection is None
+        connector.switch_context(schema_name="analytics")
+        assert manager.first_conn("shared") is connector
+        assert connector.execute_query("SELECT n FROM t", "list").sql_return == [{"n": 42}]
+        assert connector.connection is None
+        assert not connector.execute_query("SELECT * FROM missing_table", "list").success
+        assert connector.connection is None
+        with duckdb.connect(str(path), read_only=True) as external:
+            assert external.execute("SELECT * FROM analytics.t").fetchone() == (42,)

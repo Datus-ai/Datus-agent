@@ -145,12 +145,13 @@ class CLIService:
         self._sql_cancels: Dict[str, threading.Event] = {}
         self._sql_tasks_lock = threading.Lock()
 
-    def _initialize_connection(self):
+    def _initialize_connection(self, *, retry: bool = False):
         """Initialize the current database connection."""
         if self.db_manager and self.current_datasource:
             try:
                 db_name, connector = self.db_manager.first_conn_with_name(self.current_datasource)
                 self.current_db_connector = connector
+                self._file_locked = False
                 self.current_db_name = db_name
 
                 # Update CLI context with connection info
@@ -161,6 +162,9 @@ class CLIService:
                         schema=getattr(connector, "schema_name", ""),
                     )
             except Exception as e:
+                self._file_locked = isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED
+                if retry and self._file_locked:
+                    raise
                 logger.warning(f"Failed to initialize database connection: {e}")
 
     def _execution_target(self, datasource: Optional[str] = None) -> tuple[str, Any]:
@@ -179,6 +183,9 @@ class CLIService:
             )
 
         if key == self.current_datasource:
+            # A failed startup probe must not pin a missing connector in a cached service.
+            if self.current_db_connector is None and getattr(self, "_file_locked", False):
+                self._initialize_connection(retry=True)
             if not self.current_db_connector:
                 raise DatusException(
                     DbErrorCode.DB_CONNECTION_FAILED,
