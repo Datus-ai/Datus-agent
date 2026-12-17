@@ -4052,7 +4052,7 @@ class TestClaudeSummarizeItems:
 @pytest.mark.asyncio
 async def test_native_first_request_and_inserts_use_unified_compaction(tmp_path):
     """Native requests compact before the first call and include inserts before checking."""
-    from datus.agent.node.context_rewriter import MidTurnCompactor
+    from datus.agent.node.context_rewriter import MidTurnCompactor, extract_user_text
     from datus.cli.execution_state import PendingInputQueue
     from tests.unit_tests.agent.node.test_compact_helpers import TestMeasuredContextContracts
 
@@ -4074,11 +4074,11 @@ async def test_native_first_request_and_inserts_use_unified_compaction(tmp_path)
         inserted_text="LATER_INSERT",
     )
     assert all("OLD_HISTORY" not in json.dumps(items) for items in seen)
-    assert "start" in json.dumps(seen[0][0])
-    assert "FIRST_INSERT" in json.dumps(seen[0])
+    assert [extract_user_text(item) for item in seen[0][:3]] == ["old", "start", "FIRST_INSERT"]
     assert "LATER_INSERT" in json.dumps(seen[1])
     stored = await node._session.get_items()
-    assert sum("start" in json.dumps(item) for item in stored) == 1
+    assert [extract_user_text(item) for item in stored[:3]] == ["old", "start", "FIRST_INSERT"]
+    assert sum(extract_user_text(item) == "start" for item in stored) == 1
     assert "LATER_INSERT" in json.dumps(stored)
     assert rewriter.system_instruction == "FRESH_SYSTEM"
     node._session.close()
