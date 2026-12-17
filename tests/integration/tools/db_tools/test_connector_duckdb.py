@@ -217,3 +217,31 @@ def test_delete_round_trip(duckdb_memory_connector: DuckdbConnector):
         assert rows == [{"id": 1, "name": "Alice"}]
     finally:
         duckdb_memory_connector.execute_ddl(drop_sql)
+
+
+@pytest.mark.component
+@pytest.mark.timeout(20)
+def test_cached_manager_releases_shared_file_after_each_query(tmp_path):
+    import subprocess
+    import sys
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    path = str(tmp_path / "shared.duckdb")
+    source = DbConfig(type="duckdb", uri=path, extra={"close_after_use": True})
+    with DBManager({"shared": source}) as manager:
+        writer = manager.first_conn("shared")
+        assert writer.execute_ddl("CREATE TABLE orders AS SELECT 42 AS n").success is True
+        assert writer.execute_query("SELECT n FROM orders", "list").sql_return == [{"n": 42}]
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import duckdb,sys; duckdb.connect(sys.argv[1]).execute('UPDATE orders SET n=43').close()",
+                path,
+            ],
+            check=True,
+            timeout=10,
+        )
+        assert manager.first_conn("shared").execute_query("SELECT n FROM orders", "list").sql_return == [{"n": 43}]

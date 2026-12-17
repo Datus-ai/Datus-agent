@@ -756,3 +756,134 @@ def test_duckdb_handles_an_interrupt_issued_before_native_execution(sql, expecte
         assert recovered.sql_return.to_pylist() == [{"answer": 42}]
     finally:
         connector.close()
+
+
+def test_close_after_use_preserves_outer_session_and_stream_lifetime(db_path):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    with connector.exclusive_connection() as session:
+        session.execute("BEGIN")
+        session.execute("CREATE TABLE items AS SELECT * FROM range(5)")
+        assert connector.get_tables() == ["smoke.main.items"]
+        assert connector.connection is session
+        session.execute("COMMIT")
+    assert connector.connection is None
+    batches = connector.iter_query_batches("SELECT * FROM items", batch_size=2)
+    try:
+        assert next(batches).num_rows == 2
+        assert next(batches).to_pylist() == [{"range": 2}, {"range": 3}]
+    finally:
+        batches.close()
+    assert connector.connection is None
+    with pytest.raises(duckdb.Error), connector.exclusive_connection() as session:
+        session.execute("SELECT * FROM missing_table")
+    assert connector.connection is None
+
+
+def test_close_after_use_does_not_discard_memory_databases():
+    connector = DuckdbConnector(DuckDBConfig(db_path=":memory:", close_after_use=True))
+    try:
+        assert connector.execute_ddl("CREATE TABLE items(i INT)").success is True
+        assert connector.get_tables() == ["memory.main.items"]
+    finally:
+        connector.close()
+
+
+def test_close_after_use_wait_timeout_does_not_close_another_operation(db_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    with ThreadPoolExecutor(max_workers=1) as pool, connector.exclusive_connection() as session:
+        pending = pool.submit(connector.execute_query, "SELECT 1", query_deadline_monotonic=time.monotonic() + 0.1)
+        assert pending.result(timeout=3).error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code
+        assert session.execute("SELECT 42").fetchone() == (42,)
+    assert connector.connection is None
+
+
+@pytest.mark.timeout(8)
+def test_close_after_use_releases_file_after_interrupted_query(db_path):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    result = connector.execute_query("SELECT SUM(sin(i)) FROM range(1000000000) AS t(i)", query_timeout_seconds=1)
+    assert result.error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code
+    with duckdb.connect(db_path, read_only=True) as reader:
+        assert reader.execute("SELECT 1").fetchone() == (1,)
+    assert connector.execute_query("SELECT 42 AS n", "list").sql_return == [{"n": 42}]
+
+
+def test_file_lock_retries_only_open_and_executes_write_once(db_path, monkeypatch):
+    original = duckdb.connect
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    assert connector.execute_ddl("CREATE TABLE events(n INT)").success is True
+    waits = []
+
+    def flaky_connect(path, **kwargs):
+        if len(waits) < 2:
+            raise duckdb.IOException(
+                f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 1.'
+            )
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", flaky_connect)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    assert connector.execute_insert("INSERT INTO events VALUES (1)").success is True
+    assert len(waits) == 2
+    assert 0 < waits[0] <= 0.1 and 0 < waits[1] <= 0.2
+    assert connector.execute_query("SELECT * FROM events", "list").sql_return == [{"n": 1}]
+
+
+def test_file_lock_respects_short_query_deadline_and_never_upgrades_read_only(db_path, monkeypatch):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True, read_only=True))
+    busy = duckdb.IOException(f'IO Error: Could not set lock on file "{db_path}": Conflicting lock is held in PID 1.')
+    open_db = Mock(side_effect=busy)
+    monkeypatch.setattr(duckdb, "connect", open_db)
+    result = connector.execute_query("SELECT 1", "list", query_deadline_monotonic=time.monotonic() + 0.03)
+    assert result.error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code
+    assert open_db.call_count == 1
+    open_db.side_effect = duckdb.IOException("IO Error: Permission denied")
+    assert connector.execute_insert("INSERT INTO items VALUES (1)").success is False
+    assert open_db.call_count == 2
+    assert open_db.call_args.kwargs["read_only"] is True
+
+
+@pytest.mark.parametrize("switch", ["SET schema = 'analytics'", "SET schema='analytics'"])
+def test_reopen_after_dropping_current_schema(db_path, switch):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    assert connector.execute_ddl("CREATE SCHEMA analytics").success is True
+    assert connector.execute_content_set(switch).success is True
+    assert connector.execute_ddl("CREATE TABLE orders(id INT)").success is True
+    assert connector.get_tables() == ["smoke.analytics.orders"]
+    assert connector.execute_ddl("DROP SCHEMA analytics CASCADE").success is True
+    assert connector.schema_name == "main"
+    assert connector.execute_query("SELECT current_schema() AS s", "list").sql_return == [{"s": "main"}]
+    assert connector.execute_content_set("SET schema='main'").success is True
+    invalid = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True, schema_name="analytics"))
+    with pytest.raises(DatusException) as exc:
+        invalid.connect()
+    assert exc.value.code is ErrorCode.DB_CONNECTION_FAILED
+    assert invalid.connection is None
+
+
+@pytest.mark.parametrize("reselect", [False, True])
+def test_reopen_after_external_writer_drops_runtime_schema(db_path, reselect):
+    with duckdb.connect(db_path) as writer:
+        writer.execute("CREATE SCHEMA base; CREATE SCHEMA analytics; CREATE TABLE base.orders AS SELECT 1 AS id")
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True, schema_name="base"))
+    assert connector.execute_content_set("SET schema='analytics'").success is True
+    with duckdb.connect(db_path) as writer:
+        writer.execute("DROP SCHEMA analytics")
+    if reselect:
+        assert connector.execute_content_set("SET schema='main'").success is True
+        assert connector.schema_name == "main"
+    else:
+        assert connector.execute_query("SELECT id FROM base.orders", "list").sql_return == [{"id": 1}]
+        assert connector.schema_name == "base"
+        assert connector.execute_query("SELECT id FROM orders", "list").sql_return == [{"id": 1}]
+    assert connector.connection is None
+
+
+def test_reopen_never_falls_back_for_unverified_schema(db_path):
+    connector = DuckdbConnector(DuckDBConfig(db_path=db_path, close_after_use=True))
+    assert connector.execute_ddl("CREATE TABLE orders AS SELECT 1 AS id").success is True
+    connector.switch_context(schema_name="missing")
+    with pytest.raises(DatusException, match="missing"):
+        connector.connect()
+    assert connector.connection is None

@@ -608,6 +608,11 @@ class DashboardService:
 
         if not getattr(exec_result, "success", False):
             error_text = getattr(exec_result, "error", None) or "unknown error"
+            # Reopening a cached file connector can race a writer after datasource resolution.
+            if getattr(exec_result, "error_code", None) == ErrorCode.DB_FILE_LOCKED.code:
+                return Result(
+                    success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=ErrorCode.DB_FILE_LOCKED.desc
+                )
             # A policy refusal is not a failed query: the caller may not see
             # these rows, which is a different thing to say and a different
             # thing for a viewer to render. Passed through unwrapped — it is
