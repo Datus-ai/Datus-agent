@@ -134,7 +134,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
 
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
-        with self.exclusive_connection() as connection:
+        with self.exclusive_connection(for_write=self._requires_write(sql)) as connection:
             reader = connection.execute(sql).fetch_record_batch(rows_per_batch=batch_size)
             try:
                 emitted = False
@@ -165,6 +165,9 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             and not self.db_path.startswith(":memory:")
             and not self.iceberg_config
         )
+        # Switching modes is safe only when the outer operation releases
+        # its session. A permanently read-only binding must never be upgraded.
+        self._read_only_queries = self._close_after_use and config.read_only_queries and not self.read_only
         self._default_schema = config.schema_name or ("" if self.iceberg_config else "main")
         self._bound_schema: ContextVar[str | None] = ContextVar("duckdb_bound_schema", default=None)
 
@@ -210,14 +213,29 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         finally:
             self._release_operation()
 
+    def _requires_write(self, sql: str) -> bool:
+        if not self._read_only_queries:
+            return False
+        from datus.utils.sql_utils import validate_read_only_sql
+
+        # Generic query APIs can also receive DML with RETURNING or scripts.
+        # Choose the mode before dispatch. Never replay failed SQL as a writer.
+        violation, _ = validate_read_only_sql(sql, self.dialect)
+        return violation is not None
+
     @override
-    def connect(self, *, deadline: float | None = None):
+    def connect(self, *, deadline: float | None = None, for_write: bool = False):
         """Open the session. With close_after_use a standalone call only validates the binding."""
         if self.connection is not None:
             return
         with self._operation():
             if self.connection is None:
-                self._connect_locked(deadline=deadline)
+                read_only = self.read_only or (self._read_only_queries and not for_write)
+                # DBManager probes before the first operation. Preserve creation
+                # of a new writable database, but never create one on a read.
+                if self._read_only_queries and self._operation_depth == 1 and not os.path.exists(self.db_path):
+                    read_only = False
+                self._connect_locked(deadline=deadline, read_only=read_only)
 
     def _open_file(self, *, deadline: float | None, **options: Any) -> duckdb.DuckDBPyConnection:
         """Retry only an unambiguous lock failure before a native session exists."""
@@ -231,7 +249,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             if deadline is not None and time.monotonic() >= deadline:
                 raise DatusException(ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB open deadline expired.")
             try:
-                return duckdb.connect(self.db_path, read_only=self.read_only, **options)
+                return duckdb.connect(self.db_path, **options)
             except duckdb.IOException as exc:
                 detail = str(exc)
                 if not (
@@ -256,7 +274,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         identifier = '"' + schema.replace('"', '""') + '"'
         self.connection.execute(f"SET schema={self._sql_literal(identifier)}")
 
-    def _connect_locked(self, *, deadline: float | None) -> None:
+    def _connect_locked(self, *, deadline: float | None, read_only: bool) -> None:
         try:
             # Align with the `custom_user_agent` that duckdb_engine auto-injects on every connect:
             # without this, any same-process SQLAlchemy+duckdb_engine client hits
@@ -269,7 +287,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 options = {}
             else:
                 options = {"config": {"custom_user_agent": f"duckdb_engine/{_de_ver}(sqlalchemy/{_sa.__version__})"}}
-            self.connection = self._open_file(deadline=deadline, **options)
+            self.connection = self._open_file(deadline=deadline, read_only=read_only, **options)
 
             # Per-session settings — kept as post-connect SET so they don't enter
             # DuckDB's instance-config equality check.
@@ -334,7 +352,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         return self._operation() if self._close_after_use else nullcontext()
 
     @contextmanager
-    def exclusive_connection(self):
+    def exclusive_connection(self, *, for_write: bool = True):
         """Yield the raw ``DuckDBPyConnection`` while holding the connector's lock.
 
         For multi-statement units that need cursor metadata (``description``)
@@ -355,7 +373,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         # concurrent ``close()`` from landing between them and handing the caller
         # a ``None`` connection.
         with self._operation():
-            self.connect()
+            self.connect(for_write=for_write)
             yield self.connection
 
     @staticmethod
@@ -847,7 +865,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_insert(self, sql: str) -> ExecuteSQLResult:
         """Execute an INSERT SQL statement."""
         try:
-            self.connect()
+            self.connect(for_write=True)
             result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
@@ -875,7 +893,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_update(self, sql: str) -> ExecuteSQLResult:
         """Execute an UPDATE SQL statement."""
         try:
-            self.connect()
+            self.connect(for_write=True)
             result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
@@ -903,7 +921,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_delete(self, sql: str) -> ExecuteSQLResult:
         """Execute a DELETE SQL statement."""
         try:
-            self.connect()
+            self.connect(for_write=True)
             result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
@@ -936,7 +954,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         inside an explicit transaction.
         """
         try:
-            self.connect()
+            self.connect(for_write=True)
             try:
                 self._execute_write(sql, refresh_schema=True)
             except Exception as e:
@@ -1034,7 +1052,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 if not acquired or deadline <= time.monotonic():
                     return timeout_result()
 
-            self.connect(deadline=deadline)
+            self.connect(deadline=deadline, for_write=self._requires_write(sql))
             # DuckDB cursors are independent sessions and do not inherit SET
             # schema/USE. Copy the native session's effective search path.
             search_path = self.connection.execute("SELECT current_setting('search_path')").fetchone()[0]
@@ -1113,7 +1131,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_queries(self, queries: List[str]) -> List[Any]:
         """Execute multiple queries."""
         results = []
-        self.connect()
+        for_write = self._read_only_queries and any(self._requires_write(query) for query in queries)
+        self.connect(for_write=for_write)
         try:
             for query in queries:
                 result = self.connection.execute(query)
