@@ -260,7 +260,9 @@ def test_gate_keeps_first_failure_when_real_pytest_retry_passes(tmp_path, phase,
         },
         capture_output=True,
         text=True,
-        timeout=20,
+        # Distributed runs start a controller and two fresh Python workers.
+        # Keep the serial limit and leave room for cold imports under disk contention.
+        timeout=90 if distributed else 20,
     )
     expected_failure = phase != "pass"
     assert result.returncode == (1 if expected_failure else 0), result.stdout + result.stderr
