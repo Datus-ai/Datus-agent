@@ -163,6 +163,7 @@ class AskMetricsAgenticNode(AgenticNode):
         if not self.agent_config:
             return
 
+        self._retire_db_func_tool(self.db_func_tool, getattr(self.reference_template_tools, "db_func_tool", None))
         self.tools = []
         self.db_func_tool = None
         self.reference_template_tools = None

@@ -205,6 +205,8 @@ class MajorCompactConfig:
     # model call, once ``token_threshold`` is crossed). Turn-start and manual
     # ``/compact`` are unaffected by this switch.
     mid_turn_enabled: bool = True
+    # Earlier user text only. The live request and updates are always kept in full.
+    user_message_max_chars: int = 10_000
 
 
 @dataclass
@@ -271,6 +273,9 @@ class CompactConfig:
                 minor_kwargs[bool_key] = _coerce_bool(minor_kwargs[bool_key], True)
         _coerce_numeric_fields(major_kwargs, fields(MajorCompactConfig))
         _coerce_numeric_fields(minor_kwargs, fields(MinorCompactConfig))
+        budget = major_kwargs.get("user_message_max_chars")
+        if type(budget) is not int or budget < 0:
+            major_kwargs.pop("user_message_max_chars", None)
         return cls(major=MajorCompactConfig(**major_kwargs), minor=MinorCompactConfig(**minor_kwargs))
 
 

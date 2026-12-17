@@ -205,7 +205,7 @@ class SqliteRdbDatabase(RdbDatabase):
     def _open_connection(self) -> sqlite3.Connection:
         """Open a new SQLite connection with row_factory set."""
         try:
-            conn = sqlite3.connect(self._db_file)
+            conn = sqlite3.connect(self._db_file)  # noqa: TID251
             conn.row_factory = sqlite3.Row
             return conn
         except sqlite3.Error as e:

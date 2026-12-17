@@ -35,6 +35,7 @@ from typing import (
     Set,
     Tuple,
 )
+from weakref import ref
 
 from agents import Tool
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -54,6 +55,7 @@ from datus.agent.node.context_rewriter import (
     build_mid_turn_view,
     detect_item_format,
     estimate_items_tokens,
+    recent_user_history,
 )
 from datus.agent.node.node import Node
 from datus.cli.execution_state import ExecutionInterrupted, InteractionBroker, InterruptController, PendingInputQueue
@@ -81,6 +83,7 @@ if TYPE_CHECKING:
     from datus.agent.workflow import Workflow
     from datus.schemas.token_usage import TokenUsage
     from datus.storage.session_state import ContextState
+    from datus.tools.func_tool.database import DBFuncTool
     from datus.tools.func_tool.fs_path_policy import PathAllowlist
     from datus.tools.permission.permission_manager import PermissionManager
     from datus.tools.skill_tools.skill_manager import SkillManager
@@ -440,15 +443,29 @@ class AgenticNode(Node):
                 self._session_manager = SessionManager(session_dir=base_dir, scope=user_scope)
         return self._session_manager
 
+    def _retire_db_func_tool(self, *tools: Optional[DBFuncTool]) -> None:
+        """Schedule each superseded database tool for release once."""
+        jobs = {
+            identity: (tool_ref, job)
+            for identity, (tool_ref, job) in getattr(self, "_database_close_jobs", {}).items()
+            if tool_ref() is not None or not job.done()
+        }
+        self._database_close_jobs = jobs
+        for tool in tools:
+            if tool is not None and id(tool) not in jobs:
+                jobs[id(tool)] = (ref(tool), DATABASE_CLEANUP.submit(tool.close))
+
     async def aclose(self) -> None:
         """Release resources owned by this finished node, leaving shared models alone."""
-        db_tool = getattr(self, "db_func_tool", None)
-        if db_tool is not None:
-            job = getattr(self, "_database_close_job", None)
-            if job is None:
-                job = DATABASE_CLEANUP.submit(db_tool.close)
-                self._database_close_job = job
-            await AgenticNode._wait_for_database_release(job)
+        AgenticNode._retire_db_func_tool(
+            self,
+            getattr(self, "db_func_tool", None),
+            getattr(getattr(self, "reference_template_tools", None), "db_func_tool", None),
+        )
+        if self._database_close_jobs:
+            await asyncio.gather(
+                *(AgenticNode._wait_for_database_release(job) for _, job in self._database_close_jobs.values())
+            )
         from datus.models.session_manager import close_in_worker_thread
 
         session = getattr(self, "_session", None)
@@ -2368,9 +2385,8 @@ class AgenticNode(Node):
         the summary stays recoverable, (2) render the structured prompt with
         the j2 template, (3) run a single-turn generation with the node's
         own system instruction so the summary stays grounded in this node's
-        identity, (4) clear the session and persist the summary as a single
-        assistant ``output_text`` message with the JSONL recovery pointer
-        appended by host code (the LLM never authors the pointer line).
+        identity, (4) replace the session with recent user text followed
+        by the assistant summary and the host-provided recovery references.
         """
         self._ensure_compact_state()
         try:
@@ -2414,8 +2430,10 @@ class AgenticNode(Node):
             str(history_jsonl_path) if history_jsonl_path else "",
             self._tool_result_references(items),
         )
+        view = recent_user_history(items, item_format, self._compact_cfg.major.user_message_max_chars)
+        view.append(build_assistant_item(continuation, item_format))
         try:
-            await self._replace_session_items([build_assistant_item(continuation, item_format)], mode="major")
+            await self._replace_session_items(view, mode="major")
         except Exception as persist_err:
             logger.error("Failed to persist major-compact continuation: %s", persist_err)
             return {
@@ -2426,12 +2444,7 @@ class AgenticNode(Node):
                 "summary_token": summary_token,
             }
 
-        # Reset the high-water mark — the prior history is now collapsed into
-        # a single assistant continuation message, so the next minor pass
-        # starts scanning from the top of the rewritten session.
-        self._compacted_until = 0
-
-        compact_metrics(items_before=len(items), items_after=1, summary_chars=len(summary))
+        compact_metrics(items_before=len(items), items_after=len(view), summary_chars=len(summary))
         return {
             "mode": "major",
             "reason": reason,
@@ -2698,7 +2711,7 @@ class AgenticNode(Node):
            ``keep_recent_tool_results`` (lossless, no LLM call); re-estimate.
         2. **major** — if still at or above ``major.token_threshold``, summarize
            the (archived) view and rebuild it as
-           ``[this turn's user request(s)] + [assistant summary] + [user resume]``.
+           ``[recent user text] + [this turn's request(s)] + [assistant summary] + [user resume]``.
 
         Whatever survives is persisted with an atomic history replacement so
         SQLite mirrors the new view; a persistence failure leaves the original
@@ -2795,6 +2808,7 @@ class AgenticNode(Node):
                             continuation,
                             item_format=item_format,
                             turn_request=turn_request,
+                            history_max_chars=cfg.major.user_message_max_chars,
                         )
                         result.update(
                             mode="major",
@@ -4047,9 +4061,10 @@ class AgenticNode(Node):
             # ``finalize_warnings``) and those mutations land in the
             # ``final_action`` dump below because ``model_dump()`` runs
             # after the hook is fully consumed.
-            async for progress_action in self._stream_post_build(ctx, result):
-                ahm.add_action(progress_action)
-                yield progress_action
+            async with aclosing(self._stream_post_build(ctx, result)) as post_build:
+                async for progress_action in post_build:
+                    ahm.add_action(progress_action)
+                    yield progress_action
 
             final_action = ActionHistory.create_action(
                 role=ActionRole.ASSISTANT,

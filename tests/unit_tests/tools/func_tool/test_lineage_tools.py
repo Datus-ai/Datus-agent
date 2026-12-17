@@ -7,6 +7,7 @@
 import asyncio
 import json
 import os
+from collections import OrderedDict
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -58,6 +59,13 @@ def records(result):
         )
         for row in result["lineage"]
     ]
+
+
+@pytest.fixture
+def digest_cache(monkeypatch):
+    cache = OrderedDict()
+    monkeypatch.setattr(lineage_module, "_DIGESTS", cache)
+    return cache
 
 
 # -- upsert ---------------------------------------------------------------------------------
@@ -168,13 +176,14 @@ def test_shared_edge_survives_until_its_last_source_is_removed(tmp_path):
     assert saved(tmp_path)["edges"] == []
 
 
-def test_prune_missing_removes_only_deleted_files_inside_the_patterns(tmp_path):
-    write(tmp_path, "etl/a.sql", "INSERT INTO a SELECT * FROM s;")
+def test_prune_missing_removes_only_deleted_files_inside_the_patterns(tmp_path, digest_cache):
+    present = write(tmp_path, "etl/a.sql", "INSERT INTO a SELECT * FROM s;")
     gone = write(tmp_path, "etl/b.sql", "INSERT INTO b SELECT * FROM s;")
     nested = write(tmp_path, "etl/sub/c.sql", "INSERT INTO c SELECT * FROM s;")
     other = write(tmp_path, "other/d.sql", "INSERT INTO d SELECT * FROM s;")
     tool = make_tool(tmp_path)
     upsert(tool, paths=["etl/**/*.sql", "other/*.sql"])
+    assert set(digest_cache) == {path.resolve() for path in (present, gone, nested, other)}
     for path in (gone, nested, other):
         path.unlink()
 
@@ -183,6 +192,7 @@ def test_prune_missing_removes_only_deleted_files_inside_the_patterns(tmp_path):
     # "*" does not cross directories, and other/ lies outside the patterns entirely.
     assert result["removed"] == ["etl/b.sql"]
     assert set(saved(tmp_path)["sources"]) == {"etl/a.sql", "etl/sub/c.sql", "other/d.sql"}
+    assert set(digest_cache) == {path.resolve() for path in (present, nested, other)}
 
 
 def test_inline_sql_is_an_idempotent_source(tmp_path):
@@ -480,11 +490,15 @@ def test_unchanged_content_leaves_the_file_identical_across_checkouts(tmp_path):
     assert (trees[1] / "lineage" / "lineage.json").read_bytes() == before
 
 
-def test_rebuild_recovers_a_lineage_file_that_no_longer_parses(tmp_path):
+def test_rebuild_recovers_a_lineage_file_that_no_longer_parses(tmp_path, digest_cache):
     write(tmp_path, "a.sql", "INSERT INTO t SELECT * FROM s;")
     tool = make_tool(tmp_path)
     upsert(tool, paths=["a.sql"])
     upsert(tool, sql="SELECT * FROM t", source_id="saved")
+    other_root = tmp_path / "other_project"
+    other_path = write(other_root, "a.sql", "INSERT INTO other SELECT * FROM src;").resolve()
+    upsert(make_tool(other_root), paths=["a.sql"])
+    other_entry = digest_cache[other_path]
     conflicted = write(tmp_path, "lineage/lineage.json", "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> branch\n")
 
     failed = tool.upsert_lineage(paths=["a.sql"])
@@ -498,6 +512,7 @@ def test_rebuild_recovers_a_lineage_file_that_no_longer_parses(tmp_path):
     assert rebuilt["added"] == ["a.sql"]
     assert list(saved(tmp_path)["sources"]) == ["a.sql"]
     assert records(query(tool)) == [("t", ["s"], "insert", [("a.sql", 1)])]
+    assert digest_cache[other_path] == other_entry
 
 
 # -- delete ---------------------------------------------------------------------------------
@@ -515,6 +530,29 @@ def test_delete_matches_saved_ids_even_when_files_are_gone(tmp_path):
     assert sorted(result["removed"]) == ["etl/a.sql", "etl/b.sql"]
     assert result["not_found"] == ["nope/*.sql"]
     assert tool.delete_lineage(sources=[]).success == 0
+
+
+@pytest.mark.parametrize("reuse_paths", [True, False], ids=["reused-paths", "fresh-projects"])
+def test_delete_evicts_file_digests_across_five_batches(tmp_path, digest_cache, reuse_paths):
+    deleted_paths = set()
+    retained_counts = []
+    names = [f"etl/{index}.sql" for index in range(3)]
+    for batch in range(5):
+        root = tmp_path / ("project" if reuse_paths else f"project-{batch}")
+        tool = make_tool(root)
+        paths = [write(root, name, "INSERT INTO t SELECT * FROM s;").resolve() for name in names]
+        assert upsert(tool, paths=["./etl/*.sql"])["added"] == names
+        assert digest_cache.keys() >= set(paths)
+        for path in paths:
+            path.unlink()
+
+        result = tool.delete_lineage(sources=["etl/*.sql"])
+        assert result.success == 1, result.error
+        assert result.result["removed"] == names
+        deleted_paths.update(paths)
+        retained_counts.append(len(deleted_paths.intersection(digest_cache)))
+
+    assert retained_counts == [0] * 5
 
 
 # -- query ----------------------------------------------------------------------------------
@@ -719,6 +757,45 @@ def test_same_content_with_a_new_mtime_is_not_stale(tmp_path):
     stat = path.stat()
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
     assert query(tool)["complete"] is True
+
+
+def test_recreated_file_with_same_size_and_mtime_is_stale(tmp_path):
+    path = write(tmp_path, "a.sql", "INSERT INTO t SELECT * FROM s1;")
+    tool = make_tool(tmp_path)
+    upsert(tool, paths=["a.sql"])
+    assert query(tool)["complete"] is True
+    original = path.stat()
+
+    # Create the replacement before unlinking so the filesystem cannot reuse the original inode.
+    replacement = write(tmp_path, "replacement.sql", "INSERT INTO t SELECT * FROM s2;")
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    path.unlink()
+    replacement.rename(path)
+    current = path.stat()
+    assert (current.st_size, current.st_mtime_ns) == (original.st_size, original.st_mtime_ns)
+    assert current.st_ino != original.st_ino
+
+    result = query(tool)
+
+    assert result["complete"] is False
+    assert result["stale"] == [{"source": "f1", "reason": "modified"}]
+
+
+def test_digest_cache_hit_keeps_the_entry_when_the_cache_reaches_its_cap(tmp_path, monkeypatch, digest_cache):
+    cap = 3
+    monkeypatch.setattr(lineage_module, "_MAX_DIGEST_ENTRIES", cap, raising=False)
+    a, b, c, d = [write(tmp_path, f"{name}.sql", "INSERT INTO t SELECT * FROM s;").resolve() for name in "abcd"]
+    tool = make_tool(tmp_path)
+    upsert(tool, paths=["a.sql", "b.sql", "c.sql"])
+    assert set(digest_cache) == {a, b, c}
+
+    with monkeypatch.context() as hit:
+        hit.setattr(lineage_module, "_read_with_digest", lambda path: pytest.fail(f"Cache hit reread {path}"))
+        assert lineage_module._cached_digest(a) == digest_cache[a][1]
+    upsert(tool, paths=["d.sql"])
+
+    assert len(digest_cache) <= cap
+    assert set(digest_cache) == {a, c, d}
 
 
 def test_empty_project_hints_at_upsert(tmp_path):

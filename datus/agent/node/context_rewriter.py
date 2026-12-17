@@ -43,6 +43,7 @@ from agents import AgentHooks
 from datus.agent.node.compact_prompts import build_mid_turn_resume_message, is_mid_turn_resume_text
 from datus.models.request_capacity import ContextCapacityError, RequestCapacity
 from datus.utils.loggings import get_logger
+from datus.utils.message_utils import extract_user_input
 
 if TYPE_CHECKING:
     from datus.agent.node.agentic_node import AgenticNode
@@ -215,12 +216,37 @@ def find_turn_request(items: List[Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def recent_user_history(items: List[Any], item_format: ItemFormat, max_chars: int) -> List[Dict[str, Any]]:
+    """Keep the newest complete user texts that fit, in conversation order.
+
+    Rebuild text-only messages so old system reminders, media and tool results
+    cannot enter the next request alongside the user's words.
+    """
+    retained = []
+    for item in reversed(items):
+        if max_chars <= 0:
+            break
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        text = extract_user_input(item.get("content"))
+        if not text or is_mid_turn_resume_text(text):
+            continue
+        if len(text) > max_chars:
+            break
+        retained.append(build_user_item(text, item_format))
+        max_chars -= len(text)
+    retained.reverse()
+    return retained
+
+
 def select_current_turn_user_items(
     items: List[Any],
     turn_request: Optional[Dict[str, Any]],
     item_format: ItemFormat,
+    *,
+    history_max_chars: int = 0,
 ) -> List[Dict[str, Any]]:
-    """Verbatim user messages of the current turn: the request plus later inserts.
+    """Keep the current request and inserts verbatim, optionally preceded by earlier user text.
 
     ``turn_request`` anchors the turn (matched by identity, then equality,
     newest match wins). Without an anchor the newest real user message is
@@ -230,9 +256,13 @@ def select_current_turn_user_items(
     if turn_request is not None:
         for idx in range(len(items) - 1, -1, -1):
             candidate = items[idx]
-            if candidate is turn_request or candidate == turn_request:
+            if candidate is turn_request:
                 start = idx
                 break
+            # The user can repeat the same words later in the turn. Prefer
+            # the original object and only fall back to the newest equal copy.
+            if start < 0 and candidate == turn_request:
+                start = idx
     if start < 0:
         for idx in range(len(items) - 1, -1, -1):
             if extract_user_text(items[idx]) is not None and not is_resume_message(items[idx]):
@@ -240,7 +270,7 @@ def select_current_turn_user_items(
                 break
     if start < 0:
         return []
-    out: List[Dict[str, Any]] = []
+    out = recent_user_history(items[:start], item_format, history_max_chars)
     for item in items[start:]:
         if extract_user_text(item) is None or is_resume_message(item):
             continue
@@ -256,18 +286,20 @@ def build_mid_turn_view(
     *,
     item_format: ItemFormat,
     turn_request: Optional[Dict[str, Any]] = None,
+    history_max_chars: int = 0,
 ) -> List[Dict[str, Any]]:
     """Assemble the post-compaction input for a turn still in progress.
 
     Shape (starts with ``user`` for Anthropic, ends with ``user`` so the model
     keeps working instead of replying to the summary)::
 
+        [user: recent earlier requests within the character budget]
         [user: this turn's request (verbatim)]
         [user: mid-run inserts of this turn (verbatim, if any)]
         [assistant: summary continuation]
         [user: resume instruction]
     """
-    view = select_current_turn_user_items(items, turn_request, item_format)
+    view = select_current_turn_user_items(items, turn_request, item_format, history_max_chars=history_max_chars)
     view.append(build_assistant_item(continuation, item_format))
     view.append(build_user_item(build_mid_turn_resume_message(), item_format))
     return view
