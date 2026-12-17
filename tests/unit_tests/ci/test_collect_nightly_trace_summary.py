@@ -104,6 +104,21 @@ def test_dedupe_trace_refs_keeps_latest_row_for_same_case():
     ]
 
 
+def test_retry_only_empty_trace_reads_with_a_bounded_budget(monkeypatch):
+    from ci import collect_nightly_trace_summary as collector
+
+    sleeps = []
+    monkeypatch.setattr(collector.time, "sleep", sleeps.append)
+    results = iter([[], [{"id": "visible"}], [], [], [], []])
+    monkeypatch.setattr(collector, "fetch_observations", lambda **kwargs: next(results))
+    assert collector.fetch_with_retry(retry_empty=True) == [{"id": "visible"}]
+    assert sleeps == [2]
+    assert collector.fetch_with_retry(retry_empty=True) == []
+    assert sleeps == [2, 2, 5]
+    assert collector.fetch_with_retry(retry_empty=False) == []
+    assert sleeps == [2, 2, 5]
+
+
 def test_fetch_observations_uses_v2_cursor_from_meta(monkeypatch):
     requested_cursors: list[str] = []
     requested_fields: list[str] = []

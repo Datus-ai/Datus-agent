@@ -168,6 +168,24 @@ def test_report_manifest_contains_layer_statuses():
     assert manifest["flows"][0]["coverage"]["pr_acceptance"]["status"] == "covered"
 
 
+def test_nightly_trace_sources_must_remain_required_across_two_modules():
+    first = "tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions"
+    second = "tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge"
+    data = minimal_map(id="quality_and_ops.observability")
+    groups = data["flow_groups"]
+    groups["quality_and_ops"] = groups.pop("onboarding")
+    nightly = groups["quality_and_ops"]["flows"][0]["coverage"]["nightly"]
+    nightly.update(status="covered", required_e2e=[first, second])
+    layer = data["layers"]["nightly"]
+    assert any("langfuse_sources" in error for error in validate(data)[0])
+    layer["langfuse_sources"] = [first, second]
+    assert validate(data)[0] == []
+    nightly["required_e2e"].remove(second)
+    assert any("langfuse_sources" in error and second in error for error in validate(data)[0])
+    layer["langfuse_sources"] = [first, first]
+    assert any("two distinct" in error for error in validate(data)[0])
+
+
 def test_repo_coverage_map_is_valid():
     coverage = validate_coverage_map.read_yaml(REPO_ROOT / "ci" / "harness" / "coverage-map.yml")
 
