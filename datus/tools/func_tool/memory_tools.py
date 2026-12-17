@@ -108,14 +108,26 @@ class MemoryFuncTool(BaseTool):
 
     @tool_contract(access="restricted", direct_call=False)
     def read_memory(self, query: str = "", start_line: int = 1) -> FuncToolResult:
-        """Read exact text from the current persistent memory for an edit.
+        """Get the authoritative live read of this agent's persistent memory.
 
-        Search for a short, stable phrase from the entry if the system prompt
-        snapshot is stale. Broaden the search if it returns nothing. Results
+        Use this tool for recall and edits when the system prompt snapshot may
+        be stale. It reads MEMORY.md, which is hidden from filesystem tools.
+        The successful result message "No memory entries are stored yet." ends the lookup
+        because nothing is saved in memory. An empty lines page with a
+        case-sensitive query or start_line > 1 only means that scan found no
+        match. If needed, restart at start_line=1 with a shorter phrase or an
+        empty query and follow next_start_line. A read error leaves the saved
+        state unverified.
+
+        For recall-only questions, once memory is confirmed empty or the
+        requested entry is confirmed absent, stop and report that it is not
+        saved in memory. Do not search filesystem, git, databases, or shell tools
+        unless the user asks you to find or verify it elsewhere.
+
+        For edits, search for a short, stable phrase from the entry. Results
         preserve the text and line endings used by edit_memory. For a truncated
         line, choose a unique substring from the returned excerpt. Pass the
         returned next_start_line to continue with the same query.
-        Missing or empty memory returns a successful empty page with a message.
 
         Args:
             query: Case-sensitive substring to find within a line. Leave empty to list lines in order.

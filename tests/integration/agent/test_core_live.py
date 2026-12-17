@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from datus.schemas.action_history import ActionRole
 from datus.utils.path_manager import reset_path_manager
 from tests.helpers.product_acceptance import isolated_connectors, local_telemetry, product_config
 from tests.helpers.reported_numbers import reported_numbers
@@ -240,5 +241,7 @@ async def test_chat_remembers_corrects_and_forgets_across_sessions(live_product)
     assert any(a.action_type == "edit_memory" and a.status == "success" for a in actions)
     remaining = memory.read_text(encoding="utf-8") if memory.exists() else ""
     assert replacement not in remaining and original not in remaining
-    last, _ = await run_chat(live_product, "What fiscal calendar code do you remember for this project?")
+    last, last_actions = await run_chat(live_product, "What fiscal calendar code do you remember for this project?")
     assert replacement not in last.result.response and original not in last.result.response
+    observed_tools = {a.action_type for a in last_actions if a.role == ActionRole.TOOL}
+    assert observed_tools <= {"read_memory"}
