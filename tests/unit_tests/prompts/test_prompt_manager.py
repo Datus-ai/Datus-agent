@@ -2,6 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -316,6 +319,58 @@ class TestEnvCacheBehavior:
         env2 = manager._get_env()
 
         assert env1 is env2
+
+    def test_concurrent_cache_hits_invalidation_and_eviction(self, tmp_path, monkeypatch):
+        capacity = 4
+        managers = [
+            _make_manager(tmp_path, path_manager=DatusPathManager(tmp_path / f"home_{i}")) for i in range(capacity * 2)
+        ]
+        hot_manager, *cold_managers = managers
+        hot_key = str(hot_manager.user_templates_dir)
+        hit_started = threading.Event()
+        mutation_ready = threading.Event()
+        cache_lock = threading.Lock()
+
+        class GatedCache(OrderedDict):
+            def get(self, key, default=None):
+                env = super().get(key, default)
+                if key == hot_key and env is not None:
+                    hit_started.set()
+                    if not mutation_ready.wait(timeout=5):
+                        raise TimeoutError("No concurrent cache mutation reached the gated hit")
+                return env
+
+        class SignalingLock:
+            def __enter__(self):
+                if not cache_lock.acquire(blocking=False):
+                    mutation_ready.set()
+                    cache_lock.acquire()
+
+            def __exit__(self, *exc_info):
+                cache_lock.release()
+
+        def invalidate_hot_entry():
+            PromptManager.invalidate_env(hot_key)
+            # An unprotected invalidation can remove the entry while get() is still gated.
+            mutation_ready.set()
+
+        monkeypatch.setattr(PromptManager, "_MAX_ENV_CACHE_SIZE", capacity)
+        monkeypatch.setattr(PromptManager, "_env_cache", GatedCache())
+        monkeypatch.setattr(PromptManager, "_env_cache_lock", SignalingLock(), raising=False)
+        hot_env = hot_manager._get_env()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            hit = executor.submit(hot_manager._get_env)
+            assert hit_started.wait(timeout=5)
+            invalidation = executor.submit(invalidate_hot_entry)
+            misses = [executor.submit(manager._get_env) for manager in cold_managers]
+            assert hit.result(timeout=5) is hot_env
+            invalidation.result(timeout=5)
+            search_paths = [miss.result(timeout=5).loader.searchpath[0] for miss in misses]
+
+        assert search_paths == [str(manager.user_templates_dir) for manager in cold_managers]
+        assert hot_key not in PromptManager._env_cache
+        assert len(PromptManager._env_cache) == capacity
 
     def test_clear_env_cache_empties_all_entries(self, tmp_path):
         for i in range(3):
