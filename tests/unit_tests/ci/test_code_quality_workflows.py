@@ -54,7 +54,7 @@ def test_each_pr_event_publishes_real_required_checks(event):
     config = workflow("code-quality.yml")
     assert set(config["on"]) == {"pull_request"}
     assert event in config["on"]["pull_request"]["types"]
-    assert set(config["jobs"]) == {"format-check", "run-coverage", "merge-queue-context"}
+    assert set(config["jobs"]) == {"format-check", "run-coverage", "e2e", "merge-queue-context"}
     contexts = set()
     for job_id in ("format-check", "run-coverage"):
         job = config["jobs"][job_id]
@@ -90,6 +90,24 @@ def test_merge_group_contexts_are_isolated_from_pr_and_manual_checks(job_id, req
         "${{ github.event_name == 'merge_group' && '" + required_name + "' || '" + manual_name + "' }}"
     )
     assert manual_name not in REQUIRED | {"Merge Queue Gate"}
+
+
+@pytest.mark.parametrize(
+    "filename, gate", [("code-quality.yml", "merge-queue-context"), ("merge-queue.yml", "merge-queue-gate")]
+)
+@pytest.mark.parametrize("status", ["success", "failure", "skipped", "cancelled"])
+def test_required_gate_propagates_admission(filename, gate, status):
+    jobs = workflow(filename)["jobs"]
+    assert jobs["e2e"]["uses"] == "./.github/workflows/e2e-admission.yml"
+    assert "workflow_call" in workflow("e2e-admission.yml")["on"]
+    assert "e2e" in jobs[gate]["needs"]
+    assert jobs[gate]["if"] == "always()"
+    step = jobs[gate]["steps"][0]
+    assert step["env"]["E2E_RESULT"] == "${{ needs.e2e.result }}"
+    event = "pull_request" if filename == "code-quality.yml" else "merge_group"
+    env = {"GITHUB_EVENT_NAME": event, "E2E_RESULT": status, "DETERMINISTIC_RESULT": "success"}
+    result = subprocess.run(["bash", "-c", step["run"]], env=env, timeout=5)
+    assert (result.returncode == 0) == (status == "success")
 
 
 def test_metadata_mode_runs_tests_only_when_successful_evidence_is_not_reused():

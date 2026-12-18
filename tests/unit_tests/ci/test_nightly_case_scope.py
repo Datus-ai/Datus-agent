@@ -113,7 +113,9 @@ def test_actual_shell_scope_keeps_only_deepseek_and_local_contracts(tmp_path):
         env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTHONPATH": str(ROOT)},
         capture_output=True,
         text=True,
-        timeout=30,
+        # Two cold Python processes share disk I/O with the other Nightly jobs.
+        # Keep a hard bound below the outer 300s pytest watchdog.
+        timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "2 passed" in result.stdout

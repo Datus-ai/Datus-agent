@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Collect optional Langfuse trace diagnostics for Datus nightly runs.
 
-Nightly pass/fail must not depend on Langfuse availability. This script writes
-diagnostic artifacts and exits successfully when credentials or trace data are
-missing.
+Missing observations remain visible in the output. The separate nightly E2E
+verifier decides whether the run has sufficient trace evidence.
 """
 
 from __future__ import annotations
@@ -12,12 +11,15 @@ import argparse
 import base64
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 DEFAULT_BASE_URL = "https://us.cloud.langfuse.com"
 
@@ -46,6 +48,8 @@ def main() -> int:
     refs = load_jsonl(Path(args.trace_references_jsonl))
     from_start_time, to_start_time = default_time_bounds(args.from_start_time, args.to_start_time)
     has_credentials = bool(args.public_key and args.secret_key)
+    coverage = yaml.safe_load((Path(__file__).parent / "harness" / "coverage-map.yml").read_text())
+    sources = set(coverage["layers"]["nightly"]["langfuse_sources"])
 
     rows: list[dict[str, Any]] = []
     for ref in refs:
@@ -57,7 +61,8 @@ def main() -> int:
             rows.append(build_missing_row(ref, "no_credentials"))
             continue
         try:
-            observations = fetch_observations(
+            observations = fetch_with_retry(
+                retry_empty=ref.get("nodeid") in sources and ref.get("outcome") == "passed",
                 trace_id=trace_id,
                 base_url=args.base_url,
                 public_key=args.public_key,
@@ -121,6 +126,18 @@ def default_time_bounds(from_start_time: str, to_start_time: str) -> tuple[str, 
     end = _parse_datetime(to_start_time) or datetime.now(UTC) + timedelta(minutes=5)
     start = _parse_datetime(from_start_time) or (end - timedelta(days=14))
     return _format_iso(start), _format_iso(end)
+
+
+def fetch_with_retry(*, retry_empty: bool, **kwargs: Any) -> list[dict[str, Any]]:
+    """Allow for ingestion lag without retrying API errors or polling every trace."""
+    observations = fetch_observations(**kwargs)
+    if retry_empty:
+        for delay in (2, 5):
+            if observations:
+                break
+            time.sleep(delay)
+            observations = fetch_observations(**kwargs)
+    return observations
 
 
 def fetch_observations(
