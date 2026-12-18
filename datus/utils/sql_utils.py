@@ -1462,3 +1462,18 @@ def format_sql_to_pretty(sql: str, dialect: str) -> str:
     except Exception as exc:
         logger.debug(f"Failed to format SQL for download: {exc}")
     return sql
+
+
+def validate_impersonation_sql(sql: str, dialect: str) -> None:
+    """Apply the same read-only statement contract as the impersonating adapter."""
+    from datus.tools.db_impersonation import impersonation_refusal
+
+    try:
+        from datus_db_core import DatusDbException
+        from datus_db_core import validate_impersonation_sql as validate
+    except ImportError as exc:
+        raise impersonation_refusal("the installed database adapter core lacks SQL validation") from exc
+    try:
+        validate(sql, dialect)
+    except DatusDbException as exc:
+        raise impersonation_refusal("only one read-only SQL statement is allowed") from exc

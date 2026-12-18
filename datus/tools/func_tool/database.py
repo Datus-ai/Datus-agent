@@ -31,12 +31,24 @@ from datus.storage.kb_retrieval import metadata_fts_enabled
 from datus.storage.schema_metadata import create_metadata_rag
 from datus.storage.schema_metadata.store import SchemaWithValueRAG
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    datasource_uses_impersonation,
+    impersonation_refusal,
+    resolve_datasource_impersonation,
+)
 from datus.tools.db_tools.capabilities import (
     get_dialect_operations,
     get_effective_capabilities,
     supports_namespace,
 )
-from datus.tools.db_tools.connection_scope import borrow_connector, connection_scope, drain_connections
+from datus.tools.db_tools.connection_scope import (
+    adapter_impersonation_scope,
+    borrow_connector,
+    connection_scope,
+    drain_connections,
+)
 from datus.tools.db_tools.data_file_loader import (
     LOCAL_FILES_DATASOURCE,
     DataFileError,
@@ -489,6 +501,8 @@ class DBFuncTool(BulkQueryTools):
         operator whether third-party content tried to create a table or drop
         one, and those warrant very different responses.
         """
+        if self._uses_impersonation(datasource):
+            return FuncToolResult(success=0, error=str(impersonation_refusal("only read-only operations are allowed")))
         if not self.read_only:
             return None
         logger.warning(
@@ -841,6 +855,8 @@ class DBFuncTool(BulkQueryTools):
         # the connector to the database (selects the file for a glob datasource).
         ds = datasource or self._default_datasource
         self._require_scoped_datasource(ds)
+        if self._uses_impersonation(ds):
+            self._resolve_impersonation(ds)
         scopes = getattr(self, "_tables_by_datasource", None)
         if getattr(self, "_explicit_subject_sources", False) and scopes is not None and not scopes[ds]:
             raise DatusException(
@@ -875,7 +891,7 @@ class DBFuncTool(BulkQueryTools):
             and _sql_tool_state.get() is not None
             and getattr(connector, "supports_read_query_timeout", False) is True
         )
-        if not defer_connect and hasattr(connector, "connect"):
+        if not defer_connect and not self._uses_impersonation(ds) and hasattr(connector, "connect"):
             connector.connect()
 
         # Add to cache with LRU eviction
@@ -1932,6 +1948,8 @@ class DBFuncTool(BulkQueryTools):
                 datasource,
             )
             result_dict: Dict[str, Any] = {"metadata": []}
+            self._resolve_impersonation(datasource)
+            redact_samples = self._uses_impersonation(datasource) or self._uses_impersonation(None)
             rag_database = database or self._reset_database_for_rag(datasource)
 
             if metadata_fts_enabled(self.agent_config) and hasattr(self.schema_rag, "search_table"):
@@ -1948,7 +1966,7 @@ class DBFuncTool(BulkQueryTools):
                     sample_rows_for_search_results(
                         metadata, require_verified_samples=bool(self._additional_scoped_patterns)
                     )
-                    if callable(sample_rows_for_search_results)
+                    if not redact_samples and callable(sample_rows_for_search_results)
                     else None
                 )
             else:
@@ -1989,7 +2007,7 @@ class DBFuncTool(BulkQueryTools):
                 if description:
                     metadata_row["description"] = description
 
-            sample_rows_by_table = self._sample_rows_by_table(sample_values)
+            sample_rows_by_table = {} if redact_samples else self._sample_rows_by_table(sample_values)
             result_dict["metadata"] = [
                 self._search_table_result_row(metadata_row, sample_rows_by_table) for metadata_row in metadata_rows
             ]
@@ -2027,6 +2045,9 @@ class DBFuncTool(BulkQueryTools):
         validate_page(size, offset)
         store = self._catalog_snapshot_store()
         scope = self._catalog_snapshot_scope()
+        identity = self._resolve_impersonation(query.get("datasource"))
+        if identity is not None:
+            scope["impersonation"] = identity.target
         if snapshot_id:
             items = store.read(snapshot_id, name, scope, query)
         else:
@@ -2088,7 +2109,7 @@ class DBFuncTool(BulkQueryTools):
                 return self._catalog_page("list_databases", None, page_size, offset, snapshot_id, query)
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with snapshot_id")
-        except (OSError, ValueError, TypeError) as exc:
+        except (DatusException, OSError, ValueError, TypeError) as exc:
             return FuncToolResult(success=0, error=str(exc))
         include_sys = False if include_sys is None else include_sys
         query["include_sys"] = include_sys
@@ -2116,7 +2137,7 @@ class DBFuncTool(BulkQueryTools):
                     return self._catalog_page("list_databases", filtered, page_size, offset, None, query)
             catalog, _, _ = self._normalize_namespace_args(catalog, "", "", datasource)
             connector = self._get_connector(source)
-            with mcp_step("db.list_databases"):
+            with self._metadata_impersonation_scope(source, connector), mcp_step("db.list_databases"):
                 databases = connector.get_databases(catalog, include_sys=include_sys)
             filtered = [db for db in databases if self._database_matches_scope(catalog, db, connector)]
             return self._catalog_page("list_databases", filtered, page_size, offset, None, query)
@@ -2173,7 +2194,7 @@ class DBFuncTool(BulkQueryTools):
                 return self._catalog_page("list_schemas", None, page_size, offset, snapshot_id, query)
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with snapshot_id")
-        except (OSError, ValueError, TypeError) as exc:
+        except (DatusException, OSError, ValueError, TypeError) as exc:
             return FuncToolResult(success=0, error=str(exc))
         include_sys = False if include_sys is None else include_sys
         query["include_sys"] = include_sys
@@ -2183,7 +2204,7 @@ class DBFuncTool(BulkQueryTools):
             connector = self._get_connector(datasource, database)
             if database and not self._database_matches_scope(catalog, database, connector):
                 return self._catalog_page("list_schemas", [], page_size, offset, None, query)
-            with mcp_step("db.list_schemas"):
+            with self._metadata_impersonation_scope(datasource, connector), mcp_step("db.list_schemas"):
                 schemas = connector.get_schemas(catalog, database, include_sys=include_sys)
             filtered = [
                 schema for schema in schemas if self._schema_matches_scope(catalog, database, schema, connector)
@@ -2252,7 +2273,7 @@ class DBFuncTool(BulkQueryTools):
                 return self._catalog_page("list_tables", None, page_size, offset, snapshot_id, query)
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with snapshot_id")
-        except (OSError, ValueError, TypeError) as exc:
+        except (DatusException, OSError, ValueError, TypeError) as exc:
             return FuncToolResult(success=0, error=str(exc))
         include_views = True if include_views is None else include_views
         query["include_views"] = include_views
@@ -2266,32 +2287,33 @@ class DBFuncTool(BulkQueryTools):
             )
             connector = self._get_connector(datasource, database)
             result = []
-            with mcp_step("db.list_tables"):
-                for tb in connector.get_tables(catalog, database, schema_name):
-                    result.append({"type": "table", "qualified_name": tb})
+            with self._metadata_impersonation_scope(datasource, connector):
+                with mcp_step("db.list_tables"):
+                    for tb in connector.get_tables(catalog, database, schema_name):
+                        result.append({"type": "table", "qualified_name": tb})
 
-            if include_views:
-                # Add views. We deliberately swallow any exception — some connectors
-                # don't support views (NotImplementedError/AttributeError), and others
-                # raise real SQL errors when the system view the adapter targets is
-                # missing on that DB version. Failing list_tables entirely for a
-                # subordinate listing would hide the tables we already fetched.
-                try:
-                    with mcp_step("db.list_views"):
-                        views = connector.get_views(catalog, database, schema_name)
-                    for view in views:
-                        result.append({"type": "view", "qualified_name": view})
-                except Exception as e:
-                    logger.debug(f"get_views unavailable on {connector.dialect}: {e}")
+                if include_views:
+                    # Add views. We deliberately swallow any exception — some connectors
+                    # don't support views (NotImplementedError/AttributeError), and others
+                    # raise real SQL errors when the system view the adapter targets is
+                    # missing on that DB version. Failing list_tables entirely for a
+                    # subordinate listing would hide the tables we already fetched.
+                    try:
+                        with mcp_step("db.list_views"):
+                            views = connector.get_views(catalog, database, schema_name)
+                        for view in views:
+                            result.append({"type": "view", "qualified_name": view})
+                    except Exception as e:
+                        logger.debug(f"get_views unavailable on {connector.dialect}: {e}")
 
-                # Add materialized views (same reasoning as views above).
-                try:
-                    with mcp_step("db.list_materialized_views"):
-                        materialized_views = connector.get_materialized_views(catalog, database, schema_name)
-                    for mv in materialized_views:
-                        result.append({"type": "materialized_view", "qualified_name": mv})
-                except Exception as e:
-                    logger.debug(f"get_materialized_views unavailable on {connector.dialect}: {e}")
+                    # Add materialized views (same reasoning as views above).
+                    try:
+                        with mcp_step("db.list_materialized_views"):
+                            materialized_views = connector.get_materialized_views(catalog, database, schema_name)
+                        for mv in materialized_views:
+                            result.append({"type": "materialized_view", "qualified_name": mv})
+                    except Exception as e:
+                        logger.debug(f"get_materialized_views unavailable on {connector.dialect}: {e}")
 
             filtered_result = self._filter_table_entries(result, catalog, database, schema_name, connector)
             return self._catalog_page("list_tables", filtered_result, page_size, offset, None, query)
@@ -2383,7 +2405,7 @@ class DBFuncTool(BulkQueryTools):
             # are correctly split into schema="raw", table="stage" before passing
             # to the connector (avoids DuckDB treating "raw" as a catalog).
             connector = self._get_connector(datasource, coordinate.database)
-            with mcp_step("db.describe_table"):
+            with self._metadata_impersonation_scope(datasource, connector), mcp_step("db.describe_table"):
                 column_result = connector.get_schema(
                     catalog_name=coordinate.catalog,
                     database_name=coordinate.database,
@@ -3549,16 +3571,54 @@ class DBFuncTool(BulkQueryTools):
         and could hand the engine an unbounded statement (e.g. a cross-join
         cartesian product that OOM-killed the DB backend).
         """
+        from datus.tools.policy_runtime import PolicyRuntime
+        from datus.utils.sql_utils import validate_impersonation_sql
+
+        try:
+            effective_datasource = self._resolve_policy_datasource(datasource, connector=connector)
+            identity = self._resolve_impersonation(datasource, connector)
+            runtime = PolicyRuntime(self.agent_config)
+            if identity is not None:
+                validate_impersonation_sql(sql, connector.dialect)
+            sql_policy = identity is not None and "sql-policy" in runtime.runtime_names
+            with adapter_impersonation_scope(connector, identity, sql_policy=sql_policy):
+                return self._execute_read_in_scope(
+                    sql,
+                    connector,
+                    effective_datasource,
+                    runtime,
+                    result_format,
+                    policy_context,
+                    require_unmodified,
+                    query_timeout_seconds,
+                    impersonating=identity is not None,
+                )
+        except DatusException as exc:
+            return ExecuteSQLResult(
+                success=False, error=self._policy_error_text(exc), error_code=exc.code.code, sql_query=sql
+            )
+
+    def _execute_read_in_scope(
+        self,
+        sql,
+        connector,
+        effective_datasource,
+        runtime,
+        result_format,
+        policy_context,
+        require_unmodified,
+        query_timeout_seconds,
+        *,
+        impersonating: bool,
+    ) -> ExecuteSQLResult:
+        from datus.tools.read_observer import ReadObservation, notify_read
+        from datus.utils.sql_utils import validate_impersonation_sql
+
         validation_error, _ = self._validate_read_sql(sql, connector)
         if validation_error:
             return ExecuteSQLResult(success=False, error=validation_error.error, sql_query=sql)
         try:
-            effective_datasource = self._resolve_policy_datasource(datasource, connector=connector)
             effective_policy_context = self.policy_context if policy_context is None else policy_context
-            from datus.tools.policy_runtime import PolicyRuntime
-            from datus.tools.read_observer import ReadObservation, notify_read
-
-            runtime = PolicyRuntime(self.agent_config)
             notify_read(
                 ReadObservation(
                     phase="before_sql",
@@ -3606,6 +3666,8 @@ class DBFuncTool(BulkQueryTools):
                 )
             # A policy rewrite (e.g. an injected LIMIT) must still be a single
             # read-only statement — re-validate so it can't smuggle in DML/DDL.
+            if impersonating:
+                validate_impersonation_sql(enforced_sql, connector.dialect)
             validation_error, _ = self._validate_read_sql(enforced_sql, connector)
             if validation_error:
                 return ExecuteSQLResult(success=False, error=validation_error.error, sql_query=enforced_sql)
@@ -3775,8 +3837,21 @@ class DBFuncTool(BulkQueryTools):
             return validation_error
 
         try:
-            explain_result = connector.execute_query(f"EXPLAIN {sql}", result_format="list")
+            source = self._connector_datasources.get(id(connector))
+            identity = self._resolve_impersonation(source, connector)
+        except DatusException as exc:
+            return FuncToolResult(success=0, error=str(exc))
+
+        try:
+            if identity is not None:
+                from datus.utils.sql_utils import validate_impersonation_sql
+
+                validate_impersonation_sql(f"EXPLAIN {sql}", connector.dialect)
+            with adapter_impersonation_scope(connector, identity):
+                explain_result = connector.execute_query(f"EXPLAIN {sql}", result_format="list")
         except Exception as exc:
+            if identity is not None and isinstance(exc, DatusException) and exc.code is ErrorCode.DB_PERMISSION_DENIED:
+                return FuncToolResult(success=0, error=str(exc))
             logger.debug("sql_guard EXPLAIN failed; allowing query", error=str(exc), dialect=connector.dialect)
             return None
         if not getattr(explain_result, "success", False):
@@ -3793,6 +3868,35 @@ class DBFuncTool(BulkQueryTools):
             dialect=connector.dialect,
         )
         return FuncToolResult(success=0, error=build_oversize_message(estimated, MAX_ESTIMATED_ROWS))
+
+    def _impersonation_config(self, source: str):
+        config = configured_datasource(getattr(self, "agent_config", None), source)
+        if config is None and isinstance(getattr(self._db_manager, "_db_configs", None), dict):
+            config = self._db_manager.datasource_config(source)
+        return config
+
+    def _uses_impersonation(self, datasource: Optional[str]) -> bool:
+        source = (datasource if self._db_manager is not None else None) or self._default_datasource
+        return datasource_uses_impersonation(self._impersonation_config(source), source, current_db_impersonation())
+
+    def _resolve_impersonation(self, datasource, connector=None):
+        source = self._resolve_policy_datasource(datasource, connector=connector) or self._default_datasource
+        config = self._impersonation_config(source)
+        manager_configs = getattr(self._db_manager, "_db_configs", None)
+        if isinstance(manager_configs, dict) and manager_configs.get(source) is config:
+            identity = self._db_manager.resolve_impersonation(source)
+        else:
+            identity = resolve_datasource_impersonation(config, source, current_db_impersonation())
+        if (
+            identity is not None
+            and connector is not None
+            and self._dialect_name(connector.dialect) != self._config_skill_dialect(config)
+        ):
+            raise impersonation_refusal("the connector dialect does not match the selected datasource")
+        return identity
+
+    def _metadata_impersonation_scope(self, datasource, connector):
+        return adapter_impersonation_scope(connector, self._resolve_impersonation(datasource, connector))
 
     def _resolve_policy_datasource(
         self, datasource: Optional[str], *, connector: Optional[BaseSqlConnector] = None
@@ -3947,18 +4051,25 @@ class DBFuncTool(BulkQueryTools):
                 )
             # Get tables with DDL
             connector = self._get_connector(datasource, coordinate.database)
-            tables_with_ddl = connector.get_tables_with_ddl(
-                catalog_name=coordinate.catalog,
-                database_name=coordinate.database,
-                schema_name=coordinate.schema,
-                tables=[coordinate.table],
-            )
+            with self._metadata_impersonation_scope(datasource, connector):
+                tables_with_ddl = connector.get_tables_with_ddl(
+                    catalog_name=coordinate.catalog,
+                    database_name=coordinate.database,
+                    schema_name=coordinate.schema,
+                    tables=[coordinate.table],
+                )
 
             if not tables_with_ddl:
                 return FuncToolResult(success=0, error=f"Table '{table_name}' not found or no DDL available")
 
             # Return the first (and only) table's DDL
             table_info = tables_with_ddl[0]
+            if self._uses_impersonation(datasource):
+                table_info = {
+                    key: value
+                    for key, value in table_info.items()
+                    if key not in {"sample_rows", "sample_data", "sample_values"}
+                }
             return FuncToolResult(result=table_info)
 
         except Exception as e:
@@ -4480,6 +4591,11 @@ class DBFuncTool(BulkQueryTools):
                 return self._bulk_failure(
                     f"timeout must be an integer from 1 to {maximum} seconds.", stage="validation"
                 )
+
+        if self._uses_impersonation(source_datasource) or self._uses_impersonation(target_datasource):
+            return self._bulk_failure(
+                str(impersonation_refusal("cross-datasource transfer is unavailable")), stage="validation"
+            )
 
         refusal = self._refuse_write_if_read_only("transfer_query_result", datasource=target_datasource)
         if refusal:

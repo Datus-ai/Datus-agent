@@ -1499,6 +1499,8 @@ class SemanticTools:
         return self._runtime
 
     def _bind_dosi_read(self):
+        from datus.tools.db_impersonation import current_db_impersonation, resolve_datasource_impersonation
+        from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector
         from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
         from datus.tools.policy_runtime import PolicyRuntime
 
@@ -1518,6 +1520,7 @@ class SemanticTools:
         if not runtime.requires_bound_read(context, datasource=datasource):
             return None
         config = self.agent_config.datasource_configs.get(datasource)
+        identity = resolve_datasource_impersonation(config, datasource, current_db_impersonation())
         if getattr(config, "type", "") == "databricks" and any(k in current for k in ("catalog", "schema")):
             scope = config.schema_execution_context(datasource, current.get("catalog"), current.get("schema"))
             if scope not in self._policy_metadata_managers:
@@ -1547,6 +1550,8 @@ class SemanticTools:
                     self._policy_metadata_managers[key] = (scoped_manager, scoped)
                     weakref.finalize(self, scoped_manager.close)
                 connector = self._policy_metadata_managers[key][1]
+        if identity is not None:
+            connector = ImpersonatedMetadataConnector(connector, identity)
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
         if bound is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")

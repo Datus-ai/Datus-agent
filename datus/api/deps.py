@@ -11,6 +11,7 @@ from datus.api.services.datus_service import DatusService
 from datus.api.services.datus_service_cache import DatusServiceCache
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.agent_config_loader import load_agent_config
+from datus.tools.db_impersonation import db_impersonation_scope
 from datus.utils.artifact_output import artifact_request_scope
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
@@ -140,7 +141,7 @@ async def service_request(request: Request, svc: Annotated[DatusService, Depends
     try:
         # Cached facades retain structural config. The allocator is a fresh
         # host callback and can close over this request's occupied names.
-        with artifact_request_scope(config):
+        with artifact_request_scope(config), db_impersonation_scope(getattr(context, "db_impersonation", None)):
             yield svc
     finally:
         if owns_request:

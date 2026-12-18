@@ -1,9 +1,11 @@
 """Application context — request authentication and configuration."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from datus.configuration.agent_config import AgentConfig
+from datus.tools.db_impersonation import freeze_db_impersonation
 
 
 @dataclass
@@ -18,6 +20,7 @@ class AppContext:
       ``get_datus_service`` loads it on demand.
     - ``policy_context``: request-scoped inputs consumed by active policy
       plugins. Authentication and authorization happen before this boundary.
+    - ``db_impersonation``: immutable snapshot of the host's datasource decisions.
     - ``sub_agent_name``: which sub-agent's ``scoped_context`` bounds the
       knowledge-base reads on this request; ``None`` means unscoped, which is
       the single-tenant default.
@@ -38,3 +41,7 @@ class AppContext:
     # read. Providers should still resolve id -> key so callers see a working
     # request rather than a rejected one.
     sub_agent_name: Optional[str] = None
+    db_impersonation: Optional[Mapping[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        self.db_impersonation = freeze_db_impersonation(self.db_impersonation)
