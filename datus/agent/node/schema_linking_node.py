@@ -54,9 +54,10 @@ class SchemaLinkingNode(Node):
             yield action
 
     def _protected_samples(self) -> bool:
-        datasource = self.agent_config.current_datasource
+        agent_config = getattr(self, "agent_config", None)
+        datasource = getattr(agent_config, "current_datasource", "") or ""
         return datasource_uses_impersonation(
-            configured_datasource(self.agent_config, datasource), datasource, current_db_impersonation()
+            configured_datasource(agent_config, datasource), datasource, current_db_impersonation()
         )
 
     def update_context(self, workflow: Workflow) -> Dict:
