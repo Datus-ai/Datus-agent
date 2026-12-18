@@ -65,7 +65,7 @@ async def execute_context(
     svc: ServiceDep,
     request: ExecuteContextInput = None,
 ) -> Result[ExecuteContextData]:
-    """Execute context command."""
+    """Execute context metadata inside the authenticated service request scope."""
     if request is None:
         request = ExecuteContextInput(context_type="")
     # Update the context_type from path parameter
@@ -84,7 +84,7 @@ async def execute_internal_command(
     svc: ServiceDep,
     request: InternalCommandInput = None,
 ) -> Result[InternalCommandData]:
-    """Execute internal command."""
+    """Execute the command inside the authenticated service request scope."""
     if request is None:
         request = InternalCommandInput(command="", args="")
     # Update the command from path parameter

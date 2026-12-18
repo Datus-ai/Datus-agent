@@ -259,6 +259,9 @@ def _run_in_thread(coro: Coroutine[Any, Any, T], timeout: Optional[float] = None
     Raises:
         Exception: Any exception raised by the coroutine
     """
+    from datus.tools.db_impersonation import current_db_impersonation, db_impersonation_scope
+
+    impersonation = current_db_impersonation()
     result_container: Dict[str, Any] = {"result": None, "exception": None, "loop": None}
     stop_event = threading.Event()
 
@@ -293,7 +296,8 @@ def _run_in_thread(coro: Coroutine[Any, Any, T], timeout: Optional[float] = None
                     except asyncio.CancelledError:
                         pass
 
-            result = loop.run_until_complete(run_with_stop_check())
+            with db_impersonation_scope(impersonation):
+                result = loop.run_until_complete(run_with_stop_check())
             result_container["result"] = result
 
         except Exception as e:

@@ -31,7 +31,13 @@ from datus.schemas.action_history import (
     ActionRole,
     ActionStatus,
 )
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    resolve_datasource_impersonation,
+)
 from datus.tools.db_tools.capabilities import get_effective_capabilities
+from datus.tools.db_tools.connection_scope import adapter_impersonation_scope
 from datus.tools.db_tools.db_manager import DBManager
 from datus.tools.db_tools.duckdb_connector import DUCKDB_CANCEL
 from datus.utils.async_utils import drain_to_thread
@@ -172,6 +178,17 @@ class CLIService:
                         raise
                 logger.warning(f"Failed to initialize database connection: {e}")
 
+    def _resolve_impersonation(self, datasource: str):
+        return resolve_datasource_impersonation(
+            configured_datasource(self.agent_config, datasource), datasource, current_db_impersonation()
+        )
+
+    def _read_metadata(self, method: str, *args):
+        with adapter_impersonation_scope(
+            self.current_db_connector, self._resolve_impersonation(self.current_datasource)
+        ):
+            return getattr(self.current_db_connector, method)(*args)
+
     def _execution_target(self, datasource: Optional[str] = None) -> tuple[str, Any]:
         """``(datasource, connector)`` this statement should run against.
 
@@ -259,6 +276,11 @@ class CLIService:
         """Synchronous SQL execution logic (runs in a thread)."""
         token = DUCKDB_CANCEL.set(cancelled)
         try:
+            datasource = (request.datasource or "").strip() or (self.current_datasource or "")
+            try:
+                identity = self._resolve_impersonation(datasource)
+            except DatusException as exc:
+                return Result(success=False, errorCode=ErrorCode.SQL_EXECUTION_ERROR, errorMessage=str(exc))
             try:
                 datasource, connector = self._execution_target(request.datasource)
             except DatusException as e:
@@ -267,6 +289,11 @@ class CLIService:
                     errorCode=ErrorCode.DATABASE_CONNECTION_ERROR,
                     errorMessage=str(e),
                 )
+
+            if identity is not None:
+                from datus.utils.sql_utils import validate_impersonation_sql
+
+                validate_impersonation_sql(request.sql_query, connector.dialect)
 
             # Deployment-wide read-only posture. This route reaches the connector
             # directly (see ``.execute`` below) and never touches DBFuncTool, so
@@ -711,7 +738,7 @@ class CLIService:
             if context_type == "tables":
                 # Get tables list
                 if self.current_db_connector:
-                    tables = self.current_db_connector.get_tables()
+                    tables = self._read_metadata("get_tables")
                     if tables:
                         table_info_list = []
                         for table in tables:
@@ -734,7 +761,7 @@ class CLIService:
                     try:
                         # Try to get actual catalogs from the database
                         catalogs = (
-                            self.current_db_connector.get_catalogs()
+                            self._read_metadata("get_catalogs")
                             if hasattr(self.current_db_connector, "get_catalogs")
                             else ["main"]
                         )
@@ -744,6 +771,8 @@ class CLIService:
                             "current": current_catalog,
                             "total_count": len(catalogs),
                         }
+                    except DatusException:
+                        raise
                     except Exception as e:
                         logger.debug(f"Failed to get catalogs from database: {e}")
                         result_data.context_info = {
@@ -815,7 +844,7 @@ class CLIService:
                             "database_name": self.current_db_name,
                             "connection_status": "connected",
                             "message": "Database catalog context displayed",
-                            "tables_available": len(self.current_db_connector.get_tables())
+                            "tables_available": len(self._read_metadata("get_tables"))
                             if self.current_db_connector
                             else 0,
                         }
@@ -824,6 +853,8 @@ class CLIService:
                             "error": "No database connection or configuration available",
                             "message": "Catalog context not available",
                         }
+                except DatusException:
+                    raise
                 except Exception as e:
                     logger.error(f"Error getting catalog context: {e}")
                     result_data.context_info = {
@@ -944,7 +975,12 @@ class CLIService:
                 result_data.action_taken = "display_help"
 
             elif command in ["databases", "database"]:
-                if self.db_manager:
+                identity = self._resolve_impersonation(self.current_datasource)
+                if identity is not None:
+                    db_list = self._read_metadata("get_databases")
+                    result_data.command_output = f"Available databases: {', '.join(db_list)}"
+                    result_data.data = {"databases": db_list}
+                elif self.db_manager:
                     connections = self.db_manager.get_connections(self.current_datasource)
                     # Handle both single connector and dict of connectors
                     if isinstance(connections, dict):
@@ -960,7 +996,7 @@ class CLIService:
 
             elif command == "tables":
                 if self.current_db_connector:
-                    tables = self.current_db_connector.get_tables()
+                    tables = self._read_metadata("get_tables")
                     result_data.command_output = f"Tables: {', '.join(tables or [])}"
                     result_data.data = {"tables": tables or []}
                 else:

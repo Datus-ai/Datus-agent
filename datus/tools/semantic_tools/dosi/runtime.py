@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import threading
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -33,8 +34,10 @@ from datus.tools.semantic_tools.dosi.engine import (
     EngineHandle,
     EngineRegistry,
     binding_supports_ontology,
+    call_dosi,
     datus_extension_version,
     load_binding,
+    resolve_dosi_impersonation,
     resolve_model_files,
 )
 from datus.tools.semantic_tools.dosi.errors import (
@@ -351,6 +354,7 @@ class DosiRuntime:
         dataset_rows = await asyncio.to_thread(engine.datasets)
         metric_row = next(row for row in metric_rows if row.get("name") == metric_name)
         required_dimensions = list(metric_row.get("required_dimensions") or [])
+        identity = resolve_dosi_impersonation(self.config)
         connection = handle.profile_name
         dialect = self._dry_run_dialect(binding, connection)
 
@@ -388,6 +392,7 @@ class DosiRuntime:
                         group_by,
                         dialect=dialect,
                         connection=connection,
+                        identity=identity,
                     )
                     if error is None:
                         grains.append(grain)
@@ -535,6 +540,7 @@ class DosiRuntime:
         params: Optional[Dict[str, Any]] = None,
         context_filter: Optional[str] = None,
     ) -> QueryResult:
+        identity = resolve_dosi_impersonation(self.config)
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
         binding = await asyncio.to_thread(load_binding)
         handle = await asyncio.to_thread(self._handle_for_metrics, metrics)
@@ -577,7 +583,7 @@ class DosiRuntime:
                 self._order_by_requested_columns,
                 query,
                 dimensions,
-                engine.compile,
+                partial(call_dosi, engine.compile, identity=identity),
                 self._dry_run_dialect(binding, connection),
                 connection,
                 policy_kwargs,
@@ -585,8 +591,10 @@ class DosiRuntime:
         try:
             if dry_run:
                 compiled = await asyncio.to_thread(
+                    call_dosi,
                     engine.compile,
                     query,
+                    identity=identity,
                     dialect=self._dry_run_dialect(binding, connection),
                     connection=connection,
                     # Dry-run SQL is read by humans and LLM callers, never fed
@@ -608,7 +616,7 @@ class DosiRuntime:
                         **_echo(compiled),
                     },
                 )
-            result = await self._execute_query(binding, engine, query, connection, policy_kwargs)
+            result = await self._execute_query(binding, engine, query, connection, policy_kwargs, identity=identity)
             columns, rows = list(result["columns"]), list(result["rows"])
             if handle.has_ontology:
                 columns, rows = self._label_requested_columns(result, dataset_names)
@@ -828,6 +836,7 @@ class DosiRuntime:
         limit: Optional[int] = None,
     ) -> QueryResult:
         """Record-level (detail) query rooted on one concept; fields may be concept paths."""
+        identity = resolve_dosi_impersonation(self.config)
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
         binding = await asyncio.to_thread(load_binding)
         _, handle = await asyncio.to_thread(self._first_answer, lambda engine: engine.describe(from_concept))
@@ -847,15 +856,17 @@ class DosiRuntime:
             self._order_by_requested_columns,
             query,
             list(fields),
-            engine.compile_select,
+            partial(call_dosi, engine.compile_select, identity=identity),
             self._dry_run_dialect(binding, connection),
             connection,
             policy_kwargs,
         )
         try:
             result = await asyncio.to_thread(
+                call_dosi,
                 engine.select,
                 query,
+                identity=identity,
                 connection=connection,
                 timeout_secs=float(self.config.timeout_seconds),
                 **policy_kwargs,
@@ -896,6 +907,7 @@ class DosiRuntime:
     async def _attribute(self, method: str, request: Dict[str, Any]) -> Dict[str, Any]:
         """Run one of Dosi's two attribution tools on the engine owning the metric,
         under the same read policy and timeout as a query."""
+        identity = resolve_dosi_impersonation(self.config)
         metric = str(request.get("metric") or "")
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
         binding = await asyncio.to_thread(load_binding)
@@ -903,8 +915,10 @@ class DosiRuntime:
         engine = await asyncio.to_thread(handle.get)
         try:
             return await asyncio.to_thread(
+                call_dosi,
                 getattr(engine, method),
                 dict(request),
+                identity=identity,
                 connection=handle.profile_name,
                 timeout_secs=float(self.config.timeout_seconds),
                 **policy_kwargs,
@@ -1547,14 +1561,17 @@ class DosiRuntime:
         *,
         dialect: Optional[str],
         connection: Optional[str],
+        identity=None,
     ) -> Any:
         """Compile one discovery query and return only planner rejections."""
 
         try:
-            engine.compile(
+            call_dosi(
+                engine.compile,
                 {"metrics": [metric_name], "group_by": group_by},
                 dialect=dialect,
                 connection=connection,
+                identity=identity,
             )
         except binding.QueryError as exc:
             return exc
@@ -1638,7 +1655,7 @@ class DosiRuntime:
             sql=result.get("sql"),
         )
 
-    async def _execute_query(self, binding, engine, query, connection, policy_kwargs=None):
+    async def _execute_query(self, binding, engine, query, connection, policy_kwargs=None, *, identity=None):
         """Propagate asyncio cancellation into request-local native execution."""
         token_type = getattr(binding, "CancellationToken", None)
         token = token_type() if token_type is not None else None
@@ -1647,7 +1664,7 @@ class DosiRuntime:
         if token is not None:
             kwargs["cancellation"] = token
         try:
-            result = await asyncio.to_thread(engine.execute, query, **kwargs)
+            result = await asyncio.to_thread(call_dosi, engine.execute, query, identity=identity, **kwargs)
             self._log_query_sql(result, event="sql.dosi.execute", operation="metrics", connection=connection)
             return result
         except asyncio.CancelledError:

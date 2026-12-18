@@ -307,3 +307,164 @@ async def test_unmatched_attribution_uses_original_engine(execution, datasource_
     assert (result["tree"]["baseline"], result["tree"]["current"]) == (110, 208)
     with pytest.raises(DatusException, match="does not allow metric reads"):
         await executor.attribute_metrics(native_request(), policy_context={"row_filter": {"access_mode": "denied"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["missing", "resolved", "old_runtime"])
+@pytest.mark.parametrize("path", ["native", "compiled"])
+async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(execution, monkeypatch, state, path):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+
+    from datus.configuration.agent_config import DbConfig, _db_config_to_dosi_profile
+    from datus.schemas.node_models import ExecuteSQLResult
+    from datus.tools.db_tools.db_manager import DBManager
+    from datus.utils.exceptions import ErrorCode
+
+    config, executor, _ = execution
+    warehouse = DbConfig(type="trino", datasource_id="protected-id")
+    warehouse.impersonation_required = True
+    config.services.datasources["warehouse"] = warehouse
+    executor.runtime.config.db_config = _db_config_to_dosi_profile(warehouse)
+    executor.runtime.config.connection = "profile_alias"
+    seen = []
+    sent = []
+    active = ContextVar("test_policy_identity", default=None)
+
+    class Driver:
+        dialect = "trino"
+
+        @contextmanager
+        def impersonation_scope(self, identity):
+            token = active.set(identity.target)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def execute_query(self, sql, **kwargs):
+            sent.append((active.get(), sql))
+            return ExecuteSQLResult(success=True, sql_query=sql, sql_return=[{"revenue": 1}])
+
+        def close(self):
+            pass
+
+    manager = DBManager(config.datasource_configs)
+    monkeypatch.setattr(manager, "_build_conn", lambda cfg: Driver())
+    monkeypatch.setattr("datus.tools.func_tool.database.db_manager_instance", lambda configs: manager)
+
+    class Legacy:
+        def execute(self, query, *, connection, timeout_secs, cancellation=None):
+            seen.append((connection, None, query))
+            return {
+                "columns": ["revenue"],
+                "rows": [{"revenue": 1}],
+                "sql": "SELECT 1",
+                "dialect": "trino",
+                "row_count": 1,
+            }
+
+        def compile(self, query, *, dialect, connection, pretty=True):
+            seen.append((connection, None, query))
+            return {"sql": "SELECT 1", "dialect": "trino"}
+
+        def dimensions(self, *args):
+            return []
+
+        def metrics(self):
+            return [{"name": "revenue"}]
+
+    class Native(Legacy):
+        def execute(self, query, *, impersonation=None, **kwargs):
+            result = super().execute(query, **kwargs)
+            seen[-1] = (kwargs["connection"], impersonation, query)
+            return result
+
+        def compile(self, query, *, impersonation=None, **kwargs):
+            result = super().compile(query, **kwargs)
+            seen[-1] = (kwargs["connection"], impersonation, query)
+            return result
+
+    engine = Legacy() if state == "old_runtime" else Native()
+    fake_handle = SimpleNamespace(get=lambda: engine, has_ontology=False, profile_name="profile_alias")
+    monkeypatch.setattr(executor.runtime, "_handle_for_metrics", lambda values: fake_handle)
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    payload = (
+        None
+        if state == "missing"
+        else {
+            "version": 1,
+            "datasources": {
+                "protected-id": {
+                    "datasourceId": "protected-id",
+                    "datasourceName": "warehouse",
+                    "dialect": "trino",
+                    "status": "resolved",
+                    "mode": "user",
+                    "target": "alice@corp.com",
+                }
+            },
+        }
+    )
+
+    async def query():
+        if path == "compiled":
+            return await executor.query_metrics("revenue", policy_context={})
+        return await executor.runtime.query_metrics(["revenue"])
+
+    with db_impersonation_scope(payload):
+        if state == "resolved":
+            queried = await query()
+            assert queried.data == [{"revenue": 1}]
+            assert seen[0][:2] == ("profile_alias", {"mode": "user", "target": "alice@corp.com"})
+            assert sent == ([("alice@corp.com", "SELECT 1")] if path == "compiled" else [])
+        else:
+            with pytest.raises(DatusException, match="impersonation") as failure:
+                await query()
+            assert failure.value.code == ErrorCode.DB_PERMISSION_DENIED
+            assert seen == []
+            assert sent == []
+
+
+@pytest.mark.parametrize("method", ["compile_ossie", "execute_ossie"])
+def test_impersonation_wide_table_binding_uses_request_identity(execution, monkeypatch, method):
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.tools.semantic_tools.dosi.engine import EngineHandle
+
+    _, executor, model = execution
+    config = executor.runtime.config.model_copy(
+        update={
+            "semantic_model_path": str(model),
+            "db_config": {"type": "trino", "impersonation_required": True, "datasource_id": "protected-id"},
+        }
+    )
+    handle = EngineHandle(config)
+    sent = []
+
+    def native(query, *, impersonation=None):
+        sent.append((query, impersonation))
+        return {"sql": "SELECT 1"}
+
+    monkeypatch.setattr(handle, "_get_locked", lambda path: SimpleNamespace(**{method: native}))
+    payload = {
+        "version": 1,
+        "datasources": {
+            "protected-id": {
+                "datasourceId": "protected-id",
+                "datasourceName": "warehouse",
+                "dialect": "trino",
+                "status": "resolved",
+                "mode": "user",
+                "target": "alice@corp.com",
+            }
+        },
+    }
+    with db_impersonation_scope(payload):
+        run = getattr(handle.get(), method)
+        assert run({"from": "Order"}) == {"sql": "SELECT 1"}
+
+    assert sent == [({"from": "Order"}, {"mode": "user", "target": "alice@corp.com"})]
+    with pytest.raises(DatusException, match="impersonation"):
+        run({"from": "Order"})
+    assert len(sent) == 1

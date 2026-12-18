@@ -5113,3 +5113,227 @@ def test_closed_tool_cannot_reacquire_unscoped_connection(tmp_path):
         tool.close()
         manager.close()
     assert connector.connection is None
+
+
+@pytest.fixture
+def impersonation_project(monkeypatch, real_agent_config):
+    from contextvars import ContextVar
+
+    from datus_db_core import ExecuteSQLResult
+
+    active = ContextVar("driver_identity", default=None)
+    sent = []
+    protected = DbConfig(type="trino", datasource_id="protected-id")
+    protected.impersonation_required = True
+    configs = {"alias": protected, "normal": DbConfig(type="postgres")}
+    config = real_agent_config
+    config.services.datasources = configs
+    config.current_datasource = "alias"
+    monkeypatch.setattr("datus.tools.func_tool.database.metadata_fts_enabled", lambda config: False)
+    manager = DBManager(configs)
+
+    class Driver:
+        database_name = ""
+        catalog_name = ""
+        schema_name = ""
+
+        def __init__(self, name, dialect):
+            self.name, self.dialect = name, dialect
+
+        def impersonation_scope(self, identity):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def scope():
+                token = active.set(identity.target)
+                try:
+                    yield
+                finally:
+                    active.reset(token)
+
+            return scope()
+
+        def execute_query(self, sql, **kwargs):
+            sent.append((self.name, active.get(), sql))
+            return ExecuteSQLResult(success=True, sql_query=sql, sql_return=[], row_count=0)
+
+        def execute_pandas(self, sql):
+            import pandas as pd
+
+            self.execute_query(sql)
+            return SimpleNamespace(success=True, sql_return=pd.DataFrame({"id": [1]}))
+
+        def execute_insert(self, sql, **kwargs):
+            self.execute_query(sql)
+            return SimpleNamespace(success=True, row_count=1)
+
+        def get_tables_with_ddl(self, **kwargs):
+            return [
+                {
+                    "table_name": "orders",
+                    "ddl": "CREATE TABLE orders (id INT)",
+                    "sample_rows": [{"id": "service-only-sentinel"}],
+                }
+            ]
+
+        def close(self):
+            pass
+
+    drivers = {name: Driver(name, cfg.type) for name, cfg in configs.items()}
+    monkeypatch.setattr(manager, "_build_conn", lambda cfg: drivers["alias" if cfg.type == "trino" else "normal"])
+    tool = DBFuncTool(manager, agent_config=config)
+    tool.has_schema = True
+    tool.schema_rag = Mock()
+    import pyarrow as pa
+
+    coordinates = {
+        "catalog_name": "",
+        "database_name": "",
+        "schema_name": "",
+        "table_name": "orders",
+        "table_type": "table",
+    }
+    tool.schema_rag.search_similar.return_value = (
+        pa.Table.from_pylist([coordinates]),
+        pa.Table.from_pylist([{**coordinates, "sample_rows": "service-only-sentinel"}]),
+    )
+    yield tool, drivers, sent
+    tool.close()
+    manager.close()
+
+
+def impersonation_payload(status="resolved", **changes):
+    decision = {
+        "datasourceId": "protected-id",
+        "datasourceName": "production",
+        "dialect": "trino",
+        "status": status,
+        "mode": "user",
+        "target": "alice@corp.com",
+        **changes,
+    }
+    return {"version": 1, "datasources": {"protected-id": decision}}
+
+
+@pytest.mark.parametrize("selection", ["", "alias"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "resolved",
+        "missing",
+        "old",
+        "wrong_version",
+        "wrong_id",
+        "other",
+        "disabled",
+        "dialect",
+        "denied",
+        "invalid",
+        "adapter",
+    ],
+)
+def test_impersonation_direct_sql_resolution(impersonation_project, monkeypatch, selection, case):
+    from datus.utils.exceptions import ErrorCode
+
+    tool, drivers, sent = impersonation_project
+    payload = {
+        "resolved": impersonation_payload(),
+        "missing": None,
+        "old": {"datasources": {}},
+        "wrong_version": {**impersonation_payload(), "version": 2},
+        "wrong_id": impersonation_payload(datasourceId="other-id"),
+        "other": {"version": 1, "datasources": {}},
+        "disabled": impersonation_payload("disabled"),
+        "dialect": impersonation_payload(dialect="starrocks"),
+        "denied": impersonation_payload("denied"),
+        "invalid": impersonation_payload(target=""),
+        "adapter": impersonation_payload(),
+    }[case]
+    if case == "adapter":
+        monkeypatch.setattr(drivers["alias"], "impersonation_scope", None)
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(payload):
+        result = tool.execute_read_enforced("SELECT 1", drivers["alias"], datasource=selection)
+        if case == "resolved":
+            assert result.success is True
+            assert sent == [("alias", "alice@corp.com", "SELECT 1")]
+        else:
+            assert sent == []
+            assert not result.success
+            assert result.error_code == ErrorCode.DB_PERMISSION_DENIED.code
+        assert tool.execute_read_enforced("SELECT 2", drivers["normal"], datasource="normal").success is True
+        assert sent[-1] == ("normal", None, "SELECT 2")
+
+
+def test_impersonation_hides_indexed_and_ddl_samples(impersonation_project):
+    tool, _, _ = impersonation_project
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(impersonation_payload()):
+        search = tool.search_table("orders", database="sales")
+        ddl = tool.get_table_ddl("orders")
+    assert search.success == 1
+    assert search.result["metadata"][0]["table_name"] == "orders"
+    assert ddl.success == 1
+    assert ddl.result["table_name"] == "orders"
+    assert "service-only-sentinel" not in search.model_dump_json()
+    assert "service-only-sentinel" not in ddl.model_dump_json()
+
+
+@pytest.mark.parametrize(("source", "target"), [("alias", "normal"), ("normal", "alias")])
+def test_impersonation_refuses_transfer_before_either_side(impersonation_project, source, target):
+    tool, _, sent = impersonation_project
+    result = tool.transfer_query_result("SELECT 1", source, "sink", target)
+    assert sent == []
+    assert not result.success
+    assert "impersonation" in result.error.lower()
+
+
+def test_starrocks_impersonation_keeps_policy_probe_and_query_on_one_session(impersonation_project, monkeypatch):
+    from contextlib import contextmanager
+
+    from datus.tools.policy_runtime import PolicyRuntime
+
+    tool, drivers, sent = impersonation_project
+    connector = drivers["alias"]
+    connector.dialect = "starrocks"
+    tool.agent_config.services.datasources["alias"].type = "starrocks"
+    socket = object()
+    sessions = []
+
+    @contextmanager
+    def exclusive(identity):
+        with connector.impersonation_scope(identity):
+            connector.socket = socket
+            sessions.append("opened")
+            try:
+                yield
+            finally:
+                connector.socket = None
+                sessions.append("closed")
+
+    def rewrite(runtime, sql, *, connector, **kwargs):
+        assert connector.socket is socket
+        connector.execute_query("SHOW FULL COLUMNS FROM orders")
+        return SimpleNamespace(allowed=True, sql="SELECT 2", applied_policies=[])
+
+    original_execute = connector.execute_query
+
+    def execute(sql, **kwargs):
+        assert connector.socket is socket
+        return original_execute(sql, **kwargs)
+
+    connector.socket = None
+    connector.impersonated_session = exclusive
+    monkeypatch.setattr(connector, "execute_query", execute)
+    monkeypatch.setattr(PolicyRuntime, "runtime_names", ("sql-policy",))
+    monkeypatch.setattr(PolicyRuntime, "before_sql_read", rewrite)
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(impersonation_payload(dialect="starrocks", target="alice")):
+        result = tool.execute_read_enforced("SELECT 1", connector)
+
+    assert result.success is True
+    assert sessions == ["opened", "closed"]
+    assert sent == [("alias", "alice", "SHOW FULL COLUMNS FROM orders"), ("alias", "alice", "SELECT 2")]

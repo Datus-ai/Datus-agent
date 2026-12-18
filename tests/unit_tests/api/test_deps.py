@@ -598,3 +598,202 @@ async def test_cached_facade_uses_request_allocator_including_background_tools(r
         release.set()
         await asyncio.gather(*pending, return_exceptions=True)
         await cache.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["background", "stream"])
+async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config, monkeypatch, mode):
+    import threading
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from datus.api.deps import ServiceDep
+    from datus.api.utils.service_stream import ServiceStreamingResponse
+    from datus.configuration.agent_config import DbConfig
+    from datus.schemas.node_models import ExecuteSQLResult
+    from datus.tools.db_tools.db_manager import DBManager
+    from datus.tools.func_tool.database import DBFuncTool
+
+    config = real_agent_config
+    protected = DbConfig(type="trino", datasource_id="ds-1")
+    protected.impersonation_required = True
+    config.services.datasources["warehouse"] = protected
+    config.current_datasource = "warehouse"
+    manager = DBManager({"warehouse": protected})
+    active = ContextVar("test_driver_identity", default=None)
+    barrier = threading.Barrier(2)
+    release = asyncio.Event()
+    pending = []
+    seen = []
+    driver_calls = []
+
+    class Driver:
+        dialect = "trino"
+
+        @contextmanager
+        def impersonation_scope(self, identity):
+            token = active.set(identity.target)
+            try:
+                yield
+            finally:
+                active.reset(token)
+
+        def execute_query(self, sql, **kwargs):
+            barrier.wait(timeout=5)
+            driver_calls.append(active.get())
+            return ExecuteSQLResult(success=True, sql_query=sql, sql_return=[])
+
+        def close(self):
+            pass
+
+    driver = Driver()
+    monkeypatch.setattr(manager, "_build_conn", lambda cfg: driver)
+    tool = DBFuncTool(manager, agent_config=config)
+
+    class HostAuth:
+        def on_evict(self, callback):
+            pass
+
+        async def authenticate(self, request):
+            user = request.path_params["user"]
+            payload = {
+                "version": 1,
+                "datasources": {
+                    "ds-1": {
+                        "datasourceId": "ds-1",
+                        "datasourceName": "warehouse",
+                        "dialect": "trino",
+                        "status": "resolved",
+                        "mode": "user",
+                        "target": user,
+                    }
+                },
+            }
+            context = AppContext(
+                project_id="shared-impersonation", user_id=user, config=config, db_impersonation=payload
+            )
+            payload["datasources"]["ds-1"]["target"] = "mutated-after-auth"
+            return context
+
+    def execute():
+        result = tool.execute_read_enforced("SELECT 1", driver)
+        assert result.success is True
+
+    async def deferred():
+        await release.wait()
+        await asyncio.to_thread(execute)
+
+    cache = DatusServiceCache()
+    init_deps(HostAuth(), cache)
+    app = FastAPI()
+
+    @app.post("/query/{user}")
+    async def query(user: str, svc: ServiceDep):
+        seen.append(svc)
+        if mode == "background":
+            pending.append(asyncio.create_task(deferred()))
+            return {"started": True}
+
+        async def content():
+            await asyncio.to_thread(execute)
+            yield "ok"
+
+        return ServiceStreamingResponse(content(), service=svc)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            responses = await asyncio.gather(client.post("/query/alice"), client.post("/query/bob"))
+        assert [response.status_code for response in responses] == [200, 200]
+        assert seen[0] is seen[1]
+        if mode == "background":
+            release.set()
+            await asyncio.gather(*pending)
+        assert sorted(driver_calls) == ["alice", "bob"]
+    finally:
+        release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await cache.shutdown()
+        tool.close()
+        manager.close()
+
+
+@pytest.mark.parametrize("path", ["/api/v1/context/tables", "/api/v1/internal/tables", "/api/v1/sql/execute"])
+@pytest.mark.parametrize("authorized", [False, True])
+def test_cli_http_uses_request_identity_for_metadata_and_refuses_writes(path, authorized):
+    import threading
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+
+    from datus.api.routes.cli_routes import router
+    from datus.api.services.cli_service import CLIService
+    from datus.configuration.agent_config import DbConfig
+
+    calls = []
+
+    class Driver:
+        dialect = "trino"
+
+        @contextmanager
+        def impersonation_scope(self, identity):
+            calls.append(("scope", identity.target))
+            yield
+
+        def get_tables(self):
+            calls.append(("metadata", "orders"))
+            return ["orders"]
+
+        def execute(self, input_params, **kwargs):
+            calls.append(("sql", input_params["sql_query"]))
+            return SimpleNamespace(success=True, sql_return=[], row_count=0)
+
+    cli = CLIService.__new__(CLIService)
+    cli.current_datasource = "warehouse"
+    cli.current_db_connector = Driver()
+    cli.current_db_name = "sales"
+    cli.cli_context = None
+    cli.agent_config = SimpleNamespace(datasource_configs={"warehouse": DbConfig(type="trino", datasource_id="ds-1")})
+    cli.agent_config.datasource_configs["warehouse"].impersonation_required = True
+    cli._sql_tasks = {}
+    cli._sql_cancels = {}
+    cli._sql_tasks_lock = threading.Lock()
+
+    async def host_service(request: Request):
+        context = AppContext()
+        if authorized:
+            context.db_impersonation = {
+                "version": 1,
+                "datasources": {
+                    "ds-1": {
+                        "datasourceId": "ds-1",
+                        "datasourceName": "warehouse",
+                        "dialect": "trino",
+                        "status": "resolved",
+                        "mode": "user",
+                        "target": "alice@corp.com",
+                    }
+                },
+            }
+        request.state.app_context = context
+        return SimpleNamespace(cli=cli)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[deps.get_datus_service] = host_service
+    is_write = path.endswith("/execute")
+    body = {"sql_query": "CREATE VIEW v AS SELECT 1"} if is_write else None
+    response = TestClient(app).post(path, json=body)
+
+    assert response.status_code == 200
+    if authorized and not is_write:
+        assert response.json()["success"] is True
+        assert calls == [("scope", "alice@corp.com"), ("metadata", "orders")]
+    else:
+        assert calls == []
+        assert response.json()["success"] is False
+        assert "impersonation" in response.json()["errorMessage"].lower()

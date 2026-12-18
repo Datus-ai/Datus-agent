@@ -22,7 +22,7 @@ from datus.tools.decision_files import DecisionConflict, DecisionFiles
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.policy_runtime import PolicyRuntime
 from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
-from datus.tools.semantic_tools.dosi.engine import EngineHandle
+from datus.tools.semantic_tools.dosi.engine import EngineHandle, call_dosi, resolve_dosi_impersonation
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
 # Keep only successful, unscoped IDE plans. Never retain model files, connections or sample data.
@@ -255,6 +255,7 @@ def _evaluate(
     profile = semantic.runtime_connection_config()
     if not profile.db_config:
         raise ValueError("Decision datasource unavailable.")
+    identity = resolve_dosi_impersonation(profile)
     with _engine_files(view["code"], model) as (definition, snapshot):
         handle = EngineHandle(profile.model_copy(update={"semantic_model_path": str(snapshot)}))
         decide = handle.get().decide
@@ -266,7 +267,8 @@ def _evaluate(
             if policy is None:
                 raise ValueError("Decision preview cannot apply the required read policy.")
             policy_kwargs = {"policy": policy, "policy_required": True}
-        result = decide(
+        result = call_dosi(
+            decide,
             {
                 "decisions": str(definition),
                 "name": view["decisionName"],
@@ -276,6 +278,7 @@ def _evaluate(
                 "max_subjects": 100,
                 "production": False,
             },
+            identity=identity,
             connection=handle.profile_name,
             timeout_secs=profile.timeout_seconds,
             **policy_kwargs,

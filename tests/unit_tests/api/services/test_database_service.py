@@ -1857,3 +1857,28 @@ def test_cached_glob_keeps_healthy_files_when_one_reopen_is_locked(tmp_path):
         }
     finally:
         svc.close()
+
+
+@pytest.mark.parametrize("operation", ["detail", "batch", "list"])
+def test_impersonation_refuses_catalog_reads_before_cache_or_driver(real_agent_config, operation):
+    svc = DatasourceService(agent_config=real_agent_config)
+    datasource = svc.current_datasource
+    first = svc.get_table_schema("schools")
+    assert first.success is True
+    protected = real_agent_config.services.datasources[datasource]
+    protected.impersonation_required = True
+    connector = svc.current_db_connector
+    with (
+        patch.object(connector, "get_schema", wraps=connector.get_schema) as get_schema,
+        patch.object(connector, "test_connection", wraps=connector.test_connection) as test_connection,
+    ):
+        if operation == "detail":
+            result = svc.get_table_schema("schools")
+        elif operation == "batch":
+            result = svc.get_tables_columns(["schools"])
+        else:
+            result = svc.list_databases(ListDatabasesInput(datasource_id=datasource))
+    assert result.success is False
+    assert "impersonation" in result.errorMessage.lower()
+    get_schema.assert_not_called()
+    test_connection.assert_not_called()
