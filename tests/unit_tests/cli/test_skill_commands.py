@@ -18,10 +18,14 @@ Covers:
 from __future__ import annotations
 
 import io
+import re
+from importlib.resources import files
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
+from markdown_it import MarkdownIt
 from rich.console import Console
 
 from datus.cli.skill_app import SkillSelection
@@ -798,3 +802,27 @@ class TestSafeHelpers:
         mgr = MagicMock()
         mgr.search_marketplace.side_effect = RuntimeError("net")
         assert SkillCommands._safe_search_marketplace(mgr, "q") == []
+
+
+def test_create_skill_integration_documents_live_commands_and_discovery_order(commands):
+    doc = files("datus").joinpath("resources", "skills", "create-skill", "references", "integration.md").read_text()
+    tokens = MarkdownIt().parse(doc)
+    examples = {
+        child.content
+        for token in tokens
+        for child in token.children or ()
+        if child.type == "code_inline" and re.match(r"[./]skill (?:list|publish)\b", child.content)
+    }
+    cmds, cli = commands
+    cmds.cmd_skill("help")
+    assert "/skill list" in cli.console.file.getvalue()
+    assert "/skill publish <path>" in cli.console.file.getvalue()
+    discovery = [
+        yaml.safe_load(token.content)["agent"]["skills"]["directories"]
+        for token in tokens
+        if token.type == "fence" and token.info == "yaml" and "directories:" in token.content
+    ]
+    assert (examples, discovery) == (
+        {"/skill list", "/skill publish <path>"},
+        [SkillConfig().discovery_directories()[:2]],
+    )

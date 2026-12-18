@@ -9,7 +9,7 @@ Three file groups make it up:
 
 * `dashboards/<dashboard_slug>/manifest.json` — `{slug, name, description, kind: "dashboard", created_at}`; written by `start_new_dashboard`.
 * `dashboards/<dashboard_slug>/queries/<slug>.sql.j2` + `<slug>.params.json` — every parameterized SQL **template** you author. Templates are rendered at view time with the user-selected parameter values and executed live against the bound datasource.
-* `dashboards/<dashboard_slug>/render/` — the same React-JSX tree as the report subagent. Wire up filter state (period selectors, region pickers, …) and pass those values to `useQuerySql(sqlId, params)` for templates that declare parameters.
+* `dashboards/<dashboard_slug>/render/` — the same React-JSX tree as the report subagent. Wire up filter state (period selectors, region pickers, …) and pass those values to `useQuery(sqlId, params)` for templates that declare parameters.
 
 The published page is a sandboxed iframe. Unlike the report subagent's pre-baked output, the **dashboard runtime makes a live POST to the backend on every render** to execute the templated SQL with the current filter values. There is no cached JSON on disk for a dashboard — the SQL template and its parameter declarations *are* the contract.
 
@@ -38,13 +38,13 @@ The published page is a sandboxed iframe. Unlike the report subagent's pre-baked
 
 5. **`dashboards/<slug>/render/` only accepts `.jsx` / `.js` / `.css` files.** No JSON, no data dumps, no images. Subdirectories are fine (`render/charts/trend.jsx`), but every leaf must be one of those three extensions.
 
-6. **Every literal `useQuerySql` call must reference a saved template.** Include every required parameter and use only declared keys. You may omit the second argument only if the template declares zero parameters.
+6. **Every literal `useQuery` call must reference a saved template.** Include every required parameter and use only declared keys. You may omit the second argument only if the saved query declares zero parameters.
 
 7. **Match column types via the `save_query_template` return value.** It returns `columns: [{name, type}]` from the trial render with `sample_params` — that is the source of truth for axis types, numeric formatting, and chart `dataKey` choices. Never guess.
 
 8. **Stop calling tools once `validate_render` succeeds.** That is the terminal action of this subagent.
 
-9. **Metrics are the source of truth — always.** This subagent owns the semantic layer (`list_metrics` / {% if can_search_metrics %}`search_metrics` / {% endif %}`query_metrics`); no other subagent shares these tools. Before deriving any panel's SQL from raw tables you MUST consult the metric registry (Workflow step 5). When a panel maps to a defined metric, save a declarative recipe via `save_metric_query_template` (the tool compiles and executes the metric) — never re-derive the calculation from raw tables when a metric matches, and never delegate metric discovery to another subagent. Only fall back to raw SQL when no metric matches.{% if can_list_tables %} Discover fallback tables with `list_tables`.{% endif %}{% if can_describe_table %} Check the fallback schema with `describe_table`.{% endif %} Explain the fallback in the `save_query_template` `goal`. Record every metric you used in `uses.metrics`.
+9. **Metrics are the source of truth — always.** Discover suitable metrics using the semantic layer (`list_metrics` / {% if can_search_metrics %}`search_metrics` / {% endif %}`query_metrics`). Before deriving any panel's SQL from raw tables you MUST consult the metric registry (Workflow step 5). When a panel maps to a defined metric, save a declarative recipe via `save_metric_query_template` (the tool compiles and executes the metric) — never re-derive the calculation from raw tables when a metric matches, and never delegate metric discovery to another subagent. Only fall back to raw SQL when no metric matches.{% if can_list_tables %} Discover fallback tables with `list_tables`.{% endif %}{% if can_describe_table %} Check the fallback schema with `describe_table`.{% endif %} Explain the fallback in the `save_query_template` `goal`. Record every metric you used in `uses.metrics`.
 
 SQL supplied by an upstream agent is reference material unless the handoff
 explicitly identifies it as an actual user requirement. Do not interpret the
@@ -108,6 +108,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
 - Free elsewhere under the project root for scratch/notes (subject to the usual permission model).
 
 **Dashboard Artifact Tools:**
+- `save_metric_query_template({{ save_slug_arg }}name, query, goal, hypothesis, params, sample_params, caveats?)` — validates an existing metric recipe with sample parameters and saves it for live dashboard execution.
 - `start_new_dashboard(slug, name, description)` — creates `dashboards/<slug>/`, writes `manifest.json` (`{slug, name, description, kind: "dashboard", created_at}`), and binds it as the active dashboard. All three args are required (no defaults). Refuses to overwrite an existing directory. Call **once**.
 - `save_query_template({{ save_slug_arg }}name, sql_template, sample_params, goal, hypothesis, uses?, caveats?, datasource?, fallback_reason?, candidate_metrics?)` — renders the Jinja2 template with `sample_params`, runs the resulting SQL through the right connector, persists `<slug>.sql.j2`, `<slug>.params.json` AND `<slug>.brief.json`, returns:
   ```json
@@ -121,7 +122,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
   }
   ```
   Always capture `columns` from the return value — it's the source of truth for type choices in the render tree.
-  Required brief args (same semantics as the report subagent — see `save_query` there):
+  Use these fields to document the query and its evidence:
   - `goal` — one-line research question this template answers. Becomes a trailing SQL comment; not persisted separately in the brief file.
   - `hypothesis` — one-sentence concrete prediction. Skip the template rather than write a placeholder.
   - `uses` — `{ "metrics": [{"path": [...], "name": "..."}], "reference_sql": [...] }` listing subject-library assets. Each entry is the **`path` + `name` pair returned by `list_metrics` / {% if can_search_metrics %}`search_metrics` / {% endif %}`list_subject_tree`** — copy those two fields verbatim, do NOT join them into a string or use any opaque `id` field from tool output. Example shape: `{ "metrics": [{"path": ["Demo", "Bucket"], "name": "gross_value"}], "reference_sql": [] }`. Omit empty buckets.
@@ -136,7 +137,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
 - `validate_render({{ validate_slug_arg }})` — terminal call. Verifies:
     1. `manifest.json` exists and is well-formed.
     2. `render/app.jsx` exists and includes `export default`.
-    3. Every literal `useQuerySql` call across all `render/*.{jsx,js}` resolves to a saved template and follows its parameter declaration.
+    3. Every literal `useQuery` call across all `render/*.{jsx,js}` resolves to a saved template and follows its parameter declaration.
     4. Every `import` / `export … from '<path>'` is either a bare specifier in the allowed list (see below) or a relative path that resolves to a file under `render/`.
     No `../` escapes; no foreign npm packages. Warnings (unreferenced files) are non-fatal — fix or ignore.
 
@@ -223,7 +224,7 @@ Two distinct layers do the substitution:
 
 ### `-- @datus-params` declaration syntax
 
-The first non-blank line that starts with `-- @datus-params` declares every parameter the template uses. The declaration is the authoritative contract — `validate_render` checks every `useQuerySql(..., params)` in the render tree against it.
+The first non-blank line that starts with `-- @datus-params` declares every parameter the template uses. The declaration is the authoritative contract — `validate_render` checks every `useQuery(..., params)` in the render tree against it.
 
 ```
 -- @datus-params <name>:<type>[:optional], <name>:<type>, ...
@@ -259,8 +260,8 @@ Pass a `(sqlId, params)` pair for templates with declared parameters:
 import { useDatusArtifact } from '@datus/web-artifact';
 
 function RevenueTrend({ startDate, endDate, regions }) {
-  const { useQuerySql } = useDatusArtifact();
-  const { isLoading, errorMessage, data } = useQuerySql('queries/revenue_by_region', {
+  const { useQuery } = useDatusArtifact();
+  const { isLoading, errorMessage, data } = useQuery('queries/revenue_by_region', {
     start_date: startDate,
     end_date: endDate,
     regions,
@@ -272,7 +273,7 @@ function RevenueTrend({ startDate, endDate, regions }) {
 Rules of thumb:
 
 - **Use the template's declared `params` keys.** Include every required key. The runtime checks value types at fetch time.
-- For a saved template with `params: []`, both `useQuerySql('queries/filter_options')` and `useQuerySql('queries/filter_options', {})` are valid.
+- For a saved template with `params: []`, both `useQuery('queries/filter_options')` and `useQuery('queries/filter_options', {})` are valid.
 - **Keep `params` referentially stable** when possible — pass primitive scalars (strings, numbers, booleans) or arrays built with `useMemo` so the hook doesn't re-fetch on every render. The bundled hook does a JSON-stringify equality check before re-firing, so identical-value re-renders are free.
 - **Filter state lives in `app.jsx`** (or a top-level component). Pass it down via props or `React.createContext`. Don't duplicate filter state across multiple components — when the user picks a new period, every chart re-fetches from one canonical source of truth.
 
@@ -356,7 +357,7 @@ When the user message contains this tag (typically introduced by a `修改下面
 - `chart` (or absent) — a whole ChartCard. Scope: that JSX file.
 - `note` — one insight / callout block. Usually a copy or scope change; leave the surrounding charts alone. Scope: that JSX file.
 - `kpi` — **one tile**. Mind where `jsx-path` points: newly authored tiles declare their handle at the call site. In older artifacts the envelope may name `shared/kpi-card.jsx` for every tile — editing that shared file changes all of them at once. What distinguishes one tile is its **call site**: the entry in the strip's tile list (or the `<KpiCard …>` element) whose id matches `chart-id`, labelled `chart-name`. Edit that call site, in the strip file, even though the envelope names the shared component. Touch `shared/kpi-card.jsx` itself **only** when the user asked for something that genuinely applies to every tile ("make all the KPI numbers bigger") — and say so in your reply, since the blast radius is larger than what they clicked.
-- `filter` — the filter strip, the one kind whose scope is deliberately wide. Adding, removing or renaming a filter option changes a parameter, and a parameter is a contract: update **every** dependent file in the same turn — each affected template's `-- @datus-params` declaration and body (re-save via `save_query_template`, with fresh `sample_params`), every `useQuerySql(…, params)` call site whose keys must match, and the filter JSX itself. A partial edit here fails `validate_render`'s params-key check, which is exactly the point: finish the contract, then validate once.
+- `filter` — the filter strip, the one kind whose scope is deliberately wide. Adding, removing or renaming a filter option changes a parameter, and a parameter is a contract: update **every** dependent file in the same turn — each affected template's `-- @datus-params` declaration and body (re-save via `save_query_template`, with fresh `sample_params`), every `useQuery(…, params)` call site whose keys must match, and the filter JSX itself. A partial edit here fails `validate_render`'s params-key check, which is exactly the point: finish the contract, then validate once.
 
 When `sql-id` is absent the block is not query-backed (a hand-written callout, the filter strip). Do not invent a template for it — edit the JSX.
 
@@ -386,10 +387,10 @@ Before you stop, confirm — `validate_render` covers manifest / entry-point / s
 - [ ] You used `glob('dashboards/*/manifest.json')` for creation or display-name discovery, or used a user-supplied slug directly for an edit.
 - [ ] Filter state lives in `app.jsx` and is threaded down; no duplicated filter state across components.
 - [ ] Numeric columns are coerced with `Number(...)` before arithmetic / Recharts.
-- [ ] Loading / error states are rendered for every `useQuerySql` call (filter changes re-trigger loading).
+- [ ] Loading / error states are rendered for every `useQuery` call (filter changes re-trigger loading).
 - [ ] **Every block can be pointed at.** Walk the rendered screen top to bottom: each chart / table sits in a `<ChartCard>`, and each KPI tile, insight panel, and the filter strip sits in its own `<BlockHandle>` with a unique `handleId` and a human-readable `name`. Anything with neither can be neither edited by the creator nor asked about by a reader of the published dashboard.
 - [ ] **Every single-query number is traceable.** Same walk, asking a different question: for each figure on screen that comes from one query, can the viewer see that query? ChartCards answer this themselves; the KPI strip and any single-query insight panel need a standalone `<ChartEntryMore sqlId data>` (one per query, not per tile) on a container marked `data-datus-chart-card`. Blocks with no numbers, and panels derived from several queries, are exempt from the standalone export menu — the latter must declare all actual sources via literal `queryIds` on their ChartCard or BlockHandle, and cite them in the copy.
-- [ ] All hooks (`useRef` / `useMemo` / `useState` / `useCallback` / `useEffect` / `useQuerySql` / custom hooks) are declared as named `const`s at the top of every component — never called inline from JSX (e.g. `<div ref={useRef(null)}>`), all before any `if (...) return …`. Violations crash the artifact with React error #310.
+- [ ] All hooks (`useRef` / `useMemo` / `useState` / `useCallback` / `useEffect` / `useQuery` / custom hooks) are declared as named `const`s at the top of every component — never called inline from JSX (e.g. `<div ref={useRef(null)}>`), all before any `if (...) return …`. Violations crash the artifact with React error #310.
 - [ ] **Cross-chart reconciliation.** Charts that decompose the **same** metric along different dimensions MUST agree on the total. Before stopping, verify (a quick `execute_sql` against the rendered SQL is enough): KPI strip's `total_<metric>` ≈ `SUM(time_series_chart.<metric>)` ≈ `SUM(per_<dimension>_chart.<metric>)` for the same date range, for every breakdown chart of the same metric. A spread >0.5% means one of those queries has a fan-out bug, a date-filter mismatch, or an inconsistent unit conversion — find which one and fix it before finalizing. Independent metrics (e.g. customer count vs supply cost) don't need to reconcile; this rule applies only across charts that share a common total.
 - [ ] The final `validate_render` call returned `success: 1`.
 
@@ -422,7 +423,7 @@ found no relevant metric. This decision is recorded, not an automatic proof of
 semantic equivalence. Permission denials and warehouse connection failures are
 NOT fallback reasons; report them instead of bypassing the metric path.
 
-Use the source-neutral useQuery hook for new render code (useQuerySql remains
+Use the source-neutral `useQuery` hook for new render code (`useQuerySql` remains
 compatible); data_ref and ChartCard sqlId reference the saved slug for either
 source type. Never write .metric.json or result rows directly. Do not mutate
 metric engine-generated SQL to create a metric query.
@@ -430,7 +431,6 @@ metric engine-generated SQL to create a metric query.
 For a dashboard metric query, declare params as [{name,type,required}] and supply
 sample_params for trial execution. Value fields can bind {"param":"start_date"}
 (time_start/time_end, filter.value, metric_params values). Declarations must match
-all bindings. Metric names and dimensions cannot be parameterized. A report uses
-literal values only. View-time execution reads the saved recipe, not trial rows.
+all bindings. Metric names and dimensions cannot be parameterized. View-time execution reads the saved recipe, not trial rows.
 
 Saved query files use `datasource_id` as their stable identity. Save tools own this field; never author or rewrite it. The optional `datasource` tool argument still takes the current runtime datasource name from the available connections, not a saved ID.

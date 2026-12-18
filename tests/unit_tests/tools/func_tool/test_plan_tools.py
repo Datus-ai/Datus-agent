@@ -3,6 +3,7 @@
 """Unit tests for plan_tools module - CI level, zero external dependencies."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -535,6 +536,22 @@ def _make_plan_node(tmp_path, *, plan_active=True, auto_execute=False, broker="d
 
 
 class TestConfirmPlanTool:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["", "   \n\t  "], ids=["empty", "whitespace"])
+    @pytest.mark.parametrize("auto_execute", [False, True], ids=["interactive", "auto-execute"])
+    async def test_blank_plan_keeps_mode_active_without_preview_or_approval(self, tmp_path, content, auto_execute):
+        node = _make_plan_node(tmp_path, auto_execute=auto_execute)
+        Path(node.plan_file_path).write_text(content, encoding="utf-8")
+        result = await ConfirmPlanTool(node).confirm_plan()
+
+        observed = {
+            "success": result.success,
+            "previews": node.interaction_broker.send.await_count,
+            "approval_requests": node.interaction_broker.request.await_count,
+            "deactivations": node.deactivate_plan_mode.call_count,
+        }
+        assert observed == {"success": 0, "previews": 0, "approval_requests": 0, "deactivations": 0}
+
     @pytest.mark.asyncio
     async def test_auto_execute_skips_user_interaction(self, tmp_path):
         node = _make_plan_node(tmp_path, auto_execute=True)
