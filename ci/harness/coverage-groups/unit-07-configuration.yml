@@ -1,0 +1,20 @@
+execution:
+  unit_rules:
+    - id: datus-conf
+      paths: [datus/conf/]
+      targets: [tests/unit_tests/configuration/]
+    - id: datus-configuration
+      paths:
+        - datus/configuration/
+      targets:
+        - tests/unit_tests/
+      fallback: true
+      rationale: Configuration types and package exports are shared by every runtime layer.
+    - id: datus-gateway
+      paths:
+        - datus/gateway/
+      targets:
+        - tests/unit_tests/api/services/test_chat_task_manager.py
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/gateway/
+        - tests/unit_tests/utils/

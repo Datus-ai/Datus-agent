@@ -1,0 +1,36 @@
+execution:
+  impact_rules:
+    - id: sql-policy-host
+      paths:
+        - datus/plugins/
+        - datus/tools/policy_runtime.py
+        - datus/tools/func_tool/database.py
+        - datus/tools/db_tools/
+        - datus/tools/semantic_tools/dosi/
+        - datus/api/auth/
+        - datus/api/routes/chat_routes.py
+        - datus/cli/plugin_service.py
+        - datus/cli/plugin_cli.py
+        - datus/configuration/agent_config.py
+        - tests/integration/conftest.py
+        - tests/integration/plugins/test_sql_policy_plugin.py
+        - tests/conftest.py
+        - pyproject.toml
+        - uv.lock
+        - ci/harness/coverage-map.yml
+        - ci/harness/coverage-groups/
+        - ci/harness/coverage_map.py
+        - ci/harness/test_plan.py
+        - ci/plan-product-tests.py
+        - ci/harness/sql-policy-host.json
+        - ci/sql_policy_gate.py
+        - ci/sql_policy_release.py
+        - ci/release_artifact.py
+        - ci/pytest_gate_plugin.py
+        - ci/stage_harness.py
+        - ci/run-nightly-tests.sh
+        - .github/workflows/merge-queue.yml
+        - .github/workflows/run-nightly.yml
+      required_targets:
+        - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
+      nightly_groups: [SQL Policy Plugin Tests]

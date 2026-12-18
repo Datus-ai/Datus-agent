@@ -1,0 +1,11 @@
+execution:
+  unit_rules:
+    - id: datus-observability
+      paths:
+        - datus/observability/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+        - tests/unit_tests/utils/

@@ -1,0 +1,61 @@
+execution:
+  unit_rules:
+    - id: mcp-api
+      paths:
+        - datus/api/services/mcp_service.py
+        - datus/api/models/mcp_models.py
+        - datus/api/routes/mcp_routes.py
+      targets:
+        - tests/unit_tests/api/services/test_datus_service.py
+        - tests/unit_tests/api/services/test_mcp_service.py
+        - tests/unit_tests/api/services/test_services_init.py
+        - tests/unit_tests/test_mcp_server.py
+    - id: cli-styles
+      paths:
+        - datus/cli/cli_styles.py
+      targets:
+        - tests/unit_tests/cli/screen/
+        - tests/unit_tests/cli/test_cli_styles.py
+        - tests/unit_tests/cli/test_language_app.py
+        - tests/unit_tests/cli/test_list_selector_app.py
+        - tests/unit_tests/cli/tui/
+    - id: cli-language
+      paths:
+        - datus/cli/language_commands.py
+        - datus/cli/language_app.py
+      targets:
+        - tests/unit_tests/cli/test_language_app.py
+        - tests/unit_tests/cli/test_language_commands.py
+    - id: mcp-model-results
+      paths:
+        - datus/models/mcp_result_extractors.py
+        - datus/models/mcp_utils.py
+      targets:
+        - tests/unit_tests/models/test_mcp_result_extractors.py
+        - tests/unit_tests/models/test_mcp_utils.py
+        - tests/unit_tests/tools/mcp_tools/
+    - id: model-runtime
+      paths:
+        - datus/models/base.py
+        - datus/models/openai_compatible.py
+        - datus/models/litellm_adapter.py
+        - datus/models/sdk_patches.py
+        - datus/models/observed_model.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+        - tests/unit_tests/tools/
+    - id: reference-templates
+      paths:
+        - datus/tools/func_tool/reference_template_tools.py
+        - datus/storage/reference_template/
+      targets:
+        - tests/unit_tests/agent/node/test_chat_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
+        - tests/unit_tests/agent/node/test_sql_summary_agentic_node.py
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/storage/reference_template/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/func_tool/test_reference_template_tools.py

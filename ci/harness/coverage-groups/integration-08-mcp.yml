@@ -1,0 +1,20 @@
+execution:
+  integration_rules:
+    - id: mcp
+      paths:
+        - datus/mcp_server.py
+        - datus/models/mcp_utils.py
+        - datus/tools/func_tool/context_search.py
+        - datus/tools/func_tool/database.py
+        - datus/tools/func_tool/date_parsing_tools.py
+        - datus/tools/func_tool/filesystem_tools.py
+        - datus/tools/func_tool/platform_doc_search.py
+        - datus/tools/func_tool/reference_template_tools.py
+        - datus/tools/func_tool/semantic_tools.py
+        - datus/tools/mcp_tools/
+        - datus/tools/registry/
+        - datus/utils/image_content.py
+        - datus/utils/mcp_decorators.py
+        - datus/utils/mcp_execution.py
+      targets:
+        - tests/integration/tools/test_mcp_acceptance.py

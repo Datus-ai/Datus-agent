@@ -1,0 +1,142 @@
+flow_groups:
+  quality_and_ops:
+    description: Validation, observability, provider compatibility, benchmark, and release-confidence operations.
+    flows:
+      - id: quality_and_ops.validation
+        title: Validation framework
+        priority: p1
+        quality_sensitive: false
+        docs:
+          - docs/integration/validation.md
+        entrypoints:
+          - Validation hooks
+          - Validation report generation
+        contracts:
+          - Built-in validation checks and reports remain deterministic.
+          - Validation target extraction stays compatible with documented usage.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/validation/test_report.py
+              - tests/unit_tests/validation/test_target_extractor.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_validation_hook_agentic.py::TestValidationHookRealLLM::test_created_table_is_collected_and_validated
+            notes: Require a successful real-model table creation and validation report.
+          weekly_benchmark:
+            status: not_applicable
+        gaps: []
+
+      - id: quality_and_ops.benchmark
+        title: Benchmark and evaluation
+        priority: p0
+        quality_sensitive: true
+        docs:
+          - docs/benchmark/benchmark_manual.md
+          - docs/configuration/benchmark.md
+        entrypoints:
+          - Benchmark CLI
+          - Weekly benchmark workflow
+          - Multi-round benchmark utilities
+        contracts:
+          - Benchmark configuration remains parseable and runnable.
+          - Weekly benchmark reports quality, efficiency, and diagnostics for selected scenarios.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/test_multi_round_benchmark.py
+              - tests/unit_tests/utils/test_benchmark_utils.py
+              - tests/unit_tests/utils/test_benchmark_evaluation.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_benchmark_live.py::test_benchmark_and_eval_score_generated_sql
+            notes: Run benchmark and evaluation on an isolated SQLite task. Weekly runs own the full quality dataset.
+          weekly_benchmark:
+            status: covered
+            notes: datus-benchmark weekly workflow runs the scenario-level benchmark.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/263
+
+      - id: quality_and_ops.observability
+        title: Observability and trace correlation
+        priority: p1
+        quality_sensitive: true
+        docs:
+          - docs/develop/observability.md
+          - docs/training/llm_trace_usage.md
+        entrypoints:
+          - Langfuse tracing
+          - LangSmith tracing
+          - OTLP/Datadog tracing
+          - Nightly and benchmark artifacts
+        contracts:
+          - Tracing setup is optional and degrades safely when credentials are missing.
+          - Trace references can be correlated with nightly and benchmark artifacts.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/observability/test_manager.py
+              - tests/unit_tests/observability/test_openai_agents.py
+              - tests/unit_tests/ci/test_nightly_tracing_boundaries.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[braintrust]
+              - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[otlp]
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
+            notes: Require a retrievable Langfuse observation for a passing required test and successful exports to Braintrust and the local OTLP receiver.
+          weekly_benchmark:
+            status: covered
+            notes: datus-benchmark collects Langfuse trace summaries after PR #36.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: quality_and_ops.provider_compatibility
+        title: Model/provider compatibility
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/configuration/agent.md
+          - docs/cli/other_commands.md
+        entrypoints:
+          - Provider catalog
+          - Model command
+          - Per-request model/language/effort override
+          - Provider health nightly tests
+        contracts:
+          - Provider catalog resolution and model filtering stay deterministic.
+          - Real provider health smoke is separated from deterministic harness correctness.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/cli/test_provider_model_catalog.py
+              - tests/unit_tests/models/test_openai_compatible.py
+              - tests/unit_tests/models/test_litellm_adapter.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_interactive_init.py::test_deepseek_connectivity
+              - tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge
+              - tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction
+            nodeids:
+              - tests/integration/models/test_deepseek_model.py
+            notes: The configured DeepSeek model must answer the per-run challenge through the production model factory.
+          weekly_benchmark:
+            status: covered
+            notes: Weekly benchmark records model/target metadata for quality trend tracking.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910

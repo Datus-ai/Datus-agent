@@ -1,0 +1,4 @@
+execution:
+  impact_rules:
+    - id: ci-selection
+      paths: [ci/, .github/workflows/]

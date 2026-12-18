@@ -1,0 +1,209 @@
+execution:
+  unit_rules:
+    - id: leaf-models-litellm-model
+      paths:
+        - datus/models/litellm_model.py
+        - datus/models/responses_model.py
+        - datus/models/tool_result_stream.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+        - tests/unit_tests/tools/
+      rationale: Retain model, observability, node and API callers within the existing model-runtime consumer boundary.
+    - id: leaf-tools-func-tool-semantic-tools
+      paths:
+        - datus/tools/func_tool/semantic_tools.py
+        - datus/tools/func_tool/generation_tools.py
+      targets:
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/hooks/test_metric_hooks.py
+        - tests/unit_tests/api/services/test_agent_service.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_database_service.py
+        - tests/unit_tests/api/services/test_explorer_service.py
+        - tests/unit_tests/api/services/test_semantic_model_diff.py
+        - tests/unit_tests/cli/test_bootstrap_app.py
+        - tests/unit_tests/cli/test_bootstrap_bi_commands.py
+        - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
+        - tests/unit_tests/cli/test_bootstrap_streams.py
+        - tests/unit_tests/cli/test_bootstrap_subagent.py
+        - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+        - tests/unit_tests/cli/test_interactive_init.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/cli/test_repl.py
+        - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/storage/metric/
+        - tests/unit_tests/storage/semantic_dataset/
+        - tests/unit_tests/storage/semantic_model/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_generation_tools.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_osi_target_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_discovery_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_editing_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
+        - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
+        - tests/unit_tests/tools/mcp_tools/
+        - tests/unit_tests/tools/permission/
+        - tests/unit_tests/tools/proxy/
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/tools/semantic_tools/
+        - tests/unit_tests/utils/test_metric_artifact_models.py
+      rationale: Retain all nodes, Dosi/OSI tools, authoring/reconcile stores, MCP/registry, API services, bootstrap
+        and permission/review callers.
+    - id: leaf-tools-func-tool-semantic-plan-file-tools
+      paths:
+        - datus/tools/func_tool/semantic_plan_file_tools.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/hooks/test_metric_hooks.py
+        - tests/unit_tests/api/routes/test_chat_routes.py
+        - tests/unit_tests/api/services/test_agent_service.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_database_service.py
+        - tests/unit_tests/api/services/test_explorer_service.py
+        - tests/unit_tests/api/services/test_semantic_model_diff.py
+        - tests/unit_tests/cli/test_bootstrap_app.py
+        - tests/unit_tests/cli/test_bootstrap_bi_commands.py
+        - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
+        - tests/unit_tests/cli/test_bootstrap_streams.py
+        - tests/unit_tests/cli/test_bootstrap_subagent.py
+        - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+        - tests/unit_tests/cli/test_interactive_init.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/cli/test_repl.py
+        - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/storage/metric/
+        - tests/unit_tests/storage/semantic_dataset/
+        - tests/unit_tests/storage/semantic_model/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_generation_tools.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_osi_target_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_discovery_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_editing_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
+        - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
+        - tests/unit_tests/tools/func_tool/test_sub_agent_task_tool.py
+        - tests/unit_tests/tools/mcp_tools/
+        - tests/unit_tests/tools/permission/
+        - tests/unit_tests/tools/proxy/
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/tools/semantic_tools/
+        - tests/unit_tests/utils/test_metric_artifact_models.py
+      rationale: Retain all nodes, Dosi/OSI tools, authoring/reconcile stores, MCP/registry, API services, bootstrap
+        and permission/review callers.
+    - id: leaf-tools-semantic-tools-dosi-runtime
+      paths:
+        - datus/tools/semantic_tools/dosi/runtime.py
+        - datus/tools/semantic_tools/dosi/engine.py
+        - datus/tools/semantic_tools/policy_executor.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/hooks/test_metric_hooks.py
+        - tests/unit_tests/api/routes/test_chat_routes.py
+        - tests/unit_tests/api/services/test_agent_service.py
+        - tests/unit_tests/api/services/test_cli_service.py
+        - tests/unit_tests/api/services/test_cli_service_policy.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_database_service.py
+        - tests/unit_tests/api/services/test_explorer_service.py
+        - tests/unit_tests/api/services/test_semantic_model_diff.py
+        - tests/unit_tests/cli/test_bash_mode.py
+        - tests/unit_tests/cli/test_bootstrap_app.py
+        - tests/unit_tests/cli/test_bootstrap_bi_commands.py
+        - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
+        - tests/unit_tests/cli/test_bootstrap_streams.py
+        - tests/unit_tests/cli/test_bootstrap_subagent.py
+        - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+        - tests/unit_tests/cli/test_interactive_init.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/cli/test_repl.py
+        - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/models/test_session_manager.py
+        - tests/unit_tests/models/test_sqlite_session.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/storage/metric/
+        - tests/unit_tests/storage/semantic_dataset/
+        - tests/unit_tests/storage/semantic_model/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/func_tool/test_dashboard_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_database.py
+        - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_generation_tools.py
+        - tests/unit_tests/tools/func_tool/test_hana_adapter.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_osi_target_tools.py
+        - tests/unit_tests/tools/func_tool/test_report_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_discovery_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_editing_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
+        - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
+        - tests/unit_tests/tools/mcp_tools/
+        - tests/unit_tests/tools/permission/
+        - tests/unit_tests/tools/proxy/
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/tools/semantic_tools/
+        - tests/unit_tests/tools/test_policy_runtime.py
+        - tests/unit_tests/tools/test_read_observer.py
+        - tests/unit_tests/tools/test_sql_read_context.py
+        - tests/unit_tests/utils/test_adapter_sql_analysis.py
+        - tests/unit_tests/utils/test_metric_artifact_models.py
+      rationale: Retain native engine reuse, all nodes, semantic tools, model/profile config, database services and
+        policy execution contracts.
+    - id: leaf-tools-func-tool-metric-artifact-tools
+      paths:
+        - datus/tools/func_tool/metric_artifact_tools.py
+        - datus/tools/func_tool/dashboard_artifact_tools.py
+        - datus/tools/func_tool/report_artifact_tools.py
+        - datus/tools/func_tool/_visual_artifact_target.py
+        - datus/tools/func_tool/_artifact_filesystem_base.py
+      targets:
+        - tests/unit_tests/agent/node/test_ask_artifact_agentic_node.py
+        - tests/unit_tests/agent/node/test_dashboard_html_renderer.py
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_report_html_renderer.py
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/agent/node/test_visual_artifact_finalize.py
+        - tests/unit_tests/agent/node/visual_artifact/
+        - tests/unit_tests/api/routes/test_dashboard_routes.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_explorer_service.py
+        - tests/unit_tests/api/services/test_report_service.py
+        - tests/unit_tests/api/test_deps.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/prompts/
+        - tests/unit_tests/tools/func_tool/test_dashboard_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_fs_path_policy.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_report_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/func_tool/test_visual_artifact_cards.py
+        - tests/unit_tests/tools/func_tool/test_visual_artifact_helpers.py
+        - tests/unit_tests/tools/func_tool/test_visual_artifact_target.py
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/utils/test_artifact_insight.py
+        - tests/unit_tests/utils/test_artifact_metadata.py
+        - tests/unit_tests/utils/test_metric_artifact_models.py
+      rationale: Retain mixin subclasses, report/dashboard nodes, published API query path, scoped filesystem and packaging
+        callers.

@@ -1,0 +1,51 @@
+execution:
+  unit_rules:
+    - id: datus-api-auth
+      paths:
+        - datus/api/auth/
+      targets:
+        - tests/unit_tests/api/
+    - id: datus-api-hooks
+      paths:
+        - datus/api/hooks/
+      targets:
+        - tests/unit_tests/api/
+    - id: datus-api-models
+      paths:
+        - datus/api/models/
+      targets:
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/api/
+        - tests/unit_tests/gateway/
+        - tests/unit_tests/tools/
+    - id: datus-api-routes
+      paths:
+        - datus/api/routes/
+      targets:
+        - tests/unit_tests/api/
+    - id: datus-api-services
+      paths:
+        - datus/api/services/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/gateway/adapters/test_wecom.py
+        - tests/unit_tests/gateway/test_bridge.py
+        - tests/unit_tests/models/
+        - tests/unit_tests/tools/
+    - id: datus-api-utils
+      paths: [datus/api/utils/]
+      targets: [tests/unit_tests/api/utils/, tests/unit_tests/api/test_deps.py]
+    - id: datus-api
+      paths:
+        - datus/api/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/gateway/
+        - tests/unit_tests/models/
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/

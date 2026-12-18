@@ -108,7 +108,8 @@ See [CLAUDE.md](CLAUDE.md) for development conventions, architecture patterns, a
 
 The `E2E admission` check compares each pull request or merge group with its
 merge base. For a new flow, tool or route detected by the gate, add a pytest
-case and map it to the owning flow or rule in `ci/harness/coverage-map.yml`.
+case and map it to the owning flow or rule in [coverage-groups](ci/harness/coverage-groups/).
+CI discovers [new group files](ci/harness/README.md#adding-coverage-groups) automatically.
 The gate runs selected local cases by ID and checks registration for cases that
 need a live provider. An empty selection starts no E2E suite.
 The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.

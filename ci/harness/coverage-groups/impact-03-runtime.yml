@@ -1,0 +1,31 @@
+execution:
+  impact_rules:
+    - id: model-runtime
+      paths: [datus/models/, conf/, pyproject.toml, uv.lock]
+      live_targets: [tests/integration/agent/test_core_live.py]
+    - id: agent-runtime
+      paths: [datus/agent/, datus/prompts/, datus/resources/skills/]
+      live_targets: [tests/integration/agent/test_core_live.py]
+    - id: tools-and-context
+      paths: [datus/tools/, datus/storage/, datus/utils/, datus/configuration/]
+      live_targets: [tests/integration/agent/test_core_live.py]
+    - id: storage-backends
+      paths:
+        - datus/storage/
+        - datus/configuration/agent_config.py
+        - pyproject.toml
+        - uv.lock
+        - tests/helpers/storage_acceptance.py
+        - tests/unit_tests/storage/test_feedback_store.py
+        - tests/integration/storage/test_postgresql_feedback_store.py
+        - tests/integration/storage/test_postgresql_semantic_kb.py
+      live_targets:
+        - tests/integration/agent/test_core_live.py
+        - tests/integration/storage/test_postgresql_feedback_store.py::test_postgresql_feedback_storage_write_read_update_and_delete
+      required_targets:
+        - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
+        - tests/integration/storage/test_postgresql_feedback_store.py::test_postgresql_feedback_storage_write_read_update_and_delete
+      nightly_groups: [PostgreSQL Agent Storage Tests]
+    - id: chat-lifecycle
+      paths: [datus/api/, datus/cli/, datus/schemas/, tests/integration/api/test_api_chat.py]
+      live_targets: [tests/integration/agent/test_core_live.py, tests/integration/api/test_api_chat.py]

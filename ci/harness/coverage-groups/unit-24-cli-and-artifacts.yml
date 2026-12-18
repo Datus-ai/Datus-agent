@@ -1,0 +1,95 @@
+execution:
+  unit_rules:
+    - id: leaf-cli-bootstrap-bi-streams
+      paths:
+        - datus/cli/bootstrap_bi_streams.py
+        - datus/cli/bootstrap_bi_commands.py
+      targets:
+        - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
+        - tests/unit_tests/cli/test_bootstrap_app.py
+        - tests/unit_tests/cli/test_bootstrap_bi_commands.py
+        - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
+        - tests/unit_tests/cli/test_bootstrap_streams.py
+        - tests/unit_tests/cli/test_bootstrap_subagent.py
+        - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+        - tests/unit_tests/cli/test_interactive_init.py
+        - tests/unit_tests/cli/test_repl.py
+        - tests/unit_tests/storage/semantic_model/
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
+      rationale: Retain bootstrap commands/streams/UI/subagents, REPL dispatch, helper nodes and semantic synchronization.
+    - id: leaf-cli-bootstrap-bi-subagents
+      paths:
+        - datus/cli/bootstrap_bi_subagents.py
+      targets:
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
+        - tests/unit_tests/cli/test_bootstrap_app.py
+        - tests/unit_tests/cli/test_bootstrap_bi_commands.py
+        - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
+        - tests/unit_tests/cli/test_bootstrap_streams.py
+        - tests/unit_tests/cli/test_bootstrap_subagent.py
+        - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+        - tests/unit_tests/cli/test_interactive_init.py
+        - tests/unit_tests/cli/test_repl.py
+        - tests/unit_tests/storage/semantic_model/
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
+        - tests/unit_tests/tools/skill_tools/test_skill_func_tool.py
+      rationale: Retain bootstrap commands/streams/UI/subagents, REPL dispatch, helper nodes and semantic synchronization.
+    - id: leaf-utils-sql-lineage
+      paths:
+        - datus/utils/sql_lineage.py
+      targets:
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/storage/lineage/
+        - tests/unit_tests/tools/func_tool/test_fs_path_policy.py
+        - tests/unit_tests/tools/func_tool/test_lineage_tools.py
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/utils/test_sql_lineage.py
+      rationale: Retain parser, storage analysis/graph/cache, tool wrapper, path policy and registry callers.
+    - id: leaf-tools-func-tool-lineage-tools
+      paths:
+        - datus/tools/func_tool/lineage_tools.py
+      targets:
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/storage/lineage/
+        - tests/unit_tests/tools/func_tool/test_fs_path_policy.py
+        - tests/unit_tests/tools/func_tool/test_hana_adapter.py
+        - tests/unit_tests/tools/func_tool/test_lineage_tools.py
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/utils/test_adapter_sql_analysis.py
+        - tests/unit_tests/utils/test_sql_lineage.py
+      rationale: Retain parser, storage analysis/graph/cache, tool wrapper, path policy and registry callers.
+    - id: leaf-utils-artifact-metadata
+      paths:
+        - datus/utils/artifact_metadata.py
+        - datus/utils/artifact_insight.py
+      targets:
+        - tests/unit_tests/agent/node/test_ask_artifact_agentic_node.py
+        - tests/unit_tests/agent/node/test_dashboard_html_renderer.py
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_report_html_renderer.py
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/agent/node/test_visual_artifact_finalize.py
+        - tests/unit_tests/agent/node/visual_artifact/
+        - tests/unit_tests/api/routes/test_dashboard_routes.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_explorer_service.py
+        - tests/unit_tests/api/services/test_report_service.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/tools/func_tool/test_dashboard_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
+        - tests/unit_tests/tools/func_tool/test_fs_path_policy.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_report_artifact_tools.py
+        - tests/unit_tests/tools/func_tool/test_semantic_tools.py
+        - tests/unit_tests/tools/func_tool/test_visual_artifact_cards.py
+        - tests/unit_tests/tools/func_tool/test_visual_artifact_helpers.py
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/utils/test_artifact_insight.py
+        - tests/unit_tests/utils/test_artifact_metadata.py
+        - tests/unit_tests/utils/test_metric_artifact_models.py
+      rationale: Retain report/dashboard finalization, insight snapshots, artifact tools and API query consumers.

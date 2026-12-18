@@ -14,8 +14,7 @@ B. Per-flow issue sync — for every flow that is ``drift`` or a declared gap
 Whitelist: ``status in {manual, external, not_applicable}`` are deliberate,
 PR-reviewed non-coverage decisions and never produce an issue.
 
-The script is intentionally self-contained so the nightly job can publish a
-digest artifact without relying on separate design documentation.
+Use the same coverage map as PR selection, including new group files.
 """
 
 import argparse
@@ -25,6 +24,9 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Protocol
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci.harness.coverage_map import load_map as load_coverage_map  # noqa: E402
 
 # Statuses that mean "intentionally not auto-covered" — never flagged/issued.
 WHITELIST_STATUSES = {"manual", "external", "not_applicable"}
@@ -390,15 +392,6 @@ def load_json(path: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError):
         return {}
-
-
-def load_coverage_map(path: Path) -> dict[str, Any]:
-    import yaml
-
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} must contain a YAML mapping")
-    return data
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
