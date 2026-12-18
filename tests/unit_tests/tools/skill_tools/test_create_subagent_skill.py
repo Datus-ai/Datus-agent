@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import yaml
+from markdown_it import MarkdownIt
 
 from datus.tools.skill_tools.skill_config import SkillMetadata
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.tools.skill_tools.skill_registry import SkillRegistry
+from datus.utils.reference_paths import split_scope_reference
 
 ROOT = Path(__file__).parents[4]
 SKILL = ROOT / "datus/resources/skills/create-subagent/SKILL.md"
@@ -87,3 +89,22 @@ def test_create_subagent_skill_uses_subject_references_for_metric_and_sql_scope(
     assert "Refuse unresolved or ambiguous entries" in body
     assert "datasource-only visibility" in body
     assert "restore the complete pre-edit file" in body
+
+
+def test_create_subagent_yaml_examples_use_executable_exact_scope_references():
+    _, body = _parts()
+    blocks = [token for token in MarkdownIt().parse(body) if token.type == "fence" and token.info == "yaml"]
+    assert blocks, "Expected at least one YAML configuration example"
+    scopes = []
+    for block in blocks:
+        nodes = yaml.safe_load(block.content)["agent"]["agentic_nodes"]
+        assert nodes, f"No agentic_nodes in YAML example at line {block.map[0] + 1}"
+        for name, config in nodes.items():
+            for field in ("metrics", "sqls"):
+                raw = config.get("scoped_context", {}).get(field, [])
+                values = raw.split(",") if isinstance(raw, str) else raw
+                scopes.extend((name, field, value.strip()) for value in values)
+
+    assert {field for _, field, _ in scopes} == {"metrics", "sqls"}
+    invalid = [(name, field, value) for name, field, value in scopes if not split_scope_reference(value, field=field)]
+    assert invalid == [], f"Examples are not accepted as exact runtime scopes: {invalid}"

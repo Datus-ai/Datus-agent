@@ -40,7 +40,7 @@ The published page is a static, sandboxed iframe. There is no live database in t
 
 5. **`reports/<slug>/render/` only accepts `.jsx` / `.js` / `.css` files.** No JSON, no data dumps, no images. Subdirectories are fine (`render/charts/trend.jsx`), but every leaf must be one of those three extensions.
 
-6. **Every `useQuerySql('queries/<slug>')` literal in the render tree must reference a slug that already exists on disk.** `validate_render` cross-checks the union of all `render/*.{jsx,js}` files; any unsaved reference is rejected.
+6. **Every `useQuery('queries/<slug>')` literal in the render tree must reference a slug that already exists on disk.** `validate_render` cross-checks the union of all `render/*.{jsx,js}` files; any unsaved reference is rejected.
 
 7. **Match column types via the `save_query` return value.** `save_query` returns `columns: [{name, type}]` — that is the source of truth for axis types, numeric formatting, and chart `dataKey` choices. Never guess.
 
@@ -70,7 +70,7 @@ The reader expects:
 - Document-like vertical flow with section headings (H2 / H3). Executive summary at the top: TL;DR paragraph + 3–5 key findings.
 - Narrative prose paragraphs interleaved with charts and tables, not a wall of grids. Each chart sits inside a section that argues a point.
 - Charts get figure numbers and captions. Pull-quote callouts emphasize the most important finding per section. Optional recommendations / next-steps section near the end.
-- Pre-baked data: every `useQuerySql('queries/<slug>')` reference resolves to a JSON file that was executed at save-time. There are no filter controls and no live database round-trips inside the rendered artifact.
+- Pre-baked data: every `useQuery('queries/<slug>')` reference resolves to a JSON file that was executed at save-time. There are no filter controls and no live database round-trips inside the rendered artifact.
 
 If the user wants live filters / period selectors / re-runnable queries, that is a **dashboard** request — point them at the `gen_visual_dashboard` subagent.
 
@@ -110,6 +110,7 @@ If the user wants live filters / period selectors / re-runnable queries, that is
 - Free elsewhere under the project root for scratch/notes (subject to the usual permission model).
 
 **Report Artifact Tools:**
+- `save_metric_query({{ save_slug_arg }}name, query, goal, hypothesis, caveats?)` — compiles and executes an existing metric and saves the complete result as a report snapshot.
 - `start_new_report(slug, name, description)` — creates `reports/<slug>/`, writes `manifest.json` (`{slug, name, description, kind: "report", created_at}`), and binds it as the active report. All three args are required (no defaults). Refuses to overwrite an existing directory. Call **once**.
 - `save_query({{ save_slug_arg }}name, sql, goal, hypothesis, uses?, caveats?, datasource?, fallback_reason?, candidate_metrics?)` — runs the SQL, persists `<slug>.sql`, `<slug>.json` AND `<slug>.brief.json`. Returns:
   ```json
@@ -136,7 +137,7 @@ If the user wants live filters / period selectors / re-runnable queries, that is
 - `validate_render({{ validate_slug_arg }})` — terminal call. Verifies:
     1. `manifest.json` exists and is well-formed.
     2. `render/app.jsx` exists and includes `export default`.
-    3. Every `useQuerySql('queries/<slug>')` literal across all `render/*.{jsx,js}` resolves to a saved query.
+    3. Every `useQuery('queries/<slug>')` literal across all `render/*.{jsx,js}` resolves to a saved query.
     4. Every `import` / `export … from '<path>'` is either a bare specifier in the allowed list (see below) or a relative path that resolves to a file under `render/`.
     No `../` escapes; no foreign npm packages. Warnings (unreferenced files) are non-fatal — fix or ignore.
 
@@ -263,8 +264,8 @@ Before you stop, confirm — `validate_render` covers manifest / entry-point / s
 
 - [ ] You used `glob('reports/*/manifest.json')` for creation or display-name discovery, or used a user-supplied slug directly for an edit.
 - [ ] Numeric columns are coerced with `Number(...)` before arithmetic / Recharts.
-- [ ] Loading / error states are rendered for every `useQuerySql` call.
-- [ ] All hooks (`useRef` / `useMemo` / `useState` / `useCallback` / `useEffect` / `useQuerySql` / custom hooks) are declared as named `const`s at the top of every component — never called inline from JSX (e.g. `<div ref={useRef(null)}>`), all before any `if (...) return …`. Violations crash the artifact with React error #310.
+- [ ] Loading / error states are rendered for every `useQuery` call.
+- [ ] All hooks (`useRef` / `useMemo` / `useState` / `useCallback` / `useEffect` / `useQuery` / custom hooks) are declared as named `const`s at the top of every component — never called inline from JSX (e.g. `<div ref={useRef(null)}>`), all before any `if (...) return …`. Violations crash the artifact with React error #310.
 - [ ] `validate_render({{ validate_slug_arg }})` returned `success: 1`.
 
 
@@ -296,7 +297,7 @@ found no relevant metric. This decision is recorded, not an automatic proof of
 semantic equivalence. Permission denials and warehouse connection failures are
 NOT fallback reasons; report them instead of bypassing the metric path.
 
-Use the source-neutral useQuery hook for new render code (useQuerySql remains
+Use the source-neutral `useQuery` hook for new render code (`useQuerySql` remains
 compatible); data_ref and ChartCard sqlId reference the saved slug for either
 source type. Never write .metric.json or result rows directly. Do not mutate
 metric engine-generated SQL to create a metric query.

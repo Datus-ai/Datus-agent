@@ -4,6 +4,7 @@
 """Unit tests for AgenticNode plan-mode persistence layer — CI tier."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -148,7 +149,7 @@ class TestSessionIdConstructorTriggersRestore:
         node = _make_chat_node(real_agent_config, session_id="chat_session_dddd")
 
         assert node.plan_mode_active is True
-        assert node.plan_file_path == "./.datus/plans/init.md"
+        assert node.plan_file_path == str(Path(anchor._resolve_workspace_root()).resolve() / ".datus/plans/init.md")
         assert node._plan_just_confirmed is False  # one-shot flag never restored
 
     def test_a_state_file_from_before_the_move_still_restores(self, chdir_tmp, real_agent_config):
