@@ -1932,6 +1932,8 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/prompts/test_skill_and_delegation_tool_contracts.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
@@ -1950,6 +1952,7 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/ci/
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/semantic_model/test_reconcile.py
         - tests/unit_tests/tools/
     - id: datus-tools-skill_tools
@@ -2634,6 +2637,7 @@ execution:
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/models/test_session_manager.py
         - tests/unit_tests/models/test_sqlite_session.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/
