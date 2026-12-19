@@ -5,7 +5,8 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci.harness.coverage_map import load_map  # noqa: E402
 
 
 def verify(coverage, manifest, trace_rows):
@@ -64,7 +65,7 @@ def main():
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--traces", type=Path, required=True)
     args = parser.parse_args()
-    coverage = yaml.safe_load((Path(__file__).with_name("coverage-map.yml")).read_text())
+    coverage = load_map()
     manifest = json.loads(args.manifest.read_text())
     traces = [json.loads(line) for line in args.traces.read_text().splitlines() if line.strip()]
     failures = verify(coverage, manifest, traces)

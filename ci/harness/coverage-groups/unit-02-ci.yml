@@ -1,0 +1,16 @@
+execution:
+  unit_rules:
+    - id: ci-code-quality-workflows
+      paths:
+        - .github/workflows/code-quality.yml
+        - .github/workflows/title-check.yml
+      targets: [tests/unit_tests/ci/test_code_quality_workflows.py]
+    - id: ci-release-readiness
+      paths: [ci/check_release_readiness.py]
+      targets: [tests/unit_tests/ci/test_check_release_readiness.py]
+    - id: ci-prepare-bird
+      paths: [ci/prepare_ci_bird.py]
+      targets: [tests/unit_tests/ci/test_prepare_ci_bird.py]
+    - id: ci-test-audit
+      paths: [ci/audit_tests.py, .github/workflows/test-audit.yml]
+      targets: [tests/unit_tests/ci/test_audit_tests.py]

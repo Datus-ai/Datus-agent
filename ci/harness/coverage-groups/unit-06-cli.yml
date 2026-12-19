@@ -1,0 +1,34 @@
+execution:
+  unit_rules:
+    - id: datus-cli-action_display
+      paths:
+        - datus/cli/action_display/
+      targets:
+        - tests/unit_tests/cli/
+    - id: datus-cli-screen
+      paths: [datus/cli/screen/]
+      targets: [tests/unit_tests/cli/screen/]
+    - id: datus-cli-tui
+      paths:
+        - datus/cli/tui/
+      targets:
+        - tests/unit_tests/cli/
+    - id: datus-cli-web
+      paths:
+        - datus/cli/web/
+      targets:
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+    - id: datus-cli
+      paths:
+        - datus/cli/
+      targets:
+        - tests/unit_tests/ci/test_skill_stream.py
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/test_main.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/

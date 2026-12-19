@@ -1,0 +1,80 @@
+execution:
+  unit_rules:
+    - id: datus-storage-document
+      paths:
+        - datus/storage/document/
+      targets:
+        - tests/unit_tests/api/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/tools/
+    - id: datus-storage-feedback
+      paths: [datus/storage/feedback/]
+      targets: [tests/unit_tests/storage/feedback/]
+    - id: datus-storage-metric
+      paths:
+        - datus/storage/metric/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+    - id: datus-storage-rdb
+      paths:
+        - datus/storage/rdb/
+      targets:
+        - tests/unit_tests/ci/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/storage/
+    - id: datus-storage-reference_sql
+      paths:
+        - datus/storage/reference_sql/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+    - id: datus-storage-schema_metadata
+      paths:
+        - datus/storage/schema_metadata/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/storage/
+    - id: datus-storage-semantic_model
+      paths:
+        - datus/storage/semantic_model/
+      targets:
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+    - id: datus-storage-task
+      paths:
+        - datus/storage/task/
+      targets:
+        - tests/unit_tests/api/
+        - tests/unit_tests/storage/task/
+    - id: datus-storage-vector
+      paths:
+        - datus/storage/vector/
+      targets:
+        - tests/unit_tests/storage/
+    - id: datus-storage
+      paths:
+        - datus/storage/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/ci/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/

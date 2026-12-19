@@ -1,0 +1,9 @@
+execution:
+  impact_rules:
+    - id: init-skill
+      paths: [datus/cli/init_commands.py, datus/cli/init_context.py, datus/resources/skills/init/, tests/integration/cli/test_init_live.py]
+      # The full nightly runs these in the dedicated DeepSeek init and capacity suite.
+      live_targets: []
+    - id: product-fixtures
+      paths: [tests/helpers/, tests/integration/agent/test_core_live.py]
+      live_targets: [tests/integration/agent/test_core_live.py]

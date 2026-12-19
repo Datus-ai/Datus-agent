@@ -1,0 +1,38 @@
+execution:
+  integration_rules:
+    - id: semantic
+      paths:
+        - datus/agent/semantic_authoring_session.py
+        - datus/agent/semantic_authoring_draft.py
+        - datus/api/__init__.py
+        - datus/api/models/__init__.py
+        - datus/api/services/__init__.py
+        - datus/tools/func_tool/database.py
+        - datus/api/models/base_models.py
+        - datus/api/models/explorer_models.py
+        - datus/api/services/dashboard_service.py
+        - datus/api/services/explorer_service.py
+        - datus/storage/__init__.py
+        - datus/storage/embedding_models.py
+        - datus/storage/semantic_dataset/
+        - datus/storage/semantic_model/
+        - datus/tools/func_tool/_artifact_filesystem_base.py
+        - datus/tools/func_tool/dashboard_artifact_tools.py
+        - datus/tools/func_tool/generation_evidence.py
+        - datus/tools/func_tool/generation_tools.py
+        - datus/tools/func_tool/metric_artifact_tools.py
+        - datus/tools/func_tool/report_artifact_tools.py
+        - datus/tools/func_tool/semantic_plan_file_tools.py
+        - datus/tools/func_tool/semantic_tools.py
+        - datus/tools/func_tool/semantic_verification_tools.py
+        - datus/tools/semantic_tools/
+        - datus/utils/artifact_files.py
+        - datus/utils/async_utils.py
+        - datus/utils/metric_artifact_models.py
+        - datus/utils/query_result_text.py
+      targets:
+        - tests/integration/tools/test_dosi_attribution.py
+        - tests/integration/tools/test_dosi_catalog_alignment.py
+        - tests/integration/tools/test_dosi_metric_requirements.py
+        - tests/integration/tools/test_dosi_query_filters.py
+        - tests/integration/tools/test_dosi_ontology.py

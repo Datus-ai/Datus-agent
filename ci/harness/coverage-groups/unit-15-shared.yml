@@ -1,0 +1,28 @@
+execution:
+  unit_rules:
+    - id: shared-test-infrastructure
+      paths:
+        - tests/conftest.py
+        - tests/helpers/
+        - tests/conf/
+        - tests/data/
+        - pytest.ini
+      targets: [tests/unit_tests/]
+      rationale: Shared fixtures, test configuration and datasets can affect every unit package.
+    - id: dependencies
+      paths:
+        - pyproject.toml
+        - uv.lock
+        - requirements.txt
+        - requirements-test.txt
+      targets: [tests/unit_tests/]
+      rationale: Dependency and pytest configuration changes affect all runtime contracts.
+    - id: runtime-config
+      paths:
+        - conf/
+        - datus/configuration/agent_config.py
+        - datus/configuration/agent_config_loader.py
+      targets:
+        - tests/unit_tests/
+      fallback: true
+      rationale: Runtime configuration, loading and overrides affect all agent, API, CLI, storage and model consumers.

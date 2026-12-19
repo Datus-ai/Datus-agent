@@ -57,9 +57,53 @@ reported as evidence without a platform-dependent memory threshold. These cases
 retain their existing `nightly` mark and are excluded from PR selection; the
 deterministic HTTP and database cases are selected through the existing map.
 
+## Adding coverage groups
+
+The root `coverage-map.yml` holds global metadata and documentation exclusions.
+Add a regular `.yml` or `.yaml` file directly under [coverage-groups](coverage-groups/).
+Use lowercase letters, digits, hyphens and underscores, starting with a letter or digit.
+CI assembles files in filename order. No index, generated file or workflow edit is needed.
+The numbers on existing files preserve list order during migration. New filenames need no number.
+
+Each file can contribute any combination of these sections.
+
+| Section | Contents | Example |
+| --- | --- | --- |
+| `flow_groups` | New named groups with their flows and evidence | [Onboarding](coverage-groups/flow-01-onboarding.yml) |
+| `execution.core_nodeids` | Mandatory pytest IDs | [Core](coverage-groups/core.yml) |
+| `execution.unit_rules` | Source ownership and unit test targets | [Agent](coverage-groups/unit-03-agent.yml) |
+| `execution.integration_rules` | Deterministic integration targets | [API](coverage-groups/integration-03-api.yml) |
+| `execution.impact_rules` | Product, service and Nightly requirements | [Runtime](coverage-groups/impact-03-runtime.yml) |
+| `unit_targets` | Additional tests for existing unit rule IDs | See below |
+
+For example, to register a new test against two existing owners, commit the test
+and add `coverage-groups/process-capture.yml` with the following content.
+
+```yaml
+unit_targets:
+  tests/unit_tests/ci/test_process_capture.py:
+    - datus-observability
+    - datus-tools-func_tool
+```
+
+The loader resolves these references after reading all files and includes a target
+only once per owner. The existing longest-path match still selects the unit owner.
+Define each group name, flow ID and core node ID once. Rule IDs must be unique
+within their rule type. An unknown owner, repeated YAML key, duplicate ID or
+invalid file fails validation.
+
+New flows still need a matching new integration or E2E case. PR admission reads
+each revision from Git, including older single-file bases. Any `Nightly-Exempt`
+trailer applies to the particular file declaring the flow, with the existing
+per-commit checks. Run the following check from the repository root before pushing.
+
+```sh
+uv run --no-project --with pyyaml python ci/harness/validate_coverage_map.py --strict
+```
+
 ## Selection and evidence
 
-`coverage-map.yml` contains mandatory `execution.core_nodeids`, unit ownership
+The assembled coverage map contains mandatory `execution.core_nodeids`, unit ownership
 rules and additive product impact rules. The 19 exact core nodeids run for runtime changes and changes to test selection,
 execution or shared fixtures. Ordinary CI/workflow changes and test-only changes
 select their owners without adding the runtime core. Core and affected tests execute in one pytest session with file-level
@@ -168,7 +212,7 @@ in merge-group runs.
 
 ## Full nightly E2E requirements
 
-For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
+For each flow gated by nightly, `coverage.nightly.required_e2e` in the owning [flow file](coverage-groups/) names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
 
 ### Accounts and runner services
 
@@ -186,7 +230,7 @@ Supply runtime credentials through the runner's protected nightly environment. U
 
 ## PR routing and merge queue
 
-`coverage-map.yml` owns `execution.integration_rules`: deterministic API, CLI,
+The integration files under [coverage-groups](coverage-groups/) define `execution.integration_rules` for deterministic API, CLI,
 storage, database, semantic and MCP targets and their source/consumer paths.
 `ci/harness/pr_test_plan.py` selects these groups by changed paths. Shared model/config/schema
 boundaries select all groups. Selecting the full unit suite alone does not select
