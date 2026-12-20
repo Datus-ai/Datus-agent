@@ -1,5 +1,8 @@
 # 语义模型
 
+!!! info "Dosi 语义层"
+    语义模型由 Datus 的语义层 [Dosi](https://dosi.datus.ai/) 负责编写规范与执行。完整的模型格式见 [Dosi 语义契约](https://dosi.datus.ai/semantics/)与[粒度](https://dosi.datus.ai/concepts/grain/)。
+
 语义模型把数据库的物理结构整理成可复用的业务概念。它告诉 Datus：哪些表或查询代表一个业务 dataset、字段的业务含义是什么、分析应该使用哪个时间字段，以及不同 dataset 可以如何关联。指标也定义在同一个模型中，详见[指标](metrics.md)。
 
 Datus 通过 Dosi 编写严格的 OSI YAML。YAML 文件是唯一事实来源；Knowledge Base 保存的是由 YAML 派生的可搜索投影，供 agent 和产品界面使用。

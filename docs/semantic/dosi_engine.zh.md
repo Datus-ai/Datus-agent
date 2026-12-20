@@ -1,5 +1,8 @@
 # Dosi 语义引擎
 
+!!! info "Dosi 语义层"
+    本页介绍 Datus 如何集成其语义层 [Dosi](https://dosi.datus.ai/)。引擎本身（语义契约、查询、归因、血缘、CLI、REST、MCP）请参阅 [Dosi 文档](https://dosi.datus.ai/)；初次接触可先读 [OSI 是什么、为什么用 Dosi](https://dosi.datus.ai/concepts/what-is-osi/)。
+
 Datus Agent 将 `dosi-engine` Python binding 作为锁定依赖内置。语义工具通过 `datus/tools/semantic_tools/dosi/` 中的运行时代码直接调用原生引擎。
 
 ## 安装
