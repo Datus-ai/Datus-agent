@@ -13,7 +13,7 @@
   <a href="https://datus.ai">官网</a> ·
   <a href="https://docs.datus.ai/zh/latest/">文档</a> ·
   <a href="https://docs.datus.ai/zh/latest/getting_started/Quickstart/">快速开始</a> ·
-  <a href="https://dosi.datus.ai/">Dosi</a> ·
+  <a href="https://dosi.datus.ai/"><strong>Dosi 语义层</strong></a> ·
   <a href="https://docs.datus.ai/zh/latest/release_notes/">发布日志</a>
 </p>
 
@@ -27,6 +27,28 @@
 
 Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数据管道、报告和看板的生成；每一次执行与修正都会沉淀为上下文，持续提升后续输出的准确性。整个体系在生态上保持开放与灵活：数据库、BI、调度、LLM 乃至团队自己的工具，都能以标准方式接入。
 
+> **由 [Dosi](https://dosi.datus.ai/) 驱动：Datus 的语义层。** Dosi 是 Datus 团队基于 [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/) 构建的开源语义引擎。Datus 负责生成语义模型，Dosi 负责编译并执行每一次指标查询，数字来自受治理的指标定义，而不是临时拼出来的 SQL。[了解 Dosi →](https://dosi.datus.ai/)
+
+## Dosi：Datus 的语义层核心
+
+Dosi 不是 Datus 的外挂，而是让 Agent 从“会写 SQL 的 LLM”变成“按业务共识的口径回答问题”的那一层。二者分工如下：
+
+| | Datus Agent | [Dosi](https://dosi.datus.ai/) |
+|---|---|---|
+| **角色** | 理解意图、读取 schema 与历史 SQL、驱动整个工作流 | 持有[语义契约](https://dosi.datus.ai/semantics/)并负责执行 |
+| **建模** | `semantic_modeling` 从数仓自动生成并校验 OSI 模型与指标 | 定义模型格式：数据集、关系、[指标](https://dosi.datus.ai/derived-metrics/)、[粒度](https://dosi.datus.ai/concepts/grain/) |
+| **查询** | [AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 把业务问题转成指标查询 | [编译成 SQL](https://dosi.datus.ai/query/)（13+ 种方言），经[连接器](https://dosi.datus.ai/connectors/)在数仓执行 |
+| **解释** | 在对话里解读结果、承接追问 | [归因](https://dosi.datus.ai/attribution/)与[血缘](https://dosi.datus.ai/lineage/)说明指标为何变化、数字从何而来 |
+
+语义层给 Agent 带来的改变：
+
+- **一处定义，处处一致**：收入、活跃用户、流失率在 CLI、Web 聊天、看板和 MCP 客户端里含义相同，因为都从同一份模型编译。
+- **更少的“幻觉 JOIN”**：Agent 从模型里选指标和维度，关联与聚合粒度由 Dosi 规划，不再临场发挥。
+- **默认可审计**：每个数字都能追溯到指标定义、生成的 SQL 和[血缘](https://dosi.datus.ai/lineage/)。
+- **可移植**：模型是开放的 OSI 文件，不绑定 Datus。同一个 Dosi 引擎可独立以 [CLI](https://dosi.datus.ai/cli/)、[REST 服务](https://dosi.datus.ai/rest-api/)、[MCP server](https://dosi.datus.ai/mcp/) 或 [Python 库](https://dosi.datus.ai/python/)运行，也能接入 [Claude Code 等编码 Agent](https://dosi.datus.ai/agents/quickstart/)。
+
+初次接触 Dosi？先读 [OSI 是什么、为什么用 Dosi](https://dosi.datus.ai/concepts/what-is-osi/)，再跑一遍[第一个指标查询教程](https://dosi.datus.ai/tutorials/first-metric-query/)。在 Datus 内部可参考 [Dosi 语义引擎](https://docs.datus.ai/zh/latest/semantic/dosi_engine/)与[语义模型](https://docs.datus.ai/zh/latest/knowledge_base/semantic_model/)文档，以及 [Dosi 对比 MetricFlow、Cube 的基准测试](https://dosi.datus.ai/benchmarks/)。
+
 ## 架构
 
 ![Datus 架构](docs/assets/datus_architecture.svg)
@@ -35,15 +57,18 @@ Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数
 
 - **按角色划分的三个入口**：数据工程师在 [Datus-CLI](https://docs.datus.ai/zh/latest/cli/introduction/) 里探索数据、构建资产；分析师通过 [Datus-Chat](https://docs.datus.ai/zh/latest/web_chatbot/introduction/)(Web、Slack/飞书、VS Code)提问，使用中的反馈会回流进 Agent；其他 Agent 和应用经 [Datus-API](https://docs.datus.ai/zh/latest/API/introduction/)(REST、MCP)消费。
 - **Agent 核心**：[Subagent](https://docs.datus.ai/zh/latest/subagent/introduction/) 为单个业务域打包配好的上下文、工具和规则，[Skill](https://docs.datus.ai/zh/latest/skills/introduction/) 提供打包的扩展工具；底座是[上下文引擎](https://docs.datus.ai/zh/latest/knowledge_base/introduction/)：元数据、指标、参考 SQL、知识与本地文件，检索用业务域树加向量召回，[存储](https://docs.datus.ai/zh/latest/configuration/storage/)默认内嵌 LanceDB 和 SQLite，团队共享上下文时可换 PostgreSQL。
-- **连接的系统**：LLM、数据仓库、作业调度、BI 工具与 MCP 服务端/客户端经适配器接入；[Dosi](https://dosi.datus.ai/) 语义引擎内置于 Agent，[Plugin](https://docs.datus.ai/zh/latest/plugin/introduction/) 则接入第三方平台和公司内部工具。
+- **连接的系统**：LLM、数据仓库、作业调度、BI 工具与 MCP 服务端/客户端经适配器接入；[Dosi 语义层](https://dosi.datus.ai/)内置于 Agent，位于 Agent 核心与数仓之间，所有指标查询都经由它；[Plugin](https://docs.datus.ai/zh/latest/plugin/introduction/) 则接入第三方平台和公司内部工具。
 
 ## 核心能力
 
 ### 语义层
 
-- **语义建模自动化**：Agent 读取数据库 schema 和历史 SQL，自动生成 [OSI](https://dosi.datus.ai/) 格式的语义模型与指标定义，不需要手写 YAML。
-- **[Dosi](https://dosi.datus.ai/) 执行引擎**：把同一份语义模型编译成 13+ 种数据库方言的 SQL；它是一个独立程序，也可以单独以 CLI、REST 服务或 MCP server 的方式部署。
-- **指标问答与归因**：[AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 依据指标定义回答业务问题，而不是临时拼 SQL；指标出现波动时，维度归因能定位变化来自哪个维度。
+基于 [Dosi](https://dosi.datus.ai/)（Datus 的语义层，[为什么选 Dosi](https://dosi.datus.ai/concepts/what-is-osi/)）：
+
+- **语义建模自动化**：Agent 读取数据库 schema 和历史 SQL，自动生成 [OSI](https://dosi.datus.ai/concepts/what-is-osi/) 格式的语义模型与指标定义，并由 Dosi 校验，不需要手写 YAML。
+- **[Dosi](https://dosi.datus.ai/) 执行引擎**：通过[统一的查询接口](https://dosi.datus.ai/query/)把同一份语义模型编译成 13+ 种数据库方言的 SQL；它是一个独立程序，也可以单独以 [CLI](https://dosi.datus.ai/cli/)、[REST 服务](https://dosi.datus.ai/rest-api/)或 [MCP server](https://dosi.datus.ai/mcp/) 的方式部署。
+- **指标问答与[归因](https://dosi.datus.ai/attribution/)**：[AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 依据 Dosi 指标定义回答业务问题，而不是临时拼 SQL；指标出现波动时，维度归因能定位变化来自哪个维度。
+- **[血缘](https://dosi.datus.ai/lineage/)与本体**：数字可从表、数据集追溯到指标，也可通过[本体](https://dosi.datus.ai/reference/ontology/)层按业务概念提问。
 
 ### Agent 与上下文
 
