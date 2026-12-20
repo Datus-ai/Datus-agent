@@ -29,6 +29,16 @@ Datus handles SQL authoring and validation, semantic model and metric constructi
 
 > **Powered by [Dosi](https://dosi.datus.ai/), the semantic layer of Datus.** Dosi is the open semantic engine built by the Datus team on [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/). Datus authors the semantic model, and Dosi compiles and executes every metric query against it, so numbers come from governed metric definitions instead of free-form SQL. [Explore Dosi →](https://dosi.datus.ai/)
 
+## Architecture
+
+![Datus Architecture](docs/assets/datus_architecture.svg)
+
+The diagram reads top to bottom: who uses Datus, what the agent is made of, and what it connects to.
+
+- **Three entry points, by role**: data engineers work in [Datus-CLI](https://docs.datus.ai/latest/cli/introduction/) to explore data and build assets; analysts ask through [Datus-Chat](https://docs.datus.ai/latest/web_chatbot/introduction/) on the web, in Slack/Feishu, or in VS Code, and their feedback flows back into the agent; other agents and applications consume [Datus-API](https://docs.datus.ai/latest/API/introduction/) over REST and MCP.
+- **The agent core**: [subagents](https://docs.datus.ai/latest/subagent/introduction/) package curated context, tools, and rules for one business domain, and [skills](https://docs.datus.ai/latest/skills/introduction/) add packaged tools. Underneath sits the [context engine](https://docs.datus.ai/latest/knowledge_base/introduction/): metadata, metrics, reference SQL, knowledge, and local files, retrieved through business-domain trees plus vector search, with [storage](https://docs.datus.ai/latest/configuration/storage/) on embedded LanceDB and SQLite and PostgreSQL for teams that share context.
+- **Connected systems**: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and [plugins](https://docs.datus.ai/latest/plugin/introduction/). The [Dosi semantic layer](https://dosi.datus.ai/) is built into the agent and sits between the agent core and your warehouse: every metric query goes through it.
+
 ## Dosi: the semantic layer at the core of Datus
 
 Dosi is not an add-on to Datus. It is the layer that turns "an LLM that writes SQL" into "an agent that answers with definitions your business agreed on". Datus and Dosi split the work cleanly:
@@ -48,16 +58,6 @@ What the semantic layer changes for the agent:
 - **Portable**: the model is an open OSI file, not locked into Datus. Run the same Dosi engine on its own as a [CLI](https://dosi.datus.ai/cli/), [REST server](https://dosi.datus.ai/rest-api/), [MCP server](https://dosi.datus.ai/mcp/), or [Python library](https://dosi.datus.ai/python/), or add it to [Claude Code and other coding agents](https://dosi.datus.ai/agents/quickstart/).
 
 New to Dosi? Start with [What is OSI and why Dosi](https://dosi.datus.ai/concepts/what-is-osi/), then run the [first metric query tutorial](https://dosi.datus.ai/tutorials/first-metric-query/). Inside Datus, see the [Dosi semantic engine](https://docs.datus.ai/latest/semantic/dosi_engine/) and [semantic model](https://docs.datus.ai/latest/knowledge_base/semantic_model/) docs, and the [Dosi vs MetricFlow vs Cube benchmarks](https://dosi.datus.ai/benchmarks/).
-
-## Architecture
-
-![Datus Architecture](docs/assets/datus_architecture.svg)
-
-The diagram reads top to bottom: who uses Datus, what the agent is made of, and what it connects to.
-
-- **Three entry points, by role**: data engineers work in [Datus-CLI](https://docs.datus.ai/latest/cli/introduction/) to explore data and build assets; analysts ask through [Datus-Chat](https://docs.datus.ai/latest/web_chatbot/introduction/) on the web, in Slack/Feishu, or in VS Code, and their feedback flows back into the agent; other agents and applications consume [Datus-API](https://docs.datus.ai/latest/API/introduction/) over REST and MCP.
-- **The agent core**: [subagents](https://docs.datus.ai/latest/subagent/introduction/) package curated context, tools, and rules for one business domain, and [skills](https://docs.datus.ai/latest/skills/introduction/) add packaged tools. Underneath sits the [context engine](https://docs.datus.ai/latest/knowledge_base/introduction/): metadata, metrics, reference SQL, knowledge, and local files, retrieved through business-domain trees plus vector search, with [storage](https://docs.datus.ai/latest/configuration/storage/) on embedded LanceDB and SQLite and PostgreSQL for teams that share context.
-- **Connected systems**: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and [plugins](https://docs.datus.ai/latest/plugin/introduction/). The [Dosi semantic layer](https://dosi.datus.ai/) is built into the agent and sits between the agent core and your warehouse: every metric query goes through it.
 
 ## Features
 

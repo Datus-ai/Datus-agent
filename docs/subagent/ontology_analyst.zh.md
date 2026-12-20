@@ -1,5 +1,8 @@
 # OntologyAnalyst 指南
 
+!!! info "Dosi 语义层"
+    本体由 Datus 的语义层 [Dosi](https://dosi.datus.ai/) 构建并查询。详见 [Dosi 本体参考](https://dosi.datus.ai/reference/ontology/)。
+
 ## 概述
 
 `ontology_analyst` 是内置子代理，用于回答带有 [Apache Ossie](https://github.com/apache/ossie) ontology 的数据源上的数据问题。它和 [AskMetrics](ask_metrics.zh.md) 一样只走语义层、不写裸 SQL，但还会读取 ontology，从中获得语义模型本身没有的四类信息：
