@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
       
       
         <link rel="prev" href="../customized_subagent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5232,6 +5226,10 @@
 
 
 <h1 id="semantic-modeling">Semantic Modeling<a class="headerlink" href="#semantic-modeling" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi semantic layer</p>
+<p>Models authored here follow the <a href="https://dosi.datus.ai/">Dosi</a> semantics contract. See the <a href="https://dosi.datus.ai/semantics/">semantics contract</a> and the <a href="https://dosi.datus.ai/tutorials/lod-commerce/">LOD commerce modeling walkthrough</a> for the model format in depth.</p>
+</div>
 <p><code>semantic_modeling</code> turns physical database structures and business definitions into a reusable semantic layer. Instead of embedding table joins and metric formulas in every question, you define datasets, fields, relationships, and metrics once. Datus can then use the model to generate consistent SQL, answer metric questions, and index the definitions in the Knowledge Base.</p>
 <p>The subagent is an authoring workflow for Dosi. It can create a business-domain model from database metadata, update an existing model, translate reusable SQL logic into datasets and metrics, and validate the result before it becomes available to other agents.</p>
 <h2 id="what-it-models">What it models<a class="headerlink" href="#what-it-models" title="Permanent link">&para;</a></h2>

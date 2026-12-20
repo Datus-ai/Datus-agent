@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/">
       
       
       
@@ -16,9 +16,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -55,13 +55,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5044,19 +5038,23 @@
 <h1 id="introduction">Introduction<a class="headerlink" href="#introduction" title="Permanent link">&para;</a></h1>
 <p><strong><a href="https://github.com/Datus-ai/Datus-agent">Datus</a></strong> is the open-source data engineering agent for the modern data stack: one agent that connects your warehouse, catalog, semantic layer, and BI, grounded in an evolvable context engine your team owns.</p>
 <p>Datus handles SQL authoring and validation, semantic model and metric construction, and the generation of pipelines, reports, and dashboards. Every run and every correction settles into context, which steadily raises the accuracy of its output. The whole stack stays open and flexible: databases, BI, schedulers, LLMs, and your team's own tools all connect through standard interfaces.</p>
+<div class="admonition info">
+<p class="admonition-title">Powered by Dosi</p>
+<p><a href="https://dosi.datus.ai/">Dosi</a> is the semantic layer of Datus: the open semantic engine, built on <a href="https://dosi.datus.ai/concepts/what-is-osi/">Apache Ossie (OSI)</a>, that compiles and executes every metric query. Datus authors the semantic model; Dosi turns it into SQL for 13+ dialects. See <a href="https://dosi.datus.ai/concepts/what-is-osi/">What is OSI and why Dosi</a>, the <a href="https://dosi.datus.ai/tutorials/first-metric-query/">first metric query tutorial</a>, and the <a href="semantic/dosi_engine/">Dosi semantic engine</a> in Datus.</p>
+</div>
 <h2 id="architecture">Architecture<a class="headerlink" href="#architecture" title="Permanent link">&para;</a></h2>
 <p><img alt="Datus Architecture" src="assets/datus_architecture.svg" /></p>
 <p>The diagram reads top to bottom: who uses Datus, what the agent is made of, and what it connects to.</p>
 <ul>
 <li><strong>Three entry points, by role</strong>: data engineers work in <a href="cli/introduction/">Datus-CLI</a> to explore data and build assets; analysts ask through <a href="web_chatbot/introduction/">Datus-Chat</a> on the web, in Slack/Feishu, or in VS Code, and their feedback flows back into the agent; other agents and applications consume <a href="API/introduction/">Datus-API</a> over REST and MCP.</li>
 <li><strong>The agent core</strong>: <a href="subagent/introduction/">subagents</a> package curated context, tools, and rules for one business domain, and <a href="skills/introduction/">skills</a> add packaged tools. Underneath sits the <a href="knowledge_base/introduction/">context engine</a>: metadata, metrics, reference SQL, knowledge, and local files, retrieved through business-domain trees plus vector search, with <a href="configuration/storage/">storage</a> on embedded LanceDB and SQLite and PostgreSQL for teams that share context.</li>
-<li><strong>Connected systems</strong>: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and <a href="plugin/introduction/">plugins</a>. The <a href="https://dosi.datus.ai/">Dosi</a> semantic engine is built into the agent.</li>
+<li><strong>Connected systems</strong>: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and <a href="plugin/introduction/">plugins</a>. The <a href="https://dosi.datus.ai/">Dosi semantic layer</a> is built into the agent and sits between the agent core and your warehouse: every metric query goes through it.</li>
 </ul>
 <h2 id="features">Features<a class="headerlink" href="#features" title="Permanent link">&para;</a></h2>
 <p>Accuracy comes from two places: the semantic layer turns business definitions into executable form, and the context engine keeps the knowledge produced during use. Subagents deliver those assets to the people who use them, and the plugin ecosystem plus governance let the whole system plug into an existing stack and run under control in production.</p>
 <h3 id="automated-semantic-modeling">Automated semantic modeling<a class="headerlink" href="#automated-semantic-modeling" title="Permanent link">&para;</a></h3>
 <p>The agent reads your database schema and SQL history, generates <a href="https://dosi.datus.ai/">OSI</a> semantic models and metric definitions, validates them, and registers them in the semantic layer, with no hand-written YAML.</p>
-<p>Execution belongs to the <a href="https://dosi.datus.ai/">Dosi</a> engine: one semantic model compiles into SQL for 13+ database dialects. Dosi is an independent program you can also run as a CLI, REST server, or MCP server; see the <a href="semantic/dosi_engine/">Dosi semantic engine</a>.</p>
+<p>Execution belongs to the <a href="https://dosi.datus.ai/">Dosi</a> engine: one semantic model compiles into SQL for 13+ database dialects. Dosi is an independent program you can also run as a <a href="https://dosi.datus.ai/cli/">CLI</a>, <a href="https://dosi.datus.ai/rest-api/">REST server</a>, or <a href="https://dosi.datus.ai/mcp/">MCP server</a>; see the <a href="semantic/dosi_engine/">Dosi semantic engine</a> and the <a href="https://dosi.datus.ai/">Dosi docs</a>.</p>
 <p><img alt="Semantic modeling: from schema and SQL history to a validated semantic model" src="assets/semantic_modeling_session.svg" /></p>
 <h3 id="metric-qa-and-attribution">Metric Q&amp;A and attribution<a class="headerlink" href="#metric-qa-and-attribution" title="Permanent link">&para;</a></h3>
 <p><a href="subagent/ask_metrics/">AskMetrics</a> answers business questions from metric definitions instead of improvising SQL, and when a metric moves, <code>attribute_metrics</code> splits the change over the inputs of its formula and <code>attribute_dimensions</code> over the groups of its dimensions.</p>
@@ -5164,7 +5162,7 @@
 <p><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 0 3 7l1.63 1.27L12 14l7.36-5.73L21 7zm7.37 10.73L12 16.47l-7.38-5.73L3 12l9 7 9-7zm0 5L12 21.47l-7.38-5.73L3 17l9 7 9-7z"/></svg></span> <strong>Semantic Layer</strong></p>
 <hr />
 <p>How semantic models and metrics are generated, stored, and executed by the Dosi engine.</p>
-<p><a href="semantic/dosi_engine/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> Dosi semantic engine</a></p>
+<p><a href="semantic/dosi_engine/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> Dosi semantic engine</a> · <a href="https://dosi.datus.ai/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> dosi.datus.ai</a></p>
 </li>
 <li>
 <p><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17.5 15.5c0 1.11-.89 2-2 2s-2-.89-2-2 .9-2 2-2 2 .9 2 2m-9-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.89 2-2-.89-2-2-2M23 15v3c0 .55-.45 1-1 1h-1v1c0 1.11-.89 2-2 2H5a2 2 0 0 1-2-2v-1H2c-.55 0-1-.45-1-1v-3c0-.55.45-1 1-1h1c0-3.87 3.13-7 7-7h1V5.73c-.6-.34-1-.99-1-1.73 0-1.1.9-2 2-2s2 .9 2 2c0 .74-.4 1.39-1 1.73V7h1c3.87 0 7 3.13 7 7h1c.55 0 1 .45 1 1m-2 1h-2v-2c0-2.76-2.24-5-5-5h-4c-2.76 0-5 2.24-5 5v2H3v1h2v3h14v-3h2z"/></svg></span> <strong>Subagents</strong></p>

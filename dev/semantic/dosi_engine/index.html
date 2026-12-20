@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
       
       
         <link rel="prev" href="../../configuration/nodes/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5052,6 +5046,10 @@
 
 
 <h1 id="dosi-semantic-engine">Dosi Semantic Engine<a class="headerlink" href="#dosi-semantic-engine" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi semantic layer</p>
+<p>This page covers how Datus integrates <a href="https://dosi.datus.ai/">Dosi</a>, its semantic layer. For the engine itself (semantics contract, query, attribution, lineage, CLI, REST, MCP), see the <a href="https://dosi.datus.ai/">Dosi documentation</a>; new to it? Start with <a href="https://dosi.datus.ai/concepts/what-is-osi/">What is OSI and why Dosi</a>.</p>
+</div>
 <p>Datus Agent includes the <code>dosi-engine</code> Python binding as a locked dependency. Agent's semantic tools call the native engine through a small runtime in <code>datus/tools/semantic_tools/dosi/</code>.</p>
 <h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
 <p>From a Datus-agent checkout:</p>

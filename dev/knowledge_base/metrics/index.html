@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
       
       
         <link rel="prev" href="../semantic_model/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5220,6 +5214,10 @@
 
 
 <h1 id="metrics">Metrics<a class="headerlink" href="#metrics" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi semantic layer</p>
+<p>Metrics are compiled and executed by <a href="https://dosi.datus.ai/">Dosi</a>, the Datus semantic layer. See <a href="https://dosi.datus.ai/derived-metrics/">derived metrics</a>, <a href="https://dosi.datus.ai/parameterized-metrics/">parameterized metrics</a>, and <a href="https://dosi.datus.ai/query/">querying metrics</a> in the Dosi docs.</p>
+</div>
 <p>A metric is a reusable, executable business calculation such as revenue, active customers, or failed-bank assets. It gives a calculation one stable name and definition so users can ask business questions without rewriting its aggregation logic.</p>
 <p>Metrics are part of a <a href="../semantic_model/">semantic model</a>. Their definitions live in the model's OSI YAML; Datus projects them into a separate Knowledge Base store for discovery, and the built-in Dosi engine compiles and executes metric queries.</p>
 <h2 id="what-a-metric-defines">What a metric defines<a class="headerlink" href="#what-a-metric-defines" title="Permanent link">&para;</a></h2>

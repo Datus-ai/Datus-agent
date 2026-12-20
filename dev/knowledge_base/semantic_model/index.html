@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/knowledge_base/semantic_model/">
       
       
         <link rel="prev" href="../metadata_fts/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/knowledge_base/semantic_model/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/knowledge_base/semantic_model/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/knowledge_base/semantic_model/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/knowledge_base/semantic_model/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5186,6 +5180,10 @@
 
 
 <h1 id="semantic-models">Semantic Models<a class="headerlink" href="#semantic-models" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi semantic layer</p>
+<p>Semantic models are authored and executed by <a href="https://dosi.datus.ai/">Dosi</a>, the Datus semantic layer. See the <a href="https://dosi.datus.ai/semantics/">Dosi semantics contract</a> and <a href="https://dosi.datus.ai/concepts/grain/">grain</a> for the full model format.</p>
+</div>
 <p>A semantic model turns physical database structures into reusable business concepts. It tells Datus which tables or queries represent a business dataset, what its fields mean, which time field should drive analysis, and how datasets may be joined. Metrics are defined in the same model and are covered separately in <a href="../metrics/">Metrics</a>.</p>
 <p>Datus authors semantic models as strict OSI YAML through Dosi. The YAML file is the source of truth; the Knowledge Base contains a searchable projection of that file for agents and product interfaces.</p>
 <h2 id="what-a-semantic-model-contains">What a semantic model contains<a class="headerlink" href="#what-a-semantic-model-contains" title="Permanent link">&para;</a></h2>

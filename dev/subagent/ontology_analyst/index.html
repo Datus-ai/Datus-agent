@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
       
       
         <link rel="prev" href="../ask_metrics/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5342,6 +5336,10 @@
 
 
 <h1 id="ontologyanalyst-guide">OntologyAnalyst Guide<a class="headerlink" href="#ontologyanalyst-guide" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi semantic layer</p>
+<p>Ontologies are built and queried through <a href="https://dosi.datus.ai/">Dosi</a>, the Datus semantic layer. See the <a href="https://dosi.datus.ai/reference/ontology/">Dosi ontology reference</a>.</p>
+</div>
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
 <p><code>ontology_analyst</code> is a built-in subagent for data questions over a datasource that has an <a href="https://github.com/apache/ossie">Apache Ossie</a> ontology. It works like <a href="../ask_metrics/">AskMetrics</a>: it answers from the semantic layer and never writes raw SQL. It also reads the ontology, which gives it four kinds of information that the semantic model alone does not have:</p>
 <ul>
