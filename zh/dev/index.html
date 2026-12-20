@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/">
       
       
       
@@ -16,9 +16,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -55,13 +55,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5104,19 +5098,23 @@
 <h1 id="_1">介绍<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
 <p><strong><a href="https://github.com/Datus-ai/Datus-agent">Datus</a></strong> 是面向现代数据栈的开源数据工程 Agent：用一个 Agent 连接数据仓库、数据目录、语义层和 BI，底座是一套沉淀在团队自己手里的可演进上下文引擎(evolvable context engine)。</p>
 <p>Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数据管道、报告和看板的生成；每一次执行与修正都会沉淀为上下文，持续提升后续输出的准确性。整个体系在生态上保持开放与灵活：数据库、BI、调度、LLM 乃至团队自己的工具，都能以标准方式接入。</p>
+<div class="admonition info">
+<p class="admonition-title">由 Dosi 驱动</p>
+<p><a href="https://dosi.datus.ai/">Dosi</a> 是 Datus 的语义层：基于 <a href="https://dosi.datus.ai/concepts/what-is-osi/">Apache Ossie (OSI)</a> 的开源语义引擎，负责编译并执行每一次指标查询。Datus 生成语义模型，Dosi 把它编译成 13+ 种方言的 SQL。参见 <a href="https://dosi.datus.ai/concepts/what-is-osi/">OSI 是什么、为什么用 Dosi</a>、<a href="https://dosi.datus.ai/tutorials/first-metric-query/">第一个指标查询教程</a>，以及 Datus 内的 <a href="semantic/dosi_engine/">Dosi 语义引擎</a>。</p>
+</div>
 <h2 id="_2">架构<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
 <p><img alt="Datus 架构" src="assets/datus_architecture.svg" /></p>
 <p>整体架构自上而下分三段：谁在用、Agent 由什么组成、连接哪些系统，与上图对应：</p>
 <ul>
 <li><strong>按角色划分的三个入口</strong>：数据工程师在 <a href="cli/introduction/">Datus-CLI</a> 里探索数据、构建资产；分析师通过 <a href="web_chatbot/introduction/">Datus-Chat</a>(Web、Slack/飞书、VS Code)提问，使用中的反馈会回流进 Agent；其他 Agent 和应用经 <a href="API/introduction/">Datus-API</a>(REST、MCP)消费。</li>
 <li><strong>Agent 核心</strong>：<a href="subagent/introduction/">Subagent</a> 为单个业务域打包配好的上下文、工具和规则，<a href="skills/introduction/">Skill</a> 提供打包的扩展工具；底座是<a href="knowledge_base/introduction/">上下文引擎</a>：元数据、指标、参考 SQL、知识与本地文件，检索用业务域树加向量召回，<a href="configuration/storage/">存储</a>默认内嵌 LanceDB 和 SQLite，团队共享上下文时可换 PostgreSQL。</li>
-<li><strong>连接的系统</strong>：LLM、数据仓库、<a href="https://dosi.datus.ai/">Dosi</a> 语义层、作业调度、BI 工具与 MCP 服务端/客户端，经适配器接入；<a href="plugin/introduction/">Plugin</a> 则把第三方平台和公司内部工具接进 Agent。</li>
+<li><strong>连接的系统</strong>：LLM、数据仓库、<a href="https://dosi.datus.ai/">Dosi 语义层</a>（位于 Agent 核心与数仓之间，所有指标查询经由它）、作业调度、BI 工具与 MCP 服务端/客户端，经适配器接入；<a href="plugin/introduction/">Plugin</a> 则把第三方平台和公司内部工具接进 Agent。</li>
 </ul>
 <h2 id="_3">核心能力<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h2>
 <p>准确率来自两处：语义层把业务口径变成可执行的定义，上下文引擎把使用中产生的知识留存下来。Subagent 负责把这些资产交付给使用的人，Plugin 生态与治理让整套体系能接入现有技术栈，并在生产环境中受控运行。</p>
 <h3 id="_4">语义建模自动化<a class="headerlink" href="#_4" title="Permanent link">&para;</a></h3>
 <p>Agent 读取数据库 schema 和历史 SQL，自动生成 <a href="https://dosi.datus.ai/">OSI</a> 格式的语义模型与指标定义，校验通过后注册进语义层，不需要手写 YAML。</p>
-<p>执行由 <a href="https://dosi.datus.ai/">Dosi</a> 引擎承担：同一份语义模型编译成 13+ 种数据库方言的 SQL。它是一个独立程序，也可以单独以 CLI、REST 服务或 MCP server 的方式部署，详见 <a href="semantic/dosi_engine/">Dosi 语义引擎</a>。</p>
+<p>执行由 <a href="https://dosi.datus.ai/">Dosi</a> 引擎承担：同一份语义模型编译成 13+ 种数据库方言的 SQL。它是一个独立程序，也可以单独以 <a href="https://dosi.datus.ai/cli/">CLI</a>、<a href="https://dosi.datus.ai/rest-api/">REST 服务</a>或 <a href="https://dosi.datus.ai/mcp/">MCP server</a> 的方式部署，详见 <a href="semantic/dosi_engine/">Dosi 语义引擎</a>和 <a href="https://dosi.datus.ai/">Dosi 文档</a>。</p>
 <p><img alt="语义建模：从 schema 与历史 SQL 到已校验的语义模型" src="assets/semantic_modeling_session.svg" /></p>
 <h3 id="_5">指标问答与归因<a class="headerlink" href="#_5" title="Permanent link">&para;</a></h3>
 <p><a href="subagent/ask_metrics/">AskMetrics</a> 依据指标定义回答业务问题，而不是临时拼 SQL；指标出现波动时，<code>attribute_metrics</code> 把变化分给公式里的各个输入，<code>attribute_dimensions</code> 把变化分给维度的各个分组。</p>
@@ -5224,7 +5222,7 @@
 <p><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 0 3 7l1.63 1.27L12 14l7.36-5.73L21 7zm7.37 10.73L12 16.47l-7.38-5.73L3 12l9 7 9-7zm0 5L12 21.47l-7.38-5.73L3 17l9 7 9-7z"/></svg></span> <strong>语义层</strong></p>
 <hr />
 <p>语义模型与指标如何生成、存储，并由 Dosi 引擎执行。</p>
-<p><a href="semantic/dosi_engine/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> Dosi 语义引擎</a></p>
+<p><a href="semantic/dosi_engine/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> Dosi 语义引擎</a> · <a href="https://dosi.datus.ai/"><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13.22 19.03a.75.75 0 0 1 0-1.06L18.19 13H3.75a.75.75 0 0 1 0-1.5h14.44l-4.97-4.97a.749.749 0 0 1 .326-1.275.75.75 0 0 1 .734.215l6.25 6.25a.75.75 0 0 1 0 1.06l-6.25 6.25a.75.75 0 0 1-1.06 0"/></svg></span> dosi.datus.ai</a></p>
 </li>
 <li>
 <p><span class="twemoji"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17.5 15.5c0 1.11-.89 2-2 2s-2-.89-2-2 .9-2 2-2 2 .9 2 2m-9-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.89 2-2-.89-2-2-2M23 15v3c0 .55-.45 1-1 1h-1v1c0 1.11-.89 2-2 2H5a2 2 0 0 1-2-2v-1H2c-.55 0-1-.45-1-1v-3c0-.55.45-1 1-1h1c0-3.87 3.13-7 7-7h1V5.73c-.6-.34-1-.99-1-1.73 0-1.1.9-2 2-2s2 .9 2 2c0 .74-.4 1.39-1 1.73V7h1c3.87 0 7 3.13 7 7h1c.55 0 1 .45 1 1m-2 1h-2v-2c0-2.76-2.24-5-5-5h-4c-2.76 0-5 2.24-5 5v2H3v1h2v3h14v-3h2z"/></svg></span> <strong>Subagent</strong></p>

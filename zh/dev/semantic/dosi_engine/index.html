@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/semantic/dosi_engine/">
       
       
         <link rel="prev" href="../../configuration/nodes/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/semantic/dosi_engine/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/semantic/dosi_engine/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5112,6 +5106,10 @@
 
 
 <h1 id="dosi">Dosi 语义引擎<a class="headerlink" href="#dosi" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi 语义层</p>
+<p>本页介绍 Datus 如何集成其语义层 <a href="https://dosi.datus.ai/">Dosi</a>。引擎本身（语义契约、查询、归因、血缘、CLI、REST、MCP）请参阅 <a href="https://dosi.datus.ai/">Dosi 文档</a>；初次接触可先读 <a href="https://dosi.datus.ai/concepts/what-is-osi/">OSI 是什么、为什么用 Dosi</a>。</p>
+</div>
 <p>Datus Agent 将 <code>dosi-engine</code> Python binding 作为锁定依赖内置。语义工具通过 <code>datus/tools/semantic_tools/dosi/</code> 中的运行时代码直接调用原生引擎。</p>
 <h2 id="_1">安装<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
 <p>在 Datus-agent checkout 中运行：</p>

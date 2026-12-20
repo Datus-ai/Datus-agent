@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/ontology_analyst/">
       
       
         <link rel="prev" href="../ask_metrics/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/ontology_analyst/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/ontology_analyst/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5402,6 +5396,10 @@
 
 
 <h1 id="ontologyanalyst">OntologyAnalyst 指南<a class="headerlink" href="#ontologyanalyst" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi 语义层</p>
+<p>本体由 Datus 的语义层 <a href="https://dosi.datus.ai/">Dosi</a> 构建并查询。详见 <a href="https://dosi.datus.ai/reference/ontology/">Dosi 本体参考</a>。</p>
+</div>
 <h2 id="_1">概述<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
 <p><code>ontology_analyst</code> 是内置子代理，用于回答带有 <a href="https://github.com/apache/ossie">Apache Ossie</a> ontology 的数据源上的数据问题。它和 <a href="../ask_metrics/">AskMetrics</a> 一样只走语义层、不写裸 SQL，但还会读取 ontology，从中获得语义模型本身没有的四类信息：</p>
 <ul>

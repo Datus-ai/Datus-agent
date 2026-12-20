@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/ask_metrics/">
       
       
         <link rel="prev" href="../semantic_modeling/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/ask_metrics/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/ask_metrics/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/ask_metrics/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/ask_metrics/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5236,6 +5230,10 @@
 
 
 <h1 id="askmetrics">AskMetrics 指南<a class="headerlink" href="#askmetrics" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi 语义层</p>
+<p>AskMetrics 的每次查询都经由 Datus 的语义层 <a href="https://dosi.datus.ai/">Dosi</a> 执行。详见 Dosi 文档中的<a href="https://dosi.datus.ai/attribution/">指标归因</a>与<a href="https://dosi.datus.ai/lineage/">指标血缘</a>。</p>
+</div>
 <h2 id="_1">概览<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
 <p><code>ask_metrics</code> 是内置的指标问答 subagent，可封装特定业务上下文和工具范围，供限定用户使用。它基于已有语义指标回答问题，实际查询由 Dosi 编译并执行。主 chat 也能直接查询指标和进行归因；需要其特定上下文或明确选择该 agent 时使用 AskMetrics。</p>
 <p>适合使用 AskMetrics 的问题包括：</p>

@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/knowledge_base/metrics/">
       
       
         <link rel="prev" href="../semantic_model/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/knowledge_base/metrics/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/knowledge_base/metrics/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5280,6 +5274,10 @@
 
 
 <h1 id="_1">指标<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi 语义层</p>
+<p>指标由 Datus 的语义层 <a href="https://dosi.datus.ai/">Dosi</a> 编译并执行。详见 Dosi 文档中的<a href="https://dosi.datus.ai/derived-metrics/">派生指标</a>、<a href="https://dosi.datus.ai/parameterized-metrics/">参数化指标</a>和<a href="https://dosi.datus.ai/query/">指标查询</a>。</p>
+</div>
 <p>指标是可复用、可执行的业务计算，例如收入、活跃客户数或倒闭银行资产。它为一套计算逻辑提供稳定的名称和定义，让用户无需反复编写聚合 SQL 就能提出业务问题。</p>
 <p>指标属于<a href="../semantic_model/">语义模型</a>。定义保存在模型的 OSI YAML 中；Datus 将其投影到独立的 Knowledge Base store 供检索，再由内置 Dosi 引擎编译并执行指标查询。</p>
 <h2 id="_2">指标定义什么<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>

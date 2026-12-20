@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/semantic_modeling/">
       
       
         <link rel="prev" href="../customized_subagent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/subagent/semantic_modeling/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/subagent/semantic_modeling/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5292,6 +5286,10 @@
 
 
 <h1 id="_1">语义建模<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h1>
+<div class="admonition info">
+<p class="admonition-title">Dosi 语义层</p>
+<p>这里生成的模型遵循 <a href="https://dosi.datus.ai/">Dosi</a> 语义契约。模型格式详见<a href="https://dosi.datus.ai/semantics/">语义契约</a>与 <a href="https://dosi.datus.ai/tutorials/lod-commerce/">LOD 电商建模教程</a>。</p>
+</div>
 <p><code>semantic_modeling</code> 把数据库的物理结构和业务定义整理成可复用的语义层。建模以后，表之间如何关联、收入如何计算、时间字段如何使用等规则只需定义一次，Datus 就能据此生成一致的 SQL、回答指标问题，并把模型索引到 Knowledge Base 中。</p>
 <p>该 subagent 是 Dosi 的语义创作工作流。它可以根据数据库元数据创建一个业务域模型、更新已有模型、把可复用的 SQL 逻辑沉淀为 dataset 和 metric，并在结果对其他 agent 可见之前完成校验。</p>
 <h2 id="_2">语义建模在定义什么<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
