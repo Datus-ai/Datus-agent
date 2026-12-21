@@ -1393,7 +1393,7 @@ class TestGenerateWithMcpStream:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("close_after_tool", [False, True])
-    async def test_session_persists_user_and_assistant_across_turns(self, close_after_tool):
+    async def test_session_persists_user_and_assistant_across_turns(self, close_after_tool, tmp_path, request):
         """OAuth-subscription native path must persist multi-turn history through ``session``.
 
         Regression: prior to the fix, ``_generate_with_mcp_stream`` ignored the
@@ -1402,6 +1402,7 @@ class TestGenerateWithMcpStream:
         """
         from contextlib import aclosing
 
+        from datus.models.session_manager import SessionManager
         from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 
         cfg = _make_model_config(use_native_api=True)
@@ -1413,11 +1414,10 @@ class TestGenerateWithMcpStream:
         resp2 = _make_response([_make_text_block("answer-2")])
         model.anthropic_client.messages.create.side_effect = [resp1, resp2]
 
-        # Session stub mimicking AdvancedSQLiteSession's get_items / add_items contract.
-        session = MagicMock()
-        session_store: list = []
-        session.get_items = AsyncMock(side_effect=lambda: list(session_store))
-        session.add_items = AsyncMock(side_effect=lambda items: session_store.extend(items))
+        manager = SessionManager(session_dir=str(tmp_path))
+        request.addfinalizer(manager.close_all_sessions)
+        session = manager.get_session("claude-test")
+        first_total = resp1.usage.input_tokens + resp1.usage.output_tokens
 
         ahm = ActionHistoryManager()
         with patch("datus.models.claude_model.multiple_mcp_servers") as mock_mcp:
@@ -1436,10 +1436,14 @@ class TestGenerateWithMcpStream:
             async with aclosing(stream):
                 async for action in stream:
                     if close_after_tool and action.role == ActionRole.TOOL and action.status != ActionStatus.PROCESSING:
+                        manager.upsert_running_turn_usage(
+                            session.session_id, 1, {"requests": 1, "total_tokens": first_total}, 100_000
+                        )
                         break
 
             # A closed stream still needs a complete, replayable first turn.
-            assert session.add_items.await_count == 1
+            session_store = await session.get_items()
+            assert len(session_store) == 2
             assert any(
                 isinstance(item, dict) and item.get("role") == "user" and "hello" in str(item.get("content"))
                 for item in session_store
@@ -1449,6 +1453,10 @@ class TestGenerateWithMcpStream:
             assert all(block["type"] == "text" and block["text"] for block in assistant["content"])
             expected_text = "Turn interrupted" if close_after_tool else "answer-1"
             assert expected_text in str(assistant["content"])
+            usage = manager.get_detailed_usage(session.session_id)
+            assert usage["running"] is None
+            assert [(turn["turn_number"], turn["total_tokens"]) for turn in usage["turns"]] == [(1, first_total)]
+            assert usage["total"]["total_tokens"] == first_total
 
             # Turn 2
             async for _ in model._generate_with_mcp_stream(
@@ -1468,6 +1476,8 @@ class TestGenerateWithMcpStream:
         assert "hello" in flattened, f"turn2 messages missing turn1 user: {turn2_messages}"
         assert turn2_messages[1] == assistant
         assert "follow up" in flattened
+        usage = manager.get_detailed_usage(session.session_id)
+        assert [turn["turn_number"] for turn in usage["turns"]] == [1, 2]
 
     @pytest.mark.asyncio
     async def test_session_get_items_failure_falls_back_to_fresh_history(self):

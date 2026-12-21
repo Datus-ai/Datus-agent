@@ -779,7 +779,10 @@ def test_managed_yaml_update_invalidates_fixed_baseline_until_next_turn(tmp_path
 
 
 @pytest.mark.parametrize("completed", [False, True])
-def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(tmp_path, existing_sales, completed):
+@pytest.mark.parametrize("write_outage", [False, True])
+def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
+    tmp_path, existing_sales, completed, write_outage, monkeypatch
+):
     writer = plan_writer(tmp_path, model_path=existing_sales)
     accepted = writer.prepare(
         "sales",
@@ -796,7 +799,18 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
 """
         )
         select_plan_model(writer._target_state, existing_sales, "sales")
-    writer.record_outcome(completed=completed)
+    if write_outage:
+
+        def fail_write(*args, **kwargs):
+            raise OSError("Temporary storage outage")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("datus.tools.func_tool.semantic_plan_file_tools.atomic_write_text", fail_write)
+            with pytest.raises(OSError, match="Temporary storage outage"):
+                writer.record_outcome(completed=completed)
+    else:
+        writer.record_outcome(completed=completed)
+    writer.reset_turn()
     recorded = json.loads((tmp_path / accepted.path).read_text())
     assert "metric:unlanded" in _graph_nodes(recorded)
     assert recorded["plan"]["execution"] == ("completed" if completed else "not_applied")
@@ -805,7 +819,6 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
         assert "metric:unlanded" not in _graph_nodes(recorded["applied"])
     else:
         assert "applied" not in recorded
-    writer.reset_turn()
     later = writer.prepare("sales", {"metrics": [{"name": "another_metric", "action": "create"}]})
     actual_baseline = _graph_nodes(json.loads(later.baseline_text))
     assert later.path == accepted.path

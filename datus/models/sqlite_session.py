@@ -9,6 +9,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from agents import Usage
 from agents.extensions.memory import AdvancedSQLiteSession
 
 from datus.models.history_archive import HISTORY_VERSION_KEY, HistoryArchive
@@ -85,6 +86,23 @@ class DatusSQLiteSession(AdvancedSQLiteSession):
 
     def track_model_input(self, items: list[dict[str, Any]]) -> None:
         self._pending_model_input = list(items)
+
+    async def store_stopped_turn_usage(self, usage: Usage) -> None:
+        """Commit usage after the stopped turn's messages have been stored."""
+        turn_number = await asyncio.to_thread(self._get_current_turn_number)
+        await self._update_turn_usage_internal(turn_number, usage)
+
+        def clear_snapshot() -> None:
+            with self._locked_connection() as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'running_turn_usage'").fetchone():
+                    conn.execute(
+                        "DELETE FROM running_turn_usage WHERE session_id = ? AND user_turn_number = ? "
+                        "AND json_extract(cumulative_json, '$.total_tokens') = ?",
+                        (self.session_id, turn_number, usage.total_tokens),
+                    )
+                    conn.commit()
+
+        await asyncio.to_thread(clear_snapshot)
 
     def pending_model_input(self) -> list[dict[str, Any]]:
         return getattr(self, "_pending_model_input", [])

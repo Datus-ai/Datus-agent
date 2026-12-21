@@ -34,6 +34,7 @@ from datus.configuration.agent_config import ModelConfig
 from datus.models.litellm_adapter import is_official_anthropic_endpoint
 from datus.models.mcp_utils import multiple_mcp_servers
 from datus.models.openai_compatible import OpenAICompatibleModel
+from datus.models.sqlite_session import DatusSQLiteSession
 from datus.models.tool_preflight import tool_rejection
 from datus.observability.model_call import native_model_call, observe_model_phase
 from datus.observability.native_agents import (
@@ -1678,7 +1679,8 @@ class ClaudeModel(OpenAICompatibleModel):
             raise
         except GeneratorExit as e:
             trace_failure = e
-            await self._persist_failed_turn(locals(), e)
+            if await self._persist_failed_turn(locals(), e) and run_ctx.usage.requests:
+                await self._store_native_turn_usage(session, run_ctx.usage, stopped=True)
             raise
         except BaseException as e:
             trace_failure = e
@@ -1739,7 +1741,7 @@ class ClaudeModel(OpenAICompatibleModel):
         await session.add_items([marker])
         messages.append(marker)
 
-    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: BaseException) -> None:
+    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: BaseException) -> bool:
         """Best-effort save of an interrupted turn so the next turn isn't amnesiac.
 
         When the native loop raises mid-turn (e.g. a 400 on replay, a network
@@ -1753,10 +1755,10 @@ class ClaudeModel(OpenAICompatibleModel):
         """
         session = frame_locals.get("session")
         if session is None or frame_locals.get("turn_persisted"):
-            return
+            return False
         user_turn_message = frame_locals.get("user_turn_message")
         if not user_turn_message:
-            return
+            return False
         try:
             partial = (frame_locals.get("final_content") or "").strip()
             if not partial:
@@ -1800,8 +1802,10 @@ class ClaudeModel(OpenAICompatibleModel):
                 ]
             await session.add_items(turn_items)
             logger.info("Persisted interrupted native Claude turn so history survives the failure.")
+            return True
         except Exception as persist_err:
             logger.warning(f"Failed to persist interrupted native Claude turn: {persist_err}")
+            return False
 
     @staticmethod
     def _replay_safe_turn_items(
@@ -1939,7 +1943,7 @@ class ClaudeModel(OpenAICompatibleModel):
         except Exception:  # noqa: BLE001 — best-effort hooks never break the loop
             logger.debug("Hook '%s' raised; ignoring", method_name, exc_info=True)
 
-    async def _store_native_turn_usage(self, session, usage: Usage) -> None:
+    async def _store_native_turn_usage(self, session, usage: Usage, *, stopped: bool = False) -> None:
         """Persist the native turn's cumulative usage into ``turn_usage``.
 
         Feeds the same SDK :class:`Usage` snapshot used by ``TokenUsageHook``
@@ -1949,6 +1953,9 @@ class ClaudeModel(OpenAICompatibleModel):
         if session is None or not hasattr(session, "store_run_usage"):
             return
         try:
+            if stopped and isinstance(session, DatusSQLiteSession):
+                await session.store_stopped_turn_usage(usage)
+                return
 
             class _NativeUsageResult:
                 """Minimal ``RunResult`` stand-in exposing ``context_wrapper.usage``."""

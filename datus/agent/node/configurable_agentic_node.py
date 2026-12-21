@@ -385,6 +385,8 @@ class ConfigurableAgenticNode(AgenticNode):
             if (draft := self._semantic_draft) is not None:
                 try:
                     self._rollback_authoring()
+                    if self._semantic_authoring_session is not None:
+                        self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
                     draft.close()
                     self._semantic_draft = None
                     self._semantic_authoring_session = None
@@ -527,6 +529,7 @@ class ConfigurableAgenticNode(AgenticNode):
             self.tools = []
             if self._semantic_authoring_session is not None:
                 self._rollback_authoring()
+                self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
             await self._retire_database_tools()
             self._semantic_authoring_session = None
             self.context_search_tools = None
@@ -1085,6 +1088,8 @@ class ConfigurableAgenticNode(AgenticNode):
                         await self._semantic_authoring_session.semantic_plan_file_tool.finish_review_commits()
                 finally:
                     self._rollback_authoring()
+                    if self._semantic_authoring_session is not None:
+                        self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
                     if self._semantic_draft is not None:
                         self._semantic_draft.close()
             finally:
