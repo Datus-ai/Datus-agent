@@ -15,6 +15,12 @@ validate_coverage_map = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(validate_coverage_map)
 
 
+TRACE_CASES = [
+    "tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions",
+    "tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge",
+]
+
+
 def minimal_map(**flow_overrides):
     flow = {
         "id": "onboarding.quickstart",
@@ -30,7 +36,7 @@ def minimal_map(**flow_overrides):
                 "nodeids": ["tests/unit_tests/cli/test_core_entrypoint_acceptance.py"],
             },
             "merge_queue": {"status": "covered"},
-            "nightly": {"status": "gap"},
+            "nightly": {"status": "gap", "required_e2e": TRACE_CASES.copy()},
             "weekly_benchmark": {"status": "gap"},
         },
         "gaps": ["https://github.com/Datus-ai/Datus-agent/issues/910"],
@@ -42,7 +48,7 @@ def minimal_map(**flow_overrides):
         "layers": {
             "pr_acceptance": {"description": "PR"},
             "merge_queue": {"description": "MQ"},
-            "nightly": {"description": "Nightly"},
+            "nightly": {"description": "Nightly", "langfuse_sources": TRACE_CASES.copy()},
             "weekly_benchmark": {"description": "Weekly"},
         },
         "gap_issue": "https://github.com/Datus-ai/Datus-agent/issues/910",
@@ -169,14 +175,11 @@ def test_report_manifest_contains_layer_statuses():
 
 
 def test_nightly_trace_sources_must_remain_required_across_two_modules():
-    first = "tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions"
-    second = "tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge"
-    data = minimal_map(id="quality_and_ops.observability")
-    groups = data["flow_groups"]
-    groups["quality_and_ops"] = groups.pop("onboarding")
-    nightly = groups["quality_and_ops"]["flows"][0]["coverage"]["nightly"]
-    nightly.update(status="covered", required_e2e=[first, second])
+    first, second = TRACE_CASES
+    data = minimal_map()
+    nightly = data["flow_groups"]["onboarding"]["flows"][0]["coverage"]["nightly"]
     layer = data["layers"]["nightly"]
+    del layer["langfuse_sources"]
     assert any("langfuse_sources" in error for error in validate(data)[0])
     layer["langfuse_sources"] = [first, second]
     assert validate(data)[0] == []
