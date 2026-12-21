@@ -602,7 +602,13 @@ async def test_cached_facade_uses_request_allocator_including_background_tools(r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["background", "stream"])
-async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("db_type", "dialect", "identity_mode"),
+    [("trino", "trino", "user"), ("postgres", "postgresql", "role"), ("clickhouse", "clickhouse", "role")],
+)
+async def test_cached_facade_isolates_impersonation_at_driver(
+    real_agent_config, monkeypatch, mode, db_type, dialect, identity_mode
+):
     import threading
     from contextlib import contextmanager
     from contextvars import ContextVar
@@ -618,7 +624,7 @@ async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config,
     from datus.tools.func_tool.database import DBFuncTool
 
     config = real_agent_config
-    protected = DbConfig(type="trino", datasource_id="ds-1")
+    protected = DbConfig(type=db_type, datasource_id="ds-1")
     protected.impersonation_required = True
     config.services.datasources["warehouse"] = protected
     config.current_datasource = "warehouse"
@@ -631,11 +637,11 @@ async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config,
     driver_calls = []
 
     class Driver:
-        dialect = "trino"
+        supports_impersonation = True
 
         @contextmanager
         def impersonation_scope(self, identity):
-            token = active.set(identity.target)
+            token = active.set((identity.mode, identity.target))
             try:
                 yield
             finally:
@@ -650,6 +656,9 @@ async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config,
             pass
 
     driver = Driver()
+    driver.dialect = dialect
+    if dialect == "postgresql":
+        driver.impersonated_session = driver.impersonation_scope
     monkeypatch.setattr(manager, "_build_conn", lambda cfg: driver)
     tool = DBFuncTool(manager, agent_config=config)
 
@@ -665,9 +674,9 @@ async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config,
                     "ds-1": {
                         "datasourceId": "ds-1",
                         "datasourceName": "warehouse",
-                        "dialect": "trino",
+                        "dialect": dialect,
                         "status": "resolved",
-                        "mode": "user",
+                        "mode": identity_mode,
                         "target": user,
                     }
                 },
@@ -711,7 +720,7 @@ async def test_cached_facade_isolates_impersonation_at_driver(real_agent_config,
         if mode == "background":
             release.set()
             await asyncio.gather(*pending)
-        assert sorted(driver_calls) == ["alice", "bob"]
+        assert sorted(driver_calls) == [(identity_mode, "alice"), (identity_mode, "bob")]
     finally:
         release.set()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -738,6 +747,7 @@ def test_cli_http_uses_request_identity_for_metadata_and_refuses_writes(path, au
 
     class Driver:
         dialect = "trino"
+        supports_impersonation = True
 
         @contextmanager
         def impersonation_scope(self, identity):

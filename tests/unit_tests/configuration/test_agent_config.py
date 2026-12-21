@@ -289,10 +289,14 @@ class TestDosiDbProfile:
 
     @pytest.mark.parametrize("adapter,dialect", [("greenplum", "postgres"), ("spark", "hive")])
     def test_compatible_wire_profiles_use_the_engine_dialect(self, adapter, dialect):
+        from datus.tools.semantic_tools.dosi.config import DosiConfig
         from datus.tools.semantic_tools.dosi.dialects import resolve_profile_dialect
+        from datus.tools.semantic_tools.dosi.engine import EngineHandle
 
         cfg = DbConfig(type=adapter, host="localhost", database="analytics", extra={"schema_name": "sales"})
-        result = _db_config_to_dosi_profile(cfg)
+        profile = _db_config_to_dosi_profile(cfg)
+        config = DosiConfig(datasource="warehouse", db_config=profile)
+        result = EngineHandle(config)._runtime_connections(config)["warehouse"]
         assert result["type"] == dialect
         assert result["database"] == "analytics"
         assert result["schema"] == "sales"

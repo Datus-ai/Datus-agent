@@ -18,6 +18,7 @@ import dosi_engine
 from dosi_engine.errors import OsiError
 
 from datus.schemas.decision import Evaluation, Preview
+from datus.tools.db_impersonation import check_impersonation_dialect, current_db_impersonation
 from datus.tools.decision_files import DecisionConflict, DecisionFiles
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.policy_runtime import PolicyRuntime
@@ -243,6 +244,7 @@ def _evaluate(
             raise ValueError(f"Invalid parameter: {key}")
         if (bounds := spec.get("range")) and not bounds[0] <= value <= bounds[1]:
             raise ValueError(f"Parameter {key} is outside its range.")
+    check_impersonation_dialect(store.config.current_db_config(source), source, current_db_impersonation())
     context = store.config.runtime_db_context()
     if context.get("datasource") != source:
         context = {"datasource": source}

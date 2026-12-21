@@ -312,7 +312,13 @@ async def test_unmatched_attribution_uses_original_engine(execution, datasource_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["missing", "resolved", "old_runtime"])
 @pytest.mark.parametrize("path", ["native", "compiled"])
-async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(execution, monkeypatch, state, path):
+@pytest.mark.parametrize(
+    ("dialect", "mode", "target"),
+    [("trino", "user", "alice@corp.com"), ("postgresql", "role", "analyst"), ("clickhouse", "role", "analyst")],
+)
+async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(
+    execution, monkeypatch, state, path, dialect, mode, target
+):
     from contextlib import contextmanager
     from contextvars import ContextVar
 
@@ -322,7 +328,7 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
     from datus.utils.exceptions import ErrorCode
 
     config, executor, _ = execution
-    warehouse = DbConfig(type="trino", datasource_id="protected-id")
+    warehouse = DbConfig(type=dialect, datasource_id="protected-id")
     warehouse.impersonation_required = True
     config.services.datasources["warehouse"] = warehouse
     executor.runtime.config.db_config = _db_config_to_dosi_profile(warehouse)
@@ -332,7 +338,7 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
     active = ContextVar("test_policy_identity", default=None)
 
     class Driver:
-        dialect = "trino"
+        supports_impersonation = True
 
         @contextmanager
         def impersonation_scope(self, identity):
@@ -349,6 +355,9 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
         def close(self):
             pass
 
+    Driver.dialect = dialect
+    if dialect == "postgresql":
+        Driver.impersonated_session = Driver.impersonation_scope
     manager = DBManager(config.datasource_configs)
     monkeypatch.setattr(manager, "_build_conn", lambda cfg: Driver())
     monkeypatch.setattr("datus.tools.func_tool.database.db_manager_instance", lambda configs: manager)
@@ -360,13 +369,13 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
                 "columns": ["revenue"],
                 "rows": [{"revenue": 1}],
                 "sql": "SELECT 1",
-                "dialect": "trino",
+                "dialect": "postgres" if dialect == "postgresql" else dialect,
                 "row_count": 1,
             }
 
         def compile(self, query, *, dialect, connection, pretty=True):
             seen.append((connection, None, query))
-            return {"sql": "SELECT 1", "dialect": "trino"}
+            return {"sql": "SELECT 1", "dialect": "postgres" if dialect == "postgresql" else dialect}
 
         def dimensions(self, *args):
             return []
@@ -399,10 +408,10 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
                 "protected-id": {
                     "datasourceId": "protected-id",
                     "datasourceName": "warehouse",
-                    "dialect": "trino",
+                    "dialect": dialect,
                     "status": "resolved",
-                    "mode": "user",
-                    "target": "alice@corp.com",
+                    "mode": mode,
+                    "target": target,
                 }
             },
         }
@@ -417,8 +426,8 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
         if state == "resolved":
             queried = await query()
             assert queried.data == [{"revenue": 1}]
-            assert seen[0][:2] == ("profile_alias", {"mode": "user", "target": "alice@corp.com"})
-            assert sent == ([("alice@corp.com", "SELECT 1")] if path == "compiled" else [])
+            assert seen[0][:2] == ("profile_alias", {"mode": mode, "target": target})
+            assert sent == ([(target, "SELECT 1")] if path == "compiled" else [])
         else:
             with pytest.raises(DatusException, match="impersonation") as failure:
                 await query()
@@ -428,35 +437,54 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(executi
 
 
 @pytest.mark.parametrize("method", ["compile_ossie", "execute_ossie"])
-def test_impersonation_wide_table_binding_uses_request_identity(execution, monkeypatch, method):
+@pytest.mark.parametrize(
+    ("dialect", "native_dialect", "mode", "target"),
+    [
+        ("trino", "trino", "user", "alice@corp.com"),
+        ("starrocks", "starrocks", "user", "alice"),
+        ("postgresql", "postgres", "role", "analyst"),
+        ("clickhouse", "clickhouse", "role", "analyst"),
+    ],
+)
+def test_impersonation_wide_table_binding_uses_request_identity(
+    execution, monkeypatch, method, dialect, native_dialect, mode, target
+):
+    from datus.configuration.agent_config import DbConfig, _db_config_to_dosi_profile
     from datus.tools.db_impersonation import db_impersonation_scope
-    from datus.tools.semantic_tools.dosi.engine import EngineHandle
+    from datus.tools.semantic_tools.dosi import engine
 
     _, executor, model = execution
     config = executor.runtime.config.model_copy(
         update={
             "semantic_model_path": str(model),
-            "db_config": {"type": "trino", "impersonation_required": True, "datasource_id": "protected-id"},
+            "db_config": _db_config_to_dosi_profile(
+                DbConfig(type=dialect, impersonation_required=True, datasource_id="protected-id")
+            ),
         }
     )
-    handle = EngineHandle(config)
+    handle = engine.EngineHandle(config)
     sent = []
+    profiles = []
 
     def native(query, *, impersonation=None):
         sent.append((query, impersonation))
         return {"sql": "SELECT 1"}
 
-    monkeypatch.setattr(handle, "_get_locked", lambda path: SimpleNamespace(**{method: native}))
+    def build_engine(*, connections, **kwargs):
+        profiles.append(connections)
+        return SimpleNamespace(**{method: native})
+
+    monkeypatch.setattr(engine, "load_binding", lambda: SimpleNamespace(Engine=build_engine, OsiError=RuntimeError))
     payload = {
         "version": 1,
         "datasources": {
             "protected-id": {
                 "datasourceId": "protected-id",
                 "datasourceName": "warehouse",
-                "dialect": "trino",
+                "dialect": dialect,
                 "status": "resolved",
-                "mode": "user",
-                "target": "alice@corp.com",
+                "mode": mode,
+                "target": target,
             }
         },
     }
@@ -464,7 +492,67 @@ def test_impersonation_wide_table_binding_uses_request_identity(execution, monke
         run = getattr(handle.get(), method)
         assert run({"from": "Order"}) == {"sql": "SELECT 1"}
 
-    assert sent == [({"from": "Order"}, {"mode": "user", "target": "alice@corp.com"})]
+    assert profiles == [{"warehouse": {"type": native_dialect, "impersonation_required": True, "default": True}}]
+    assert sent == [({"from": "Order"}, {"mode": mode, "target": target})]
     with pytest.raises(DatusException, match="impersonation"):
         run({"from": "Order"})
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("dialect", ["greenplum", "gaussdb", "hologres", "dws"])
+@pytest.mark.parametrize("required", [True, False], ids=["configured", "request-only"])
+def test_impersonation_refuses_unsupported_dialect_before_dosi_runtime(execution, monkeypatch, dialect, required):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.tools.semantic_tools.dosi import runtime
+    from datus.utils.exceptions import ErrorCode
+
+    config, _, _ = execution
+    config.services.datasources["warehouse"] = DbConfig(type=dialect, impersonation_required=required)
+    payload = {
+        "version": 1,
+        "datasources": {
+            "warehouse": {
+                "datasourceId": "warehouse",
+                "datasourceName": "warehouse",
+                "dialect": "postgres" if dialect == "greenplum" else dialect,
+                "status": "resolved",
+                "mode": "role",
+                "target": "analyst",
+            }
+        },
+    }
+    profiles = []
+    make_profile = runtime.DosiConfig
+
+    def record_profile(**kwargs):
+        profiles.append(kwargs)
+        return make_profile(**kwargs)
+
+    monkeypatch.setattr(runtime, "DosiConfig", record_profile)
+    with db_impersonation_scope(None if required else payload):
+        with pytest.raises(DatusException, match="unsupported") as error:
+            DosiRuntime.from_agent_config(config)
+    assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    assert profiles == []
+
+
+def test_impersonation_refuses_raw_greenplum_before_dosi_engine(execution, monkeypatch):
+    from datus.tools.semantic_tools.dosi import engine
+    from datus.utils.exceptions import ErrorCode
+
+    _, executor, model = execution
+    config = executor.runtime.config.model_copy(
+        update={"semantic_model_path": str(model), "db_config": {"type": "greenplum", "impersonation_required": True}}
+    )
+    built = []
+
+    def build_engine(**kwargs):
+        built.append(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(engine, "load_binding", lambda: SimpleNamespace(Engine=build_engine, OsiError=RuntimeError))
+    with pytest.raises(DatusException, match="unsupported") as error:
+        engine.EngineHandle(config).get()
+    assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    assert built == []

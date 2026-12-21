@@ -148,7 +148,7 @@ class DosiRuntime:
         context = agent_config.runtime_db_context()
         datasource = context.get("datasource") or agent_config.current_datasource
         profile = _apply_runtime_db_context_to_dosi_profile(
-            _db_config_to_dosi_profile(agent_config.current_db_config(datasource)), context
+            _db_config_to_dosi_profile(agent_config.current_db_config(datasource), datasource=datasource), context
         )
         config = DosiConfig(
             datasource=datasource,

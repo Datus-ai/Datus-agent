@@ -22,8 +22,8 @@ from typing import Any, Optional
 import yaml
 
 from datus.tools.db_impersonation import (
+    check_impersonation_dialect,
     current_db_impersonation,
-    datasource_uses_impersonation,
     impersonation_refusal,
     resolve_datasource_impersonation,
 )
@@ -633,18 +633,19 @@ class EngineHandle:
     def get(self) -> Any:
         from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock, semantic_model_load_lock
 
-        source = self._config.semantic_model_path or self._config.semantic_models_path
-        directory = self._config.ontology_dir
-        if not directory and self._config.mapping_path:
-            directory = str(Path(self._config.mapping_path).parent)
+        config = self._config
+        required = check_impersonation_dialect(
+            config.db_config, config.datasource or config.connection or "", current_db_impersonation()
+        )
+        source = config.semantic_model_path or config.semantic_models_path
+        directory = config.ontology_dir
+        if not directory and config.mapping_path:
+            directory = str(Path(config.mapping_path).parent)
         with semantic_bundle_read_lock(source, directory):
-            model_file = resolve_model_file(self._config)
+            model_file = resolve_model_file(config)
             with semantic_model_load_lock(model_file):
                 engine = self._get_locked(model_file)
-        config = self._config
-        if datasource_uses_impersonation(
-            config.db_config, config.datasource or config.connection or "", current_db_impersonation()
-        ):
+        if required:
             return _ImpersonationEngine(engine, config)
         return engine
 

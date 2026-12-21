@@ -5133,6 +5133,7 @@ def impersonation_project(monkeypatch, real_agent_config):
     manager = DBManager(configs)
 
     class Driver:
+        supports_impersonation = True
         database_name = ""
         catalog_name = ""
         schema_name = ""
@@ -5230,6 +5231,8 @@ def impersonation_payload(status="resolved", **changes):
         "denied",
         "invalid",
         "adapter",
+        "adapter_unsupported",
+        "adapter_legacy",
     ],
 )
 def test_impersonation_direct_sql_resolution(impersonation_project, monkeypatch, selection, case):
@@ -5248,9 +5251,15 @@ def test_impersonation_direct_sql_resolution(impersonation_project, monkeypatch,
         "denied": impersonation_payload("denied"),
         "invalid": impersonation_payload(target=""),
         "adapter": impersonation_payload(),
+        "adapter_unsupported": impersonation_payload(),
+        "adapter_legacy": impersonation_payload(),
     }[case]
     if case == "adapter":
         monkeypatch.setattr(drivers["alias"], "impersonation_scope", None)
+    if case == "adapter_unsupported":
+        monkeypatch.setattr(drivers["alias"], "supports_impersonation", False)
+    if case == "adapter_legacy":
+        monkeypatch.delattr(type(drivers["alias"]), "supports_impersonation")
     from datus.tools.db_impersonation import db_impersonation_scope
 
     with db_impersonation_scope(payload):
@@ -5290,15 +5299,16 @@ def test_impersonation_refuses_transfer_before_either_side(impersonation_project
     assert "impersonation" in result.error.lower()
 
 
-def test_starrocks_impersonation_keeps_policy_probe_and_query_on_one_session(impersonation_project, monkeypatch):
+@pytest.mark.parametrize(("dialect", "mode"), [("starrocks", "user"), ("postgresql", "role")])
+def test_impersonation_uses_session_for_policy_probe_and_query(impersonation_project, monkeypatch, dialect, mode):
     from contextlib import contextmanager
 
     from datus.tools.policy_runtime import PolicyRuntime
 
     tool, drivers, sent = impersonation_project
     connector = drivers["alias"]
-    connector.dialect = "starrocks"
-    tool.agent_config.services.datasources["alias"].type = "starrocks"
+    connector.dialect = dialect
+    tool.agent_config.services.datasources["alias"].type = dialect
     socket = object()
     sessions = []
 
@@ -5315,7 +5325,7 @@ def test_starrocks_impersonation_keeps_policy_probe_and_query_on_one_session(imp
 
     def rewrite(runtime, sql, *, connector, **kwargs):
         assert connector.socket is socket
-        connector.execute_query("SHOW FULL COLUMNS FROM orders")
+        connector.execute_query("SELECT id FROM orders LIMIT 0")
         return SimpleNamespace(allowed=True, sql="SELECT 2", applied_policies=[])
 
     original_execute = connector.execute_query
@@ -5331,9 +5341,43 @@ def test_starrocks_impersonation_keeps_policy_probe_and_query_on_one_session(imp
     monkeypatch.setattr(PolicyRuntime, "before_sql_read", rewrite)
     from datus.tools.db_impersonation import db_impersonation_scope
 
-    with db_impersonation_scope(impersonation_payload(dialect="starrocks", target="alice")):
+    with db_impersonation_scope(impersonation_payload(dialect=dialect, mode=mode, target="alice")):
         result = tool.execute_read_enforced("SELECT 1", connector)
 
     assert result.success is True
     assert sessions == ["opened", "closed"]
-    assert sent == [("alias", "alice", "SHOW FULL COLUMNS FROM orders"), ("alias", "alice", "SELECT 2")]
+    assert sent == [("alias", "alice", "SELECT id FROM orders LIMIT 0"), ("alias", "alice", "SELECT 2")]
+
+
+@pytest.mark.parametrize(
+    ("db_type", "decision_dialect", "mode", "target", "refusal"),
+    [
+        ("postgresql", "postgres", "role", "analyst", None),
+        ("postgresql", "postgresql", "user", "analyst", "invalid"),
+        ("clickhouse", "clickhouse", "user", "analyst", "invalid"),
+        ("trino", "trino", "role", "analyst", "invalid"),
+        ("starrocks", "starrocks", "role", "analyst", "invalid"),
+        ("postgresql", "postgresql", "role", "none", "invalid"),
+        ("clickhouse", "clickhouse", "role", "*", "invalid"),
+        ("greenplum", "postgresql", "role", "analyst", "unsupported"),
+        ("gaussdb", "gaussdb", "role", "analyst", "unsupported"),
+        ("hologres", "hologres", "role", "analyst", "unsupported"),
+        ("dws", "dws", "role", "analyst", "unsupported"),
+        ("duckdb", "duckdb", "role", "analyst", "unsupported"),
+    ],
+)
+def test_impersonation_resolves_only_allowed_dialects_modes_and_targets(
+    db_type, decision_dialect, mode, target, refusal
+):
+    from datus.tools.db_impersonation import resolve_datasource_impersonation
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    config = DbConfig(type=db_type, datasource_id="protected-id", impersonation_required=True)
+    payload = impersonation_payload(dialect=decision_dialect, mode=mode, target=target)
+    if refusal:
+        with pytest.raises(DatusException, match=refusal) as error:
+            resolve_datasource_impersonation(config, "alias", payload)
+        assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    else:
+        identity = resolve_datasource_impersonation(config, "alias", payload)
+        assert (identity.mode, identity.target) == (mode, target)

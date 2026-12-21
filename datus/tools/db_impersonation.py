@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from datus.utils.exceptions import DatusException, ErrorCode
 
@@ -17,6 +17,12 @@ if TYPE_CHECKING:
 
 
 _request_decisions: ContextVar[Mapping[str, Any] | None] = ContextVar("db_impersonation_decisions", default=None)
+_IMPERSONATION_MODES: dict[str, Literal["user", "role"]] = {
+    "trino": "user",
+    "starrocks": "user",
+    "postgresql": "role",
+    "clickhouse": "role",
+}
 
 
 def freeze_db_impersonation(value: Any) -> Any:
@@ -49,6 +55,16 @@ def _config_value(config: DbConfig | Mapping[str, Any] | None, name: str) -> Any
     return config.get(name) if isinstance(config, Mapping) else getattr(config, name, None)
 
 
+def canonical_impersonation_dialect(dialect: object) -> str:
+    if not isinstance(dialect, str):
+        return ""
+    return "postgresql" if dialect == "postgres" else dialect
+
+
+def _configured_dialect(config: DbConfig | Mapping[str, Any] | None) -> str:
+    return canonical_impersonation_dialect(str(_config_value(config, "type") or "").strip().lower())
+
+
 def _decisions(config: DbConfig | Mapping[str, Any] | None, name: str, payload: Mapping[str, Any] | None) -> dict:
     entries = payload.get("datasources") if isinstance(payload, Mapping) else None
     if not isinstance(entries, Mapping):
@@ -75,6 +91,18 @@ def datasource_uses_impersonation(
         not isinstance(entry, Mapping) or entry.get("status") != "disabled"
         for entry in _decisions(db_config, datasource_name, db_impersonation).values()
     )
+
+
+def check_impersonation_dialect(
+    db_config: DbConfig | Mapping[str, Any] | None,
+    datasource_name: str,
+    db_impersonation: Mapping[str, Any] | None,
+) -> bool:
+    """Check the original datasource type before a Dosi profile normalizes it."""
+    required = datasource_uses_impersonation(db_config, datasource_name, db_impersonation)
+    if required and _configured_dialect(db_config) not in _IMPERSONATION_MODES:
+        raise impersonation_refusal("the datasource dialect is unsupported")
+    return required
 
 
 def resolve_datasource_impersonation(
@@ -104,26 +132,26 @@ def resolve_datasource_impersonation(
         or not entry["datasourceName"].strip()
     ):
         raise impersonation_refusal("the request decision does not match the selected datasource")
-    dialect = str(_config_value(db_config, "type") or "").strip().lower()
-    if entry.get("dialect") != dialect or dialect not in {"trino", "starrocks"}:
+    dialect = _configured_dialect(db_config)
+    mode = _IMPERSONATION_MODES.get(dialect)
+    if mode is None or canonical_impersonation_dialect(entry.get("dialect")) != dialect:
         raise impersonation_refusal("the datasource dialect is mismatched or unsupported")
     if entry.get("status") == "denied":
         raise impersonation_refusal("the request decision denied access to the selected datasource")
     if entry.get("status") != "resolved":
         raise impersonation_refusal("the selected datasource has no authorized identity")
-    if entry.get("mode") != "user" or not isinstance(entry.get("target"), str):
-        raise impersonation_refusal("invalid user identity")
+    if entry.get("mode") != mode or not isinstance(entry.get("target"), str):
+        raise impersonation_refusal(f"invalid {mode} identity")
     try:
-        from datus_db_core import DbImpersonation, validate_impersonation_target
+        from datus_db_core import DatusDbException, DbImpersonation, validate_impersonation_target
     except ImportError as exc:
         raise impersonation_refusal("the installed database adapter core lacks impersonation support") from exc
-    from datus_db_core import DatusDbException
 
-    identity = DbImpersonation(mode="user", target=entry["target"])
+    identity = DbImpersonation(mode=mode, target=entry["target"])
     try:
         validate_impersonation_target(dialect, identity)
     except DatusDbException as exc:
-        raise impersonation_refusal("invalid user identity") from exc
+        raise impersonation_refusal(f"invalid {mode} identity") from exc
     return identity
 
 

@@ -240,6 +240,41 @@ def test_preview_binds_request_policy_to_the_decision_datasource(store, monkeypa
     assert len(calls) == 1
 
 
+def test_decision_impersonation_refuses_greenplum_before_building_profile(store, monkeypatch):
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    create(store)
+    detail = decision.detail(store, "stock")
+    store.config.services.datasources["retail"].type = "greenplum"
+    profiles = []
+    make_profile = decision.SemanticTools.runtime_connection_config
+
+    def record_profile(semantic):
+        profiles.append(True)
+        return make_profile(semantic)
+
+    monkeypatch.setattr(decision.SemanticTools, "runtime_connection_config", record_profile)
+    payload = {
+        "version": 1,
+        "datasources": {
+            "data-id": {
+                "datasourceId": "data-id",
+                "datasourceName": "retail",
+                "dialect": "postgres",
+                "status": "resolved",
+                "mode": "role",
+                "target": "analyst",
+            }
+        },
+    }
+    sample = Preview(digest=detail["previewDigest"], as_of="2026-12-01", keys={"id": [1]})
+    with db_impersonation_scope(payload), pytest.raises(DatusException, match="unsupported") as error:
+        decision.preview(store, "stock", sample, {})
+    assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    assert profiles == []
+
+
 def test_installed_engine_project_decision(store):
     relative = "subject/semantic_models/retail/items.yml"
     tools = DecisionAuthoringTools(store)

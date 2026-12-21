@@ -2639,10 +2639,13 @@ class AgentConfig:
             self.plugin_services[plugin_name] = resolved_profiles
 
 
-def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[str, Any]]:
+def _db_config_to_dosi_profile(db_config: Optional[DbConfig], *, datasource: str = "") -> Optional[Dict[str, Any]]:
     if not db_config:
         return None
 
+    from datus.tools.db_impersonation import check_impersonation_dialect, current_db_impersonation
+
+    check_impersonation_dialect(db_config, datasource, current_db_impersonation())
     raw = db_config.to_dict()
     extra = raw.get("extra")
     dosi_db_config = {
@@ -2656,7 +2659,9 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
             if value is None or value == "":
                 continue
             dosi_db_config.setdefault(key, value)
-    if dosi_db_config.get("type") in {"greenplum", "spark"}:
+    # Keep Greenplum's source type until the native connection boundary so
+    # request-scoped impersonation can check it before it becomes "postgres".
+    if dosi_db_config.get("type") == "spark":
         from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 
         dosi_db_config["type"] = normalize_dialect(dosi_db_config["type"])

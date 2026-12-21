@@ -95,9 +95,7 @@ def borrow_connector(tool, datasource, database, **kwargs):
 @contextmanager
 def adapter_impersonation_scope(connector, identity, *, sql_policy: bool = False):
     """Route one synchronous operation to the adapter's identity-aware transport."""
-    from datus_db_core import BaseSqlConnector
-
-    from datus.tools.db_impersonation import impersonation_refusal
+    from datus.tools.db_impersonation import canonical_impersonation_dialect, impersonation_refusal
 
     if identity is None:
         # A policy hook can perform a nested operation on a different datasource.
@@ -113,25 +111,17 @@ def adapter_impersonation_scope(connector, identity, *, sql_policy: bool = False
                     yield
         return
 
-    dialect = str(connector.dialect).lower()
-    scope = getattr(connector, "impersonation_scope", None)
-    if dialect == "starrocks":
-        # The exclusive session API is also the capability check: an older
-        # StarRocks connector can inherit the core scope without consuming it.
-        session = getattr(connector, "impersonated_session", None)
-        if not callable(session):
-            raise impersonation_refusal("the installed StarRocks adapter lacks impersonation support")
-        if sql_policy:
-            scope = session
-    elif dialect == "trino" and getattr(scope, "__func__", None) is getattr(
-        BaseSqlConnector, "impersonation_scope", None
+    dialect = canonical_impersonation_dialect(str(connector.dialect).lower())
+    if dialect not in {"starrocks", "trino", "postgresql", "clickhouse"} or not getattr(
+        connector, "supports_impersonation", False
     ):
-        # The inherited core scope alone is insufficient with older Trino
-        # adapters. The Phase 1 adapter implements its own transport checkout.
-        transport = getattr(type(connector), "_conn", None)
-        if getattr(transport, "__module__", None) != "datus_trino.connector":
-            raise impersonation_refusal("the installed Trino adapter lacks impersonation support")
-    if dialect not in {"starrocks", "trino"} or not callable(scope):
+        raise impersonation_refusal("the installed database adapter lacks impersonation support")
+    # StarRocks policy probes and the final query must share the exclusive session.
+    if dialect == "postgresql" or (dialect == "starrocks" and sql_policy):
+        scope = getattr(connector, "impersonated_session", None)
+    else:
+        scope = getattr(connector, "impersonation_scope", None)
+    if not callable(scope):
         raise impersonation_refusal("the installed database adapter lacks impersonation support")
 
     with scope(identity):
