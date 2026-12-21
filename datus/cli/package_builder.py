@@ -134,7 +134,8 @@ _DIST_JS_NAME = "index.umd.js"
 # ``${VAR}`` / ``${VAR:-default}`` — the whole-value placeholder shape that
 # ``resolve_env`` (agent_config.py) expands at load time.
 _PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
-_BARE_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+# Empty credential defaults are safe and preserve optional/anonymous access.
+_SAFE_SECRET_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
 # Non-anchored variant for harvesting placeholders embedded inside larger
 # strings (URIs, header values, …).
 _PLACEHOLDER_ANY_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
@@ -176,10 +177,11 @@ _SECRET_CONTENT_PATTERNS: Tuple[Tuple[str, "re.Pattern[bytes]"], ...] = (
 )
 
 # SQLAlchemy-style ``scheme://user:password@host/...`` — rewrite only the
-# password component. A whole placeholder's fallback may contain @.
+# password component. Placeholder tokens may contain @ in their defaults.
 _URI_CREDENTIAL_RE = re.compile(
     r"^(?P<prefix>[A-Za-z0-9+]+://[^:/@]+:)"
-    r"(?P<pwd>\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}|[^@]+)(?P<suffix>@.*)$"
+    r"(?P<pwd>(?:\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}|(?!\$\{)[^@])+)"
+    r"(?P<suffix>@.*)$"
 )
 
 
@@ -1155,7 +1157,7 @@ def _rewrite_secret_value(
     match = _PLACEHOLDER_RE.match(value)
     if match:
         alloc.keep_preexisting(value, config_path)
-        container[key] = f"${{{match.group(1)}}}"
+        container[key] = value if _SAFE_SECRET_PLACEHOLDER_RE.match(value) else f"${{{match.group(1)}}}"
         return
     container[key] = alloc.allocate(value, preferred_var, config_path)
 
@@ -1176,7 +1178,7 @@ def _rewrite_uri_password(
         placeholder_match = _PLACEHOLDER_RE.match(pwd)
         if placeholder_match:
             alloc.keep_preexisting(pwd, config_path)
-            placeholder = f"${{{placeholder_match.group(1)}}}"
+            placeholder = pwd if _SAFE_SECRET_PLACEHOLDER_RE.match(pwd) else f"${{{placeholder_match.group(1)}}}"
         else:
             placeholder = alloc.allocate(pwd, preferred_var, config_path)
         container[key] = f"{match.group('prefix')}{placeholder}{match.group('suffix')}"
@@ -1886,7 +1888,7 @@ def _scan_generated_config(arcname: str, text: str) -> List[SecretFinding]:
                 if isinstance(value, (dict, list)):
                     _walk(value, child)
                 elif isinstance(value, str) and value.strip() and _is_secret_key(str(key)):
-                    if not _BARE_PLACEHOLDER_RE.match(value.strip()):
+                    if not _SAFE_SECRET_PLACEHOLDER_RE.match(value.strip()):
                         findings.append(SecretFinding(arcname=arcname, locator=child, kind="plaintext_secret_key"))
         elif isinstance(node, list):
             for idx, item in enumerate(node):
