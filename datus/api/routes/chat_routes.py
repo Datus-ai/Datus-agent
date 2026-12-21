@@ -570,18 +570,23 @@ async def insert_message(
 ) -> Result[InsertMessageData]:
     task_manager = svc.task_manager
     task = task_manager.get_task(request.session_id)
-    # The queue is task-scoped and created up-front, so a still-initializing
-    # node (``task.node is None``) is fine — enqueue anyway; the node picks up
-    # the queue on startup. Only reject when there is no live run at all
-    # (missing, or already completed/errored/cancelled).
-    if task is None or task.status != "running" or not getattr(task, "accepting_inserts", True):
+
+    def accepting() -> bool:
+        # The task owns the queue even while its node is initializing.
+        return task is not None and task.status == "running" and task.accepting_inserts
+
+    if accepting():
+        await prepare_chat_messages(http_request, request)
+
+    # A host resolver may suspend while the original task closes or is replaced.
+    # Keep this check and the enqueue in the same event-loop turn.
+    if not accepting() or task_manager.get_task(request.session_id) is not task:
         return Result[InsertMessageData](
             success=False,
             errorCode="SESSION_NOT_RUNNING",
             errorMessage="No active chat task for this session",
         )
 
-    await prepare_chat_messages(http_request, request)
     text = request.message.strip()
     if not text:
         return Result[InsertMessageData](

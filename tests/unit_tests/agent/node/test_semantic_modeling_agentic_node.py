@@ -1486,3 +1486,31 @@ async def test_multipart_terminal_reply_preserves_provider_text(
     result = actions[-1].output
     assert result["success"] is True
     assert (result["status"], result["response"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted", [False, True])
+async def test_truncated_provider_only_suppresses_provider_text(
+    real_agent_config, mock_llm_create, monkeypatch, submitted
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.api.services.chat_task_manager import _collect_answer
+
+    payload = {"status": "skipped", "output": "Already current.", "skip_reason": "no_semantic_change"}
+    calls = [MockToolCall("submit_semantic_delivery", payload)] if submitted else []
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Turn limit reached", tool_calls=calls)])
+    original = mock_llm_create.generate_with_tools_stream
+
+    async def stream(**kwargs):
+        async for action in original(**kwargs):
+            if action.action_type == "response":
+                action.output["incomplete"] = True
+            yield action
+
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Check whether the model is up to date.")
+    blocks = {}
+    async for action in node.execute_stream():
+        _collect_answer(blocks, action)
+    assert list(blocks.values()) == ([payload["output"]] if submitted else [])

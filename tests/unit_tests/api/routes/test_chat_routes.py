@@ -550,6 +550,32 @@ class TestInsertMessageEndpoint:
         return task
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("close", ["closed", "finished", "replaced"])
+    async def test_structured_insert_rechecks_original_task_after_resolution(self, monkeypatch, close):
+        from datus.api.hooks import message_hooks
+        from datus.api.models.chat_models import InsertMessageInput
+        from datus.api.routes.chat_routes import insert_message
+
+        task = self._make_task_with_queue()
+        successor = self._make_task_with_queue()
+        svc = _mock_svc(task=task)
+
+        async def resolve(_request, parts):
+            if close == "closed":
+                task.accepting_inserts = False
+            elif close == "finished":
+                task.status = "completed"
+            else:
+                svc.task_manager.get_task.return_value = successor
+            return "late", parts
+
+        monkeypatch.setattr(message_hooks, "_resolver", resolve)
+        request = InsertMessageInput(session_id="s1", messages=[{"type": "markdown", "payload": {"content": "late"}}])
+        result = await insert_message(request, svc)
+        assert not result.success and result.errorCode == "SESSION_NOT_RUNNING"
+        assert task.pending_input_queue.snapshot() == successor.pending_input_queue.snapshot() == []
+
+    @pytest.mark.asyncio
     async def test_push_success_returns_queued_count(self):
         from datus.api.routes.chat_routes import insert_message
 
