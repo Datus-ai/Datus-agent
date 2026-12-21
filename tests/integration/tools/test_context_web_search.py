@@ -480,3 +480,39 @@ async def test_loaded_tavily_failure_does_not_switch_provider(search_service, tm
     result = await _invoke(WebTool(config))
     assert result["success"] == 0
     assert [call["path"] for call in search_service.calls] == ["/tavily"]
+
+
+def test_native_project_export_removes_whole_uri_password_default(tmp_path):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "uri_password",
+                "services": {
+                    "datasources": {
+                        "pg": {
+                            "type": "postgres",
+                            "uri": "postgresql://user:${DB_PASSWORD:-synthetic-p@ss}@db.example/warehouse",
+                        }
+                    }
+                },
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "uri_password.zip") as archive:
+        exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
+    assert exported["services"]["datasources"]["pg"]["uri"] == ("postgresql://user:${DB_PASSWORD}@db.example/warehouse")
+    assert config.read_bytes() == original
