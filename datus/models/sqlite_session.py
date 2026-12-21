@@ -87,22 +87,39 @@ class DatusSQLiteSession(AdvancedSQLiteSession):
     def track_model_input(self, items: list[dict[str, Any]]) -> None:
         self._pending_model_input = list(items)
 
-    async def store_stopped_turn_usage(self, usage: Usage) -> None:
-        """Commit usage after the stopped turn's messages have been stored."""
-        turn_number = await asyncio.to_thread(self._get_current_turn_number)
-        await self._update_turn_usage_internal(turn_number, usage)
+    async def store_native_turn_usage(self, usage: Usage, *, run_id: str) -> None:
+        """Commit a native run's usage once its messages have been stored."""
 
-        def clear_snapshot() -> None:
-            with self._locked_connection() as conn:
+        def commit() -> None:
+            # The SDK's writer commits independently. The native ledger row and
+            # its snapshot handoff must become visible together.
+            with self._locked_connection() as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                turn_number = self._get_current_turn_number()
+                conn.execute(
+                    "INSERT OR REPLACE INTO turn_usage "
+                    "(session_id, branch_id, user_turn_number, requests, input_tokens, output_tokens, "
+                    "total_tokens, input_tokens_details, output_tokens_details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        self.session_id,
+                        self._current_branch_id,
+                        turn_number,
+                        usage.requests,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.total_tokens,
+                        usage.input_tokens_details.model_dump_json(),
+                        usage.output_tokens_details.model_dump_json(),
+                    ),
+                )
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'running_turn_usage'").fetchone():
                     conn.execute(
-                        "DELETE FROM running_turn_usage WHERE session_id = ? AND user_turn_number = ? "
-                        "AND json_extract(cumulative_json, '$.total_tokens') = ?",
-                        (self.session_id, turn_number, usage.total_tokens),
+                        "DELETE FROM running_turn_usage WHERE session_id = ? "
+                        "AND CASE WHEN json_valid(cumulative_json) THEN json_extract(cumulative_json, '$._run_id') END = ?",
+                        (self.session_id, run_id),
                     )
-                    conn.commit()
 
-        await asyncio.to_thread(clear_snapshot)
+        await asyncio.to_thread(commit)
 
     def pending_model_input(self) -> list[dict[str, Any]]:
         return getattr(self, "_pending_model_input", [])

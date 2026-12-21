@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1315,58 +1315,67 @@ class SessionManager:
         turns: List[Dict[str, Any]] = []
 
         try:
-            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:  # noqa: TID251
-                cursor = conn.cursor()
-                cursor.execute(
+            connection = sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)  # noqa: TID251
+        except sqlite3.OperationalError:
+            if not wait_for_lock:
+                raise
+            return empty_result
+
+        with closing(connection) as conn:
+            # Read the ledger and live snapshot from the same SQLite revision.
+            conn.execute("BEGIN")
+            try:
+                rows = conn.execute(
                     "SELECT user_turn_number, requests, input_tokens, output_tokens, "
                     "total_tokens, input_tokens_details, output_tokens_details, created_at "
                     "FROM turn_usage WHERE session_id = ? ORDER BY user_turn_number",
                     (session_id,),
-                )
-                for row in cursor.fetchall():
-                    turn_number, requests, inp, out, tot, inp_details, out_details, created_at = row
-                    total["requests"] += requests or 0
-                    total["input_tokens"] += inp or 0
-                    total["output_tokens"] += out or 0
-                    total["total_tokens"] += tot or 0
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if not wait_for_lock and not str(exc).startswith("no such table:"):
+                    raise
+                logger.debug(f"turn_usage table not found for session {session_id}")
+                rows = []
+            running = self._read_running_turn_usage(db_path, wait_for_lock=wait_for_lock, connection=conn)
 
-                    # Parse JSON detail fields
-                    inp_detail_dict = {}
-                    out_detail_dict = {}
-                    if inp_details:
-                        try:
-                            inp_detail_dict = json.loads(inp_details)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
-                    if out_details:
-                        try:
-                            out_detail_dict = json.loads(out_details)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+        for turn_number, requests, inp, out, tot, inp_details, out_details, created_at in rows:
+            total["requests"] += requests or 0
+            total["input_tokens"] += inp or 0
+            total["output_tokens"] += out or 0
+            total["total_tokens"] += tot or 0
 
-                    cached = inp_detail_dict.get("cached_tokens", 0)
-                    total["cached_tokens"] += cached or 0
-                    cache_write = inp_detail_dict.get("cache_write_tokens", 0)
-                    total["cache_write_tokens"] += cache_write or 0
+            # Parse JSON detail fields
+            inp_detail_dict = {}
+            out_detail_dict = {}
+            if inp_details:
+                try:
+                    inp_detail_dict = json.loads(inp_details)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            if out_details:
+                try:
+                    out_detail_dict = json.loads(out_details)
+                except (json.JSONDecodeError, TypeError):
+                    pass
 
-                    turns.append(
-                        {
-                            "turn_number": turn_number,
-                            "requests": requests or 0,
-                            "input_tokens": inp or 0,
-                            "output_tokens": out or 0,
-                            "total_tokens": tot or 0,
-                            "input_tokens_details": inp_detail_dict,
-                            "output_tokens_details": out_detail_dict,
-                            "created_at": to_utc_iso(created_at),
-                        }
-                    )
-        except sqlite3.OperationalError as exc:
-            if not wait_for_lock and not str(exc).startswith("no such table:"):
-                raise
-            logger.debug(f"turn_usage table not found for session {session_id}")
+            cached = inp_detail_dict.get("cached_tokens", 0)
+            total["cached_tokens"] += cached or 0
+            cache_write = inp_detail_dict.get("cache_write_tokens", 0)
+            total["cache_write_tokens"] += cache_write or 0
 
-        running = self._read_running_turn_usage(db_path, wait_for_lock=wait_for_lock)
+            turns.append(
+                {
+                    "turn_number": turn_number,
+                    "requests": requests or 0,
+                    "input_tokens": inp or 0,
+                    "output_tokens": out or 0,
+                    "total_tokens": tot or 0,
+                    "input_tokens_details": inp_detail_dict,
+                    "output_tokens_details": out_detail_dict,
+                    "created_at": to_utc_iso(created_at),
+                }
+            )
+
         if running is not None:
             cumulative = running.get("cumulative") or {}
             total["requests"] += int(cumulative.get("requests", 0) or 0)
@@ -1439,10 +1448,12 @@ class SessionManager:
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         return self._read_running_turn_usage(db_path)
 
-    def clear_running_turn_usage(self, session_id: str) -> None:
+    def clear_running_turn_usage(self, session_id: str, *, unowned_only: bool = False) -> None:
         """Drop the in-progress snapshot, typically right after the SDK's
         ``store_run_usage`` commits the persisted ``turn_usage`` row so we
-        don't double-count the turn."""
+        don't double-count the turn. Native runs clear their own snapshots as
+        part of committing usage and leave them available if that write fails.
+        """
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         if not os.path.exists(db_path):
@@ -1450,16 +1461,29 @@ class SessionManager:
         try:
             with _open_sqlite(db_path) as conn:
                 conn.execute(self._RUNNING_TURN_USAGE_DDL)
-                conn.execute("DELETE FROM running_turn_usage WHERE session_id = ?", (session_id,))
+                if unowned_only:
+                    conn.execute(
+                        "DELETE FROM running_turn_usage WHERE session_id = ? AND "
+                        "CASE WHEN json_valid(cumulative_json) THEN json_extract(cumulative_json, '$._run_id') END IS NULL",
+                        (session_id,),
+                    )
+                else:
+                    conn.execute("DELETE FROM running_turn_usage WHERE session_id = ?", (session_id,))
                 conn.commit()
         except sqlite3.OperationalError as exc:
             logger.debug(f"clear_running_turn_usage failed for {session_id}: {exc}")
 
-    def _read_running_turn_usage(self, db_path: str, *, wait_for_lock: bool = True) -> Optional[Dict[str, Any]]:
-        if not os.path.exists(db_path):
+    def _read_running_turn_usage(
+        self, db_path: str, *, wait_for_lock: bool = True, connection: sqlite3.Connection | None = None
+    ) -> Optional[Dict[str, Any]]:
+        if connection is None and not os.path.exists(db_path):
             return None
         try:
-            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:  # noqa: TID251
+            with (
+                nullcontext(connection)
+                if connection is not None
+                else closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0))  # noqa: TID251
+            ) as conn:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, cumulative_json, context_length, updated_at "
@@ -1478,6 +1502,8 @@ class SessionManager:
             cumulative = json.loads(cumulative_json) if cumulative_json else {}
         except (json.JSONDecodeError, TypeError):
             cumulative = {}
+        if isinstance(cumulative, dict):
+            cumulative.pop("_run_id", None)
         return {
             "user_turn_number": int(turn_number or 0),
             "cumulative": cumulative,

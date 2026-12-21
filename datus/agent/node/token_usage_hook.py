@@ -120,9 +120,9 @@ class TokenUsageHook(RunHooks):
         except Exception:  # noqa: BLE001
             logger.debug("TokenUsageHook: _extract_usage_info failed", exc_info=True)
             return
-        self._publish(dict(cumulative))
+        self._publish(dict(cumulative), usage_run_id=getattr(context, "usage_run_id", None))
 
-    def _publish(self, cumulative: Dict[str, Any]) -> None:
+    def _publish(self, cumulative: Dict[str, Any], *, usage_run_id: str | None = None) -> None:
         previous = self._last_cumulative
         delta = _delta(cumulative, previous)
         self._last_cumulative = dict(cumulative)
@@ -141,7 +141,8 @@ class TokenUsageHook(RunHooks):
         persist = getattr(self._node, "persist_context_state", None)
         if callable(persist):
             persist(last_call_input_tokens)
-        self._persist_snapshot(cumulative, context_length)
+        snapshot = {**cumulative, "_run_id": usage_run_id} if isinstance(usage_run_id, str) else cumulative
+        self._persist_snapshot(snapshot, context_length)
         self._enqueue_action(cumulative, delta, context_length, last_call_input_tokens)
         self._notify_status_dirty()
 

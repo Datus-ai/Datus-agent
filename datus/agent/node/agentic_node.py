@@ -4214,7 +4214,7 @@ class AgenticNode(Node):
                         except Exception:  # noqa: BLE001
                             sm = None
                         if sm is not None and hasattr(sm, "clear_running_turn_usage"):
-                            sm.clear_running_turn_usage(session_id)
+                            sm.clear_running_turn_usage(session_id, unowned_only=True)
                 except Exception:  # noqa: BLE001
                     logger.debug("Failed to drop running_turn_usage on turn end", exc_info=True)
 
