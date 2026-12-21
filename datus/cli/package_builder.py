@@ -176,8 +176,11 @@ _SECRET_CONTENT_PATTERNS: Tuple[Tuple[str, "re.Pattern[bytes]"], ...] = (
 )
 
 # SQLAlchemy-style ``scheme://user:password@host/...`` — rewrite only the
-# password component.
-_URI_CREDENTIAL_RE = re.compile(r"^(?P<prefix>[A-Za-z0-9+]+://[^:/@]+:)(?P<pwd>[^@]+)(?P<suffix>@.*)$")
+# password component. A whole placeholder's fallback may contain @.
+_URI_CREDENTIAL_RE = re.compile(
+    r"^(?P<prefix>[A-Za-z0-9+]+://[^:/@]+:)"
+    r"(?P<pwd>\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}|[^@]+)(?P<suffix>@.*)$"
+)
 
 
 # --------------------------------------------------------------------------- #
