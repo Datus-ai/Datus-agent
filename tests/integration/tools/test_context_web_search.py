@@ -244,9 +244,24 @@ async def test_invalid_context_inputs_do_not_send_requests(search_service, tmp_p
 @pytest.mark.asyncio
 async def test_context_environment_config_reaches_same_native_tool(search_service, tmp_path, monkeypatch):
     monkeypatch.setenv("CONTEXT_DEV_API_KEY", _KEY)
-    result = await _invoke(_web(tmp_path, document={}), max_results=1)
+    result = await _invoke(_web(tmp_path, document={"context_dev_api_key": "${CONTEXT_DEV_API_KEY}"}), max_results=1)
     assert result["success"] == 1, result
     assert search_service.calls[0]["body"]["limit"] == 1
+
+
+@pytest.mark.parametrize("model_reference", [False, True])
+def test_ambient_context_environment_requires_explicit_search_setting(
+    search_service, tmp_path, monkeypatch, model_reference
+):
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY", _KEY)
+    sections = (
+        {"providers": {"openai": {"api_key": "${CONTEXT_DEV_API_KEY}", "base_url": "https://model.invalid/v1"}}}
+        if model_reference
+        else {}
+    )
+    config, _ = _load_web_config(tmp_path, {}, **sections)
+    assert [tool.name for tool in WebTool(config).available_tools()] == ["web_fetch"]
+    assert search_service.calls == []
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", "${UNSET_CONTEXT_SEARCH_KEY}"])
@@ -419,8 +434,7 @@ async def test_document_platform_retains_cli_api_bootstrap_and_independent_searc
     assert datus.main.main() == 0
     assert response.status_code == 200
     assert received == [(platform, "github", "example/public-docs", "github-only-key")] * 2
-    assert [call["path"] for call in search_service.calls] == (["/context"] if context_environment else [])
-    assert all(call["authorized"] for call in search_service.calls)
+    assert search_service.calls == []
 
 
 @pytest.mark.asyncio
@@ -572,5 +586,85 @@ def test_native_project_export_keeps_empty_model_secret_default_disabled(search_
         exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
     after, _ = _load_web_config(tmp_path / "received", {}, models=exported["models"])
     assert before.model_config("optional").api_key == after.model_config("optional").api_key == ""
+    assert config.read_bytes() == original
+    assert search_service.calls == []
+
+
+@pytest.mark.parametrize(
+    "document,services",
+    [
+        ({"context_dev_api_key": 728193950671}, {}),
+        ({"tavily_api_key": 728193950671}, {}),
+        (
+            {},
+            {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": 728193950671}}},
+        ),
+    ],
+)
+def test_native_project_export_rejects_nonstring_scalar_credentials(search_service, tmp_path, document, services):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "numeric_secret",
+                "document": document,
+                "services": services,
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 1
+    assert "728193950671" not in process.stdout + process.stderr
+    assert not (project / "numeric_secret.zip").exists()
+    assert config.read_bytes() == original
+    assert search_service.calls == []
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_native_export_preserves_disabled_values_and_numeric_ports(search_service, tmp_path, value):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    document = {"context_dev_api_key": value, "tavily_api_key": None}
+    services = {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": value}}}
+    before, _ = _load_web_config(tmp_path / "before", document, services=services)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "disabled_secret",
+                "document": document,
+                "services": services,
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "disabled_secret.zip") as archive:
+        exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
+    after, _ = _load_web_config(tmp_path / "received", exported["document"], services=exported["services"])
+    assert before.context_dev_api_key is after.context_dev_api_key is None
+    assert before.services.datasources["pg"].password == after.services.datasources["pg"].password == value
+    assert exported["services"]["datasources"]["pg"]["port"] == 5432
+    assert before.services.datasources["pg"].port == after.services.datasources["pg"].port
     assert config.read_bytes() == original
     assert search_service.calls == []
