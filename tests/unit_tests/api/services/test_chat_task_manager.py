@@ -4823,3 +4823,34 @@ async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
         }
     else:
         assert answers == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "description", "fence"),
+    [
+        ("SELECT COUNT(*) FROM orders", "Generated query.", "```"),
+        ("SELECT 1", "", "```"),
+        ("SELECT '```' AS fence", "", "````"),
+    ],
+)
+def test_final_answer_keeps_gen_sql_code_before_explanation(sql, description, fence):
+    import json
+
+    from datus.api.services.chat_task_manager import _collect_answer
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    action = ActionHistory(
+        action_id="sql-answer",
+        role=ActionRole.ASSISTANT,
+        action_type="final_response",
+        input={"_node_class": "gen_sql"},
+        output={"raw_output": json.dumps({"sql": sql, "output": description})},
+        messages="",
+        status=ActionStatus.SUCCESS,
+    )
+    blocks = {"earlier": "Checking orders"}
+    _collect_answer(blocks, action)
+    expected = f"{fence}sql\n{sql}\n{fence}"
+    if description:
+        expected += "\n\n" + description
+    assert list(blocks.values()) == [expected]

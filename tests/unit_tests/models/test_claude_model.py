@@ -2852,6 +2852,48 @@ class TestGenerateWithMcpStreamTextDeltas:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [True, False])
+    @pytest.mark.parametrize("tail", [[], ["Conclusion", "Details"]])
+    async def test_only_text_after_last_hosted_tool_is_final(self, streaming, tail):
+        from datus.schemas.action_history import ActionHistoryManager
+
+        model = _make_claude_model(_make_model_config(use_native_api=True))
+        blocks = [
+            _make_text_block("Searching"),
+            _make_server_tool_use_block("srv_1"),
+            _make_web_search_result_block("srv_1"),
+            _make_text_block("Checking a second source"),
+            _make_server_tool_use_block("srv_2", name="web_fetch", input_data={"url": "https://example.org"}),
+            _make_text_block("Still fetching"),
+            MagicMock(type="web_fetch_tool_result", tool_use_id="srv_2", content=[]),
+            *map(_make_text_block, tail),
+        ]
+        response = _make_response(blocks)
+        if streaming:
+            events = [_FakeStreamEvent("content_block_start", content_block=block) for block in blocks]
+            model.async_anthropic_client = MagicMock()
+            model.async_anthropic_client.messages.stream.return_value = _FakeAsyncStreamManager(events, response)
+        else:
+            model.anthropic_client.messages.create.return_value = response
+
+        with patch("datus.models.claude_model.multiple_mcp_servers") as mock_mcp:
+            mock_mcp.return_value.__aenter__ = AsyncMock(return_value={})
+            mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
+            finals = [
+                action.output["raw_output"]
+                async for action in model._generate_with_mcp_stream(
+                    prompt="search the web",
+                    mcp_servers={},
+                    instruction="sys",
+                    output_type={},
+                    builtin_web_tools={"web_search": True},
+                    action_history_manager=ActionHistoryManager(),
+                )
+                if action.action_type == "final_response"
+            ]
+        assert finals == ["\n".join(tail)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
     async def test_hosted_search_rate_limit_counts_as_first_failure(self, streaming):
         from anthropic.types import WebSearchToolResultBlock, WebSearchToolResultError
 
