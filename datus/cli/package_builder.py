@@ -134,6 +134,7 @@ _DIST_JS_NAME = "index.umd.js"
 # ``${VAR}`` / ``${VAR:-default}`` — the whole-value placeholder shape that
 # ``resolve_env`` (agent_config.py) expands at load time.
 _PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
+_BARE_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 # Non-anchored variant for harvesting placeholders embedded inside larger
 # strings (URIs, header values, …).
 _PLACEHOLDER_ANY_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
@@ -1078,7 +1079,19 @@ class _PlaceholderAllocator:
         self.bindings: List[EnvVarBinding] = []
         self._by_value: Dict[str, str] = {}
         self._used: Dict[str, str] = {}
+        self._reserved: Set[str] = set()
         self._seen: Set[Tuple[str, str]] = set()
+
+    def reserve(self, tree: Any) -> None:
+        """Reserve original references before any literal receives a name."""
+        if isinstance(tree, dict):
+            for value in tree.values():
+                self.reserve(value)
+        elif isinstance(tree, list):
+            for value in tree:
+                self.reserve(value)
+        elif isinstance(tree, str):
+            self._reserved.update(_PLACEHOLDER_ANY_RE.findall(tree))
 
     def _record(self, var: str, config_path: str, preexisting: bool) -> None:
         key = (var, config_path)
@@ -1100,7 +1113,7 @@ class _PlaceholderAllocator:
             return f"${{{existing}}}"
         var = preferred_var
         suffix = 2
-        while var in self._used and self._used[var] != value:
+        while var in self._reserved or (var in self._used and self._used[var] != value):
             var = f"{preferred_var}_{suffix}"
             suffix += 1
         self._used[var] = value
@@ -1136,8 +1149,10 @@ def _rewrite_secret_value(
     value = container.get(key)
     if not isinstance(value, str) or not value.strip():
         return
-    if _PLACEHOLDER_RE.match(value):
+    match = _PLACEHOLDER_RE.match(value)
+    if match:
         alloc.keep_preexisting(value, config_path)
+        container[key] = f"${{{match.group(1)}}}"
         return
     container[key] = alloc.allocate(value, preferred_var, config_path)
 
@@ -1155,10 +1170,12 @@ def _rewrite_uri_password(
     match = _URI_CREDENTIAL_RE.match(value)
     if match:
         pwd = match.group("pwd")
-        if _PLACEHOLDER_RE.match(pwd):
+        placeholder_match = _PLACEHOLDER_RE.match(pwd)
+        if placeholder_match:
             alloc.keep_preexisting(pwd, config_path)
-            return
-        placeholder = alloc.allocate(pwd, preferred_var, config_path)
+            placeholder = f"${{{placeholder_match.group(1)}}}"
+        else:
+            placeholder = alloc.allocate(pwd, preferred_var, config_path)
         container[key] = f"{match.group('prefix')}{placeholder}{match.group('suffix')}"
     elif re.search(r"://[^/@]+:[^@]+@", value):
         # A password component IS present but the URI doesn't parse —
@@ -1442,14 +1459,15 @@ def generate_agent_yml(
         else:
             data.pop("agentic_nodes", None)
 
+    alloc.reserve(data)
     _sanitize_agent_tree(data, alloc, warnings)
     alloc.harvest(data, "")
     text = yaml.safe_dump({"agent": data}, allow_unicode=True, sort_keys=False)
     return text.encode("utf-8"), warnings
 
 
-def generate_mcp_json(source_home: Path, alloc: _PlaceholderAllocator) -> Optional[bytes]:
-    """Sanitized copy of ``{home}/conf/.mcp.json`` (headers → placeholders)."""
+def _load_mcp_json(source_home: Path) -> Optional[Dict[str, Any]]:
+    """Read MCP configuration before allocating names shared with agent.yml."""
     source = source_home / "conf" / ".mcp.json"
     if not source.is_file():
         return None
@@ -1460,6 +1478,14 @@ def generate_mcp_json(source_home: Path, alloc: _PlaceholderAllocator) -> Option
         return None
     if not isinstance(payload, dict):
         return None
+    return payload
+
+
+def generate_mcp_json(payload: Optional[Dict[str, Any]], alloc: _PlaceholderAllocator) -> Optional[bytes]:
+    """Sanitized MCP configuration (headers → placeholders)."""
+    if payload is None:
+        return None
+    alloc.reserve(payload)
     servers = payload.get("mcpServers")
     if isinstance(servers, dict):
         for name, entry in servers.items():
@@ -1857,7 +1883,7 @@ def _scan_generated_config(arcname: str, text: str) -> List[SecretFinding]:
                 if isinstance(value, (dict, list)):
                     _walk(value, child)
                 elif isinstance(value, str) and value.strip() and _is_secret_key(str(key)):
-                    if not _PLACEHOLDER_RE.match(value.strip()):
+                    if not _BARE_PLACEHOLDER_RE.match(value.strip()):
                         findings.append(SecretFinding(arcname=arcname, locator=child, kind="plaintext_secret_key"))
         elif isinstance(node, list):
             for idx, item in enumerate(node):
@@ -1989,11 +2015,14 @@ def _build_package(options: PackageOptions) -> PackageResult:
     _add(dashboard_entries)
 
     alloc = _PlaceholderAllocator()
+    mcp_payload = _load_mcp_json(source_home)
+    alloc.reserve(raw)
+    alloc.reserve(mcp_payload)
     agent_yml, gen_warnings = generate_agent_yml(raw, project_name, kept_subagents, alloc)
     warnings.extend(gen_warnings)
     _add([StagedEntry(arcname="conf/agent.yml", content=agent_yml)])
 
-    mcp_json = generate_mcp_json(source_home, alloc)
+    mcp_json = generate_mcp_json(mcp_payload, alloc)
     if mcp_json is not None:
         _add([StagedEntry(arcname="conf/.mcp.json", content=mcp_json)])
 
