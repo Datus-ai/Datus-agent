@@ -900,6 +900,7 @@ class ClaudeModel(OpenAICompatibleModel):
                 final_content = ""
                 last_assistant_text = ""
                 conversation_completed = False
+                truncated = False
                 # Guards the failure-path persistence below: the success path
                 # sets this once it has committed the turn, so the ``except``
                 # handler never double-writes a turn it already saved.
@@ -1259,6 +1260,7 @@ class ClaudeModel(OpenAICompatibleModel):
                     if not any(block.type == "tool_use" for block in message):
                         final_content = last_assistant_text
                         conversation_completed = True
+                        truncated = getattr(response, "stop_reason", None) == "max_tokens"
                         # Persist the final assistant message — including any
                         # sanitized ``server_tool_use`` / ``web_search_tool_result``
                         # blocks from a ``web_search``-only turn — before breaking.
@@ -1596,7 +1598,7 @@ class ClaudeModel(OpenAICompatibleModel):
                     input={},
                     output={
                         "raw_output": final_content,
-                        **({"incomplete": True} if max_turns_exhausted else {}),
+                        **({"incomplete": True} if max_turns_exhausted or truncated else {}),
                         "sql_contexts": sql_contexts,
                         "usage": usage_info,
                     },

@@ -2759,7 +2759,8 @@ class _FakeAsyncStreamManager:
 
 class TestGenerateWithMcpStreamTextDeltas:
     @pytest.mark.asyncio
-    async def test_streams_text_deltas_as_thinking_delta_actions(self):
+    @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
+    async def test_streams_text_deltas_as_thinking_delta_actions(self, stop_reason):
         """When async_anthropic_client is set, yield thinking_delta per text_delta event."""
         from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 
@@ -2782,6 +2783,7 @@ class TestGenerateWithMcpStreamTextDeltas:
             _FakeStreamEvent("content_block_stop"),
         ]
         final_msg = _make_response([_make_text_block("Hello, world!")])
+        final_msg.stop_reason = stop_reason
 
         stream_manager = _FakeAsyncStreamManager(events, final_msg)
 
@@ -2805,6 +2807,9 @@ class TestGenerateWithMcpStreamTextDeltas:
 
         # Stream invoked once
         async_client.messages.stream.assert_called_once()
+
+        final = next(action for action in actions if action.action_type == "final_response")
+        assert final.output.get("incomplete", False) is (stop_reason == "max_tokens")
 
         # Exactly two thinking_delta events with incremental accumulation, both transient.
         delta_actions = [a for a in actions if a.action_type == "thinking_delta"]

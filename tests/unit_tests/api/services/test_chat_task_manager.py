@@ -4757,7 +4757,9 @@ async def test_chat_interruption_returns_real_database_leases(real_agent_config,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["blocks", "aggregate", "failed", "incomplete", "legacy", "tool_only"])
+@pytest.mark.parametrize(
+    "mode", ["blocks", "aggregate", "failed", "incomplete", "legacy", "tool_only", "validation_retry"]
+)
 async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
     from datus.api.models.cli_models import StreamChatInput
     from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
@@ -4785,6 +4787,10 @@ async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
                 yield action("nested", "nested", depth=1)
                 yield action("thinking", "thoughts", is_thinking=True)
                 yield action("b", "Revenue")
+            if mode == "validation_retry":
+                accepted = action("retry", "Accepted")
+                accepted.input["_response_retry"] = True
+                yield accepted
             if mode == "aggregate":
                 yield action("aggregate", "Complete", "final_response")
             if mode == "incomplete":
@@ -4806,7 +4812,9 @@ async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
     )
     answers = [event for event in task.events if event.event == "final_answer"]
     assert task.events[-1].event == "end"
-    if mode in ("blocks", "aggregate"):
+    if mode == "validation_retry":
+        assert [answer.data.blocks for answer in answers] == [["Accepted"]]
+    elif mode in ("blocks", "aggregate"):
         assert answers == [task.events[-2]]
         assert answers[0].data.model_dump() == {
             "blocks": ["Complete"] if mode == "aggregate" else ["Orders", "Revenue"],

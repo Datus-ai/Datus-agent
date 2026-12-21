@@ -340,6 +340,8 @@ def _collect_answer(blocks: dict[str, str], action: ActionHistory) -> None:
     if action.depth != 0:
         return
     kind = action.action_type
+    if isinstance(action.input, dict) and action.input.get("_response_retry"):
+        blocks.clear()
     if action.role in (ActionRole.USER, ActionRole.TOOL, ActionRole.INTERACTION) or kind == "retry_notification":
         blocks.clear()
         return
