@@ -34,11 +34,6 @@ EXPECTED_LOCAL_PACKAGES = {
     "datus-tidb": "datus-db-adapters/datus-tidb",
     "datus-dws": "datus-db-adapters/datus-dws",
     "datus-hana": "datus-db-adapters/datus-hana",
-    "datus-bi-core": "datus-bi-adapters/datus-bi-core",
-    "datus-bi-superset": "datus-bi-adapters/datus-bi-superset",
-    "datus-bi-grafana": "datus-bi-adapters/datus-bi-grafana",
-    "datus-scheduler-core": "datus-scheduler-adapters/datus-scheduler-core",
-    "datus-scheduler-airflow": "datus-scheduler-adapters/datus-scheduler-airflow",
     "datus-storage-base": "datus-storage-adapters/datus-storage-base",
     "datus-storage-postgresql": "datus-storage-adapters/datus-storage-postgresql",
 }

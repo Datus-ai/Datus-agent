@@ -103,3 +103,55 @@ async def test_stale_memory_edit_reads_current_text_and_retries(product):
     assert edit.attempts.first.failed == 1
     assert edit.attempts.second.success == 1
     assert edit.attempts.after_first_failure.success == 1
+
+
+@pytest.mark.asyncio
+async def test_fresh_session_recall_after_forgetting_a_saved_entry(product):
+    config, server = product
+    code = "ASTER-627"
+    entry = f"- Fiscal calendar code: {code}"
+    memory = Path(config.project_root) / ".datus/memory/chat/MEMORY.md"
+
+    server.enqueue(
+        tool_call("add_memory", {"content": entry}, "call_save_calendar"),
+        answer("I saved the fiscal calendar code."),
+    )
+    saved, _ = await run_chat(config, f"Remember that our fiscal calendar code is {code}.")
+    assert code in memory.read_text(encoding="utf-8")
+
+    server.enqueue(
+        tool_call("edit_memory", {"old_string": entry, "new_string": ""}, "call_forget_calendar"),
+        answer("I removed the saved fiscal calendar code."),
+    )
+    forgotten, _ = await run_chat(config, "Forget the fiscal calendar code.")
+    assert code not in memory.read_text(encoding="utf-8")
+
+    fresh_idx = len(server.requests)
+    server.enqueue(
+        tool_call("read_memory", {}, "call_recall_calendar"),
+        answer("There is no fiscal calendar code saved in memory."),
+    )
+    fresh, _ = await run_chat(config, "What fiscal calendar code do you remember for this project?")
+    assert fresh.session_id not in {saved.session_id, forgotten.session_id}
+
+    request = server.requests[fresh_idx]
+    prompt = next(message["content"] for message in request["messages"] if message["role"] == "system")
+    assert code not in prompt
+    assert "<memory>\n(empty)\n</memory>" in prompt
+    assert "treat <memory> (and read_memory if checking for fresher state) as the sole authority" in prompt
+    assert "answer that it is not saved in memory and stop" in prompt
+    assert "Do not search project files, git, databases, or shell tools for a recall-only question." in prompt
+    assert "`.datus/memory/` — that subtree is hidden from filesystem tools" in prompt
+
+    read = next(tool["function"] for tool in request["tools"] if tool["function"]["name"] == "read_memory")
+    description = " ".join(read["description"].split())
+    assert "authoritative live read of this agent's persistent memory" in description
+    assert "Do not search filesystem, git, databases, or shell tools" in description
+
+    payload = _tool_result(server.requests[fresh_idx + 1], "call_recall_calendar")
+    assert payload["success"] == 1
+    assert payload["result"] == {
+        "message": "No memory entries are stored yet.",
+        "lines": [],
+        "next_start_line": None,
+    }

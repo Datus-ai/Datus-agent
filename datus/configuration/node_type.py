@@ -62,8 +62,6 @@ class NodeType:
     TYPE_GEN_TABLE = "gen_table"  # For wide table generation from JOIN SQL
     TYPE_GEN_JOB = "gen_job"  # For data pipeline jobs: single-database ETL AND cross-database migration
     TYPE_GEN_SKILL = "gen_skill"  # For skill creation, editing, and review
-    TYPE_GEN_DASHBOARD = "gen_dashboard"  # For BI dashboard creation and management
-    TYPE_SCHEDULER = "scheduler"  # For job scheduler management and monitoring
     TYPE_FEEDBACK = "feedback"  # For conversation feedback analysis and knowledge archival
 
     CONFIGURABLE_TYPES = frozenset({TYPE_CONFIGURABLE, TYPE_DECISION_ANALYSIS})
@@ -90,8 +88,6 @@ class NodeType:
         TYPE_GEN_TABLE,
         TYPE_GEN_JOB,
         TYPE_GEN_SKILL,
-        TYPE_GEN_DASHBOARD,
-        TYPE_SCHEDULER,
         TYPE_FEEDBACK,
     ]
 
@@ -127,8 +123,6 @@ class NodeType:
             "(with type mapping, DDL validation, and reconciliation)"
         ),
         TYPE_GEN_SKILL: "Skill creation, editing, and review",
-        TYPE_GEN_DASHBOARD: "BI dashboard creation and management",
-        TYPE_SCHEDULER: "Job scheduler management and monitoring",
         TYPE_FEEDBACK: "Conversation feedback analysis and knowledge archival",
     }
 
@@ -181,14 +175,6 @@ class NodeType:
             input_data_cls = SemanticNodeInput
         elif node_type == NodeType.TYPE_GEN_SKILL:
             input_data_cls = SkillCreatorNodeInput
-        elif node_type == NodeType.TYPE_GEN_DASHBOARD:
-            from datus.schemas.gen_dashboard_agentic_node_models import GenDashboardNodeInput
-
-            input_data_cls = GenDashboardNodeInput
-        elif node_type == NodeType.TYPE_SCHEDULER:
-            from datus.schemas.scheduler_agentic_node_models import SchedulerNodeInput
-
-            input_data_cls = SchedulerNodeInput
         elif node_type == NodeType.TYPE_FEEDBACK:
             input_data_cls = FeedbackNodeInput
         else:

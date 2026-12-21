@@ -12,7 +12,10 @@ Agent 配置定义 Datus Agent 的核心设置，包括默认目标模型与整�
 agent:
   logging:
     level: INFO     # DEBUG、INFO、WARNING、ERROR、CRITICAL；不区分大小写
+    timezone: Asia/Shanghai  # 可选；默认 UTC
 ```
+
+`agent.logging.timezone` 指定日志行首的显示时区，与服务器或容器的时区无关。填写 IANA 时区名（例如 `Asia/Shanghai` 或 `America/New_York`）后，日志会显示对应的 UTC 偏移量（例如 `10:02:44 +0800`），并自动处理夏令时。不配置或设为 `UTC` 时保留原有 UTC 格式，不带偏移量。事件正文和链路追踪里的时间戳不变。
 
 级别优先级为显式 `--log-level` / `--debug` → `DATUS_LOG_LEVEL` → `agent.logging.level` → `INFO`。`--debug` 等价于 `--log-level DEBUG`，两者不能同时指定。例如，`datus-api --config conf/agent.yml --log-level WARNING` 会同时将 API 和 Agent 业务日志设为 WARNING。CLI、API、Gateway、MCP 服务、Web Chatbot 和 benchmark 使用相同的解析规则；API 子进程继承最终级别，重建 Agent 不会重置级别。嵌入式应用可在启动时调用 `configure_logging(agent_config=config)`。
 
@@ -361,7 +364,7 @@ codex:
 
 这部分配置会被用于：
 
-- `chat`、`explore`、`gen_sql`、`gen_visual_report`、`gen_dashboard`、`scheduler` 等内置 agentic 节点
+- `chat`、`explore`、`gen_sql`、`gen_visual_report`、`gen_visual_dashboard`、`gen_job` 等内置 agentic 节点
 - 通过统一 agent TUI（`/agent` 或 `/subagent`）创建的自定义 subagent
 - 把自定义名称 alias 到某个内置节点类的高级手工配置
 
@@ -371,7 +374,7 @@ codex:
 
 - `model`：引用 `agent.models` 中的 provider key
 - `system_prompt`：subagent 名称 / 提示词模板基名
-- `node_class`：要使用的节点实现，例如 `gen_sql`、`gen_visual_report`、`explore`、`gen_table`、`gen_skill`、`gen_dashboard`、`scheduler`
+- `node_class`：要使用的节点实现，例如 `gen_sql`、`gen_visual_report`、`explore`、`gen_table`、`gen_skill`、`gen_visual_dashboard`、`gen_job`
 - `prompt_version`、`prompt_language`
 - `agent_description`
 - `tools`、`mcp`、`skills`
@@ -440,21 +443,10 @@ agent:
         metrics: '@Metrics finance.revenue.daily_revenue'
         sqls: '@Sql finance.revenue.region_rollup'
 
-    sales_dashboard:
-      node_class: gen_dashboard
-      model: claude
-      bi_platform: superset
-      max_turns: 30
-
     semantic_modeling:
       model: claude
       max_turns: 30
 
-    etl_scheduler:
-      node_class: scheduler
-      model: claude
-      scheduler_service: airflow_prod
-      max_turns: 30
 ```
 
 > 上下文压缩（在长会话中自动运行的 minor/major 压缩，使会话保持在模型上下文窗口内）通过 `agent.compact` 配置。其工作方式与可调参数见[上下文压缩](compact.md)。

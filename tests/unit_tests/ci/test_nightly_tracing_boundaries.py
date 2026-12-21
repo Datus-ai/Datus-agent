@@ -194,10 +194,9 @@ def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tm
     assert result.stdout.splitlines() == ["/repo/rel.jsonl", "/abs.jsonl"]
     for variable in (
         "NIGHTLY_TRACE_REFERENCES_FILE",
-        "NIGHTLY_PROCESS_EVIDENCE_DIR",
+        "NIGHTLY_PROCESS_EVIDENCE_ROOT",
         "NIGHTLY_PROCESS_EVALUATION_FILE",
         "NIGHTLY_PROCESS_SUMMARY_FILE",
-        "DATUS_NIGHTLY_BI_EVIDENCE_DIR",
     ):
         assert f'{variable}="$(nightly_absolute_path "${variable}")"' in script
 
@@ -230,7 +229,7 @@ def test_nightly_diagnostic_outputs_are_absolute_and_collected_before_cleanup(tm
         ("{link}/runner", False),
     ],
 )
-def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allowed):
+def test_process_evidence_parent_refuses_protected_paths(tmp_path, target, allowed):
     home, repo, work, other = (tmp_path / "home" / "runner", tmp_path / "repo", tmp_path / "work", tmp_path / "other")
     for directory in (home, repo, work, other):
         directory.mkdir(parents=True)
@@ -247,7 +246,6 @@ def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allo
     )
 
     assert (result.returncode == 0) is allowed, result.stderr
-    # On success the resolved identity is printed, and that is what gets deleted.
     assert result.stdout.strip() == (os.path.realpath(target) if allowed else "")
 
 
@@ -255,7 +253,9 @@ def test_process_evidence_cleanup_refuses_protected_paths(tmp_path, target, allo
 def test_unsafe_process_evidence_dir_disables_evidence_without_stopping_the_run(tmp_path, protected):
     repo = tmp_path / "repo"
     evidence = repo / ("" if protected else "nightly-process-evidence")
-    (evidence / "stale").mkdir(parents=True)
+    evidence.mkdir(parents=True)
+    existing = evidence / "existing.json"
+    existing.write_text("keep me")
     script = _nightly_script_text()
     functions = script[script.index("canonical_path() {") : script.index("collect_nightly_process_evaluation() {")]
     startup = script[script.index("# Process evidence is diagnostic") :]
@@ -271,18 +271,23 @@ def test_unsafe_process_evidence_dir_disables_evidence_without_stopping_the_run(
             "HOME": str(tmp_path / "home"),
             "REPO_ROOT": str(repo),
             "WORKSPACE_ROOT": str(tmp_path / "work"),
-            "NIGHTLY_PROCESS_EVIDENCE_DIR": str(evidence),
+            "NIGHTLY_PROCESS_EVIDENCE_ROOT": str(evidence),
+            "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         },
         capture_output=True,
         text=True,
     )
 
     assert result.returncode == 0, result.stderr
-    expected_dir = "" if protected else os.path.realpath(evidence)
-    assert f"dir={expected_dir}\n" in result.stdout
     assert ("process evidence disabled" in result.stdout) is protected
-    # A refused directory is left untouched; an accepted one is cleaned.
-    assert (evidence / "stale").is_dir() is protected
+    assert existing.read_text() == "keep me"
+    if protected:
+        assert result.stdout.endswith("dir=\n")
+    else:
+        run_dir = Path(result.stdout.strip().removeprefix("dir="))
+        assert run_dir.parent == evidence.resolve()
+        assert list(run_dir.iterdir()) == []
+        assert (tmp_path / "outputs").read_text() == f"process_evidence={run_dir}/*.json\n"
 
 
 @pytest.mark.parametrize(

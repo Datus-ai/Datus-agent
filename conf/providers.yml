@@ -121,6 +121,8 @@ providers:
 
   bigmodel_coding:
     type: claude
+    # Applies to the Coding endpoint even when a gateway advertises a larger model budget.
+    max_output_tokens: 131072
     base_url: https://open.bigmodel.cn/api/anthropic
     default_model: glm-5.1
     models_from: glm

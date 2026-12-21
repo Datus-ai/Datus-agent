@@ -58,7 +58,7 @@ class SkillFuncTool:
         Args:
             manager: SkillManager for skill operations.
             node_name: Agent node name (alias) of the current agentic node.
-            node_class: Canonical class identifier (e.g. ``gen_dashboard`` for
+            node_class: Canonical class identifier (e.g. ``gen_visual_dashboard`` for
                 a subagent aliased as ``my_dashboard``). Passed alongside
                 ``node_name`` when matching ``allowed_agents`` so class-level
                 scoping applies to custom aliases. Defaults to ``node_name``.

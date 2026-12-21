@@ -96,7 +96,7 @@ Because you edit `AGENTS.md` yourself, keep its sections consistent and minimal.
 | `## Core Tables` | Table / Layer / Grain / Use for / Details (link) | Written by `/init`; ≤ 30 rows; details live in knowledge files |
 | `## Global Rules` | Rules that hold across domains (mandatory filters on shared tables, version choice, source priority, time conventions) | Written by `/init`; few bullets, each backed by docs or cross-script frequency |
 | `## SQL Conventions` | Project's induced SQL output discipline (answer-shape rules) | **Induced from the project's validated-SQL corpus** by `/init`; schema-free bullets; project-level presentation guidance, NOT knowledge |
-| `## Semantic Models` | KB index: how many models, which tables | Count + `search_semantic_model`; do NOT inline definitions |
+| `## Semantic Models` | KB index: how many models, which datasets | Count models; find datasets, fields, and relationships with `search_semantic_objects`; do NOT inline definitions |
 | `## Metrics` | KB index: how many metrics, key names | Count + `search_metrics`; do NOT inline definitions |
 | `## Reference SQL` | KB index: how many validated queries | Count + `search_reference_sql`; retrieved for few-shot, not read as files |
 | `## Knowledge` | Index of `./knowledge/*.md` (mapped to files) | Maintained by `/init` and `extract-knowledge` — do not overwrite entries you did not write |

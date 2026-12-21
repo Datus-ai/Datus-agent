@@ -16,12 +16,10 @@ from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
-from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
 from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
 from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
 from datus.agent.node.retry_policy import NoRetryPolicy
-from datus.agent.node.scheduler_agentic_node import SchedulerAgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.cli.execution_state import ExecutionInterrupted
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
@@ -275,37 +273,6 @@ def test_gen_sql_fallback_does_not_return_sql_from_a_prior_run(has_current_summa
     result = node._build_success_result(ctx)
     assert result.sql == ("SELECT 2" if has_current_summary else None)
     assert result.response == ("new" if has_current_summary else "")
-
-
-@pytest.mark.parametrize(
-    "node_class,tool_name,payload,result_field,expected",
-    [
-        (
-            GenDashboardAgenticNode,
-            "create_dashboard",
-            {"id": "current", "name": "new dashboard"},
-            "dashboard_result",
-            {"dashboards": [{"id": "current", "name": "new dashboard"}]},
-        ),
-        (
-            SchedulerAgenticNode,
-            "submit_sql_job",
-            {"job_id": "current", "job_name": "new job", "status": "submitted"},
-            "scheduler_result",
-            {"submitted_jobs": [{"job_id": "current", "job_name": "new job", "status": "submitted"}]},
-        ),
-    ],
-)
-def test_error_partial_resources_belong_to_current_run(node_class, tool_name, payload, result_field, expected):
-    manager = ActionHistoryManager()
-    manager.add_action(_action("old-resource", role=ActionRole.TOOL, action_type=tool_name, output={"result": payload}))
-    start = manager.checkpoint()
-    manager.add_action(_action("new-resource", role=ActionRole.TOOL, action_type=tool_name, output={"result": payload}))
-    ctx = StreamRunContext(FakeInput(), manager, action_start=start)
-    node = node_class.__new__(node_class)
-    result = node._build_error_result(RuntimeError("failed"), ctx)
-    assert not result.success
-    assert getattr(result, result_field) == expected
 
 
 @pytest.mark.asyncio

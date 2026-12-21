@@ -19,13 +19,11 @@ from datus.schemas.base import BaseInput
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
 from datus.schemas.explore_agentic_node_models import ExploreNodeInput
 from datus.schemas.feedback_agentic_node_models import FeedbackNodeInput
-from datus.schemas.gen_dashboard_agentic_node_models import GenDashboardNodeInput
 from datus.schemas.gen_skill_agentic_node_models import SkillCreatorNodeInput
 from datus.schemas.gen_sql_agentic_node_models import GenSQLNodeInput
 from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInput
 from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
 from datus.schemas.node_models import Metric, ReferenceSql, TableSchema
-from datus.schemas.scheduler_agentic_node_models import SchedulerNodeInput
 from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
 from datus.schemas.sql_summary_agentic_node_models import SqlSummaryNodeInput
 
@@ -39,9 +37,7 @@ SUBAGENT_INPUTS = [
     AskMetricsNodeInput,
     GenVisualReportNodeInput,
     GenVisualDashboardNodeInput,
-    GenDashboardNodeInput,
     SqlSummaryNodeInput,
-    SchedulerNodeInput,
     SkillCreatorNodeInput,
     FeedbackNodeInput,
 ]

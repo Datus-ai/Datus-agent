@@ -217,3 +217,78 @@ def test_delete_round_trip(duckdb_memory_connector: DuckdbConnector):
         assert rows == [{"id": 1, "name": "Alice"}]
     finally:
         duckdb_memory_connector.execute_ddl(drop_sql)
+
+
+@pytest.mark.component
+@pytest.mark.timeout(20)
+def test_cached_manager_releases_shared_file_after_each_query(tmp_path):
+    import subprocess
+    import sys
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    path = str(tmp_path / "shared.duckdb")
+    source = DbConfig(type="duckdb", uri=path, extra={"close_after_use": True})
+    with DBManager({"shared": source}) as manager:
+        writer = manager.first_conn("shared")
+        assert writer.execute_ddl("CREATE TABLE orders AS SELECT 42 AS n").success is True
+        assert writer.execute_query("SELECT n FROM orders", "list").sql_return == [{"n": 42}]
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import duckdb,sys; duckdb.connect(sys.argv[1]).execute('UPDATE orders SET n=43').close()",
+                path,
+            ],
+            check=True,
+            timeout=10,
+        )
+        assert manager.first_conn("shared").execute_query("SELECT n FROM orders", "list").sql_return == [{"n": 43}]
+
+
+@pytest.mark.component
+@pytest.mark.timeout(30)
+def test_cached_manager_can_read_while_another_process_holds_a_reader(tmp_path):
+    import subprocess
+    import sys
+
+    import duckdb
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_tools.db_manager import DBManager
+
+    path = str(tmp_path / "shared.duckdb")
+    with duckdb.connect(path) as db:
+        db.execute("CREATE TABLE orders AS SELECT 42 AS n")
+
+    source = DbConfig(type="duckdb", uri=path, extra={"close_after_use": True, "read_only_queries": True})
+    hold_reader = """
+import duckdb, sys
+with duckdb.connect(sys.argv[1], read_only=True) as db:
+    print(db.execute("SELECT n FROM orders").fetchone()[0], flush=True)
+    sys.stdin.read()
+"""
+    with DBManager({"shared": source}) as manager:
+        with subprocess.Popen(
+            [sys.executable, "-c", hold_reader, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        ) as reader:
+            try:
+                assert reader.stdout.readline().strip() == "42"
+                # Include the manager's eager connection probe in the overlap.
+                connector = manager.first_conn("shared")
+                assert connector.test_connection() is True
+                assert "shared" in connector.get_databases()
+                assert "main" in connector.get_schemas(database_name="shared")
+                assert connector.get_tables() == ["shared.main.orders"]
+                assert connector.get_schema(table_name="orders")[0]["name"] == "n"
+                assert connector.get_sample_rows(tables=["orders"])[0]["sample_rows"].splitlines() == ["n", "42"]
+                assert connector.execute_query("SELECT n FROM orders LIMIT 1", "list").sql_return == [{"n": 42}]
+                assert connector.connection is None
+                assert reader.poll() is None
+            finally:
+                reader.communicate(timeout=10)
+        assert reader.returncode == 0
+        assert manager.first_conn("shared") is connector
+        assert connector.execute_update("UPDATE orders SET n=43").success is True
+        assert connector.execute_query("SELECT n FROM orders", "list").sql_return == [{"n": 43}]

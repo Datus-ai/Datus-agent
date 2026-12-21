@@ -24,7 +24,6 @@ from datus.agent.node.decision_analysis_agentic_node import DecisionAnalysisAgen
 from datus.agent.node.deliverable_node import DeliverableAgenticNode
 from datus.agent.node.explore_agentic_node import ExploreAgenticNode
 from datus.agent.node.feedback_agentic_node import FeedbackAgenticNode
-from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
 from datus.agent.node.gen_job_agentic_node import GenJobAgenticNode
 from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 from datus.agent.node.gen_sql_agentic_node import GenSQLAgenticNode
@@ -32,7 +31,6 @@ from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
 from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
 from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
 from datus.agent.node.ontology_analyst_agentic_node import OntologyAnalystAgenticNode
-from datus.agent.node.scheduler_agentic_node import SchedulerAgenticNode
 from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
 from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 from datus.agent.node.sql_summary_agentic_node import SqlSummaryAgenticNode
@@ -66,7 +64,7 @@ _NODE_POLICY_CASES = (
     pytest.param(_named(ChatAgenticNode, "chat"), (True, True, True, True, True), id="chat"),
     pytest.param(
         _named(AnalyticsExplorerAgenticNode, "analytics_explorer"),
-        (False, False, False, True, True),
+        (False, False, False, True, False),
         id="analytics_explorer",
     ),
     pytest.param(
@@ -117,8 +115,6 @@ _NODE_POLICY_CASES = (
     ),
     pytest.param(GenTableAgenticNode, (True, False, False, True, False), id="gen_table"),
     pytest.param(GenJobAgenticNode, (True, False, False, True, False), id="gen_job"),
-    pytest.param(SchedulerAgenticNode, (True, False, False, True, False), id="scheduler"),
-    pytest.param(GenDashboardAgenticNode, (False, False, False, True, False), id="gen_dashboard"),
     pytest.param(SemanticModelingAgenticNode, (False, False, True, True, False), id="semantic_modeling"),
     pytest.param(SkillCreatorAgenticNode, (True, False, True, True, False), id="gen_skill"),
 )
@@ -195,6 +191,12 @@ async def test_node_capability_policy(
         node = constructor(agent_config=config, execution_mode=mode, is_subagent=is_subagent)
 
     bash, web, memory, ask_user, plan = expected
+    plan_available = plan and not is_subagent
+    read_only_plan_fixture = _node_class_from_constructor(constructor) in {
+        ConfigurableAgenticNode,
+        DecisionAnalysisAgenticNode,
+    }
+    plan_blocked = plan_available and read_only_plan_fixture
     try:
         manager = node.permission_manager
         fallback_profile = "normal" if isinstance(node, ConfigurableAgenticNode) else "dangerous"
@@ -206,9 +208,12 @@ async def test_node_capability_policy(
         assert (node.bash_tool is not None) == bash
         if isinstance(node, ConfigurableAgenticNode):
             user_input = ConfigurableNodeInput(user_message="Prepare a plan", plan_mode=True)
-            await node._before_stream(
-                StreamRunContext(user_input=user_input, action_history_manager=ActionHistoryManager())
-            )
+            ctx = StreamRunContext(user_input=user_input, action_history_manager=ActionHistoryManager())
+            if plan_blocked:
+                with pytest.raises(RuntimeError, match="Plan mode is unavailable for this turn: no local write_file"):
+                    await node._before_stream(ctx)
+            else:
+                await node._before_stream(ctx)
         elif not web:
             # Seed a stale local backend as well as hosted capability. Both
             # must be gone before the model sees the first tool list.
@@ -231,12 +236,16 @@ async def test_node_capability_policy(
             else set()
         )
         assert ("ask_user" in names) == (ask_user and mode == "interactive")
-        plan_available = plan and not is_subagent
         assert ("confirm_plan" in names) == plan_available
-        enhanced = AgenticNode._build_enhanced_message(node, ChatNodeInput(user_message="Investigate", plan_mode=True))
-        assert node.is_in_plan_mode() is plan_available
-        assert (node.plan_file_path is not None) == plan_available
-        assert ("Plan File Info" in enhanced) == plan_available
+        plan_active = plan_available and not plan_blocked
+        enhanced = ""
+        if not plan_blocked:
+            enhanced = AgenticNode._build_enhanced_message(
+                node, ChatNodeInput(user_message="Investigate", plan_mode=True)
+            )
+        assert ("Plan File Info" in enhanced) == plan_active
+        assert node.is_in_plan_mode() is plan_active
+        assert (node.plan_file_path is not None) == plan_active
     finally:
         await node.aclose()
 

@@ -90,7 +90,6 @@ flow_groups:
           - docs/getting_started/dashboard_copilot.md
           - docs/skills/dashboard_bootstrap.md
           - docs/getting_started/data_engineering_quickstart.md
-          - docs/configuration/bi_platforms.md
         entrypoints:
           - "REPL: /bootstrap-bi compatibility skill shortcut"
           - "CLI chat: natural-language dashboard bootstrap request"
@@ -105,20 +104,16 @@ flow_groups:
               - tests/unit_tests/cli/test_core_entrypoint_acceptance.py::test_bootstrap_bi_routes_to_dashboard_bootstrap_skill
               - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
               - tests/unit_tests/tools/skill_tools/test_create_subagent_skill.py
-              - tests/unit_tests/tools/func_tool/test_bi_tools.py
           merge_queue:
             status: not_applicable
           nightly:
             status: covered
             required_e2e:
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair
             nodeids:
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
-              - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py::TestGenDashboardToolSetup
-              - tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm
-              - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
-              - tests/integration/tools/test_bi_grafana.py
             notes: Exercise the REPL shortcut with Superset and verify the exported reference SQL, queryable metric, and persisted agent pair.
           weekly_benchmark:
             status: not_applicable
@@ -444,17 +439,13 @@ flow_groups:
         gaps: []
 
       - id: data_access.adapter_contracts
-        title: DB, BI, and scheduler adapter contracts
+        title: Database adapter contracts
         priority: p0
         quality_sensitive: false
         docs:
           - docs/adapters/db_adapters.md
-          - docs/adapters/bi_adapters.md
-          - docs/adapters/scheduler_adapters.md
         entrypoints:
           - DB adapters
-          - BI adapters
-          - Scheduler adapters
         contracts:
           - Adapter packages keep the contract consumed by Datus-agent stable.
           - Datus-agent nightly installs sibling/source adapters where required and exercises real integrations.
@@ -464,8 +455,6 @@ flow_groups:
             notes: Adapter repos run their own unit/build checks; Datus-agent PR covers consuming contracts.
             nodeids:
               - tests/unit_tests/tools/db_tools/test_registry.py
-              - tests/unit_tests/tools/func_tool/test_bi_tools.py
-              - tests/unit_tests/tools/func_tool/test_scheduler_tools.py
           merge_queue:
             status: not_applicable
           nightly:
@@ -483,10 +472,6 @@ flow_groups:
               - tests/integration/adapters/test_spark.py::test_read_query_executes_select
               - tests/integration/adapters/test_gaussdb.py::test_read_query_executes_select
             nodeids:
-              - tests/integration/tools/test_bi_dashboard.py::TestPartialIntegration::test_workflow_without_llm
-              - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
-              - tests/integration/tools/test_bi_grafana.py
-              - tests/integration/agent/test_scheduler_agentic.py
               - tests/integration/adapters/test_starrocks.py
               - tests/integration/adapters/test_doris.py
               - tests/integration/adapters/test_tidb.py
@@ -792,33 +777,25 @@ flow_groups:
           - https://github.com/Datus-ai/Datus-agent/issues/910
 
       - id: subagents.data_products
-        title: Dashboard, scheduler, job, table, visual report, and visual dashboard generation
+        title: Job, table, visual report, and visual dashboard generation
         priority: p1
         quality_sensitive: true
         docs:
-          - docs/subagent/gen_dashboard.md
-          - docs/subagent/scheduler.md
           - docs/subagent/gen_job.md
           - docs/subagent/gen_table.md
           - docs/subagent/gen_visual_report.md
           - docs/subagent/gen_visual_dashboard.md
-          - docs/configuration/schedulers.md
         entrypoints:
-          - Gen dashboard subagent
-          - Scheduler subagent
           - Gen job subagent
           - Gen table subagent
           - Visual report/dashboard subagents
         contracts:
           - Product-output subagents create executable jobs, queryable tables, reports and dashboards.
-          - Real dashboard and scheduler paths are exercised in nightly with managed dependencies.
         coverage:
           pr_acceptance:
             status: partial
             nodeids:
               - tests/integration/agent/test_core_acceptance.py::test_table_node_creates_a_queryable_data_product
-              - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py
-              - tests/unit_tests/agent/node/test_scheduler_agentic_node.py
               - tests/unit_tests/agent/node/test_gen_job_agentic_node.py
               - tests/unit_tests/agent/node/test_gen_table_agentic_node.py
               - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
@@ -828,19 +805,12 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
               - tests/integration/agent/test_gen_table_agentic.py::TestGenTableAgenticRealLLM::test_execute_stream_creates_table
               - tests/integration/agent/test_gen_job_agentic.py::TestGenJobAgenticRealLLM::test_execute_stream_runs_single_db_etl
               - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
-              - tests/integration/agent/test_scheduler_agentic.py::TestSchedulerAgenticExecution::test_list_jobs
-              - tests/integration/agent/test_scheduler_agentic.py::test_chat_reads_live_airflow_version_through_plugin
               - tests/integration/agent/test_core_live.py::test_job_transfers_rows_between_datasources
-              - tests/integration/tools/test_bi_grafana.py::TestGrafanaBIFuncTool::test_dashboard_crud_uses_real_grafana_adapter
             nodeids:
-              - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py::TestGenDashboardToolSetup
-              - tests/integration/agent/test_scheduler_agentic.py
-              - tests/integration/tools/test_bi_grafana.py
               - tests/integration/agent/test_gen_table_agentic.py
               - tests/integration/agent/test_gen_table_agentic.py::TestGenTableAgenticRealLLM::test_execute_stream_creates_table
               - tests/integration/agent/test_gen_job_agentic.py
@@ -849,7 +819,7 @@ flow_groups:
               - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py
               - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
-            notes: Check persisted tables, cross-database transfers, visual artifacts, Superset dashboard data, and the Airflow service.
+            notes: Check persisted tables, cross-database transfers, and visual artifacts.
           weekly_benchmark:
             status: not_applicable
             notes: >
@@ -1019,14 +989,16 @@ flow_groups:
             required_e2e:
               - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
             nodeids:
               - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
             notes: >
-              The managed-plugin tests install two real source packages only into isolated managed plugin stores (with no
-              globally installed fallback), exercises fresh-process entry-point discovery and CLI
-              dispatch, verifies bundled skill delivery, user permission precedence, a tool transformer,
+              The managed-plugin tests install real source packages only into isolated managed plugin stores (with no
+              globally installed fallback), exercise fresh-process entry-point discovery and CLI
+              dispatch, verify bundled skill delivery, user permission precedence, a tool transformer,
               and real Superset API/export behavior.
           weekly_benchmark:
             status: not_applicable
@@ -1249,7 +1221,6 @@ flow_groups:
           pr_acceptance:
             status: partial
             nodeids:
-              - tests/unit_tests/validation/test_builtin_checks.py
               - tests/unit_tests/validation/test_report.py
               - tests/unit_tests/validation/test_target_extractor.py
           merge_queue:
@@ -1406,6 +1377,9 @@ execution:
         - datus/agent/__init__.py
         - datus/utils/resource_utils.py
         - datus/agent/node/__init__.py
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/tools/func_tool/sub_agent_task_tool.py
         - datus/agent/node/decision_analysis_agentic_node.py
@@ -1592,7 +1566,6 @@ execution:
         - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
         - tests/unit_tests/agent/node/test_node.py
         - tests/unit_tests/agent/node/test_ontology_analyst_agentic_node.py
-        - tests/unit_tests/agent/node/test_scheduler_agentic_node.py
         - tests/unit_tests/agent/node/test_semantic_modeling_agentic_node.py
         - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
         - tests/unit_tests/agent/node/test_tool_category_maps.py
@@ -1601,12 +1574,10 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_explorer_service.py
         - tests/unit_tests/api/services/test_tool_service.py
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/cli/test_bash_mode.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/cli/test_init_context.py
         - tests/unit_tests/cli/test_init_flow_regressions.py
-        - tests/unit_tests/cli/test_service_commands.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/models/test_init_loop_capacity.py
         - tests/unit_tests/models/test_request_capacity.py
@@ -1619,7 +1590,6 @@ execution:
         - tests/unit_tests/tools/db_tools/test_datasource_quality.py
         - tests/unit_tests/tools/db_tools/test_db_func_tools.py
         - tests/unit_tests/tools/func_tool/test_base.py
-        - tests/unit_tests/tools/func_tool/test_bi_tools.py
         - tests/unit_tests/tools/func_tool/test_bulk_query_tools.py
         - tests/unit_tests/tools/func_tool/test_context_search.py
         - tests/unit_tests/tools/func_tool/test_dashboard_artifact_tools.py
@@ -1644,9 +1614,7 @@ execution:
         - tests/unit_tests/utils/test_compress_utils.py
         - tests/unit_tests/utils/test_mcp_decorators.py
         - tests/unit_tests/utils/test_tool_result_store.py
-        - tests/unit_tests/validation/test_builtin_checks.py
         - tests/unit_tests/validation/test_hook.py
-        - tests/unit_tests/validation/test_scheduler_runtime.py
       rationale: Spooling is used by bulk queries, config validation and BaseFuncTool cancellation/concurrency context; retain those caller families.
     - id: ci-code-quality-workflows
       paths:
@@ -1669,7 +1637,6 @@ execution:
         - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/ci/test_skill_stream.py
         - tests/unit_tests/ci/test_llm_skill_fixture.py
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
@@ -1686,7 +1653,6 @@ execution:
         - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/ci/test_skill_stream.py
         - tests/unit_tests/ci/test_llm_skill_fixture.py
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
@@ -1822,7 +1788,6 @@ execution:
         - datus/observability/
       targets:
         - tests/unit_tests/ci/test_nightly_process_capture.py
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/models/
@@ -1921,12 +1886,6 @@ execution:
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
-    - id: datus-tools-bi_tools
-      paths:
-        - datus/tools/bi_tools/
-      targets:
-        - tests/unit_tests/cli/
-        - tests/unit_tests/tools/bi_tools/
     - id: datus-tools-date_tools
       paths: [datus/tools/date_tools/]
       targets: [tests/unit_tests/tools/date_tools/]
@@ -1934,13 +1893,13 @@ execution:
       paths:
         - datus/tools/func_tool/
       targets:
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/ci/test_hana_nightly_runner.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/plugins/
         - tests/unit_tests/prompts/
         - tests/unit_tests/schemas/
@@ -1978,6 +1937,8 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/prompts/test_skill_and_delegation_tool_contracts.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/
@@ -1996,6 +1957,8 @@ execution:
         - tests/unit_tests/api/
         - tests/unit_tests/ci/
         - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/storage/semantic_model/test_reconcile.py
         - tests/unit_tests/tools/
     - id: datus-tools-skill_tools
       paths:
@@ -2016,6 +1979,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/plugins/
         - tests/unit_tests/prompts/
         - tests/unit_tests/schemas/
@@ -2095,6 +2059,7 @@ execution:
       targets:
         - tests/unit_tests/tools/registry/
         - tests/unit_tests/api/services/test_mcp_service.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/utils/test_mcp_decorators.py
@@ -2221,6 +2186,7 @@ execution:
         - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
         - tests/unit_tests/agent/node/test_sql_summary_agentic_node.py
         - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/storage/reference_template/
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/tools/func_tool/test_reference_template_tools.py
@@ -2231,6 +2197,7 @@ execution:
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/storage/
         - tests/unit_tests/test_saas_adaptation.py
         - tests/unit_tests/tools/
@@ -2335,6 +2302,7 @@ execution:
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py
         - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
@@ -2344,11 +2312,11 @@ execution:
       paths:
         - datus/tools/func_tool/base.py
       targets:
-        - tests/unit_tests/ci/test_bi_diagnostics.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/schemas/
         - tests/unit_tests/storage/
         - tests/unit_tests/test_mcp_server.py
@@ -2565,10 +2533,7 @@ execution:
         - tests/unit_tests/api/services/test_explorer_service.py
         - tests/unit_tests/api/services/test_semantic_model_diff.py
         - tests/unit_tests/cli/test_bootstrap_app.py
-        - tests/unit_tests/cli/test_bootstrap_bi_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
-        - tests/unit_tests/cli/test_bootstrap_bi_picker.py
-        - tests/unit_tests/cli/test_bootstrap_bi_streams.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
         - tests/unit_tests/cli/test_bootstrap_streams.py
         - tests/unit_tests/cli/test_bootstrap_subagent.py
@@ -2577,7 +2542,6 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
@@ -2616,10 +2580,7 @@ execution:
         - tests/unit_tests/api/services/test_explorer_service.py
         - tests/unit_tests/api/services/test_semantic_model_diff.py
         - tests/unit_tests/cli/test_bootstrap_app.py
-        - tests/unit_tests/cli/test_bootstrap_bi_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
-        - tests/unit_tests/cli/test_bootstrap_bi_picker.py
-        - tests/unit_tests/cli/test_bootstrap_bi_streams.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
         - tests/unit_tests/cli/test_bootstrap_streams.py
         - tests/unit_tests/cli/test_bootstrap_subagent.py
@@ -2628,7 +2589,6 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
@@ -2672,10 +2632,7 @@ execution:
         - tests/unit_tests/api/services/test_semantic_model_diff.py
         - tests/unit_tests/cli/test_bash_mode.py
         - tests/unit_tests/cli/test_bootstrap_app.py
-        - tests/unit_tests/cli/test_bootstrap_bi_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
-        - tests/unit_tests/cli/test_bootstrap_bi_picker.py
-        - tests/unit_tests/cli/test_bootstrap_bi_streams.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
         - tests/unit_tests/cli/test_bootstrap_streams.py
         - tests/unit_tests/cli/test_bootstrap_subagent.py
@@ -2684,10 +2641,10 @@ execution:
         - tests/unit_tests/cli/test_package_builder.py
         - tests/unit_tests/cli/test_package_cli.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/configuration/test_agent_config.py
         - tests/unit_tests/models/test_session_manager.py
         - tests/unit_tests/models/test_sqlite_session.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/storage/metric/
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/
@@ -2763,20 +2720,15 @@ execution:
         - datus/cli/bootstrap_bi_streams.py
         - datus/cli/bootstrap_bi_commands.py
       targets:
-        - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py
         - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
         - tests/unit_tests/cli/test_bootstrap_app.py
-        - tests/unit_tests/cli/test_bootstrap_bi_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
-        - tests/unit_tests/cli/test_bootstrap_bi_picker.py
-        - tests/unit_tests/cli/test_bootstrap_bi_streams.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
         - tests/unit_tests/cli/test_bootstrap_streams.py
         - tests/unit_tests/cli/test_bootstrap_subagent.py
         - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
         - tests/unit_tests/cli/test_interactive_init.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
@@ -2785,21 +2737,16 @@ execution:
       paths:
         - datus/cli/bootstrap_bi_subagents.py
       targets:
-        - tests/unit_tests/agent/node/test_gen_dashboard_agentic_node.py
         - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
         - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
         - tests/unit_tests/cli/test_bootstrap_app.py
-        - tests/unit_tests/cli/test_bootstrap_bi_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
-        - tests/unit_tests/cli/test_bootstrap_bi_picker.py
-        - tests/unit_tests/cli/test_bootstrap_bi_streams.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py
         - tests/unit_tests/cli/test_bootstrap_streams.py
         - tests/unit_tests/cli/test_bootstrap_subagent.py
         - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
         - tests/unit_tests/cli/test_interactive_init.py
         - tests/unit_tests/cli/test_repl.py
-        - tests/unit_tests/cli/test_service_bootstrap.py
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
         - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
@@ -2866,6 +2813,9 @@ execution:
       paths:
         - datus/resources/skills/dosi-decision/
         - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
         - datus/tools/func_tool/decision_authoring_tools.py
         - datus/agent/node/decision_analysis_agentic_node.py
       required_targets:
@@ -2961,26 +2911,13 @@ execution:
     - id: node-gen_table
       paths: [datus/agent/node/gen_table_agentic_node.py, tests/integration/agent/test_gen_table_agentic.py]
       live_targets: [tests/integration/agent/test_gen_table_agentic.py]
-    - id: node-gen_dashboard
-      paths:
-        - datus/agent/node/gen_dashboard_agentic_node.py
-        - datus/tools/func_tool/bi_tools.py
-        - datus/validation/
-        - datus/resources/skills/superset-dashboard/
-        - datus/resources/skills/bi-validation/
-        - tests/integration/agent/test_gen_dashboard_agentic.py
-        - tests/integration/tools/test_bi_chart_lifecycle.py
-        - tests/unit_tests/tools/func_tool/test_bi_tools.py
-        - tests/unit_tests/validation/
-        - pyproject.toml
-        - uv.lock
-        - ci/
-        - .github/workflows/
-      live_targets: [tests/integration/agent/test_gen_dashboard_agentic.py]
+    - id: superset-plugin
+      paths: [tests/integration/plugins/test_dashboard_bootstrap_plugin.py, datus/resources/skills/dashboard-bootstrap/, pyproject.toml, uv.lock, ci/, .github/workflows/]
+      live_targets: []
       required_targets:
-        - tests/integration/tools/test_bi_chart_lifecycle.py::test_table_grouping_repair_and_deleted_chart_validation
         - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
-        - tests/integration/agent/test_gen_dashboard_agentic.py::TestGenDashboardAgenticExecution::test_creates_a_persisted_queryable_dashboard
+        - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest
+        - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair
       nightly_groups: [Superset Product Tests]
     - id: node-gen_visual_report
       paths: [datus/agent/node/gen_visual_report_agentic_node.py, tests/integration/agent/test_gen_visual_report_agentic.py]
@@ -2988,9 +2925,10 @@ execution:
     - id: node-gen_visual_dashboard
       paths: [datus/agent/node/gen_visual_dashboard_agentic_node.py, tests/integration/agent/test_gen_visual_dashboard_agentic.py]
       live_targets: [tests/integration/agent/test_gen_visual_dashboard_agentic.py]
-    - id: node-scheduler
-      paths: [datus/agent/node/scheduler_agentic_node.py, tests/integration/agent/test_scheduler_agentic.py]
-      live_targets: [tests/integration/agent/test_scheduler_agentic.py]
+    - id: airflow-plugin
+      paths: [tests/integration/plugins/test_airflow_plugin.py, ci/run-nightly-tests.sh]
+      live_targets: []
+      required_targets: [tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin]
       nightly_groups: [Airflow Nightly Tests]
     - id: node-sql_summary
       paths: [datus/agent/node/sql_summary_agentic_node.py, tests/integration/agent/test_sql_summary_agentic.py]

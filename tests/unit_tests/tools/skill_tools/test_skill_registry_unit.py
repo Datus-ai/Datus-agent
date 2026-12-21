@@ -278,7 +278,7 @@ class TestSkillRegistryDiscoveryExtended:
             "name: scoped-skill\n"
             "description: Scoped to subagents only\n"
             "allowed_agents:\n"
-            "  - gen_dashboard\n"
+            "  - gen_visual_dashboard\n"
             "  - gen_table\n"
             "---\n\n# Scoped\n"
         )
@@ -287,7 +287,7 @@ class TestSkillRegistryDiscoveryExtended:
         registry.scan_directories()
         skill = registry.get_skill("scoped-skill")
         assert skill.name == "scoped-skill"
-        assert skill.allowed_agents == ["gen_dashboard", "gen_table"]
+        assert skill.allowed_agents == ["gen_visual_dashboard", "gen_table"]
 
     def test_skill_location_is_path(self, tmp_path):
         from pathlib import Path

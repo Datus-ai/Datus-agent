@@ -64,8 +64,6 @@ def test_service_config_structure(agent_config: AgentConfig):
     assert "bird_school" in agent_config.services.datasources
     assert "snowflake" in agent_config.services.datasources
     assert "local_duckdb" in agent_config.services.datasources
-    assert "superset" in agent_config.services.bi_platforms
-    assert "airflow_local" in agent_config.services.schedulers
 
 
 @pytest.mark.parametrize("database", ["bird_school", "snowflake", "local_duckdb"])

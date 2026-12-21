@@ -47,7 +47,6 @@ def _make_cli(tools=None, node_exists=True, plugins_enabled=True):
         console=Console(file=io.StringIO(), no_color=True, width=200),
         chat_commands=chat,
         agent_config=agent_config,
-        service_commands=MagicMock(),
         input_mode=InputMode.CHAT,
         _send_exec_turn=MagicMock(),
     )

@@ -1850,7 +1850,7 @@ class SemanticTools:
 
         The reply is text: metrics grouped under their subject path, one line
         each, ``- name -- description``, enough to choose metrics. How a metric
-        is computed, which tables it reads and its time axis are in get_metric;
+        is computed, which datasets it reads and its time axis are in get_metric;
         read it for every metric you query. When the page is not the whole
         list, a last ``more:`` line gives the offset to call again with.
 
@@ -2138,12 +2138,19 @@ class SemanticTools:
     @tool_contract(access="read", direct_call=True)
     def get_dataset(self, name: str, datasource: Optional[str] = None) -> FuncToolResult:
         """
-        Get one dataset's fields and their definitions. Read every dataset a
-        query reads — each in the metrics' ``datasets``, each you group or
-        filter on — once, before the first query_metrics; issue the calls in
-        parallel. The dataset's description and its fields' descriptions hold
-        conventions every query on it must follow (a snapshot's version day,
-        what a code value means), and nothing else states them.
+        Get one dataset's fields and their definitions. Pass a semantic dataset
+        name verified for the selected datasource. Use get_metric (``datasets``
+        or the name before ``(...)`` in ``dimension_datasets``),
+        search_semantic_objects (``dataset_name`` for field hits), or the dataset
+        part of a ``dataset.field`` reference. Do not infer a dataset name from
+        list_tables alone: physical table names often differ from semantic
+        dataset names. If a dataset name is not yet known, wait for get_metric
+        (when available) or search_semantic_objects to return it first. Then
+        issue the calls in parallel for the datasets the query needs, reading
+        each once before the first query_metrics. The dataset's
+        description and its fields' descriptions hold conventions every query
+        on it must follow (a snapshot's version day, what a code value means),
+        and nothing else states them.
 
         The reply is text. The first line, when there is one, has the
         dataset's description, ``source``, ``time`` (the field ``metric_time``
@@ -2164,8 +2171,11 @@ class SemanticTools:
         ``many_to_many`` pairs two facts on those columns only.
 
         Args:
-            name: Dataset name, as a metric's ``datasets`` /
-                ``dimension_datasets`` or a field's ``dataset.field`` names it
+            name: Semantic dataset name from get_metric (a metric's ``datasets``
+                or the name before ``(...)`` in ``dimension_datasets``),
+                search_semantic_objects (``dataset_name``), or the dataset part of
+                a ``dataset.field`` reference. Do not infer a dataset name from
+                the physical table names in list_tables.
             datasource: The selected source, as used for get_metric. Defaults to the current source.
         """
         if datasource:

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import os
 import queue
+import sys
 import threading
 import time
 from datetime import date, datetime
@@ -48,7 +50,6 @@ from datus.cli.autocomplete import (
     BangCompleter,
     CustomPygmentsStyle,
     CustomSqlLexer,
-    ServiceCommandCompleter,
     SlashCommandCompleter,
 )
 from datus.cli.bootstrap_bi_commands import BootstrapBiCommands
@@ -72,7 +73,6 @@ from datus.cli.language_commands import LanguageCommands
 from datus.cli.metadata_commands import MetadataCommands
 from datus.cli.model_commands import ModelCommands
 from datus.cli.sandbox_commands import SandboxCommands
-from datus.cli.service_commands import ServiceCommands
 from datus.cli.slash_registry import GROUP_ORDER, GROUP_TITLES, iter_visible, lookup
 from datus.cli.status_bar import StatusBarProvider
 from datus.cli.summarize_commands import MemoryOrganizeCommands, SessionSummarizeCommands
@@ -103,6 +103,16 @@ DATUS_BANNER_TEXT = (
 )
 _BANNER_MIN_WIDTH = 60
 _CLI_SHUTDOWN_TIMEOUT = 5.0
+
+
+def _is_interactive() -> bool:
+    """Check terminal interactivity and honor the legacy opt-out."""
+    if os.environ.get("DATUS_DISABLE_SERVICE_BOOTSTRAP"):
+        return False
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except (AttributeError, OSError):
+        return False
 
 
 def _call_with_timeout(fn, timeout_seconds: float, description: str):
@@ -231,19 +241,7 @@ class DatusCLI:
 
         # Load agent config first so path-dependent helpers use the configured home.
         config_args = vars(self.args) | ({"reload": True} if reload_config else {})
-        self.agent_config = load_agent_config(create_if_missing=True, **config_args)
-        # Stash the ``--report-dist`` CLI flag as a runtime override on
-        # agent_config so ``gen_visual_report`` can pick it up at HTML compile
-        # time without threading args through every layer (AgentConfig is a
-        # plain class, dynamic attributes are fine — see datus/cli/main.py).
-        report_dist_flag = getattr(self.args, "report_dist", None)
-        if report_dist_flag:
-            self.agent_config.report_dist_cli_override = report_dist_flag
-        # REPL is interactive — auto-open the report HTML in a browser unless
-        # the user opted out via ``--no-open-report``. Stash on agent_config
-        # so the deeply-nested node reads it without arg threading.
-        self.agent_config.report_auto_open = not bool(getattr(self.args, "no_open_report", False))
-        self.configuration_manager = configuration_manager()
+        self._load_agent_config(create_if_missing=True, **config_args)
 
         # Active permission profile name. Initialized from agent_config;
         # mutated by /permission. StatusBarProvider reads this for display.
@@ -348,7 +346,6 @@ class DatusCLI:
         self.build_kb_commands = BuildKbCommands(self)
         self.session_summarize_commands = SessionSummarizeCommands(self)
         self.memory_organize_commands = MemoryOrganizeCommands(self)
-        self.service_commands = ServiceCommands(self)
         from datus.cli.bang_command import BangCommand
         from datus.cli.datasource_commands import DatasourceCommands
 
@@ -378,6 +375,24 @@ class DatusCLI:
         # Start agent initialization in background
         self._async_init_agent()
         self._init_connection()
+
+    def _load_agent_config(self, **kwargs: Any) -> None:
+        """Apply REPL-only settings to every newly loaded configuration."""
+        from datus.tools.decision_files import DecisionFiles
+
+        config = load_agent_config(**kwargs)
+        config.decision_file_host = DecisionFiles.for_local
+        report_dist = getattr(self.args, "report_dist", None)
+        if report_dist:
+            config.report_dist_cli_override = report_dist
+        config.report_auto_open = not bool(getattr(self.args, "no_open_report", False))
+
+        self.configuration_manager = configuration_manager()
+        self.agent_config = config
+
+    def reload_agent_config(self) -> None:
+        """Reload the startup configuration after an on-disk edit."""
+        self._load_agent_config(config=getattr(self.args, "config", None) or "", reload=True)
 
     def _build_slash_handler_map(self) -> Dict[str, Any]:
         """Return the canonical-name -> handler map consumed by the commands dict.
@@ -424,7 +439,6 @@ class DatusCLI:
             "build-kb": self.build_kb_commands.cmd_build_kb,
             "session-summarize": self.session_summarize_commands.cmd_session_summarize,
             "memory-organize": self.memory_organize_commands.cmd_memory_organize,
-            "services": self.service_commands.cmd_services,
             "permission": self._cmd_permission,
             "profile": self._cmd_profile,
             "sandbox": self.sandbox_commands.cmd_sandbox,
@@ -1028,10 +1042,9 @@ class DatusCLI:
 
         # SQL keyword/function/table completion is contextual: it only fires
         # while SQL mode is active, so plain model-chat and bash input get no
-        # SQL suggestion popups. Slash / @-reference / service completers stay
+        # SQL suggestion popups. Slash / @-reference / direct-call completers stay
         # on in every mode.
         sql_completer = ConditionalCompleter(SQLCompleter(), Condition(lambda: self.input_mode is InputMode.SQL))
-        self.service_completer = ServiceCommandCompleter(self)
         self.at_completer = AtReferenceCompleter(
             self.agent_config,
             available_subagents=self.available_subagents,
@@ -1046,7 +1059,6 @@ class DatusCLI:
         return merge_completers(
             [
                 self.bang_completer,  # !<tool> / !<plugin> completer (bound to the ! prefix)
-                self.service_completer,  # .<service>.<method> dispatcher completer (highest priority)
                 self.slash_completer,  # Top-level slash commands
                 self.at_completer,  # @Table / @Metrics / @Sql inline references
                 sql_completer,  # SQL keyword completer (SQL mode only, lowest priority)
@@ -1197,7 +1209,6 @@ class DatusCLI:
         self._check_for_upgrade()
         self._warn_no_model()
         self._warn_no_datasource()
-        self._bootstrap_services()
         self._auto_resume_if_requested()
 
         while True:
@@ -1255,7 +1266,6 @@ class DatusCLI:
         self._check_for_upgrade()
         self._warn_no_model()
         self._warn_no_datasource()
-        self._bootstrap_services()
         self._auto_resume_if_requested()
 
         # Prefill support mirrors the PromptSession path: ``.rewind`` stores
@@ -1936,14 +1946,7 @@ class DatusCLI:
                 return CommandType.SLASH, f"/{spec.name}", args
             if bash_mode:
                 return CommandType.BASH, "", text
-            # Dynamic service routes (``/<service>`` for method listing or
-            # ``/<service>.<method>`` for invocation) are resolved in
-            # ``_execute_slash_command`` via ``ServiceCommands.dispatch``.
-            # Preserve the raw token's casing because service / method
-            # registry lookups respect the user's configured names.
-            if raw_token:
-                return CommandType.SLASH, f"/{raw_token}", args
-            return CommandType.UNKNOWN, "/", ""
+            return CommandType.UNKNOWN, f"/{raw_token}", ""
 
         # Legacy prefix hints: ``.xxx`` / ``@catalog`` / ``@subject`` used to
         # be live commands. Surface a rename hint instead of running them so
@@ -2246,18 +2249,12 @@ class DatusCLI:
     def _execute_slash_command(self, cmd: str, args: str):
         """Execute a slash command resolved via ``SLASH_COMMANDS`` registry.
 
-        Falls back to :meth:`ServiceCommands.dispatch` for dynamic
-        ``/<service>.<method>`` routes (BI / scheduler / semantic methods
-        enumerated at runtime, not statically registered in the registry).
-
         Returns ``EXIT_SENTINEL`` when the handler requested shutdown (``/exit``
         / ``/quit``) so the dispatcher can forward it to the outer loop.
         """
         logger.debug(f"Executing slash command: '{cmd}' with args: '{args}'")
         handler = self.commands.get(cmd)
         if handler is None:
-            if self.service_commands.dispatch(cmd, args):
-                return None
             self.console.print(f"[red]Unknown command:[/] {cmd}. Type /help.")
             return None
         result = handler(args)
@@ -2566,13 +2563,9 @@ class DatusCLI:
         ``DATUS_DISABLE_VERSION_CHECK`` is set. Any failure is swallowed —
         a version check must never abort startup.
         """
-        import os
-
         if os.environ.get("DATUS_DISABLE_VERSION_CHECK"):
             return
         try:
-            from datus.cli.service_bootstrap import _is_interactive
-
             if not _is_interactive():
                 return
         except Exception:  # pragma: no cover - defensive
@@ -2601,21 +2594,6 @@ class DatusCLI:
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("could not start version-check thread: %s", exc)
-
-    def _bootstrap_services(self) -> None:
-        """Pin project defaults and kick off background adapter installs.
-
-        Skipped silently in non-interactive sessions (CI, ``echo |
-        datus-cli``, MCP / API hosts) — see ``service_bootstrap._is_interactive``
-        for the exact guard. Failures inside the bootstrap never abort
-        startup.
-        """
-        try:
-            from datus.cli import service_bootstrap
-
-            service_bootstrap.run(self)
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning(f"service bootstrap failed: {exc}")
 
     def _auto_resume_if_requested(self) -> None:
         """Auto-trigger ``/resume`` when ``--resume <session_id>`` is set.

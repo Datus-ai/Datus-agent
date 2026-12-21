@@ -73,7 +73,7 @@ def test_load_osi_document_does_not_scan_sibling_artifacts(tmp_path):
     assert document.metrics == []
 
 
-@pytest.mark.parametrize("uid", [123, False, "a" * 19, "a" * 25, "1" + "a" * 23, "A" + "a" * 23, "a" * 23 + "-"])
+@pytest.mark.parametrize("uid", [123, False, "a" * 19, "a" * 25, "A" + "a" * 23, "a" * 23 + "-"])
 def test_load_osi_document_rejects_invalid_metric_uid(tmp_path, uid):
     model = tmp_path / "sales.yml"
     model.write_text(
@@ -92,13 +92,14 @@ def test_load_osi_document_rejects_invalid_metric_uid(tmp_path, uid):
         )
     )
 
-    with pytest.raises(ValueError, match="revenue: uid must be a 20-24 character CUID2"):
+    with pytest.raises(ValueError, match="revenue: uid must contain 20-24 lowercase ASCII letters or digits"):
         load_osi_document(str(model), "sales")
 
 
-@pytest.mark.parametrize("length", [20, 22, 23])
-def test_load_osi_document_preserves_short_metric_uid(tmp_path, length):
-    uid = "tz4a98xxat96iws9zmbrgj3a"[:length]
+@pytest.mark.parametrize("length", [20, 22, 23, 24])
+@pytest.mark.parametrize("first", ["t", "9"])
+def test_load_osi_document_preserves_metric_uid(tmp_path, first, length):
+    uid = first + "z4a98xxat96iws9zmbrgj3a"[: length - 1]
     model = tmp_path / "sales.yml"
     model.write_text(
         json.dumps(

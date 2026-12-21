@@ -28,14 +28,22 @@ from datus.utils.resource_utils import package_data_path
 class DecisionToolSet(ConfigurableToolSet):
     def select(self, selections: list[str]) -> list[FunctionTool]:
         tools = super().select(selections)
-        factory = getattr(self.node.agent_config, "decision_file_host", None)
-        if factory and (host := factory(self.node.execution_scope)) is not None:
-            authoring = DecisionAuthoringTools(host)
-            methods = [authoring.start_new_decision, authoring.read_decision, authoring.save_decision]
-            if callable(getattr(host, "preview_saved", None)):
-                methods.append(authoring.preview_decision)
+        config = self.node.agent_config
+        # A project path alone does not confer editor access. The host may deny this scope.
+        factory = getattr(config, "decision_file_host", None)
+        if factory and (files := factory(self.node.execution_scope)) is not None:
+            language = getattr(config, "_request_language", None) or config.language
+            authoring = DecisionAuthoringTools(files, language)
+            methods = [
+                authoring.start_new_decision,
+                authoring.read_decision,
+                authoring.save_decision,
+                authoring.preview_decision,
+            ]
             for method in methods:
                 tool = trans_to_function_tool(method)
+                if method == authoring.save_decision:
+                    tool.description += f" Write label values in the locale {authoring.locale!r}."
                 tool.__datus_tool_local_only__ = True
                 tools.append(tool)
         return tools

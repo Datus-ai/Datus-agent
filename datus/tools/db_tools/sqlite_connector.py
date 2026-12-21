@@ -107,7 +107,7 @@ class SQLiteConnector(BaseSqlConnector, MigrationTargetMixin):
             if self.read_only and self.db_path != ":memory:":
                 connect_path = _read_only_sqlite_uri(self.db_path)
                 connect_kwargs["uri"] = True
-            self.connection = sqlite3.connect(
+            self.connection = sqlite3.connect(  # noqa: TID251
                 connect_path,
                 **connect_kwargs,
             )

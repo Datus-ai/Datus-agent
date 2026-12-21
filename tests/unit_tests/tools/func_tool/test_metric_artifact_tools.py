@@ -1469,3 +1469,72 @@ def test_artifact_preserves_other_metric_policy_on_native_source(environment, da
         with pytest.raises(DatusException, match="datasets could not be resolved"):
             execute_metric_artifact_query(MetricQueryRequest(metric=REF), **args)
         env.db.execute_read_enforced.assert_not_called()
+
+
+def test_metric_read_preserves_lock_after_connector_resolution(environment):
+    from datus.utils.exceptions import DatusException
+    from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
+
+    env = environment
+    tools, saved = _save(env, "dashboard", params=[], sample_params={})
+    assert saved.success == 1
+    recipe = resolve_metric_query_snapshot(
+        MetricQueryFile.model_validate_json((tools.queries_dir / "sales.metric.json").read_text()),
+        artifact_dir=tools.queries_dir.parent,
+    )
+    env.db.execute_read_enforced.return_value = SimpleNamespace(
+        success=False, error="busy", error_code=ErrorCode.DB_FILE_LOCKED.code
+    )
+    with pytest.raises(DatusException) as exc:
+        execute_metric_artifact_query(
+            recipe, semantic_tools=env.semantic, db_tool=env.db, project_root=env.root, saved=recipe
+        )
+    assert exc.value.code is ErrorCode.DB_FILE_LOCKED
+
+
+def test_metric_estimate_and_read_share_one_duckdb_file_lock(environment, monkeypatch):
+    import subprocess
+    import sys
+
+    from datus.tools.db_tools.config import DuckDBConfig
+    from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+    env = environment
+    path = str(env.root / "warehouse.duckdb")
+    connector = DuckdbConnector(DuckDBConfig(db_path=path, close_after_use=True))
+    assert connector.execute_ddl("CREATE TABLE orders AS SELECT 10 AS amount").success is True
+    tool = DBFuncTool(connector_or_manager=connector, default_datasource="warehouse")
+
+    # EXPLAIN formatting varies by DuckDB version. Require a successful,
+    # admissible estimate while using the real file for both SQL statements.
+    def estimate_while_writer_contends(dialect, rows):
+        assert dialect == "duckdb"
+        assert rows[0]["explain_key"] == "physical_plan"
+        attempt = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import duckdb,sys; duckdb.connect(sys.argv[1]).execute('INSERT INTO orders VALUES (20)').close()",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert attempt.returncode != 0
+        assert "Could not set lock" in attempt.stderr
+        return 1
+
+    estimate = MagicMock(side_effect=estimate_while_writer_contends)
+    monkeypatch.setattr("datus.tools.sql_guard.estimate_rows_from_explain", estimate)
+    query = MetricQueryRequest(metric=REF)
+    payload, _ = execute_metric_artifact_query(query, semantic_tools=env.semantic, db_tool=tool, project_root=env.root)
+    estimate.assert_called_once()
+    assert payload.rows == [{"revenue": 10}]
+    assert connector.connection is None
+
+    estimate.side_effect = None
+    estimate.return_value = 10**9
+    with pytest.raises(ValueError, match="Query rejected before execution"):
+        execute_metric_artifact_query(query, semantic_tools=env.semantic, db_tool=tool, project_root=env.root)
+    assert connector.connection is None

@@ -4,15 +4,18 @@
 """Exercise automatic metadata resolution through the real model budget path."""
 
 import asyncio
+from collections import OrderedDict
 from unittest.mock import Mock
 
 import litellm
 import pytest
 
 from datus.cli import provider_model_catalog as catalog
-from datus.configuration.agent_config import ModelConfig
+from datus.configuration.agent_config import AgentConfig, ModelConfig, load_model_config
+from datus.models.base import LLMBaseModel
+from datus.models.claude_model import ClaudeModel
 from datus.models.openai_model import OpenAIModel
-from datus.models.request_capacity import DEFAULT_MAX_TOKENS
+from datus.models.request_capacity import DEFAULT_MAX_TOKENS, ContextCapacityError
 
 
 def _model(**overrides):
@@ -174,3 +177,52 @@ def test_duplicate_catalog_slugs_do_not_raise_output_defaults(monkeypatch, model
     monkeypatch.setattr(catalog, "fetch_openrouter_models", Mock(return_value=details))
     model = OpenAIModel(ModelConfig(type="openai", model=model_name, api_key="test"))
     assert model.max_tokens() == expected
+
+
+@pytest.mark.parametrize(
+    "name,remote,expected",
+    [
+        ("glm-5.4", 943718, 131072),
+        ("glm-future", None, 131072),
+        ("glm-future", 32768, 32768),
+        ("glm-5.1", None, 65535),
+    ],
+)
+def test_coding_provider_bounds_chat_defaults(monkeypatch, name, remote, expected):
+    monkeypatch.setattr(litellm, "model_cost", {})
+    if remote:
+        catalog.save_cached_models({"glm": [{"id": name, "max_tokens": remote, "context_length": 1048576}]})
+    config = load_model_config(
+        dict(
+            type="claude",
+            provider_name="bigmodel_coding",
+            model=name,
+            api_key="test",
+            base_url="https://proxy.example/anthropic",
+        )
+    )
+    model = ClaudeModel(config)
+    capacity = model.request_capacity()
+    assert model.max_tokens() == capacity.default_output == expected
+    assert model.check_request({"messages": [{"role": "user", "content": "Hello"}]})["max_tokens"] == expected
+    assert model._build_agent("Answer", str, False, {}, []).model_settings.max_tokens == expected
+    assert capacity.request_output_limit(4096) == 4096
+    with pytest.raises(ContextCapacityError, match="OUTPUT_LIMIT_EXCEEDED"):
+        capacity.request_output_limit(131073)
+
+
+def test_coding_provider_identity_survives_cli_and_model_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(litellm, "model_cost", {})
+    monkeypatch.setattr(LLMBaseModel, "_MODEL_CACHE", OrderedDict())
+    gateway = {"api_key": "test", "base_url": "https://proxy.example/anthropic"}
+    config = AgentConfig(
+        nodes={},
+        home=str(tmp_path),
+        project_root=str(tmp_path),
+        skip_init_dirs=True,
+        providers={"bigmodel_coding": gateway, "alibaba_coding": gateway},
+    )
+    coding = LLMBaseModel.create_model(config, "bigmodel_coding/glm-future")
+    other = LLMBaseModel.create_model(config, "alibaba_coding/glm-future")
+    assert coding.request_capacity().request_output_limit() == 131072
+    assert other.request_capacity().request_output_limit() == DEFAULT_MAX_TOKENS

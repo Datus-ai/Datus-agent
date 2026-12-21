@@ -105,6 +105,7 @@ class RequestCapacity:
     enforce_catalog_limits: bool = True
     allow_estimated_overflow: bool = True
     send_default_output: bool = True
+    provider_output_limit: int | None = None
 
     def __post_init__(self) -> None:
         if self.context_length is None:
@@ -132,10 +133,15 @@ class RequestCapacity:
             # Subscription transports have no output-cap request field. A
             # requested smaller output cannot lower their service ceiling.
             return max(value, self.default_output or 0, self.output_ceiling or 0)
-        if self.enforce_catalog_limits and self.output_ceiling is not None and value > self.output_ceiling:
+        # A named provider's own limit also applies behind a custom gateway,
+        # where third-party records for the same model name are only estimates.
+        ceiling = self.output_ceiling if self.enforce_catalog_limits else None
+        if self.provider_output_limit is not None:
+            ceiling = min(ceiling, self.provider_output_limit) if ceiling else self.provider_output_limit
+        if ceiling is not None and value > ceiling:
             raise ContextCapacityError(
                 "OUTPUT_LIMIT_EXCEEDED",
-                f"Requested output {value} exceeds the known maximum {self.output_ceiling} for {self.model}.",
+                f"Requested output {value} exceeds the known maximum {ceiling} for {self.model}.",
             )
         return value
 

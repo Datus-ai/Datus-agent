@@ -160,6 +160,12 @@ def test_snapshot_never_contains_sql_arguments_or_error_text(tmp_path):
     assert record["status"] == "finalized"
 
 
+@pytest.mark.parametrize("delimiter", ["$$", "$Tag_1$"])
+def test_dollar_quoted_literals_preserve_internal_whitespace(delimiter):
+    literal = f"{delimiter}a  b -- ' /* x */\nc{delimiter}"
+    assert normalize_sql(f"SELECT   {literal}   FROM t;") == f"SELECT {literal} FROM t"
+
+
 def test_identical_sql_shares_an_input_reference_and_whitespace_does_not_matter():
     attempt = AttemptCapture(key(), process_enabled=True)
     attempt.record_action(tool_action("a", "processing", sql="SELECT  x FROM t"))
@@ -254,7 +260,14 @@ async def test_child_task_trace_is_attributed_to_the_owning_attempt_only(install
 
 
 @pytest.mark.asyncio
-async def test_installed_capture_links_tool_calls_to_model_batches_and_feedback(monkeypatch):
+@pytest.mark.parametrize(
+    ("first", "second", "finding"),
+    [
+        (SECRET_SQL, SECRET_SQL, "confirmed_ineffective_retry"),
+        ("SELECT $$a  b$$ FROM t", "SELECT $$a b$$ FROM t", "repeated_error_candidate"),
+    ],
+)
+async def test_installed_capture_links_tool_calls_to_model_batches_and_feedback(monkeypatch, first, second, finding):
     from datus.agent.node.agentic_node import AgenticNode
     from datus.observability.model_call import ModelCall
 
@@ -265,8 +278,9 @@ async def test_installed_capture_links_tool_calls_to_model_batches_and_feedback(
                 fed = [{"role": "tool", "tool_call_id": "call-1"}] if batch == 2 else []
                 call.request({"tools": [], "messages": fed})
                 call.record_tool_calls([{"type": "function_call", "call_id": call_id}])
-            yield tool_action(call_id, "processing")
-            yield tool_action(f"complete_{call_id}", "failed", output=failed_output())
+            sql = first if batch == 1 else second
+            yield tool_action(call_id, "processing", sql=sql)
+            yield tool_action(f"complete_{call_id}", "failed", sql=sql, output=failed_output())
         node.result = SimpleNamespace(success=True)
 
     # Install around a fake node stream so the real wrapper observes it.
@@ -287,7 +301,7 @@ async def test_installed_capture_links_tool_calls_to_model_batches_and_feedback(
     assert snapshot["node_runs"] == [{"run": 1, "node": "chat", "status": "success"}]
     assert [step["batch"] for step in snapshot["steps"]] == [1, 2]
     assert snapshot["model_calls"][1]["fed_steps"] == [1]
-    assert snapshot["evaluation"]["finding_type_counts"] == {"confirmed_ineffective_retry": 1}
+    assert snapshot["evaluation"]["finding_type_counts"] == {finding: 1}
     assert snapshot["model_call_count"] == 2
 
 

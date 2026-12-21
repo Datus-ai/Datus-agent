@@ -3,6 +3,10 @@
 
 """Unit tests for compact_prompts: j2 template rendering + continuation builder."""
 
+import json
+
+import pytest
+
 from datus.agent.node.compact_prompts import build_continuation_message, render_major_compact_prompt
 
 
@@ -54,13 +58,29 @@ class TestBuildContinuationMessage:
         msg = build_continuation_message("SUMMARY_BODY", "/h.jsonl")
         assert "SUMMARY_BODY" in msg
 
-    def test_appends_jsonl_pointer_with_read_file_hint(self):
-        msg = build_continuation_message("body", "/path/h.jsonl")
-        # The pointer must reference both the JSONL path and the ``read_file``
-        # tool name; otherwise the next turn has no way to recover detail
-        # dropped by the summary.
-        assert "/path/h.jsonl" in msg
-        assert "read_file" in msg
+    @pytest.mark.parametrize("refs", [[], [{"tool": "query_metrics", "result_id": "r", "offset": 5}]])
+    def test_history_path_allows_targeted_lookup_without_inviting_full_reads(self, refs):
+        path = "/path/a user's history.jsonl"
+        msg = build_continuation_message("  Recap  ", path, refs)
+        assert msg.startswith("Recap")
+        assert json.dumps(path) in msg
+        assert "continue" in msg.lower() and "summary" in msg.lower()
+        assert "specific" in msg and "excerpts" in msg
+        assert "entire archive" in msg
+        assert "read_file(" not in msg
+
+    @pytest.mark.parametrize("path", ["", "/history.jsonl"])
+    def test_exact_result_references_prioritize_native_pagination(self, path):
+        refs = [
+            {"tool": "list_tables", "snapshot_id": "snap", "offset": 100},
+            {"archive_path": "/old/result.jsonl", "read_with": "read_file"},
+        ]
+        msg = build_continuation_message("Recap", path, refs)
+        block = msg.split("<tool_result_references>")[1].split("</tool_result_references>")[0]
+        assert json.loads(block) == refs
+        assert "recorded tool" in msg and "continuation arguments" in msg
+        assert "specific" in msg and "excerpts" in msg
+        assert ("Full session history" in msg) == bool(path)
 
     def test_strips_surrounding_whitespace_in_summary(self):
         msg = build_continuation_message("   trimmed   ", "h")

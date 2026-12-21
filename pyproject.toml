@@ -36,6 +36,7 @@ dependencies = [
     "pyyaml==6.0.1",
     "packaging>=21.0",
     "structlog>=23.1.0",
+    "tzdata",  # zoneinfo fallback for platforms without an IANA database
     # OpenAI 2.45 makes cache_write_tokens a first-class InputTokensDetails
     # field, so AdvancedSQLiteSession persists it without a Datus-side patch.
     "openai>=2.45.0,<3.0.0",
@@ -68,6 +69,7 @@ dependencies = [
     "pygments>=2.18.0",
     "textual[syntax]==5.1.1",
     "anthropic==0.51.0",
+    "filelock>=3.18.0",
     "duckdb-engine>=0.17.0",
     "duckdb==1.5.2",
     # MCP (Model Context Protocol) support
@@ -90,10 +92,6 @@ dependencies = [
     "tabulate>=0.9.0",
     # Agent embeds only the Dosi APIs used by its semantic tools and Explorer.
     "dosi-engine==0.2.3",
-    # BI platform adapters (core models & interfaces)
-    "datus-bi-core>=0.1.2",
-    # Workflow scheduler adapters (core framework)
-    "datus-scheduler-core>=0.1.1",
     # Plugin manifest: config-schema validation and system-prompt templates
     "jsonschema>=4.17,<5",
     "jinja2>=3.1,<4",
@@ -166,6 +164,14 @@ select = [
     "I", # isort
     "C90", # mccabe complexity
     "T20", # flake8-print (enforce "no print()" guardrail)
+    "RUF006", # dangling asyncio task
+    "ASYNC100", # cancel scope without an await
+    "ASYNC210", # blocking HTTP call in an async function
+    "ASYNC220", # spawning a process with a blocking API in an async function
+    "ASYNC221", # waiting for a process with a blocking API in an async function
+    "ASYNC222", # blocking process method in an async function
+    "ASYNC251", # blocking sleep in an async function
+    "TID251", # flake8-tidy-imports (enforce SQLite connection ownership)
 ]
 ignore = [
     "E203", # whitespace before ':'
@@ -177,10 +183,17 @@ ignore = [
     "B905", # zip without explicit strict (21 existing violations)
     "B027", # empty method without abstract decorator
     "B007", # unused loop control variable
-    "B019", # cached instance method
     "B024", # abstract base class without abstract method
     "T201", # print found (63 existing violations, clean up incrementally)
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["TID251"]
+"ci/**" = ["TID251"]
+"scripts/**" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"sqlite3.connect" = { msg = "Use a deterministic-close helper, or wrap an explicitly owned connection in contextlib.closing(...) with `# noqa: TID251`." }
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

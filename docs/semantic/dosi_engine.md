@@ -1,5 +1,8 @@
 # Dosi Semantic Engine
 
+!!! info "Dosi semantic layer"
+    This page covers how Datus integrates [Dosi](https://dosi.datus.ai/), its semantic layer. For the engine itself (semantics contract, query, attribution, lineage, CLI, REST, MCP), see the [Dosi documentation](https://dosi.datus.ai/); new to it? Start with [What is OSI and why Dosi](https://dosi.datus.ai/concepts/what-is-osi/).
+
 Datus Agent includes the `dosi-engine` Python binding as a locked dependency. Agent's semantic tools call the native engine through a small runtime in `datus/tools/semantic_tools/dosi/`.
 
 ## Install

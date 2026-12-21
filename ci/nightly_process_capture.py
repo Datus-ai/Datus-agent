@@ -112,6 +112,9 @@ def classify_error(text: str) -> str:
     return "unclassified"
 
 
+_DOLLAR_QUOTE = re.compile(r"\$(?:[^\W\d]\w*)?\$")
+
+
 def normalize_sql(sql: str) -> str:
     """Conservatively normalize SQL: collapse whitespace outside literals and drop trailing semicolons.
 
@@ -155,6 +158,15 @@ def normalize_sql(sql: str) -> str:
                 output.append(pair)
                 comment = "line" if pair == "--" else "block"
                 index += 2
+                continue
+            if char == "$" and (delimiter := _DOLLAR_QUOTE.match(text, index)):
+                # Dollar-quoted bodies can contain quotes, comments and other tags.
+                end = text.find(delimiter.group(), delimiter.end())
+                if end < 0:
+                    return sql
+                end += len(delimiter.group())
+                output.append(text[index:end])
+                index = end
                 continue
             output.append(char)
             if char in {"'", '"', "`"}:

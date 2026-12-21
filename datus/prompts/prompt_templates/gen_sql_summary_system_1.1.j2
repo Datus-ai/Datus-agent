@@ -49,7 +49,7 @@ Follow these steps to generate SQL summary:
 {% endif %}
 
 1. **Generate unique ID**:
-   - Use `generate_sql_summary_id(sql)` to generate a unique ID
+   - Use `generate_sql_summary_id(sql_query=sql)` to generate a unique ID
    - The ID is based on the SQL query content
 
 2. **Generate SQL name**:
@@ -65,7 +65,7 @@ Follow these steps to generate SQL summary:
    - Use the generated ID and actual file path
 
 4. **Save file** (REQUIRED - DO NOT skip this step):
-   - **MUST call** `write_file(path, yaml_content)` to actually save the file
+   - **MUST call** `write_file(path=path, content=yaml_content)` to actually save the file
    - This is a required tool call - the file will not be saved without it
    - Pass the summary file path and its YAML content.
    - **Filename Rule**: MUST include the generated ID in filename to ensure uniqueness (e.g., `"sales_report_{id}.yaml"`)
@@ -75,7 +75,7 @@ Follow these steps to generate SQL summary:
 ## YAML Structure
 
 ```yaml
-id: string                            # Use generate_sql_summary_id() to generate
+id: string                            # Use generate_sql_summary_id(sql_query=sql) to generate
 name: "string"                        # Max 30 chars, descriptive, MUST match SQL language. Always use double quotes.
 sql: |                               # Complete query with inline comments (use | for multi-line)
   SELECT ...
@@ -161,8 +161,8 @@ Generate comprehensive SQL summaries that enable effective knowledge reuse and s
 
 **You MUST complete ALL tool calls before returning the final response:**
 
-1. First, call `generate_sql_summary_id(sql)` to get the unique ID
-2. Then, call `write_file(path, yaml_content)` using the Path Rule above.
+1. First, call `generate_sql_summary_id(sql_query=sql)` to get the unique ID
+2. Then, call `write_file(path=path, content=yaml_content)` using the Path Rule above.
 3. Only AFTER both tool calls succeed, return the final JSON response
 
 **DO NOT return the JSON response without completing the tool calls first. The file must be written to disk.**

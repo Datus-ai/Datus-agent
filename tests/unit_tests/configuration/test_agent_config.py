@@ -16,12 +16,11 @@ import argparse
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from datus.configuration.agent_config import (
     AgentConfig,
     BenchmarkConfig,
-    DashboardConfig,
-    DatasetDbConfig,
     DbConfig,
     DocumentConfig,
     KbSearchConfig,
@@ -507,94 +506,6 @@ class TestDosiDbProfile:
 # ---------------------------------------------------------------------------
 
 
-class TestDatasetDbConfig:
-    def test_dataset_db_parses_ref_form(self):
-        """dataset_db YAML carries datasource_ref + bi_database_name only —
-        the actual DB connection lives under services.datasources.<ref>."""
-        cfg = DatasetDbConfig.from_dict({"datasource_ref": "serving_pg", "bi_database_name": "analytics_pg"})
-        assert isinstance(cfg, DatasetDbConfig)
-        assert cfg.datasource_ref == "serving_pg"
-        assert cfg.bi_database_name == "analytics_pg"
-
-    def test_bi_database_name_optional(self):
-        """bi_database_name is optional; absence yields None."""
-        cfg = DatasetDbConfig.from_dict({"datasource_ref": "serving_pg"})
-        assert cfg.datasource_ref == "serving_pg"
-        assert cfg.bi_database_name is None
-
-    def test_bi_database_name_blank_is_unset(self):
-        cfg = DatasetDbConfig.from_dict({"datasource_ref": "serving_pg", "bi_database_name": "   "})
-        assert cfg.bi_database_name is None
-
-    def test_bi_database_name_must_be_string(self):
-        with pytest.raises(DatusException):
-            DatasetDbConfig.from_dict({"datasource_ref": "serving_pg", "bi_database_name": 123})
-
-    def test_datasource_ref_required(self):
-        """Missing datasource_ref must raise — no silent fallback to a default."""
-        with pytest.raises(DatusException):
-            DatasetDbConfig.from_dict({"bi_database_name": "analytics_pg"})
-
-    def test_datasource_ref_must_be_string(self):
-        with pytest.raises(DatusException):
-            DatasetDbConfig.from_dict({"datasource_ref": ["serving_pg"]})
-
-    def test_inline_db_fields_rejected(self):
-        """Old inline forms (uri / host / port / database / username / schema / type)
-        must be rejected with an actionable error — not silently ignored."""
-        legacy_forms = [
-            {"uri": "postgresql+psycopg2://u:p@h:5432/d"},
-            {"datasource_ref": "serving_pg", "host": "127.0.0.1"},
-            {"datasource_ref": "serving_pg", "type": "postgresql"},
-            {"datasource_ref": "serving_pg", "database": "x"},
-            {"datasource_ref": "serving_pg", "username": "u"},
-            {"datasource_ref": "serving_pg", "schema": "public"},
-        ]
-        for raw in legacy_forms:
-            with pytest.raises(DatusException, match="datasource_ref"):
-                DatasetDbConfig.from_dict(raw)
-
-    def test_dataset_db_used_by_dashboard_config(self):
-        """DashboardConfig.dataset_db holds a DatasetDbConfig pointing at the
-        datasource_ref."""
-        dash = DashboardConfig(platform="superset")
-        dash.dataset_db = DatasetDbConfig.from_dict(
-            {"datasource_ref": "serving_pg", "bi_database_name": "analytics_pg"}
-        )
-        assert dash.dataset_db.datasource_ref == "serving_pg"
-        assert dash.dataset_db.bi_database_name == "analytics_pg"
-
-    def test_init_dashboard_validates_datasource_ref_exists(self):
-        """When init_dashboard runs, an unknown datasource_ref must surface a
-        clear error listing the configured datasources."""
-        from datus.configuration.agent_config import AgentConfig
-
-        ac = AgentConfig.__new__(AgentConfig)
-        ac.services = ServicesConfig(datasources={"serving_pg": DbConfig(type="postgresql", host="h", database="d")})
-
-        ac.init_dashboard(
-            {
-                "superset": {
-                    "type": "superset",
-                    "api_base_url": "http://x",
-                    "dataset_db": {"datasource_ref": "serving_pg"},
-                }
-            }
-        )
-        assert ac.dashboard_config["superset"].dataset_db.datasource_ref == "serving_pg"
-
-        with pytest.raises(DatusException, match="datasource_ref"):
-            ac.init_dashboard(
-                {
-                    "superset": {
-                        "type": "superset",
-                        "api_base_url": "http://x",
-                        "dataset_db": {"datasource_ref": "nonexistent_ds"},
-                    }
-                }
-            )
-
-
 # ---------------------------------------------------------------------------
 # BenchmarkConfig.validate
 # ---------------------------------------------------------------------------
@@ -886,6 +797,34 @@ class TestAgentConfigServiceSelectors:
         assert not hasattr(cfg.services, "semantic_layer")
         warning.assert_called_once_with("Ignoring `agent.services.semantic_layer`; Dosi is built in.")
 
+    def test_retired_services_warn_and_ignore_legacy_yaml(self, tmp_path):
+        services = yaml.safe_load("""
+            bi_platforms:
+              old_dashboard:
+                dataset_db:
+                  datasource_ref: missing
+            bi_tools: obsolete
+            schedulers:
+              old_scheduler:
+                api_base_url: https://scheduler.example.test
+            datasources:
+              warehouse:
+                type: duckdb
+                uri: "duckdb:///:memory:"
+            mcp_servers:
+              docs:
+                url: https://docs.example.test/mcp
+        """)
+        with patch("datus.configuration.agent_config.logger.warning") as warning:
+            cfg = self._make(tmp_path, services=services)
+        for key in ("bi_platforms", "bi_tools", "schedulers"):
+            warning.assert_any_call(
+                "Ignoring retired `agent.services.%s` configuration. Configure managed plugins under `agent.plugins`.",
+                key,
+            )
+        assert cfg.services.default_datasource == "warehouse"
+        assert cfg.services.mcp_servers == services["mcp_servers"]
+
     def test_file_datasource_preserves_adapter_specific_extra_fields(self, tmp_path):
         cfg = self._make(
             tmp_path,
@@ -913,137 +852,6 @@ class TestAgentConfigServiceSelectors:
                 "warehouse": "s3://warehouse/",
             }
         }
-
-    def test_default_scheduler_service_prefers_single_default(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {"type": "airflow", "default": True},
-                    "airflow_dev": {"type": "airflow"},
-                },
-            },
-        )
-        assert cfg.default_scheduler_service() == "airflow_prod"
-
-    def test_active_scheduler_overrides_global_default(self, tmp_path):
-        """Project-level ``active_scheduler`` outranks ``default: true``."""
-        cfg = AgentConfig(
-            nodes={"test": NodeConfig(model="test-model", input=None)},
-            home=str(tmp_path / "h"),
-            project_root=str(tmp_path / "proj"),
-            target="mock",
-            models={
-                "mock": {
-                    "type": "openai",
-                    "api_key": "k",
-                    "model": "m",
-                    "base_url": "http://localhost:0",
-                }
-            },
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {"type": "airflow", "default": True},
-                    "airflow_dev": {"type": "airflow"},
-                },
-            },
-            active_scheduler="airflow_dev",
-            skip_init_dirs=True,
-        )
-        # Explicit name still wins over project override.
-        assert cfg.get_scheduler_config("airflow_prod")["name"] == "airflow_prod"
-        # No explicit name → project override beats the global default flag.
-        chosen = cfg.get_scheduler_config()
-        assert chosen.get("name") == "airflow_dev"
-
-    def test_active_scheduler_stale_falls_back_to_global_default(self, tmp_path, caplog):
-        cfg = AgentConfig(
-            nodes={"test": NodeConfig(model="test-model", input=None)},
-            home=str(tmp_path / "h"),
-            project_root=str(tmp_path / "proj"),
-            target="mock",
-            models={
-                "mock": {
-                    "type": "openai",
-                    "api_key": "k",
-                    "model": "m",
-                    "base_url": "http://localhost:0",
-                }
-            },
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {"type": "airflow", "default": True},
-                },
-            },
-            active_scheduler="never_configured",
-            skip_init_dirs=True,
-        )
-        with caplog.at_level("WARNING"):
-            chosen = cfg.get_scheduler_config()
-        assert chosen.get("name") == "airflow_prod"
-        joined = " ".join(r.message for r in caplog.records)
-        assert "never_configured" in joined
-
-    def test_set_active_dashboard_persists_to_project_override(self, tmp_path):
-        cfg = AgentConfig(
-            nodes={"test": NodeConfig(model="test-model", input=None)},
-            home=str(tmp_path / "h"),
-            project_root=str(tmp_path / "proj"),
-            target="mock",
-            models={
-                "mock": {
-                    "type": "openai",
-                    "api_key": "k",
-                    "model": "m",
-                    "base_url": "http://localhost:0",
-                }
-            },
-            services={"datasources": {}},
-            skip_init_dirs=True,
-        )
-        cfg.set_active_dashboard("superset")
-        assert cfg.active_dashboard() == "superset"
-
-        from datus.configuration.project_config import ProjectOverride, load_project_override
-
-        loaded = load_project_override(cwd=str(tmp_path / "proj"))
-        assert isinstance(loaded, ProjectOverride)
-        assert loaded.dashboard == "superset"
-
-        cfg.set_active_dashboard(None)
-        assert cfg.active_dashboard() is None
-        loaded = load_project_override(cwd=str(tmp_path / "proj"))
-        # Cleared field is omitted on disk.
-        assert loaded == ProjectOverride()
-
-    def test_set_active_scheduler_persists_to_project_override(self, tmp_path):
-        cfg = AgentConfig(
-            nodes={"test": NodeConfig(model="test-model", input=None)},
-            home=str(tmp_path / "h"),
-            project_root=str(tmp_path / "proj"),
-            target="mock",
-            models={
-                "mock": {
-                    "type": "openai",
-                    "api_key": "k",
-                    "model": "m",
-                    "base_url": "http://localhost:0",
-                }
-            },
-            services={"datasources": {}},
-            skip_init_dirs=True,
-        )
-        cfg.set_active_scheduler("airflow")
-        assert cfg.active_scheduler() == "airflow"
-
-        from datus.configuration.project_config import ProjectOverride, load_project_override
-
-        loaded = load_project_override(cwd=str(tmp_path / "proj"))
-        assert isinstance(loaded, ProjectOverride)
-        assert loaded.scheduler == "airflow"
 
     def test_file_datasource_uri_expands_env_vars(self, tmp_path, monkeypatch):
         db_dir = tmp_path / "db"
@@ -1090,136 +898,7 @@ class TestAgentConfigServiceSelectors:
         assert ds_cfg.path_pattern == f"{db_dir}/*.duckdb"  # env var expanded
         assert cfg.list_databases("duck_files") == ["sample"]
 
-    def test_scheduler_config_expands_env_vars(self, tmp_path, monkeypatch):
-        dag_dir = tmp_path / "dags"
-        monkeypatch.setenv("DATUS_TEST_DAGS_DIR", str(dag_dir))
-
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {
-                        "type": "airflow",
-                        "dags_folder": "${DATUS_TEST_DAGS_DIR}",
-                        "connections": {"duck": "${DATUS_TEST_CONN_ID}"},
-                    }
-                },
-            },
-        )
-
-        assert cfg.get_scheduler_config("airflow_prod")["dags_folder"] == str(dag_dir)
-        assert cfg.get_scheduler_config("airflow_prod")["connections"]["duck"] == "<MISSING:DATUS_TEST_CONN_ID>"
-
-    def test_default_scheduler_service_rejects_multiple_defaults(self, tmp_path):
-        with pytest.raises(DatusException, match="Multiple scheduler services are marked"):
-            self._make(
-                tmp_path,
-                services={
-                    "datasources": {},
-                    "schedulers": {
-                        "airflow_prod": {"type": "airflow", "default": True},
-                        "airflow_dev": {"type": "airflow", "default": True},
-                    },
-                },
-            )
-
-    def test_get_scheduler_config_requires_explicit_choice_when_multiple_instances_exist(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {"type": "airflow"},
-                    "airflow_dev": {"type": "airflow"},
-                },
-            },
-        )
-        with pytest.raises(DatusException, match="set `scheduler_service` on the scheduler node"):
-            cfg.get_scheduler_config()
-
-    def test_get_scheduler_config_returns_requested_instance(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "schedulers": {
-                    "airflow_prod": {"type": "airflow", "api_base_url": "http://prod"},
-                    "airflow_dev": {"type": "airflow", "api_base_url": "http://dev"},
-                },
-            },
-        )
-        assert cfg.get_scheduler_config("airflow_dev")["api_base_url"] == "http://dev"
-
-    def test_init_scheduler_services_requires_declared_type(self, tmp_path):
-        with pytest.raises(DatusException, match="must declare a scheduler `type`"):
-            self._make(
-                tmp_path,
-                services={
-                    "datasources": {},
-                    "schedulers": {
-                        "airflow_prod": {"api_base_url": "http://prod"},
-                    },
-                },
-            )
-
     # ── default_dashboard_service ─────────────────────────────────────
-
-    def test_default_dashboard_service_returns_none_for_empty_section(self, tmp_path):
-        cfg = self._make(tmp_path, services={"datasources": {}})
-        assert cfg.default_dashboard_service() is None
-
-    def test_default_dashboard_service_uses_unique_entry(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "bi_platforms": {
-                    "superset": {"type": "superset", "api_base_url": "http://x"},
-                },
-            },
-        )
-        assert cfg.default_dashboard_service() == "superset"
-
-    def test_default_dashboard_service_picks_default_flag(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "bi_platforms": {
-                    "superset": {"type": "superset", "api_base_url": "http://prod"},
-                    "grafana": {"type": "grafana", "api_base_url": "http://dev", "default": True},
-                },
-            },
-        )
-        assert cfg.default_dashboard_service() == "grafana"
-
-    def test_default_dashboard_service_rejects_multiple_defaults(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "bi_platforms": {
-                    "superset": {"type": "superset", "default": True, "api_base_url": "http://a"},
-                    "grafana": {"type": "grafana", "default": True, "api_base_url": "http://b"},
-                },
-            },
-        )
-        with pytest.raises(DatusException, match="Multiple BI services are marked"):
-            cfg.default_dashboard_service()
-
-    def test_default_dashboard_service_returns_none_when_multiple_no_default(self, tmp_path):
-        cfg = self._make(
-            tmp_path,
-            services={
-                "datasources": {},
-                "bi_platforms": {
-                    "superset": {"type": "superset", "api_base_url": "http://a"},
-                    "grafana": {"type": "grafana", "api_base_url": "http://b"},
-                },
-            },
-        )
-        assert cfg.default_dashboard_service() is None
 
 
 # ---------------------------------------------------------------------------
@@ -2075,24 +1754,6 @@ class TestAgentConfigPolicyContext:
 
 
 class TestServicesConfigFromDict:
-    def test_bi_platforms_key_is_parsed(self):
-        cfg = ServicesConfig.from_dict({"bi_platforms": {"superset": {"type": "superset"}}})
-        assert cfg.bi_platforms == {"superset": {"type": "superset"}}
-
-    def test_legacy_bi_tools_key_is_accepted_with_deprecation_warning(self):
-        with pytest.warns(DeprecationWarning, match="services.bi_tools is deprecated"):
-            cfg = ServicesConfig.from_dict({"bi_tools": {"superset": {"type": "superset"}}})
-        assert cfg.bi_platforms == {"superset": {"type": "superset"}}
-
-    def test_bi_platforms_takes_precedence_over_legacy_key(self):
-        cfg = ServicesConfig.from_dict(
-            {
-                "bi_platforms": {"superset": {"type": "superset"}},
-                "bi_tools": {"grafana": {"type": "grafana"}},
-            }
-        )
-        assert cfg.bi_platforms == {"superset": {"type": "superset"}}
-
     def test_legacy_databases_key_is_rejected(self):
         """Old 'services.databases' layout must raise and point users at the migrator."""
         with pytest.raises(DatusException, match="services.databases has been renamed to services.datasources"):
@@ -3259,6 +2920,7 @@ class TestCompactConfigMidTurnKeys:
 
         cfg = CompactConfig.from_dict(None)
         assert cfg.major.mid_turn_enabled is True
+        assert cfg.major.user_message_max_chars == 10_000
         assert cfg.minor.mid_turn_enabled is True
         assert cfg.minor.mid_turn_token_threshold == 0.75
         assert cfg.minor.keep_recent_tool_results == 5
@@ -3268,15 +2930,23 @@ class TestCompactConfigMidTurnKeys:
 
         cfg = CompactConfig.from_dict(
             {
-                "major": {"mid_turn_enabled": "false", "token_threshold": "0.8"},
+                "major": {"mid_turn_enabled": "false", "token_threshold": "0.8", "user_message_max_chars": "2048"},
                 "minor": {"mid_turn_enabled": "no", "mid_turn_token_threshold": "0.6", "keep_recent_tool_results": "3"},
             }
         )
         assert cfg.major.mid_turn_enabled is False
         assert cfg.major.token_threshold == 0.8
+        assert cfg.major.user_message_max_chars == 2048
         assert cfg.minor.mid_turn_enabled is False
         assert cfg.minor.mid_turn_token_threshold == 0.6
         assert cfg.minor.keep_recent_tool_results == 3
+
+    @pytest.mark.parametrize("invalid", [-1, "many", 2.5, True, None])
+    def test_invalid_history_budget_uses_default(self, invalid):
+        from datus.configuration.agent_config import CompactConfig
+
+        cfg = CompactConfig.from_dict({"major": {"user_message_max_chars": invalid}})
+        assert cfg.major.user_message_max_chars == 10_000
 
     def test_unknown_keys_are_ignored_and_existing_keys_unchanged(self):
         from datus.configuration.agent_config import CompactConfig

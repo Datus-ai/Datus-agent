@@ -11,13 +11,15 @@ without requiring users to manually write conf/agent.yml files.
 """
 
 from getpass import getpass
+from typing import Any
 
 from rich.console import Console
 from rich.prompt import Confirm, Prompt
 
 from datus.cli.init_util import detect_db_connectivity
-from datus.configuration.agent_config import DbConfig, file_stem_from_uri
-from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
+from datus.configuration.agent_config import DbConfig, ServicesConfig, file_stem_from_uri
+from datus.configuration.agent_config_loader import ConfigurationManager, configuration_manager, load_agent_config
+from datus.utils.config_utils import resolve_env
 from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -51,11 +53,8 @@ def _validate_port(port_str: str) -> tuple[bool, str]:
         return False, "Port must be a valid number"
 
 
-def serialize_services_section(services_config) -> dict:
-    """Convert a ServicesConfig into a dict suitable for ConfigurationManager.update().
-
-    Shared by :class:`DatasourceManager` and :class:`DatasourceCommands`.
-    """
+def serialize_datasources(services_config: ServicesConfig) -> dict:
+    """Serialize the datasource entries for agent.yml."""
     datasources_section = {}
     for db_name, db_config in services_config.datasources.items():
         if db_config.type in (DBType.SQLITE, DBType.DUCKDB):
@@ -82,11 +81,55 @@ def serialize_services_section(services_config) -> dict:
 
         datasources_section[db_name] = entry
 
-    return {
-        "datasources": datasources_section,
-        "bi_platforms": dict(services_config.bi_platforms),
-        "schedulers": dict(services_config.schedulers),
-    }
+    return datasources_section
+
+
+_OMITTED = object()
+
+
+def _restore_env_placeholders(raw: Any, saved: Any) -> Any:
+    """Restore unchanged placeholders without modifying the runtime config."""
+    if isinstance(raw, str) and "${" in raw:
+        resolved = resolve_env(raw)
+        if resolved == saved:
+            return raw
+        if saved is _OMITTED and (not resolved or (resolved.startswith("<MISSING:") and resolved.endswith(">"))):
+            return raw
+    elif isinstance(raw, dict) and isinstance(saved, dict):
+        restored = saved.copy()
+        for key, value in raw.items():
+            replacement = _restore_env_placeholders(value, saved.get(key, _OMITTED))
+            if replacement is not _OMITTED:
+                restored[key] = replacement
+        return restored
+    elif isinstance(raw, list) and isinstance(saved, list):
+        restored_items = saved.copy()
+        for index, (raw_item, saved_item) in enumerate(zip(raw, saved)):
+            restored_items[index] = _restore_env_placeholders(raw_item, saved_item)
+        return restored_items
+    return saved
+
+
+def save_datasources(manager: ConfigurationManager, services_config: ServicesConfig) -> None:
+    """Update the datasource entries inside the raw services mapping."""
+    services = manager.get("services")
+    if not isinstance(services, dict):
+        services = {}
+        manager.data["services"] = services
+    saved = serialize_datasources(services_config)
+    raw_datasources = services.get("datasources")
+    if isinstance(raw_datasources, dict):
+        for name, entry in saved.items():
+            raw_entry = raw_datasources.get(name)
+            if not isinstance(raw_entry, dict):
+                continue
+            raw_extra = raw_entry.get("extra")
+            if isinstance(raw_extra, dict):
+                # Adapter options are serialized at the datasource's top level.
+                raw_entry = {**raw_extra, **{key: value for key, value in raw_entry.items() if value not in (None, "")}}
+            saved[name] = _restore_env_placeholders(raw_entry, entry)
+    services["datasources"] = saved
+    manager.save()
 
 
 class DatasourceManager:
@@ -324,8 +367,7 @@ class DatasourceManager:
         """Save configuration to agent.yml file."""
         try:
             configure_manager = configuration_manager(config_path=self.config_path, reload=True)
-            services_section = serialize_services_section(self.agent_config.services)
-            configure_manager.update(updates={"services": services_section}, delete_old_key=True)
+            save_datasources(configure_manager, self.agent_config.services)
             console.print(f"Configuration saved to {configure_manager.config_path}")
             return True
         except Exception as e:

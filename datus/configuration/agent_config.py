@@ -205,6 +205,8 @@ class MajorCompactConfig:
     # model call, once ``token_threshold`` is crossed). Turn-start and manual
     # ``/compact`` are unaffected by this switch.
     mid_turn_enabled: bool = True
+    # Earlier user text only. The live request and updates are always kept in full.
+    user_message_max_chars: int = 10_000
 
 
 @dataclass
@@ -271,6 +273,9 @@ class CompactConfig:
                 minor_kwargs[bool_key] = _coerce_bool(minor_kwargs[bool_key], True)
         _coerce_numeric_fields(major_kwargs, fields(MajorCompactConfig))
         _coerce_numeric_fields(minor_kwargs, fields(MinorCompactConfig))
+        budget = major_kwargs.get("user_message_max_chars")
+        if type(budget) is not int or budget < 0:
+            major_kwargs.pop("user_message_max_chars", None)
         return cls(major=MajorCompactConfig(**major_kwargs), minor=MinorCompactConfig(**minor_kwargs))
 
 
@@ -385,14 +390,12 @@ class DbConfig:
 
 @dataclass
 class ServicesConfig:
-    """Structured services configuration: datasources, BI tools, schedulers.
+    """Structured services configuration for datasources and MCP servers.
 
     Each datasource is an independent entry.
     """
 
     datasources: Dict[str, DbConfig] = field(default_factory=dict)
-    bi_platforms: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    schedulers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # MCP servers in the `.mcp.json` shape, keyed by server name. A host that
     # owns these definitions (the SaaS backend builds them from its database)
     # passes them here instead of writing a file, so credentials stay in memory
@@ -414,6 +417,12 @@ class ServicesConfig:
         """Parse services config from agent.yml 'services' section."""
         if "semantic_layer" in raw:
             logger.warning("Ignoring `agent.services.semantic_layer`; Dosi is built in.")
+        for key in ("bi_platforms", "bi_tools", "schedulers"):
+            if key in raw:
+                logger.warning(
+                    "Ignoring retired `agent.services.%s` configuration. Configure managed plugins under `agent.plugins`.",
+                    key,
+                )
         if "datasources" not in raw and "databases" in raw:
             raise DatusException(
                 ErrorCode.COMMON_FIELD_INVALID,
@@ -421,20 +430,8 @@ class ServicesConfig:
                     "services.databases has been renamed to services.datasources in agent.yml. Rename the key manually."
                 ),
             )
-        bi_platforms_raw = raw.get("bi_platforms")
-        if bi_platforms_raw is None and "bi_tools" in raw:
-            import warnings
-
-            warnings.warn(
-                "services.bi_tools is deprecated; rename to services.bi_platforms in agent.yml.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            bi_platforms_raw = raw["bi_tools"]
         return cls(
             datasources={},  # populated by AgentConfig._init_services_config()
-            bi_platforms=bi_platforms_raw or {},
-            schedulers=raw.get("schedulers", {}),
             mcp_servers=raw.get("mcp_servers") or {},
         )
 
@@ -470,6 +467,8 @@ class ModelConfig:
     max_tokens: Optional[int] = None
     tokenizer_ref: Optional[str] = None
     supports_image_input: Optional[bool] = None
+    # Catalog identity is independent of the wire protocol (e.g. several providers use "claude").
+    provider_name: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.supports_image_input is not None and not isinstance(self.supports_image_input, bool):
@@ -643,91 +642,6 @@ class AutocompleteConfig:
         )
 
 
-@dataclass
-class DatasetDbConfig:
-    """Thin BI serving-layer descriptor. The DB connection itself lives under
-    ``services.datasources.<datasource_ref>`` so connector pooling, schema
-    metadata and credentials are shared with the rest of Datus. This record
-    only carries the BI-platform-specific bits.
-
-    Fields:
-        datasource_ref: Name of a ``services.datasources`` entry that points
-            at the serving DB. Datus uses that datasource's connector to
-            both read (schema introspection) and write (transfer jobs).
-        bi_database_name: Alias under which the BI platform (Superset,
-            Grafana, ...) has the same DB registered. Used by ``gen_dashboard``
-            to resolve ``database_id`` via ``list_bi_databases()``.
-    """
-
-    datasource_ref: str
-    bi_database_name: Optional[str] = None
-
-    @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "DatasetDbConfig":
-        if not isinstance(raw, dict):
-            raise DatusException(
-                ErrorCode.COMMON_FIELD_INVALID,
-                message="services.bi_platforms.<x>.dataset_db must be a mapping.",
-            )
-        legacy_keys = {"uri", "dialect", "host", "port", "database", "username", "password", "schema", "type"}
-        leaked = legacy_keys.intersection(raw)
-        if leaked:
-            raise DatusException(
-                ErrorCode.COMMON_FIELD_INVALID,
-                message=(
-                    f"services.bi_platforms.<x>.dataset_db no longer accepts inline DB fields ({sorted(leaked)}). "
-                    "Move the connection under `services.datasources.<name>` and reference it from "
-                    "`dataset_db.datasource_ref`."
-                ),
-            )
-        ref = raw.get("datasource_ref")
-        if not ref or not isinstance(ref, str):
-            raise DatusException(
-                ErrorCode.COMMON_FIELD_INVALID,
-                message=(
-                    "services.bi_platforms.<x>.dataset_db.datasource_ref is required: "
-                    "set it to the name of a `services.datasources` entry."
-                ),
-            )
-        bi_db = raw.get("bi_database_name")
-        if bi_db is not None and not isinstance(bi_db, str):
-            raise DatusException(
-                ErrorCode.COMMON_FIELD_INVALID,
-                message="services.bi_platforms.<x>.dataset_db.bi_database_name must be a string.",
-            )
-        normalized_bi_db = bi_db.strip() if bi_db is not None else None
-        return cls(datasource_ref=ref.strip(), bi_database_name=normalized_bi_db or None)
-
-
-@dataclass
-class DashboardConfig:
-    # Service alias — the key under ``services.bi_platforms`` in agent.yml.
-    # Used for CLI addressing (``/<platform>.<method>``) and ``dashboard_config``
-    # dict lookup. May be an arbitrary user-chosen name (``superset_prod``,
-    # ``grafana_staging``, ...).
-    platform: str
-    api_base_url: str = ""
-    # use login or api_key
-    username: str = ""
-    password: str = ""
-    api_key: str = ""
-    extra: Optional[Dict[str, Any]] = field(default_factory=dict, init=True)
-    # BI platform's serving-layer DB. Same schema as a ``services.datasources``
-    # entry, plus optional ``bi_database_name`` naming the BI platform alias.
-    dataset_db: Optional[DatasetDbConfig] = field(default=None, init=True)
-    # The actual adapter kind this service targets — what
-    # ``datus_bi_core.adapter_registry`` looks up. Defaults to ``platform``
-    # when the user omits ``type`` (single-instance config). Set explicitly
-    # to enable multi-instance deployments where the alias differs from the
-    # adapter type (``platform=superset_prod``, ``adapter_type=superset``).
-    adapter_type: str = ""
-    # YAML ``default: true`` flag. When set, this service is the global
-    # default returned by :meth:`AgentConfig.default_dashboard_service`.
-    # At most one entry under ``services.bi_platforms`` may carry this
-    # flag; multiple defaults are rejected at config load time.
-    default: bool = False
-
-
 logger = get_logger(__name__)
 
 
@@ -813,7 +727,6 @@ class AgentConfig:
     _project_name: str
     _trajectory_dir: str
     services: ServicesConfig
-    scheduler_services: Dict[str, Dict[str, Any]]
     compact: "CompactConfig"
     # Free-form sidecar metadata for ``agent.models`` entries, keyed by
     # the same name used in ``models``. Lets hosts attach extra context
@@ -919,16 +832,6 @@ class AgentConfig:
         self._target_reasoning_effort: Optional[str] = (
             kwargs.get("target_reasoning_effort") or kwargs.get("reasoning_effort") or None
         )
-        # Project-level active service overrides forwarded by
-        # ``_apply_project_override`` from ``./.datus/config.yml``. ``None``
-        # means "no project override" — service resolution falls back to
-        # the explicit call-site argument, then the global ``default: true``
-        # flag, then the unique-entry shortcut. Validated lazily at the
-        # consumer ( ``BIFuncTool._resolved_platform`` /
-        # ``AgentConfig.get_scheduler_config``) so a missing service name
-        # does not block ``AgentConfig`` construction itself.
-        self._active_dashboard: Optional[str] = kwargs.get("active_dashboard") or None
-        self._active_scheduler: Optional[str] = kwargs.get("active_scheduler") or None
         # Project-level plugin activation forwarded by ``_apply_project_override``
         # from ``./.datus/config.yml`` ``plugins:``. Maps a plugin name to a
         # :class:`PluginActivation` (enabled + active_profile list).
@@ -1052,9 +955,6 @@ class AgentConfig:
             raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message_args={"config_error": str(exc)}) from exc
         self.observability = ObservabilityConfig.from_dict(_resolve_nested_value(kwargs.get("observability")))
         self.agentic_nodes = kwargs.get("agentic_nodes", {})
-        self.dashboard_config: Dict[str, DashboardConfig] = {}
-        self.scheduler_services = {}
-        self.scheduler_config: Dict[str, Any] = {}
         # ``plugins_enabled`` is the master switch for the datus-plugin
         # system. When ``False`` no plugin functionality is active: ``datus
         # <plugin>`` dispatch is refused, plugin-bundled skills are not
@@ -1163,14 +1063,12 @@ class AgentConfig:
             if k != "plan":
                 # Store workflow configuration, supporting both list format and {steps: [], config: {}} format
                 self.custom_workflows[k] = v
-        # Initialize services config (datasources, BI tools, schedulers)
+        # Initialize datasources and MCP servers
         services_raw = kwargs.get("services") or {}
         if not isinstance(services_raw, dict):
             services_raw = {}
         self.services = ServicesConfig.from_dict(services_raw)
         self._init_services_config(services_raw.get("datasources", {}))
-        self.init_dashboard(self.services.bi_platforms)
-        self.init_scheduler_services(self.services.schedulers)
         self.init_plugin_services(kwargs.get("plugins", {}))
 
         # SaaS mode: skip _init_dirs() because callers want only derived paths here,
@@ -1223,7 +1121,7 @@ class AgentConfig:
         self._raw_permissions: Dict[str, Any] = {}
         # Profile that ``execution_mode="workflow"`` nodes should run under.
         # ``None`` (default) keeps the historical forced-``dangerous`` posture
-        # for unattended flows (bootstrap, scheduler subagents, benchmarks).
+        # for unattended flows (bootstrap, job subagents, benchmarks).
         # Print mode sets this so ``datus -p`` respects the configured /
         # ``--permission-mode`` profile instead — see
         # ``AgenticNode._setup_permission_manager``.
@@ -1725,68 +1623,6 @@ class AgentConfig:
             return files[0]["name"] if files else ""
         return (cfg.extra or {}).get("service_name") or ""
 
-    def default_scheduler_service(self) -> Optional[str]:
-        defaults = [name for name, cfg in self.scheduler_services.items() if cfg.get("default")]
-        if len(defaults) > 1:
-            raise DatusException(
-                ErrorCode.COMMON_CONFIG_ERROR,
-                message=(
-                    "Multiple scheduler services are marked with `default: true` in "
-                    "`agent.services.schedulers`. Keep at most one default scheduler."
-                ),
-            )
-        if defaults:
-            return defaults[0]
-        if len(self.scheduler_services) == 1:
-            return next(iter(self.scheduler_services))
-        return None
-
-    def get_scheduler_config(self, service_name: Optional[str] = None) -> Dict[str, Any]:
-        if service_name:
-            if service_name not in self.scheduler_services:
-                raise DatusException(
-                    ErrorCode.COMMON_CONFIG_ERROR,
-                    message=(
-                        f"No scheduler service named `{service_name}` found. "
-                        f"Available: {list(self.scheduler_services.keys())}"
-                    ),
-                )
-            return self.scheduler_services[service_name]
-
-        # Project-level override from ``./.datus/config.yml`` wins over the
-        # global ``default: true`` flag so a project can pin a different
-        # scheduler than the workspace-wide default without rewriting
-        # agent.yml. A stale override (service deleted from agent.yml) is
-        # ignored with a warning so the user sees one clear error rather
-        # than a confusing "no scheduler configured" later.
-        active_override = self._active_scheduler
-        if active_override:
-            if active_override in self.scheduler_services:
-                return self.scheduler_services[active_override]
-            logger.warning(
-                "Project override active_scheduler=`%s` is not configured under "
-                "`agent.services.schedulers`; falling back to global default.",
-                active_override,
-            )
-
-        default_service = self.default_scheduler_service()
-        if default_service:
-            return self.scheduler_services[default_service]
-
-        if not self.scheduler_services:
-            raise DatusException(
-                ErrorCode.COMMON_CONFIG_ERROR,
-                message="No scheduler configured in `agent.services.schedulers`.",
-            )
-
-        raise DatusException(
-            ErrorCode.COMMON_CONFIG_ERROR,
-            message=(
-                "Multiple scheduler services are configured in `agent.services.schedulers`, "
-                "set `scheduler_service` on the scheduler node."
-            ),
-        )
-
     def plugins_section_present(self) -> bool:
         """True when ``./.datus/config.yml`` wrote an explicit ``plugins:`` key.
 
@@ -1948,92 +1784,6 @@ class AgentConfig:
                 f"`default: true`; pass --profile <name>. Active: {sorted(candidates)}"
             ),
         )
-
-    def default_dashboard_service(self) -> Optional[str]:
-        """Return the dashboard service marked as the global default, or ``None``.
-
-        Mirrors :meth:`default_scheduler_service`: at most one entry under
-        ``services.bi_platforms`` may carry ``default: true`` (multiple
-        defaults are an explicit error so the user fixes the config rather
-        than us silently picking one). When no entry is flagged, fall
-        through to the single-entry shortcut so simple deployments still
-        Just Work without writing the flag.
-        """
-        defaults = [name for name, cfg in self.dashboard_config.items() if getattr(cfg, "default", False)]
-        if len(defaults) > 1:
-            raise DatusException(
-                ErrorCode.COMMON_CONFIG_ERROR,
-                message=(
-                    "Multiple BI services are marked with `default: true` in "
-                    "`agent.services.bi_platforms`. Keep at most one default dashboard."
-                ),
-            )
-        if defaults:
-            return defaults[0]
-        if len(self.dashboard_config) == 1:
-            return next(iter(self.dashboard_config))
-        return None
-
-    def active_dashboard(self) -> Optional[str]:
-        """Return the project-level default BI service, or ``None``.
-
-        Read by :class:`BIFuncTool._resolved_platform` between the explicit
-        ``bi_service`` argument and the global ``default: true`` flag.
-        ``None`` means "no project override — fall back to
-        ``default_dashboard_service`` or raise on ambiguity".
-        """
-        return self._active_dashboard
-
-    def active_scheduler(self) -> Optional[str]:
-        """Return the project-level default scheduler service, or ``None``.
-
-        Read by :meth:`get_scheduler_config` between the explicit
-        ``service_name`` argument and the global ``default: true`` flag.
-        """
-        return self._active_scheduler
-
-    def set_active_dashboard(self, name: Optional[str], persist: bool = True) -> None:
-        """Pin (or clear) the project-level default BI service.
-
-        ``name=None`` clears the override. When ``persist`` is ``True``
-        (default), writes ``./.datus/config.yml`` so the choice survives
-        process restarts. Validation against ``services.bi_platforms`` is
-        skipped here — :meth:`active_dashboard` is consulted lazily by
-        consumers, which surface a clear "service not configured" error
-        if the override has gone stale.
-        """
-        cleaned = (name or "").strip() or None
-        self._active_dashboard = cleaned
-        if persist:
-            self._persist_project_field("dashboard", cleaned)
-
-    def set_active_scheduler(self, name: Optional[str], persist: bool = True) -> None:
-        """Pin (or clear) the project-level default scheduler service.
-
-        Mirrors :meth:`set_active_dashboard` for the scheduler section.
-        """
-        cleaned = (name or "").strip() or None
-        self._active_scheduler = cleaned
-        if persist:
-            self._persist_project_field("scheduler", cleaned)
-
-    def _persist_project_field(self, field_name: str, value: Optional[str]) -> None:
-        """Update a single top-level field in ``./.datus/config.yml``.
-
-        Reuses the same project_root resolution as
-        :meth:`set_active_provider_model` so the write target matches the
-        rest of the project-override surface. ``None`` clears the field
-        from the saved YAML rather than writing an empty string.
-        """
-        from datus.configuration.project_config import (
-            ProjectOverride,
-            load_project_override,
-            save_project_override,
-        )
-
-        current = load_project_override(cwd=str(self._project_root)) or ProjectOverride()
-        setattr(current, field_name, value)
-        save_project_override(current, cwd=str(self._project_root))
 
     def set_plugin_activation(
         self,
@@ -2565,6 +2315,7 @@ class AgentConfig:
 
         return ModelConfig(
             type=str(model_type),
+            provider_name=provider,
             api_key=api_key,
             model=model_name,
             base_url=str(base_url) if base_url else None,
@@ -2850,91 +2601,6 @@ class AgentConfig:
 
         return benchmark_config
 
-    def init_dashboard(self, param: Dict[str, Any]):
-        if not isinstance(param, dict):
-            return
-        self.dashboard_config = {}
-        for service_name, auth_params in param.items():
-            if not isinstance(auth_params, dict):
-                continue
-            platform = str(service_name)
-            # ``type`` is the adapter kind (``superset`` / ``grafana`` / ...).
-            # When omitted, default to the key — preserves the single-instance
-            # convention ``services.bi_platforms.superset: { api_base_url: ... }``.
-            # When provided and different from the key, the user is opting
-            # into a multi-instance deployment (alias ``superset_prod`` or
-            # similar); we keep both fields on ``DashboardConfig`` so the
-            # BIFuncTool / probe path looks up the right adapter while the
-            # CLI / dashboard_config still key by the user-chosen alias.
-            declared_type = auth_params.get("type")
-            adapter_type = str(declared_type).strip() if declared_type else platform
-            api_base_url_raw = auth_params.get("api_base_url", "")
-            username_raw = auth_params.get("username", "")
-            password_raw = auth_params.get("password", "")
-            api_key_raw = auth_params.get("api_key", "")
-            api_base_url = resolve_env(str(api_base_url_raw)) if api_base_url_raw else ""
-            username = resolve_env(str(username_raw)) if username_raw else ""
-            password = resolve_env(str(password_raw)) if password_raw else ""
-            api_key = resolve_env(str(api_key_raw)) if api_key_raw else ""
-            dataset_db_raw = _resolve_nested_value(auth_params.get("dataset_db"))
-            dataset_db: Optional[DatasetDbConfig] = None
-            if dataset_db_raw is not None:
-                if not isinstance(dataset_db_raw, dict):
-                    raise DatusException(
-                        ErrorCode.COMMON_FIELD_INVALID,
-                        message=(
-                            f"services.bi_platforms.{platform}.dataset_db must be a mapping; "
-                            f"got {type(dataset_db_raw).__name__}."
-                        ),
-                    )
-                dataset_db = DatasetDbConfig.from_dict(dataset_db_raw)
-                if dataset_db.datasource_ref not in self.services.datasources:
-                    raise DatusException(
-                        ErrorCode.COMMON_FIELD_INVALID,
-                        message=(
-                            f"services.bi_platforms.{platform}.dataset_db.datasource_ref="
-                            f"'{dataset_db.datasource_ref}' does not match any entry under "
-                            f"services.datasources. Configured datasources: "
-                            f"{sorted(self.services.datasources.keys())}."
-                        ),
-                    )
-            self.dashboard_config[platform] = DashboardConfig(
-                platform=platform,
-                api_base_url=api_base_url,
-                username=username,
-                password=password,
-                api_key=api_key,
-                extra=_resolve_nested_value(auth_params.get("extra", {})),
-                dataset_db=dataset_db,
-                adapter_type=adapter_type,
-                default=bool(auth_params.get("default", False)),
-            )
-
-    def init_scheduler_services(self, param: Dict[str, Any]):
-        if not isinstance(param, dict):
-            return
-
-        self.scheduler_services = {}
-        for service_name, raw_config in param.items():
-            if not isinstance(raw_config, dict):
-                continue
-            resolved = _resolve_nested_value(raw_config)
-            resolved.setdefault("name", service_name)
-            scheduler_type = str(resolved.get("type") or "").lower().strip()
-            if not scheduler_type:
-                raise DatusException(
-                    ErrorCode.COMMON_CONFIG_ERROR,
-                    message=(
-                        f"Scheduler service `{service_name}` must declare a scheduler `type` in "
-                        f"`agent.services.schedulers.{service_name}`."
-                    ),
-                )
-            resolved["type"] = scheduler_type
-            self.scheduler_services[service_name] = resolved
-
-        default_service = self.default_scheduler_service()
-        self.scheduler_config = self.scheduler_services.get(default_service, {}) if default_service else {}
-
     def init_plugin_services(self, param: Dict[str, Any]):
         """Parse ``agent.plugins`` into ``self.plugin_services``.
 
@@ -3157,6 +2823,7 @@ def load_model_config(data: dict) -> ModelConfig:
 
     return ModelConfig(
         type=data["type"],
+        provider_name=data.get("provider_name"),
         base_url=resolve_env(data["base_url"]) if "base_url" in data else None,
         api_key=resolve_env(data.get("api_key", "")),
         model=resolve_env(data["model"]),

@@ -4,6 +4,7 @@
 
 """Datus compatibility transport for LiteLLM Chat Completions models."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from copy import deepcopy
@@ -12,15 +13,22 @@ from typing import Any
 
 import httpx
 import litellm
+from agents.exceptions import ModelBehaviorError
 from agents.models.chatcmpl_converter import Converter
+from agents.usage import Usage
 from agents.util._json import _to_dump_compatible
+from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from openai import AsyncOpenAI
+from openai import APIConnectionError, AsyncOpenAI
 
 from datus.models.observed_model import ObservedLitellmModel
-from datus.models.output_truncation import observed_chat_completion_stream
+from datus.models.output_truncation import EmptyToolFollowupError, observed_chat_completion_stream
 from datus.models.reasoning_replay import REASONING_ENDPOINT_KEY, is_kimi_model, reasoning_endpoint_identity
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.image_content import is_tool_image_user_message, tool_images_as_user_input
+from datus.utils.loggings import get_logger
+
+logger = get_logger(__name__)
 
 
 class _TLSHTTPHandler(AsyncHTTPHandler):
@@ -156,6 +164,9 @@ class DatusLitellmModel(ObservedLitellmModel):
 
     request_ssl_verify: Any = None
     request_max_retries: int | None = None
+    run_usage: Usage | None = None
+    empty_stream_attempts: int = 1
+    empty_stream_retry_interval: float = 0
     _request_handler: Any = None
 
     async def aclose(self) -> None:
@@ -175,10 +186,40 @@ class DatusLitellmModel(ObservedLitellmModel):
     async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         """Stream events after recording endpoint provenance on reasoning items."""
         endpoint_identity = reasoning_endpoint_identity(self.base_url)
-        async with aclosing(super().stream_response(*args, **kwargs)) as stream:
-            async for event in stream:
-                _stamp_reasoning_event(event, endpoint_identity)
-                yield event
+        # Retry within this SDK model call. Restarting Runner could execute completed tools again.
+        created = False
+        attempts = max(1, self.empty_stream_attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                async with aclosing(super().stream_response(*args, **kwargs)) as stream:
+                    async for event in stream:
+                        if event.type == "response.created":
+                            if created:
+                                continue
+                            created = True
+                        _stamp_reasoning_event(event, endpoint_identity)
+                        yield event
+                return
+            except EmptyToolFollowupError as exc:
+                # The SDK adds only the completed response. Record each discarded request
+                # separately so the last request still measures the actual context window.
+                if self.run_usage is not None:
+                    self.run_usage.add(exc.usage)
+                if attempt == attempts:
+                    raise DatusException(
+                        ErrorCode.MODEL_INVALID_RESPONSE,
+                        message="The model returned an empty response after tool execution. Please continue the task.",
+                    ) from exc
+                logger.warning("Empty response after tool execution, retrying model call", attempt=attempt)
+                await asyncio.sleep(self.empty_stream_retry_interval)
+            except (httpx.RemoteProtocolError, APIConnectionError, MidStreamFallbackError, ModelBehaviorError) as exc:
+                if attempt == 1:
+                    raise
+                # These errors normally restart the entire agent run in generate_with_tools_stream.
+                raise DatusException(
+                    ErrorCode.MODEL_REQUEST_FAILED,
+                    message=f"Retry after an empty model response failed ({type(exc).__name__}).",
+                ) from exc
 
     async def _fetch_response(
         self,
@@ -196,6 +237,11 @@ class DatusLitellmModel(ObservedLitellmModel):
         """Fetch through LiteLLM with capacity checks, local options and truncation handling."""
         if is_kimi_model(self.model):
             input = normalize_kimi_tool_replay_items(input)
+        after_tool = (
+            isinstance(input, (list, tuple))
+            and bool(input)
+            and _item_value(input[-1], "type") == "function_call_output"
+        )
         input = tool_images_as_user_input(input)
         if capacity := getattr(self, "_datus_capacity", None):
             from datus.models.request_capacity import guard_request
@@ -238,7 +284,7 @@ class DatusLitellmModel(ObservedLitellmModel):
                 """Expose actual provider usage to standard on_llm_end hooks."""
                 self.provider_reported_usage = usage
 
-            return response, observed_chat_completion_stream(stream, on_usage=on_usage)
+            return response, observed_chat_completion_stream(stream, on_usage=on_usage, check_empty_followup=after_tool)
         return result
 
     def capacity_payload(

@@ -2,13 +2,16 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import asyncio
 import functools
 import json
 import os
+import random
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Set, TypeVar, override
@@ -27,6 +30,10 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+# Request-local limits must never be stored on a shared connector.
+DUCKDB_CANCEL: ContextVar[threading.Event | None] = ContextVar("duckdb_cancel", default=None)
+DUCKDB_OPEN_DEADLINE: ContextVar[float | None] = ContextVar("duckdb_open_deadline", default=None)
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -80,6 +87,14 @@ def _metadata_names(_type: str) -> _DBMetadataNames:
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _serialised(method: _F) -> _F:
     """Serialise calls that touch ``self.connection`` against the connector's RLock.
 
@@ -97,7 +112,7 @@ def _serialised(method: _F) -> _F:
 
     @functools.wraps(method)
     def wrapper(self: "DuckdbConnector", *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
+        with self._operation():
             return method(self, *args, **kwargs)
 
     return wrapper  # type: ignore[return-value]
@@ -119,7 +134,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
 
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
-        with self.exclusive_connection() as connection:
+        with self.exclusive_connection(for_write=self._requires_write(sql)) as connection:
             reader = connection.execute(sql).fetch_record_batch(rows_per_batch=batch_size)
             try:
                 emitted = False
@@ -142,7 +157,19 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         self.memory_limit = config.memory_limit
         self.read_only = config.read_only
         self.iceberg_config = config.iceberg or {}
+        self._operation_depth = 0
+        # In-memory data and attached Iceberg catalogs belong to the session.
+        self._close_after_use = bool(
+            config.close_after_use
+            and self.db_path
+            and not self.db_path.startswith(":memory:")
+            and not self.iceberg_config
+        )
+        # Switching modes is safe only when the outer operation releases
+        # its session. A permanently read-only binding must never be upgraded.
+        self._read_only_queries = self._close_after_use and config.read_only_queries and not self.read_only
         self._default_schema = config.schema_name or ("" if self.iceberg_config else "main")
+        self._bound_schema: ContextVar[str | None] = ContextVar("duckdb_bound_schema", default=None)
 
         # Set the context-independent default (``_default_database``), NOT the
         # ContextVar-backed ``database_name`` property. The connector is cached
@@ -163,19 +190,91 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
 
             self._default_database = file_stem_from_uri(self.db_path)
 
-    @override
-    def connect(self):
-        """Establish connection to DuckDB database."""
-        # Double-checked locking: skip the lock on the hot path (already
-        # connected) and only acquire it for the first-time race window.
-        if self.connection:
-            return
-        with self._lock:
-            if self.connection:
-                return
-            self._connect_locked()
+    def _acquire_operation(self, timeout: float = -1) -> bool:
+        if not self._lock.acquire(timeout=timeout):
+            return False
+        self._operation_depth += 1
+        return True
 
-    def _connect_locked(self):
+    def _release_operation(self) -> None:
+        try:
+            self._operation_depth -= 1
+            if self._close_after_use and not self._operation_depth:
+                self.close()
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def _operation(self):
+        """Keep nested metadata calls and explicit multi-statement work on one session."""
+        self._acquire_operation()
+        try:
+            yield
+        finally:
+            self._release_operation()
+
+    def _requires_write(self, sql: str) -> bool:
+        if not self._read_only_queries:
+            return False
+        from datus.utils.sql_utils import validate_read_only_sql
+
+        # Generic query APIs can also receive DML with RETURNING or scripts.
+        # Choose the mode before dispatch. Never replay failed SQL as a writer.
+        violation, _ = validate_read_only_sql(sql, self.dialect)
+        return violation is not None
+
+    @override
+    def connect(self, *, deadline: float | None = None, for_write: bool = False):
+        """Open the session. With close_after_use a standalone call only validates the binding."""
+        if self.connection is not None:
+            return
+        with self._operation():
+            if self.connection is None:
+                read_only = self.read_only or (self._read_only_queries and not for_write)
+                # DBManager probes before the first operation. Preserve creation
+                # of a new writable database, but never create one on a read.
+                if self._read_only_queries and self._operation_depth == 1 and not os.path.exists(self.db_path):
+                    read_only = False
+                self._connect_locked(deadline=deadline, read_only=read_only)
+
+    def _open_file(self, *, deadline: float | None, **options: Any) -> duckdb.DuckDBPyConnection:
+        """Retry only an unambiguous lock failure before a native session exists."""
+        delays = iter((0.1, 0.2, 0.4, 0.8) if self._close_after_use else ())
+        cancelled = DUCKDB_CANCEL.get() if self._close_after_use else None
+        if self._close_after_use and deadline is None:
+            deadline = DUCKDB_OPEN_DEADLINE.get()
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("SQL execution was cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise DatusException(ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB open deadline expired.")
+            try:
+                return duckdb.connect(self.db_path, **options)
+            except duckdb.IOException as exc:
+                detail = str(exc)
+                if not (
+                    detail.startswith("IO Error: Could not set lock on file ") and "Conflicting lock is held" in detail
+                ):
+                    raise
+                delay = next(delays, None)
+                # An eager probe on the event loop must never block other requests.
+                if delay is None or _on_event_loop():
+                    raise DatusException(ErrorCode.DB_FILE_LOCKED) from exc
+                wait = random.uniform(delay / 2, delay)
+                if deadline is not None and time.monotonic() + wait >= deadline:
+                    raise DatusException(
+                        ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB file lock wait exceeds query deadline."
+                    ) from exc
+                if cancelled is None:
+                    time.sleep(wait)
+                else:
+                    cancelled.wait(wait)
+
+    def _bind_schema(self, schema: str) -> None:
+        identifier = '"' + schema.replace('"', '""') + '"'
+        self.connection.execute(f"SET schema={self._sql_literal(identifier)}")
+
+    def _connect_locked(self, *, deadline: float | None, read_only: bool) -> None:
         try:
             # Align with the `custom_user_agent` that duckdb_engine auto-injects on every connect:
             # without this, any same-process SQLAlchemy+duckdb_engine client hits
@@ -184,11 +283,11 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             try:
                 import sqlalchemy as _sa
                 from duckdb_engine import __version__ as _de_ver
-
-                config = {"custom_user_agent": f"duckdb_engine/{_de_ver}(sqlalchemy/{_sa.__version__})"}
-                self.connection = duckdb.connect(self.db_path, read_only=self.read_only, config=config)
             except ImportError:
-                self.connection = duckdb.connect(self.db_path, read_only=self.read_only)
+                options = {}
+            else:
+                options = {"config": {"custom_user_agent": f"duckdb_engine/{_de_ver}(sqlalchemy/{_sa.__version__})"}}
+            self.connection = self._open_file(deadline=deadline, read_only=read_only, **options)
 
             # Per-session settings — kept as post-connect SET so they don't enter
             # DuckDB's instance-config equality check.
@@ -218,29 +317,42 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
 
             # Bind the native session before the registry publishes this
             # connector. ContextVars alone cannot change unqualified SQL reads.
-            if self.config.schema_name:
-                schema_identifier = '"' + self.config.schema_name.replace('"', '""') + '"'
-                self.connection.execute(f"SET schema={self._sql_literal(schema_identifier)}")
+            schema = self.schema_name if self._close_after_use else self.config.schema_name
+            if schema:
+                try:
+                    self._bind_schema(schema)
+                except duckdb.CatalogException:
+                    # A writer may have dropped a previously selected schema between
+                    # opens. Never mask an invalid new or configured binding.
+                    if (
+                        not self._close_after_use
+                        or schema == self._default_schema
+                        or schema != self._bound_schema.get()
+                    ):
+                        raise
+                    self._bind_schema(self._default_schema)
+                    self.schema_name = self._default_schema
+                if self._close_after_use:
+                    self._bound_schema.set(self.schema_name)
 
         except Exception as e:
             if self.connection is not None:
                 self.connection.close()
                 self.connection = None
+            if isinstance(e, DatusException) and e.code in (ErrorCode.DB_FILE_LOCKED, ErrorCode.DB_EXECUTION_TIMEOUT):
+                raise
             detail = str(e)
-            # DuckDB reports file lock conflicts as a generic IOException.
-            if (
-                isinstance(e, duckdb.IOException)
-                and detail.startswith("IO Error: Could not set lock on file ")
-                and "Conflicting lock is held" in detail
-            ):
-                raise DatusException(ErrorCode.DB_FILE_LOCKED) from e
             raise DatusException(
                 ErrorCode.DB_CONNECTION_FAILED,
                 message_args={"error_message": detail},
             ) from e
 
+    def guarded_read_scope(self):
+        """Keep the file open from the plan check through the enforced read."""
+        return self._operation() if self._close_after_use else nullcontext()
+
     @contextmanager
-    def exclusive_connection(self):
+    def exclusive_connection(self, *, for_write: bool = True):
         """Yield the raw ``DuckDBPyConnection`` while holding the connector's lock.
 
         For multi-statement units that need cursor metadata (``description``)
@@ -260,8 +372,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         # RLock re-entrantly, and holding it across both steps is what stops a
         # concurrent ``close()`` from landing between them and handing the caller
         # a ``None`` connection.
-        with self._lock:
-            self.connect()
+        with self._operation():
+            self.connect(for_write=for_write)
             yield self.connection
 
     @staticmethod
@@ -670,16 +782,16 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         )
 
     @override
-    @_serialised
     def close(self):
         """Close the database connection."""
-        if self.connection:
-            try:
-                self.connection.close()
-            except Exception as e:
-                logger.warning(f"Error closing DuckDB connection: {e}")
-            finally:
-                self.connection = None
+        with self._lock:
+            if self.connection is not None:
+                try:
+                    self.connection.close()
+                except Exception as e:
+                    logger.warning(f"Error closing DuckDB connection: {e}")
+                finally:
+                    self.connection = None
 
     @override
     @_serialised
@@ -690,6 +802,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             self.connect()
             self.connection.execute("SELECT 1").fetchone()
             return True
+        except DatusException:
+            raise
         except Exception as e:
             raise DatusException(
                 ErrorCode.DB_CONNECTION_FAILED,
@@ -733,13 +847,26 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                 message_args={"sql": sql, "error_message": str(e)},
             )
 
+    def _execute_write(self, sql: str, *, refresh_schema: bool = False):
+        # Cancellation can arrive during a successful native open as well as backoff.
+        cancelled = DUCKDB_CANCEL.get()
+        if self._close_after_use and cancelled is not None and cancelled.is_set():
+            raise InterruptedError("SQL execution was cancelled")
+        result = self.connection.execute(sql)
+        if self._close_after_use and refresh_schema:
+            # DROP SCHEMA can move the native session back to main. Persist the
+            # effective schema before the outer operation releases this session.
+            self.schema_name = self.connection.execute("SELECT current_schema()").fetchone()[0]
+            self._bound_schema.set(self.schema_name)
+        return result
+
     @override
     @_serialised
     def execute_insert(self, sql: str) -> ExecuteSQLResult:
         """Execute an INSERT SQL statement."""
         try:
-            self.connect()
-            result = self.connection.execute(sql)
+            self.connect(for_write=True)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -766,8 +893,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_update(self, sql: str) -> ExecuteSQLResult:
         """Execute an UPDATE SQL statement."""
         try:
-            self.connect()
-            result = self.connection.execute(sql)
+            self.connect(for_write=True)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -794,8 +921,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_delete(self, sql: str) -> ExecuteSQLResult:
         """Execute a DELETE SQL statement."""
         try:
-            self.connect()
-            result = self.connection.execute(sql)
+            self.connect(for_write=True)
+            result = self._execute_write(sql)
             # Check if result has a description (i.e., returns rows)
             if getattr(result, "description", None):
                 fetched = result.fetchone()
@@ -827,9 +954,9 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         inside an explicit transaction.
         """
         try:
-            self.connect()
+            self.connect(for_write=True)
             try:
-                self.connection.execute(sql)
+                self._execute_write(sql, refresh_schema=True)
             except Exception as e:
                 rewritten_sql = None
                 if self.iceberg_config and "create or replace not supported in duckdb-iceberg" in str(e).lower():
@@ -916,16 +1043,16 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                     deadline = time.monotonic() + query_timeout_seconds
 
             if deadline is None:
-                acquired = self._lock.acquire()
+                acquired = self._acquire_operation()
             else:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return timeout_result()
-                acquired = self._lock.acquire(timeout=max(0.0, remaining))
+                acquired = self._acquire_operation(timeout=remaining)
                 if not acquired or deadline <= time.monotonic():
                     return timeout_result()
 
-            self.connect()
+            self.connect(deadline=deadline, for_write=self._requires_write(sql))
             # DuckDB cursors are independent sessions and do not inherit SET
             # schema/USE. Copy the native session's effective search path.
             search_path = self.connection.execute("SELECT current_setting('search_path')").fetchone()[0]
@@ -973,6 +1100,9 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             return ExecuteSQLResult(
                 success=False,
                 error=str(ex),
+                error_code=ex.code.code
+                if ex.code in (ErrorCode.DB_FILE_LOCKED, ErrorCode.DB_EXECUTION_TIMEOUT)
+                else None,
                 sql_query=sql,
             )
         finally:
@@ -984,7 +1114,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                     cursor.close()
             finally:
                 if acquired:
-                    self._lock.release()
+                    self._release_operation()
 
     @override
     def execute_pandas(self, sql: str) -> ExecuteSQLResult:
@@ -1001,7 +1131,8 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
     def execute_queries(self, queries: List[str]) -> List[Any]:
         """Execute multiple queries."""
         results = []
-        self.connect()
+        for_write = self._read_only_queries and any(self._requires_write(query) for query in queries)
+        self.connect(for_write=for_write)
         try:
             for query in queries:
                 result = self.connection.execute(query)
@@ -1021,7 +1152,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         """Execute SET/USE commands."""
         try:
             self.connect()
-            self.connection.execute(sql_query)
+            self._execute_write(sql_query, refresh_schema=True)
 
             # Parse context switch
             from datus.utils.sql_utils import parse_context_switch
@@ -1030,7 +1161,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
             if switch_context:
                 if database_name := switch_context.get("database_name"):
                     self.database_name = database_name
-                if schema_name := switch_context.get("schema_name"):
+                if not self._close_after_use and (schema_name := switch_context.get("schema_name")):
                     self.schema_name = schema_name
 
             return ExecuteSQLResult(

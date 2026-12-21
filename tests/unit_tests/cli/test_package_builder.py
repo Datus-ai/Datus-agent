@@ -61,11 +61,18 @@ def _agent_yaml(fake_home: Path) -> dict:
                     "superset": {
                         "type": "superset",
                         "username": "admin",
-                        "password": "admin",
+                        "password": "superset-plain-password",
                         "extra": {"provider": "db"},
                     }
                 },
-                "schedulers": {"airflow": {"type": "airflow", "password": "${AIRFLOW_PASSWORD}"}},
+                "bi_tools": {"grafana": {"extra": {"token": "grafana-plain-token"}}},
+                "schedulers": {
+                    "airflow": {
+                        "type": "airflow",
+                        "password": "${AIRFLOW_PASSWORD}",
+                        "api_key": "airflow-plain-key",
+                    },
+                },
                 "mcp_servers": {"jira": {"headers": {"Authorization": "Bearer tok"}, "env": {"JIRA_TOKEN": "t0k"}}},
             },
             "document": {"tavily_api_key": "tvly-plain"},
@@ -336,6 +343,11 @@ class TestAgentYmlGeneration:
         assert agent["providers"]["openai"]["api_key"] == "${OPENAI_API_KEY}"
         assert agent["providers"]["claude"]["api_key"] == "${ANTHROPIC_API_KEY}"
         assert agent["services"]["schedulers"]["airflow"]["password"] == "${AIRFLOW_PASSWORD}"
+        assert agent["services"]["bi_platforms"]["superset"]["password"] == "${DATUS_BI_SUPERSET_PASSWORD}"
+        assert agent["services"]["bi_tools"]["grafana"]["extra"]["token"] == "${DATUS_BI_GRAFANA_EXTRA_TOKEN}"
+        assert agent["services"]["schedulers"]["airflow"]["api_key"] == "${DATUS_SCHEDULER_AIRFLOW_API_KEY}"
+        for secret in ("superset-plain-password", "grafana-plain-token", "airflow-plain-key"):
+            assert secret not in text
         vars_seen = {binding.var for binding in result.env_vars}
         assert {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TAVILY_API_KEY"} <= vars_seen
         preexisting = {binding.var for binding in result.env_vars if binding.preexisting}

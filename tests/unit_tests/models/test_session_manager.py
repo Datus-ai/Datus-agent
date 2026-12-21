@@ -22,12 +22,14 @@ NO MOCK EXCEPT LLM. All objects are real backed by real SQLite in tmp_path.
 """
 
 import asyncio
+import gc
 import json
 import os
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -329,6 +331,95 @@ def sm_custom(tmp_path):
     manager = SessionManager(session_dir=custom_dir)
     yield manager
     manager.close_all_sessions()
+
+
+@contextmanager
+def _track_sqlite_connections(monkeypatch, *, trace=None):
+    connect = sqlite3.connect
+    open_connections = set()
+
+    class TrackingConnection(sqlite3.Connection):
+        def close(self) -> None:
+            super().close()
+            open_connections.remove(self)
+
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=TrackingConnection)
+        open_connections.add(conn)
+        if trace is not None:
+            conn.set_trace_callback(trace)
+        return conn
+
+    gc_was_enabled = gc.isenabled()
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", tracked_connect)
+        gc.disable()
+        try:
+            yield open_connections
+        finally:
+            for conn in open_connections.copy():
+                conn.close()
+            if gc_was_enabled:
+                gc.enable()
+
+
+@pytest.mark.parametrize(
+    "read,expected",
+    [
+        pytest.param(lambda sm, sid: sm.get_session_info(sid)["message_count"], 2, id="get_session_info"),
+        pytest.param(lambda sm, sid: sm.session_exists(sid), True, id="session_exists_early_return"),
+        pytest.param(lambda sm, sid: sm.get_session_messages(sid)[0]["content"], "Question", id="get_session_messages"),
+        pytest.param(
+            lambda sm, sid: sm.get_tool_result_contents(sid)["call"]["duration"], 1.25, id="_get_tool_display_contents"
+        ),
+        pytest.param(lambda sm, sid: sm.load_session_meta(sid, "key"), "value", id="load_session_meta"),
+    ],
+)
+def test_session_reads_close_sqlite_immediately(sm_custom, monkeypatch, read, expected):
+    session_id = "session_close"
+    session = sm_custom.get_session(session_id)
+    run_async(
+        session.add_items(
+            [
+                {"role": "user", "content": "Question"},
+                {"type": "function_call_output", "call_id": "call", "output": "{}"},
+            ]
+        )
+    )
+    sm_custom.save_message_contents(session_id, {"call": _tool_content("call", 1.25)})
+    sm_custom.save_session_meta(session_id, "key", "value")
+
+    with _track_sqlite_connections(monkeypatch) as open_connections:
+        assert read(sm_custom, session_id) == expected
+        assert len(open_connections) == 0
+
+
+@pytest.mark.parametrize(
+    "value,expected,transaction_end",
+    [pytest.param("new", "new", "COMMIT", id="commit"), pytest.param("reject", "old", "ROLLBACK", id="rollback")],
+)
+def test_session_metadata_write_closes_sqlite_after_transaction(
+    sm_custom, monkeypatch, value, expected, transaction_end
+):
+    session_id = "metadata_close"
+    sm_custom.get_session(session_id)
+    sm_custom.save_session_meta(session_id, "key", "old")
+    db_path = Path(sm_custom.session_dir) / f"{session_id}.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        # FAIL leaves the update pending, so the transaction must undo it.
+        conn.execute(
+            "CREATE TRIGGER reject_metadata AFTER UPDATE ON session_meta WHEN NEW.value = 'reject' "
+            "BEGIN SELECT RAISE(FAIL, 'metadata rejected'); END"
+        )
+
+    statements = []
+    with _track_sqlite_connections(monkeypatch, trace=statements.append) as open_connections:
+        sm_custom.save_session_meta(session_id, "key", value)
+        assert transaction_end in statements
+        assert len(open_connections) == 0
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = conn.execute("SELECT value FROM session_meta WHERE session_id = ? AND key = ?", (session_id, "key"))
+        assert row.fetchone() == (expected,)
 
 
 # ===========================================================================

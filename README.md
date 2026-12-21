@@ -13,7 +13,7 @@
   <a href="https://datus.ai">Website</a> ·
   <a href="https://docs.datus.ai/">Docs</a> ·
   <a href="https://docs.datus.ai/latest/getting_started/Quickstart/">Quick Start</a> ·
-  <a href="https://dosi.datus.ai/">Dosi</a> ·
+  <a href="https://dosi.datus.ai/"><strong>Dosi Semantic Layer</strong></a> ·
   <a href="https://docs.datus.ai/latest/release_notes/">Release Notes</a>
 </p>
 
@@ -27,6 +27,8 @@
 
 Datus handles SQL authoring and validation, semantic model and metric construction, and the generation of pipelines, reports, and dashboards. Every run and every correction settles into context, which steadily raises the accuracy of its output. The whole stack stays open and flexible: databases, BI, schedulers, LLMs, and your team's own tools all connect through standard interfaces.
 
+> **Powered by [Dosi](https://dosi.datus.ai/), the semantic layer of Datus.** Dosi is the open semantic engine built by the Datus team on [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/). Datus authors the semantic model, and Dosi compiles and executes every metric query against it, so numbers come from governed metric definitions instead of free-form SQL. [Explore Dosi →](https://dosi.datus.ai/)
+
 ## Architecture
 
 ![Datus Architecture](docs/assets/datus_architecture.svg)
@@ -35,15 +37,38 @@ The diagram reads top to bottom: who uses Datus, what the agent is made of, and 
 
 - **Three entry points, by role**: data engineers work in [Datus-CLI](https://docs.datus.ai/latest/cli/introduction/) to explore data and build assets; analysts ask through [Datus-Chat](https://docs.datus.ai/latest/web_chatbot/introduction/) on the web, in Slack/Feishu, or in VS Code, and their feedback flows back into the agent; other agents and applications consume [Datus-API](https://docs.datus.ai/latest/API/introduction/) over REST and MCP.
 - **The agent core**: [subagents](https://docs.datus.ai/latest/subagent/introduction/) package curated context, tools, and rules for one business domain, and [skills](https://docs.datus.ai/latest/skills/introduction/) add packaged tools. Underneath sits the [context engine](https://docs.datus.ai/latest/knowledge_base/introduction/): metadata, metrics, reference SQL, knowledge, and local files, retrieved through business-domain trees plus vector search, with [storage](https://docs.datus.ai/latest/configuration/storage/) on embedded LanceDB and SQLite and PostgreSQL for teams that share context.
-- **Connected systems**: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and [plugins](https://docs.datus.ai/latest/plugin/introduction/). The [Dosi](https://dosi.datus.ai/) semantic engine is built into the agent.
+- **Connected systems**: LLM providers, data warehouses, job schedulers, BI tools, and MCP servers and clients connect through adapters and [plugins](https://docs.datus.ai/latest/plugin/introduction/). The [Dosi semantic layer](https://dosi.datus.ai/) is built into the agent and sits between the agent core and your warehouse: every metric query goes through it.
+
+## Dosi: the semantic layer at the core of Datus
+
+Dosi is not an add-on to Datus. It is the layer that turns "an LLM that writes SQL" into "an agent that answers with definitions your business agreed on". Datus and Dosi split the work cleanly:
+
+| | Datus Agent | [Dosi](https://dosi.datus.ai/) |
+|---|---|---|
+| **Role** | Understands intent, reads schemas and SQL history, drives the workflow | Holds the [semantic contract](https://dosi.datus.ai/semantics/) and executes it |
+| **Authoring** | `semantic_modeling` generates and validates OSI models and metrics from your warehouse | Defines the model format: datasets, relationships, [metrics](https://dosi.datus.ai/derived-metrics/), [grain](https://dosi.datus.ai/concepts/grain/) |
+| **Querying** | [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) turns a business question into a metric query | [Compiles it to SQL](https://dosi.datus.ai/query/) for 13+ dialects and runs it on your [connector](https://dosi.datus.ai/connectors/) |
+| **Explaining** | Narrates results and follow-ups in chat | [Attribution](https://dosi.datus.ai/attribution/) and [lineage](https://dosi.datus.ai/lineage/) show why a metric moved and where it comes from |
+
+What the semantic layer changes for the agent:
+
+- **One definition, every answer**: revenue, active users, or churn mean the same thing in the CLI, the web chatbot, a dashboard, and an MCP client, because they all compile from the same model.
+- **Fewer hallucinated joins**: the agent picks metrics and dimensions from the model, and Dosi plans the joins and aggregation grain, so it does not improvise them.
+- **Auditable by default**: every number traces back to a metric definition, generated SQL, and [lineage](https://dosi.datus.ai/lineage/).
+- **Portable**: the model is an open OSI file, not locked into Datus. Run the same Dosi engine on its own as a [CLI](https://dosi.datus.ai/cli/), [REST server](https://dosi.datus.ai/rest-api/), [MCP server](https://dosi.datus.ai/mcp/), or [Python library](https://dosi.datus.ai/python/), or add it to [Claude Code and other coding agents](https://dosi.datus.ai/agents/quickstart/).
+
+New to Dosi? Start with [What is OSI and why Dosi](https://dosi.datus.ai/concepts/what-is-osi/), then run the [first metric query tutorial](https://dosi.datus.ai/tutorials/first-metric-query/). Inside Datus, see the [Dosi semantic engine](https://docs.datus.ai/latest/semantic/dosi_engine/) and [semantic model](https://docs.datus.ai/latest/knowledge_base/semantic_model/) docs, and the [Dosi vs MetricFlow vs Cube benchmarks](https://dosi.datus.ai/benchmarks/).
 
 ## Features
 
 ### Semantic layer
 
-- **Automated semantic modeling**: the agent reads your database schema and SQL history, then generates [OSI](https://dosi.datus.ai/) semantic models and metric definitions, with no hand-written YAML.
-- **[Dosi](https://dosi.datus.ai/) execution engine**: compiles one semantic model into SQL for 13+ database dialects, and ships as an independent program you can also run as a CLI, REST server, or MCP server.
-- **Metric Q&A and attribution**: [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) answers business questions from metric definitions instead of improvising SQL, and when a metric moves, attribution splits the change over the inputs of its formula and over the groups of its dimensions.
+Built on [Dosi](https://dosi.datus.ai/), the Datus semantic layer ([why Dosi](https://dosi.datus.ai/concepts/what-is-osi/)):
+
+- **Automated semantic modeling**: the agent reads your database schema and SQL history, then generates [OSI](https://dosi.datus.ai/concepts/what-is-osi/) semantic models and metric definitions that Dosi validates, with no hand-written YAML.
+- **[Dosi](https://dosi.datus.ai/) execution engine**: compiles one semantic model into SQL for 13+ database dialects through [one query interface](https://dosi.datus.ai/query/), and ships as an independent program you can also run as a [CLI](https://dosi.datus.ai/cli/), [REST server](https://dosi.datus.ai/rest-api/), or [MCP server](https://dosi.datus.ai/mcp/).
+- **Metric Q&A and [attribution](https://dosi.datus.ai/attribution/)**: [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) answers business questions from Dosi metric definitions instead of improvising SQL, and when a metric moves, attribution splits the change over the inputs of its formula and over the groups of its dimensions.
+- **[Lineage](https://dosi.datus.ai/lineage/) and ontology**: trace any number from table to dataset to metric, and ask by business concept with the [ontology](https://dosi.datus.ai/reference/ontology/) layer.
 
 ### Agent and context
 

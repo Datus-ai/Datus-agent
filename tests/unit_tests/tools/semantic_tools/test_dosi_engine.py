@@ -3,7 +3,6 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import os
-import sys
 
 import pytest
 
@@ -18,14 +17,6 @@ from datus.tools.semantic_tools.dosi.engine import (
     datus_extension_version,
 )
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
-from tests.unit_tests.tools.semantic_tools.dosi_fakes import build_fake_module
-
-
-@pytest.fixture
-def fake_binding(monkeypatch):
-    binding = build_fake_module()
-    monkeypatch.setitem(sys.modules, "dosi_engine", binding)
-    return binding
 
 
 def test_datus_extension_version_reads_active_engine_capabilities(fake_binding, monkeypatch):

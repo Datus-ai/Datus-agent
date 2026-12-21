@@ -33,6 +33,7 @@ from datus.schemas.action_history import (
 )
 from datus.tools.db_tools.capabilities import get_effective_capabilities
 from datus.tools.db_tools.db_manager import DBManager
+from datus.tools.db_tools.duckdb_connector import DUCKDB_CANCEL
 from datus.utils.async_utils import drain_to_thread
 from datus.utils.config_utils import coerce_positive_seconds
 from datus.utils.exceptions import DatusException
@@ -114,6 +115,7 @@ class CLIService:
 
         # Initialize database connection
         self.current_db_connector = None
+        self._file_locked = False
         # Connectors for the project's other bound datasources, opened on first
         # use. The IDE console addresses one by name per request, and opening
         # every bound warehouse at startup would cost seconds per project.
@@ -145,7 +147,7 @@ class CLIService:
         self._sql_cancels: Dict[str, threading.Event] = {}
         self._sql_tasks_lock = threading.Lock()
 
-    def _initialize_connection(self):
+    def _initialize_connection(self, *, retry: bool = False):
         """Initialize the current database connection."""
         if self.db_manager and self.current_datasource:
             try:
@@ -160,7 +162,14 @@ class CLIService:
                         db_name=db_name or "",
                         schema=getattr(connector, "schema_name", ""),
                     )
+                self._file_locked = False
             except Exception as e:
+                # A cancelled retry may surface as DB_CONNECTION_FAILED. Only a
+                # successful open clears the need to recover the cached service.
+                if isinstance(e, DatusException) and e.code is DbErrorCode.DB_FILE_LOCKED:
+                    self._file_locked = True
+                    if retry:
+                        raise
                 logger.warning(f"Failed to initialize database connection: {e}")
 
     def _execution_target(self, datasource: Optional[str] = None) -> tuple[str, Any]:
@@ -179,6 +188,9 @@ class CLIService:
             )
 
         if key == self.current_datasource:
+            # A failed startup probe must not pin a missing connector in a cached service.
+            if self.current_db_connector is None and getattr(self, "_file_locked", False):
+                self._initialize_connection(retry=True)
             if not self.current_db_connector:
                 raise DatusException(
                     DbErrorCode.DB_CONNECTION_FAILED,
@@ -245,6 +257,7 @@ class CLIService:
         cancelled: Optional[threading.Event] = None,
     ) -> Result[ExecuteSQLData]:
         """Synchronous SQL execution logic (runs in a thread)."""
+        token = DUCKDB_CANCEL.set(cancelled)
         try:
             try:
                 datasource, connector = self._execution_target(request.datasource)
@@ -356,10 +369,8 @@ class CLIService:
                     ),
                 )
             try:
-                # The one point a queued statement can still be stopped. The
-                # await in `execute_sql` is already gone by now — cancelling it
-                # never reached this thread — so without this check a write the
-                # caller was told had stopped would execute here.
+                # Cancelling the asyncio waiter cannot stop a queued worker.
+                # Check before dispatch. DuckDB also checks after file-lock waits.
                 if cancelled is not None and cancelled.is_set():
                     logger.info("SQL execution cancelled while queued for the datasource connector", task_id=task_id)
                     return Result(
@@ -393,6 +404,8 @@ class CLIService:
                 errorCode=ErrorCode.SQL_EXECUTION_ERROR,
                 errorMessage=str(e),
             )
+        finally:
+            DUCKDB_CANCEL.reset(token)
 
     def _execute_resolved_sql(
         self,

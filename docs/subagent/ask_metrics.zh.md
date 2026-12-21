@@ -1,5 +1,8 @@
 # AskMetrics 指南
 
+!!! info "Dosi 语义层"
+    AskMetrics 的每次查询都经由 Datus 的语义层 [Dosi](https://dosi.datus.ai/) 执行。详见 Dosi 文档中的[指标归因](https://dosi.datus.ai/attribution/)与[指标血缘](https://dosi.datus.ai/lineage/)。
+
 ## 概览
 
 `ask_metrics` 是内置的指标问答 subagent，可封装特定业务上下文和工具范围，供限定用户使用。它基于已有语义指标回答问题，实际查询由 Dosi 编译并执行。主 chat 也能直接查询指标和进行归因；需要其特定上下文或明确选择该 agent 时使用 AskMetrics。

@@ -11,6 +11,10 @@ Provides:
 """
 
 import logging
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -19,6 +23,10 @@ from pydantic import BaseModel, Field, PrivateAttr
 from datus.validation.report import TargetFilter
 
 logger = logging.getLogger(__name__)
+
+_directory_normalizer: ContextVar[Callable[[str], Path | str] | None] = ContextVar(
+    "skill_directory_normalizer", default=None
+)
 
 
 def _builtin_skills_dir() -> Optional[str]:
@@ -48,7 +56,7 @@ def _builtin_skills_dir() -> Optional[str]:
         return None
 
 
-def _entry_point_skill_directories() -> List[str]:
+def _iter_entry_point_skill_directories() -> Iterator[str]:
     """Discover skill directories contributed by adapter packages.
 
     Adapter packages (e.g. ``datus-hello``) expose a bundled skill
@@ -57,7 +65,6 @@ def _entry_point_skill_directories() -> List[str]:
     returns one. Every failure is swallowed — skill discovery must never block
     startup — and only existing directories are returned.
     """
-    found: List[str] = []
     try:
         # Lazy import to avoid a cycle; the registry owns the one shared
         # py3.10 ``select`` / pre-3.10 dict-fallback compatibility shim.
@@ -66,18 +73,21 @@ def _entry_point_skill_directories() -> List[str]:
         candidates = entry_points_for_group("datus.skills")
     except Exception as exc:  # noqa: BLE001 - defensive: never break import
         logger.debug("datus.skills entry-point lookup failed: %s", exc)
-        return found
+        return
 
     for ep in candidates:
         try:
             obj = ep.load()
             value = obj() if callable(obj) else obj
             candidate = str(value)
-            if Path(candidate).expanduser().is_dir() and not _contains_directory(found, candidate):
-                found.append(candidate)
+            if Path(candidate).expanduser().is_dir():
+                yield candidate
         except Exception as exc:  # noqa: BLE001 - one bad adapter must not break discovery
             logger.debug("datus.skills entry point %r failed to resolve: %s", getattr(ep, "name", ep), exc)
-    return found
+
+
+def _entry_point_skill_directories() -> List[str]:
+    return _merge_skill_directories([], _iter_entry_point_skill_directories())
 
 
 def _plugins_system_enabled(agent_config: Optional[Any] = None) -> bool:
@@ -143,14 +153,52 @@ def _plugin_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
 def _adapter_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
     """Directories contributed by plugins (``datus.plugins``) then legacy
     adapters (``datus.skills``), de-duplicated with plugins taking precedence."""
-    dirs: List[str] = []
-    for ep_dir in _plugin_skill_directories(agent_config):
-        if not _contains_directory(dirs, ep_dir):
-            dirs.append(ep_dir)
-    for ep_dir in _entry_point_skill_directories():
-        if not _contains_directory(dirs, ep_dir):
-            dirs.append(ep_dir)
-    return dirs
+    with _directory_scan_cache():
+        directories = _merge_skill_directories([], _plugin_skill_directories(agent_config))
+        return _merge_skill_directories(directories, _entry_point_skill_directories())
+
+
+def _iter_fallback_skill_directories(agent_config: Optional[Any]) -> Iterator[str]:
+    yield from _adapter_skill_directories(agent_config)
+    builtin = _builtin_skills_dir()
+    if builtin:
+        yield builtin
+
+
+def _normalize_directory(directory: str) -> Path | str:
+    try:
+        return Path(directory).expanduser().resolve()
+    except (TypeError, OSError, RuntimeError):
+        return directory
+
+
+@contextmanager
+def _directory_scan_cache() -> Iterator[Callable[[str], Path | str]]:
+    """Share path normalization across the discovery helpers for one scan."""
+    normalize = _directory_normalizer.get()
+    if normalize is not None:
+        yield normalize
+        return
+
+    normalize = cache(_normalize_directory)
+    token = _directory_normalizer.set(normalize)
+    try:
+        yield normalize
+    finally:
+        _directory_normalizer.reset(token)
+
+
+def _merge_skill_directories(directories: List[str], candidates: Iterable[str]) -> List[str]:
+    # Keep configured entries as provided, and normalize each spelling only
+    # once while testing which contributed entries can be appended.
+    with _directory_scan_cache() as normalize:
+        seen = {normalize(str(directory)) for directory in directories}
+        for directory in candidates:
+            key = normalize(str(directory))
+            if key not in seen:
+                directories.append(directory)
+                seen.add(key)
+    return directories
 
 
 def _default_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
@@ -162,26 +210,22 @@ def _default_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
     (``datus.skills``) — come next so an installed plugin can shadow a stale
     built-in, but never a user override. The packaged directory is appended last.
     """
-    dirs: List[str] = ["./.datus/skills", "~/.datus/skills"]
-    for ep_dir in _adapter_skill_directories(agent_config):
-        if not _contains_directory(dirs, ep_dir):
-            dirs.append(ep_dir)
-    builtin = _builtin_skills_dir()
-    if builtin and not _contains_directory(dirs, builtin):
-        dirs.append(builtin)
-    return dirs
+    return _merge_skill_directories(
+        ["./.datus/skills", "~/.datus/skills"], _iter_fallback_skill_directories(agent_config)
+    )
 
 
 def _same_directory(left: str, right: str) -> bool:
     """Compare directory paths after user and relative-path normalization."""
-    try:
-        return Path(str(left)).expanduser().resolve() == Path(str(right)).expanduser().resolve()
-    except (TypeError, OSError, RuntimeError):
-        return str(left) == str(right)
+    left, right = str(left), str(right)
+    with _directory_scan_cache() as normalize:
+        return left == right or normalize(left) == normalize(right)
 
 
 def _contains_directory(directories: List[str], candidate: str) -> bool:
-    return any(_same_directory(directory, candidate) for directory in directories)
+    with _directory_scan_cache() as normalize:
+        candidate_key = normalize(str(candidate))
+        return any(normalize(str(directory)) == candidate_key for directory in directories)
 
 
 class SkillConfig(BaseModel):
@@ -229,13 +273,15 @@ class SkillConfig(BaseModel):
     def discovery_directories(self) -> List[str]:
         """Place a custom install root ahead of the packaged fallback."""
         directories = list(self.directories)
-        if self.install_dir == "~/.datus/skills" or _contains_directory(directories, self.install_dir):
+        if self.install_dir == "~/.datus/skills":
+            return directories
+        normalize = cache(_normalize_directory)
+        normalized = [normalize(str(directory)) for directory in directories]
+        if normalize(self.install_dir) in normalized:
             return directories
         builtin = _builtin_skills_dir()
-        index = next(
-            (i for i, directory in enumerate(directories) if builtin and _same_directory(directory, builtin)),
-            len(directories),
-        )
+        builtin_key = normalize(builtin) if builtin else None
+        index = next((i for i, key in enumerate(normalized) if key == builtin_key), len(directories))
         directories.insert(index, self.install_dir)
         return directories
 
@@ -262,13 +308,7 @@ class SkillConfig(BaseModel):
         if directories is None:
             directories = _default_skill_directories(agent_config)
         else:
-            directories = list(directories)
-            for ep_dir in _adapter_skill_directories(agent_config):
-                if not _contains_directory(directories, ep_dir):
-                    directories.append(ep_dir)
-            builtin = _builtin_skills_dir()
-            if builtin and not _contains_directory(directories, builtin):
-                directories.append(builtin)
+            directories = _merge_skill_directories(list(directories), _iter_fallback_skill_directories(agent_config))
 
         return cls(
             directories=directories,
@@ -298,7 +338,7 @@ class SkillMetadata(BaseModel):
         disable_model_invocation: false
         user_invocable: true
         allowed_agents:
-          - gen_dashboard
+          - gen_visual_dashboard
         context: fork
         agent: Explore
         requires_mutable_config: false
@@ -480,7 +520,7 @@ class SkillMetadata(BaseModel):
         whitelist matched against *any* of the supplied identifiers — callers
         typically pass both the node alias (``get_node_name()``) and the
         canonical class name (``get_node_class_name()``) so that a custom
-        subagent alias (e.g. ``my_dashboard`` with ``node_class: gen_dashboard``)
+        subagent alias (e.g. ``my_dashboard`` with ``node_class: gen_visual_dashboard``)
         still matches a whitelist written in terms of the class name.
 
         Args:

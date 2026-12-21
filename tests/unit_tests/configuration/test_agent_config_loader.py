@@ -8,6 +8,7 @@ Unit tests for datus/configuration/agent_config_loader.py
 CI-level: zero external dependencies, all file I/O is mocked or uses tmp_path.
 """
 
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -454,39 +455,6 @@ class TestApplyProjectOverride:
             with pytest.raises(DatusException):
                 _apply_project_override(agent_raw)
 
-    def test_dashboard_override_forwarded_as_active_dashboard(self):
-        """Project-level ``dashboard:`` reaches AgentConfig via the
-        ``active_dashboard`` kwarg so ``BIFuncTool._resolved_platform`` can
-        consult it between explicit and unique-entry resolution."""
-        agent_raw = self._base_raw()
-        with patch(
-            "datus.configuration.agent_config_loader.load_project_override",
-            return_value=ProjectOverride(dashboard="superset_prod"),
-        ):
-            _apply_project_override(agent_raw)
-        assert agent_raw["active_dashboard"] == "superset_prod"
-        assert "active_scheduler" not in agent_raw
-
-    def test_scheduler_override_forwarded_as_active_scheduler(self):
-        agent_raw = self._base_raw()
-        with patch(
-            "datus.configuration.agent_config_loader.load_project_override",
-            return_value=ProjectOverride(scheduler="airflow_dev"),
-        ):
-            _apply_project_override(agent_raw)
-        assert agent_raw["active_scheduler"] == "airflow_dev"
-        assert "active_dashboard" not in agent_raw
-
-    def test_no_service_overrides_leaves_agent_raw_clean(self):
-        agent_raw = self._base_raw()
-        with patch(
-            "datus.configuration.agent_config_loader.load_project_override",
-            return_value=ProjectOverride(),
-        ):
-            _apply_project_override(agent_raw)
-        assert "active_dashboard" not in agent_raw
-        assert "active_scheduler" not in agent_raw
-
 
 class TestLoadNodeConfig:
     def test_with_model(self):
@@ -546,6 +514,41 @@ class TestLoadAgentConfigResolution:
         )
         (tmp_path / "workspace").mkdir(exist_ok=True)
         return cfg
+
+    @pytest.mark.parametrize(
+        "retired_nodes,expected_models,expected_warnings",
+        [
+            (
+                {"gen_dashboard": {}, "scheduler": {}, "chat": {"model": "mock"}},
+                {"chat": "mock"},
+                ("gen_dashboard", "scheduler"),
+            ),
+            ("scheduler", {}, ("scheduler",)),
+        ],
+    )
+    def test_warns_and_ignores_retired_nodes(
+        self, tmp_path, reset_global_singletons, caplog, retired_nodes, expected_models, expected_warnings
+    ):
+        cfg = self._write_base_yaml(tmp_path, {"school": {"type": "sqlite", "uri": ":memory:"}})
+        document = yaml.safe_load(cfg.read_text())
+        document["agent"]["nodes"] = retired_nodes
+        cfg.write_text(yaml.safe_dump(document))
+
+        with caplog.at_level(logging.WARNING, logger="datus.configuration.agent_config_loader"):
+            agent_config = load_agent_config(config=str(cfg), reload=True)
+
+        assert agent_config.current_datasource == "school"
+        assert {name: node.model for name, node in agent_config.nodes.items()} == expected_models
+        assert all(f"agent.nodes.{name}" in caplog.text for name in expected_warnings)
+
+    def test_unknown_node_type_is_still_invalid(self, tmp_path, reset_global_singletons):
+        cfg = self._write_base_yaml(tmp_path, {})
+        document = yaml.safe_load(cfg.read_text())
+        document["agent"]["nodes"] = {"scheduler": {}, "unknown_node": {}}
+        cfg.write_text(yaml.safe_dump(document))
+
+        with pytest.raises(DatusException, match="unknown_node"):
+            load_agent_config(config=str(cfg), reload=True)
 
     def test_resolves_from_default_flag(self, tmp_path, reset_global_singletons):
         """base has two DBs, one marked ``default: true`` → selected at bootstrap."""

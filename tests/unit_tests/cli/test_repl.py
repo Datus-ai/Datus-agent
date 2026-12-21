@@ -79,10 +79,6 @@ def _make_cli(agent_config, available_subagents=None):
     cli.context_commands = MagicMock()
     cli.metadata_commands = MagicMock()
     cli.sub_agent_commands = MagicMock()
-    cli.bi_dashboard_commands = MagicMock()
-    cli.service_commands = MagicMock()
-    # Unknown services fall through to the "Unknown command" path.
-    cli.service_commands.dispatch = MagicMock(return_value=False)
     from datus.cli.datasource_commands import DatasourceCommands
 
     cli.datasource_commands = DatasourceCommands(cli)
@@ -120,6 +116,34 @@ def _make_cli(agent_config, available_subagents=None):
 @pytest.fixture
 def cli(real_agent_config):
     return _make_cli(real_agent_config)
+
+
+@pytest.mark.parametrize("config_path", [None, "/project/conf/agent.yml"])
+def test_reload_keeps_cli_settings_and_refreshes_manager(cli, config_path):
+    from datus.tools.decision_files import DecisionFiles
+
+    cli.args = SimpleNamespace(config=config_path, report_dist="reports", no_open_report=True)
+    for _ in range(2):
+        fresh = SimpleNamespace()
+        with (
+            patch("datus.cli.repl.load_agent_config", return_value=fresh) as load,
+            patch("datus.cli.repl.configuration_manager") as manager,
+        ):
+            cli.reload_agent_config()
+        load.assert_called_once_with(config=config_path or "", reload=True)
+        assert cli.agent_config is fresh
+        assert cli.configuration_manager is manager.return_value
+        assert fresh.decision_file_host == DecisionFiles.for_local
+        assert fresh.report_dist_cli_override == "reports"
+        assert fresh.report_auto_open is False
+
+
+def test_failed_reload_keeps_cli_config(cli):
+    original = cli.agent_config
+    cli.args = SimpleNamespace(config=None)
+    with patch("datus.cli.repl.load_agent_config", side_effect=RuntimeError("boom")), pytest.raises(RuntimeError):
+        cli.reload_agent_config()
+    assert cli.agent_config is original
 
 
 class TestTuiReflow:
@@ -198,7 +222,7 @@ class TestAutoResumeIfRequested:
     """``_auto_resume_if_requested`` mirrors ``/resume <id>`` at REPL startup.
 
     Triggered from ``_run_prompt_session`` / ``_run_tui`` right after
-    ``_bootstrap_services``: ``datus --resume <id>`` enters the REPL with the
+    startup: ``datus --resume <id>`` enters the REPL with the
     given session already rehydrated, no slash-command needed.
     """
 
@@ -221,7 +245,6 @@ class TestAutoResumeIfRequested:
         cli._print_welcome = MagicMock()
         cli._warn_no_model = MagicMock()
         cli._warn_no_datasource = MagicMock()
-        cli._bootstrap_services = MagicMock()
         cli._auto_resume_if_requested = MagicMock()
         cli._get_prompt_text = MagicMock(return_value="> ")
         cli.session = MagicMock()
@@ -605,17 +628,11 @@ class TestParseCommand:
         assert cmd == "/help"
 
     def test_unknown_slash_is_not_chat(self, cli):
-        """Typos such as ``/halp`` must fail loudly, never flow to chat.
-
-        Parser classifies every non-empty ``/<token>`` as SLASH so the
-        dynamic service dispatcher (``/<service>[.<method>]``) gets a
-        chance to claim it; unknown tokens then surface as
-        ``Unknown command`` at dispatch time.
-        """
+        """Typos such as ``/halp`` must fail loudly, never flow to chat."""
         cmd_type, cmd, args = cli._parse_command("/halp me please")
-        assert cmd_type == CommandType.SLASH
+        assert cmd_type == CommandType.UNKNOWN
         assert cmd == "/halp"
-        assert args == "me please"
+        assert args == ""
 
     def test_legacy_dot_prefix_hints_rename(self, cli):
         cmd_type, cmd, args = cli._parse_command(".tables")
@@ -1753,9 +1770,9 @@ class TestParseCommandDefaultAgent:
         dispatcher will reject as unknown."""
         cli.default_agent = "gen_sql"
         cmd_type, cmd, args = cli._parse_command("/show revenue")
-        assert cmd_type == CommandType.SLASH
+        assert cmd_type == CommandType.UNKNOWN
         assert cmd == "/show"
-        assert args == "revenue"
+        assert args == ""
 
     def test_bare_text_uses_default_agent(self, cli):
         """Bare natural language text uses ``default_agent``."""

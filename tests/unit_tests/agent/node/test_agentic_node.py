@@ -1078,15 +1078,15 @@ class TestManualCompact:
         mock_model.generate_with_tools.assert_not_awaited()
         mock_session.replace_items.assert_awaited_once()
         items = mock_session.replace_items.await_args.args[0]
-        assert len(items) == 1
+        assert items[:-1] == mock_session.get_items.return_value
         # Continuation persists as an assistant ``output_text`` block so the
         # next turn sees the summary as a prior assistant utterance — the
         # natural shape for "I summarized previously, now answer the next
         # question". Storing as user role used to confuse /chat/history into
         # rendering a phantom user turn.
-        assert items[0]["role"] == "assistant"
-        assert items[0]["type"] == "message"
-        content_blocks = items[0]["content"]
+        assert items[-1]["role"] == "assistant"
+        assert items[-1]["type"] == "message"
+        content_blocks = items[-1]["content"]
         assert isinstance(content_blocks, list) and len(content_blocks) == 1
         assert content_blocks[0]["type"] == "output_text"
         assert "Primary user request" in content_blocks[0]["text"]
@@ -1773,7 +1773,8 @@ class TestManualCompactExtended:
                     result = asyncio.run(node._major_compact(reason="t"))
         assert result["success"] is True
         assert mock_model.summarize_items.await_args.kwargs["item_format"] == "anthropic"
-        (continuation,) = mock_session.replace_items.await_args.args[0]
+        request, continuation = mock_session.replace_items.await_args.args[0]
+        assert request == mock_session.get_items.return_value[0]
         assert continuation == {"role": "assistant", "content": [{"type": "text", "text": ANY}]}
         assert "native summary" in continuation["content"][0]["text"]
 

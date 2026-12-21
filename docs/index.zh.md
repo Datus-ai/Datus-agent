@@ -4,6 +4,9 @@
 
 Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数据管道、报告和看板的生成；每一次执行与修正都会沉淀为上下文，持续提升后续输出的准确性。整个体系在生态上保持开放与灵活：数据库、BI、调度、LLM 乃至团队自己的工具，都能以标准方式接入。
 
+!!! info "由 Dosi 驱动"
+    [Dosi](https://dosi.datus.ai/) 是 Datus 的语义层：基于 [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/) 的开源语义引擎，负责编译并执行每一次指标查询。Datus 生成语义模型，Dosi 把它编译成 13+ 种方言的 SQL。参见 [OSI 是什么、为什么用 Dosi](https://dosi.datus.ai/concepts/what-is-osi/)、[第一个指标查询教程](https://dosi.datus.ai/tutorials/first-metric-query/)，以及 Datus 内的 [Dosi 语义引擎](semantic/dosi_engine.zh.md)。
+
 ## 架构
 
 ![Datus 架构](assets/datus_architecture.svg)
@@ -12,7 +15,7 @@ Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数
 
 - **按角色划分的三个入口**：数据工程师在 [Datus-CLI](cli/introduction.zh.md) 里探索数据、构建资产；分析师通过 [Datus-Chat](web_chatbot/introduction.zh.md)(Web、Slack/飞书、VS Code)提问，使用中的反馈会回流进 Agent；其他 Agent 和应用经 [Datus-API](API/introduction.zh.md)(REST、MCP)消费。
 - **Agent 核心**：[Subagent](subagent/introduction.zh.md) 为单个业务域打包配好的上下文、工具和规则，[Skill](skills/introduction.zh.md) 提供打包的扩展工具；底座是[上下文引擎](knowledge_base/introduction.zh.md)：元数据、指标、参考 SQL、知识与本地文件，检索用业务域树加向量召回，[存储](configuration/storage.zh.md)默认内嵌 LanceDB 和 SQLite，团队共享上下文时可换 PostgreSQL。
-- **连接的系统**：LLM、数据仓库、[Dosi](https://dosi.datus.ai/) 语义层、作业调度、BI 工具与 MCP 服务端/客户端，经适配器接入；[Plugin](plugin/introduction.zh.md) 则把第三方平台和公司内部工具接进 Agent。
+- **连接的系统**：LLM、数据仓库、[Dosi 语义层](https://dosi.datus.ai/)（位于 Agent 核心与数仓之间，所有指标查询经由它）、作业调度、BI 工具与 MCP 服务端/客户端，经适配器接入；[Plugin](plugin/introduction.zh.md) 则把第三方平台和公司内部工具接进 Agent。
 
 ## 核心能力
 
@@ -22,7 +25,7 @@ Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数
 
 Agent 读取数据库 schema 和历史 SQL，自动生成 [OSI](https://dosi.datus.ai/) 格式的语义模型与指标定义，校验通过后注册进语义层，不需要手写 YAML。
 
-执行由 [Dosi](https://dosi.datus.ai/) 引擎承担：同一份语义模型编译成 13+ 种数据库方言的 SQL。它是一个独立程序，也可以单独以 CLI、REST 服务或 MCP server 的方式部署，详见 [Dosi 语义引擎](semantic/dosi_engine.zh.md)。
+执行由 [Dosi](https://dosi.datus.ai/) 引擎承担：同一份语义模型编译成 13+ 种数据库方言的 SQL。它是一个独立程序，也可以单独以 [CLI](https://dosi.datus.ai/cli/)、[REST 服务](https://dosi.datus.ai/rest-api/)或 [MCP server](https://dosi.datus.ai/mcp/) 的方式部署，详见 [Dosi 语义引擎](semantic/dosi_engine.zh.md)和 [Dosi 文档](https://dosi.datus.ai/)。
 
 ![语义建模：从 schema 与历史 SQL 到已校验的语义模型](assets/semantic_modeling_session.svg)
 
@@ -43,7 +46,7 @@ Agent 读取数据库 schema 和历史 SQL，自动生成 [OSI](https://dosi.dat
 为一个业务领域配好上下文、工具和规则，打包成[专属聊天机器人](subagent/customized_subagent.zh.md)，交付给分析师直接使用。
 
 - 分析师在浏览器、Slack/飞书或 IDE 里提问，[报告和看板](subagent/gen_visual_report.zh.md)在对话里生成，本地即可预览，不依赖任何 SaaS 后端。
-- [内置 subagent](subagent/builtin_subagents.zh.md) 还覆盖跨库迁移、ETL 作业生成和宽表构建等工程任务，可编排 [Airflow](adapters/scheduler_adapters.zh.md) 调度。
+- [内置 subagent](subagent/builtin_subagents.zh.md) 还覆盖跨库迁移、ETL 作业生成和宽表构建等工程任务，可编排 [Airflow](plugin/airflow.zh.md) 调度。
 
 ![创建 subagent，并通过六种入口交付](assets/subagent_delivery_session.svg)
 
@@ -124,7 +127,7 @@ curl -fsSL https://raw.githubusercontent.com/datus-ai/datus-agent/main/install.s
 
     语义模型与指标如何生成、存储，并由 Dosi 引擎执行。
 
-    [:octicons-arrow-right-24: Dosi 语义引擎](semantic/dosi_engine.zh.md)
+    [:octicons-arrow-right-24: Dosi 语义引擎](semantic/dosi_engine.zh.md) · [:octicons-arrow-right-24: dosi.datus.ai](https://dosi.datus.ai/)
 
 -   :material-robot-outline: **Subagent**
 

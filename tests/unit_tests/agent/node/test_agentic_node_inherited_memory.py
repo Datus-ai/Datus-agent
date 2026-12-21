@@ -70,6 +70,9 @@ class TestInheritedMemoryInjection:
         assert "**Save**" not in prompt
         # Explicit read-only enforcement clause is present.
         assert "Read-only" in prompt
+        assert "When asked only what is saved in memory" in prompt
+        assert "answer that it is not in the inherited memory available to you" in prompt
+        assert "Stop there unless the user asks you to investigate other sources." in prompt
 
     def test_builtin_without_inherited_returns_base_prompt(self, real_agent_config, mock_llm_create):
         node = _new_gen_sql_node(real_agent_config)

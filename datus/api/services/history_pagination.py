@@ -10,6 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import Counter
+from contextlib import closing, contextmanager
 from itertools import chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -60,10 +61,12 @@ def _db_path(manager: SessionManager, session_id: str) -> Path:
     return path
 
 
-def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+@contextmanager
+def _connect(path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:  # noqa: TID251
+        conn.execute("PRAGMA query_only = ON")
+        with conn:
+            yield conn
 
 
 def subagent_run_offsets(manager: SessionManager, session_id: str, start_id: int) -> dict[str, int] | None:

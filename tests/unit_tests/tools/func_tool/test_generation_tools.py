@@ -116,10 +116,9 @@ class TestAvailableTools:
         assert len(tools) == 4
 
 
-@pytest.mark.parametrize("length", [22, 24])
-def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp_path, length):
+@pytest.mark.parametrize("uid", ["tz4a98xxat96iws9zmbrgj", "tz4a98xxat96iws9zmbrgj3a", "9z4a98xxat96iws9zmbrgj"])
+def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp_path, uid):
     target = tmp_path / "sales.yml"
-    uid = "tz4a98xxat96iws9zmbrgj3a"[:length]
     target.write_text(
         json.dumps(
             {
@@ -162,9 +161,9 @@ def test_sync_projects_extension_uid_without_mutating_yaml(generation_tools, tmp
 @pytest.mark.parametrize(
     ("uids", "error"),
     [
-        ([123], "revenue: uid must be a 20-24 character CUID2"),
-        ([False], "revenue: uid must be a 20-24 character CUID2"),
-        (["bad-uid"], "revenue: uid must be a 20-24 character CUID2"),
+        ([123], "revenue: uid must contain 20-24 lowercase ASCII letters or digits"),
+        ([False], "revenue: uid must contain 20-24 lowercase ASCII letters or digits"),
+        (["bad-uid"], "revenue: uid must contain 20-24 lowercase ASCII letters or digits"),
         (
             ["tz4a98xxat96iws9zmbrgj3a", "tz4a98xxat96iws9zmbrgj3a"],
             "Duplicate metric uid tz4a98xxat96iws9zmbrgj3a: revenue and order_count",
@@ -1848,6 +1847,33 @@ datasets:
         generation_tools.metric_rag.restore_artifact_rows.assert_called_once_with(
             str(osi_file), [{"id": "metric:old", "name": "old"}]
         )
+
+    @pytest.mark.parametrize("document", [False, True])
+    @pytest.mark.parametrize(
+        ("restore_error", "retryable", "message"),
+        [(None, True, "write failed"), (RuntimeError("restore failed"), False, "rollback was incomplete")],
+    )
+    def test_replacement_retries_wrapped_connection_error_only_after_restore(
+        self, generation_tools, tmp_path, document, restore_error, retryable, message
+    ):
+        model = tmp_path / "orders.yml"
+        model.write_text("version: 0.3.0.dev0\nname: shop\ndatasets: [{name: orders, source: orders}]\n")
+        store = generation_tools.semantic_dataset_rag
+        store.list_artifact_rows.return_value = []
+        failure = RuntimeError("write failed")
+        failure.__cause__ = ConnectionError("connection lost")
+        store.upsert_batch.side_effect = failure
+        store.restore_artifact_rows.side_effect = restore_error
+
+        if document:
+            result = generation_tools.sync_osi_to_db(str(model), include_metrics=False)
+        else:
+            result = generation_tools._sync_osi_semantic_objects_to_db(str(model))
+
+        store.restore_artifact_rows.assert_called_once()
+        assert result["success"] is False
+        assert result["retryable"] is retryable
+        assert message in result["error"]
 
     def test_sync_osi_to_db_returns_error_dict_on_unexpected_failure(self, generation_tools, tmp_path):
         # Consistent with the delegated syncs: an unexpected raise degrades to an

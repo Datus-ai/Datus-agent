@@ -74,11 +74,36 @@ def test_policy_changes_select_policy_tests_without_requiring_remote_models(tmp_
 
 
 @pytest.mark.parametrize(
+    "path,group,required_cases",
+    [
+        (
+            "tests/integration/plugins/test_dashboard_bootstrap_plugin.py",
+            "Superset Product Tests",
+            [
+                "test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries",
+                "test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest",
+                "test_bootstrap_bi_shortcut_persists_queryable_agent_pair",
+            ],
+        ),
+        (
+            "tests/integration/plugins/test_airflow_plugin.py",
+            "Airflow Nightly Tests",
+            ["test_chat_reads_live_airflow_version_through_plugin"],
+        ),
+    ],
+)
+def test_plugin_only_changes_select_dedicated_compose_suite(path, group, required_cases):
+    plan = impact_plan([path])
+
+    assert plan["nightly_groups"] == [group]
+    assert product_group_filter(plan) == f"^({re.escape(group)})$"
+    assert plan["required_targets"] == sorted(f"{path}::{case}" for case in required_cases)
+
+
+@pytest.mark.parametrize(
     "node,group",
     [
         ("semantic_modeling", "Semantic Modeling Product Tests"),
-        ("gen_dashboard", "Superset Product Tests"),
-        ("scheduler", "Airflow Nightly Tests"),
     ],
 )
 def test_service_backed_nodes_keep_their_provisioned_group(node, group):
@@ -139,6 +164,7 @@ def test_interactive_stream_changes_select_skill_driver_regression(source):
         (
             "datus/mcp_server.py",
             {
+                "tests/unit_tests/observability/test_mcp_tracing.py",
                 "tests/unit_tests/test_mcp_server.py",
                 "tests/unit_tests/utils/test_mcp_decorators.py",
                 "tests/unit_tests/utils/test_mcp_execution.py",
@@ -207,7 +233,7 @@ def test_leaf_changes_select_their_owners_and_consumers(source, expected):
             f"datus/resources/skills/{skill}/SKILL.md",
             {"tests/unit_tests/agent/node/test_agentic_node_skills.py"},
         )
-        for skill in ("gen-table", "grafana-dashboard", "superset-dashboard")
+        for skill in ("gen-table",)
     ]
     + [
         (

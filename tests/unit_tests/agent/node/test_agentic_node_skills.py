@@ -12,6 +12,8 @@ Tests the skill-related methods in the AgenticNode base class:
 - _get_available_skills_context()
 """
 
+import asyncio
+import threading
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
@@ -19,6 +21,8 @@ import pytest
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.configuration.agent_config import AgentConfig
+from datus.schemas.action_history import ActionStatus
+from datus.schemas.chat_agentic_node_models import ChatNodeInput, ChatNodeResult
 from datus.tools.db_tools.config import SQLiteConfig
 from datus.tools.db_tools.sqlite_connector import SQLiteConnector
 from datus.tools.func_tool.database import DBFuncTool
@@ -27,6 +31,7 @@ from datus.tools.permission.permission_manager import PermissionManager
 from datus.tools.skill_tools.skill_config import SkillConfig
 from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
 from datus.tools.skill_tools.skill_manager import SkillManager
+from datus.tools.skill_tools.skill_registry import SkillRegistry
 from datus.utils.constants import DBType
 
 # Globally patch LLMBaseModel.create_model to return None for all tests
@@ -146,6 +151,145 @@ def create_test_node(node_id, mock_agent_config):
         node_type="chat",  # Use valid node type from NodeType.ACTION_TYPES
         agent_config=mock_agent_config,
     )
+
+
+class _RequiredSkillStreamNode(AgenticNode):
+    """Exercise the production session and skill setup without a model call."""
+
+    node_name = "required_skill_stream"
+    result_class = ChatNodeResult
+
+    def _get_required_skills(self):
+        return ["sql-analysis"]
+
+    def _get_system_prompt(self, prompt_version=None, template_context=None):
+        return self._inject_required_skills("BASE PROMPT")
+
+    def _build_enhanced_message(self, user_input):
+        return user_input.user_message
+
+    async def _stream_once(self, ctx):
+        ctx.response_content = ctx.system_instruction
+        if False:
+            yield
+
+    def _build_success_result(self, ctx):
+        return ChatNodeResult(success=True, response=ctx.response_content)
+
+
+class TestPromptSetupOffloadsSkillDiscovery:
+    @pytest.fixture
+    def stream_node(self, tmp_path, temp_skills_dir, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        (tmp_path / ".datus").mkdir()
+        (tmp_path / ".datus" / "skills").symlink_to(temp_skills_dir, target_is_directory=True)
+        config = AgentConfig(
+            nodes={},
+            project_root=str(tmp_path),
+            skip_init_dirs=True,
+            session_dir=str(tmp_path / "sessions"),
+            plugins_enabled=False,
+        )
+        node = _RequiredSkillStreamNode(
+            node_id="required_skill_stream",
+            description="Required skill stream",
+            node_type="chat",
+            agent_config=config,
+            tools=[],
+        )
+        node.input = ChatNodeInput(user_message="hello")
+        return node
+
+    @pytest.mark.asyncio
+    async def test_execute_stream_runs_required_skill_discovery_off_event_loop(self, stream_node, monkeypatch):
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        scan_started = asyncio.Event()
+        release_scan = threading.Event()
+        scan_threads = []
+        real_scan = SkillRegistry.scan_directories
+
+        def gated_scan(registry):
+            scan_threads.append(threading.current_thread())
+            if threading.current_thread() is not loop_thread:
+                loop.call_soon_threadsafe(scan_started.set)
+                if not release_scan.wait(timeout=5):
+                    raise TimeoutError("Skill scan was not released")
+            return real_scan(registry)
+
+        monkeypatch.setattr(SkillRegistry, "scan_directories", gated_scan)
+
+        async def run_turn():
+            return [action async for action in stream_node.execute_stream()]
+
+        turn = asyncio.create_task(run_turn())
+
+        async def sibling_reader():
+            started = asyncio.create_task(scan_started.wait())
+            try:
+                await asyncio.wait({started, turn}, return_when=asyncio.FIRST_COMPLETED)
+                return scan_started.is_set() and not turn.done()
+            finally:
+                started.cancel()
+                release_scan.set()
+
+        actions, sibling_read_while_gated = await asyncio.gather(turn, sibling_reader())
+
+        assert scan_threads and all(thread is not loop_thread for thread in scan_threads)
+        assert sibling_read_while_gated
+        assert actions[-1].status == ActionStatus.SUCCESS
+        assert '<required_skill name="sql-analysis">' in stream_node.result.response
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_prompt_setup_drains_worker_before_reusing_session(self, stream_node, monkeypatch):
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.current_thread()
+        write_started = asyncio.Event()
+        release_write = threading.Event()
+        manager = stream_node.session_manager
+        real_save = manager.save_system_prompt_snapshot
+
+        def gated_save(session_id, prompt, meta):
+            if threading.current_thread() is not loop_thread:
+                loop.call_soon_threadsafe(write_started.set)
+                if not release_write.wait(timeout=5):
+                    raise TimeoutError("Snapshot write was not released")
+            real_save(session_id, prompt, meta)
+
+        monkeypatch.setattr(manager, "save_system_prompt_snapshot", gated_save)
+
+        async def run_turn():
+            return [action async for action in stream_node.execute_stream()]
+
+        turn = asyncio.create_task(run_turn())
+        started = asyncio.create_task(write_started.wait())
+        try:
+            await asyncio.wait({started, turn}, return_when=asyncio.FIRST_COMPLETED)
+            assert write_started.is_set()
+            turn.cancel()
+            await asyncio.sleep(0)
+            turn.cancel()
+            await asyncio.sleep(0)
+            assert not turn.done()
+        finally:
+            started.cancel()
+            release_write.set()
+            await asyncio.gather(turn, started, return_exceptions=True)
+
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        assert stream_node.result is None
+        assert stream_node.running_turn_usage is None
+        assert not manager.get_session_messages(stream_node.session_id)
+        snapshot = manager.load_system_prompt_snapshot(stream_node.session_id)
+        assert '<required_skill name="sql-analysis">' in snapshot["prompt"]
+
+        stream_node.input = ChatNodeInput(user_message="retry")
+        actions = await run_turn()
+
+        assert actions[-1].status == ActionStatus.SUCCESS
+        assert stream_node.result.response == snapshot["prompt"]
 
 
 class TestFinalizeSystemPrompt:
@@ -566,7 +710,7 @@ def scoped_skill_manager(tmp_path, permission_manager):
     skills_dir = tmp_path / "scoped_skills"
     skills_dir.mkdir()
 
-    # Skill only for the "gen_dashboard" subagent.
+    # Skill only for the "gen_visual_dashboard" subagent.
     scoped = skills_dir / "scoped-dashboard"
     scoped.mkdir()
     (scoped / "SKILL.md").write_text(
@@ -574,7 +718,7 @@ def scoped_skill_manager(tmp_path, permission_manager):
 name: scoped-dashboard
 description: Scoped dashboard workflow
 allowed_agents:
-  - gen_dashboard
+  - gen_visual_dashboard
 ---
 
 # Scoped Dashboard
@@ -621,11 +765,11 @@ class TestAllowedAgentsInAgenticNode:
         assert "shared-helper" in xml
 
     def test_allowed_agent_sees_scoped_skill(self, mock_agent_config, scoped_skill_manager):
-        mock_agent_config.agentic_nodes = {"gen_dashboard": {"skills": "*"}}
+        mock_agent_config.agentic_nodes = {"gen_visual_dashboard": {"skills": "*"}}
 
         class DashboardNode(MinimalAgenticNode):
             def get_node_name(self) -> str:
-                return "gen_dashboard"
+                return "gen_visual_dashboard"
 
         node = DashboardNode(
             node_id="scoped2",
@@ -705,7 +849,7 @@ allowed_agents:
         mock_agent_config.agentic_nodes = {"my_dashboard": {"skills": "*"}}
 
         class AliasedDashboardNode(MinimalAgenticNode):
-            NODE_NAME = "gen_dashboard"
+            NODE_NAME = "gen_visual_dashboard"
 
             def get_node_name(self) -> str:
                 return "my_dashboard"
@@ -872,12 +1016,6 @@ class TestBuiltinNodeDefaultSkills:
         assert SemanticModelingAgenticNode.DEFAULT_SKILLS is None
         assert SemanticModelingAgenticNode.REQUIRED_SKILLS is None
 
-    def test_gen_dashboard_leaves_defaults_unset(self):
-        """gen_dashboard injects {platform}-dashboard dynamically in setup, not via DEFAULT_SKILLS."""
-        from datus.agent.node.gen_dashboard_agentic_node import GenDashboardAgenticNode
-
-        assert GenDashboardAgenticNode.DEFAULT_SKILLS is None
-
     def test_gen_skill_defaults(self):
         from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
 
@@ -917,7 +1055,7 @@ class TestSkillAllowedAgentsConsistency:
     """Every skill referenced by a built-in node must whitelist that node.
 
     The node may expose the skill via ``DEFAULT_SKILLS`` (static) or inject it
-    at runtime (e.g. ``gen_dashboard`` picks ``{platform}-dashboard``). In both
+    at runtime. In both
     cases, ``SKILL.md``'s ``allowed_agents`` is the authoritative permission
     gate — a mismatch here means ``load_skill`` gets denied.
     """
@@ -941,9 +1079,7 @@ class TestSkillAllowedAgentsConsistency:
             ("gen_job", ["gen-table", "table-validation", "data-migration"]),
             ("gen_table", ["gen-table", "table-validation"]),
             ("semantic_modeling", ["dosi-semantic-authoring"]),
-            ("gen_dashboard", ["bi-validation", "grafana-dashboard", "superset-dashboard"]),
             ("gen_skill", ["create-skill"]),
-            ("scheduler", ["airflow-workflow", "scheduler-validation"]),
         ],
     )
     def test_skill_frontmatter_whitelists_expected_node(self, node_name, skills):
@@ -951,23 +1087,6 @@ class TestSkillAllowedAgentsConsistency:
             fm = self._read_skill_frontmatter(skill)
             allowed = fm.get("allowed_agents") or []
             assert node_name in allowed, f"Skill '{skill}' must list '{node_name}' in allowed_agents — got {allowed}"
-
-    def test_dashboard_router_skill_is_not_exposed_to_chat(self):
-        """Dashboard routing is handled by task(type="gen_dashboard"), not a chat-visible skill."""
-        import pathlib
-
-        project_root = pathlib.Path(__file__).resolve().parents[4]
-        skills_dir = project_root / "datus" / "resources" / "skills"
-        manager = SkillManager(config=SkillConfig(directories=[str(skills_dir)]))
-
-        chat_names = {skill.name for skill in manager.get_available_skills("chat")}
-        assert "gen-dashboard" not in chat_names
-        assert "superset-dashboard" not in chat_names
-        assert "grafana-dashboard" not in chat_names
-
-        dashboard_names = {skill.name for skill in manager.get_available_skills("gen_dashboard")}
-        assert "superset-dashboard" in dashboard_names
-        assert "grafana-dashboard" in dashboard_names
 
 
 class BashEnabledNode(MinimalAgenticNode):

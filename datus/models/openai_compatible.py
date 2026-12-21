@@ -37,6 +37,7 @@ from datus.models.litellm_adapter import (
     is_official_anthropic_endpoint,
     is_official_openai_endpoint,
 )
+from datus.models.litellm_model import DatusLitellmModel
 from datus.models.mcp_result_extractors import extract_sql_contexts
 from datus.models.mcp_utils import multiple_mcp_servers
 from datus.models.output_truncation import ModelOutputTruncatedError
@@ -668,6 +669,7 @@ class OpenAICompatibleModel(LLMBaseModel):
             observability = get_observability_manager()
             span_attributes = {
                 "datus.operation": "llm.generate",
+                "langfuse.observation.type": "generation",
                 "datus.model.litellm_name": params["model"],
                 "openinference.span.kind": "LLM",
                 "llm.model_name": self.model_name,
@@ -1037,7 +1039,10 @@ class OpenAICompatibleModel(LLMBaseModel):
         litellm_model = self.litellm_adapter.get_agents_sdk_model()
         litellm_model._datus_capacity = self.request_capacity()
         litellm_model.request_ssl_verify = getattr(self, "_request_ssl_verify", None)
-        litellm_model.request_max_retries = 0 if getattr(self.model_config, "max_retry", 3) == 1 else None
+        max_retry = getattr(self.model_config, "max_retry", 3)
+        litellm_model.request_max_retries = 0 if max_retry == 1 else None
+        litellm_model.empty_stream_attempts = max_retry
+        litellm_model.empty_stream_retry_interval = getattr(self.model_config, "retry_interval", 2.0)
 
         # DeepSeek requires "json" keyword in prompt for JSON mode
         final_instruction = instruction
@@ -1352,6 +1357,10 @@ class OpenAICompatibleModel(LLMBaseModel):
                     raise DatusException(
                         ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}
                     ) from e
+
+                # _build_agent creates a fresh transport for each streaming run.
+                if isinstance(getattr(agent, "model", None), DatusLitellmModel):
+                    agent.model.run_usage = result.context_wrapper.usage
 
                 await tool_streams.enter_async_context(
                     self._preserve_truncated_run_result(result, session, action_history_manager)

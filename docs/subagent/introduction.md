@@ -35,11 +35,9 @@ The currently exposed built-in set is:
 10. `gen_skill`: skill creation and optimization
 11. `gen_visual_dashboard`: parameterized visual dashboard under `dashboards/<slug>/`
 
-Airflow scheduling and external BI operations such as Superset authoring are
-not subagent types. The main agent performs them directly with installed
-plugins and their bundled skills. The legacy `SchedulerAgenticNode` and
-`GenDashboardAgenticNode` implementations remain in the codebase temporarily,
-but they are not discoverable or executable as built-in or custom subagents.
+The main agent handles [Airflow scheduling](../plugin/airflow.md) and external
+BI operations such as Superset authoring through installed plugins and their
+bundled skills.
 
 See [Built-in subagents](./builtin_subagents.md) for details.
 

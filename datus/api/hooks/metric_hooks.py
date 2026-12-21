@@ -19,7 +19,7 @@ class MetricRetrievalEvent:
 
     ``metrics`` carries ``{"id", "name", "uid"}`` per hit; ``uid`` is the
     metric's DATUS extension identity. New UIDs are 24-character CUID2s.
-    Legacy records may carry a shorter UID or an empty UID.
+    Legacy UIDs may be shorter, start with a digit, or be empty.
     """
 
     query_text: str

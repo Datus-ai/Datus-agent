@@ -62,9 +62,7 @@ ACTIVE_TEMPLATES = [
 DELIVERABLE_TEMPLATES = [
     "gen_visual_report_system_1.0.j2",
     "gen_table_system_1.0.j2",
-    "gen_dashboard_system_1.0.j2",
     "gen_job_system_1.0.j2",
-    "scheduler_system_1.0.j2",
 ]
 
 

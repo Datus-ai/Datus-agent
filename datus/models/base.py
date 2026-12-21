@@ -9,6 +9,7 @@ import os
 import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from functools import cache
 from typing import Any, AsyncGenerator, Callable, ClassVar, Dict, List, Optional, Tuple, Union
 
 from agents import SQLiteSession, Tool
@@ -25,6 +26,22 @@ from datus.utils.loggings import get_logger
 logger = get_logger(__name__)
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+@cache
+def _provider_output_limits() -> Dict[str, int]:
+    """Read endpoint limits from the packaged catalog, independently of remote model metadata."""
+    from importlib.resources import files
+
+    import yaml
+
+    catalog = files("datus").joinpath("conf", "providers.yml").read_text(encoding="utf-8")
+    providers = yaml.safe_load(catalog)["providers"]
+    return {
+        name: limit
+        for name, entry in providers.items()
+        if type(limit := entry.get("max_output_tokens")) is int and limit > 0
+    }
 
 
 def _format_sdk_tool_error(args: ToolErrorFormatterArgs) -> Optional[str]:
@@ -103,6 +120,7 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
         cache_key: Tuple = (
             model_type,
             target_config.model,
+            getattr(target_config, "provider_name", None),
             target_config.base_url or "",
             api_key_digest,
             target_config.auth_type,
@@ -145,6 +163,11 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             raise KeyError(f"Unsupported model type: {model_type}")
         module = __import__(f"datus.models.{model_type}_model", fromlist=[model_class_name])
         return getattr(module, model_class_name)(model_config=model_config, **kwargs)
+
+    @property
+    def _provider_output_limit(self) -> Optional[int]:
+        provider = getattr(self.model_config, "provider_name", None)
+        return _provider_output_limits().get(provider) if isinstance(provider, str) and provider else None
 
     def request_capacity(self):
         """Resolve immutable capacity metadata without changing a cached model."""
@@ -207,6 +230,7 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             tokenizer_ref=config.tokenizer_ref,
             supports_output_limit=supports_limit,
             output_ceiling=output_ceiling,
+            provider_output_limit=self._provider_output_limit,
             context_source="config" if config.context_length else "catalog" if catalog_context else "default",
             output_source="config" if config.max_tokens else "catalog" if catalog_output else "default",
             enforce_catalog_limits=not custom_endpoint,
@@ -229,6 +253,8 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
         if model_limit and context and getattr(self, "supports_output_limit", True):
             from datus.models.request_capacity import RequestCapacity
 
+            if provider_limit := self._provider_output_limit:
+                model_limit = min(model_limit, provider_limit)
             usable = context - RequestCapacity.margin_for(context)
             return min(model_limit, max(1, usable // 2))
         return model_limit

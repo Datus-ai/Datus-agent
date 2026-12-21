@@ -216,11 +216,14 @@ class GenSQLAgenticNode(AgenticNode):
         """Bind the requested database before workflow setup updates self.input."""
         if self.db_func_tool is None and self.reference_template_tools is None:
             return
+        previous = self.db_func_tool
+        previous_template = getattr(self.reference_template_tools, "db_func_tool", None)
         db_tool = self._make_db_tool(database_name)
         if self.db_func_tool is not None:
             self.db_func_tool = db_tool
         if self.reference_template_tools is not None:
             self.reference_template_tools.db_func_tool = db_tool
+        self._retire_db_func_tool(previous, previous_template)
         self._rebuild_tools()
 
     def _input_database(self) -> Optional[str]:
@@ -251,8 +254,11 @@ class GenSQLAgenticNode(AgenticNode):
         if not self.agent_config:
             return
 
+        previous = self.db_func_tool
+        previous_template = getattr(self.reference_template_tools, "db_func_tool", None)
         for attribute, _ in self._TOOL_GROUPS.values():
             setattr(self, attribute, None)
+        self._retire_db_func_tool(previous, previous_template)
         self.tools = []
         self._setup_sub_agent_task_tool()
         if self.execution_mode == "interactive":

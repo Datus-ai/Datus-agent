@@ -6,8 +6,26 @@ import pytest
 
 from datus.agent.node.node_factory import create_interactive_node
 from datus.configuration.scoped_context_overrides import effective_subagent
-from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
+from datus.tools.decision_files import DecisionFiles
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [True, False])
+@pytest.mark.parametrize("denied", [True, False], ids=["denied", "not-configured"])
+async def test_project_root_does_not_grant_editor_tools(real_agent_config, delegated, denied):
+    if denied:
+        real_agent_config.decision_file_host = lambda scope: None
+    node = (
+        SubAgentTaskTool(real_agent_config)._create_node("decision_analysis")
+        if delegated
+        else create_interactive_node("decision_analysis", real_agent_config)
+    )
+    try:
+        names = {tool.name for tool in node._tool_set.select(node.spec.tools)}
+        assert names.isdisjoint({"start_new_decision", "read_decision", "save_decision", "preview_decision"})
+    finally:
+        await node.aclose()
 
 
 @pytest.mark.asyncio
@@ -18,7 +36,7 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
 
     def host(scope):
         seen.append(scope)
-        return SimpleNamespace()
+        return DecisionFiles.for_local(scope)
 
     config.decision_file_host = host
     if delegated:
@@ -27,22 +45,43 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
         node = create_interactive_node("decision_analysis", config)
     try:
         tools = node._tool_set.select(node.spec.tools)
-        assert {"start_new_decision", "read_decision", "save_decision"} <= {tool.name for tool in tools}
+        assert {"start_new_decision", "read_decision", "save_decision", "preview_decision"} <= {
+            tool.name for tool in tools
+        }
         assert seen[-1].allows_file(seen[-1].root / "decisions/reorder/manifest.json")
         assert not seen[-1].allows_file(seen[-1].root / ".datus/config.yml")
     finally:
         await node.aclose()
 
 
-def test_save_returns_host_conflict_as_tool_error():
-    def save(**inputs):
-        assert inputs["base_digest"] == "older"
-        raise ValueError("File changed")
-
-    tools = DecisionAuthoringTools(SimpleNamespace(save=save))
-    result = tools.save_decision("reorder", "code", "model", "en", {}, "older")
-    assert result.success == 0
-    assert result.error == "File changed"
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_language", "locale"), [(None, "zh-CN"), ("ja", "ja")])
+async def test_system_prompt_separates_replies_from_saved_label_values(real_agent_config, request_language, locale):
+    real_agent_config.language = "zh-CN"
+    if request_language:
+        real_agent_config._request_language = request_language
+    real_agent_config.decision_file_host = DecisionFiles.for_local
+    node = create_interactive_node("decision_analysis", real_agent_config)
+    try:
+        instructions, response_language = node._get_system_prompt().split("# Response Language")
+        assert "empty sample keys never mean all subjects" in instructions
+        assert "without requiring database IDs" in instructions
+        assert "read_decision with decision_name" in instructions
+        assert "skip the new-decision interview" in instructions
+        assert "unique exact match" in instructions
+        assert "original trial date, raw parameters and fileDigest" in instructions
+        assert "directive for replies, explanatory prose" in instructions
+        assert "saved label values in the locale specified by save_decision" in instructions
+        assert "Chinese (zh-CN)" in response_language
+        assert (
+            "For `save_decision` only, write saved label values in the locale specified by the tool"
+            in response_language
+        )
+        tools = node._tool_set.select(node.spec.tools)
+        save_tool = next(tool for tool in tools if tool.name == "save_decision")
+        assert f"locale {locale!r}" in save_tool.description
+    finally:
+        await node.aclose()
 
 
 @pytest.mark.asyncio

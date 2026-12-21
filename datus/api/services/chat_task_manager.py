@@ -746,6 +746,7 @@ class ChatTaskManager:
         agent_config._request_origin = getattr(request, "origin", None)
         # Per-request response language override. Empty / None keeps the
         # yaml-level ``agent.language`` default intact.
+        agent_config._request_language = request.language
         if request.language:
             agent_config.language = request.language
         if request.model:
@@ -2008,8 +2009,8 @@ class ChatTaskManager:
         Delegates dispatch to :func:`datus.agent.node.node_factory.create_interactive_node`
         so the API path matches the CLI exactly: every built-in sub_agent is wired to
         its dedicated AgenticNode subclass, and custom sub_agents honour their
-        ``node_class`` field (``gen_visual_report`` / ``gen_table`` / ``gen_dashboard`` /
-        ``scheduler`` / ``gen_skill`` / ``explore``) instead of always falling back
+        ``node_class`` field (``gen_visual_report`` / ``gen_table`` / ``gen_visual_dashboard`` /
+        ``gen_job`` / ``gen_skill`` / ``explore``) instead of always falling back
         to ``GenSQLAgenticNode``.
 
         ``user_id`` is propagated as the node ``scope`` so that session files

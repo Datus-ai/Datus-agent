@@ -11,7 +11,7 @@ version: "1.0.0"                    # Optional version
 disable_model_invocation: false     # true = user-only invocation
 user_invocable: true                # false = hidden from user invocation
 allowed_agents:                     # Empty or absent = unrestricted
-  - gen_dashboard
+  - gen_visual_dashboard
 context: fork                       # Optional isolated subagent execution
 agent: Explore                      # Requires context: fork
 compatibility:

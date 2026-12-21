@@ -1,5 +1,8 @@
 # 指标
 
+!!! info "Dosi 语义层"
+    指标由 Datus 的语义层 [Dosi](https://dosi.datus.ai/) 编译并执行。详见 Dosi 文档中的[派生指标](https://dosi.datus.ai/derived-metrics/)、[参数化指标](https://dosi.datus.ai/parameterized-metrics/)和[指标查询](https://dosi.datus.ai/query/)。
+
 指标是可复用、可执行的业务计算，例如收入、活跃客户数或倒闭银行资产。它为一套计算逻辑提供稳定的名称和定义，让用户无需反复编写聚合 SQL 就能提出业务问题。
 
 指标属于[语义模型](semantic_model.md)。定义保存在模型的 OSI YAML 中；Datus 将其投影到独立的 Knowledge Base store 供检索，再由内置 Dosi 引擎编译并执行指标查询。

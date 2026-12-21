@@ -28,6 +28,10 @@ class SQLiteConfig(FileConnectionConfig):
 class DuckDBConfig(FileConnectionConfig):
     """DuckDB-specific configuration."""
 
+    close_after_use: bool = Field(default=False, description="Release the DuckDB file lock between operations")
+    read_only_queries: bool = Field(
+        default=False, description="Use shared read-only opens for file queries when close_after_use is enabled"
+    )
     enable_external_access: bool = Field(default=True, description="Enable external file access")
     memory_limit: Optional[str] = Field(default=None, description="Memory limit (e.g., '2GB')")
     database_name: Optional[str] = Field(default=None, description="Optional database name override")

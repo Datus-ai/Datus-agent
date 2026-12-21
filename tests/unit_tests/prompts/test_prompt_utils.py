@@ -9,63 +9,10 @@ CI-level: zero external deps, zero network, zero API keys.
 Mocks get_prompt_manager().render_template / get_raw_template to avoid template file I/O.
 """
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 # ---------------------------------------------------------------------------
 # TestCompareSqlWithMcp
-# ---------------------------------------------------------------------------
-
-
-class TestGetComparePrompt:
-    def test_returns_system_and_user_messages(self):
-        from datus.prompts.compare_sql_with_mcp import get_compare_prompt
-
-        sql_task = MagicMock()
-        sql_task.database_type = "duckdb"
-        sql_task.database_name = "test_db"
-        sql_task.task = "Find total sales"
-
-        with patch("datus.prompts.compare_sql_with_mcp.get_prompt_manager") as mock_gpm:
-            mock_pm = mock_gpm.return_value
-            mock_pm.render_template.side_effect = ["system content", "user content"]
-            result = get_compare_prompt(sql_task, sql_query="SELECT 1", expectation="result > 0")
-
-        assert len(result) == 2
-        assert result[0]["role"] == "system"
-        assert result[1]["role"] == "user"
-        assert result[0]["content"] == "system content"
-        assert result[1]["content"] == "user content"
-
-    def test_get_compare_system_prompt_returns_string(self):
-        from datus.prompts.compare_sql_with_mcp import get_compare_system_prompt
-
-        result = get_compare_system_prompt()
-        assert isinstance(result, str)
-        assert "SQL" in result
-
-
-class TestCompareSqlPrompt:
-    def test_returns_system_and_user_messages(self):
-        from datus.prompts.compare_sql import compare_sql_prompt
-
-        sql_task = MagicMock()
-        sql_task.database_type = "sqlite"
-        sql_task.database_name = "california_schools"
-        sql_task.task = "Count students"
-
-        with patch("datus.prompts.compare_sql.get_prompt_manager") as mock_gpm:
-            mock_pm = mock_gpm.return_value
-            mock_pm.render_template.side_effect = ["system", "user"]
-            result = compare_sql_prompt(sql_task, sql_query="SELECT COUNT(*) FROM students")
-
-        assert len(result) == 2
-        assert result[0]["role"] == "system"
-        assert result[1]["role"] == "user"
-
-
-# ---------------------------------------------------------------------------
-# TestOutputChecking
 # ---------------------------------------------------------------------------
 
 
@@ -295,27 +242,6 @@ class TestGenSqlSystemV12Template:
         latest = self._builtin_versions(pm, "gen_sql_system")[-1]
         latest_parts = tuple(int(p) for p in latest.split("."))
         assert latest_parts >= (1, 2), f"Expected latest version >= '1.2', got '{latest}'"
-
-    def test_get_sql_prompt_uses_canonical_gen_sql_system_protocol(self, tmp_path):
-        """get_sql_prompt should render the canonical sql/output system protocol."""
-        from datus.prompts.gen_sql import get_sql_prompt
-        from datus.utils.path_manager import DatusPathManager
-
-        agent_config = SimpleNamespace(path_manager=DatusPathManager(tmp_path / "datus_home"))
-        messages = get_sql_prompt(
-            database_type="sqlite",
-            table_schemas="",
-            data_details=[],
-            metrics=[],
-            question="count schools",
-            agent_config=agent_config,
-        )
-
-        system_content = messages[0]["content"]
-        assert "{% include" not in system_content
-        assert '"sql"' in system_content
-        assert '"output"' in system_content
-        assert "Do not use `tables`, `explanation`, `mode`, or `validation` as final JSON fields." in system_content
 
     def test_gen_sql_system_v12_uses_current_output_protocol(self):
         """gen_sql_system 1.2 documents the compact sql/output final JSON protocol."""

@@ -103,7 +103,7 @@ class SessionSearchTool:
         """Search a single session DB for skill usage."""
         conn = None
         try:
-            conn = sqlite3.connect(db_path, timeout=2)
+            conn = sqlite3.connect(db_path, timeout=2)  # noqa: TID251
             cursor = conn.cursor()
 
             # Search for messages containing the skill name (escape LIKE metacharacters)

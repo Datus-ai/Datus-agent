@@ -35,6 +35,7 @@ from typing import (
     Set,
     Tuple,
 )
+from weakref import ref
 
 from agents import Tool
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -54,6 +55,7 @@ from datus.agent.node.context_rewriter import (
     build_mid_turn_view,
     detect_item_format,
     estimate_items_tokens,
+    recent_user_history,
 )
 from datus.agent.node.node import Node
 from datus.cli.execution_state import ExecutionInterrupted, InteractionBroker, InterruptController, PendingInputQueue
@@ -67,7 +69,7 @@ from datus.schemas.base import BaseInput, BaseResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.db_tools.data_file_loader import LOCAL_FILES_DATASOURCE
 from datus.utils.artifact_output import session_user_scope
-from datus.utils.exceptions import DatusException, ErrorCode
+from datus.utils.exceptions import DatusException, ErrorCode, ToolScopeDenied
 from datus.utils.language_utils import build_fallback_directive as _build_fallback_directive
 from datus.utils.language_utils import ensure_native_directive as _ensure_native_directive
 from datus.utils.language_utils import resolve_language_name as _resolve_language_name
@@ -81,6 +83,7 @@ if TYPE_CHECKING:
     from datus.agent.workflow import Workflow
     from datus.schemas.token_usage import TokenUsage
     from datus.storage.session_state import ContextState
+    from datus.tools.func_tool.database import DBFuncTool
     from datus.tools.func_tool.fs_path_policy import PathAllowlist
     from datus.tools.permission.permission_manager import PermissionManager
     from datus.tools.skill_tools.skill_manager import SkillManager
@@ -102,6 +105,7 @@ class AgenticNode(Node):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    ALLOW_TODO_TOOLS: ClassVar[bool] = False
     DB_READ_ONLY: ClassVar[bool] = False
     FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
@@ -440,15 +444,29 @@ class AgenticNode(Node):
                 self._session_manager = SessionManager(session_dir=base_dir, scope=user_scope)
         return self._session_manager
 
+    def _retire_db_func_tool(self, *tools: Optional[DBFuncTool]) -> None:
+        """Schedule each superseded database tool for release once."""
+        jobs = {
+            identity: (tool_ref, job)
+            for identity, (tool_ref, job) in getattr(self, "_database_close_jobs", {}).items()
+            if tool_ref() is not None or not job.done()
+        }
+        self._database_close_jobs = jobs
+        for tool in tools:
+            if tool is not None and id(tool) not in jobs:
+                jobs[id(tool)] = (ref(tool), DATABASE_CLEANUP.submit(tool.close))
+
     async def aclose(self) -> None:
         """Release resources owned by this finished node, leaving shared models alone."""
-        db_tool = getattr(self, "db_func_tool", None)
-        if db_tool is not None:
-            job = getattr(self, "_database_close_job", None)
-            if job is None:
-                job = DATABASE_CLEANUP.submit(db_tool.close)
-                self._database_close_job = job
-            await AgenticNode._wait_for_database_release(job)
+        AgenticNode._retire_db_func_tool(
+            self,
+            getattr(self, "db_func_tool", None),
+            getattr(getattr(self, "reference_template_tools", None), "db_func_tool", None),
+        )
+        if self._database_close_jobs:
+            await asyncio.gather(
+                *(AgenticNode._wait_for_database_release(job) for _, job in self._database_close_jobs.values())
+            )
         from datus.models.session_manager import close_in_worker_thread
 
         session = getattr(self, "_session", None)
@@ -546,49 +564,85 @@ class AgenticNode(Node):
 
     # ── Plan mode lifecycle ─────────────────────────────────────────────
 
-    def activate_plan_mode(self) -> str:
-        """Turn plan mode on.
+    def activate_plan_mode(self, *, required: bool = False) -> Optional[str]:
+        """Return the writable draft path, raising on failure when the turn requires planning."""
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+        from datus.tools.func_tool.fs_path_policy import PathZone
+        from datus.tools.func_tool.plan_tools import resolve_plan_path
 
-        Reuses an existing ``plan_file_path`` when present (e.g. left over
-        after ``confirm_plan`` exited plan mode without a full reset) so the
-        next plan session continues on the same markdown file. Allocates a
-        fresh ``./.datus/plans/{short_uuid}.md`` only when no path is set.
+        if not type(self).ALLOW_PLAN_MODE or self._is_subagent:
+            return None
+        tools = self._visible_tool_names()
+        if "confirm_plan" not in tools:
+            return None
+        filesystem = self.filesystem_func_tool
+        local_write_tools = (tools - set(getattr(self, "proxied_tool_names", None) or ())) & {"write_file", "edit_file"}
 
-        Always resets ``workflow_prompt_sent=False`` so the next user prompt
-        carries the full workflow description.
-
-        Returns:
-            The plan file path (absolute or project-relative).
-        """
-        if self.plan_mode_active and self.plan_file_path:
-            return self.plan_file_path
-
-        self.plan_mode_active = True
-        self.workflow_prompt_sent = False
-
-        # Reuse a previously-allocated path (e.g. confirm_plan exit) when
-        # available — this lets the user re-enter the same plan session.
-        if self.plan_file_path:
-            logger.info(f"Plan mode reactivated: plan_file_path={self.plan_file_path}")
-            self._persist_plan_mode_state()
-            return self.plan_file_path
-
-        plan_dir = os.path.join(self._resolve_workspace_root(), ".datus", "plans")
-        os.makedirs(plan_dir, exist_ok=True)
-        # Short id keeps the path human-friendly; uuid4 has 122 bits of
-        # entropy, so 8 hex chars (32 bits) is still ample for collision
-        # avoidance within a project's plans directory.
-        self.plan_file_path = os.path.join(plan_dir, f"{uuid.uuid4().hex[:8]}.md")
-        # Pre-create an empty plan file so the LLM can read/edit it on the
-        # first turn (it commonly probes with ``read_file`` before writing).
         try:
-            with open(self.plan_file_path, "w", encoding="utf-8") as _f:
-                pass
-        except OSError as exc:
-            logger.warning(f"Failed to pre-create plan file {self.plan_file_path}: {exc}")
-        logger.info(f"Plan mode activated: plan_file_path={self.plan_file_path}")
-        self._persist_plan_mode_state()
-        return self.plan_file_path
+            if not local_write_tools:
+                raise RuntimeError("no local write_file or edit_file tool is available")
+            if not isinstance(filesystem, FilesystemFuncTool):
+                raise RuntimeError("the local filesystem tool is unavailable")
+
+            # Retain the same draft across confirmation, toggles, and resumed turns.
+            workspace_root = Path(self._resolve_workspace_root()).expanduser()
+            if self.plan_file_path:
+                draft = resolve_plan_path(Path(self.plan_file_path), workspace_root)
+            else:
+                draft = workspace_root.resolve() / ".datus" / "plans" / f"{uuid.uuid4().hex[:8]}.md"
+            resolved = filesystem.classify_path_policy(str(draft))
+            # External paths require a separate permission interaction.
+            if resolved.zone == PathZone.EXTERNAL:
+                raise RuntimeError("the plan file requires external filesystem permission")
+            error = filesystem._write_path_error(resolved)
+            if error is not None:
+                raise RuntimeError(error.error)
+
+            path = resolved.resolved
+            exists = path.exists()
+            if exists:
+                if not path.is_file() or not os.access(path, os.W_OK):
+                    raise RuntimeError(f"the plan path is not a writable file: {path}")
+            # edit_file requires a nonempty match in an existing draft.
+            if not exists or ("edit_file" in local_write_tools and not path.stat().st_size):
+                local_write_tools.discard("edit_file")
+            if not local_write_tools:
+                raise RuntimeError("local write_file is required to create or populate an empty plan file")
+
+            require_tool_scope = getattr(getattr(self, "execution_scope", None), "require_tool_scope", None)
+            if require_tool_scope is not None:
+                scope_error: ToolScopeDenied | None = None
+                for tool_name in sorted(local_write_tools):
+                    try:
+                        require_tool_scope(f"filesystem_tools.{tool_name}", {"path": str(path)})
+                    except ToolScopeDenied as exc:
+                        scope_error = exc
+                    else:
+                        break
+                else:
+                    raise RuntimeError(str(scope_error)) from scope_error
+
+            if not exists:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Exclusive creation protects a draft created concurrently.
+                path.touch(exist_ok=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if required:
+                if self.is_in_plan_mode():
+                    self.deactivate_plan_mode()
+                raise RuntimeError(f"Plan mode is unavailable for this turn: {exc}") from exc
+            logger.warning("Failed to prepare plan file: %s", exc)
+            return None
+
+        plan_path = str(path)
+        if not self.plan_mode_active or not self.plan_file_path:
+            self.workflow_prompt_sent = False
+        if not self.plan_mode_active or self.plan_file_path != plan_path:
+            self.plan_file_path = plan_path
+            self.plan_mode_active = True
+            self._persist_plan_mode_state()
+            logger.info("Plan mode activated: plan_file_path=%s", plan_path)
+        return plan_path
 
     def deactivate_plan_mode(self) -> None:
         """Turn plan mode off for this turn while preserving the plan file.
@@ -624,6 +678,9 @@ class AgenticNode(Node):
             return ""
 
         auto_execute_plan = bool(getattr(self.input, "auto_execute_plan", False))
+        tools = self._visible_tool_names()
+        task_tool = self.sub_agent_task_tool
+        can_explore = "task" in tools and task_tool is not None and "explore" in task_tool._get_available_types()
         try:
             rendered = get_prompt_manager(agent_config=self.agent_config).render_template(
                 template_name="plan_mode_system",
@@ -631,6 +688,8 @@ class AgenticNode(Node):
                 plan_file_path=self.plan_file_path,
                 workflow_prompt_sent=self.workflow_prompt_sent,
                 auto_execute_plan=auto_execute_plan,
+                can_explore=can_explore,
+                can_ask_user="ask_user" in tools,
             )
         except FileNotFoundError:
             logger.warning("plan_mode_system template not found, using inline fallback")
@@ -813,8 +872,8 @@ class AgenticNode(Node):
 
         return read_context_state(self)
 
-    def _get_plan_mode_tools(self) -> List[Tool]:
-        """Build the plan-mode func tools (``confirm_plan`` + ``todo_*``).
+    def _get_plan_mode_tools(self, *, include_confirmation: bool = True) -> List[Tool]:
+        """Build top-level todo tools and optionally the file-plan confirmation tool.
 
         - **Sub-agent** (``self._is_subagent is True``): returns ``[]``.
           Sub-agents are invoked by a parent agent that already owns planning,
@@ -840,17 +899,17 @@ class AgenticNode(Node):
         # the ``tools`` catch-all at hook time.
         if getattr(self, "plan_tool", None) is None:
             self.plan_tool = PlanTool(self._session, session_id=lambda: self.session_id)
-        if getattr(self, "confirm_plan_tool", None) is None:
-            self.confirm_plan_tool = ConfirmPlanTool(self)
         tools: List[Tool] = list(self.plan_tool.available_tools())
-        tools.extend(self.confirm_plan_tool.available_tools())
+        if include_confirmation:
+            if getattr(self, "confirm_plan_tool", None) is None:
+                self.confirm_plan_tool = ConfirmPlanTool(self)
+            tools.extend(self.confirm_plan_tool.available_tools())
         return tools
 
     def _register_plan_mode_tools(self) -> None:
-        """Mount missing plan tools for top-level nodes that support plan mode."""
-        if not type(self).ALLOW_PLAN_MODE or getattr(self, "_is_subagent", False):
-            return
-        self._mount_missing_tools(self._get_plan_mode_tools())
+        """Mount the planning tools supported by this node."""
+        if type(self).ALLOW_PLAN_MODE or type(self).ALLOW_TODO_TOOLS:
+            self._mount_missing_tools(self._get_plan_mode_tools(include_confirmation=type(self).ALLOW_PLAN_MODE))
 
     def _sync_plan_mode_state(self, user_input: Any, *, tools_prepared: bool = True) -> None:
         """Apply the requested mode once the turn can confirm a plan."""
@@ -861,8 +920,9 @@ class AgenticNode(Node):
             # A staged node has yet to register and scope its plan tools.
             return
         if plan_requested and "confirm_plan" in self._visible_tool_names():
-            self.activate_plan_mode()
-        elif self.is_in_plan_mode():
+            self.activate_plan_mode(required=True)
+            return
+        if self.is_in_plan_mode():
             self.deactivate_plan_mode()
 
     def _build_datasource_reminder(self, user_input: Any = None) -> str:
@@ -1290,16 +1350,16 @@ class AgenticNode(Node):
         """Canonical identifier for this node's underlying class.
 
         ``get_node_name()`` may return a per-instance alias when a subagent is
-        registered under a custom id (e.g. ``my_dashboard`` backed by
-        ``GenDashboardAgenticNode``). Scoping mechanisms like
+        registered under a custom id (e.g. ``my_report`` backed by
+        ``GenVisualReportAgenticNode``). Scoping mechanisms like
         ``SkillMetadata.allowed_agents`` need a stable class-level identifier so
-        a whitelist written against the canonical class (``gen_dashboard``)
+        a whitelist written against the canonical class (``gen_visual_report``)
         still applies to all aliases of that class.
 
         Resolution order:
         1. ``type(self).NODE_NAME`` if the subclass declares it — the
-           recommended form, used by ``gen_dashboard``, ``gen_table``,
-           ``scheduler``, ``gen_skill`` etc.
+           recommended form, used by ``gen_visual_report``, ``gen_table``,
+           ``gen_skill`` etc.
         2. Otherwise derive from the class name via the *base*
            ``AgenticNode.get_node_name`` (e.g. ``ExploreAgenticNode`` →
            ``explore``). This is the safety net for alias-capable subclasses
@@ -2368,9 +2428,8 @@ class AgenticNode(Node):
         the summary stays recoverable, (2) render the structured prompt with
         the j2 template, (3) run a single-turn generation with the node's
         own system instruction so the summary stays grounded in this node's
-        identity, (4) clear the session and persist the summary as a single
-        assistant ``output_text`` message with the JSONL recovery pointer
-        appended by host code (the LLM never authors the pointer line).
+        identity, (4) replace the session with recent user text followed
+        by the assistant summary and the host-provided recovery references.
         """
         self._ensure_compact_state()
         try:
@@ -2414,8 +2473,10 @@ class AgenticNode(Node):
             str(history_jsonl_path) if history_jsonl_path else "",
             self._tool_result_references(items),
         )
+        view = recent_user_history(items, item_format, self._compact_cfg.major.user_message_max_chars)
+        view.append(build_assistant_item(continuation, item_format))
         try:
-            await self._replace_session_items([build_assistant_item(continuation, item_format)], mode="major")
+            await self._replace_session_items(view, mode="major")
         except Exception as persist_err:
             logger.error("Failed to persist major-compact continuation: %s", persist_err)
             return {
@@ -2426,12 +2487,7 @@ class AgenticNode(Node):
                 "summary_token": summary_token,
             }
 
-        # Reset the high-water mark — the prior history is now collapsed into
-        # a single assistant continuation message, so the next minor pass
-        # starts scanning from the top of the rewritten session.
-        self._compacted_until = 0
-
-        compact_metrics(items_before=len(items), items_after=1, summary_chars=len(summary))
+        compact_metrics(items_before=len(items), items_after=len(view), summary_chars=len(summary))
         return {
             "mode": "major",
             "reason": reason,
@@ -2698,7 +2754,7 @@ class AgenticNode(Node):
            ``keep_recent_tool_results`` (lossless, no LLM call); re-estimate.
         2. **major** — if still at or above ``major.token_threshold``, summarize
            the (archived) view and rebuild it as
-           ``[this turn's user request(s)] + [assistant summary] + [user resume]``.
+           ``[recent user text] + [this turn's request(s)] + [assistant summary] + [user resume]``.
 
         Whatever survives is persisted with an atomic history replacement so
         SQLite mirrors the new view; a persistence failure leaves the original
@@ -2795,6 +2851,7 @@ class AgenticNode(Node):
                             continuation,
                             item_format=item_format,
                             turn_request=turn_request,
+                            history_max_chars=cfg.major.user_message_max_chars,
                         )
                         result.update(
                             mode="major",
@@ -2981,8 +3038,6 @@ class AgenticNode(Node):
             "concept_catalog_prompt_limit",
             "sql_file_threshold",
             "sql_preview_lines",
-            "bi_platform",
-            "scheduler_service",
             "subagents",
             # Read by ask_report / ask_dashboard nodes to resolve the
             # bound artifact directory at startup.
@@ -3078,7 +3133,7 @@ class AgenticNode(Node):
         The permission manager uses global config from agent.yml and node-specific
         overrides to control access to tools/MCP/skills with allow/deny/ask levels.
 
-        ``execution_mode="workflow"`` nodes (``/bootstrap``, scheduler subagents,
+        ``execution_mode="workflow"`` nodes (``/bootstrap``, job subagents,
         ``auto_create``, etc.) ignore the user's profile and run under a fresh
         ``dangerous`` profile. Combined with the non-interactive ``PermissionHooks``
         gate (see :meth:`_ensure_permission_hooks`), this means workflow flows
@@ -3099,7 +3154,7 @@ class AgenticNode(Node):
             # setting ``agent_config.workflow_permission_profile`` (the
             # configured or ``--permission-mode`` profile), so ``datus -p``
             # only auto-runs what the profile's allow rules cover. Unattended
-            # flows (bootstrap, scheduler, benchmarks) leave it ``None`` and
+            # flows (bootstrap, jobs, benchmarks) leave it ``None`` and
             # keep the historical dangerous baseline. isinstance guards
             # against mocked agent_configs in tests.
             workflow_profile = getattr(self.agent_config, "workflow_permission_profile", None)
@@ -3367,12 +3422,6 @@ class AgenticNode(Node):
     @staticmethod
     def _merge_skill_patterns(existing_skills: Any, injected_skills: List[str]) -> str:
         """Merge runtime-injected skill patterns into the user's configured list.
-
-        Platform-aware subagents (``scheduler``, ``gen_dashboard``, etc.) need to
-        append a ``{platform}-*`` skill based on config without overriding the
-        user's ``skills:`` yml entry. This helper merges the two sources,
-        deduplicates, and returns the canonical comma-separated string that
-        ``_setup_skill_func_tools`` expects.
 
         Args:
             existing_skills: Value of ``node_config["skills"]`` — either a
@@ -4000,10 +4049,26 @@ class AgenticNode(Node):
             prompt_version = getattr(self.input, "prompt_version", None)
             # Served from a per-session snapshot when available; rebuilt and
             # re-persisted on a cache miss or when the snapshot meta is stale.
-            ctx.system_instruction = self._get_session_system_prompt(
-                prompt_version=prompt_version,
-                template_context=template_context,
+            prompt_task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._get_session_system_prompt,
+                    prompt_version=prompt_version,
+                    template_context=template_context,
+                )
             )
+            cancelled = False
+            while not prompt_task.done():
+                try:
+                    # The worker updates skill state and can write the session snapshot.
+                    # Finish those writes before releasing the node, even after repeated cancellation.
+                    await asyncio.wait({prompt_task})
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                if not prompt_task.cancelled():
+                    prompt_task.exception()
+                raise asyncio.CancelledError
+            ctx.system_instruction = prompt_task.result()
 
             # Compose the user prompt with a per-run override, if supplied.
             # Compare uses this to render its SQL evidence while preserving
@@ -4055,9 +4120,10 @@ class AgenticNode(Node):
             # ``finalize_warnings``) and those mutations land in the
             # ``final_action`` dump below because ``model_dump()`` runs
             # after the hook is fully consumed.
-            async for progress_action in self._stream_post_build(ctx, result):
-                ahm.add_action(progress_action)
-                yield progress_action
+            async with aclosing(self._stream_post_build(ctx, result)) as post_build:
+                async for progress_action in post_build:
+                    ahm.add_action(progress_action)
+                    yield progress_action
 
             final_action = ActionHistory.create_action(
                 role=ActionRole.ASSISTANT,

@@ -11,11 +11,11 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
 
 from agents.extensions.memory import AdvancedSQLiteSession
 
@@ -44,6 +44,13 @@ from datus.utils.message_utils import (
 from datus.utils.time_utils import to_utc_iso
 
 logger = get_logger(__name__)
+
+
+@contextmanager
+def _open_sqlite(db_path: str | Path, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+    """Finish the transaction before closing a short-lived SQLite connection."""
+    with closing(sqlite3.connect(db_path, timeout=timeout)) as conn, conn:  # noqa: TID251
+        yield conn
 
 
 async def close_in_worker_thread(close: Callable[[], Any]) -> Any:
@@ -228,7 +235,7 @@ class SessionManager:
         if session:
             run_async(session.clear_session())
             db_path = os.path.join(self.session_dir, f"{session_id}.db")
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute(self._MESSAGE_CONTENTS_DDL)
                 conn.execute("DELETE FROM chat_message_contents WHERE session_id = ?", (session_id,))
             logger.debug(f"Cleared session: {session_id}")
@@ -252,7 +259,7 @@ class SessionManager:
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         if os.path.exists(db_path):
             try:
-                with sqlite3.connect(db_path, timeout=5.0) as conn:
+                with _open_sqlite(db_path) as conn:
                     if self._table_exists(conn, "session_meta"):
                         conn.execute(
                             "DELETE FROM session_meta WHERE session_id = ? AND key = ?",
@@ -303,7 +310,7 @@ class SessionManager:
             return SessionTurnCheckpoint()
 
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 max_message_id = 0
                 max_sequence_number = 0
                 max_user_turn_number = 0
@@ -351,7 +358,7 @@ class SessionManager:
             return
 
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 HistoryArchive(conn, Path(db_path), session_id).truncate(checkpoint.max_message_id)
                 if self._table_exists(conn, "message_structure"):
@@ -582,7 +589,7 @@ class SessionManager:
         # references remain valid in the new DB; AdvancedSQLiteSession.get_items()
         # relies on a JOIN between agent_messages and message_structure, so copying
         # agent_messages alone would result in an empty conversation history.
-        with sqlite3.connect(source_db_path, timeout=5.0) as src_conn:
+        with _open_sqlite(source_db_path) as src_conn:
             src_conn.execute("BEGIN")
             cursor = src_conn.cursor()
             cursor.execute(
@@ -630,7 +637,7 @@ class SessionManager:
         new_db_path = os.path.join(self.session_dir, f"{new_session_id}.db")
         self._close_sdk_session(DatusSQLiteSession(session_id=new_session_id, db_path=new_db_path, create_tables=True))
 
-        with sqlite3.connect(new_db_path, timeout=5.0) as new_conn:
+        with _open_sqlite(new_db_path) as new_conn:
             new_conn.execute(
                 "INSERT OR IGNORE INTO agent_sessions (session_id) VALUES (?)",
                 (new_session_id,),
@@ -718,7 +725,7 @@ class SessionManager:
             raise FileNotFoundError(f"Source session database not found: {source_session_id}")
 
         # Read source messages ordered by creation time
-        with sqlite3.connect(source_db_path, timeout=5.0) as src_conn:
+        with _open_sqlite(source_db_path) as src_conn:
             src_conn.execute("BEGIN")
             cursor = src_conn.cursor()
             cursor.execute(
@@ -781,7 +788,7 @@ class SessionManager:
         # (which JOINs agent_messages with message_structure) returns the rewound history.
         turn_usage_rows: list = []
         structure_rows: list = []
-        with sqlite3.connect(source_db_path, timeout=5.0) as src_conn:
+        with _open_sqlite(source_db_path) as src_conn:
             cursor = src_conn.cursor()
             try:
                 cursor.execute(
@@ -819,7 +826,7 @@ class SessionManager:
 
         # Insert session record, messages, message_structure, and turn_usage into the new DB.
         # Preserve agent_messages.id so message_structure.message_id references remain valid.
-        with sqlite3.connect(new_db_path, timeout=5.0) as new_conn:
+        with _open_sqlite(new_db_path) as new_conn:
             new_conn.execute(
                 "INSERT OR IGNORE INTO agent_sessions (session_id) VALUES (?)",
                 (new_session_id,),
@@ -948,7 +955,7 @@ class SessionManager:
 
         # Check if the session has actual data (messages or session record)
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 cursor = conn.cursor()
 
                 # Check if session has any messages
@@ -1006,7 +1013,7 @@ class SessionManager:
 
         # Get all session data from database in efficient queries
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 cursor = conn.cursor()
 
                 # Get session metadata
@@ -1222,7 +1229,7 @@ class SessionManager:
         if not os.path.exists(db_path):
             return
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute(SESSION_META_TABLE)
                 conn.execute(
                     "INSERT INTO session_meta (session_id, key, value) VALUES (?, ?, ?) "
@@ -1239,7 +1246,7 @@ class SessionManager:
         if not os.path.exists(db_path):
             return None
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 if not self._table_exists(conn, "session_meta"):
                     return None
                 row = conn.execute(
@@ -1308,7 +1315,7 @@ class SessionManager:
         turns: List[Dict[str, Any]] = []
 
         try:
-            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:  # noqa: TID251
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, requests, input_tokens, output_tokens, "
@@ -1408,7 +1415,7 @@ class SessionManager:
             return
         payload = json.dumps(cumulative or {}, ensure_ascii=False)
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute(self._RUNNING_TURN_USAGE_DDL)
                 conn.execute(
                     "INSERT OR REPLACE INTO running_turn_usage "
@@ -1441,7 +1448,7 @@ class SessionManager:
         if not os.path.exists(db_path):
             return
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute(self._RUNNING_TURN_USAGE_DDL)
                 conn.execute("DELETE FROM running_turn_usage WHERE session_id = ?", (session_id,))
                 conn.commit()
@@ -1452,7 +1459,7 @@ class SessionManager:
         if not os.path.exists(db_path):
             return None
         try:
-            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:
+            with closing(sqlite3.connect(db_path, timeout=5.0 if wait_for_lock else 0.0)) as conn:  # noqa: TID251
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT user_turn_number, cumulative_json, context_length, updated_at "
@@ -1510,7 +1517,7 @@ class SessionManager:
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         if not os.path.isfile(db_path):
             return 0
-        with sqlite3.connect(db_path, timeout=5.0) as conn:
+        with _open_sqlite(db_path) as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM agent_messages WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -1527,7 +1534,7 @@ class SessionManager:
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         if not os.path.isfile(db_path):
             return
-        with sqlite3.connect(db_path, timeout=5.0) as conn:
+        with _open_sqlite(db_path) as conn:
             conn.execute(self._MESSAGE_CONTENTS_DDL)
             conn.execute("BEGIN IMMEDIATE")
             archive = HistoryArchive(conn, Path(db_path), session_id)
@@ -1645,7 +1652,7 @@ class SessionManager:
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
         if not os.path.isfile(db_path):
             return {}
-        with sqlite3.connect(db_path, timeout=5.0) as conn:
+        with _open_sqlite(db_path) as conn:
             try:
                 conn.execute("BEGIN")
                 archive = HistoryArchive(conn, Path(db_path), session_id)
@@ -1716,7 +1723,7 @@ class SessionManager:
         if not os.path.exists(db_path):
             return 0
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 row = conn.execute(
                     "SELECT MAX(user_turn_number) FROM message_structure WHERE session_id = ?",
                     (session_id,),
@@ -1750,7 +1757,7 @@ class SessionManager:
             return
         payload = json.dumps(context, ensure_ascii=False)
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with _open_sqlite(db_path) as conn:
                 row = conn.execute(
                     "SELECT MAX(user_turn_number) FROM message_structure WHERE session_id = ?",
                     (session_id,),
@@ -1902,7 +1909,7 @@ class SessionManager:
             return messages
 
         try:
-            with sqlite3.connect(str(db_path)) as conn:
+            with _open_sqlite(db_path) as conn:
                 conn.execute("BEGIN")
                 archive = HistoryArchive(conn, db_path, session_id) if include_archive else None
                 indexed_children: dict[tuple[int, str], str] = {}

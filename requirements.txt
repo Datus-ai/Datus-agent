@@ -12,6 +12,7 @@ packaging>=21.0
 lancedb==0.34.0
 fastembed==0.8.1
 structlog>=23.1.0
+tzdata
 # OpenAI 2.45 makes cache_write_tokens a first-class InputTokensDetails
 # field, so AdvancedSQLiteSession persists it without a Datus-side patch.
 openai>=2.45.0,<3.0.0
@@ -35,6 +36,7 @@ rich==14.0.0
 textual[syntax]==5.1.1
 prompt-toolkit>=3.0.51
 anthropic==0.51.0
+filelock>=3.18.0
 duckdb-engine>=0.17.0
 duckdb==1.5.2
 json-repair>=0.47.6
@@ -58,5 +60,3 @@ jinja2>=3.1,<4
 datus-storage-base>=0.1.8,<0.2.0
 datus-db-core>=0.1.13
 dosi-engine==0.2.3
-datus-bi-core>=0.1.2
-datus-scheduler-core>=0.1.1

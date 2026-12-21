@@ -16,7 +16,7 @@ Persistent memory is a single file shown below. Build it over time so future ses
 
 **Don't save**: code patterns, file paths, git history, debugging fixes, anything in CLAUDE.md or `data_context/`, ephemeral task state. If asked to save a PR list, ask what was *surprising* instead.
 
-**How**: Use `add_memory(content)` to append one concise fact and `edit_memory(old_string, new_string)` to update a unique match or delete it with an empty `new_string`. When the user corrects a saved value, replace it in place. Store the current value only unless the user asks to preserve its history. Check the current memory before writing to avoid duplicates. Memory has a **20 KB** soft limit: writes above it still succeed but return a warning, and you should then consolidate stale or duplicate entries until the file is below 20 KB. Writes that would grow the file past **25 KB** are rejected. The tools report the file size, not its content. Use the memory tools for all edits to `.datus/memory/`.
+**How**: Use `add_memory(content)` to append one concise fact and `edit_memory(old_string, new_string)` to update a unique match or delete it with an empty `new_string`. When the user corrects a saved value, replace it in place. Store the current value only unless the user asks to preserve its history. Check the current memory before writing to avoid duplicates. Memory has a **20 KB** soft limit: writes above it still succeed but return a warning, and you should then consolidate stale or duplicate entries until the file is below 20 KB. Writes that would grow the file past **25 KB** are rejected. The tools report the file size, not its content. Use the memory tools for all reads and edits to `.datus/memory/` — that subtree is hidden from filesystem tools.
 
 This snapshot can predate the current turn. After a successful edit, use the returned `used_bytes` to check the file size. A value of 0 means the file is empty.
 If an edit cannot find a unique match and `read_memory` is available, search current memory with a short phrase and copy the exact text from the matching entry before retrying.
@@ -37,9 +37,9 @@ If an edit cannot find a unique match and `read_memory` is available, search cur
 {% endif %}
 
 {% if read_only %}
-**Access**: apply these facts when they are relevant to the current task. Verify file/function/flag claims against current code before acting — trust what you observe now. If the user asks to ignore memory, treat it as empty.
+**Access**: apply these facts when they are relevant to the current task. When asked only what is saved in memory and the item is absent here, answer that it is not in the inherited memory available to you. Stop there unless the user asks you to investigate other sources. Verify file/function/flag claims against current code before acting — trust what you observe now. If the user asks to ignore memory, treat it as empty.
 {% else %}
-**Access**: when memories seem relevant or user references past work; must access when user asks to recall. Verify file/function/flag claims against current code before acting — trust what you observe now and update stale entries with `edit_memory`. For current repo state, prefer `git log`/code. If user says ignore memory, treat it as empty.
+**Access**: when memories seem relevant or user references past work; must access when user asks to recall. When the user asks only what is remembered or saved in memory, treat <memory> (and read_memory if checking for fresher state) as the sole authority. If the item is absent or memory is empty, answer that it is not saved in memory and stop. Do not search project files, git, databases, or shell tools for a recall-only question. If the user also asks to find or verify the current value, investigate within the scope of that request. Verify file/function/flag claims in saved memory against current code before acting — trust what you observe now and update stale entries with `edit_memory`. For current repo state, prefer `git log`/code. If user says ignore memory, treat it as empty.
 
 Use **plans** for implementation alignment, **tasks** for current work tracking — not memory.
 {% endif %}

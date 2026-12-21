@@ -1810,3 +1810,50 @@ class TestSemanticModelDatasourceContext:
         assert sorted(synced) == [("lakehouse", "lakehouse"), ("warehouse", "warehouse")]
         assert [target.read_text() for target, _ in targets] == [content, content]
         assert config.current_datasource == "warehouse"
+
+
+def test_prefetch_retries_locked_startup_once_inside_gate(real_agent_config):
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    svc = DatasourceService(real_agent_config)
+    svc.current_db_connector = None
+    svc._file_locked = True
+    gate = svc._prefetch_gate_for(svc.current_datasource)
+    tables = ["schools", "frpm"]
+    with patch.object(
+        svc.db_manager, "first_conn_with_name", side_effect=DatusException(ErrorCode.DB_FILE_LOCKED)
+    ) as open_db:
+        with gate:
+            assert svc.get_tables_columns(tables).data.tables == []
+        open_db.assert_not_called()
+        clock = chain([0.0], repeat(1e9))
+        with _fake_monotonic(lambda: next(clock)):
+            assert svc.get_tables_columns(tables).data.tables == []
+        open_db.assert_not_called()
+        assert svc.get_tables_columns(tables).data.tables == []
+        open_db.assert_called_once_with(svc.current_datasource)
+    assert [row.table for row in svc.get_tables_columns(tables).data.tables] == tables
+
+
+def test_cached_glob_keeps_healthy_files_when_one_reopen_is_locked(tmp_path):
+    import duckdb
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    for name in ("healthy", "locked"):
+        with duckdb.connect(str(tmp_path / f"{name}.duckdb")) as db:
+            db.execute("CREATE TABLE items(n INT)")
+    config = DbConfig(type="duckdb", path_pattern=str(tmp_path / "*.duckdb"), extra={"close_after_use": True})
+    svc = DatasourceService(SimpleNamespace(current_datasource="files", datasource_configs={"files": config}))
+    try:
+        cached = svc.db_manager.get_connections("files")
+        with patch.object(cached["locked"], "test_connection", side_effect=DatusException(ErrorCode.DB_FILE_LOCKED)):
+            result = svc.list_databases(ListDatabasesInput(datasource_id="files"))
+        assert result.success is True
+        assert {row.name: row.connection_status for row in result.data.databases} == {
+            "healthy": "connected",
+            "locked": "disconnected",
+        }
+    finally:
+        svc.close()
