@@ -1885,11 +1885,15 @@ def _scan_generated_config(arcname: str, text: str) -> List[SecretFinding]:
         if isinstance(node, dict):
             for key, value in node.items():
                 child = f"{path}.{key}" if path else str(key)
-                if isinstance(value, (dict, list)):
+                if isinstance(value, dict):
                     _walk(value, child)
-                elif isinstance(value, str) and value.strip() and _is_secret_key(str(key)):
-                    if not _SAFE_SECRET_PLACEHOLDER_RE.match(value.strip()):
+                elif _is_secret_key(str(key)) and value is not None:
+                    if isinstance(value, str) and not value.strip():
+                        continue
+                    if not isinstance(value, str) or not _SAFE_SECRET_PLACEHOLDER_RE.match(value.strip()):
                         findings.append(SecretFinding(arcname=arcname, locator=child, kind="plaintext_secret_key"))
+                elif isinstance(value, list):
+                    _walk(value, child)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
                 _walk(item, f"{path}[{idx}]")

@@ -1166,10 +1166,9 @@ class AgentConfig:
             else:
                 self.tavily_api_key = resolved
 
-        context_key_raw = document_raw.get("context_dev_api_key", _missing)
+        # Search requires an explicit scalar setting; ambient keys grant no search authority.
         # A mapping with this name remains a document platform, not a credential.
-        if context_key_raw is _missing or isinstance(context_key_raw, dict):
-            context_key_raw = os.environ.get("CONTEXT_DEV_API_KEY")
+        context_key_raw = document_raw.get("context_dev_api_key")
         context_key = (resolve_env(context_key_raw) or "").strip() if isinstance(context_key_raw, str) else ""
         self.context_dev_api_key = context_key if context_key and "<MISSING:" not in context_key else None
 
