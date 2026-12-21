@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 """Exercise the registered web-search tool against a real local HTTP service."""
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -264,7 +265,11 @@ async def test_existing_tavily_key_keeps_priority_on_the_real_wire(search_servic
 
 @pytest.mark.parametrize(
     "value,variable,preexisting",
-    [(_KEY, "CONTEXT_DEV_API_KEY", False), ("${CUSTOM_CONTEXT_SEARCH_KEY}", "CUSTOM_CONTEXT_SEARCH_KEY", True)],
+    [
+        (_KEY, "CONTEXT_DEV_API_KEY", False),
+        ("${CUSTOM_CONTEXT_SEARCH_KEY}", "CUSTOM_CONTEXT_SEARCH_KEY", True),
+        ("${CUSTOM_CONTEXT_SEARCH_KEY:-" + _KEY + "}", "CUSTOM_CONTEXT_SEARCH_KEY", True),
+    ],
 )
 def test_native_project_export_preserves_context_binding_without_the_key(tmp_path, value, variable, preexisting):
     project = tmp_path / "project"
@@ -300,3 +305,175 @@ def test_native_project_export_preserves_context_binding_without_the_key(tmp_pat
     assert json.loads(entries["package_manifest.json"])["env_vars"] == [
         {"var": variable, "config_paths": ["document.context_dev_api_key"], "preexisting": preexisting}
     ]
+
+
+def _load_web_config(tmp_path: Path, document: dict[str, Any], **sections: Any) -> tuple[AgentConfig, Path]:
+    from datus.configuration.agent_config_loader import load_agent_config
+
+    config = tmp_path / "agent.yml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "home": str(tmp_path / "home"),
+                    "project_root": str(tmp_path / "workspace"),
+                    "skip_init_dirs": True,
+                    "nodes": {},
+                    "document": document,
+                    **sections,
+                }
+            }
+        )
+    )
+    return load_agent_config(config=str(config), action="platform-doc", reload=True), config
+
+
+@pytest.mark.asyncio
+async def test_loaded_context_key_survives_manager_save_reload_and_native_search(search_service, tmp_path):
+    from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
+
+    first, config = _load_web_config(tmp_path, {"context_dev_api_key": _KEY})
+    first_result = await _invoke(WebTool(first))
+    assert first_result["success"] == 1
+    assert configuration_manager(str(config)).update_item("language", "en")
+    second = load_agent_config(config=str(config), action="platform-doc", reload=True)
+    second_result = await _invoke(WebTool(second))
+    assert second_result["success"] == 1
+    assert yaml.safe_load(config.read_text())["agent"]["document"] == {"context_dev_api_key": _KEY}
+    assert [call["authorized"] for call in search_service.calls] == [True, True]
+    assert [call["path"] for call in search_service.calls] == ["/context", "/context"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, 123, ["other-service-key"], "prefix-${UNSET_CONTEXT_SEARCH_KEY}"])
+async def test_loaded_invalid_context_credential_never_exposes_search(search_service, tmp_path, monkeypatch, value):
+    monkeypatch.delenv("UNSET_CONTEXT_SEARCH_KEY", raising=False)
+    config, _ = _load_web_config(tmp_path, {"context_dev_api_key": value})
+    assert [tool.name for tool in WebTool(config).available_tools()] == ["web_fetch"]
+    assert search_service.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "", "${UNSET_TAVILY_SEARCH_KEY}", "prefix-${UNSET_TAVILY_SEARCH_KEY}"])
+async def test_loaded_disabled_tavily_selects_context_despite_ambient_key(search_service, tmp_path, monkeypatch, value):
+    monkeypatch.setenv("TAVILY_API_KEY", "synthetic-other-service-key")
+    monkeypatch.delenv("UNSET_TAVILY_SEARCH_KEY", raising=False)
+    config, _ = _load_web_config(tmp_path, {"context_dev_api_key": _KEY, "tavily_api_key": value})
+    result = await _invoke(WebTool(config))
+    assert result["success"] == 1
+    assert [call["path"] for call in search_service.calls] == ["/context"]
+    assert search_service.calls[0]["authorized"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context_environment", [False, True])
+async def test_document_platform_retains_cli_api_bootstrap_and_independent_search_authority(
+    search_service, tmp_path, monkeypatch, context_environment
+):
+    import httpx
+    from fastapi import FastAPI
+
+    import datus.main
+    import datus.storage.document
+    import datus.storage.document.doc_init as doc_init
+    from datus.api.deps import service_request
+    from datus.api.routes.kb_routes import router
+    from datus.api.services.kb_service import KbService
+
+    if context_environment:
+        monkeypatch.setenv("CONTEXT_DEV_API_KEY", _KEY)
+    platform = "context_dev_api_key"
+    source = {platform: {"type": "github", "source": "example/public-docs", "github_token": "github-only-key"}}
+    config, path = _load_web_config(tmp_path, source)
+    web = WebTool(config)
+    if "web_search" in {tool.name for tool in web.available_tools()}:
+        await _invoke(web)
+    received = []
+
+    def document_boundary(*, platform, cfg, **kwargs):
+        # Observe the actual bootstrap consumer before network/index work.
+        received.append((platform, cfg.type, cfg.source, cfg.github_token))
+        return doc_init.InitResult(platform, "fixture", cfg.source, 0, 0, True, [], 0)
+
+    monkeypatch.setattr(doc_init, "init_platform_docs", document_boundary)
+    monkeypatch.setattr(datus.storage.document, "init_platform_docs", document_boundary)
+    app = FastAPI()
+    app.include_router(router)
+    service = SimpleNamespace(agent_config=config, kb=KbService(config))
+    app.dependency_overrides[service_request] = lambda: service
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+        response = await client.post("/api/v1/kb/bootstrap-docs", json={"platform": platform})
+    monkeypatch.setattr(sys, "argv", ["datus-agent", "platform-doc", "--config", str(path), "--platform", platform])
+    assert datus.main.main() == 0
+    assert response.status_code == 200
+    assert received == [(platform, "github", "example/public-docs", "github-only-key")] * 2
+    assert [call["path"] for call in search_service.calls] == (["/context"] if context_environment else [])
+    assert all(call["authorized"] for call in search_service.calls)
+
+
+@pytest.mark.asyncio
+async def test_native_export_reimport_keeps_model_and_context_credentials_separate(
+    search_service, tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "separate_keys",
+                "providers": {"openai": {"api_key": "${CONTEXT_DEV_API_KEY}"}},
+                "document": {"context_dev_api_key": _KEY},
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "separate_keys.zip") as archive:
+        entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+    agent = yaml.safe_load(entries["conf/agent.yml"])["agent"]
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY", "synthetic-model-only-key")
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY_2", _KEY)
+    received, _ = _load_web_config(tmp_path / "received", agent["document"], providers=agent["providers"])
+    result = await _invoke(WebTool(received))
+    assert received.resolve_model_ref("openai/gpt-4.1").api_key == "synthetic-model-only-key"
+    assert result["success"] == 1
+    assert search_service.calls[0]["path"] == "/context"
+    assert search_service.calls[0]["authorized"] is True
+    assert agent["providers"]["openai"]["api_key"] == "${CONTEXT_DEV_API_KEY}"
+    assert agent["document"]["context_dev_api_key"] == "${CONTEXT_DEV_API_KEY_2}"
+    assert config.read_bytes() == original
+    assert all(_KEY.encode() not in content for content in entries.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_tavily", [False, True])
+async def test_loaded_valid_tavily_authority_keeps_precedence(search_service, tmp_path, monkeypatch, explicit_tavily):
+    monkeypatch.setenv("TAVILY_API_KEY", _KEY)
+    document = {"context_dev_api_key": _KEY}
+    if explicit_tavily:
+        document["tavily_api_key"] = _KEY
+    config, _ = _load_web_config(tmp_path, document)
+    result = await _invoke(WebTool(config))
+    assert result["success"] == 1
+    assert [call["path"] for call in search_service.calls] == ["/tavily"]
+
+
+@pytest.mark.asyncio
+async def test_loaded_tavily_failure_does_not_switch_provider(search_service, tmp_path):
+    search_service.mode = "401"
+    config, _ = _load_web_config(tmp_path, {"context_dev_api_key": _KEY, "tavily_api_key": _KEY})
+    result = await _invoke(WebTool(config))
+    assert result["success"] == 0
+    assert [call["path"] for call in search_service.calls] == ["/tavily"]
