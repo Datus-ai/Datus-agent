@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from datus.tools.skill_tools import skill_config as skill_config_module
 from datus.tools.skill_tools.skill_config import (
     SkillConfig,
     SkillMetadata,
@@ -55,6 +56,82 @@ def _patch_entry_points(monkeypatch, eps):
     import importlib.metadata as importlib_metadata
 
     monkeypatch.setattr(importlib_metadata, "entry_points", lambda: _FakeEntryPoints(eps))
+
+
+class TestSkillDirectoryNormalizationScale:
+    @pytest.fixture
+    def directory_sources(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        project = tmp_path / ".datus" / "skills"
+        plugins = [tmp_path / f"plugin_{i}" for i in range(12)]
+        adapters = [tmp_path / f"adapter_{i}" for i in range(8)]
+        builtin = tmp_path / "builtin"
+        for directory in [project, *plugins, *adapters, builtin]:
+            directory.mkdir(parents=True)
+        project_alias = tmp_path / "project_alias"
+        project_alias.symlink_to(project, target_is_directory=True)
+        plugin_alias = tmp_path / "plugin_alias"
+        plugin_alias.symlink_to(plugins[0], target_is_directory=True)
+
+        plugin_candidates = [project_alias, *plugins, plugins[3]]
+        adapter_candidates = [plugin_alias, plugins[3], *adapters, adapters[2]]
+        monkeypatch.setattr(
+            skill_config_module, "_plugin_skill_directories", lambda config: list(map(str, plugin_candidates))
+        )
+        _patch_entry_points(
+            monkeypatch, [_FakeEntryPoint(f"adapter_{i}", path) for i, path in enumerate(adapter_candidates)]
+        )
+        monkeypatch.setattr(skill_config_module, "_builtin_skills_dir", lambda: str(builtin))
+        return project, plugins, adapters, builtin, set(plugin_candidates + adapter_candidates)
+
+    @pytest.fixture
+    def resolved_paths(self, monkeypatch):
+        resolved = []
+        original_resolve = Path.resolve
+
+        def record_resolve(path, *args, **kwargs):
+            resolved.append(path)
+            return original_resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", record_resolve)
+        return resolved
+
+    def test_default_skill_directories_resolves_paths_linearly_with_dedup_and_symlinks(
+        self, directory_sources, resolved_paths
+    ):
+        _, plugins, adapters, builtin, contributed = directory_sources
+
+        directories = _default_skill_directories()
+
+        assert directories == ["./.datus/skills", "~/.datus/skills", *map(str, [*plugins, *adapters, builtin])]
+        assert len(resolved_paths) <= len(contributed) + 3  # Two default roots and the packaged directory.
+        assert len(resolved_paths) == len(set(resolved_paths))
+
+    def test_from_dict_resolves_paths_linearly_and_prioritizes_configured_directories(
+        self, directory_sources, resolved_paths
+    ):
+        project, plugins, adapters, builtin, contributed = directory_sources
+        configured = [project, plugins[1], adapters[0]]
+
+        config = SkillConfig.from_dict({"directories": list(map(str, configured))})
+
+        assert config.directories == list(map(str, [*configured, plugins[0], *plugins[2:], *adapters[1:], builtin]))
+        assert len(resolved_paths) <= len(contributed | set(configured) | {builtin})
+        assert len(resolved_paths) == len(set(resolved_paths))
+
+    def test_default_and_configured_scans_honor_adapter_override(self, tmp_path, monkeypatch, resolved_paths):
+        adapter = tmp_path / "adapter_override"
+        builtin = str(tmp_path / "builtin")
+        configured = str(tmp_path / "configured")
+        monkeypatch.setattr(skill_config_module, "_adapter_skill_directories", lambda config: [str(adapter)] * 2)
+        monkeypatch.setattr(skill_config_module, "_builtin_skills_dir", lambda: builtin)
+        monkeypatch.setattr(skill_config_module, "_plugin_skill_directories", lambda config: [])
+        _patch_entry_points(monkeypatch, [])
+
+        assert _default_skill_directories() == ["./.datus/skills", "~/.datus/skills", str(adapter), builtin]
+        assert SkillConfig.from_dict({"directories": [configured]}).directories == [configured, str(adapter), builtin]
+        assert resolved_paths.count(adapter) == 2  # Each scan resolves the repeated path once.
 
 
 class TestSkillConfig:

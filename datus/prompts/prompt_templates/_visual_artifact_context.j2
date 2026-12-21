@@ -30,8 +30,10 @@
 - Current datasource: {{ datasource }}
 {% endif -%}
 {% if available_datasources and available_datasources|length > 1 -%}
+{% if not has_db_tools -%}
 - Available datasources: {% for ds_name, ds_type in available_datasources.items() %}{{ ds_name }} ({{ ds_type }}){% if not loop.last %}, {% endif %}{% endfor %}
 
+{% endif %}
 - Unless the user explicitly requests a different datasource, use ONLY the current datasource.
 {% endif -%}
 {% endif -%}

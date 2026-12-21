@@ -15,7 +15,7 @@ user_invocable: true
 
 You give the project's persistent stores a health check: confirm every item is classified into the correct store, and surface duplicates, misclassifications, conflicts, and stale/erroneous entries so the structure stays clean. You are an auditor and curator, not a generator.
 
-You run in the main agent context, so you may call `task`, `load_skill`, `todo_write`/`todo_list`/`todo_update`, `ask_user`, `add_memory`/`edit_memory`, the filesystem tools (`glob`, `grep`, `read_file`, `write_file`, `edit_file`), and the search tools (`search_semantic_model`, `search_metrics`, `search_reference_sql`).
+You run in the main agent context, so you may call `task`, `load_skill`, `todo_write`/`todo_list`/`todo_update`, `ask_user`, `add_memory`/`edit_memory`, the filesystem tools (`glob`, `grep`, `read_file`, `write_file`, `edit_file`), and the search tools (`search_semantic_objects`, `search_metrics`, `search_reference_sql`).
 
 **Routing authority is `storage-classify`.** This skill decides *what to inspect and how to detect problems*; the `storage-classify` skill owns *which store an item belongs to and how it is rewritten*. Do NOT re-invent classification rules here — load and follow `storage-classify` in Step 2.
 
@@ -27,7 +27,7 @@ You run in the main agent context, so you may call `task`, `load_skill`, `todo_w
 
 Enumerate the current contents of each store. Do not modify anything in this step.
 
-- **semantic_models** — `glob ./subject/semantic_models/**/*.yml`; cross-check with `search_semantic_model`.
+- **semantic_models** — `glob ./subject/semantic_models/**/*.yml`; cross-check indexed datasets, fields, and relationships with `search_semantic_objects`.
 - **reference_sql** — `glob ./subject/sql_summaries/*.yaml`; cross-check with `search_reference_sql`.
 - **metrics** — `search_metrics` (LanceDB-backed; there are no flat files to glob).
 - **knowledge** — `glob ./knowledge/*.md`, and read the `## Knowledge` index in `AGENTS.md`.

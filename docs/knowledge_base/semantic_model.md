@@ -1,5 +1,8 @@
 # Semantic Models
 
+!!! info "Dosi semantic layer"
+    Semantic models are authored and executed by [Dosi](https://dosi.datus.ai/), the Datus semantic layer. See the [Dosi semantics contract](https://dosi.datus.ai/semantics/) and [grain](https://dosi.datus.ai/concepts/grain/) for the full model format.
+
 A semantic model turns physical database structures into reusable business concepts. It tells Datus which tables or queries represent a business dataset, what its fields mean, which time field should drive analysis, and how datasets may be joined. Metrics are defined in the same model and are covered separately in [Metrics](metrics.md).
 
 Datus authors semantic models as strict OSI YAML through Dosi. The YAML file is the source of truth; the Knowledge Base contains a searchable projection of that file for agents and product interfaces.

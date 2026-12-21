@@ -69,7 +69,7 @@ from datus.schemas.base import BaseInput, BaseResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.db_tools.data_file_loader import LOCAL_FILES_DATASOURCE
 from datus.utils.artifact_output import session_user_scope
-from datus.utils.exceptions import DatusException, ErrorCode
+from datus.utils.exceptions import DatusException, ErrorCode, ToolScopeDenied
 from datus.utils.language_utils import build_fallback_directive as _build_fallback_directive
 from datus.utils.language_utils import ensure_native_directive as _ensure_native_directive
 from datus.utils.language_utils import resolve_language_name as _resolve_language_name
@@ -105,6 +105,7 @@ class AgenticNode(Node):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = False
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    ALLOW_TODO_TOOLS: ClassVar[bool] = False
     DB_READ_ONLY: ClassVar[bool] = False
     FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
@@ -563,49 +564,85 @@ class AgenticNode(Node):
 
     # ── Plan mode lifecycle ─────────────────────────────────────────────
 
-    def activate_plan_mode(self) -> str:
-        """Turn plan mode on.
+    def activate_plan_mode(self, *, required: bool = False) -> Optional[str]:
+        """Return the writable draft path, raising on failure when the turn requires planning."""
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+        from datus.tools.func_tool.fs_path_policy import PathZone
+        from datus.tools.func_tool.plan_tools import resolve_plan_path
 
-        Reuses an existing ``plan_file_path`` when present (e.g. left over
-        after ``confirm_plan`` exited plan mode without a full reset) so the
-        next plan session continues on the same markdown file. Allocates a
-        fresh ``./.datus/plans/{short_uuid}.md`` only when no path is set.
+        if not type(self).ALLOW_PLAN_MODE or self._is_subagent:
+            return None
+        tools = self._visible_tool_names()
+        if "confirm_plan" not in tools:
+            return None
+        filesystem = self.filesystem_func_tool
+        local_write_tools = (tools - set(getattr(self, "proxied_tool_names", None) or ())) & {"write_file", "edit_file"}
 
-        Always resets ``workflow_prompt_sent=False`` so the next user prompt
-        carries the full workflow description.
-
-        Returns:
-            The plan file path (absolute or project-relative).
-        """
-        if self.plan_mode_active and self.plan_file_path:
-            return self.plan_file_path
-
-        self.plan_mode_active = True
-        self.workflow_prompt_sent = False
-
-        # Reuse a previously-allocated path (e.g. confirm_plan exit) when
-        # available — this lets the user re-enter the same plan session.
-        if self.plan_file_path:
-            logger.info(f"Plan mode reactivated: plan_file_path={self.plan_file_path}")
-            self._persist_plan_mode_state()
-            return self.plan_file_path
-
-        plan_dir = os.path.join(self._resolve_workspace_root(), ".datus", "plans")
-        os.makedirs(plan_dir, exist_ok=True)
-        # Short id keeps the path human-friendly; uuid4 has 122 bits of
-        # entropy, so 8 hex chars (32 bits) is still ample for collision
-        # avoidance within a project's plans directory.
-        self.plan_file_path = os.path.join(plan_dir, f"{uuid.uuid4().hex[:8]}.md")
-        # Pre-create an empty plan file so the LLM can read/edit it on the
-        # first turn (it commonly probes with ``read_file`` before writing).
         try:
-            with open(self.plan_file_path, "w", encoding="utf-8") as _f:
-                pass
-        except OSError as exc:
-            logger.warning(f"Failed to pre-create plan file {self.plan_file_path}: {exc}")
-        logger.info(f"Plan mode activated: plan_file_path={self.plan_file_path}")
-        self._persist_plan_mode_state()
-        return self.plan_file_path
+            if not local_write_tools:
+                raise RuntimeError("no local write_file or edit_file tool is available")
+            if not isinstance(filesystem, FilesystemFuncTool):
+                raise RuntimeError("the local filesystem tool is unavailable")
+
+            # Retain the same draft across confirmation, toggles, and resumed turns.
+            workspace_root = Path(self._resolve_workspace_root()).expanduser()
+            if self.plan_file_path:
+                draft = resolve_plan_path(Path(self.plan_file_path), workspace_root)
+            else:
+                draft = workspace_root.resolve() / ".datus" / "plans" / f"{uuid.uuid4().hex[:8]}.md"
+            resolved = filesystem.classify_path_policy(str(draft))
+            # External paths require a separate permission interaction.
+            if resolved.zone == PathZone.EXTERNAL:
+                raise RuntimeError("the plan file requires external filesystem permission")
+            error = filesystem._write_path_error(resolved)
+            if error is not None:
+                raise RuntimeError(error.error)
+
+            path = resolved.resolved
+            exists = path.exists()
+            if exists:
+                if not path.is_file() or not os.access(path, os.W_OK):
+                    raise RuntimeError(f"the plan path is not a writable file: {path}")
+            # edit_file requires a nonempty match in an existing draft.
+            if not exists or ("edit_file" in local_write_tools and not path.stat().st_size):
+                local_write_tools.discard("edit_file")
+            if not local_write_tools:
+                raise RuntimeError("local write_file is required to create or populate an empty plan file")
+
+            require_tool_scope = getattr(getattr(self, "execution_scope", None), "require_tool_scope", None)
+            if require_tool_scope is not None:
+                scope_error: ToolScopeDenied | None = None
+                for tool_name in sorted(local_write_tools):
+                    try:
+                        require_tool_scope(f"filesystem_tools.{tool_name}", {"path": str(path)})
+                    except ToolScopeDenied as exc:
+                        scope_error = exc
+                    else:
+                        break
+                else:
+                    raise RuntimeError(str(scope_error)) from scope_error
+
+            if not exists:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # Exclusive creation protects a draft created concurrently.
+                path.touch(exist_ok=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if required:
+                if self.is_in_plan_mode():
+                    self.deactivate_plan_mode()
+                raise RuntimeError(f"Plan mode is unavailable for this turn: {exc}") from exc
+            logger.warning("Failed to prepare plan file: %s", exc)
+            return None
+
+        plan_path = str(path)
+        if not self.plan_mode_active or not self.plan_file_path:
+            self.workflow_prompt_sent = False
+        if not self.plan_mode_active or self.plan_file_path != plan_path:
+            self.plan_file_path = plan_path
+            self.plan_mode_active = True
+            self._persist_plan_mode_state()
+            logger.info("Plan mode activated: plan_file_path=%s", plan_path)
+        return plan_path
 
     def deactivate_plan_mode(self) -> None:
         """Turn plan mode off for this turn while preserving the plan file.
@@ -641,6 +678,9 @@ class AgenticNode(Node):
             return ""
 
         auto_execute_plan = bool(getattr(self.input, "auto_execute_plan", False))
+        tools = self._visible_tool_names()
+        task_tool = self.sub_agent_task_tool
+        can_explore = "task" in tools and task_tool is not None and "explore" in task_tool._get_available_types()
         try:
             rendered = get_prompt_manager(agent_config=self.agent_config).render_template(
                 template_name="plan_mode_system",
@@ -648,6 +688,8 @@ class AgenticNode(Node):
                 plan_file_path=self.plan_file_path,
                 workflow_prompt_sent=self.workflow_prompt_sent,
                 auto_execute_plan=auto_execute_plan,
+                can_explore=can_explore,
+                can_ask_user="ask_user" in tools,
             )
         except FileNotFoundError:
             logger.warning("plan_mode_system template not found, using inline fallback")
@@ -830,8 +872,8 @@ class AgenticNode(Node):
 
         return read_context_state(self)
 
-    def _get_plan_mode_tools(self) -> List[Tool]:
-        """Build the plan-mode func tools (``confirm_plan`` + ``todo_*``).
+    def _get_plan_mode_tools(self, *, include_confirmation: bool = True) -> List[Tool]:
+        """Build top-level todo tools and optionally the file-plan confirmation tool.
 
         - **Sub-agent** (``self._is_subagent is True``): returns ``[]``.
           Sub-agents are invoked by a parent agent that already owns planning,
@@ -857,17 +899,17 @@ class AgenticNode(Node):
         # the ``tools`` catch-all at hook time.
         if getattr(self, "plan_tool", None) is None:
             self.plan_tool = PlanTool(self._session, session_id=lambda: self.session_id)
-        if getattr(self, "confirm_plan_tool", None) is None:
-            self.confirm_plan_tool = ConfirmPlanTool(self)
         tools: List[Tool] = list(self.plan_tool.available_tools())
-        tools.extend(self.confirm_plan_tool.available_tools())
+        if include_confirmation:
+            if getattr(self, "confirm_plan_tool", None) is None:
+                self.confirm_plan_tool = ConfirmPlanTool(self)
+            tools.extend(self.confirm_plan_tool.available_tools())
         return tools
 
     def _register_plan_mode_tools(self) -> None:
-        """Mount missing plan tools for top-level nodes that support plan mode."""
-        if not type(self).ALLOW_PLAN_MODE or getattr(self, "_is_subagent", False):
-            return
-        self._mount_missing_tools(self._get_plan_mode_tools())
+        """Mount the planning tools supported by this node."""
+        if type(self).ALLOW_PLAN_MODE or type(self).ALLOW_TODO_TOOLS:
+            self._mount_missing_tools(self._get_plan_mode_tools(include_confirmation=type(self).ALLOW_PLAN_MODE))
 
     def _sync_plan_mode_state(self, user_input: Any, *, tools_prepared: bool = True) -> None:
         """Apply the requested mode once the turn can confirm a plan."""
@@ -878,8 +920,9 @@ class AgenticNode(Node):
             # A staged node has yet to register and scope its plan tools.
             return
         if plan_requested and "confirm_plan" in self._visible_tool_names():
-            self.activate_plan_mode()
-        elif self.is_in_plan_mode():
+            self.activate_plan_mode(required=True)
+            return
+        if self.is_in_plan_mode():
             self.deactivate_plan_mode()
 
     def _build_datasource_reminder(self, user_input: Any = None) -> str:
@@ -4006,10 +4049,26 @@ class AgenticNode(Node):
             prompt_version = getattr(self.input, "prompt_version", None)
             # Served from a per-session snapshot when available; rebuilt and
             # re-persisted on a cache miss or when the snapshot meta is stale.
-            ctx.system_instruction = self._get_session_system_prompt(
-                prompt_version=prompt_version,
-                template_context=template_context,
+            prompt_task = asyncio.create_task(
+                asyncio.to_thread(
+                    self._get_session_system_prompt,
+                    prompt_version=prompt_version,
+                    template_context=template_context,
+                )
             )
+            cancelled = False
+            while not prompt_task.done():
+                try:
+                    # The worker updates skill state and can write the session snapshot.
+                    # Finish those writes before releasing the node, even after repeated cancellation.
+                    await asyncio.wait({prompt_task})
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                if not prompt_task.cancelled():
+                    prompt_task.exception()
+                raise asyncio.CancelledError
+            ctx.system_instruction = prompt_task.result()
 
             # Compose the user prompt with a per-run override, if supplied.
             # Compare uses this to render its SQL evidence while preserving

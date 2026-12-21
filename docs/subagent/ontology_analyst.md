@@ -1,5 +1,8 @@
 # OntologyAnalyst Guide
 
+!!! info "Dosi semantic layer"
+    Ontologies are built and queried through [Dosi](https://dosi.datus.ai/), the Datus semantic layer. See the [Dosi ontology reference](https://dosi.datus.ai/reference/ontology/).
+
 ## Overview
 
 `ontology_analyst` is a built-in subagent for data questions over a datasource that has an [Apache Ossie](https://github.com/apache/ossie) ontology. It works like [AskMetrics](ask_metrics.md): it answers from the semantic layer and never writes raw SQL. It also reads the ontology, which gives it four kinds of information that the semantic model alone does not have:

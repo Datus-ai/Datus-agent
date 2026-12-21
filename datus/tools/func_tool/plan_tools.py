@@ -494,6 +494,16 @@ class PlanTool:
         )
 
 
+def resolve_plan_path(path: Path, workspace_root: Path) -> Path:
+    """Resolve a draft path, including legacy paths with a relative workspace prefix."""
+    if path.is_absolute():
+        return path
+    workspace_root = workspace_root.expanduser()
+    if not workspace_root.is_absolute() and path.is_relative_to(workspace_root):
+        path = path.relative_to(workspace_root)
+    return workspace_root.resolve() / path
+
+
 class ConfirmPlanTool:
     """Tool wrapping the user-facing ``confirm_plan`` call.
 
@@ -522,7 +532,7 @@ class ConfirmPlanTool:
           confirmation prompt outside the formal plan-mode workflow.
 
         Workflow:
-        - Read ``node.plan_file_path``; if missing, return an error so the
+        - Read ``node.plan_file_path``. Reject missing or blank plans so the
           LLM knows to write the plan first.
         - Push the plan content to the user as an assistant message.
         - Ask the user to either ``confirm`` or type free-text feedback.
@@ -547,7 +557,10 @@ class ConfirmPlanTool:
             )
 
         path = self.node.plan_file_path
-        if not path or not Path(path).exists():
+        plan_file = Path(path) if path else None
+        if plan_file is not None and not plan_file.is_absolute():
+            plan_file = resolve_plan_path(plan_file, Path(self.node._resolve_workspace_root()))
+        if plan_file is None or not plan_file.exists():
             return FuncToolResult(
                 success=0,
                 error=(
@@ -563,16 +576,19 @@ class ConfirmPlanTool:
             return FuncToolResult(success=0, error="interaction broker unavailable on node")
 
         try:
-            plan_md = Path(path).read_text(encoding="utf-8")
+            plan_md = plan_file.read_text(encoding="utf-8")
         except OSError as exc:
             return FuncToolResult(success=0, error=f"failed to read plan file: {exc}")
+
+        if not plan_md.strip():
+            return FuncToolResult(success=0, error="plan file is empty; write the plan before calling confirm_plan")
 
         preview = f"\n---\n\n{plan_md}"
         if broker is not None:
             await broker.send(content=preview, content_type="markdown", action_type="plan_preview")
 
         if auto_execute:
-            return self._confirmed_result(auto_confirmed=True)
+            return self._confirmed_result(str(plan_file), auto_confirmed=True)
 
         event = InteractionEvent(
             title="Plan",
@@ -594,7 +610,7 @@ class ConfirmPlanTool:
             user_choice = answers[0][0] or ""
 
         if user_choice == "confirm":
-            return self._confirmed_result(auto_confirmed=False)
+            return self._confirmed_result(str(plan_file), auto_confirmed=False)
 
         return FuncToolResult(
             result={
@@ -608,13 +624,13 @@ class ConfirmPlanTool:
             }
         )
 
-    def _confirmed_result(self, auto_confirmed: bool) -> FuncToolResult:
+    def _confirmed_result(self, plan_path: str, auto_confirmed: bool) -> FuncToolResult:
         """Exit plan mode and build the shared "plan approved" result.
 
         Used by both the interactive path (user clicked ``confirm``) and the
         auto-execute path (``auto_execute_plan=True`` on the node input).
         """
-        plan_path = self.node.plan_file_path
+        self.node.plan_file_path = plan_path
         self.node.deactivate_plan_mode()
         # Set a one-shot flag so the next user prompt carries an "execute
         # the confirmed plan" reminder in the enhanced section.

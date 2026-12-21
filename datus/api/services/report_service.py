@@ -12,7 +12,6 @@ which require a Postgres schema that has no agent-only counterpart.
 
 from __future__ import annotations
 
-import asyncio
 import datetime as _dt
 import json
 import re
@@ -36,8 +35,9 @@ logger = get_logger(__name__)
 REPORT_SLUG_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 
 
-# Share the read budget across all report service instances on this event loop.
+# Share each read budget across all report service instances on this event loop.
 _report_slots = RunVar[CapacityLimiter]("report_bundle_slots")
+_report_query_slots = RunVar[CapacityLimiter]("report_query_slots")
 
 
 def _report_slots_for_loop() -> CapacityLimiter:
@@ -45,6 +45,14 @@ def _report_slots_for_loop() -> CapacityLimiter:
     if slots is None:
         slots = CapacityLimiter(2)
         _report_slots.set(slots)
+    return slots
+
+
+def _report_query_slots_for_loop() -> CapacityLimiter:
+    slots = _report_query_slots.get(None)
+    if slots is None:
+        slots = CapacityLimiter(4)
+        _report_query_slots.set(slots)
     return slots
 
 
@@ -107,6 +115,14 @@ class ReportService:
     async def _read_detail(
         project_files_root: Path, report_slug: str, include_query_results: bool
     ) -> Result[ReportDetail]:
+        return await to_thread.run_sync(
+            ReportService._read_detail_sync, project_files_root, report_slug, include_query_results
+        )
+
+    @staticmethod
+    def _read_detail_sync(
+        project_files_root: Path, report_slug: str, include_query_results: bool
+    ) -> Result[ReportDetail]:
         report_dir = _resolve_report_dir(project_files_root, report_slug)
         if report_dir is None:
             return Result(
@@ -120,16 +136,14 @@ class ReportService:
         app_jsx_path = report_dir / "render" / "app.jsx"
         manifest_path = report_dir / "manifest.json"
 
-        exists = await asyncio.to_thread(app_jsx_path.is_file)
-        if not exists:
+        if not app_jsx_path.is_file():
             return Result(
                 success=False,
                 errorCode="REPORT_NOT_FOUND",
                 errorMessage=f"report {report_slug!r} not found",
             )
 
-        manifest_exists = await asyncio.to_thread(manifest_path.is_file)
-        if not manifest_exists:
+        if not manifest_path.is_file():
             return Result(
                 success=False,
                 errorCode="REPORT_NOT_FOUND",
@@ -137,7 +151,7 @@ class ReportService:
             )
 
         try:
-            manifest_text = await asyncio.to_thread(manifest_path.read_text, "utf-8")
+            manifest_text = manifest_path.read_text("utf-8")
             manifest = ArtifactManifest.model_validate(json.loads(manifest_text))
         except Exception as exc:
             logger.exception("Corrupt manifest.json for %s: %s", report_slug, exc)
@@ -148,7 +162,7 @@ class ReportService:
             )
 
         try:
-            file_paths: List[Path] = await asyncio.to_thread(_iter_artifact_files, report_dir)
+            file_paths = _iter_artifact_files(report_dir)
         except OSError as exc:
             logger.exception("Failed walking reports/%s: %s", report_slug, exc)
             return Result(success=False, errorCode="REPORT_NOT_FOUND", errorMessage=str(exc))
@@ -159,9 +173,9 @@ class ReportService:
         for path in file_paths:
             try:
                 content = (
-                    (await asyncio.to_thread(path.read_bytes)).decode("utf-8")
+                    path.read_bytes().decode("utf-8")
                     if include_query_results
-                    else await asyncio.to_thread(read_preview_file, path, path.relative_to(report_dir).as_posix())
+                    else read_preview_file(path, path.relative_to(report_dir).as_posix())
                 )
             except (OSError, ValueError) as exc:
                 logger.exception("Failed reading artifact file %s for %s: %s", path, report_slug, exc)
@@ -184,7 +198,7 @@ class ReportService:
             )
 
         try:
-            mtime = await asyncio.to_thread(lambda: app_jsx_path.stat().st_mtime)
+            mtime = app_jsx_path.stat().st_mtime
             created_at: Optional[str] = _dt.datetime.fromtimestamp(mtime, tz=_dt.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )
@@ -221,7 +235,7 @@ class ReportService:
             return report_query_result(files, query_slug)
 
         try:
-            result = await to_thread.run_sync(read_result, limiter=_report_slots_for_loop())
+            result = await to_thread.run_sync(read_result, limiter=_report_query_slots_for_loop())
             return Result(success=True, data=result)
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("Cannot read report query %s/%s: %s", report_slug, query_slug, exc)

@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import shutil
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -38,6 +39,7 @@ class PromptManager:
     # SaaS servers where tenants come and go.
     _MAX_ENV_CACHE_SIZE: int = 128
     _env_cache: OrderedDict[str, Environment] = OrderedDict()
+    _env_cache_lock = threading.Lock()
 
     def __init__(
         self,
@@ -71,10 +73,11 @@ class PromptManager:
         Uses LRU eviction when the cache exceeds ``_MAX_ENV_CACHE_SIZE``.
         """
         cache_key = str(self.user_templates_dir)
-        env = self._env_cache.get(cache_key)
-        if env is not None:
-            self._env_cache.move_to_end(cache_key)
-            return env
+        with self._env_cache_lock:
+            env = self._env_cache.get(cache_key)
+            if env is not None:
+                self._env_cache.move_to_end(cache_key)
+                return env
         search_paths = [cache_key, str(self.default_templates_dir)]
         # SandboxedEnvironment, not Environment: ``search_paths[0]`` is the user
         # template dir (``{agent.home}/template``), which is user-writable AND
@@ -91,16 +94,23 @@ class PromptManager:
         # ``{% import %}`` / ``{% include %}`` resolve — none of the three may
         # change here.
         env = SandboxedEnvironment(loader=FileSystemLoader(search_paths), trim_blocks=True, lstrip_blocks=True)
-        self._env_cache[cache_key] = env
-        if len(self._env_cache) > self._MAX_ENV_CACHE_SIZE:
-            self._env_cache.popitem(last=False)
+        with self._env_cache_lock:
+            # A concurrent miss may have already populated this key during construction.
+            cached_env = self._env_cache.get(cache_key)
+            if cached_env is not None:
+                self._env_cache.move_to_end(cache_key)
+                return cached_env
+            self._env_cache[cache_key] = env
+            if len(self._env_cache) > self._MAX_ENV_CACHE_SIZE:
+                self._env_cache.popitem(last=False)
         logger.debug(f"Template search paths: {search_paths}")
         return env
 
     @classmethod
     def clear_env_cache(cls) -> None:
         """Remove all cached Jinja2 environments."""
-        cls._env_cache.clear()
+        with cls._env_cache_lock:
+            cls._env_cache.clear()
 
     @classmethod
     def invalidate_env(cls, user_templates_dir: str) -> None:
@@ -109,7 +119,8 @@ class PromptManager:
         Args:
             user_templates_dir: The template directory path used as cache key.
         """
-        cls._env_cache.pop(user_templates_dir, None)
+        with cls._env_cache_lock:
+            cls._env_cache.pop(user_templates_dir, None)
 
     def _get_template_path(self, template_name: str, version: Optional[str] = None) -> Path:
         """

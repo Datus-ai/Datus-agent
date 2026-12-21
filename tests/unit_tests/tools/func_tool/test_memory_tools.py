@@ -85,6 +85,14 @@ class TestSurface:
 
 
 class TestReadMemory:
+    def test_description_documents_recall_boundary(self, tool):
+        read = next(item for item in tool.available_tools() if item.name == "read_memory")
+        description = " ".join(read.description.split())
+
+        assert "authoritative live read of this agent's persistent memory" in description
+        assert '"No memory entries are stored yet." ends the lookup' in description
+        assert "Do not search filesystem, git, databases, or shell tools" in description
+
     @pytest.mark.asyncio
     async def test_edit_can_recover_from_another_sessions_write(self, tool, tmp_path):
         stale_entry = "- Fiscal calendar: monthly"

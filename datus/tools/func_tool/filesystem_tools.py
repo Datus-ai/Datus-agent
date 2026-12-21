@@ -302,6 +302,18 @@ class FilesystemFuncTool(BaseTool):
             file_engine(resolved.resolved, getattr(self, "agent_config", None), allow_invalid=True)
         return resolved
 
+    def _write_path_error(self, resolved: ResolvedPath) -> Optional[FuncToolResult]:
+        """Check write policy and the mutation guard without opening the target."""
+        if self.read_only:
+            return self._read_only_reject(resolved)
+        if resolved.zone == PathZone.HIDDEN:
+            return self._not_found(resolved)
+        if self._strict and resolved.zone == PathZone.EXTERNAL:
+            return self._strict_reject(resolved)
+        if resolved.read_only:
+            return self._read_only_reject(resolved)
+        return self._mutation_guard_error(resolved.resolved)
+
     def _read_only_reject(self, resolved: ResolvedPath) -> FuncToolResult:
         """Reject writes to a read-only whitelist (e.g. the session compact archive)."""
         return FuncToolResult(
@@ -516,18 +528,10 @@ class FilesystemFuncTool(BaseTool):
             if self.read_only:
                 return self._read_only_reject(self.classify_path_policy(path))
             resolved = self._classify(path)
-            if resolved.zone == PathZone.HIDDEN:
-                return self._not_found(resolved)
-            if self._strict and resolved.zone == PathZone.EXTERNAL:
-                return self._strict_reject(resolved)
-            if resolved.read_only:
-                return self._read_only_reject(resolved)
-
+            error = self._write_path_error(resolved)
+            if error is not None:
+                return error
             target_path = resolved.resolved
-            guard_error = self._mutation_guard_error(target_path)
-            if guard_error is not None:
-                return guard_error
-
             try:
                 target_path.parent.mkdir(parents=True, exist_ok=True)
                 with _file_mutation_lock(target_path):
@@ -628,17 +632,10 @@ class FilesystemFuncTool(BaseTool):
                 return FuncToolResult(success=0, error="old_string must not be empty")
 
             resolved = self._classify(path)
-            if resolved.zone == PathZone.HIDDEN:
-                return self._not_found(resolved)
-            if self._strict and resolved.zone == PathZone.EXTERNAL:
-                return self._strict_reject(resolved)
-            if resolved.read_only:
-                return self._read_only_reject(resolved)
-
+            error = self._write_path_error(resolved)
+            if error is not None:
+                return error
             target_path = resolved.resolved
-            guard_error = self._mutation_guard_error(target_path)
-            if guard_error is not None:
-                return guard_error
             try:
                 # read -> replace -> write is one critical section. The agent framework dispatches
                 # tool calls with ``asyncio.gather``, so two edits of the same file can interleave:

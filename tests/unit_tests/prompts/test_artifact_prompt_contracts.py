@@ -15,11 +15,13 @@ from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
 from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
 from datus.agent.node.gen_visual_dashboard_agentic_node import GenVisualDashboardAgenticNode
 from datus.agent.node.gen_visual_report_agentic_node import GenVisualReportAgenticNode
+from datus.configuration.agent_config import DbConfig
 from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInput
 from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
 from datus.storage.metric.store import MetricRAG
 from datus.tools.func_tool._visual_artifact_cards import scan_render_cards
 from datus.tools.func_tool.context_search import ContextSearchTools
+from datus.tools.registry.contracts import tool_definition
 
 
 @pytest.fixture(params=[AskDashboardAgenticNode, AskReportAgenticNode], ids=["dashboard", "report"])
@@ -224,3 +226,98 @@ def test_visual_artifact_chart_card_examples_pass_render_validation():
         )
         assert result.issues == [], rel
         assert list(result.kinds.values()).count("chart") >= 1, rel
+
+
+@pytest.mark.parametrize("requested_slug", [None, "school_counts"], ids=["free-form", "studio-pinned"])
+def test_visual_artifact_tool_inventory_includes_metric_save_schema(visual_node_factory, requested_slug):
+    make_node, slug_field, (_, _, metric_save_name) = visual_node_factory
+    node = make_node(requested_slug, "semantic_tools.*")
+    tool = next(tool for tool in node.tools if tool.name == metric_save_name)
+    properties = tool.params_json_schema["properties"]
+    assert (slug_field in properties) is (requested_slug is None)
+
+    inventory = node._get_session_system_prompt().split("\n## Available tools\n", 1)[1].split("\n## ", 1)[0]
+    calls = re.findall(rf"`{metric_save_name}\(([^)]*)\)`", inventory)
+    assert calls, f"Available tools must document the mounted {metric_save_name} signature"
+    assert all(bool(re.search(rf"\b{slug_field}\b", call)) == (slug_field in properties) for call in calls)
+
+
+def test_visual_artifact_has_one_datasource_footer_with_or_without_db_tools(
+    visual_node_factory, real_agent_config, monkeypatch
+):
+    real_agent_config.services.datasources["other_schools"] = DbConfig(type="sqlite", uri=":memory:")
+    make_node, _, _ = visual_node_factory
+    node = make_node(None, "semantic_tools.*")
+
+    # Artifact initialization needs a DB provider. Simulate its absence only
+    # at the prompt boundary, after the real artifact tools are mounted.
+    db_prompt = node._get_session_system_prompt()
+    monkeypatch.setattr(node, "db_func_tool", None)
+    monkeypatch.setattr(node, "tools", [tool for tool in node.tools if tool_definition(tool).category != "db_tools"])
+    assert "execute_sql" not in {tool.name for tool in node.tools}
+    prompts = {"with DB tools": db_prompt, "no DB tools": node._get_session_system_prompt()}
+    datasource_lines = {
+        mode: re.findall(r"^\s*-\s+Available datasources:\s*(.+)$", prompt, re.M) for mode, prompt in prompts.items()
+    }
+    expected = {"california_schools (sqlite)", "other_schools (sqlite)"}
+    assert all(set(line.split(", ")) == expected for lines in datasource_lines.values() for line in lines)
+    counts = {mode: len(lines) for mode, lines in datasource_lines.items()}
+    assert counts == {"with DB tools": 1, "no DB tools": 1}, f"Datasource block counts: {counts}"
+
+
+@pytest.fixture
+def dashboard_node(real_agent_config, mock_llm_create):
+    name = "gen_visual_dashboard"
+    node = GenVisualDashboardAgenticNode(
+        node_id=name, description=name, node_type=name, agent_config=real_agent_config, node_name=name
+    )
+    node._prepare_artifacts(GenVisualDashboardNodeInput(user_message="Show school counts"))
+    node._prepare_turn_tools()
+    return node
+
+
+@pytest.fixture
+def dashboard_prompt(dashboard_node):
+    return dashboard_node._get_session_system_prompt()
+
+
+def test_dashboard_instructions_are_self_contained(dashboard_node, dashboard_prompt):
+    normalized = " ".join(dashboard_prompt.split())
+    assert "save_metric_query_template" in {tool.name for tool in dashboard_node.tools}
+    assert re.search(r"Call `save_metric_query_template\([^`]*\bparams, sample_params\b[^`]*\)`", normalized)
+    assert "declare params as [{name,type,required}] and supply sample_params for trial execution" in normalized
+    assert "View-time execution reads the saved recipe" in normalized
+    stale = [
+        text
+        for text in (
+            "A report uses literal values only.",
+            "no other subagent shares these tools",
+            "see `save_query` there",
+        )
+        if text in normalized
+    ]
+    assert stale == [], f"Dashboard contains stale or cross-prompt instructions: {stale}"
+
+
+def test_dashboard_render_guidance_and_canonical_jsx_use_source_neutral_hook(dashboard_prompt):
+    common = files("datus.prompts").joinpath("prompt_templates", "_visual_artifact_common.j2").read_text()
+    jsx = re.findall(r"^```jsx\n(.*?)^```", common, re.M | re.S)
+    example_hooks = {hook for example in jsx for hook in re.findall(r"\b(useQuery(?:Sql)?)\s*\(", example)}
+    render_guidance = " ".join(dashboard_prompt.split())
+    # Accept a legacy hook mention when it is explicitly documented as a compatibility alias.
+    render_guidance = re.sub(
+        r"useQuerySql[`)]?\s+(?:remains|is|still works)\b[^.]*?\b(?:compatib\w*|legacy|alias)\b",
+        "",
+        render_guidance,
+        flags=re.I,
+    )
+    observed = {
+        "canonical JSX hooks": sorted(example_hooks),
+        "recommends useQuery": bool(re.search(r"\buseQuery\b", render_guidance)),
+        "legacy hook references outside compatibility notes": render_guidance.count("useQuerySql"),
+    }
+    assert observed == {
+        "canonical JSX hooks": ["useQuery"],
+        "recommends useQuery": True,
+        "legacy hook references outside compatibility notes": 0,
+    }

@@ -17,7 +17,8 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     ALLOW_WEB_TOOLS: ClassVar[bool] = False
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = False
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
-    ALLOW_PLAN_MODE: ClassVar[bool] = True
+    ALLOW_PLAN_MODE: ClassVar[bool] = False
+    ALLOW_TODO_TOOLS: ClassVar[bool] = True
 
     DB_READ_ONLY: ClassVar[bool] = True
     FILESYSTEM_READ_ONLY: ClassVar[bool] = True
@@ -89,6 +90,8 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
 
 
 class AnalyticsBuilderAgenticNode(AnalyticsExplorerAgenticNode):
+    ALLOW_PLAN_MODE: ClassVar[bool] = True
+
     DB_READ_ONLY: ClassVar[bool] = True
     FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
