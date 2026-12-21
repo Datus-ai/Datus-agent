@@ -594,6 +594,8 @@ def test_native_project_export_keeps_empty_model_secret_default_disabled(search_
     "document,services",
     [
         ({"context_dev_api_key": 728193950671}, {}),
+        ({"context_dev_api_key": True}, {}),
+        ({"context_dev_api_key": [_KEY]}, {}),
         ({"tavily_api_key": 728193950671}, {}),
         (
             {},
@@ -601,7 +603,7 @@ def test_native_project_export_keeps_empty_model_secret_default_disabled(search_
         ),
     ],
 )
-def test_native_project_export_rejects_nonstring_scalar_credentials(search_service, tmp_path, document, services):
+def test_native_project_export_rejects_unsupported_secret_values(search_service, tmp_path, document, services):
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
@@ -625,6 +627,9 @@ def test_native_project_export_rejects_nonstring_scalar_credentials(search_servi
         check=False,
     )
     assert process.returncode == 1
+    assert "secret scan failed" in process.stdout + process.stderr
+    assert _KEY not in process.stdout + process.stderr
+    assert repr(_KEY) not in process.stdout + process.stderr
     assert "728193950671" not in process.stdout + process.stderr
     assert not (project / "numeric_secret.zip").exists()
     assert config.read_bytes() == original
