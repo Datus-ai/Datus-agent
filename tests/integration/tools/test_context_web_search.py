@@ -170,6 +170,14 @@ async def test_context_reaches_registered_tool_and_preserves_canonical_results(s
             [{"title": _ROW["title"], "url": _ROW["url"], "snippet": "Description", "age": None}],
         ),
         (
+            {"results": [{**_ROW, "highlights": ["", ""]}]},
+            [{"title": _ROW["title"], "url": _ROW["url"], "snippet": "Description", "age": None}],
+        ),
+        (
+            {"results": [{**_ROW, "highlights": ["  ", "\t\n"]}]},
+            [{"title": _ROW["title"], "url": _ROW["url"], "snippet": "Description", "age": None}],
+        ),
+        (
             {"results": [{**_ROW, "highlights": ["A" * 600]}]},
             [{"title": _ROW["title"], "url": _ROW["url"], "snippet": "A" * 500 + "…", "age": None}],
         ),
