@@ -1634,6 +1634,7 @@ execution:
       paths:
         - datus/agent/node/
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/ci/test_skill_stream.py
         - tests/unit_tests/ci/test_llm_skill_fixture.py
         - tests/unit_tests/agent/
@@ -1649,6 +1650,7 @@ execution:
       paths:
         - datus/agent/
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/ci/test_skill_stream.py
         - tests/unit_tests/ci/test_llm_skill_fixture.py
         - tests/unit_tests/agent/
@@ -1771,6 +1773,7 @@ execution:
       paths:
         - datus/models/
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
@@ -1784,6 +1787,7 @@ execution:
       paths:
         - datus/observability/
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/models/
@@ -1889,6 +1893,7 @@ execution:
       paths:
         - datus/tools/func_tool/
       targets:
+        - tests/unit_tests/ci/test_hana_nightly_runner.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
@@ -2167,6 +2172,7 @@ execution:
         - datus/models/sdk_patches.py
         - datus/models/observed_model.py
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/models/
         - tests/unit_tests/observability/
@@ -2517,6 +2523,7 @@ execution:
         - datus/tools/func_tool/semantic_tools.py
         - datus/tools/func_tool/generation_tools.py
       targets:
+        - tests/unit_tests/ci/test_hana_nightly_runner.py
         - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/api/hooks/test_metric_hooks.py

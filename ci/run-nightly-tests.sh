@@ -21,7 +21,13 @@ PROVIDER_COVERAGE_MANIFEST_FINALIZED=0
 NIGHTLY_TRACE_REFERENCES_FILE="${NIGHTLY_TRACE_REFERENCES_FILE:-nightly-trace-references.jsonl}"
 NIGHTLY_TRACE_SUMMARY_FILE="${NIGHTLY_TRACE_SUMMARY_FILE:-nightly-trace-summary.jsonl}"
 NIGHTLY_PROCESS_DIAGNOSTICS_FILE="${NIGHTLY_PROCESS_DIAGNOSTICS_FILE:-nightly-process-diagnostics.json}"
+NIGHTLY_PROCESS_EVIDENCE_ROOT="${NIGHTLY_PROCESS_EVIDENCE_DIR:-nightly-process-evidence}"
+# Early exits must never collect existing files from the configured parent.
+NIGHTLY_PROCESS_EVIDENCE_DIR=""
+NIGHTLY_PROCESS_EVALUATION_FILE="${NIGHTLY_PROCESS_EVALUATION_FILE:-nightly-process-evaluation.jsonl}"
+NIGHTLY_PROCESS_SUMMARY_FILE="${NIGHTLY_PROCESS_SUMMARY_FILE:-nightly-process-evaluation-summary.json}"
 NIGHTLY_TRACE_DIAGNOSTICS_FINALIZED=0
+NIGHTLY_PROCESS_EVALUATION_FINALIZED=0
 test_exit_code=0
 last_command_exit_code=0
 NIGHTLY_GROUP_FILTER="${NIGHTLY_GROUP_FILTER:-}"
@@ -42,6 +48,24 @@ UNIT_TEST_HOME="${NIGHTLY_UNIT_TEST_HOME:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-
 UNIT_TEST_PROJECT_ROOT="${NIGHTLY_UNIT_TEST_PROJECT_ROOT:-${UNIT_TEST_HOME}/workspace}"
 NIGHTLY_PYTEST_BASETEMP="${NIGHTLY_PYTEST_BASETEMP:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-agent-nightly-pytest-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-0}}"
 AGENT_TEST_CONFIG_BACKUP="${AGENT_TEST_CONFIG_BACKUP:-${TMPDIR:-/tmp}/datus-agent-nightly-config-${GITHUB_RUN_ID:-$$}.bak}"
+# Tests change their working directory (e.g. monkeypatch.chdir into a temporary
+# project). Resolve diagnostic outputs once so every pytest process writes to
+# the same files in the repository root.
+nightly_absolute_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "${REPO_ROOT}/$1" ;;
+  esac
+}
+NIGHTLY_TRACE_REFERENCES_FILE="$(nightly_absolute_path "$NIGHTLY_TRACE_REFERENCES_FILE")"
+NIGHTLY_TRACE_SUMMARY_FILE="$(nightly_absolute_path "$NIGHTLY_TRACE_SUMMARY_FILE")"
+NIGHTLY_PROCESS_DIAGNOSTICS_FILE="$(nightly_absolute_path "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE")"
+NIGHTLY_PROCESS_EVIDENCE_ROOT="$(nightly_absolute_path "$NIGHTLY_PROCESS_EVIDENCE_ROOT")"
+NIGHTLY_PROCESS_EVALUATION_FILE="$(nightly_absolute_path "$NIGHTLY_PROCESS_EVALUATION_FILE")"
+NIGHTLY_PROCESS_SUMMARY_FILE="$(nightly_absolute_path "$NIGHTLY_PROCESS_SUMMARY_FILE")"
+# One identifier per nightly execution keys each per-attempt process record.
+DATUS_NIGHTLY_RUN_ID="${DATUS_NIGHTLY_RUN_ID:-${GITHUB_RUN_ID:-local-$$}-${GITHUB_RUN_ATTEMPT:-0}}"
+export DATUS_NIGHTLY_RUN_ID NIGHTLY_PROCESS_EVIDENCE_DIR NIGHTLY_PROCESS_EVALUATION_FILE NIGHTLY_PROCESS_SUMMARY_FILE
 export LOG_FILE NIGHTLY_MANIFEST_FILE NIGHTLY_FAILURE_CLASSIFICATION_FILE PROVIDER_COVERAGE_MANIFEST_FILE NIGHTLY_TRACE_REFERENCES_FILE NIGHTLY_TRACE_SUMMARY_FILE NIGHTLY_PROCESS_DIAGNOSTICS_FILE NIGHTLY_HOME NIGHTLY_PROJECT_ROOT UNIT_TEST_HOME NIGHTLY_PYTEST_BASETEMP NIGHTLY_STARTED_AT EXTERNAL_REPOS_ROOT UV_CACHE_DIR
 
 NIGHTLY_PYTEST_ROOTS=(tests/integration tests/regression)
@@ -753,6 +777,8 @@ prepare_nightly_langfuse_tracing() {
   log "Langfuse tracing enabled for nightly suites: base_url=$LANGFUSE_BASE_URL"
 }
 
+# Core Real Model Tests is intentionally absent: its fixtures build AgentConfig
+# without observability (local telemetry only), so it never exports a trace.
 nightly_trace_expected_for_group() {
   case "$1" in
     "Gen Agent Tests" | \
@@ -811,6 +837,63 @@ collect_nightly_trace_diagnostics() {
     echo "WARNING: nightly trace diagnostics collection failed; continuing because trace diagnostics are non-blocking." | tee -a "$LOG_FILE" >&2
     return 0
   fi
+}
+
+# Resolve symlinks before checking the configured parent against protected roots.
+canonical_path() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+validate_process_evidence_dir() {
+  local target protected
+  case "$1" in
+    /*) ;;
+    *) echo "Refusing to use relative process evidence directory: '${1}'" >&2; return 1 ;;
+  esac
+  case "/${1}/" in
+    */../* | */./*) echo "Refusing to use process evidence directory with '.' or '..': $1" >&2; return 1 ;;
+  esac
+  target="$(canonical_path "$1")" || return 1
+  if [ "$target" = "/" ]; then
+    echo "Refusing to use process evidence directory: $1" >&2
+    return 1
+  fi
+  for protected in "${HOME:-}" "${REPO_ROOT:-}" "${WORKSPACE_ROOT:-}"; do
+    [ -n "$protected" ] || continue
+    protected="$(canonical_path "$protected")" || return 1
+    if [ "$protected" = "$target" ] || [[ "$protected" == "$target"/* ]]; then
+      echo "Refusing to use process evidence directory that contains $protected: $1" >&2
+      return 1
+    fi
+  done
+  printf '%s\n' "$target"
+}
+
+collect_nightly_process_evaluation() {
+  if [ "$NIGHTLY_PROCESS_EVALUATION_FINALIZED" = "1" ]; then
+    return 0
+  fi
+  NIGHTLY_PROCESS_EVALUATION_FINALIZED=1
+  if [ -z "${NIGHTLY_PROCESS_EVIDENCE_DIR:-}" ]; then
+    log "Process evaluation skipped: no process evidence directory."
+    return 0
+  fi
+
+  local python_cmd=(python3)
+  if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+    python_cmd=("${REPO_ROOT}/.venv/bin/python")
+  fi
+  # Independent of the trace summary: a missing trace file only drops the
+  # "observed" signal, and failures here never change the nightly result.
+  (cd "$REPO_ROOT" && "${python_cmd[@]}" ci/collect_nightly_process_evaluation.py \
+    --evidence-dir "$NIGHTLY_PROCESS_EVIDENCE_DIR" \
+    --trace-summary-jsonl "$NIGHTLY_TRACE_SUMMARY_FILE" \
+    --output-jsonl "$NIGHTLY_PROCESS_EVALUATION_FILE" \
+    --summary-json "$NIGHTLY_PROCESS_SUMMARY_FILE") 2>>"$LOG_FILE" | tee -a "$LOG_FILE"
+  if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+    echo "WARNING: nightly process evaluation failed; continuing because process diagnostics are non-blocking." | tee -a "$LOG_FILE" >&2
+  fi
+  return 0
 }
 
 nightly_kb_ready_dir() {
@@ -1055,6 +1138,7 @@ cleanup_all() {
     provider_coverage_finalize
     failure_classification_finalize
     collect_nightly_trace_diagnostics
+    collect_nightly_process_evaluation
   fi
   restore_agent_test_config
   rm -f "$AGENT_TEST_CONFIG_BACKUP"
@@ -1295,6 +1379,7 @@ run_logged_unfiltered() {
     DATUS_NIGHTLY_SUITE_NAME="$group_name" \
     DATUS_NIGHTLY_TRACE_EXPECTED="$trace_expected" \
     DATUS_NIGHTLY_TRACE_REFERENCES_FILE="$NIGHTLY_TRACE_REFERENCES_FILE" \
+    DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR="${NIGHTLY_PROCESS_EVIDENCE_DIR:-}" \
     "$@" 2>&1 | tee -a "$LOG_FILE"
   local cmd_status=${PIPESTATUS[0]}
   local ended_at
@@ -1371,6 +1456,7 @@ run_logged_warn_only_unfiltered() {
     DATUS_NIGHTLY_SUITE_NAME="$group_name" \
     DATUS_NIGHTLY_TRACE_EXPECTED="$trace_expected" \
     DATUS_NIGHTLY_TRACE_REFERENCES_FILE="$NIGHTLY_TRACE_REFERENCES_FILE" \
+    DATUS_NIGHTLY_PROCESS_EVIDENCE_DIR="${NIGHTLY_PROCESS_EVIDENCE_DIR:-}" \
     "$@" 2>&1 | tee -a "$LOG_FILE"
   local cmd_status=${PIPESTATUS[0]}
   local ended_at
@@ -2171,7 +2257,21 @@ fi
 
 NIGHTLY_STARTED_AT="$(utc_now)"
 export NIGHTLY_STARTED_AT
-rm -f "$NIGHTLY_TRACE_REFERENCES_FILE" "$NIGHTLY_TRACE_SUMMARY_FILE" "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE"
+rm -f "$NIGHTLY_TRACE_REFERENCES_FILE" "$NIGHTLY_TRACE_SUMMARY_FILE" "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
+  "$NIGHTLY_PROCESS_EVALUATION_FILE" "$NIGHTLY_PROCESS_SUMMARY_FILE"
+# Process evidence is diagnostic. Keep each run isolated for collection and
+# artifact upload, even when concurrent runs share an existing parent.
+if evidence_root="$(validate_process_evidence_dir "$NIGHTLY_PROCESS_EVIDENCE_ROOT")" &&
+    mkdir -p "$evidence_root" &&
+    NIGHTLY_PROCESS_EVIDENCE_DIR="$(mktemp -d "$evidence_root/run.XXXXXXXX")"; then
+  if [ -n "${GITHUB_OUTPUT:-}" ] && [[ "$NIGHTLY_PROCESS_EVIDENCE_DIR" =~ ^[a-zA-Z0-9_./\ -]+$ ]]; then
+    printf 'process_evidence=%s/*.json\n' "$NIGHTLY_PROCESS_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
+  fi
+else
+  log "WARNING: process evidence disabled; cannot create a run directory under $NIGHTLY_PROCESS_EVIDENCE_ROOT"
+  NIGHTLY_PROCESS_EVIDENCE_DIR=""
+fi
+export NIGHTLY_PROCESS_EVIDENCE_DIR
 
 prepare_nightly_case_scope || exit 1
 manifest_init
@@ -2182,6 +2282,7 @@ log "Nightly failure classification: $NIGHTLY_FAILURE_CLASSIFICATION_FILE"
 log "Nightly trace references: $NIGHTLY_TRACE_REFERENCES_FILE"
 log "Nightly trace summary: $NIGHTLY_TRACE_SUMMARY_FILE"
 log "Nightly process diagnostics: $NIGHTLY_PROCESS_DIAGNOSTICS_FILE"
+log "Nightly process evaluation: $NIGHTLY_PROCESS_EVALUATION_FILE ($NIGHTLY_PROCESS_SUMMARY_FILE)"
 log "DB_ADAPTERS_ROOT=$DB_ADAPTERS_ROOT"
 log "BI_ADAPTERS_ROOT=$BI_ADAPTERS_ROOT"
 log "SCHEDULER_ADAPTERS_ROOT=$SCHEDULER_ADAPTERS_ROOT"
@@ -2345,6 +2446,7 @@ if [ -n "${PRODUCT_EXECUTION_DIR:-}" ]; then
 fi
 
 collect_nightly_trace_diagnostics
+collect_nightly_process_evaluation
 if [ -z "$NIGHTLY_GROUP_FILTER" ] && [ -z "${PRODUCT_TEST_BASE_REF:-}" ]; then
   run_logged_unfiltered "Required E2E Evidence" uv run --no-sync python ci/harness/verify_nightly_e2e.py --manifest "$NIGHTLY_MANIFEST_FILE" --traces "$NIGHTLY_TRACE_SUMMARY_FILE"
 fi
@@ -2360,6 +2462,8 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "nightly_trace_references_file=$NIGHTLY_TRACE_REFERENCES_FILE" >> "$GITHUB_OUTPUT"
   echo "nightly_trace_summary_file=$NIGHTLY_TRACE_SUMMARY_FILE" >> "$GITHUB_OUTPUT"
   echo "nightly_process_diagnostics_file=$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" >> "$GITHUB_OUTPUT"
+  echo "nightly_process_evaluation_file=$NIGHTLY_PROCESS_EVALUATION_FILE" >> "$GITHUB_OUTPUT"
+  echo "nightly_process_summary_file=$NIGHTLY_PROCESS_SUMMARY_FILE" >> "$GITHUB_OUTPUT"
   echo "test_exit_code=$test_exit_code" >> "$GITHUB_OUTPUT"
 fi
 

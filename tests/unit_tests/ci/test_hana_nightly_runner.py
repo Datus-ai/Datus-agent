@@ -11,6 +11,28 @@ import pytest
 from tests.unit_tests.ci.test_hive_nightly_runner import ROOT, SCRIPT
 
 
+@pytest.mark.parametrize("communication_budget", [60, 75])
+def test_hana_verification_uses_the_communication_budget_for_native_queries(tmp_path, communication_budget):
+    from unittest.mock import patch
+
+    from pydantic import BaseModel
+
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+    from tests.integration.tools.test_hana_semantic_verification import _verification_config
+
+    class ProbeConfig(BaseModel):
+        timeout_seconds: int = 5
+        communication_timeout_seconds: int
+
+    probe = ProbeConfig(communication_timeout_seconds=communication_budget)
+    config = _verification_config(tmp_path, probe)
+    with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
+        semantic = SemanticTools(agent_config=config)
+    runtime = semantic.runtime_connection_config()
+    assert runtime.timeout_seconds == communication_budget
+    assert probe.timeout_seconds == 5
+
+
 def _source(name):
     if f"{name}() {{" in SCRIPT.read_text():
         source = SCRIPT.read_text()
