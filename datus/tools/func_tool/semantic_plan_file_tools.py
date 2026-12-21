@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -601,6 +601,13 @@ class PreparedSemanticPlan:
         return {"filePath": self.path, "oldText": self.baseline_text, "newText": self.new_text}
 
 
+@dataclass(frozen=True)
+class SemanticPlanOutcome:
+    accepted: PreparedSemanticPlan
+    applied_revision: str | None
+    recorded_text: str | None = None
+
+
 def _model_content(path: Path) -> tuple[bytes | None, str | None]:
     try:
         content = path.read_bytes()
@@ -642,6 +649,7 @@ class SemanticPlanFileTools:
         path_allowed: Callable[[Path], bool] | None = None,
         model_path_allowed: Callable[[Path], bool] | None = None,
         model_live_path: Callable[[Path], Path] | None = None,
+        pending_outcomes: dict[str, SemanticPlanOutcome] | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self._target_state = target_state
@@ -654,7 +662,7 @@ class SemanticPlanFileTools:
         self._revisions: dict[str, int] = {}
         self._write_lock = RLock()
         self._review_commits: set[asyncio.Task[FuncToolResult]] = set()
-        self._pending_outcome: bool | None = None
+        self._pending_outcomes = pending_outcomes if pending_outcomes is not None else {}
         self.reset_turn()
 
     def reset_turn(self) -> None:
@@ -969,7 +977,7 @@ class SemanticPlanFileTools:
             else:
                 self._revision = max(self._revision, prepared.revision)
                 self._saved = prepared
-                self._pending_outcome = None
+                self._pending_outcomes.pop(prepared.path, None)
             return FuncToolResult(
                 result={"path": prepared.path, "revision": prepared.revision, "counts": prepared.counts}
             )
@@ -1010,46 +1018,63 @@ class SemanticPlanFileTools:
     def record_outcome(self, *, completed: bool) -> None:
         """Record actual model state after validation/sync, leaving the review snapshot intact."""
         with self._write_lock:
-            saved = self._saved
+            saved, self._saved = self._saved, None
             if saved is None or saved.model_path is None:
                 return
-            if self._pending_outcome is not None:
-                completed = self._pending_outcome
-            self._pending_outcome = None
-            try:
-                target = self.project_root / saved.path
-                if not target.resolve(strict=False).is_relative_to(self.project_root):
-                    raise ValueError("Semantic plan path must stay inside the project workspace")
+            applied_revision = None
+            if completed:
+                state = self._target_state
+                model_file = json.loads(saved.new_text)["plan"]["model_file"]
+                if (
+                    state is None
+                    or not state.selected_path
+                    or Path(state.selected_path) != self.project_root / model_file
+                    or not state.artifact_sha256
+                ):
+                    raise ValueError("The semantic model target changed before its plan outcome could be recorded")
+                applied_revision = state.artifact_sha256
+            outcome = SemanticPlanOutcome(saved, applied_revision)
+            self._pending_outcomes[saved.path] = outcome
+            self._write_outcome(outcome)
+
+    def _write_outcome(self, outcome: SemanticPlanOutcome) -> None:
+        saved = outcome.accepted
+        try:
+            target = self.project_root / saved.path
+            if not target.resolve(strict=False).is_relative_to(self.project_root):
+                raise ValueError("Semantic plan path must stay inside the project workspace")
+            text = outcome.recorded_text
+            if text is None:
                 graph = json.loads(saved.new_text)
-                graph["plan"]["execution"] = "completed" if completed else "not_applied"
-                if completed:
+                graph["plan"]["execution"] = "not_applied"
+                if outcome.applied_revision is not None:
                     model_file = graph["plan"]["model_file"]
-                    live_path = (self.project_root / model_file).resolve()
-                    state = self._target_state
-                    if state is None or state.selected_path != str(live_path):
-                        raise ValueError("The semantic model target changed before its plan outcome could be recorded")
-                    content, revision = _model_content(live_path)
-                    if content is None or revision != state.artifact_sha256:
+                    model_path = self.project_root / model_file
+                    if model_path.resolve() != model_path:
+                        raise ValueError("The semantic model path changed before its plan outcome could be recorded")
+                    content, revision = _model_content(model_path)
+                    if content is None or revision != outcome.applied_revision:
                         raise ValueError(
                             "The validated semantic model changed before its plan outcome could be recorded"
                         )
+                    graph["plan"]["execution"] = "completed"
                     graph["applied"] = _model_graph(content, graph["model"], model_file)
-                with _plan_mutation_lock(target):
-                    if not target.is_file() or target.read_text(encoding="utf-8") != saved.new_text:
-                        raise ValueError("The accepted semantic plan changed before its outcome could be recorded")
-                    atomic_write_text(target, _graph_text(graph))
-            except OSError:
-                self._pending_outcome = completed
-                raise
-            finally:
-                if self._pending_outcome is None:
-                    self._saved = None
+                text = _graph_text(graph)
+                self._pending_outcomes[saved.path] = replace(outcome, recorded_text=text)
+            with _plan_mutation_lock(target):
+                if not target.is_file() or target.read_text(encoding="utf-8") != saved.new_text:
+                    raise ValueError("The accepted semantic plan changed before its outcome could be recorded")
+                atomic_write_text(target, text)
+        except ValueError:
+            self._pending_outcomes.pop(saved.path)
+            raise
+        self._pending_outcomes.pop(saved.path)
 
     def retry_pending_outcome(self) -> None:
-        """Retry a plan write before releasing the turn state it depends on."""
+        """Retry ancillary plan writes without blocking a later authoring turn."""
         with self._write_lock:
-            if self._pending_outcome is not None:
+            for outcome in tuple(self._pending_outcomes.values()):
                 try:
-                    self.record_outcome(completed=self._pending_outcome)
-                except ValueError as exc:
+                    self._write_outcome(outcome)
+                except (OSError, ValueError) as exc:
                     logger.warning("Could not record semantic plan outcome: %s", exc)

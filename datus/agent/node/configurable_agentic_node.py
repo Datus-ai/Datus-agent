@@ -49,7 +49,7 @@ from datus.schemas.action_history import ActionHistory
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput, ConfigurableNodeResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool.base import parse_tool_args, write_back_tool_args
-from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
+from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools, SemanticPlanOutcome
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.permission.permission_hooks import CompositeHooks
 from datus.tools.registry.contracts import tool_definition
@@ -180,6 +180,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self.spec = self.definition.spec
         self._uses_semantic_authoring = requests_semantic_authoring(self.spec.tools)
         self._semantic_authoring_session: SemanticAuthoringSession | None = None
+        self._pending_plan_outcomes: dict[str, SemanticPlanOutcome] = {}
         self._semantic_draft: SemanticAuthoringDraft | None = None
         self._semantic_draft_creating = False
         self._semantic_draft_completed = False
@@ -383,16 +384,17 @@ class ConfigurableAgenticNode(AgenticNode):
                 await self._semantic_authoring_session.semantic_plan_file_tool.finish_review_commits()
         finally:
             if (draft := self._semantic_draft) is not None:
+                session = self._semantic_authoring_session
                 try:
                     self._rollback_authoring()
-                    if self._semantic_authoring_session is not None:
-                        self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
+                    if session is not None:
+                        session.semantic_plan_file_tool.retry_pending_outcome()
                     draft.close()
                     self._semantic_draft = None
                     self._semantic_authoring_session = None
                     self._native_scope_identity = None
                 finally:
-                    await self._retire_database_tools()
+                    await self._retire_database_tools(authoring_session=session)
         self._semantic_draft_completed = False
         if self._semantic_authoring_session is not None:
             self._semantic_authoring_session.begin_turn()
@@ -539,8 +541,8 @@ class ConfigurableAgenticNode(AgenticNode):
             self._native_tools = self._tool_set.select(self.spec.tools)
             self._native_scope_identity = identity
 
-    async def _retire_database_tools(self) -> None:
-        semantic_db = getattr(self._semantic_authoring_session, "db_func_tool", None)
+    async def _retire_database_tools(self, *, authoring_session: SemanticAuthoringSession | None = None) -> None:
+        semantic_db = getattr(authoring_session or self._semantic_authoring_session, "db_func_tool", None)
         tools = {tool for tool in (self.db_func_tool, semantic_db) if tool is not None}
         self.db_func_tool = None
         jobs = [DATABASE_CLEANUP.submit(tool.close) for tool in tools]
@@ -615,6 +617,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 missing_target_guidance=self._target_selection_guidance if target_bound else None,
                 model_path_allowed=self._allows_authoring_path if target_bound else None,
                 model_live_path=draft.live_path if target_bound and draft is not None else None,
+                pending_outcomes=self._pending_plan_outcomes,
             )
             self._semantic_authoring_session = session
             session.setup(

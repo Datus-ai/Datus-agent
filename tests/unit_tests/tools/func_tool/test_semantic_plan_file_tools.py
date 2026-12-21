@@ -808,6 +808,17 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
             fault.setattr("datus.tools.func_tool.semantic_plan_file_tools.atomic_write_text", fail_write)
             with pytest.raises(OSError, match="Temporary storage outage"):
                 writer.record_outcome(completed=completed)
+            writer.reset_turn()
+        writer._target_state.reset()
+        if completed:
+            existing_sales.write_text(
+                existing_sales.read_text()
+                + """\
+  - name: later_change
+    expression:
+      dialects: [{dialect: ANSI_SQL, expression: MIN(orders.amount)}]
+"""
+            )
     else:
         writer.record_outcome(completed=completed)
     writer.reset_turn()
@@ -817,8 +828,10 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
     if completed:
         assert "metric:landed" in _graph_nodes(recorded["applied"])
         assert "metric:unlanded" not in _graph_nodes(recorded["applied"])
+        assert "metric:later_change" not in _graph_nodes(recorded["applied"])
     else:
         assert "applied" not in recorded
+    select_plan_model(writer._target_state, existing_sales, "sales")
     later = writer.prepare("sales", {"metrics": [{"name": "another_metric", "action": "create"}]})
     actual_baseline = _graph_nodes(json.loads(later.baseline_text))
     assert later.path == accepted.path

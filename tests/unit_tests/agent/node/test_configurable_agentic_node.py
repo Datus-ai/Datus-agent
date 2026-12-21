@@ -1105,7 +1105,7 @@ async def test_failed_draft_publish_keeps_plan_review_open(real_agent_config, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transition", ["publish", "close", "next-turn", "stream-cancel"])
+@pytest.mark.parametrize("transition", ["publish", "close", "next-turn", "next-turn-with-outage", "stream-cancel"])
 async def test_draft_transition_waits_for_accepted_plan(
     real_agent_config, mock_llm_create, ops_case_model, monkeypatch, transition
 ):
@@ -1115,6 +1115,7 @@ async def test_draft_transition_waits_for_accepted_plan(
     from datus.agent.node.stream_run_context import StreamRunContext
     from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
     from datus.schemas.action_history import ActionHistoryManager
+    from datus.tools.func_tool import semantic_plan_file_tools
 
     model = ops_case_model
     root = Path(real_agent_config.project_root)
@@ -1134,6 +1135,7 @@ async def test_draft_transition_waits_for_accepted_plan(
     release = Event()
     accepting = transitioning = stream = None
     parent_closed = asyncio.Event()
+    outage = transition == "next-turn-with-outage"
 
     async def parent_stream(_node, _manager):
         try:
@@ -1152,6 +1154,7 @@ async def test_draft_transition_waits_for_accepted_plan(
         proposal = writer.prepare(model.stem, {"summary": "Accepted before transition"})
         destination = root / proposal.path
         commit = writer.commit
+        write_text = semantic_plan_file_tools.atomic_write_text
         started = asyncio.Event()
         loop = asyncio.get_running_loop()
 
@@ -1168,8 +1171,14 @@ async def test_draft_transition_waits_for_accepted_plan(
             rollbacks_with_saved_plan.append(destination.is_file())
             rollback()
 
+        def write_with_outage(path, content):
+            if outage and path == destination and '"execution"' in content:
+                raise OSError("Temporary plan receipt outage")
+            write_text(path, content)
+
         monkeypatch.setattr(writer, "commit", delayed_commit)
         monkeypatch.setattr(node, "_rollback_authoring", observe_rollback)
+        monkeypatch.setattr(semantic_plan_file_tools, "atomic_write_text", write_with_outage)
         if transition == "stream-cancel":
             monkeypatch.setattr(AgenticNode, "execute_stream", parent_stream)
             stream = node.execute_stream()
@@ -1180,7 +1189,7 @@ async def test_draft_transition_waits_for_accepted_plan(
             operation = node._publish_semantic_draft({"expected_revision": expected_revision})
         elif transition == "close":
             operation = node.aclose()
-        elif transition == "next-turn":
+        elif transition in {"next-turn", "next-turn-with-outage"}:
             node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
             operation = node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
         else:
@@ -1211,6 +1220,11 @@ async def test_draft_transition_waits_for_accepted_plan(
             assert destination.read_text() == proposal.new_text
             assert model.read_bytes() == draft.published[relative]
         else:
+            initial_outcome = json.loads(destination.read_text())["plan"].get("execution")
+            assert initial_outcome == (None if outage else "not_applied")
+            if outage:
+                outage = False
+                await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
             assert json.loads(destination.read_text())["plan"]["execution"] == "not_applied"
             assert rollbacks_with_saved_plan == [True]
             assert draft.root.exists() is (transition == "stream-cancel")
@@ -1225,9 +1239,12 @@ async def test_draft_transition_waits_for_accepted_plan(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first", [False, True])
 async def test_published_draft_retries_failed_restoration_on_next_turn(
-    real_agent_config, mock_llm_create, ops_case_model, monkeypatch
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch, fail_first
 ):
+    from unittest.mock import Mock
+
     from datus.agent import semantic_authoring_draft
     from datus.agent.node.stream_run_context import StreamRunContext
     from datus.schemas.action_history import ActionHistoryManager
@@ -1255,6 +1272,9 @@ async def test_published_draft_retries_failed_restoration_on_next_turn(
         await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
         published_bytes = model.read_bytes()
         assert b"Published case count" in published_bytes
+        database = node._get_semantic_authoring_session().db_func_tool
+        close = Mock(wraps=database.close)
+        monkeypatch.setattr(database, "close", close)
 
         write_bytes = semantic_authoring_draft.atomic_write_bytes
 
@@ -1265,12 +1285,14 @@ async def test_published_draft_retries_failed_restoration_on_next_turn(
 
         node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
         ctx = StreamRunContext(node.input, ActionHistoryManager())
-        with monkeypatch.context() as fault:
-            fault.setattr(semantic_authoring_draft, "atomic_write_bytes", fail_restore)
-            with pytest.raises(OSError, match="Recovery remains pending"):
-                await node._before_stream(ctx)
+        if fail_first:
+            with monkeypatch.context() as fault:
+                fault.setattr(semantic_authoring_draft, "atomic_write_bytes", fail_restore)
+                with pytest.raises(OSError, match="Recovery remains pending"):
+                    await node._before_stream(ctx)
         assert model.read_bytes() == published_bytes
         await node._before_stream(ctx)
+        assert close.call_count == (2 if fail_first else 1)
         assert model.read_bytes() == baseline
     finally:
         await node.aclose()
