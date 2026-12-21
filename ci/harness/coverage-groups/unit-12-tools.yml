@@ -1,0 +1,106 @@
+execution:
+  unit_rules:
+    - id: datus-tools-date_tools
+      paths: [datus/tools/date_tools/]
+      targets: [tests/unit_tests/tools/date_tools/]
+    - id: datus-tools-func_tool
+      paths:
+        - datus/tools/func_tool/
+      targets:
+        - tests/unit_tests/ci/test_hana_nightly_runner.py
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/plugins/
+        - tests/unit_tests/prompts/
+        - tests/unit_tests/schemas/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+        - tests/unit_tests/validation/
+    - id: datus-tools-llms_tools
+      paths:
+        - datus/tools/llms_tools/
+      targets:
+        - tests/unit_tests/api/
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
+        - tests/unit_tests/tools/llms_tools/
+    - id: datus-tools-output_tools
+      paths: [datus/tools/output_tools/]
+      targets: [tests/unit_tests/tools/output_tools/]
+    - id: datus-tools-proxy
+      paths:
+        - datus/tools/proxy/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/tools/
+        - tests/unit_tests/plugins/test_agent_tools.py
+    - id: datus-tools-registry
+      paths:
+        - datus/tools/registry/
+        - setup.py
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/models/
+        - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/prompts/test_skill_and_delegation_tool_contracts.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/test_tool_result_store.py
+        - tests/unit_tests/plugins/test_agent_tools.py
+    - id: datus-tools-search_tools
+      paths:
+        - datus/tools/search_tools/
+      targets:
+        - tests/unit_tests/tools/
+    - id: datus-tools-semantic_tools
+      paths:
+        - datus/tools/semantic_tools/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/ci/
+        - tests/unit_tests/configuration/test_agent_config.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/storage/semantic_model/test_reconcile.py
+        - tests/unit_tests/tools/
+    - id: datus-tools-skill_tools
+      paths:
+        - datus/tools/skill_tools/
+      targets:
+        - tests/unit_tests/ci/test_llm_skill_fixture.py
+        - tests/unit_tests/agent/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/tools/skill_tools/
+        - tests/unit_tests/validation/
+    - id: datus-tools
+      paths:
+        - datus/tools/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/ci/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/plugins/
+        - tests/unit_tests/prompts/
+        - tests/unit_tests/schemas/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+        - tests/unit_tests/validation/

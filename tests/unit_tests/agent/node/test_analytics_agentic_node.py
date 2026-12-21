@@ -384,3 +384,20 @@ def test_visual_child_inherits_effective_parent_read_only_policy(
         child = parent.sub_agent_task_tool._create_node(f"gen_visual_{kind}")
     assert parent.db_func_tool.read_only is (parent_class == "analytics_builder")
     assert child.db_func_tool.read_only is parent.db_func_tool.read_only
+
+
+def test_plan_mode_is_builder_only_without_removing_explorer_todos(real_agent_config, mock_llm_create):
+    from datus.agent.node.analytics_agentic_node import AnalyticsBuilderAgenticNode, AnalyticsExplorerAgenticNode
+
+    todo_names = {"todo_list", "todo_read", "todo_write", "todo_update"}
+    observed = {}
+    for node_cls in (AnalyticsExplorerAgenticNode, AnalyticsBuilderAgenticNode):
+        node = create_interactive_node(node_cls.NODE_NAME, real_agent_config, execution_mode="interactive")
+        assert isinstance(node, node_cls)
+        node.input = ChatNodeInput(user_message="Plan the analysis", plan_mode=True)
+        node._prepare_turn_tools()
+        node._build_enhanced_message(node.input)
+        names = {tool.name for tool in node.tools}
+        assert todo_names <= names, node_cls.NODE_NAME
+        observed[node_cls.NODE_NAME] = (node_cls.ALLOW_PLAN_MODE, "confirm_plan" in names, node.is_in_plan_mode())
+    assert observed == {"analytics_explorer": (False, False, False), "analytics_builder": (True, True, True)}

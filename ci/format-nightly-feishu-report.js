@@ -294,7 +294,7 @@ function summarizeTraceDiagnostics(processDiagnostics) {
   }
 
   const summary = processDiagnostics.summary;
-  const caseCount = summary.case_count || 0;
+  const recordCount = summary.case_count || 0;
   const traceReferenceCount = summary.trace_reference_count || 0;
   const fetchStatusText = formatCounts(summary.trace_fetch_status_counts || {});
   const findingText = formatCounts(summary.finding_type_counts || {});
@@ -309,7 +309,7 @@ function summarizeTraceDiagnostics(processDiagnostics) {
   const failedSpanText = failedSpanCount > 0 ? `, failed spans: ${failedSpanCount}` : '';
 
   return {
-    headline: `${caseCount} expected/traced cases, ${traceReferenceCount} trace refs${fetchStatusText ? ` (${fetchStatusText})` : ''}${durationText}${tokenText}${failedSpanText}`,
+    headline: `${recordCount} trace records, ${traceReferenceCount} trace refs${fetchStatusText ? ` (${fetchStatusText})` : ''}${durationText}${tokenText}${failedSpanText}`,
     findingText,
   };
 }

@@ -176,3 +176,8 @@ if __name__ == "__main__":
         # This worker owns its stores. Release cached native handles while Python is still running.
         clear_storage_registry()
     Path(sys.argv[3]).write_text(payload)
+    # Only this one-shot reader skips interpreter teardown: native background threads
+    # can race Python finalization. Search, cleanup and file close must all succeed first.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)

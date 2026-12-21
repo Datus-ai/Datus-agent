@@ -1,0 +1,17 @@
+execution:
+  unit_rules:
+    - id: datus-prompts
+      paths:
+        - datus/prompts/
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/services/test_structured_response_rendering.py
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/prompts/
+    - id: datus-schemas
+      paths:
+        - datus/schemas/
+      targets:
+        - tests/unit_tests/
+      fallback: true
+      rationale: Shared payloads and package re-exports cross runtime boundaries; file-level independence is not established.

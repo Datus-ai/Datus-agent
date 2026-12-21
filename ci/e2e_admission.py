@@ -9,8 +9,10 @@ import sys
 from itertools import product
 from pathlib import Path
 
-import yaml
 from nightly_exempt import exempt_paths
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci.harness.coverage_map import GROUPS_PATH, MAP_PATH, is_map_path, load_git_map  # noqa: E402
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -166,7 +168,6 @@ def registered(case, refs):
     return any(ref == case or case.startswith(ref + "::") or case.startswith(ref + "[") for ref in refs)
 
 
-MAP = "ci/harness/coverage-map.yml"
 TEST_DIRS = ("tests/integration/", "tests/integration_tests/", "tests/regression/")
 SOURCE_DIR = "datus/"
 SURFACE_MARKS = {"mcp_tool", "tool_contract", "function_tool"}
@@ -181,7 +182,7 @@ def flow_refs(flow, layer):
     return flow.get("coverage", {}).get(layer, {}).get("nodeids", [])
 
 
-def bind(current, previous, new, surfaces, exempt=()):
+def bind(current, previous, new, surfaces, exempt=(), *, owners=None):
     head_flows = flows(current)
     run, nightly = [], []
     errors = []
@@ -200,7 +201,7 @@ def bind(current, previous, new, surfaces, exempt=()):
     mapped.update(exe["core_nodeids"])
     for case, marks in new.items():
         if not registered(case, mapped):
-            errors.append(f"{case}: register the test under its flow or integration rule in {MAP}")
+            errors.append(f"{case}: register the test under its flow or integration rule in {GROUPS_PATH}/")
         if "quarantine" in marks or "skip" in marks:
             errors.append(f"{case}: a permanently skipped/quarantined addition cannot supply E2E evidence")
         elif (
@@ -216,7 +217,7 @@ def bind(current, previous, new, surfaces, exempt=()):
         else:
             errors.append(f"{case}: mark deterministic PR tests or explicitly register the Nightly tier")
     for flow_id in head_flows.keys() - flows(previous).keys():
-        if MAP in exempt:
+        if (owners or {}).get(flow_id, MAP_PATH) in exempt:
             continue
         refs = flow_refs(head_flows[flow_id], "nightly") + flow_refs(head_flows[flow_id], "pr_acceptance")
         if not any(registered(c, refs) for c in new):
@@ -236,8 +237,8 @@ def bind(current, previous, new, surfaces, exempt=()):
     return {"run": sorted(run), "nightly": sorted(nightly)}
 
 
-def added_surface(tree):
-    surfaces = set()
+def surface_definitions(tree):
+    surfaces = {}
     for fn in ast.walk(tree):
         if not isinstance(fn, FUNCTIONS):
             continue
@@ -251,8 +252,34 @@ def added_surface(tree):
             )
             if route or key.split(".")[-1] in SURFACE_MARKS:
                 route = ast.unparse(d.args[0]) if isinstance(d, ast.Call) and d.args else fn.name
-                surfaces.add(f"{key}:{route}")
+                surfaces.setdefault(f"{key}:{route}", []).append(ast.dump(fn))
     return surfaces
+
+
+def unchanged_exempt_surfaces(path, changes, head, additions):
+    """Keep a merge-group exemption only for handlers introduced intact by exempt commits."""
+    if not additions:
+        return False
+
+    def definitions(revision):
+        return surface_definitions(ast.parse(file_at(revision, path), filename=path))
+
+    introduced = set()
+    try:
+        final = definitions(head)
+        for sha, exempt in changes:
+            before, after = definitions(sha + "^"), definitions(sha)
+            for key in additions:
+                if before.get(key) == after.get(key):
+                    continue
+                if not exempt:
+                    return False
+                if key not in before and after.get(key) == final[key] and len(final[key]) == 1:
+                    introduced.add(key)
+    except SyntaxError:
+        # Intermediate commits need not parse. Fall back to requiring evidence.
+        return False
+    return introduced == set(additions)
 
 
 def plan(base, head):
@@ -272,14 +299,21 @@ def plan(base, head):
         if test:
             new.update(new_cases(path, before, after))
         else:
-            extra = added_surface(after) - added_surface(before)
+            extra = surface_definitions(after).keys() - surface_definitions(before).keys()
             if extra:
                 surfaces[path] = sorted(extra)
-    if not new and not surfaces and MAP not in diff:
+    if not new and not surfaces and not any(map(is_map_path, diff)):
         return {"run": [], "nightly": []}
-    current = yaml.safe_load(file_at(head, MAP))
-    previous = yaml.safe_load(file_at(base, MAP))
-    return bind(current, previous, new, surfaces, exempt_paths(base, head))
+    owners = {}
+    current = load_git_map(head, owners=owners)
+    previous = load_git_map(base)
+
+    def allow_mixed(path, changes):
+        return unchanged_exempt_surfaces(path, changes, head, surfaces.get(path))
+
+    queue = os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
+    exempt = exempt_paths(base, head, allow_mixed=allow_mixed if queue else None)
+    return bind(current, previous, new, surfaces, exempt, owners=owners)
 
 
 def execute(plan_path):

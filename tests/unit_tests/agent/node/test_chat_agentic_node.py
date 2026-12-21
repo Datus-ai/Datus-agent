@@ -2338,6 +2338,113 @@ class TestChatAgenticNodePlanMode:
         finally:
             os.chdir(cwd)
 
+    @pytest.mark.parametrize("denial", ["tool-filter", "mutation-guard"])
+    def test_plan_request_checks_effective_write_access_before_activating(
+        self, real_agent_config, mock_llm_create, monkeypatch, denial
+    ):
+        from datus.agent.node.node_factory import create_interactive_node
+        from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
+
+        guarded = denial == "mutation-guard"
+        real_agent_config.restrict_tool_visibility = True
+        node = create_interactive_node(None, real_agent_config, execution_mode="interactive")
+        denied = PermissionConfig(
+            rules=[
+                PermissionRule(tool="filesystem_tools", pattern=name, permission="deny")
+                for name in ("write_file", "edit_file", "delete_file")
+            ]
+        )
+        node.permission_manager.switch_profile("dangerous", user_overrides=None if guarded else denied)
+        plan_path = Path(node._resolve_workspace_root()) / ".datus" / "plans" / "draft.md"
+        node.plan_file_path = str(plan_path)
+        checks = []
+
+        def reject_plan_write(path):
+            checks.append((path, node.is_in_plan_mode()))
+            raise PermissionError("Workspace does not permit writing the plan")
+
+        if guarded:
+            monkeypatch.setattr(node.filesystem_func_tool, "_mutation_guard", reject_plan_write)
+        node.input = ChatNodeInput(user_message="Create a plan", plan_mode=True)
+        node._prepare_turn_tools()
+        tool_names = {tool.name for tool in node.tools}
+        assert "confirm_plan" in tool_names
+        assert bool({"write_file", "edit_file"} & tool_names) is guarded
+
+        reason = "Workspace does not permit writing the plan" if guarded else "no local write_file or edit_file"
+        with pytest.raises(RuntimeError, match=f"Plan mode is unavailable for this turn: .*{reason}"):
+            node._build_enhanced_message(node.input)
+
+        assert (node.is_in_plan_mode(), plan_path.exists(), checks) == (
+            False,
+            False,
+            [(plan_path.resolve(), False)] if guarded else [],
+        ), f"Plan mode became active before checking {denial}: {checks}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resume", [False, True], ids=["new-plan", "active-plan"])
+    async def test_execute_stream_fails_before_model_call_when_plan_writes_are_proxied(
+        self, real_agent_config, mock_llm_create, resume
+    ):
+        from datus.agent.node.node_factory import create_interactive_node
+        from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+        node = create_interactive_node(None, real_agent_config)
+        plan_dir = Path(node._resolve_workspace_root()) / ".datus" / "plans"
+        try:
+            if resume:
+                node.activate_plan_mode()
+            assert node.is_in_plan_mode() is resume
+            original_files = set(plan_dir.glob("*.md"))
+            apply_proxy_tools(node, ["filesystem_tools.write_file", "filesystem_tools.edit_file"])
+            assert {"write_file", "edit_file"} <= node.proxied_tool_names
+            node.input = ChatNodeInput(user_message="Create a plan", plan_mode=True)
+
+            actions = [action async for action in node.execute_stream()]
+
+            error = actions[-1]
+            assert (error.action_type, error.status) == ("error", ActionStatus.FAILED)
+            assert "Plan mode is unavailable for this turn: no local write_file or edit_file" in error.output["error"]
+            assert mock_llm_create.call_history == []
+            assert not node.is_in_plan_mode()
+            assert set(plan_dir.glob("*.md")) == original_files
+        finally:
+            await node.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prefix", ["", "sql2/"], ids=["workspace-relative", "cwd-relative"])
+    async def test_plan_drafting_and_confirmation_share_relative_workspace(
+        self, real_agent_config, mock_llm_create, monkeypatch, tmp_path, prefix
+    ):
+        from datus.agent.node.node_factory import create_interactive_node
+        from datus.tools.func_tool.plan_tools import ConfirmPlanTool
+
+        monkeypatch.chdir(tmp_path)
+        real_agent_config.agentic_nodes["chat"] = {"workspace_root": "sql2"}
+        node = create_interactive_node(None, real_agent_config)
+        node.input = ChatNodeInput(user_message="Create a plan", plan_mode=True, auto_execute_plan=True)
+        try:
+            plan_path = Path(node.activate_plan_mode())
+            assert plan_path.parent == tmp_path.resolve() / "sql2" / ".datus" / "plans"
+            assert plan_path.is_file()
+            assert node.filesystem_func_tool.write_file(str(plan_path), "# Plan\nInspect the data.").success == 1
+
+            legacy_path = f"{prefix}.datus/plans/{plan_path.name}"
+            node.deactivate_plan_mode()
+            node.plan_file_path = legacy_path
+            assert node.activate_plan_mode() == str(plan_path)
+            assert node.plan_file_path == str(plan_path)
+
+            # A restored active session can also confirm before re-activation rewrites its path.
+            node.plan_file_path = legacy_path
+            confirmed = await ConfirmPlanTool(node).confirm_plan()
+            assert confirmed.success == 1, confirmed.error
+            assert confirmed.result["plan_file"] == str(plan_path)
+            assert node.plan_file_path == str(plan_path)
+            assert list((tmp_path / "sql2").rglob("*.md")) == [plan_path]
+        finally:
+            await node.aclose()
+
     def test_plan_file_path_is_never_reset_within_session(self, real_agent_config, mock_llm_create, tmp_path):
         """plan_file_path is allocated once per session and survives toggle/confirm cycles."""
         import os
@@ -2356,6 +2463,9 @@ class TestChatAgenticNodePlanMode:
 
             first_path = node.activate_plan_mode()
             assert os.path.exists(first_path)
+            draft = "# Draft plan\n\n1. Inspect the available schema."
+            result = node.filesystem_func_tool.write_file(first_path, draft)
+            assert result.success == 1, result.error
 
             # confirm_plan exit shape: flip active flag, keep path.
             node.plan_mode_active = False
@@ -2372,6 +2482,7 @@ class TestChatAgenticNodePlanMode:
 
             # Re-activation after toggle off still reuses the same file.
             assert node.activate_plan_mode() == first_path
+            assert Path(first_path).read_text(encoding="utf-8") == draft
         finally:
             os.chdir(cwd)
 

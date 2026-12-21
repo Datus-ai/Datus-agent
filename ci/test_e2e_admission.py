@@ -2,8 +2,10 @@
 
 import ast
 import json
+import subprocess
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,6 +83,51 @@ class TestOuter:
                 "test_f.py::TestOuter::TestInner::test_x[f1-i1-d1-c2-m1-n1]",
             },
         )
+
+    def test_merge_group_keeps_only_unchanged_exempt_surfaces(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], text=True).strip()
+
+            def commit(message):
+                git("add", ".")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            git("config", "user.name", "Admission")
+            git("config", "user.email", "admission@example.invalid")
+            path = Path("datus/api/chat.py")
+            path.parent.mkdir(parents=True)
+            path.write_text("DEFAULT = 1\n\n\ndef helper(): return 0\n")
+            registry = Path(gate.MAP_PATH)
+            registry.parent.mkdir(parents=True)
+            registry.write_text(
+                "flow_groups: {}\nexecution: {integration_rules: [], impact_rules: [], core_nodeids: []}\n"
+            )
+            base = commit("base")
+            route = "\n@router.get('/chat')\ndef chat(): return 1\n"
+            path.write_text(path.read_text() + route)
+            original = commit("move route\n\nNightly-Exempt: preserve API")
+            git("checkout", "-qb", "other", base)
+            path.write_text(path.read_text().replace("DEFAULT = 1", "DEFAULT = 2"))
+            commit("unrelated constant")
+            git("merge", "-q", "--no-edit", original)
+            with patch.dict("os.environ", GITHUB_EVENT_NAME="pull_request"):
+                with self.assertRaisesRegex(ValueError, "new product surface"):
+                    gate.plan(base, "HEAD")
+            with patch.dict("os.environ", GITHUB_EVENT_NAME="merge_group"):
+                self.assertEqual(gate.plan(base, "HEAD"), {"run": [], "nightly": []})
+                merged = git("rev-parse", "HEAD")
+                clean = path.read_text()
+                path.write_text(clean.replace("chat(): return 1", "chat(): return 2"))
+                with self.assertRaisesRegex(ValueError, "new product surface"):
+                    gate.plan(base, commit("change handler"))
+                git("checkout", "-q", "--detach", merged)
+                path.write_text(clean + "\n@router.get('/admin')\ndef admin(): pass\n")
+                with self.assertRaisesRegex(ValueError, "admin"):
+                    gate.plan(base, commit("add a non-exempt route"))
 
     def test_empty_execution_does_not_import_or_run_pytest(self):
         with tempfile.TemporaryDirectory() as tmp:

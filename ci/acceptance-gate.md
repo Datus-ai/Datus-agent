@@ -51,7 +51,16 @@ Nightly-Exempt: Internal refactor with unchanged product behavior
 ```
 
 This waives the incremental admission requirement to supply a new scenario for
-files changed by that commit. If another non-merge commit in the same PR or
-merge group touches a file without a reason, that file still needs coverage.
+files changed by that commit. In a PR, another non-merge commit that changes
+the same file without a reason cancels the file exemption. This rule also
+applies to coverage maps in merge groups.
+
+For tools and routes in a merge group, other commits may edit unrelated code
+in the same file. The gate compares Python definitions across non-merge
+commits. Every new tool or route in the file must have a single definition
+introduced by an exempt commit that matches the final definition. If a
+non-exempt commit adds or changes one of these handlers, or an intermediate
+definition cannot be parsed, the gate requires case coverage.
+
 The gate still validates and selects any E2E cases you added. Existing CI
 checks and scheduled suites run as usual.

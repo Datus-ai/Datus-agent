@@ -323,6 +323,8 @@ class CompactSessionData(BaseModel):
 class StreamChatInput(ChatInput):
     """Input for streaming chat via /chat/stream."""
 
+    include_final_answer: bool = Field(False, description="Emit the final top-level text separately before end")
+
     subagent_id: Optional[str] = Field(default=None, description="Subagent ID (builtin name or DB SubAgent id)")
     prompt_version: Optional[str] = Field(default=None, description="Prompt version")
     prompt_language: str = Field(default="en", description="Prompt language")
@@ -582,6 +584,14 @@ class SSESessionData(BaseModel):
     execution_context: Optional[Dict[str, str]] = Field(None, description="Resolved non-secret execution coordinates")
 
 
+class SSEFinalAnswerData(BaseModel):
+    """Ordered final text blocks for consumers that do not render the transcript."""
+
+    session_id: str
+    run_id: str
+    blocks: list[str] = Field(min_length=1)
+
+
 class SSEEndData(BaseModel):
     """Data structure for SSE end events."""
 
@@ -655,7 +665,9 @@ class SSEUsageData(BaseModel):
 
 
 # Union type for SSE event data
-SSEEventData = Union[SSEMessageData, SSESessionData, SSEEndData, SSEPingData, SSEErrorData, SSEUsageData]
+SSEEventData = Union[
+    SSEMessageData, SSEFinalAnswerData, SSESessionData, SSEEndData, SSEPingData, SSEErrorData, SSEUsageData
+]
 
 
 # SSE Event Structure

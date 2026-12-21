@@ -1,5 +1,8 @@
 # AskMetrics Guide
 
+!!! info "Dosi semantic layer"
+    AskMetrics runs every query through [Dosi](https://dosi.datus.ai/), the Datus semantic layer. See [metric attribution](https://dosi.datus.ai/attribution/) and [metric lineage](https://dosi.datus.ai/lineage/) in the Dosi docs.
+
 ## Overview
 
 `ask_metrics` is a built-in metric question-answering subagent that can package a specific business context and tool surface for selected users. It answers questions from existing semantic metrics; Dosi compiles and executes the query. The main chat also provides metric queries and attribution directly. Choose AskMetrics when you want its scoped context or explicitly selected agent interface.

@@ -1,0 +1,154 @@
+flow_groups:
+  chat_surface:
+    description: User chat surfaces and interaction lifecycle.
+    flows:
+      - id: chat_surface.cli_chat
+        title: CLI chat, command routing, and model overrides
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/cli/introduction.md
+          - docs/cli/chat_command.md
+          - docs/cli/other_commands.md
+          - docs/cli/plan_mode.md
+          - docs/configuration/compact.md
+        entrypoints:
+          - "CLI: datus"
+          - "CLI slash commands: /model, /language, /effort"
+        contracts:
+          - Documented CLI command routing remains stable.
+          - Model, language, and effort overrides are accepted and persisted through the CLI layer.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/cli/test_core_entrypoint_acceptance.py
+              - tests/unit_tests/cli/test_model_commands.py
+              - tests/unit_tests/cli/test_language_commands.py
+              - tests/unit_tests/cli/test_effort_commands.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn
+              - tests/integration/agent/test_plan_mode_agentic.py::TestPlanModeAgentic::test_plan_mode_generates_and_executes_plan
+            nodeids:
+              - tests/integration/cli/test_cli_commands.py
+              - tests/integration/cli/test_cli_textual.py
+          weekly_benchmark:
+            status: not_applicable
+        gaps: []
+
+      - id: chat_surface.rest_chat_lifecycle
+        title: REST chat streaming and session lifecycle
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/API/introduction.md
+          - docs/API/chat.md
+          - docs/API/deployment.md
+        entrypoints:
+          - "REST API: /api/chat"
+          - "REST API: stream, resume, stop, session history"
+        contracts:
+          - Chat streaming emits stable events and persists session state.
+          - Resume, stop, user interaction, and error envelopes remain compatible.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/api/test_chat_acceptance.py
+              - tests/unit_tests/api/routes/test_chat_routes.py
+              - tests/unit_tests/api/services/test_chat_task_manager.py
+              - tests/integration/api/test_api.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_resume_from_cursor
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_multi_turn_context
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_chatbot_subagent
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stop_running_chat
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_source_proxy_tool_result
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_ask_user_interaction
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_invalid_subagent_404
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_error_paths
+            nodeids:
+              - tests/integration/api/test_api_chat.py
+              - tests/integration/api/test_chat_acceptance.py::test_http_running_session_consumes_queued_message_once
+              - tests/integration/api/test_semantic_session_acceptance.py::test_http_semantic_generation_finishes_and_releases_session
+          weekly_benchmark:
+            status: not_applicable
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: chat_surface.web_chatbot
+        title: Web Chatbot
+        priority: p1
+        quality_sensitive: false
+        docs:
+          - docs/web_chatbot/introduction.md
+        entrypoints:
+          - Web Chatbot UI
+          - "CLI: datus web"
+        contracts:
+          - Web chat sessions can start, stream, and render persisted conversation state.
+          - Success-story archive behavior remains compatible with the API service layer.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/cli/web/test_chatbot.py
+              - tests/unit_tests/api/services/test_success_story_service.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/regression/test_regression_web_e2e.py::TestWebE2E::test_chat_answers_with_executed_sql[chromium]
+              - tests/integration/api/test_api_chat.py::test_successful_chat_can_be_archived
+            nodeids:
+              - tests/integration/cli/test_web_chatbot.py
+              - tests/regression/test_regression_web_e2e.py
+          weekly_benchmark:
+            status: not_applicable
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: chat_surface.im_gateway
+        title: IM Gateway
+        priority: p1
+        quality_sensitive: false
+        docs:
+          - docs/gateway/introduction.md
+          - docs/gateway/slack.md
+          - docs/gateway/feishu.md
+          - docs/gateway/wecom.md
+        entrypoints:
+          - "Gateway: Slack"
+          - "Gateway: Feishu"
+          - "Gateway: WeCom"
+        contracts:
+          - Gateway adapters parse inbound messages and render outbound rich text consistently.
+          - Gateway runtime can route messages to Datus chat services.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/gateway/test_runtime.py
+              - tests/unit_tests/gateway/adapters/test_feishu.py
+              - tests/unit_tests/gateway/adapters/test_slack.py
+              - tests/unit_tests/gateway/adapters/test_wecom.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: manual
+            notes: Slack and Feishu conversation round trips run on demand with dedicated bot and user accounts.
+          weekly_benchmark:
+            status: not_applicable
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910

@@ -83,9 +83,9 @@ import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip } from 'rec
 import { N } from './shared/formatters';
 
 function RevenueTrendCard() {
-  // 1. Data hooks — every `useQuerySql` at the top, before any early return.
-  const { useQuerySql } = useDatusArtifact();
-  const { isLoading, errorMessage, data, refetch } = useQuerySql('queries/revenue_by_month');
+  // 1. Data hooks — every `useQuery` at the top, before any early return.
+  const { useQuery } = useDatusArtifact();
+  const { isLoading, errorMessage, data, refetch } = useQuery('queries/revenue_by_month');
 
   // 2. Derived data — `useMemo` with stable deps; coerce numerics with N().
   const rows = useMemo(
@@ -125,7 +125,7 @@ function RevenueTrendCard() {
 
 The four sections are not optional ordering — they are the only ordering React permits:
 
-1. **Data hooks (`useQuerySql`)** — first, never inside a conditional.
+1. **Data hooks (`useQuery`)** — first, never inside a conditional.
 2. **Derived data (`useMemo` / `useCallback`)** — also hooks; same constraint.
 3. **Early returns (`if (isLoading) return …`)** — only after every hook.
 4. **JSX** — references derived data by name. No hook calls inside JSX.
@@ -142,8 +142,8 @@ The four sections are not optional ordering — they are the only ordering React
 | `sqlId` | yes | Primary query, in `queries/<slug>` form. ChartCard forwards it to the inner chart-actions menu for View SQL / Export. Keep this prop even when the card uses multiple queries. |
 | `queryIds` | when multiple queries contribute | Literal array of all saved query references contributing to this card, including inputs to calculated values, comparison badges, ratios, and annotations. The runtime combines it with the primary `sqlId`, deduplicating references. |
 | `chartType` | yes | One of: `'bar' \| 'line' \| 'area' \| 'pie' \| 'scatter' \| 'radar' \| 'composed' \| 'radial-bar' \| 'treemap' \| 'funnel' \| 'gauge' \| 'heatmap' \| 'waterfall' \| 'table' \| 'kpi' \| 'custom'`. Picks the value that matches the chart primitive you render below. The first seven map directly to recharts components (`BarChart`, `LineChart`, `AreaChart`, `PieChart`, `ScatterChart`, `RadarChart`, `ComposedChart`); `radial-bar` / `treemap` / `funnel` are also recharts-native (`RadialBarChart`, `Treemap`, `FunnelChart`). `gauge` / `heatmap` / `waterfall` aren't recharts-native — render them via hand-rolled SVG (or a `radial-bar` subset for gauges); the enum value is still preferred over `'custom'` because it carries intent that the edit-time LLM uses. Use `'custom'` only for shapes that don't match any of the named entries. Surfaced to ``validate_render`` only — it is **not** included in the targeted-edit envelope; the LLM reads the JSX before editing anyway. |
-| `data` | recommended | The `data` field from the matching `useQuerySql(sqlId, params)`. Required if the chart-actions menu needs to expose View SQL / Export CSV / Export JSON; PNG export still works without it. |
-| `params` | recommended in dashboard mode | The same params object you passed to `useQuerySql`. ChartCard does not consume it — it gets snapshotted into the edit-intent payload so the follow-up LLM call sees the filter state the user was looking at. |
+| `data` | recommended | The `data` field from the matching `useQuery(sqlId, params)`. Required if the chart-actions menu needs to expose View SQL / Export CSV / Export JSON; PNG export still works without it. |
+| `params` | recommended in dashboard mode | The same params object you passed to `useQuery`. ChartCard does not consume it — it gets snapshotted into the edit-intent payload so the follow-up LLM call sees the filter state the user was looking at. |
 | `title` | optional | `string` or `ReactNode` (icon + text). Renders as the card heading. |
 | `titleRight` | optional | Extra title-strip content rendered to the LEFT of the built-in chart-actions menu. Use sparingly — most cards don't need it. |
 | `hideMenu` | optional | Set on pure-presentation cards that shouldn't show the chart-actions menu. |
@@ -191,7 +191,7 @@ The runtime does **not** ship a KPI-card component: own that visual in `render/s
 | `name` | yes | Human-readable label shown verbatim on the chat chip. Write what the user calls the thing ("Total revenue", "总营收") — never the id. |
 | `kind` | recommended | `'kpi'` for single-value tiles, `'note'` for insight / callout copy, `'filter'` for filter chrome. Defaults to `'note'`. |
 | `queryIds` | when multiple queries contribute | Same declaration as ChartCard. May also be used without `sqlId` for blocks that have no single primary query. |
-| `sqlId` | when query-backed | `'queries/<slug>'`, same literal you passed to `useQuerySql`. Omit entirely for a static block (a hand-written callout, the filter strip) — the follow-up turn then edits from the JSX alone. |
+| `sqlId` | when query-backed | `'queries/<slug>'`, same literal you passed to `useQuery`. Omit entirely for a static block (a hand-written callout, the filter strip) — the follow-up turn then edits from the JSX alone. |
 | `params` | dashboard mode, when query-backed | Same params object as the query; snapshotted into the payload so the follow-up turn sees the filter state the user was looking at. |
 | `placement` | optional | `'top-right'` (default) or `'top-left'`. Switch to `'top-left'` when the block's top-right corner already holds something (a period badge, a status pill). |
 | `style` / `className` | optional | Passthrough on the wrapper. The wrapper is a stretching flex column, so a wrapped tile keeps filling its grid cell and stays equal-height with its siblings. |
@@ -228,8 +228,8 @@ import { KpiCard } from './shared/kpi-card';
 import { formatCurrency, formatInt } from './shared/formatters';
 
 export function KpiStrip({ params }) {
-  const { useQuerySql } = useDatusArtifact();
-  const { isLoading, errorMessage, data, refetch } = useQuerySql('queries/kpi_summary', params);
+  const { useQuery } = useDatusArtifact();
+  const { isLoading, errorMessage, data, refetch } = useQuery('queries/kpi_summary', params);
 
   if (isLoading) return <Skeleton minHeight={90} />;
   if (errorMessage) return <ErrorBlock msg={errorMessage} onRetry={refetch} />;
@@ -291,8 +291,8 @@ All data access goes through one hook:
 ```jsx
 import { useDatusArtifact } from '@datus/web-artifact';
 
-const { useQuerySql } = useDatusArtifact();
-const { isLoading, errorMessage, data, refetch } = useQuerySql('queries/account_activity_by_city');
+const { useQuery } = useDatusArtifact();
+const { isLoading, errorMessage, data, refetch } = useQuery('queries/account_activity_by_city');
 ```
 
 Returns:
@@ -321,24 +321,24 @@ Always read rows as `data?.rows ?? []` and columns as `data?.columns ?? []`. Coe
 
 #### sqlId conventions
 
-- `useQuerySql(spec)` accepts a literal string `'queries/<slug>'` (the canonical form) or a template string built from a finite enumeration declared as a `const` in the same file:
+- `useQuery(spec)` accepts a literal string `'queries/<slug>'` (the canonical form) or a template string built from a finite enumeration declared as a `const` in the same file:
 
   ```jsx
   const AVAILABLE_MONTHS = ['2025-01', '2025-02', '2025-03'];
   const [month, setMonth] = useState('2025-01');
-  const { data } = useQuerySql(`queries/revenue_by_month_${month}`);
+  const { data } = useQuery(`queries/revenue_by_month_${month}`);
   ```
 
   The validator only static-checks **literal** spec strings. Template strings resolve at runtime; the iframe will surface unknown slugs as `errorMessage`.
 
-- One `useQuerySql` declaration per query, in the data-hooks block (section 1 of the Canonical component shape).
+- One `useQuery` declaration per query, in the data-hooks block (section 1 of the Canonical component shape).
 - Render a skeleton placeholder when `isLoading`; an inline error block when `errorMessage`; the chart/table otherwise. Those `return` statements live in section 3 — after the full hook block, never between hooks.
 
 #### Hook safety
 
 All hook-related rules collapse to a single invariant — the React rule that breaks the most artifacts. Read it twice.
 
-- **Every `use*` hook is called unconditionally, in the same order, at the top of the function body.** That includes `useMemo`, `useState`, `useCallback`, `useEffect`, `useContext`, `useQuerySql`, and every custom hook.
+- **Every `use*` hook is called unconditionally, in the same order, at the top of the function body.** That includes `useMemo`, `useState`, `useCallback`, `useEffect`, `useContext`, `useQuery`, and every custom hook.
 - **No hook call may appear inside JSX.** Declare derived values above and reference them by name from the JSX below.
 - **No hook call may appear after an early return.** Place `if (isLoading) return …`, `if (errorMessage) return …`, `if (rows.length === 0) return null` *after* every hook — never between two hooks.
 
@@ -348,8 +348,8 @@ Anti-pattern most often emitted by lower-tier models — second hook reached onl
 
 ```jsx
 function YoYSummary() {
-  const { useQuerySql } = useDatusArtifact();
-  const { data } = useQuerySql('queries/yoy_summary');
+  const { useQuery } = useDatusArtifact();
+  const { data } = useQuery('queries/yoy_summary');
   const rows = data?.rows ?? [];
   if (rows.length === 0) return null;
   const total = useMemo(() => rows.reduce((s, r) => s + r.value, 0), [rows]);  // ✗ #310: useMemo reached only after the early return
@@ -441,8 +441,8 @@ Treat each output as a polished deliverable — a small **branded analytics prod
 import { useDatusArtifact, Skeleton, ErrorBlock } from '@datus/web-artifact';
 
 function RevenueCard({ params }) {
-  const { useQuerySql } = useDatusArtifact();
-  const { isLoading, errorMessage, data, refetch } = useQuerySql('queries/foo', params);
+  const { useQuery } = useDatusArtifact();
+  const { isLoading, errorMessage, data, refetch } = useQuery('queries/foo', params);
   if (isLoading) return <Skeleton minHeight={300} />;
   if (errorMessage) return <ErrorBlock msg={errorMessage} onRetry={refetch} />;
   // ... chart JSX
@@ -455,13 +455,13 @@ Props:
 |---|---|---|---|
 | `Skeleton` | `minHeight` | `200` | Match the chart's expected height so the layout doesn't shift when real content mounts. |
 | `Skeleton` | `bars` | `3` | Number of shimmer bars (60% / 80% / 40% width cycle). Bump to 4–5 for taller cards. |
-| `ErrorBlock` | `msg` | — (required) | The `errorMessage` field from `useQuerySql`. |
-| `ErrorBlock` | `onRetry` | `window.location.reload` | Pass `refetch` from `useQuerySql` so the Retry button re-runs just the failed query instead of reloading the whole iframe. |
+| `ErrorBlock` | `msg` | — (required) | The `errorMessage` field from `useQuery`. |
+| `ErrorBlock` | `onRetry` | `window.location.reload` | Pass `refetch` from `useQuery` so the Retry button re-runs just the failed query instead of reloading the whole iframe. |
 | `ErrorBlock` | `minHeight` | `140` | Override only when the surrounding layout demands a specific height. |
 
 Rules:
 
-- **Always wire `onRetry={refetch}`** in components that use `useQuerySql`. The fallback (`window.location.reload()`) re-mounts the entire artifact iframe and loses any local UI state (filters, page numbers, scroll position) — fine as a last resort but not the preferred path.
+- **Always wire `onRetry={refetch}`** in components that use `useQuery`. The fallback (`window.location.reload()`) re-mounts the entire artifact iframe and loses any local UI state (filters, page numbers, scroll position) — fine as a last resort but not the preferred path.
 - **The placeholders use a fixed neutral palette** (gray-100/200 shimmer for `Skeleton`; red-50 / red-200 / red-700 for `ErrorBlock`) so error UX is consistent across every artifact. Do not try to override their colors via wrapper divs — if a future palette knob is needed, it will land as an explicit prop.
 - **Lucide icons inside the runtime placeholders** (`AlertCircle`, `RotateCcw`) are part of the component, not something you import — they are an exception to the "icons sparingly" rule below because the placeholders are functional UI.
 
@@ -505,8 +505,8 @@ import { useDatusArtifact, ChartCard, AnimateOnVisible } from '@datus/web-artifa
 import { LineChart, Line, ResponsiveContainer, XAxis, YAxis, Tooltip } from 'recharts';
 
 function RevenueTrend() {
-  const { useQuerySql } = useDatusArtifact();
-  const { data } = useQuerySql('queries/revenue_by_month');
+  const { useQuery } = useDatusArtifact();
+  const { data } = useQuery('queries/revenue_by_month');
   const rows = data?.rows ?? [];
 
   return (
@@ -551,7 +551,7 @@ ChartCard embeds the chart-actions menu (View SQL / Export SQL / CSV / JSON / PN
 
 **One ChartCard per card.** When a card visualizes more than one sub-view (e.g. two side-by-side pies sharing one query), wrap them in a single `<ChartCard>` whose body is a 2-column grid — not two adjacent ChartCards.
 
-**Attach a ChartCard to every `useQuerySql`-backed visualization** — charts, custom SVG, **and data tables** (the table goes inside the ChartCard body, including the header strip; the chart-actions menu lives in the ChartCard's title strip above it). The exception is a KPI strip, where N tiles share one query and a per-tile card header would destroy the row: those get `<BlockHandle>` instead of `<ChartCard>` (see "Block handles for non-chart blocks").
+**Attach a ChartCard to every `useQuery`-backed visualization** — charts, custom SVG, **and data tables** (the table goes inside the ChartCard body, including the header strip; the chart-actions menu lives in the ChartCard's title strip above it). The exception is a KPI strip, where N tiles share one query and a per-tile card header would destroy the row: those get `<BlockHandle>` instead of `<ChartCard>` (see "Block handles for non-chart blocks").
 
 If you genuinely need to render a card without the chart-actions menu (decorative banner, a single hero number that still deserves card chrome), set `hideMenu` on the ChartCard.
 
@@ -591,7 +591,7 @@ Guidelines:
 
 The viewer iframe runs with `sandbox="allow-scripts"` only — null origin, no `allow-same-origin`. That means:
 - No `window.parent` access. No `localStorage` / `sessionStorage`.
-- No `fetch` — data comes only from `useQuerySql`.
+- No `fetch` — data comes only from `useQuery`.
 - No `eval` / `new Function` in your code.
 - No router — the rendered page is a single view.
 

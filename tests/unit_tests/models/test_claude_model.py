@@ -2759,7 +2759,8 @@ class _FakeAsyncStreamManager:
 
 class TestGenerateWithMcpStreamTextDeltas:
     @pytest.mark.asyncio
-    async def test_streams_text_deltas_as_thinking_delta_actions(self):
+    @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
+    async def test_streams_text_deltas_as_thinking_delta_actions(self, stop_reason):
         """When async_anthropic_client is set, yield thinking_delta per text_delta event."""
         from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 
@@ -2782,6 +2783,7 @@ class TestGenerateWithMcpStreamTextDeltas:
             _FakeStreamEvent("content_block_stop"),
         ]
         final_msg = _make_response([_make_text_block("Hello, world!")])
+        final_msg.stop_reason = stop_reason
 
         stream_manager = _FakeAsyncStreamManager(events, final_msg)
 
@@ -2805,6 +2807,9 @@ class TestGenerateWithMcpStreamTextDeltas:
 
         # Stream invoked once
         async_client.messages.stream.assert_called_once()
+
+        final = next(action for action in actions if action.action_type == "final_response")
+        assert final.output.get("incomplete", False) is (stop_reason == "max_tokens")
 
         # Exactly two thinking_delta events with incremental accumulation, both transient.
         delta_actions = [a for a in actions if a.action_type == "thinking_delta"]
@@ -2844,6 +2849,48 @@ class TestGenerateWithMcpStreamTextDeltas:
         assert "thinking_delta" not in persisted_types
         assert "response" not in persisted_types
         assert "final_response" in persisted_types
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    @pytest.mark.parametrize("tail", [[], ["Conclusion", "Details"]])
+    async def test_only_text_after_last_hosted_tool_is_final(self, streaming, tail):
+        from datus.schemas.action_history import ActionHistoryManager
+
+        model = _make_claude_model(_make_model_config(use_native_api=True))
+        blocks = [
+            _make_text_block("Searching"),
+            _make_server_tool_use_block("srv_1"),
+            _make_web_search_result_block("srv_1"),
+            _make_text_block("Checking a second source"),
+            _make_server_tool_use_block("srv_2", name="web_fetch", input_data={"url": "https://example.org"}),
+            _make_text_block("Still fetching"),
+            MagicMock(type="web_fetch_tool_result", tool_use_id="srv_2", content=[]),
+            *map(_make_text_block, tail),
+        ]
+        response = _make_response(blocks)
+        if streaming:
+            events = [_FakeStreamEvent("content_block_start", content_block=block) for block in blocks]
+            model.async_anthropic_client = MagicMock()
+            model.async_anthropic_client.messages.stream.return_value = _FakeAsyncStreamManager(events, response)
+        else:
+            model.anthropic_client.messages.create.return_value = response
+
+        with patch("datus.models.claude_model.multiple_mcp_servers") as mock_mcp:
+            mock_mcp.return_value.__aenter__ = AsyncMock(return_value={})
+            mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
+            finals = [
+                action.output["raw_output"]
+                async for action in model._generate_with_mcp_stream(
+                    prompt="search the web",
+                    mcp_servers={},
+                    instruction="sys",
+                    output_type={},
+                    builtin_web_tools={"web_search": True},
+                    action_history_manager=ActionHistoryManager(),
+                )
+                if action.action_type == "final_response"
+            ]
+        assert finals == ["\n".join(tail)]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [True, False])

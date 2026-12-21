@@ -1,0 +1,21 @@
+execution:
+  integration_rules:
+    - id: project-decision-files
+      paths:
+        - datus/agent/__init__.py
+        - datus/utils/resource_utils.py
+        - datus/agent/node/__init__.py
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
+        - datus/tools/func_tool/decision_authoring_tools.py
+        - datus/tools/func_tool/sub_agent_task_tool.py
+        - datus/agent/node/decision_analysis_agentic_node.py
+        - datus/agent/node/configurable_agentic_node.py
+        - datus/agent/node/configurable_scope.py
+        - datus/agent/node/node.py
+        - datus/agent/node/node_factory.py
+        - datus/resources/skills/dosi-decision/
+        - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
+      targets:
+        - tests/integration/agent/test_project_decision_tools.py

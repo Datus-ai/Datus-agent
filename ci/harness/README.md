@@ -57,9 +57,53 @@ reported as evidence without a platform-dependent memory threshold. These cases
 retain their existing `nightly` mark and are excluded from PR selection; the
 deterministic HTTP and database cases are selected through the existing map.
 
+## Adding coverage groups
+
+The root `coverage-map.yml` holds global metadata and documentation exclusions.
+Add a regular `.yml` or `.yaml` file directly under [coverage-groups](coverage-groups/).
+Use lowercase letters, digits, hyphens and underscores, starting with a letter or digit.
+CI assembles files in filename order. No index, generated file or workflow edit is needed.
+The numbers on existing files preserve list order during migration. New filenames need no number.
+
+Each file can contribute any combination of these sections.
+
+| Section | Contents | Example |
+| --- | --- | --- |
+| `flow_groups` | New named groups with their flows and evidence | [Onboarding](coverage-groups/flow-01-onboarding.yml) |
+| `execution.core_nodeids` | Mandatory pytest IDs | [Core](coverage-groups/core.yml) |
+| `execution.unit_rules` | Source ownership and unit test targets | [Agent](coverage-groups/unit-03-agent.yml) |
+| `execution.integration_rules` | Deterministic integration targets | [API](coverage-groups/integration-03-api.yml) |
+| `execution.impact_rules` | Product, service and Nightly requirements | [Runtime](coverage-groups/impact-03-runtime.yml) |
+| `unit_targets` | Additional tests for existing unit rule IDs | See below |
+
+For example, to register a new test against two existing owners, commit the test
+and add `coverage-groups/process-capture.yml` with the following content.
+
+```yaml
+unit_targets:
+  tests/unit_tests/ci/test_process_capture.py:
+    - datus-observability
+    - datus-tools-func_tool
+```
+
+The loader resolves these references after reading all files and includes a target
+only once per owner. The existing longest-path match still selects the unit owner.
+Define each group name, flow ID and core node ID once. Rule IDs must be unique
+within their rule type. An unknown owner, repeated YAML key, duplicate ID or
+invalid file fails validation.
+
+New flows still need a matching new integration or E2E case. PR admission reads
+each revision from Git, including older single-file bases. Any `Nightly-Exempt`
+trailer applies to the particular file declaring the flow, with the existing
+per-commit checks. Run the following check from the repository root before pushing.
+
+```sh
+uv run --no-project --with pyyaml python ci/harness/validate_coverage_map.py --strict
+```
+
 ## Selection and evidence
 
-`coverage-map.yml` contains mandatory `execution.core_nodeids`, unit ownership
+The assembled coverage map contains mandatory `execution.core_nodeids`, unit ownership
 rules and additive product impact rules. The 19 exact core nodeids run for runtime changes and changes to test selection,
 execution or shared fixtures. Ordinary CI/workflow changes and test-only changes
 select their owners without adding the runtime core. Core and affected tests execute in one pytest session with file-level
@@ -168,7 +212,39 @@ in merge-group runs.
 
 ## Full nightly E2E requirements
 
-For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
+For each flow gated by nightly, `coverage.nightly.required_e2e` in the owning [flow file](coverage-groups/) names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
+
+Declare `layers.nightly.langfuse_sources` even if flows are renamed or reorganized. Each source must be a required Nightly E2E case. Include cases from at least two different test modules so trace collection can retry independent sources. The managed runner passes the root `coverage-map.yml` to the collector with `--coverage-map`. Only passing attempts of the configured cases retry empty observation reads. Omit that option for standard-library replay without source-specific retries.
+
+### Trace attribution and process evaluation
+
+`ci/pytest_trace_reference_plugin.py` binds one capture container to each pytest attempt before setup. Child asyncio tasks and `to_thread` workers inherit it, so trace references created there belong to the attempt that started them. The container is closed when the call report is made and ignores late writes. References are de-duplicated by trace ID. Each trace row has three separate states:
+
+- `trace_expected`: the suite expects traces and this attempt made at least one model call.
+- `trace_reference_captured`: a valid trace ID was recorded.
+- `trace_observed`: Langfuse returned observations for that trace.
+
+Rows from pytest-rerunfailures retries are kept per `attempt`, so `case_count` counts trace records and `unique_case_count` counts distinct cases. Token totals still count each trace ID once.
+
+The Feishu headline, GitHub summary and `nightly-case-report.md` use two different denominators from `nightly-trace-summary.jsonl`:
+
+- **Trace coverage** counts distinct `(suite, nodeid)` cases with a captured ID on at least one expected attempt, divided by all cases with an expected attempt. **Missing cases** is the difference. Retries and multiple IDs do not inflate case counts.
+- **Langfuse success** counts distinct IDs with at least one backend observation, divided by all captured IDs, including optional traces. An empty fetch is not a success. This does not measure test outcomes or token availability.
+
+The Markdown reports break these metrics down by group. A zero denominator shows `N/A`, absent trace data shows `Unavailable`, and skipped malformed records mark the headline `partial`. These metrics are diagnostic only.
+
+Process evaluation runs only in Nightly or when explicitly enabled. It never fails a run and makes no extra model calls: every capture error is reported once as a warning and skipped, and an unsafe `NIGHTLY_PROCESS_EVIDENCE_DIR` disables process evidence instead of stopping the run. Cases matching `DATUS_NIGHTLY_PROCESS_SCOPE` are evaluated. The default scope covers every case in `tests/integration/agent/test_core_live.py` and the Superset bootstrap suite (`tests/integration/plugins/test_dashboard_bootstrap_plugin.py`), matched by nodeid prefix. The runner creates a fresh `run.XXXXXXXX` directory under `NIGHTLY_PROCESS_EVIDENCE_DIR` (default `nightly-process-evidence/`). It leaves existing files untouched and collects and uploads only this run’s evidence. For each attempt, the plugin atomically replaces one JSON file in the run directory. The file key combines the run, suite, nodeid, worker and attempt. A limited number of checkpoints keep partial evidence when a thread timeout stops the run. `ci/collect_nightly_process_evaluation.py` runs before temporary directories are removed. It writes:
+
+- `nightly-process-evaluation.jsonl`: one row per attempt.
+- `nightly-process-evaluation-summary.json`: an additive summary. Merge earlier summaries with `--history-summary` to build a multi-day view.
+
+`ci/nightly_process_judge.py` is a pure rule engine. It reports capture completeness (`complete`, `partial` or `not_applicable`) and findings:
+
+- `confirmed_ineffective_retry` requires all of the following. The same node run, target and conservatively normalized inline read-only SQL produce the same deterministic error category. The repeat comes from a later model decision batch, whose request contained the earlier tool result. No tool that can change state ran between them.
+- `repeated_error_candidate` covers repeats after the SQL changed, or when batch, feedback or state evidence is missing.
+- `insufficient_evidence` covers unpaired or missing end events, unknown status, truncation, unfinished attempts and other tools that may have changed state.
+
+Calls from one model reply are exempt even when an adapter runs them one after another. Timeouts, rate limits and connection errors are also exempt. Cases without an agentic node run are `not_applicable`. Raw SQL, arguments and error text are compared only in memory. Files store only step numbers, tool names, statuses, fixed error categories and ordinal input or target references.
 
 ### Accounts and runner services
 
@@ -186,7 +262,7 @@ Supply runtime credentials through the runner's protected nightly environment. U
 
 ## PR routing and merge queue
 
-`coverage-map.yml` owns `execution.integration_rules`: deterministic API, CLI,
+The integration files under [coverage-groups](coverage-groups/) define `execution.integration_rules` for deterministic API, CLI,
 storage, database, semantic and MCP targets and their source/consumer paths.
 `ci/harness/pr_test_plan.py` selects these groups by changed paths. Shared model/config/schema
 boundaries select all groups. Selecting the full unit suite alone does not select
@@ -255,12 +331,11 @@ Merge-queue quality contexts live in `merge-queue.yml`, which does not handle PR
 events. They run only on `merge_group`; manual dispatches use distinct, non-required
 job names so skipped jobs cannot compete with the real PR check contexts.
 
-Merge Queue runs only generated tool catalog validation and strict coverage-map
-validation on the merged tree. It installs PyYAML without the Agent environment,
-fixtures, pytest suites or docs build. `ci/merge-queue-results.json` records both
-checks and propagates failures to the required `Merge Queue Gate` context. This
-catches catalog/map conflicts introduced by combining PRs; behavior tests remain
-owned by PR CI. Native packages, real services and model quality remain owned by
+Merge Queue checks the generated tool catalog and the assembled coverage map
+on the merged tree. The consistency job needs only PyYAML and records both
+results in `ci/merge-queue-results.json`. A separate E2E admission job validates
+new flows and runs any selected local cases. Both jobs must pass for the
+required `Merge Queue Gate` check to succeed. Native packages, real services and model quality remain owned by
 Nightly, dedicated acceptance and release validation. No test-result cache is
 introduced. Queue failures remain visible through GitHub checks and run artifacts;
 automatic PR failure comments and Feishu notifications are no longer sent.

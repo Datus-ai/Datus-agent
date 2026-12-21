@@ -1,0 +1,15 @@
+execution:
+  impact_rules:
+    - id: project-decision-files
+      paths:
+        - datus/resources/skills/dosi-decision/
+        - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
+        - datus/schemas/decision.py
+        - datus/tools/decision_files.py
+        - datus/tools/semantic_tools/dosi/decision.py
+        - datus/tools/func_tool/decision_authoring_tools.py
+        - datus/agent/node/decision_analysis_agentic_node.py
+      required_targets:
+        - tests/integration/agent/test_project_decision_tools.py
+        - tests/unit_tests/agent/node/test_decision_analysis_agentic_node.py
+      nightly_groups: [Project Decision Tests]

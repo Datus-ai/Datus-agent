@@ -1,0 +1,121 @@
+flow_groups:
+  onboarding:
+    description: First-run and documented bootstrap flows.
+    flows:
+      - id: onboarding.quickstart
+        title: Quickstart CLI chat and workspace setup
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/getting_started/Quickstart.md
+          - docs/cli/chat_command.md
+          - docs/cli/reference.md
+        entrypoints:
+          - "CLI: datus"
+          - "CLI slash commands: /datasource, /model, /init"
+        contracts:
+          - Documented REPL commands stay routable through the shared command dispatcher.
+          - Quickstart workspace initialization remains available from the CLI.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_chat_stream_reaches_model_and_completes
+              - tests/unit_tests/cli/test_core_entrypoint_acceptance.py::test_quickstart_documented_repl_entrypoints_stay_routable
+              - tests/unit_tests/cli/test_interactive_init.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_quickstart_smoke.py::test_quickstart_initializes_project_and_answers_after_reopen
+              - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatSmoke::test_quickstart_natural_language_question_answered_with_sql
+            nodeids:
+              - tests/integration/cli/test_quickstart_smoke.py
+              - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatInitialization::test_chat_node_exposes_sql_tools_on_quickstart_datasource
+              - tests/integration/cli/test_quickstart_smoke.py::TestQuickstartChatSmoke::test_quickstart_natural_language_question_answered_with_sql
+            notes: Reopen a fresh initialized project and verify the answer against the bundled DuckDB dataset.
+          weekly_benchmark:
+            status: not_applicable
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/893
+
+      - id: onboarding.bootstrap_bi
+        title: Dashboard copilot and bootstrap BI
+        priority: p0
+        quality_sensitive: true
+        docs:
+          - docs/getting_started/dashboard_copilot.md
+          - docs/skills/dashboard_bootstrap.md
+          - docs/getting_started/data_engineering_quickstart.md
+        entrypoints:
+          - "REPL: /bootstrap-bi compatibility skill shortcut"
+          - "CLI chat: natural-language dashboard bootstrap request"
+        contracts:
+          - The shortcut routes to the dashboard-bootstrap skill through the standard chat pipeline.
+          - The selected BI plugin exports confirmed SQL; builtin agents construct reference SQL and metrics.
+          - When configuration is mutable, the workflow uses create-subagent to persist the dashboard agent pair.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/cli/test_core_entrypoint_acceptance.py::test_bootstrap_bi_routes_to_dashboard_bootstrap_skill
+              - tests/unit_tests/tools/skill_tools/test_dashboard_bootstrap_skill.py
+              - tests/unit_tests/tools/skill_tools/test_create_subagent_skill.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair
+            nodeids:
+              - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+            notes: Exercise the REPL shortcut with Superset and verify the exported reference SQL, queryable metric, and persisted agent pair.
+          weekly_benchmark:
+            status: not_applicable
+            notes: >
+              Scoped out: the weekly benchmark measures query/retrieval quality (Baisheng),
+              not BI bootstrap artifact quality. bootstrap-bi is validated by nightly, not by
+              weekly benchmark, until a deliberate artifact-quality scoring design exists (#921).
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: onboarding.contextual_data_engineering
+        title: Contextual data engineering bootstrap
+        priority: p0
+        quality_sensitive: true
+        docs:
+          - docs/getting_started/contextual_data_engineering.md
+          - docs/knowledge_base/metadata.md
+          - docs/knowledge_base/reference_sql.md
+        entrypoints:
+          - "CLI: datus bootstrap"
+          - "CLI chat: context-aware SQL workflow"
+        contracts:
+          - Local context bootstrap produces searchable metadata, semantic, knowledge, and SQL context.
+          - Query-time context retrieval can use historical SQL and knowledge artifacts.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_init_metadata_and_knowledge_are_reusable
+              - tests/unit_tests/cli/test_core_entrypoint_acceptance.py::test_bootstrap_semantic_modeling_stream_orchestrates_unified_helper
+              - tests/integration/storage/test_storage_layout.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents
+              - tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_execute_stream_invokes_context_tools
+            nodeids:
+              - tests/integration/agent/test_semantic_modeling_agentic.py
+              - tests/integration/agent/test_sql_summary_agentic.py
+          weekly_benchmark:
+            status: covered
+            notes: datus-benchmark Baisheng weekly scenario exercises query-time context use.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/856

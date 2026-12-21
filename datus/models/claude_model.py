@@ -280,6 +280,22 @@ _SERVER_BLOCK_INPUT_KEYS: Dict[str, tuple[str, ...]] = {
 }
 
 
+def _native_final_text(blocks: List[Any]) -> str:
+    """Keep only the reply after hosted tools. Replay retains the full transcript."""
+    parts = []
+    waiting_for_result = False
+    for block in blocks:
+        if block.type == "server_tool_use":
+            parts.clear()
+            waiting_for_result = True
+        elif block.type in ("web_search_tool_result", "web_fetch_tool_result"):
+            parts.clear()
+            waiting_for_result = False
+        elif block.type == "text" and block.text and not waiting_for_result:
+            parts.append(block.text)
+    return "\n".join(parts)
+
+
 def sanitize_server_block_for_replay(block: Any) -> Optional[Dict[str, Any]]:
     """Dump a server-side content block to the Anthropic message *input* schema.
 
@@ -900,6 +916,7 @@ class ClaudeModel(OpenAICompatibleModel):
                 final_content = ""
                 last_assistant_text = ""
                 conversation_completed = False
+                truncated = False
                 # Guards the failure-path persistence below: the success path
                 # sets this once it has committed the turn, so the ``except``
                 # handler never double-writes a turn it already saved.
@@ -1257,8 +1274,9 @@ class ClaudeModel(OpenAICompatibleModel):
 
                     # If no tool calls, conversation is complete
                     if not any(block.type == "tool_use" for block in message):
-                        final_content = last_assistant_text
+                        final_content = _native_final_text(message)
                         conversation_completed = True
+                        truncated = getattr(response, "stop_reason", None) == "max_tokens"
                         # Persist the final assistant message — including any
                         # sanitized ``server_tool_use`` / ``web_search_tool_result``
                         # blocks from a ``web_search``-only turn — before breaking.
@@ -1596,6 +1614,7 @@ class ClaudeModel(OpenAICompatibleModel):
                     input={},
                     output={
                         "raw_output": final_content,
+                        **({"incomplete": True} if max_turns_exhausted or truncated else {}),
                         "sql_contexts": sql_contexts,
                         "usage": usage_info,
                     },
@@ -1609,7 +1628,7 @@ class ClaudeModel(OpenAICompatibleModel):
                 # valuable history. Seal the persisted tool_result tail with a
                 # non-empty assistant message so the next user turn remains valid
                 # Anthropic replay input.
-                if max_turns_exhausted or not final_content:
+                if max_turns_exhausted or not last_assistant_text:
                     messages.append(
                         {
                             "role": "assistant",

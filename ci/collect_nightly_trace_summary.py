@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Collect optional Langfuse trace diagnostics for Datus nightly runs.
 
-Nightly pass/fail must not depend on Langfuse availability. This script writes
-diagnostic artifacts and exits successfully when credentials or trace data are
-missing.
+Missing observations remain visible in the output. The separate nightly E2E
+verifier decides whether the run has sufficient trace evidence.
 """
 
 from __future__ import annotations
@@ -12,6 +11,7 @@ import argparse
 import base64
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
@@ -25,6 +25,9 @@ DEFAULT_BASE_URL = "https://us.cloud.langfuse.com"
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect nightly Langfuse trace diagnostics")
     parser.add_argument("--trace-references-jsonl", required=True)
+    parser.add_argument(
+        "--coverage-map", type=Path, help="Enable retry for configured Nightly trace sources (requires PyYAML)"
+    )
     parser.add_argument("--output-jsonl", required=True)
     parser.add_argument("--diagnostics-json", required=True)
     parser.add_argument("--from-start-time", default="")
@@ -46,6 +49,13 @@ def main() -> int:
     refs = load_jsonl(Path(args.trace_references_jsonl))
     from_start_time, to_start_time = default_time_bounds(args.from_start_time, args.to_start_time)
     has_credentials = bool(args.public_key and args.secret_key)
+    sources = set()
+    if args.coverage_map is not None:
+        # Standalone replay and the plain-Python fallback need only the standard library.
+        import yaml
+
+        coverage = yaml.safe_load(args.coverage_map.read_text(encoding="utf-8"))
+        sources = set(coverage["layers"]["nightly"]["langfuse_sources"])
 
     rows: list[dict[str, Any]] = []
     for ref in refs:
@@ -57,7 +67,8 @@ def main() -> int:
             rows.append(build_missing_row(ref, "no_credentials"))
             continue
         try:
-            observations = fetch_observations(
+            observations = fetch_with_retry(
+                retry_empty=ref.get("nodeid") in sources and ref.get("outcome") == "passed",
                 trace_id=trace_id,
                 base_url=args.base_url,
                 public_key=args.public_key,
@@ -105,22 +116,44 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def dedupe_trace_refs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the latest row per suite/nodeid/trace-id combination."""
+    """Keep the latest row per suite/nodeid/attempt/trace-id combination.
 
-    selected: dict[tuple[str, str, str], dict[str, Any]] = {}
+    Each pytest-rerunfailures attempt keeps its own row. Token usage is
+    de-duplicated by trace ID separately in ``summarize_rows``.
+    """
+
+    selected: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     for row in rows:
         suite = str(row.get("suite") or "")
         nodeid = str(row.get("nodeid") or "")
         trace_id = str(row.get("trace_id") or "")
-        key = (suite, nodeid, trace_id)
+        key = (suite, nodeid, attempt_number(row.get("attempt")), trace_id)
         selected[key] = row
-    return [selected[key] for key in sorted(selected, key=lambda item: (item[0], item[1], item[2]))]
+    return [selected[key] for key in sorted(selected)]
+
+
+def attempt_number(value: Any) -> int:
+    """Normalize a pytest attempt counter; missing or invalid values mean the first attempt."""
+
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
 
 
 def default_time_bounds(from_start_time: str, to_start_time: str) -> tuple[str, str]:
     end = _parse_datetime(to_start_time) or datetime.now(UTC) + timedelta(minutes=5)
     start = _parse_datetime(from_start_time) or (end - timedelta(days=14))
     return _format_iso(start), _format_iso(end)
+
+
+def fetch_with_retry(*, retry_empty: bool, **kwargs: Any) -> list[dict[str, Any]]:
+    """Allow for ingestion lag without retrying API errors or polling every trace."""
+    observations = fetch_observations(**kwargs)
+    if retry_empty:
+        for delay in (2, 5):
+            if observations:
+                break
+            time.sleep(delay)
+            observations = fetch_observations(**kwargs)
+    return observations
 
 
 def fetch_observations(
@@ -194,6 +227,7 @@ def summarize_trace(
         "trace_fetch_status": "fetched",
         **summarize_observations(observations, slow_span_threshold_seconds=slow_span_threshold_seconds),
     }
+    row["trace_observed"] = row["observation_count"] > 0
     if not row.get("trace_url") and row.get("trace_id") and project_id:
         row["trace_url"] = f"{base_url.rstrip('/')}/project/{project_id}/traces/{row['trace_id']}"
     return row
@@ -274,12 +308,20 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     durations: list[float] = []
     tool_spans = generation_spans = agent_spans = failed_spans = observations = 0
     trace_refs = 0
+    trace_expected = trace_observed = missing_expected = 0
     recorded_tokens = []
     seen_traces = set()
+    usage_traces = set()
 
     for row in rows:
         status = str(row.get("trace_fetch_status") or "unknown")
         fetch_status_counts[status] += 1
+        if row.get("trace_expected"):
+            trace_expected += 1
+            if not row.get("trace_id"):
+                missing_expected += 1
+        if row.get("trace_observed"):
+            trace_observed += 1
         if row.get("trace_id"):
             trace_refs += 1
             if row["trace_id"] not in seen_traces and row.get("recorded_tokens") is not None:
@@ -295,17 +337,31 @@ def summarize_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             durations.append(float(duration))
         for key, value in (row.get("finding_type_counts") or {}).items():
             finding_type_counts[str(key)] += int(value or 0)
-        for key, value in (row.get("token_usage") or {}).items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                token_usage[str(key)] += int(value)
+        # Rerun attempts can share a trace; count the first available usage once.
+        usage = {
+            str(key): int(value)
+            for key, value in (row.get("token_usage") or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        usage_key = row.get("trace_id")
+        if not usage or (usage_key and usage_key in usage_traces):
+            continue
+        if usage_key:
+            usage_traces.add(usage_key)
+        token_usage.update(usage)
 
     return {
+        # One row per attempt and trace reference; reruns are counted separately.
         "case_count": len(rows),
+        "unique_case_count": len({(row.get("suite"), row.get("nodeid")) for row in rows}),
         "recorded_tokens": sum(recorded_tokens) if recorded_tokens else None,
         "token_usage_partial": any(
             row.get("token_usage_partial") or row.get("recorded_tokens") is None for row in rows
         ),
         "trace_reference_count": trace_refs,
+        "trace_expected_count": trace_expected,
+        "trace_observed_count": trace_observed,
+        "expected_trace_missing_count": missing_expected,
         "trace_fetch_status_counts": dict(sorted(fetch_status_counts.items())),
         "finding_type_counts": dict(sorted(finding_type_counts.items())),
         "observation_count": observations,
@@ -336,7 +392,11 @@ def _base_trace_row(ref: dict[str, Any]) -> dict[str, Any]:
         "nodeid": ref.get("nodeid"),
         "outcome": ref.get("outcome"),
         "pytest_duration_seconds": ref.get("duration_seconds"),
+        "attempt": attempt_number(ref.get("attempt")),
+        "worker": ref.get("worker"),
         "trace_expected": bool(ref.get("trace_expected")),
+        "trace_reference_captured": bool(ref.get("trace_id")),
+        "trace_observed": False,
         "trace_id": ref.get("trace_id"),
         "trace_url": ref.get("trace_url"),
         "trace_provider": ref.get("trace_provider"),

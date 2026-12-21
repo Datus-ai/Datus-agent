@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import ExitStack
@@ -28,6 +29,7 @@ from datus.api.models.cli_models import (
     SSEEndData,
     SSEErrorData,
     SSEEvent,
+    SSEFinalAnswerData,
     SSEMessageData,
     SSEMessagePayload,
     SSEPingData,
@@ -327,6 +329,58 @@ def _remember_assistant_message(event: SSEEvent, seen_fingerprints: dict[str, st
 def _message_id_of(event: SSEEvent) -> str:
     data = event.data
     return data.payload.message_id if isinstance(data, SSEMessageData) else ""
+
+
+def _collect_answer(blocks: dict[str, str], action: ActionHistory) -> None:
+    """Accumulate only the last uninterrupted, top-level reply.
+
+    Observe actions before UI de-duplication. Provider final_response replaces
+    incremental blocks. Node wrappers can contain fallback tool summaries, so
+    only trust deferred results or SQL the host resolved from a file.
+    """
+    if action.depth != 0:
+        return
+    kind = action.action_type
+    if isinstance(action.input, dict) and action.input.get("_response_retry"):
+        blocks.clear()
+    if action.role in (ActionRole.USER, ActionRole.TOOL, ActionRole.INTERACTION) or kind == "retry_notification":
+        blocks.clear()
+        return
+    if action.role != ActionRole.ASSISTANT or action.status != ActionStatus.SUCCESS:
+        return
+    output = action.output if isinstance(action.output, dict) else {}
+    deferred = isinstance(action.input, dict) and action.input.get("_defer_model_output") is True
+    if deferred:
+        if not kind.endswith("_response") or kind == "final_response":
+            return
+    elif kind == "response":
+        if output.get("is_thinking") is not False:
+            return
+    elif kind != "final_response" and not _is_resolved_sql_file_response(action):
+        return
+    # Only incremental provider responses append. Authoritative results replace
+    # earlier prose, including a provisional SQL file reference.
+    if kind != "response":
+        blocks.clear()
+    # A host can recover the full SQL file despite truncated provider prose.
+    incomplete = output.get("incomplete")
+    if incomplete and not _is_resolved_sql_file_response(action):
+        return
+    parts = []
+    for part in _build_response_content(action):
+        content = part.payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if part.type == "markdown" and not incomplete:
+            parts.append(content)
+        elif part.type == "code" and part.payload.get("codeType") == "sql":
+            # A SQL literal or comment may itself contain a Markdown fence.
+            longest = max((len(run) for run in re.findall(r"`+", content)), default=0)
+            fence = "`" * max(3, longest + 1)
+            parts.append(f"{fence}sql\n{content}\n{fence}")
+    text = "\n\n".join(parts)
+    if text.strip():
+        blocks[action.action_id] = text
 
 
 def _is_turn_error_action(action) -> bool:
@@ -1315,10 +1369,12 @@ class ChatTaskManager:
             # ``error`` action instead of raising, so the ``except`` below never
             # sees them. Remember the main agent's so the turn still settles
             # as ``error`` for the host hooks.
+            answer_blocks: dict[str, str] = {}
             turn_error: Optional[str] = None
 
             async def _run_pass() -> None:
                 nonlocal event_id, action_count, collect_turn_stats, last_usage, turn_error
+                answer_blocks.clear()
                 turn_error = None  # a continuation pass that succeeds clears it
                 # Per-run render state — reset each pass. A continuation pass is a
                 # fresh turn, so its reply must not be dropped as a duplicate of an
@@ -1334,6 +1390,8 @@ class ChatTaskManager:
                     action_count += 1
                     if semantic_snapshot is not None:
                         semantic_paths.update(semantic_model_paths(action, semantic_snapshot.project_root))
+                    if request.include_final_answer:
+                        _collect_answer(answer_blocks, action)
                     if _is_turn_error_action(action):
                         turn_error = _turn_error_message(action)
                     running = getattr(node, "running_turn_usage", None)
@@ -1524,8 +1582,8 @@ class ChatTaskManager:
                 continuations += 1
                 if continuations > _MAX_INSERT_CONTINUATIONS:
                     # Defensive bound: a client that inserts without pause could
-                    # otherwise keep one task running forever. Stop accepting and
-                    # log what we drop rather than silently truncating.
+                    # otherwise keep one task running forever. The previous
+                    # pass did not answer the accepted input still in the queue.
                     task.accepting_inserts = False
                     logger.warning(
                         "Mid-run insert continuation cap (%d) hit for session %s; dropping %d residual message(s)",
@@ -1533,6 +1591,21 @@ class ChatTaskManager:
                         session_id,
                         len(residual),
                     )
+                    turn_error = f"Continuation limit reached. {len(residual)} queued message(s) were not processed."
+                    await self._push_event(
+                        task,
+                        SSEEvent(
+                            id=event_id,
+                            event="error",
+                            data=SSEErrorData(
+                                error=turn_error,
+                                error_type="UNPROCESSED_INPUT",
+                                session_id=session_id,
+                                llm_session_id=node.session_id,
+                            ),
+                        ),
+                    )
+                    event_id += 1
                     break
 
                 # Echo each residual as a user_insert frame so the client
@@ -1588,6 +1661,19 @@ class ChatTaskManager:
 
             # Compare only after every pass, host finalization and rollback has finished.
             await emit_semantic_diff()
+
+            if answer_blocks and turn_error is None:
+                await self._push_event(
+                    task,
+                    SSEEvent(
+                        id=event_id,
+                        event="final_answer",
+                        data=SSEFinalAnswerData(
+                            session_id=session_id, run_id=task.run_id, blocks=list(answer_blocks.values())
+                        ),
+                    ),
+                )
+                event_id += 1
 
             # 7. End event
             token_kwargs: dict = {}

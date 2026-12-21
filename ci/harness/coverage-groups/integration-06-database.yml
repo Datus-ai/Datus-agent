@@ -1,0 +1,19 @@
+execution:
+  integration_rules:
+    - id: database
+      paths:
+        - datus/tools/func_tool/dashboard_artifact_tools.py
+        - datus/tools/func_tool/report_artifact_tools.py
+        - datus/tools/func_tool/metric_artifact_tools.py
+        - datus/utils/constants.py
+        - datus/utils/exceptions.py
+        - datus/tools/db_tools/
+        - datus/tools/func_tool/bulk_query_tools.py
+        - datus/tools/func_tool/database.py
+        - datus/tools/registry/
+        - datus/utils/mcp_decorators.py
+        - datus/utils/tool_result_store.py
+      targets:
+        - tests/integration/tools/test_func_tools_db.py
+        - tests/integration/tools/db_tools/test_connector_duckdb.py
+        - tests/integration/tools/db_tools/test_data_file_loader_excel.py

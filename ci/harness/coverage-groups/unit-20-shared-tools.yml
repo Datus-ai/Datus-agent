@@ -1,0 +1,91 @@
+execution:
+  unit_rules:
+    - id: sql-classification
+      paths:
+        - datus/utils/sql_utils.py
+      targets:
+        - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
+        - tests/unit_tests/api/services/test_cli_service_policy.py
+        - tests/unit_tests/tools/func_tool/test_bulk_query_tools.py
+        - tests/unit_tests/tools/func_tool/test_database.py
+        - tests/unit_tests/tools/func_tool/test_hana_adapter.py
+        - tests/unit_tests/tools/permission/
+        - tests/unit_tests/tools/test_sql_guard.py
+        - tests/unit_tests/utils/test_adapter_sql_analysis.py
+        - tests/unit_tests/utils/test_sql_utils.py
+    - id: filesystem-paths
+      paths:
+        - datus/utils/path_utils.py
+        - datus/utils/path_manager.py
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node_persistence.py
+        - tests/unit_tests/agent/node/test_compact_archive_paths.py
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/plugins/
+        - tests/unit_tests/prompts/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+    - id: shared-schema-contracts
+      paths:
+        - datus/schemas/base.py
+        - datus/schemas/node_models.py
+        - datus/schemas/agent_models.py
+        - datus/schemas/action_history.py
+      targets: [tests/unit_tests/]
+      rationale: Shared payloads and scope models cross tool, storage, agent, API and CLI boundaries.
+    - id: shared-runtime-types
+      paths:
+        - datus/utils/constants.py
+        - datus/utils/exceptions.py
+      targets: [tests/unit_tests/]
+      rationale: Runtime enums and exceptions are public contracts used throughout the application.
+    - id: database-execution
+      paths:
+        - datus/tools/func_tool/database.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/services/test_chat_task_manager.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_database_service.py
+        - tests/unit_tests/api/test_deps.py
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/test_real_agent_config_sqlite_fixture.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+    - id: tool-framework
+      paths:
+        - datus/tools/func_tool/base.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/schemas/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+        - tests/unit_tests/validation/
+    - id: storage-framework
+      paths:
+        - datus/storage/base.py
+        - datus/storage/registry.py
+        - datus/storage/backend_holder.py
+        - datus/storage/storage_cfg.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/func_tool/

@@ -1,6 +1,10 @@
 import json
+import subprocess
+import sys
 import urllib.parse
+from pathlib import Path
 
+from ci import collect_nightly_trace_summary as collector
 from ci.collect_nightly_trace_summary import (
     _collect_token_usage,
     build_process_diagnostics,
@@ -104,6 +108,101 @@ def test_dedupe_trace_refs_keeps_latest_row_for_same_case():
     ]
 
 
+def test_standalone_replay_needs_no_site_packages_or_checkout(tmp_path):
+    script = tmp_path / "collector.py"
+    script.write_bytes(Path(collector.__file__).read_bytes())
+    refs = tmp_path / "refs.jsonl"
+    refs.write_text('{"nodeid":"a"}\n{"nodeid":"b","trace_id":"abc"}\n')
+    rows = tmp_path / "summary.jsonl"
+    details = tmp_path / "diagnostics.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(script),
+            "--trace-references-jsonl",
+            str(refs),
+            "--output-jsonl",
+            str(rows),
+            "--diagnostics-json",
+            str(details),
+            "--public-key",
+            "",
+            "--secret-key",
+            "",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+    statuses = [json.loads(line)["trace_fetch_status"] for line in rows.read_text().splitlines()]
+    assert statuses == ["missing_trace_reference", "no_credentials"]
+    assert json.loads(details.read_text())["summary"]["trace_fetch_status_counts"] == {
+        "missing_trace_reference": 1,
+        "no_credentials": 1,
+    }
+
+
+def test_managed_run_retries_only_passing_configured_sources(tmp_path, monkeypatch):
+    coverage = tmp_path / "map.yml"
+    coverage.write_text("layers: {nightly: {langfuse_sources: [selected]}}\n")
+    refs = tmp_path / "refs.jsonl"
+    attempts = [
+        {"nodeid": "selected", "trace_id": "shared", "attempt": 1, "outcome": "failed"},
+        {"nodeid": "selected", "trace_id": "shared", "attempt": 2, "outcome": "passed"},
+        {"nodeid": "other", "trace_id": "other", "attempt": 1, "outcome": "passed"},
+    ]
+    refs.write_text("".join(json.dumps(row) + "\n" for row in attempts))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "collector",
+            "--coverage-map",
+            str(coverage),
+            "--trace-references-jsonl",
+            str(refs),
+            "--output-jsonl",
+            str(tmp_path / "rows.jsonl"),
+            "--diagnostics-json",
+            str(tmp_path / "diagnostics.json"),
+            "--public-key",
+            "fake",
+            "--secret-key",
+            "fake",
+        ],
+    )
+    retries = {}
+
+    def fetch(*, retry_empty, **kwargs):
+        retries.setdefault(kwargs["trace_id"], []).append(retry_empty)
+        return []
+
+    monkeypatch.setattr(collector, "fetch_with_retry", fetch)
+    assert collector.main() == 0
+    assert retries == {"shared": [False, True], "other": [False]}
+    rows = [json.loads(line) for line in (tmp_path / "rows.jsonl").read_text().splitlines()]
+    assert [(row["attempt"], row["outcome"]) for row in rows if row["trace_id"] == "shared"] == [
+        (1, "failed"),
+        (2, "passed"),
+    ]
+
+
+def test_retry_only_empty_trace_reads_with_a_bounded_budget(monkeypatch):
+
+    sleeps = []
+    monkeypatch.setattr(collector.time, "sleep", sleeps.append)
+    results = iter([[], [{"id": "visible"}], [], [], [], []])
+    monkeypatch.setattr(collector, "fetch_observations", lambda **kwargs: next(results))
+    assert collector.fetch_with_retry(retry_empty=True) == [{"id": "visible"}]
+    assert sleeps == [2]
+    assert collector.fetch_with_retry(retry_empty=True) == []
+    assert sleeps == [2, 2, 5]
+    assert collector.fetch_with_retry(retry_empty=False) == []
+    assert sleeps == [2, 2, 5]
+
+
 def test_fetch_observations_uses_v2_cursor_from_meta(monkeypatch):
     requested_cursors: list[str] = []
     requested_fields: list[str] = []
@@ -191,3 +290,63 @@ def test_token_summary_preserves_incomplete_and_zero_measurements():
     summary = summarize_rows([zero, measured, measured])
     assert summary["recorded_tokens"] == 20
     assert summary["token_usage_partial"]
+
+
+def test_dedupe_keeps_each_rerun_attempt_while_tokens_count_each_trace_once():
+    rows = [
+        {"suite": "S", "nodeid": "n", "attempt": 1, "trace_id": "t", "outcome": "failed", "recorded_tokens": 10},
+        {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "outcome": "passed", "recorded_tokens": 10},
+        {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "outcome": "passed", "recorded_tokens": 10},
+    ]
+
+    deduped = dedupe_trace_refs(rows)
+
+    assert [(row["attempt"], row["outcome"]) for row in deduped] == [(1, "failed"), (2, "passed")]
+    assert summarize_rows(deduped)["recorded_tokens"] == 10
+
+
+def test_trace_status_separates_expected_captured_and_observed():
+    from ci.collect_nightly_trace_summary import build_missing_row, summarize_trace
+
+    expected_missing = build_missing_row(
+        {"suite": "S", "nodeid": "a", "trace_expected": True}, "missing_trace_reference"
+    )
+    unfetched = build_missing_row({"suite": "S", "nodeid": "b", "trace_id": "t1"}, "no_credentials")
+    observed = summarize_trace(
+        {"suite": "S", "nodeid": "c", "trace_id": "t2", "trace_expected": True, "attempt": 2},
+        [{"id": "g", "type": "GENERATION"}],
+        base_url="https://langfuse.test",
+        project_id="",
+        slow_span_threshold_seconds=30.0,
+    )
+
+    assert (expected_missing["trace_reference_captured"], expected_missing["trace_observed"]) == (False, False)
+    assert (unfetched["trace_reference_captured"], unfetched["trace_observed"]) == (True, False)
+    assert (observed["trace_reference_captured"], observed["trace_observed"], observed["attempt"]) == (True, True, 2)
+    summary = summarize_rows([expected_missing, unfetched, observed])
+    assert summary["trace_expected_count"] == 2
+    assert summary["expected_trace_missing_count"] == 1
+    assert summary["trace_observed_count"] == 1
+
+
+def test_token_usage_counts_a_trace_shared_by_rerun_attempts_once():
+    rows = [
+        {"suite": "S", "nodeid": "n", "attempt": attempt, "trace_id": "t", "token_usage": {"total_tokens": 10}}
+        for attempt in (1, 2)
+    ] + [{"suite": "S", "nodeid": "m", "trace_id": "u", "token_usage": {"total_tokens": 5}}]
+
+    summary = summarize_rows(dedupe_trace_refs(rows))
+
+    assert summary["case_count"] == 3
+    assert summary["unique_case_count"] == 2
+    assert summary["token_usage"] == {"total_tokens": 15}
+
+
+def test_token_usage_uses_the_first_successful_fetch_of_a_shared_trace():
+    from ci.collect_nightly_trace_summary import build_missing_row
+
+    failed = build_missing_row({"suite": "S", "nodeid": "n", "attempt": 1, "trace_id": "t"}, "api_error", "boom")
+    fetched = {"suite": "S", "nodeid": "n", "attempt": 2, "trace_id": "t", "token_usage": {"total_tokens": 10}}
+
+    for rows in ([failed, fetched], [fetched, failed], [fetched, dict(fetched, attempt=3)]):
+        assert summarize_rows(rows)["token_usage"] == {"total_tokens": 10}

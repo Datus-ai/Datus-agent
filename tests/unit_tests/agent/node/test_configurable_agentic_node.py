@@ -12,6 +12,7 @@ import pytest
 
 from datus.agent.node.node import Node
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
+from datus.schemas.action_history import ActionStatus
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput
 from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
@@ -255,16 +256,42 @@ async def test_factory_input_and_serialization_preserve_agent_name_and_business_
 
 
 @pytest.mark.asyncio
-async def test_configurable_input_activates_plan_mode(real_agent_config, mock_llm_create):
-    node = create_interactive_node("research", _configure(real_agent_config), execution_mode="workflow")
+@pytest.mark.parametrize(
+    "file_scope, expected_error",
+    [
+        pytest.param(None, "no local write_file or edit_file", id="no-write-tools"),
+        pytest.param(".datus/plans/**", None, id="plans-in-scope"),
+        pytest.param("docs/**", "outside scoped_context.project_files", id="docs-only"),
+    ],
+)
+async def test_configurable_input_checks_plan_file_scope(
+    real_agent_config, mock_llm_create, file_scope, expected_error
+):
+    overrides = (
+        {"tools": ["filesystem_tools.write_file"], "scoped_context": {"project_files": [file_scope]}}
+        if file_scope
+        else {}
+    )
+    config = _configure(real_agent_config, **overrides)
+    node = create_interactive_node("research", config, execution_mode="workflow")
+    plan_dir = Path(node._resolve_workspace_root()) / ".datus" / "plans"
     mock_llm_create.reset(responses=[MockLLMResponse(content="I'll prepare a plan.")])
     node.input = create_node_input("Plan an analysis", node, plan_mode=True)
     try:
-        _ = [action async for action in node.execute_stream()]
+        actions = [action async for action in node.execute_stream()]
         assert node.input.plan_mode is True
-        assert node.is_in_plan_mode()
-        assert node.plan_file_path
-        assert "confirm_plan" in {tool.name for tool in node.tools}
+        tool_names = {tool.name for tool in node.tools}
+        assert "confirm_plan" in tool_names
+        assert ("write_file" in tool_names) == (file_scope is not None)
+        if expected_error is None:
+            assert node.is_in_plan_mode()
+            assert Path(node.plan_file_path).is_file()
+        else:
+            assert (actions[-1].action_type, actions[-1].status) == ("error", ActionStatus.FAILED)
+            assert expected_error in actions[-1].output["error"]
+            assert not node.is_in_plan_mode()
+            assert mock_llm_create.call_history == []
+            assert list(plan_dir.glob("*.md")) == []
     finally:
         await node.aclose()
 

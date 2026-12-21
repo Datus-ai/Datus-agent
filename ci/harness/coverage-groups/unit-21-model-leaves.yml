@@ -1,0 +1,65 @@
+execution:
+  unit_rules:
+    - id: leaf-models-accepted-turn
+      paths:
+        - datus/models/accepted_turn.py
+      targets:
+        - tests/unit_tests/models/test_accepted_turn.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-models-text-completion
+      paths:
+        - datus/models/text_completion.py
+      targets:
+        - tests/unit_tests/cli/test_model_commands.py
+        - tests/unit_tests/cli/test_provider_model_catalog.py
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-models-output-truncation
+      paths:
+        - datus/models/output_truncation.py
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node.py
+        - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
+        - tests/unit_tests/api/utils/test_stream_errors.py
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-models-reasoning-replay
+      paths:
+        - datus/models/reasoning_replay.py
+      targets:
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-models-model-error
+      paths:
+        - datus/models/model_error.py
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node.py
+        - tests/unit_tests/api/services/test_chat_task_manager.py
+        - tests/unit_tests/api/utils/test_stream_errors.py
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/models/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-models-summary-chunks
+      paths:
+        - datus/models/summary_chunks.py
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node.py
+        - tests/unit_tests/agent/node/test_compact_helpers.py
+        - tests/unit_tests/agent/node/test_compact_minor.py
+        - tests/unit_tests/agent/node/test_compact_prompts.py
+        - tests/unit_tests/agent/node/test_context_rewriter.py
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/cli/test_init_context.py
+        - tests/unit_tests/models/
+        - tests/unit_tests/utils/test_tool_result_store.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.

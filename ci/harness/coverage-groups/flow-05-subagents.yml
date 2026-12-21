@@ -1,0 +1,144 @@
+flow_groups:
+  subagents:
+    description: Built-in and custom subagent product flows.
+    flows:
+      - id: subagents.sql_and_analysis_nodes
+        title: SQL, compare, explore, report, feedback, and skill creator agentic nodes
+        priority: p0
+        quality_sensitive: true
+        docs:
+          - docs/subagent/introduction.md
+          - docs/subagent/builtin_subagents.md
+          - docs/skills/introduction.md
+        entrypoints:
+          - CLI chat subagent routing
+          - Agentic node registry
+          - Skill creator subagent
+        contracts:
+          - Core agentic nodes route tools, preserve state, and return verifiable SQL and analysis.
+          - Skill creator and feedback flows remain callable from documented subagent paths.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
+              - tests/integration/agent/test_core_acceptance.py::test_multiturn_retains_question_and_tool_results
+              - tests/integration/agent/test_core_acceptance.py::test_tool_error_can_be_corrected
+              - tests/unit_tests/agent/node/test_chat_agentic_node.py
+              - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
+              - tests/unit_tests/agent/node/test_compare_agentic_node.py
+              - tests/unit_tests/agent/node/test_explore_agentic_node.py
+              - tests/unit_tests/agent/node/test_feedback_agentic_node.py
+              - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_core_live.py::test_question_is_answered_with_real_sql
+              - tests/integration/agent/test_core_live.py::test_followup_keeps_the_original_question
+              - tests/integration/agent/test_core_live.py::test_sql_node_returns_an_executable_query
+              - tests/integration/agent/test_core_live.py::test_compare_explains_incorrect_aggregate
+              - tests/integration/agent/test_core_live.py::test_explore_profiles_order_data
+              - tests/integration/agent/test_core_live.py::test_skill_creator_writes_loadable_project_skill
+              - tests/integration/agent/test_core_live.py::test_feedback_archives_confirmed_caller_memory
+            nodeids:
+              - tests/integration/agent/test_chat_agentic.py
+              - tests/integration/agent/test_feedback_agentic.py
+            notes: Verify SQL, exploration, comparison, feedback persistence and generated skills against real outputs.
+          weekly_benchmark:
+            status: covered
+            notes: SQL generation quality is covered by datus-benchmark scenario scoring.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: subagents.data_products
+        title: Job, table, visual report, and visual dashboard generation
+        priority: p1
+        quality_sensitive: true
+        docs:
+          - docs/subagent/gen_job.md
+          - docs/subagent/gen_table.md
+          - docs/subagent/gen_visual_report.md
+          - docs/subagent/gen_visual_dashboard.md
+        entrypoints:
+          - Gen job subagent
+          - Gen table subagent
+          - Visual report/dashboard subagents
+        contracts:
+          - Product-output subagents create executable jobs, queryable tables, reports and dashboards.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/agent/test_core_acceptance.py::test_table_node_creates_a_queryable_data_product
+              - tests/unit_tests/agent/node/test_gen_job_agentic_node.py
+              - tests/unit_tests/agent/node/test_gen_table_agentic_node.py
+              - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+              - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_gen_table_agentic.py::TestGenTableAgenticRealLLM::test_execute_stream_creates_table
+              - tests/integration/agent/test_gen_job_agentic.py::TestGenJobAgenticRealLLM::test_execute_stream_runs_single_db_etl
+              - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
+              - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
+              - tests/integration/agent/test_core_live.py::test_job_transfers_rows_between_datasources
+            nodeids:
+              - tests/integration/agent/test_gen_table_agentic.py
+              - tests/integration/agent/test_gen_table_agentic.py::TestGenTableAgenticRealLLM::test_execute_stream_creates_table
+              - tests/integration/agent/test_gen_job_agentic.py
+              - tests/integration/agent/test_gen_job_agentic.py::TestGenJobAgenticRealLLM::test_execute_stream_runs_single_db_etl
+              - tests/integration/agent/test_gen_visual_report_agentic.py
+              - tests/integration/agent/test_gen_visual_report_agentic.py::TestGenVisualReportAgenticRealLLM::test_execute_stream_builds_report
+              - tests/integration/agent/test_gen_visual_dashboard_agentic.py
+              - tests/integration/agent/test_gen_visual_dashboard_agentic.py::TestGenVisualDashboardAgenticRealLLM::test_execute_stream_builds_dashboard
+            notes: Check persisted tables, cross-database transfers, and visual artifacts.
+          weekly_benchmark:
+            status: not_applicable
+            notes: >
+              Scoped out: data-product subagents are artifact-generation paths. Nightly is the right
+              layer for real-dependency artifact smoke; weekly benchmark stays out until a deliberate
+              artifact-quality scoring design exists (#923).
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: subagents.custom_subagents
+        title: Customized subagents
+        priority: p1
+        quality_sensitive: false
+        docs:
+          - docs/subagent/customized_subagent.md
+          - docs/configuration/nodes.md
+        entrypoints:
+          - Subagent configuration
+          - Agentic node registry
+        contracts:
+          - Custom subagent definitions load from configuration and can be routed by the runtime.
+          - Node configuration remains compatible with documented custom subagent examples.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/agent/test_workflow.py
+              - tests/unit_tests/agent/node/test_node_factory.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_custom_subagent_agentic.py::TestCustomSubagentRealLLM::test_custom_subagent_executes_query
+            nodeids:
+              - tests/integration/agent/test_custom_subagent_agentic.py
+              - tests/integration/agent/test_custom_subagent_agentic.py::TestCustomSubagentResolution::test_factory_builds_gen_sql_node_for_custom_subagent
+              - tests/integration/agent/test_custom_subagent_agentic.py::TestCustomSubagentRealLLM::test_custom_subagent_executes_query
+            notes: >
+              A config-defined custom subagent (custom name + node_class + system_prompt) resolves
+              through the node factory, exposes the configured tools, and routes a real-LLM query to
+              completion.
+          weekly_benchmark:
+            status: not_applicable
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910

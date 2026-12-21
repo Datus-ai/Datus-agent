@@ -1,0 +1,9 @@
+execution:
+  unit_rules:
+    - id: datus-auth
+      paths:
+        - datus/auth/
+      targets:
+        - tests/unit_tests/auth/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/models/

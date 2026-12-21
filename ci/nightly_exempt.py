@@ -3,28 +3,37 @@
 import json
 import subprocess
 import sys
+from collections import defaultdict
 
 
 def git(*args):
     return subprocess.check_output(["git", *args]).decode()
 
 
-def exempt_paths(base, head):
+def exempt_paths(base, head, *, allow_mixed=None):
     commits = git(
-        "log", "--no-merges", "--format=%H%x00%(trailers:key=Nightly-Exempt,valueonly,separator=%x20)%x00",
+        "log",
+        "--no-merges",
+        "--format=%H%x00%(trailers:key=Nightly-Exempt,valueonly,separator=%x20)%x00",
         f"{base}..{head}",
     ).split("\0")
     reasons = {sha.strip(): reason.strip() for sha, reason in zip(commits[::2], commits[1::2])}
     if not any(reasons.values()):
         return set()
-    exempt = set()
-    required = set()
+    changes = defaultdict(list)
     for sha, reason in reasons.items():
         paths = git("diff-tree", "--root", "--no-commit-id", "--no-renames", "-r", "--name-only", "-z", sha)
-        (exempt if reason else required).update(filter(None, paths.split("\0")))
+        for path in filter(None, paths.split("\0")):
+            changes[path].append((sha, bool(reason)))
         if reason:
             print(f"Nightly-Exempt {sha[:12]}: {json.dumps(reason, ensure_ascii=False)}", file=sys.stderr)
-    return exempt - required
+    exempt = set()
+    for path, commits in changes.items():
+        if all(flag for _, flag in commits):
+            exempt.add(path)
+        elif allow_mixed and any(flag for _, flag in commits) and allow_mixed(path, commits):
+            exempt.add(path)
+    return exempt
 
 
 if __name__ == "__main__":

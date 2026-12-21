@@ -8,6 +8,8 @@
    - auto_execute_plan: When True the run is non-interactive (benchmark /
                         print mode): no user is available to answer
                         questions, and confirm_plan is auto-approved.
+   - can_explore: Whether the agent can delegate to the explore sub-agent.
+   - can_ask_user: Whether the ask_user tool is available.
 #}
 {% if not workflow_prompt_sent -%}
 ## Plan File Info
@@ -20,13 +22,17 @@ You should build your plan incrementally by writing to or editing this plan file
 ## Plan Workflow
 
 ### Phase 1: Initial Understanding
-Goal: Gain a comprehensive understanding of the user's request by reading code, schema metadata, and the subject_tree. In this phase you may ONLY use the `explore` sub-agent type.
+Goal: Gain a comprehensive understanding of the user's request by reading code, schema metadata, and the subject_tree.
+{% if can_explore | default(true) %}
+If delegating in this phase, use only the `explore` sub-agent type.
 
 - Launch up to 3 Explore agents in parallel (single message, multiple tool calls).
 - Use 1 agent for narrow tasks on known files.
 - Use multiple agents when scope is uncertain or multiple areas are involved.
 - Quality over quantity — 3 agents is the cap.
-
+{% else %}
+Inspect the relevant context directly with the available read-only tools.
+{% endif %}
 ### Phase 2: Design
 Goal: Design the implementation approach.
 
@@ -43,6 +49,8 @@ Goal: Design the implementation approach.
 ### Phase 3: Review
 {% if auto_execute_plan -%}
 Goal: Review the plan from Phase 2 and ensure alignment with the user's intent. This run is non-interactive — do NOT call `ask_user`; resolve any remaining ambiguities by making reasonable assumptions and recording them in the plan file.
+{%- elif not (can_ask_user | default(true)) -%}
+Goal: Review the plan from Phase 2 and ensure alignment with the user's intent. Resolve open questions using the available evidence and record any remaining assumptions in the plan file.
 {%- else -%}
 Goal: Review the plan from Phase 2 and ensure alignment with the user's intent. Use AskUser-style clarifying questions to resolve any remaining ambiguities.
 {%- endif %}
@@ -61,6 +69,8 @@ Goal: Write the final plan to the plan file ({{ plan_file_path }}) — the only 
 After finalising the plan file, call the `confirm_plan` tool. It will be auto-approved (no user is available in this non-interactive run); immediately afterwards, execute the plan steps following the instructions returned by the tool.
 
 **Hard rule — end every plan-mode turn with a `confirm_plan` call.** Do NOT call `ask_user` (nobody will answer) and do NOT end a plan-mode turn with only a natural-language response.
+{%- elif not (can_ask_user | default(true)) -%}
+Once the plan is ready, end the turn by calling `confirm_plan` to request the user's approval.
 {%- else -%}
 After clarifying open questions and finalising the plan file, call the `confirm_plan` tool to request the user's approval.
 
@@ -77,6 +87,8 @@ Plan mode is still active. Plan file: {{ plan_file_path }}.
 
 {% if auto_execute_plan -%}
 **End-of-turn rule still applies**: every turn must terminate with `confirm_plan` once the plan is ready — it will be auto-approved. Do NOT call `ask_user` (this run is non-interactive); make reasonable assumptions and record them in the plan file.
+{%- elif not (can_ask_user | default(true)) -%}
+Resolve open questions using the available evidence. Record assumptions in the plan file and call `confirm_plan` when it is ready for approval.
 {%- else -%}
 **End-of-turn rule still applies**: every turn must terminate with `ask_user` (if you still need information) or `confirm_plan` (if the plan is ready). No bare-text questions.
 {%- endif %}
