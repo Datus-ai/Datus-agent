@@ -138,7 +138,7 @@ class WebTool:
         return ["web_search", "web_fetch"]
 
     def _tavily_key(self) -> Optional[str]:
-        return getattr(self.agent_config, "tavily_api_key", None) or os.environ.get("TAVILY_API_KEY")
+        return getattr(self.agent_config, "tavily_api_key", os.environ.get("TAVILY_API_KEY"))
 
     def _context_key(self) -> Optional[str]:
         return getattr(self.agent_config, "context_dev_api_key", None)

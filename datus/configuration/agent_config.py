@@ -1148,7 +1148,7 @@ class AgentConfig:
         self.channels_config: Dict[str, Any] = _resolve_nested_value(kwargs.get("channels", {}))
 
         # Platform documentation fetch configs (datasource-independent)
-        document_raw = kwargs.get("document", {}) or {}
+        document_raw = dict(kwargs.get("document", {}) or {})
         # Extract tavily_api_key from document config (top-level, not a platform).
         # Only fall back to TAVILY_API_KEY env var when the YAML key is *absent*;
         # an explicit empty / unresolved-placeholder value disables the key
@@ -1161,16 +1161,17 @@ class AgentConfig:
             self.tavily_api_key = None
         else:
             resolved = resolve_env(str(tavily_key_raw))
-            if not resolved or resolved.startswith("<MISSING:"):
+            if not resolved or "<MISSING:" in resolved:
                 self.tavily_api_key = None
             else:
                 self.tavily_api_key = resolved
 
-        context_key_raw = document_raw.pop("context_dev_api_key", _missing)
-        if context_key_raw is _missing:
+        context_key_raw = document_raw.get("context_dev_api_key", _missing)
+        # A mapping with this name remains a document platform, not a credential.
+        if context_key_raw is _missing or isinstance(context_key_raw, dict):
             context_key_raw = os.environ.get("CONTEXT_DEV_API_KEY")
-        context_key = (resolve_env(str(context_key_raw)) or "").strip() if context_key_raw is not None else ""
-        self.context_dev_api_key = context_key if context_key and not context_key.startswith("<MISSING:") else None
+        context_key = (resolve_env(context_key_raw) or "").strip() if isinstance(context_key_raw, str) else ""
+        self.context_dev_api_key = context_key if context_key and "<MISSING:" not in context_key else None
 
         self.document_configs: Dict[str, DocumentConfig] = {}
         for name, cfg in document_raw.items():
