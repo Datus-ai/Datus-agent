@@ -127,7 +127,7 @@ Append a free-text user message to the agent's **pending input queue** while a c
 **Semantics**:
 
 - At each LLM turn, the agent drains every queued message, appends them as `user` items, and persists them to the session.
-- If the run finishes with the queue still non-empty, it **auto-continues** in a fresh run until the queue is empty.
+- If messages remain after a pass, the task automatically continues for up to 20 more passes. If input remains at the limit, the stream emits an `error` with `error_type=UNPROCESSED_INPUT`, then `end`, without a `final_answer`. Resend the unprocessed messages in a new turn.
 - The injected text is also broadcast as a `user_insert` ActionHistory to every connected SSE client (TUI and `/chat/stream` consumers) — see [`user_insert` in MessageData content](#user_insert).
 - The queue has a hard ceiling of **200** pending items; further pushes drop the oldest staged input.
 

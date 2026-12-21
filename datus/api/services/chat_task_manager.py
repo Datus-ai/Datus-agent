@@ -336,7 +336,7 @@ def _collect_answer(blocks: dict[str, str], action: ActionHistory) -> None:
 
     Observe actions before UI de-duplication. Provider final_response replaces
     incremental blocks. Node wrappers can contain fallback tool summaries, so
-    only trust one for protocols explicitly deferring the model output.
+    only trust deferred results or SQL the host resolved from a file.
     """
     if action.depth != 0:
         return
@@ -356,9 +356,11 @@ def _collect_answer(blocks: dict[str, str], action: ActionHistory) -> None:
     elif kind == "response":
         if output.get("is_thinking") is not False:
             return
-    elif kind != "final_response":
+    elif kind != "final_response" and not _is_resolved_sql_file_response(action):
         return
-    if kind == "final_response" or deferred:
+    # Only incremental provider responses append. Authoritative results replace
+    # earlier prose, including a provisional SQL file reference.
+    if kind != "response":
         blocks.clear()
     if output.get("incomplete"):
         return
@@ -1578,8 +1580,8 @@ class ChatTaskManager:
                 continuations += 1
                 if continuations > _MAX_INSERT_CONTINUATIONS:
                     # Defensive bound: a client that inserts without pause could
-                    # otherwise keep one task running forever. Stop accepting and
-                    # log what we drop rather than silently truncating.
+                    # otherwise keep one task running forever. The previous
+                    # pass did not answer the accepted input still in the queue.
                     task.accepting_inserts = False
                     logger.warning(
                         "Mid-run insert continuation cap (%d) hit for session %s; dropping %d residual message(s)",
@@ -1587,6 +1589,21 @@ class ChatTaskManager:
                         session_id,
                         len(residual),
                     )
+                    turn_error = f"Continuation limit reached. {len(residual)} queued message(s) were not processed."
+                    await self._push_event(
+                        task,
+                        SSEEvent(
+                            id=event_id,
+                            event="error",
+                            data=SSEErrorData(
+                                error=turn_error,
+                                error_type="UNPROCESSED_INPUT",
+                                session_id=session_id,
+                                llm_session_id=node.session_id,
+                            ),
+                        ),
+                    )
+                    event_id += 1
                     break
 
                 # Echo each residual as a user_insert frame so the client

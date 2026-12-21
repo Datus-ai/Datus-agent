@@ -750,9 +750,15 @@ async def test_sql_file_is_updated_with_resolved_sql_and_persisted(
     manager._create_node = lambda *args, **kwargs: FakeNode()
     task = ChatTask(session_id=parent_id, asyncio_task=MagicMock())
     await manager._run_loop(
-        task, real_agent_config, StreamChatInput(message="Generate SQL", session_id=parent_id, stream_response=stream)
+        task,
+        real_agent_config,
+        StreamChatInput(
+            message="Generate SQL", session_id=parent_id, stream_response=stream, include_final_answer=True
+        ),
     )
     assert task.status == "completed"
+    answers = [event.data.blocks for event in task.events if event.event == "final_answer"]
+    assert answers == ([] if delegated else [[f"```sql\n{sql}\n```\n\n{SUMMARY}"]])
     assert (await session.get_items())[-1]["content"] == sdk_blocks
     messages = [event for event in task.events if event.event == "message"]
     sql_messages = [event for event in messages if event.data.payload.message_id == "sql-stream"]

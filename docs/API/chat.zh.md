@@ -125,7 +125,7 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }`。
 **语义**：
 
 - 每次 LLM turn 之前，Agent 会 drain 队列中所有排队消息，作为 `user` 项追加并持久化到会话历史。
-- 如果运行结束时队列仍非空，会**自动续跑**到一段新的运行中，直到队列清空为止。
+- 如果运行结束时队列仍非空，任务最多再自动续跑 20 次。达到上限后仍有未处理的消息时，流会先发送 `error`（`error_type=UNPROCESSED_INPUT`），再发送 `end`，不发送 `final_answer`。请在新一轮对话中重新发送未处理的消息。
 - 注入的文本会以 `user_insert` ActionHistory 的形式广播给所有连接的 SSE 客户端（TUI 与 `/chat/stream` 的消费者均会收到）——见 [MessageData content 中的 `user_insert`](#user_insert)。
 - 队列硬上限为 **200** 条待发送项；超出后新 push 会丢弃最旧的入队项。
 

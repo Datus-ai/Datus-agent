@@ -1183,7 +1183,7 @@ class TestChatTaskManagerBehavior:
                 yield ActionHistory(
                     action_id=f"r{self.run_count}",
                     role=ActionRole.ASSISTANT,
-                    action_type="chat_response",
+                    action_type="final_response",
                     messages="x",
                     input={},
                     output={"response": "y"},
@@ -1199,11 +1199,18 @@ class TestChatTaskManagerBehavior:
         manager._create_node_input = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[method-assign]
         task = ChatTask(session_id="s-cap", asyncio_task=MagicMock())
 
-        await manager._run_loop(task, real_agent_config, StreamChatInput(message="go", session_id="s-cap"))
+        await manager._run_loop(
+            task, real_agent_config, StreamChatInput(message="go", session_id="s-cap", include_final_answer=True)
+        )
 
         # Initial run + the cap in continuations, then it stops.
         assert node.run_count == ctm._MAX_INSERT_CONTINUATIONS + 1
         assert task.accepting_inserts is False
+        assert not any(event.event == "final_answer" for event in task.events)
+        assert task.status == "error"
+        assert task.events[-2].event == "error"
+        assert task.events[-2].data.error_type == "UNPROCESSED_INPUT"
+        assert task.events[-1].event == "end"
 
     @pytest.mark.asyncio
     async def test_run_loop_reopens_window_for_tail_race_insert(self, real_agent_config):
