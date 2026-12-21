@@ -1166,6 +1166,12 @@ class AgentConfig:
             else:
                 self.tavily_api_key = resolved
 
+        context_key_raw = document_raw.pop("context_dev_api_key", _missing)
+        if context_key_raw is _missing:
+            context_key_raw = os.environ.get("CONTEXT_DEV_API_KEY")
+        context_key = (resolve_env(str(context_key_raw)) or "").strip() if context_key_raw is not None else ""
+        self.context_dev_api_key = context_key if context_key and not context_key.startswith("<MISSING:") else None
+
         self.document_configs: Dict[str, DocumentConfig] = {}
         for name, cfg in document_raw.items():
             if not isinstance(cfg, dict):

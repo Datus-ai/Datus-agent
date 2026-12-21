@@ -588,3 +588,70 @@ def search_by_tavily(
     except Exception as e:
         logger.error(f"External search failed: {e}")
         return DocSearchResult(success=False, error=f"External search failed: {str(e)}", docs={}, doc_count=0)
+
+
+def search_by_context(
+    keywords: List[str],
+    max_results: int = 5,
+    include_domains: Optional[List[str]] = None,
+    api_key: Optional[str] = None,
+) -> DocSearchResult:
+    """Search Context.dev with Highlights and the existing structured result shape.
+
+    Validate every response row before limiting the output, so a malformed
+    response is an error rather than an apparently successful partial search.
+    Provider error text never becomes tool output or log messages.
+    """
+    import requests
+
+    try:
+        query = "\t".join(keywords)
+        if (
+            not api_key
+            or not query.strip()
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= 20
+            or (
+                include_domains is not None
+                and (
+                    not isinstance(include_domains, list)
+                    or len(include_domains) > 100
+                    or any(not isinstance(domain, str) for domain in include_domains)
+                )
+            )
+        ):
+            return DocSearchResult(success=False, error="Invalid Context search arguments.", docs={}, doc_count=0)
+        index: Dict[str, Any] = {"id": "web", "highlights": {}}
+        if include_domains:
+            index["includeDomains"] = include_domains
+        response = requests.post(
+            "https://api.context.dev/v1/search",
+            json={"query": query, "index": index, "limit": max_results},
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=30,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            return DocSearchResult(
+                success=False, error=f"Context search HTTP {response.status_code}.", docs={}, doc_count=0
+            )
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ValueError("Invalid Context search response")
+        items: List[Dict[str, Any]] = []
+        for item in payload["results"]:
+            if not isinstance(item, dict) or any(not isinstance(item.get(field), str) for field in ("title", "url")):
+                raise ValueError("Invalid Context search result")
+            highlights = item.get("highlights", [])
+            description = item.get("description", "")
+            if (
+                not isinstance(highlights, list)
+                or any(not isinstance(passage, str) for passage in highlights)
+                or not isinstance(description, str)
+            ):
+                raise ValueError("Invalid Context search content")
+            items.append({"title": item["title"], "url": item["url"], "snippet": "\n".join(highlights) or description})
+        items = items[:max_results]
+        return DocSearchResult(success=True, docs={query: items}, doc_count=len(items))
+    except Exception:
+        return DocSearchResult(success=False, error="Context search request failed.", docs={}, doc_count=0)

@@ -1336,6 +1336,9 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
     document = data.get("document")
     if isinstance(document, dict):
         _rewrite_secret_value(document, "tavily_api_key", "TAVILY_API_KEY", "document.tavily_api_key", alloc)
+        _rewrite_secret_value(
+            document, "context_dev_api_key", "CONTEXT_DEV_API_KEY", "document.context_dev_api_key", alloc
+        )
         for name, entry in document.items():
             if isinstance(entry, dict):
                 _rewrite_secret_value(
