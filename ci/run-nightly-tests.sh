@@ -609,6 +609,8 @@ compose_cmd() {
     files+=(-f "$REPO_ROOT/ci/nightly-airflow.compose.yml")
   elif [ "$compose_file" = "${HANA_COMPOSE:-}" ]; then
     files+=(-f "$REPO_ROOT/ci/nightly-hana.compose.yml")
+  elif [ "$compose_file" = "${STARROCKS_COMPOSE:-}" ]; then
+    files+=(-f "$REPO_ROOT/ci/nightly-starrocks.compose.yml")
   fi
   if [ "$compose_file" = "${TRINO_COMPOSE:-}" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
     TRINO_HOST_PORT="127.0.0.1:${TRINO_HOST_PORT:-0}" docker_compose -p "$project_name" "${files[@]}" "$@"
@@ -811,6 +813,7 @@ collect_nightly_trace_diagnostics() {
 
   if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
     "${REPO_ROOT}/.venv/bin/python" ci/collect_nightly_trace_summary.py \
+      --coverage-map "$REPO_ROOT/ci/harness/coverage-map.yml" \
       --trace-references-jsonl "$NIGHTLY_TRACE_REFERENCES_FILE" \
       --output-jsonl "$NIGHTLY_TRACE_SUMMARY_FILE" \
       --diagnostics-json "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
@@ -818,6 +821,7 @@ collect_nightly_trace_diagnostics() {
       --to-start-time "$ended_at" 2>>"$LOG_FILE"
   elif command -v uv >/dev/null 2>&1; then
     uv run python ci/collect_nightly_trace_summary.py \
+      --coverage-map "$REPO_ROOT/ci/harness/coverage-map.yml" \
       --trace-references-jsonl "$NIGHTLY_TRACE_REFERENCES_FILE" \
       --output-jsonl "$NIGHTLY_TRACE_SUMMARY_FILE" \
       --diagnostics-json "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \

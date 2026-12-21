@@ -14,6 +14,10 @@ layers:
     description: Generated catalog and strict coverage-map consistency on the merged tree; product tests run in PR CI.
   nightly:
     description: Full product and integration signal with real services, adapters, and provider health.
+    # Keep independent product and provider traces available when either suite changes.
+    langfuse_sources:
+      - tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions
+      - tests/integration/models/test_provider_catalog_live.py::test_deepseek_returns_challenge
   weekly_benchmark:
     description: Quality and retrieval signal for benchmarked product scenarios.
 gap_issue: https://github.com/Datus-ai/Datus-agent/issues/910
@@ -1297,6 +1301,7 @@ flow_groups:
             required_e2e:
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[braintrust]
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[otlp]
+              - tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions
               - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
             notes: Require a retrievable Langfuse observation for a passing required test and successful exports to Braintrust and the local OTLP receiver.
           weekly_benchmark:

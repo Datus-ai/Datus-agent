@@ -143,10 +143,11 @@ new tool or a change to the agent's observable behavior normally needs coverage.
 Documentation-only edits need no trailer.
 
 Put the trailer at the end of the commit that changes the files, after a blank
-line, and give a nonempty reason. If another non-merge commit in the PR or
-merge group touches the same file without a reason, that file still needs
-coverage. Added tests still go through registration and selection. Other CI and
-scheduled runs keep their usual behavior.
+line, and give a nonempty reason. In a PR, every non-merge commit touching
+the file must carry a reason for that file to be exempt. In a merge group, an
+unrelated edit elsewhere in the file can preserve an exemption for an
+unchanged tool or route. See the admission rules below. Added tests still go
+through registration and selection.
 
 ```text
 refactor(agent): extract tool argument normalization

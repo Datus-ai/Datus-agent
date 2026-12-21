@@ -30,11 +30,16 @@ jobs:
     with:
       reuse_validation: ${{ github.event.action == 'edited' && !github.event.changes.base }}
 
+  e2e:
+    uses: ./.github/workflows/e2e-admission.yml
+
   merge-queue-context:
     name: Merge Queue Gate
+    needs: e2e
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Publish required PR context
-        run: |
-          echo "PR formatting and tests are enforced by the required Code Quality checks."
-          echo "Merged-tree consistency is enforced on merge_group before merge."
+      - name: Require incremental E2E admission
+        env:
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: test "$E2E_RESULT" = success

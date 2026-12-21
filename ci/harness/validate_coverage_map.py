@@ -409,6 +409,23 @@ def validate_coverage_map(
         seen_ids.add(flow_ref.flow_id)
         validate_flow(repo_root, flow_ref, errors)
 
+    nightly = layers.get(NIGHTLY_LAYER) if isinstance(layers, dict) else None
+    sources = nightly.get("langfuse_sources") if isinstance(nightly, dict) else None
+    # The trace collector always reads these sources, independent of flow IDs.
+    sources = normalize_str_list(sources, errors, "layers.nightly.langfuse_sources")
+    required = set()
+    for ref in flows:
+        coverage = ref.flow.get("coverage")
+        layer = coverage.get(NIGHTLY_LAYER) if isinstance(coverage, dict) else None
+        cases = layer.get("required_e2e") if isinstance(layer, dict) else None
+        if isinstance(cases, list):
+            required.update(case for case in cases if isinstance(case, str))
+    for case in sources:
+        if case not in required:
+            errors.append(f"langfuse_sources must reference a required nightly E2E: {case}")
+    if sources and len({split_nodeid(case)[0] for case in sources}) < 2:
+        errors.append("langfuse_sources must include two distinct test modules for independent trace evidence")
+
     validate_docs_coverage(repo_root, coverage_map, flows, errors)
     integration_errors = []
     if "integration_rules" in coverage_map.get("execution", {}):

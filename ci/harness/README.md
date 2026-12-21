@@ -170,6 +170,8 @@ in merge-group runs.
 
 For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
 
+Declare `layers.nightly.langfuse_sources` even if flows are renamed or reorganized. Each source must be a required Nightly E2E case. Include cases from at least two different test modules so trace collection can retry independent sources. The managed runner passes this file to the collector with `--coverage-map`. Only passing attempts of the configured cases retry empty observation reads. Omit that option for standard-library replay without source-specific retries.
+
 ### Trace attribution and process evaluation
 
 `ci/pytest_trace_reference_plugin.py` binds one capture container to each pytest attempt before setup. Child asyncio tasks and `to_thread` workers inherit it, so trace references created there belong to the attempt that started them. The container is closed when the call report is made and ignores late writes. References are de-duplicated by trace ID. Each trace row has three separate states:
