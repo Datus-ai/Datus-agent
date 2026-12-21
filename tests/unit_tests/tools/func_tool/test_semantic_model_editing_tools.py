@@ -481,3 +481,168 @@ def test_disk_errors_preserve_the_original_revision(bound_editor, monkeypatch, m
     assert result.success == 0 and "disk full" in result.error
     assert target.read_bytes() == original
     editor.workspace.target_state.require_current_revision(target)
+
+
+@pytest.fixture
+def planned_editor(tmp_path, monkeypatch):
+    """A planned new model, on an engine that parses decimal column types."""
+    from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
+    from datus.tools.semantic_tools.dosi import source_semantics
+
+    real = load_binding()
+    engine = SimpleNamespace(
+        DATUS_EXT={**real.DATUS_EXT, "keys": [*real.DATUS_EXT["keys"], {"key": "semantics"}, {"key": "decimal"}]},
+        semantics_dialects=lambda: ["spark", "trino"],
+        decimal_size=lambda dialect, type_string: (25, 6) if type_string == "decimal(25,6)" else None,
+    )
+    monkeypatch.setattr(source_semantics, "_binding", lambda binding=None: binding or engine)
+
+    def plan(**extra):
+        target = tmp_path / "ads.yml"
+        state = OsiSemanticModelTargetState()
+        state.select(
+            {
+                "semantic_model_name": "ads",
+                "semantic_model_file": "ads.yml",
+                "absolute_path": str(target),
+                "artifact_sha256": "",
+                **extra,
+            },
+            mode="planned",
+        )
+        filesystem = SemanticModelFilesystemTools(
+            root_path=str(tmp_path),
+            current_node="semantic_modeling",
+            mutation_guard=state.require_planned_path,
+            mutation_callback=state.record_planned_write,
+            osi_target_state=state,
+        )
+        return SemanticModelEditingTools(filesystem.workspace), target
+
+    return plan
+
+
+_ADS = {
+    "name": "ads",
+    "source": "analytics.ads",
+    "fields": [
+        {"name": "spend", "expression": {"sql": "spend"}},
+        {"name": "clicks", "expression": {"sql": "clicks"}},
+        {"name": "double_spend", "expression": {"sql": "spend * 2"}},
+    ],
+}
+
+
+def test_new_model_planned_from_existing_sql_declares_its_source(planned_editor, monkeypatch):
+    editor, target = planned_editor(source_semantics="spark")
+    # The installed engine may predate the key it is told to require.
+    monkeypatch.setattr(editor.workspace, "validate_document", lambda document: None)
+
+    result = editor.upsert_osi_datasets("ads.yml", [_ADS])
+
+    assert result.success == 1, result.error
+    document = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert document["nonportable_extensions"] == [
+        {
+            "vendor_name": "DATUS",
+            "data": {"v": datus_extension_version(), "semantics": "spark", "requires": ["semantics"]},
+        }
+    ]
+
+
+def test_new_model_from_scratch_has_no_root_extension(planned_editor):
+    editor, target = planned_editor()
+
+    assert editor.upsert_osi_datasets("ads.yml", [_ADS]).success == 1
+
+    assert "nonportable_extensions" not in yaml.safe_load(target.read_text(encoding="utf-8"))
+
+
+def test_dataset_upsert_records_live_decimal_sizes(planned_editor):
+    editor, target = planned_editor()
+    looked_up = []
+
+    def column_types(source):
+        looked_up.append(source)
+        return {"spend": "decimal(25,6)", "clicks": "bigint"}
+
+    editor.workspace.column_types = column_types
+    editor.workspace.column_type_dialect = "spark"
+
+    result = editor.upsert_osi_datasets("ads.yml", [_ADS])
+
+    assert result.success == 1, result.error
+    assert result.result["decimal_sizes_from_live_schema"] == {"ads": ["spend"]}
+    assert looked_up == ["analytics.ads"]
+    fields = {
+        field["name"]: field for field in yaml.safe_load(target.read_text(encoding="utf-8"))["datasets"][0]["fields"]
+    }
+    assert fields["spend"]["nonportable_extensions"] == [
+        {"vendor_name": "DATUS", "data": {"v": datus_extension_version(), "decimal": {"precision": 25, "scale": 6}}}
+    ]
+    assert "nonportable_extensions" not in fields["clicks"]
+    assert "nonportable_extensions" not in fields["double_spend"]
+
+    # Resending the dataset without the size keeps the file as it is.
+    again = editor.upsert_osi_datasets("ads.yml", [_ADS])
+    assert again.success == 1, again.error
+    assert again.result["unchanged"] == ["ads"]
+    assert "decimal_sizes_from_live_schema" in again.result
+
+
+def test_dataset_upsert_without_a_live_schema_writes_no_sizes(planned_editor):
+    editor, target = planned_editor()
+
+    def unreadable(source):
+        raise RuntimeError("warehouse unavailable")
+
+    editor.workspace.column_types = unreadable
+    editor.workspace.column_type_dialect = "spark"
+
+    result = editor.upsert_osi_datasets("ads.yml", [_ADS])
+
+    assert result.success == 1, result.error
+    assert "decimal_sizes_from_live_schema" not in result.result
+    fields = yaml.safe_load(target.read_text(encoding="utf-8"))["datasets"][0]["fields"]
+    assert all("nonportable_extensions" not in field for field in fields)
+
+
+def test_installed_engine_accepts_declared_source_semantics(tmp_path):
+    """With an engine that implements the keys, the declared model validates as written."""
+    from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
+    from datus.tools.semantic_tools.dosi import source_semantics
+
+    if not (source_semantics.supports_source_semantics() and source_semantics.supports_decimal_sizes()):
+        pytest.skip("requires a dosi-engine wheel with DATUS semantics and decimal")
+    declared = source_semantics.resolve_source_semantics("spark")
+    assert declared == "spark"
+    assert source_semantics.decimal_size("spark", "decimal(25,6)") == (25, 6)
+    target = tmp_path / "ads.yml"
+    state = OsiSemanticModelTargetState()
+    state.select(
+        {
+            "semantic_model_name": "ads",
+            "semantic_model_file": "ads.yml",
+            "absolute_path": str(target),
+            "artifact_sha256": "",
+            "source_semantics": declared,
+        },
+        mode="planned",
+    )
+    filesystem = SemanticModelFilesystemTools(
+        root_path=str(tmp_path),
+        current_node="semantic_modeling",
+        mutation_guard=state.require_planned_path,
+        mutation_callback=state.record_planned_write,
+        osi_target_state=state,
+    )
+    editor = SemanticModelEditingTools(filesystem.workspace)
+    editor.workspace.column_types = lambda source: {"spend": "decimal(25,6)", "clicks": "bigint"}
+    editor.workspace.column_type_dialect = "spark"
+
+    result = editor.upsert_osi_datasets("ads.yml", [_ADS])
+
+    assert result.success == 1, result.error
+    assert result.result["decimal_sizes_from_live_schema"] == {"ads": ["spend"]}
+    document = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert source_semantics.model_semantics(document) == "spark"

@@ -144,6 +144,7 @@ class SemanticAuthoringSession:
         self._existing_models_checked = False
         self.semantic_tools = None
         self.db_func_tool = None
+        self._live_column_types: dict[str, dict[str, str] | None] = {}
         self.generation_tools = None
         self.filesystem_func_tool = None
         self.semantic_model_workspace = None
@@ -224,6 +225,13 @@ class SemanticAuthoringSession:
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
+        if self.db_func_tool is not None and self.semantic_model_workspace is not None:
+            from datus.tools.semantic_tools.dosi.source_semantics import active_datasource_semantics
+
+            self.semantic_model_workspace.column_types = self.live_column_types
+            self.semantic_model_workspace.column_type_dialect = active_datasource_semantics(
+                database_config if database_config is not None else self.agent_config
+            )
         if self.authoring_scope == "full":
             self.semantic_verification_tools = SemanticVerificationTools(
                 self.db_func_tool,
@@ -266,7 +274,24 @@ class SemanticAuthoringSession:
             tools.extend(self.semantic_verification_tools.available_tools())
         return tools
 
+    def live_column_types(self, source: str) -> dict[str, str] | None:
+        """Column name -> type of a physical source as the warehouse reports it, read once per turn."""
+        if source not in self._live_column_types:
+            described = self.db_func_tool.describe_table(source) if self.db_func_tool is not None else None
+            columns = (described.result or {}).get("columns") if described is not None and described.success else None
+            self._live_column_types[source] = (
+                {
+                    str(column["name"]): str(column.get("type") or "")
+                    for column in columns
+                    if isinstance(column, dict) and column.get("name")
+                }
+                if isinstance(columns, list)
+                else None
+            )
+        return self._live_column_types[source]
+
     def begin_turn(self) -> None:
+        self._live_column_types.clear()
         self.generation_evidence.reset()
         self.osi_target_state.reset()
         self.osi_target_tools.invalidate_inventory()

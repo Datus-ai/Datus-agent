@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 
+import yaml
+
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.registry.contracts import tool_contract
@@ -434,6 +436,62 @@ class OsiSemanticModelTargetTools:
             selected = directory.resolve() / target.relative_to(self._model_dir())
             require_unique_model_target(self.integrity_config, selected, model_name, creating=creating)
 
+    def _plan_source_semantics(
+        self,
+        target: Dict[str, Any],
+        from_existing_sql: bool,
+        source_sql_database: str,
+    ) -> tuple[Optional[str], Dict[str, Any]]:
+        """The ``semantics`` a new model declares, and what the plan reports about it.
+
+        Only a model created now gets a declaration. An existing model keeps
+        the one it has, or none: its expressions were written for that reading.
+        """
+        from datus.tools.semantic_tools.dosi import source_semantics as semantics
+
+        report: Dict[str, Any] = {}
+        requested = None
+        if from_existing_sql:
+            requested = (
+                semantics.semantics_for_datasource(source_sql_database)
+                if source_sql_database.strip()
+                else semantics.active_datasource_semantics(self.integrity_config)
+            )
+        if target.get("exists"):
+            try:
+                document = yaml.safe_load(Path(str(target.get("absolute_path") or "")).read_text(encoding="utf-8"))
+                current = semantics.model_semantics(document)
+            except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError):
+                current = None
+            if current:
+                report["semantics"] = current
+            if requested and requested != current:
+                reading = f"declares semantics {current!r}" if current else "has neutral semantics"
+                report["semantics_warning"] = (
+                    f"The existing model {reading} and keeps it; new metrics in it are read the same way. "
+                    f"To keep {requested!r} results for SQL written for {requested}, "
+                    "put those metrics in a separate new model."
+                )
+            return None, report
+        if not from_existing_sql:
+            return None, report
+        if not semantics.supports_source_semantics():
+            report["semantics_warning"] = (
+                "The installed dosi-engine cannot declare source semantics; "
+                "the new model uses neutral semantics, so results can differ from the source SQL."
+            )
+            return None, report
+        accepted = semantics.semantics_dialects()
+        if requested not in accepted:
+            named = source_sql_database.strip() or requested or "the active datasource"
+            report["semantics_warning"] = (
+                f"No source semantics for {named!r}; the new model uses neutral semantics. "
+                f"Accepted values: {', '.join(accepted)}."
+            )
+            return None, report
+        report["semantics"] = requested
+        return requested, report
+
     @tool_contract(access="restricted", direct_call=True)
     def plan_osi_semantic_model_target(
         self,
@@ -441,8 +499,23 @@ class OsiSemanticModelTargetTools:
         business_domain: str = "",
         fact_tables: Optional[List[str]] = None,
         dimension_tables: Optional[List[str]] = None,
+        from_existing_sql: bool = False,
+        source_sql_database: str = "",
     ) -> FuncToolResult:
-        """Plan the stable name and file used by semantic_modeling."""
+        """Plan the stable name and file used by semantic_modeling.
+
+        Args:
+            semantic_model_name: Requested model name; normalized during planning.
+            business_domain: Business domain the model covers.
+            fact_tables: Fact tables the model reads.
+            dimension_tables: Dimension tables the model reads.
+            from_existing_sql: True when the metrics are rebuilt from existing SQL
+                (ETL scripts, report queries) rather than defined from scratch. A new
+                model then declares that SQL's database as its source semantics, so
+                its results match the source SQL on every warehouse.
+            source_sql_database: Database type the existing SQL was written for, when
+                it is not the active datasource (for example ``spark`` or ``trino``).
+        """
         if not self.target_state.target_mutated:
             self.target_state.reset()
         try:
@@ -471,6 +544,13 @@ class OsiSemanticModelTargetTools:
                 "absolute_path": str(canonical),
             }
             selected.setdefault("artifact_sha256", "")
+            declared, semantics_report = self._plan_source_semantics(
+                {**selected, "absolute_path": target.get("absolute_path") or str(canonical)},
+                bool(from_existing_sql),
+                str(source_sql_database or ""),
+            )
+            if declared:
+                selected["source_semantics"] = declared
             if target.get("exists"):
                 self._require_inventory_revision(selected)
                 target_path = Path(str(target.get("absolute_path") or "")).resolve(strict=False)
@@ -486,7 +566,7 @@ class OsiSemanticModelTargetTools:
             if self.generation_evidence is not None:
                 self.generation_evidence.invalidate_artifact_evidence()
             self.target_state.select(selected, mode="planned")
-            result = self._public_candidate(selected) | {"exists": bool(target.get("exists"))}
+            result = self._public_candidate(selected) | {"exists": bool(target.get("exists"))} | semantics_report
             if selected.get("authoring_outline"):
                 result["authoring_outline"] = selected["authoring_outline"]
             self.invalidate_inventory()

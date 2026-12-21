@@ -9,7 +9,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import yaml
 
@@ -56,6 +56,11 @@ class SemanticModelWorkspace:
         self.target_state = target_state
         self.generation_evidence = generation_evidence
         self.agent_config: Any = None
+        # Live column types of a physical source (table name -> {column: type}),
+        # supplied by a host that can read the warehouse; None leaves column
+        # sizes unrecorded. ``column_type_dialect`` names how the types are spelled.
+        self.column_types: Callable[[str], Mapping[str, Any] | None] | None = None
+        self.column_type_dialect: str | None = None
 
     def require_metric_revision(self, path: str | Path) -> None:
         """Require the current bytes of the selected existing or planned model."""
