@@ -382,17 +382,15 @@ class ConfigurableAgenticNode(AgenticNode):
             if self._semantic_authoring_session is not None:
                 await self._semantic_authoring_session.semantic_plan_file_tool.finish_review_commits()
         finally:
-            if self._semantic_draft is not None:
+            if (draft := self._semantic_draft) is not None:
                 try:
                     self._rollback_authoring()
-                finally:
-                    self._semantic_draft.close()
+                    draft.close()
                     self._semantic_draft = None
-                    try:
-                        await self._retire_database_tools()
-                    finally:
-                        self._semantic_authoring_session = None
-                        self._native_scope_identity = None
+                    self._semantic_authoring_session = None
+                    self._native_scope_identity = None
+                finally:
+                    await self._retire_database_tools()
         self._semantic_draft_completed = False
         if self._semantic_authoring_session is not None:
             self._semantic_authoring_session.begin_turn()
@@ -658,16 +656,25 @@ class ConfigurableAgenticNode(AgenticNode):
 
     def _rollback_authoring(self) -> None:
         session = self._semantic_authoring_session
-        if (
-            session is None
-            or session._reconciled_sha256
-            or (self._semantic_draft is not None and self._semantic_draft.kb_sync_pending)
-        ):
+        draft = self._semantic_draft
+        if session is None or (draft is not None and draft.kb_sync_pending):
             return
-        if self._semantic_draft is not None and self._semantic_draft.published:
-            self._semantic_draft.rollback()
+        if session._reconciled_sha256:
+            self._record_plan_outcome(session, completed=True)
+            return
+        if draft is not None and draft.published:
+            draft.rollback()
         else:
             session.rollback()
+            if draft is None and session.osi_target_state.artifact_snapshot_path:
+                return
+        self._record_plan_outcome(session, completed=False)
+
+    def _record_plan_outcome(self, session: SemanticAuthoringSession, *, completed: bool) -> None:
+        try:
+            session.semantic_plan_file_tool.record_outcome(completed=completed)
+        except Exception as exc:
+            logger.warning("Could not record semantic plan outcome: %s", exc)
 
     async def _begin_semantic_draft(self) -> dict[str, Any]:
         if self.definition.plugin is None:
@@ -860,8 +867,10 @@ class ConfigurableAgenticNode(AgenticNode):
                         "semantic_models": [session.osi_target_state.selected["semantic_model_file"]],
                     }
                 raise
-            if operation == "complete" and self._semantic_draft is not None:
-                self._semantic_draft_completed = True
+            if operation == "complete":
+                if self._semantic_draft is not None:
+                    self._semantic_draft_completed = True
+                self._record_plan_outcome(session, completed=True)
             return value
 
     @asynccontextmanager
@@ -892,6 +901,8 @@ class ConfigurableAgenticNode(AgenticNode):
                     finally:
                         if not completed:
                             self._rollback_authoring()
+                        elif self._semantic_draft is None or not self._semantic_draft.kb_sync_pending:
+                            self._record_plan_outcome(session, completed=bool(session._reconciled_sha256))
 
     def _compose_hooks(self, extra: Any = None) -> Any:
         return _ScopeHooks(self, super()._compose_hooks(extra))
@@ -1073,11 +1084,9 @@ class ConfigurableAgenticNode(AgenticNode):
                     if self._semantic_authoring_session is not None:
                         await self._semantic_authoring_session.semantic_plan_file_tool.finish_review_commits()
                 finally:
-                    try:
-                        self._rollback_authoring()
-                    finally:
-                        if self._semantic_draft is not None:
-                            self._semantic_draft.close()
+                    self._rollback_authoring()
+                    if self._semantic_draft is not None:
+                        self._semantic_draft.close()
             finally:
                 try:
                     await self._retire_database_tools()

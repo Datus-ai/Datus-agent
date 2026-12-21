@@ -248,6 +248,55 @@ async def test_stop_waits_for_accepted_commit_before_recording_outcome(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_publication_waits_for_a_review_accepted_while_draining(tmp_path, monkeypatch):
+    node = node_for(tmp_path)
+    apply_semantic_plan_review(node)
+    writer = node.semantic_plan_file_tool
+    commit = writer.commit
+    first_written, second_started = asyncio.Event(), asyncio.Event()
+    release_first, release_second = Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def delayed_commit(prepared):
+        if prepared.revision == 1:
+            result = commit(prepared)
+            loop.call_soon_threadsafe(first_written.set)
+            release = release_first
+        else:
+            result = None
+            loop.call_soon_threadsafe(second_started.set)
+            release = release_second
+        assert release.wait(5)
+        return result if result is not None else commit(prepared)
+
+    monkeypatch.setattr(writer, "commit", delayed_commit)
+    first, _ = await start_review(node)
+    await node.tool_channel.publish("call-1", {"success": 1})
+    tasks = [first]
+    try:
+        await asyncio.wait_for(first_written.wait(), 5)
+        draining = asyncio.create_task(writer.finish_review_commits(close=False))
+        tasks.append(draining)
+        await asyncio.sleep(0)
+        second, preview = await start_review(node, summary="Second revision", call_id="call-2")
+        tasks.append(second)
+        await node.tool_channel.publish("call-2", {"success": 1})
+        await asyncio.wait_for(second_started.wait(), 5)
+        release_first.set()
+        assert (await first)["success"] == 1
+        completed_before_second_write, _ = await asyncio.wait({draining}, timeout=0.1)
+        release_second.set()
+        await asyncio.wait_for(draining, 5)
+        assert (await second)["success"] == 1
+        assert not completed_before_second_write
+        assert (tmp_path / preview["filePath"]).read_text() == preview["newText"]
+    finally:
+        release_first.set()
+        release_second.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "arguments",
     [

@@ -4124,6 +4124,9 @@ class AgenticNode(Node):
 
             policy.finalise(ctx)
 
+            if self._stream_stop_requested():
+                # The provider may have been closed before it committed turn usage.
+                self._drop_running_turn_usage_on_exit = False
             result = self._build_success_result(ctx)
             self.result = result
             self._remember_run_actions(ctx)
@@ -5192,7 +5195,7 @@ class AgenticNode(Node):
         ``total_tokens`` being a numeric string (some providers emit
         ``"1234"`` rather than ``1234``) — anything that fails an ``int``
         cast contributes ``0`` and the loop continues looking further back.
-        Returns ``0`` when no assistant action carries a usable usage block.
+        Also recognizes the running snapshot when the provider stream closes early.
         """
         for action in reversed(actions):
             if action.role == ActionRole.USER and action.depth == 0:
@@ -5202,7 +5205,7 @@ class AgenticNode(Node):
             output = action.output
             if not isinstance(output, dict):
                 continue
-            usage_info = output.get("usage")
+            usage_info = output.get("cumulative") if action.action_type == "token_usage" else output.get("usage")
             if not isinstance(usage_info, dict):
                 continue
             total = usage_info.get("total_tokens")

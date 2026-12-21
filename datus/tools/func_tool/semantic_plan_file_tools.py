@@ -989,15 +989,15 @@ class SemanticPlanFileTools:
         """Drain accepted writes and optionally close review for the turn."""
         if close:
             self._accepting_reviews = False
-        if not self._review_commits:
-            return
-        pending = asyncio.gather(*self._review_commits, return_exceptions=True)
         cancelled = False
-        while not pending.done():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                cancelled = True
+        while self._review_commits:
+            # Publication leaves review open, so another write can be accepted during this await.
+            pending = asyncio.gather(*self._review_commits, return_exceptions=True)
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    cancelled = True
         if cancelled:
             raise asyncio.CancelledError
 
@@ -1013,10 +1013,15 @@ class SemanticPlanFileTools:
             graph = json.loads(saved.new_text)
             graph["plan"]["execution"] = "completed" if completed else "not_applied"
             if completed:
-                content, revision = _model_content(saved.model_path)
-                if content is None or self._target_state is None or revision != self._target_state.artifact_sha256:
+                model_file = graph["plan"]["model_file"]
+                live_path = (self.project_root / model_file).resolve()
+                state = self._target_state
+                if state is None or state.selected_path != str(live_path):
+                    raise ValueError("The semantic model target changed before its plan outcome could be recorded")
+                content, revision = _model_content(live_path)
+                if content is None or revision != state.artifact_sha256:
                     raise ValueError("The validated semantic model changed before its plan outcome could be recorded")
-                graph["applied"] = _model_graph(content, graph["model"], graph["plan"]["model_file"])
+                graph["applied"] = _model_graph(content, graph["model"], model_file)
             with _plan_mutation_lock(target):
                 if target.read_text(encoding="utf-8") != saved.new_text:
                     raise ValueError("A newer semantic plan replaced this plan before its outcome could be recorded")

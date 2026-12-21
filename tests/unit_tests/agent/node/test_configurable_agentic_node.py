@@ -934,12 +934,16 @@ async def test_review_incremental_plan_against_selected_model(
     from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
     from datus.schemas.action_history import ActionHistoryManager
     from datus.schemas.agent_models import ScopedContext
+    from datus.tools.permission.profiles import get_profile
     from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
     from tests.unit_tests.semantic_plan_support import plan_writer
 
     model = ops_case_model
     root = Path(real_agent_config.project_root)
     relative = model.relative_to(root).as_posix()
+    if use_draft:
+        real_agent_config.active_profile_name = "dangerous"
+        real_agent_config.permissions_config = get_profile("dangerous")
     node = create_interactive_node(
         "research",
         _configure(
@@ -949,6 +953,7 @@ async def test_review_incremental_plan_against_selected_model(
                 "bind_osi_semantic_model_target",
                 "write_semantic_model_plan_file",
                 "read_file",
+                "upsert_osi_metrics",
             ],
             scoped_context={
                 "datasource": real_agent_config.current_datasource,
@@ -1029,6 +1034,12 @@ async def test_review_incremental_plan_against_selected_model(
             published_read = live_session.filesystem_func_tool.read_file(path)
             assert published_read.success == 1, published_read.error
             assert json.loads(published_read.result) == graph
+            await node._call_semantic_authoring("reconcile_artifact")
+            await node._call_semantic_authoring("complete")
+            recorded = json.loads((root / path).read_text())
+            assert recorded["plan"]["execution"] == "completed"
+            applied = {item["id"]: item for item in recorded["applied"]["nodes"]}
+            assert applied["metric:ops_case_num"]["detail"]["definition"] == "Draft case count"
         else:
             model.write_text(model.read_text().replace("Live case count", "Updated case count"))
             node.input = ConfigurableNodeInput(user_message="Review the updated case model")
@@ -1196,10 +1207,11 @@ async def test_draft_transition_waits_for_accepted_plan(
             accepted = await asyncio.wait_for(accepting, timeout=5)
             assert accepted.success == 1, accepted.error
             await asyncio.wait_for(transitioning, timeout=5)
-        assert destination.read_text() == proposal.new_text
         if transition == "publish":
+            assert destination.read_text() == proposal.new_text
             assert model.read_bytes() == draft.published[relative]
         else:
+            assert json.loads(destination.read_text())["plan"]["execution"] == "not_applied"
             assert rollbacks_with_saved_plan == [True]
             assert draft.root.exists() is (transition == "stream-cancel")
     finally:
@@ -1209,6 +1221,58 @@ async def test_draft_transition_waits_for_accepted_plan(
                 await asyncio.gather(task, return_exceptions=True)
         if stream is not None:
             await stream.aclose()
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_published_draft_retries_failed_restoration_on_next_turn(
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch
+):
+    from datus.agent import semantic_authoring_draft
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+
+    model = ops_case_model
+    baseline = model.read_bytes()
+    relative = model.relative_to(real_agent_config.project_root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["list_existing_osi_semantic_models", "bind_osi_semantic_model_target"],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        ),
+        execution_mode="workflow",
+    )
+    try:
+        draft = node._semantic_draft = semantic_authoring_draft.SemanticAuthoringDraft(node.execution_scope)
+        published = baseline.replace(b"Live case count", b"Published case count")
+        (draft.root / relative).write_bytes(published)
+        session = node._get_semantic_authoring_session()
+        assert session.list_existing_osi_semantic_models().success == 1
+        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+        assert bound.success == 1, bound.error
+        await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
+        published_bytes = model.read_bytes()
+        assert b"Published case count" in published_bytes
+
+        write_bytes = semantic_authoring_draft.atomic_write_bytes
+
+        def fail_restore(path, content):
+            if path == model:
+                raise OSError("Temporary storage outage")
+            write_bytes(path, content)
+
+        node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+        ctx = StreamRunContext(node.input, ActionHistoryManager())
+        with monkeypatch.context() as fault:
+            fault.setattr(semantic_authoring_draft, "atomic_write_bytes", fail_restore)
+            with pytest.raises(OSError, match="Recovery remains pending"):
+                await node._before_stream(ctx)
+        assert model.read_bytes() == published_bytes
+        await node._before_stream(ctx)
+        assert model.read_bytes() == baseline
+    finally:
         await node.aclose()
 
 

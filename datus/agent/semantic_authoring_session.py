@@ -322,13 +322,18 @@ class SemanticAuthoringSession:
             result = await tool.on_invoke_tool(context, arguments)
             if isinstance(result, dict) and not result.get("success"):
                 data = result.get("result")
-                if isinstance(data, dict) and (
-                    data.get("attempt") == 1
-                    or (
-                        name in _READ_TOOLS
-                        and (
-                            data.get("error_type") == "semantic_validation_error"
-                            or data.get("code") in _DETERMINISTIC_CATALOG_CODES
+                # A load error can clear without changing the model or catalog revision.
+                if (
+                    isinstance(data, dict)
+                    and data.get("code") != "model_load_error"
+                    and (
+                        data.get("attempt") == 1
+                        or (
+                            name in _READ_TOOLS
+                            and (
+                                data.get("error_type") == "semantic_validation_error"
+                                or data.get("code") in _DETERMINISTIC_CATALOG_CODES
+                            )
                         )
                     )
                 ):

@@ -1676,6 +1676,10 @@ class ClaudeModel(OpenAICompatibleModel):
                 raise DatusException(ErrorCode.MODEL_SSL_CERT_ERROR) from e
             logger.error(f"Error in _generate_with_mcp_stream: {str(e)}")
             raise
+        except GeneratorExit as e:
+            trace_failure = e
+            await self._persist_failed_turn(locals(), e)
+            raise
         except BaseException as e:
             trace_failure = e
             raise
@@ -1735,7 +1739,7 @@ class ClaudeModel(OpenAICompatibleModel):
         await session.add_items([marker])
         messages.append(marker)
 
-    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: Exception) -> None:
+    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: BaseException) -> None:
         """Best-effort save of an interrupted turn so the next turn isn't amnesiac.
 
         When the native loop raises mid-turn (e.g. a 400 on replay, a network

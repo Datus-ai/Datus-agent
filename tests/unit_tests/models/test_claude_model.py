@@ -1392,20 +1392,24 @@ class TestGenerateWithMcpStream:
         assert actions[1].output["summary"] == "Failed"
 
     @pytest.mark.asyncio
-    async def test_session_persists_user_and_assistant_across_turns(self):
+    @pytest.mark.parametrize("close_after_tool", [False, True])
+    async def test_session_persists_user_and_assistant_across_turns(self, close_after_tool):
         """OAuth-subscription native path must persist multi-turn history through ``session``.
 
         Regression: prior to the fix, ``_generate_with_mcp_stream`` ignored the
         ``session`` parameter entirely, so subsequent turns started from an empty
         history and the assistant could not see the user's prior message.
         """
-        from datus.schemas.action_history import ActionHistoryManager
+        from contextlib import aclosing
+
+        from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 
         cfg = _make_model_config(use_native_api=True)
         model = _make_claude_model(cfg)
 
         # Two independent invocations on the same session — turn 1 then turn 2.
-        resp1 = _make_response([_make_text_block("answer-1")])
+        first_blocks = [_make_tool_use_block()] if close_after_tool else [_make_text_block("answer-1")]
+        resp1 = _make_response(first_blocks)
         resp2 = _make_response([_make_text_block("answer-2")])
         model.anthropic_client.messages.create.side_effect = [resp1, resp2]
 
@@ -1421,26 +1425,30 @@ class TestGenerateWithMcpStream:
             mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
 
             # Turn 1
-            async for _ in model._generate_with_mcp_stream(
+            stream = model._generate_with_mcp_stream(
                 prompt="hello",
                 mcp_servers={},
                 instruction="sys",
                 output_type={},
                 action_history_manager=ahm,
                 session=session,
-            ):
-                pass
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    if close_after_tool and action.role == ActionRole.TOOL and action.status != ActionStatus.PROCESSING:
+                        break
 
-            # After turn 1: session should contain user "hello" and assistant "answer-1".
+            # A closed stream still needs a complete, replayable first turn.
             assert session.add_items.await_count == 1
             assert any(
                 isinstance(item, dict) and item.get("role") == "user" and "hello" in str(item.get("content"))
                 for item in session_store
             ), f"user prompt not stored: {session_store}"
-            assert any(
-                isinstance(item, dict) and item.get("role") == "assistant" and "answer-1" in str(item.get("content"))
-                for item in session_store
-            ), f"assistant final not stored: {session_store}"
+            assistant = session_store[-1]
+            assert assistant["role"] == "assistant"
+            assert all(block["type"] == "text" and block["text"] for block in assistant["content"])
+            expected_text = "Turn interrupted" if close_after_tool else "answer-1"
+            assert expected_text in str(assistant["content"])
 
             # Turn 2
             async for _ in model._generate_with_mcp_stream(
@@ -1458,7 +1466,7 @@ class TestGenerateWithMcpStream:
         turn2_messages = model.anthropic_client.messages.create.call_args_list[1].kwargs["messages"]
         flattened = str(turn2_messages)
         assert "hello" in flattened, f"turn2 messages missing turn1 user: {turn2_messages}"
-        assert "answer-1" in flattened, f"turn2 messages missing turn1 assistant: {turn2_messages}"
+        assert turn2_messages[1] == assistant
         assert "follow up" in flattened
 
     @pytest.mark.asyncio

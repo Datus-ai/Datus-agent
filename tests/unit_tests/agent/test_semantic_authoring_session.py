@@ -851,9 +851,22 @@ async def test_authoring_reads_before_selection_but_validation_requires_target(
 @pytest.mark.parametrize("entrypoint", ["builtin", "configurable"])
 @pytest.mark.parametrize(("mode", "status"), [("interactive", None), ("workflow", "blocked")])
 async def test_authoring_missing_target_loop_stops_at_node_boundary(
-    real_agent_config, mock_llm_create, entrypoint, mode, status
+    real_agent_config, mock_llm_create, monkeypatch, entrypoint, mode, status
 ):
     node = _authoring_read_node(real_agent_config, entrypoint, mode)
+    generate = mock_llm_create.generate_with_tools_stream
+
+    async def stream_with_usage(**kwargs):
+        from contextlib import aclosing
+
+        async with aclosing(generate(**kwargs)) as stream:
+            await node._get_or_create_token_usage_hook().emit_manual(
+                {"requests": 1, "input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
+            )
+            async for action in stream:
+                yield action
+
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream_with_usage)
     mock_llm_create.reset(
         responses=[
             MockLLMResponse(
@@ -872,6 +885,10 @@ async def test_authoring_missing_target_loop_stops_at_node_boundary(
         assert actions[-1].output["status"] == status
         assert "No semantic model is selected" in actions[-1].output["response"]
         assert actions[-1].output["blocker_code"] == ("semantic_model_required" if mode == "workflow" else None)
+        assert actions[-1].output["tokens_used"] == 150
+        assert (await node.get_last_turn_usage()).total_tokens == 150
+        saved_usage = node.session_manager.get_running_turn_usage(node.session_id)
+        assert saved_usage["cumulative"]["total_tokens"] == 150
     finally:
         await node.aclose()
 
@@ -1149,10 +1166,13 @@ async def test_authoring_out_of_scope_queries_stop_at_repeat_cap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["warehouse_timeout", "model_load_error"])
 async def test_authoring_transient_query_failures_are_retried(
-    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch, failure
 ):
+    from datus.tools.semantic_tools.dosi.errors import SemanticValidationException
     from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+    from datus.tools.semantic_tools.models import SemanticValidationError
 
     original = DosiRuntime.query_metrics
     executions = []
@@ -1160,6 +1180,10 @@ async def test_authoring_transient_query_failures_are_retried(
     async def query(runtime, **kwargs):
         executions.append(kwargs)
         if len(executions) <= 5:
+            if failure == "model_load_error":
+                raise SemanticValidationException(
+                    SemanticValidationError(code=failure, message="Semantic model temporarily unavailable")
+                )
             raise TimeoutError("Warehouse temporarily unavailable")
         return await original(runtime, **kwargs)
 
@@ -1177,8 +1201,11 @@ async def test_authoring_transient_query_failures_are_retried(
         await _run(node)
         assert len(executions) == 6
         results = [call["output"] for call in mock_llm_create.tool_results]
-        assert [result["success"] for result in results] == [0, 0, 0, 0, 0, 1]
-        assert all(result["result"] is None for result in results[:5])
+        assert [result["success"] for result in results] == [0, 0, 0, 0, 0, 1], results[-1].get("error")
+        if failure == "model_load_error":
+            assert all(result["result"]["code"] == failure for result in results[:5])
+        else:
+            assert all(result["result"] is None for result in results[:5])
         assert node.result.response == "The warehouse recovered"
     finally:
         await node.aclose()
