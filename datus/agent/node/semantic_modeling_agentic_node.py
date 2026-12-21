@@ -383,8 +383,13 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             or (isinstance(ctx.response_content, str) and not ctx.response_content.strip())
         )
 
+    def _stream_stop_requested(self) -> bool:
+        return self.authoring_session.repeat_limit_failure is not None
+
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
+        if outcome := self.authoring_session.repeat_failure_outcome(self.execution_mode):
+            return SemanticModelingNodeResult(**outcome, tokens_used=self._extract_total_tokens(ctx.get_run_actions()))
         response_content = ctx.response_content
         if isinstance(response_content, str) and not response_content.strip():
             response_content = ""

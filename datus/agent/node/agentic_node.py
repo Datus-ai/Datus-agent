@@ -4087,11 +4087,18 @@ class AgenticNode(Node):
             max_attempts = max(1, getattr(policy, "max_attempts", 1))
 
             for attempt in range(1, max_attempts + 1):
+                if self._stream_stop_requested():
+                    break
                 ctx.attempt = attempt
                 policy.reset(ctx)
 
-                async for stream_action in self._stream_once(ctx):
-                    yield stream_action
+                async with aclosing(self._stream_once(ctx)) as stream:
+                    async for stream_action in stream:
+                        yield stream_action
+                        if self._stream_stop_requested():
+                            break
+                if self._stream_stop_requested():
+                    break
 
                 # Always probe ``should_retry`` so the policy can stash
                 # per-attempt state (validation reports, verification flags)
@@ -4253,8 +4260,9 @@ class AgenticNode(Node):
         # final_response already contains its aggregate and replaces the blocks.
         deferred_blocks = [] if response_provenance.get("_defer_model_output") else None
         result_store_token = ACTIVE_RESULT_STORE.set(None)
+        model_stream = None
         try:
-            async for stream_action in self.model.generate_with_tools_stream(
+            model_stream = self.model.generate_with_tools_stream(
                 prompt=ctx.user_prompt,
                 tools=self.tools or [],
                 builtin_web_tools=getattr(self, "_builtin_web_tools", None),
@@ -4271,7 +4279,8 @@ class AgenticNode(Node):
                 # may not have a broker; the model layer skips emit when None.
                 interaction_broker=getattr(self, "interaction_broker", None),
                 context_rewriter=ctx.context_rewriter,
-            ):
+            )
+            async for stream_action in model_stream:
                 rewritten = self._maybe_rewrite_stream_action(stream_action, ctx)
                 action_to_yield = rewritten or stream_action
                 if action_to_yield.role == ActionRole.ASSISTANT and action_to_yield.depth == 0:
@@ -4323,11 +4332,19 @@ class AgenticNode(Node):
             if deferred_blocks is not None:
                 ctx.response_content = "".join(deferred_blocks)
         finally:
-            ACTIVE_RESULT_STORE.reset(result_store_token)
-            self._current_action_history = None
-            self._active_context_rewriter = None
+            try:
+                if model_stream is not None:
+                    await model_stream.aclose()
+            finally:
+                ACTIVE_RESULT_STORE.reset(result_store_token)
+                self._current_action_history = None
+                self._active_context_rewriter = None
 
     # ── optional hooks (subclasses override as needed) ──────────────────
+
+    def _stream_stop_requested(self) -> bool:
+        """Let a node finish the turn with a host-owned result."""
+        return False
 
     async def _before_stream(self, ctx: "StreamRunContext") -> None:
         """Hook: side-effect initialisation before the stream loop begins.

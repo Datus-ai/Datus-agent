@@ -637,12 +637,16 @@ class SemanticPlanFileTools:
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
         missing_target_guidance: Callable[[], str] | None = None,
         path_allowed: Callable[[Path], bool] | None = None,
-    ):
+        model_path_allowed: Callable[[Path], bool] | None = None,
+        model_live_path: Callable[[Path], Path] | None = None,
+    ) -> None:
         self.project_root = Path(project_root).resolve()
         self._target_state = target_state
         self._chat_identity = chat_identity
         self._missing_target_guidance = missing_target_guidance
         self.path_allowed = path_allowed
+        self.model_path_allowed = model_path_allowed
+        self.model_live_path = model_live_path
         self._plan_ids: dict[str, str] = {}
         self._revisions: dict[str, int] = {}
         self._write_lock = RLock()
@@ -687,14 +691,17 @@ class SemanticPlanFileTools:
                 entirely (no SELECT in a plan). Create/update with physical/query
                 source_kind requires sources.
                 Record query rowset_semantics and native_gap or user_requirement.
-                Field decision: dataset and field are required; dataset must exist
-                in the baseline or proposal. Optional role, group_by and reason are retained.
-                Relationship: name, from_dataset, to_dataset are required; both
-                datasets must be planned. Optional from_fields/to_fields are arrays
-                of field names in matching order; action and reason are retained.
-                Metric: name, optional dataset (a planned dataset), kind
-                (atomic/parameterized/filter/compose/window), depends_on (array of
-                planned metric names, no duplicates), action, role and reason.
+                Field decision: dataset and field are required. Optional role, group_by
+                and reason are retained.
+                Relationship: name, from_dataset and to_dataset are required. Optional
+                from_fields/to_fields are arrays of field names in matching order;
+                action and reason are retained.
+                Metric: name, optional dataset, kind (atomic/parameterized/filter/compose/window),
+                depends_on (array of metric names, no duplicates), action, role and reason.
+                Field decisions, relationship endpoints, and metric dataset and depends_on
+                references can use objects from the selected model baseline or this proposal.
+                Standalone plans without a selected target must declare every referenced
+                dataset and metric explicitly in the proposal.
                 Keep existing objects as reuse unless explicitly changing them. For updates,
                 include the resulting dependencies; use delete only when explicitly requested.
 
@@ -727,13 +734,32 @@ class SemanticPlanFileTools:
         if state is None or not state.selected_path or state.last_error_code:
             return False
         try:
-            model_file = Path(state.selected_path).resolve().relative_to(self.project_root).as_posix()
+            model_path = Path(state.selected_path)
+            self._check_model_path(model_path)
+            model_file = self._live_model_file(model_path)
             if path != self._chat_plan_path(model_file) or path.resolve(strict=True) != path:
                 return False
             self._check_plan_path(path)
             return path.is_file()
         except (OSError, RuntimeError, ValueError):
             return False
+
+    def _live_model_file(self, model_path: Path) -> str:
+        live_path = self.model_live_path(model_path) if self.model_live_path is not None else model_path
+        return live_path.resolve().relative_to(self.project_root).as_posix()
+
+    def _check_model_path(self, model_path: Path) -> None:
+        if self.model_path_allowed is not None and not self.model_path_allowed(model_path):
+            raise ValueError(
+                "Selected semantic model is outside scoped_context.project_files. "
+                "Start a fresh turn and select an allowed model."
+            )
+
+    def _check_review_model(self, model_path: Path) -> None:
+        state = self._target_state
+        if state is None or state.last_error_code or state.selected_path != str(model_path):
+            raise ValueError("The semantic-model target changed during review. Submit a fresh proposal.")
+        self._check_model_path(model_path)
 
     def _check_plan_path(self, target: Path) -> None:
         if self.path_allowed is not None and not self.path_allowed(target):
@@ -812,8 +838,9 @@ class SemanticPlanFileTools:
                     raise ValueError("Select the exact OSI semantic-model target before writing a plan")
                 if state.selected["semantic_model_name"] != model_name:
                     raise ValueError("The plan must use the selected semantic-model name")
-                model_path = Path(state.selected_path).resolve()
-                model_file = model_path.relative_to(self.project_root).as_posix()
+                model_path = Path(state.selected_path)
+                self._check_model_path(model_path)
+                model_file = self._live_model_file(model_path)
                 target = self._chat_plan_path(model_file)
                 plan_id = target.parent.name
                 if self._plan_id is not None and self._plan_id != plan_id:
@@ -886,6 +913,8 @@ class SemanticPlanFileTools:
         with self._write_lock:
             try:
                 self._check_plan_path(target)
+                if prepared.model_path is not None:
+                    self._check_review_model(prepared.model_path)
                 with ExitStack() as locks:
                     if prepared.model_path is None:
                         model_lock = target.parent.parent / f"{self._model_plan_id(prepared.model_name)}.model"
@@ -916,6 +945,8 @@ class SemanticPlanFileTools:
                             success=0, error="Plan changed during review. Submit a fresh proposal for review."
                         )
                     if prepared.model_path is not None:
+                        self._check_plan_path(target)
+                        self._check_review_model(prepared.model_path)
                         _, model_revision = _model_content(prepared.model_path)
                         if model_revision != prepared.model_revision:
                             return FuncToolResult(
@@ -954,9 +985,10 @@ class SemanticPlanFileTools:
             # The caller can be gone by the time the write fails.
             task.exception()
 
-    async def finish_review_commits(self) -> None:
-        """Drain accepted writes before recording the final outcome."""
-        self._accepting_reviews = False
+    async def finish_review_commits(self, *, close: bool = True) -> None:
+        """Drain accepted writes and optionally close review for the turn."""
+        if close:
+            self._accepting_reviews = False
         if not self._review_commits:
             return
         pending = asyncio.gather(*self._review_commits, return_exceptions=True)

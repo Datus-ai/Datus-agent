@@ -16,7 +16,7 @@ import json
 import os
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -2219,7 +2219,7 @@ class ClaudeModel(OpenAICompatibleModel):
         if (self.use_native_api and self._is_oauth_token) or _want_builtin_web:
             if action_history_manager is None:
                 action_history_manager = ActionHistoryManager()
-            async for action in self._generate_with_mcp_stream(
+            stream = self._generate_with_mcp_stream(
                 prompt=prompt,
                 mcp_servers=mcp_servers or {},
                 instruction=instruction,
@@ -2234,13 +2234,15 @@ class ClaudeModel(OpenAICompatibleModel):
                 interaction_broker=interaction_broker,
                 context_rewriter=context_rewriter,
                 **kwargs,
-            ):
-                yield action
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    yield action
             return
 
         self._inject_oauth_headers(kwargs)
         try:
-            async for action in super().generate_with_tools_stream(
+            stream = super().generate_with_tools_stream(
                 prompt=prompt,
                 mcp_servers=mcp_servers,
                 tools=tools,
@@ -2256,8 +2258,10 @@ class ClaudeModel(OpenAICompatibleModel):
                 interaction_broker=interaction_broker,
                 context_rewriter=context_rewriter,
                 **kwargs,
-            ):
-                yield action
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    yield action
         except DatusException as e:
             if self._is_oauth_token and e.code == ErrorCode.MODEL_AUTHENTICATION_ERROR:
                 self._diagnose_oauth_401(e)

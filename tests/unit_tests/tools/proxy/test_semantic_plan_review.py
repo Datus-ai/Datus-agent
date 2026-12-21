@@ -19,7 +19,7 @@ from datus.tools.permission.profiles import get_profile
 from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
 from datus.tools.proxy.tool_result_channel import ToolResultChannel
 from datus.tools.registry.tool_registry import ToolRegistry
-from tests.unit_tests.semantic_plan_support import plan_writer
+from tests.unit_tests.semantic_plan_support import plan_writer, select_plan_model
 
 
 class ReviewChannel(ToolResultChannel):
@@ -147,6 +147,43 @@ async def test_accept_rejects_a_stale_preview(tmp_path):
     assert "changed during review" in result["error"]
     assert target.read_text() == concurrent
     assert preview["newText"] != concurrent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("switch-target", "target changed during review"),
+        ("failed-bind", "target changed during review"),
+        ("narrow-model-scope", "outside scoped_context.project_files"),
+        ("edit-selected-yaml", "model changed during review"),
+    ],
+)
+async def test_accept_rechecks_selected_model(tmp_path, change, error):
+    node = node_for(tmp_path)
+    writer = node.semantic_plan_file_tool
+    state = writer._target_state
+    selected = tmp_path / "sales.yml"
+    select_plan_model(state, selected, "sales")
+    apply_semantic_plan_review(node)
+    running, preview = await start_review(node)
+    try:
+        if change == "switch-target":
+            select_plan_model(state, tmp_path / "replacement.yml", "sales")
+        elif change == "failed-bind":
+            state.last_error_code = "semantic_model_target_invalid"
+        elif change == "narrow-model-scope":
+            writer.model_path_allowed = lambda path: path != selected
+        else:
+            selected.write_text("name: sales\n")
+        await node.tool_channel.publish("call-1", {"success": 1})
+        result = await asyncio.wait_for(running, 5)
+        assert result["success"] == 0
+        assert error in result["error"]
+        assert not (tmp_path / preview["filePath"]).exists()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
 
 @pytest.mark.asyncio

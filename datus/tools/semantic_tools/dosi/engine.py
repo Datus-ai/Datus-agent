@@ -16,7 +16,7 @@ import threading
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 
@@ -40,6 +40,14 @@ _INSTALL_HINT = "dosi-engine is missing; reinstall datus-agent from its lockfile
 _METRIC_FRAGMENT_DIR = "metrics"
 
 _MODEL_SUFFIXES = ("*.yaml", "*.yml", "*.json")
+PathAllowed = Callable[[Path], bool]
+CatalogSignature = tuple[tuple[str, int, int, int, int, int], ...]
+
+
+def _authorized_paths(paths: list[str], path_allowed: PathAllowed | None) -> list[str]:
+    if path_allowed is None:
+        return paths
+    return [path for path in paths if path_allowed(Path(path).resolve())]
 
 
 def _normalize_sqlite_source(source: str) -> str:
@@ -97,7 +105,7 @@ def resolve_model_files(config: DosiConfig) -> list[str]:
     )
 
 
-def has_model_files(config: DosiConfig) -> bool:
+def has_model_files(config: DosiConfig, *, path_allowed: PathAllowed | None = None) -> bool:
     """Whether the configuration resolves to at least one plain OSI model file.
 
     False for a datasource without model files of its own: its only models
@@ -105,7 +113,7 @@ def has_model_files(config: DosiConfig) -> bool:
     ontology directory, or it has no model at all.
     """
     try:
-        return bool(resolve_model_files(config))
+        return bool(_authorized_paths(resolve_model_files(config), path_allowed))
     except SemanticCoreException:
         return False
 
@@ -236,7 +244,11 @@ def _misdirected(target: str, models_dir: Optional[str]) -> bool:
 
 
 def plan_ontologies(
-    model_files: list[str], ontology_files: list[str], models_dir: Optional[str] = None
+    model_files: list[str],
+    ontology_files: list[str],
+    models_dir: Optional[str] = None,
+    *,
+    path_allowed: PathAllowed | None = None,
 ) -> tuple[dict[str, OntologyBinding], list[str]]:
     """Bind this datasource's model files, and every self-contained mapping, to their ontologies.
 
@@ -279,6 +291,12 @@ def plan_ontologies(
         ontology_ref = _ref(document, "ontology_ref")
         model_ref = _ref(document, "semantic_model_ref")
         references = tuple(ref for ref in (_local_iri(path, ontology_ref), _local_iri(path, model_ref)) if ref)
+        if path_allowed is not None and any(
+            "iri" in ref and (local is None or not path_allowed(Path(local).resolve()))
+            for ref in (ontology_ref, model_ref)
+            for local in (_local_iri(path, ref),)
+        ):
+            continue
         # The engine follows the iri itself; the file it lands on is this
         # mapping's, not a stray one to report. Mappings of other datasources
         # consume their ontology too.
@@ -339,7 +357,9 @@ def _scan_model_candidates(directory: str, *, recursive: bool = False) -> list[s
     return candidates
 
 
-def confirm_no_model_files(models_dir: Optional[str], ontology_dir: str) -> bool:
+def confirm_no_model_files(
+    models_dir: Optional[str], ontology_dir: str, *, path_allowed: PathAllowed | None = None
+) -> bool:
     """Allow metric listing to report an empty catalog after a discovery miss."""
     from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 
@@ -347,12 +367,12 @@ def confirm_no_model_files(models_dir: Optional[str], ontology_dir: str) -> bool
         return False
     try:
         with semantic_bundle_read_lock(models_dir, ontology_dir):
-            if _scan_model_candidates(models_dir, recursive=True):
+            if _authorized_paths(_scan_model_candidates(models_dir, recursive=True), path_allowed):
                 return False
-            ontology_files = _scan_model_candidates(ontology_dir)
+            ontology_files = _authorized_paths(_scan_model_candidates(ontology_dir), path_allowed)
             if any(not os.path.isfile(path) for path in ontology_files):
                 return False
-            bindings, unpaired = plan_ontologies([], ontology_files, models_dir)
+            bindings, unpaired = plan_ontologies([], ontology_files, models_dir, path_allowed=path_allowed)
             return not bindings and not unpaired
     except OSError:
         return False
@@ -713,10 +733,11 @@ class EngineHandle:
 class EngineRegistry:
     """Directory-aware lifecycle for one native Dosi engine per model file."""
 
-    def __init__(self, config: DosiConfig):
+    def __init__(self, config: DosiConfig, *, path_allowed: PathAllowed | None = None):
         self._config = config
+        self._path_allowed = path_allowed
         self._lock = threading.Lock()
-        self._signature: tuple[tuple[str, int, int, int, int, int], ...] = ()
+        self._signature: CatalogSignature = ()
         self._handles: dict[str, EngineHandle] = {}
         self._keys: list[str] = []
         self._unpaired_ontologies: list[str] = []
@@ -731,34 +752,50 @@ class EngineRegistry:
             raise SemanticCoreException(f"cannot read semantic model {path!r}: {exc}") from exc
         return path, stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino, stat.st_ctime_ns
 
-    def snapshot(
+    def _visible_inputs(
         self,
-    ) -> tuple[tuple[tuple[str, int, int, int, int, int], ...], tuple[tuple[str, EngineHandle], ...]]:
+    ) -> tuple[list[str], list[str], CatalogSignature, tuple[dict[str, OntologyBinding], list[str]] | None]:
+        config = self._config
+        ontology_files = _authorized_paths(resolve_ontology_files(config), self._path_allowed)
+        try:
+            model_paths = _authorized_paths(resolve_model_files(config), self._path_allowed)
+        except NoSemanticModelFilesError:
+            model_paths = []
+        entries = [(path, self._file_signature(path)) for path in model_paths]
+        files = [path for path, entry in entries if entry is not None]
+        plan = None
+        signature_inputs = ontology_files
+        if self._path_allowed is not None:
+            plan = plan_ontologies(files, ontology_files, config.semantic_models_path, path_allowed=self._path_allowed)
+            bindings, unpaired = plan
+            signature_inputs = sorted(
+                set(unpaired).union(
+                    path
+                    for binding in bindings.values()
+                    for path in (binding.ontology_path, binding.mapping_path, *binding.references)
+                    if path is not None
+                )
+            )
+        signature = tuple(entry for _, entry in entries if entry is not None) + tuple(
+            entry for path in signature_inputs if (entry := self._file_signature(path)) is not None
+        )
+        return files, ontology_files, signature, plan
+
+    def catalog_signature(self) -> CatalogSignature:
+        """Fingerprint the visible input files without opening native engines."""
+        from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
+
+        source = self._config.semantic_model_path or self._config.semantic_models_path
+        with semantic_bundle_read_lock(source, self._config.ontology_dir):
+            return self._visible_inputs()[2]
+
+    def snapshot(self) -> tuple[CatalogSignature, tuple[tuple[str, EngineHandle], ...]]:
         """Return a stable file signature and matching engine handles."""
         from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 
         source = self._config.semantic_model_path or self._config.semantic_models_path
         with semantic_bundle_read_lock(source, self._config.ontology_dir), self._lock:
-            ontology_files = resolve_ontology_files(self._config)
-            no_model_files: Optional[SemanticCoreException] = None
-            try:
-                model_paths = resolve_model_files(self._config)
-            except SemanticCoreException as exc:
-                # A datasource whose only model lives inline in a mapping
-                # document has no model files at all.
-                if not ontology_files:
-                    raise
-                no_model_files = exc
-                model_paths = []
-            entries = [(path, self._file_signature(path)) for path in model_paths]
-            files = [path for path, entry_signature in entries if entry_signature is not None]
-            # Adding, removing or renaming an ontology file re-plans the handles;
-            # content edits are caught per handle by EngineHandle.get. A
-            # mapping's references live in its content, so ontology files
-            # are re-planned on every content change too.
-            signature = tuple(entry_signature for _, entry_signature in entries if entry_signature is not None) + tuple(
-                entry for entry in (self._file_signature(path) for path in ontology_files) if entry is not None
-            )
+            files, ontology_files, signature, plan = self._visible_inputs()
             if signature != self._signature:
                 for path in files:
                     handle = shared_engine_handle(
@@ -775,7 +812,11 @@ class EngineRegistry:
                         handle.get()
                     except SemanticCoreException as exc:
                         logger.warning("Model %s requires repair: %s", path, exc)
-                bindings, unpaired = plan_ontologies(files, ontology_files, self._config.semantic_models_path)
+                bindings, unpaired = (
+                    plan
+                    if plan is not None
+                    else plan_ontologies(files, ontology_files, self._config.semantic_models_path)
+                )
                 self._unpaired_ontologies = unpaired
                 # Model files first, in catalog order; then the engines whose
                 # only input is a mapping document.
@@ -803,8 +844,11 @@ class EngineRegistry:
                 self._keys = keys
                 self._signature = signature
             if not self._keys:
-                if no_model_files is not None:
-                    raise no_model_files
+                if self._config.semantic_model_path is None:
+                    if self._path_allowed is not None or not has_model_files(self._config):
+                        raise NoSemanticModelFilesError(
+                            f"no OSI model file (*.yaml/*.yml/*.json) in {self._config.semantic_models_path!r}"
+                        )
                 raise SemanticCoreException("no readable OSI model file resolved for this datasource")
             return self._signature, tuple((key, self._handles[key]) for key in self._keys)
 

@@ -300,6 +300,29 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
             await node.aclose()
 
 
+@pytest.mark.acceptance
+@pytest.mark.asyncio
+async def test_repeated_missing_target_stops_openai_compatible_model_stream(
+    tmp_path, monkeypatch, restore_storage_defaults
+):
+    """Stop a real SDK run at the tool failure cap and release its model stream."""
+    with isolated_connectors(), ModelServer().running() as server:
+        config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
+        config.workflow_permission_profile = "dangerous"
+        server.enqueue(*(tool_call("validate_semantic", {}, f"validate_{i}") for i in range(4)))
+        node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
+        node.input = SemanticNodeInput(user_message="Validate the selected semantic model.")
+        try:
+            actions = [action async for action in node.execute_stream(ActionHistoryManager())]
+            assert len(server.requests) == 4
+            assert actions[-1].status == ActionStatus.FAILED
+            assert actions[-1].output["status"] == "blocked"
+            assert actions[-1].output["blocker_code"] == "semantic_model_required"
+            assert "list_existing_osi_semantic_models" in actions[-1].output["response"]
+        finally:
+            await node.aclose()
+
+
 def test_semantic_modeling_scopes_share_one_real_project_workspace(nightly_agent_config, tmp_path):
     config = _use_dosi(nightly_agent_config, tmp_path)
 

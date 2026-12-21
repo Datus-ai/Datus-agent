@@ -15,3 +15,7 @@ class SemanticCoreException(Exception):
 
 class NoSemanticModelFilesError(SemanticCoreException):
     """Default directory discovery returned no model candidates."""
+
+
+class AmbiguousSemanticCatalogError(SemanticCoreException):
+    """Multiple visible artifacts declare the same model or metric."""

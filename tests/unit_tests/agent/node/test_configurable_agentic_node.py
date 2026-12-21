@@ -14,8 +14,19 @@ from datus.agent.node.node import Node
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
 from datus.schemas.action_history import ActionStatus
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput
+from datus.tools.proxy.tool_result_channel import ToolResultChannel
 from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
+
+
+class ReviewChannel(ToolResultChannel):
+    def __init__(self):
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def wait_for(self, call_id, timeout=None):
+        self.waiting.set()
+        return await super().wait_for(call_id, timeout)
 
 
 def _configure(config, **overrides):
@@ -708,6 +719,13 @@ async def test_task_route_and_result_preserve_generic_business_fields(real_agent
             id="bind-allowed-plan-denied",
         ),
         pytest.param(
+            ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "plan_osi_semantic_model_target"],
+            {"bind_osi_semantic_model_target": "deny", "plan_osi_semantic_model_target": "deny"},
+            "workflow",
+            "No target-selection tool is available for this agent.",
+            id="all-selection-denied",
+        ),
+        pytest.param(
             ["list_existing_osi_semantic_models", "plan_osi_semantic_model_target"],
             {"plan_osi_semantic_model_target": "ask"},
             "interactive",
@@ -732,10 +750,10 @@ async def test_unselected_semantic_model_guidance_uses_available_tools(
 
     config = _configure(
         real_agent_config,
-        tools=tools,
+        tools=[*tools, "write_semantic_model_plan_file"],
         scoped_context={
             "datasource": real_agent_config.current_datasource,
-            "project_files": ["subject/semantic_models/**"],
+            "project_files": ["subject/semantic_models/**", ".datus/semantic-model-plans/**"],
         },
     )
     config.permissions_config = PermissionConfig(
@@ -753,6 +771,12 @@ async def test_unselected_semantic_model_guidance_uses_available_tools(
         with pytest.raises(RuntimeError) as error:
             await node._host.semantic_authoring.snapshot()
         assert str(error.value) == f"No semantic model is selected for this turn. {guidance}"
+        saved = node.semantic_plan_file_tool.write_semantic_model_plan_file("schools", {"summary": "Review schools"})
+        if any(name.startswith(("bind_", "plan_")) for name in tools):
+            assert saved.success == 0
+            assert saved.error == f"Invalid semantic plan: No semantic model is selected for this turn. {guidance}"
+        else:
+            assert saved.success == 1, saved.error
     finally:
         await node.aclose()
 
@@ -781,6 +805,11 @@ async def test_semantic_host_reads_committed_plan_within_current_file_scope(
             node._semantic_authoring_session = None
         session = node._get_semantic_authoring_session()
         writer = session.semantic_plan_file_tool
+        rejected = writer.write_semantic_model_plan_file(
+            "sales", {"field_decisions": [{"dataset": "orders", "field": "amount"}]}
+        )
+        assert rejected.success == 0
+        assert "unplanned dataset" in rejected.error
         saved = writer.commit(writer.prepare("sales", {"summary": "Review sales"}))
         assert saved.success == 1, saved.error
         path = saved.result["path"]
@@ -812,16 +841,6 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
     from datus.agent.node.stream_run_context import StreamRunContext
     from datus.schemas.action_history import ActionHistoryManager
     from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
-    from datus.tools.proxy.tool_result_channel import ToolResultChannel
-
-    class ReviewChannel(ToolResultChannel):
-        def __init__(self):
-            super().__init__()
-            self.waiting = asyncio.Event()
-
-        async def wait_for(self, call_id, timeout=None):
-            self.waiting.set()
-            return await super().wait_for(call_id, timeout)
 
     node = create_interactive_node(
         "research",
@@ -839,6 +858,7 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
     # The API attaches review before prepare_turn mounts configurable tools.
     apply_semantic_plan_review(node)
     try:
+        accepted_paths = set()
         for turn in range(2):
             node.input = ConfigurableNodeInput(user_message="Review a semantic plan")
             await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
@@ -865,13 +885,330 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
                 assert bool(result["success"]) is accept
                 if accept:
                     assert result["result"]["review_status"] == "accepted"
+                    assert result["result"]["revision"] == turn + 1
+                    accepted_paths.add(result["result"]["path"])
                     assert path.read_text() == preview["newText"]
                 else:
                     assert not path.exists()
             finally:
                 running.cancel()
                 await asyncio.gather(running, return_exceptions=True)
+        assert len(accepted_paths) == int(accept)
     finally:
+        await node.aclose()
+
+
+@pytest.fixture
+def ops_case_model(real_agent_config):
+    root = Path(real_agent_config.project_root)
+    path = root / "subject" / "semantic_models" / real_agent_config.current_datasource / "fieldit_market_repair.yml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        """version: 0.2.0.dev0
+name: fieldit_market_repair
+datasets:
+  - name: ops_case_detail
+    source: main.schools
+    fields:
+      - name: IfWorkorder
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: CDSCode}]
+metrics:
+  - name: ops_case_num
+    description: Live case count
+    expression:
+      dialects: [{dialect: ANSI_SQL, expression: COUNT(ops_case_detail.IfWorkorder)}]
+"""
+    )
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_draft", [False, True])
+async def test_review_incremental_plan_against_selected_model(
+    real_agent_config, mock_llm_create, ops_case_model, use_draft
+):
+    from types import SimpleNamespace
+
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.schemas.action_history import ActionHistoryManager
+    from datus.schemas.agent_models import ScopedContext
+    from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
+    from tests.unit_tests.semantic_plan_support import plan_writer
+
+    model = ops_case_model
+    root = Path(real_agent_config.project_root)
+    relative = model.relative_to(root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+                "read_file",
+            ],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [relative, ".datus/semantic-model-plans/**"],
+            },
+        ),
+        execution_mode="workflow",
+    )
+    node.tool_channel = ReviewChannel()
+    try:
+        if use_draft:
+            node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+            draft_model = node._semantic_draft.root / relative
+            draft_model.write_text(model.read_text().replace("Live case count", "Draft case count"))
+        await node._refresh_native_tools()
+        node.tools = list(node._native_tools)
+        apply_semantic_plan_review(node)
+        session = node._get_semantic_authoring_session()
+        inventory = session.list_existing_osi_semantic_models()
+        assert inventory.success == 1, inventory.error
+        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+        assert bound.success == 1, bound.error
+
+        proposal = {
+            "field_decisions": [{"dataset": "ops_case_detail", "field": "IfWorkorder", "role": "dimension"}],
+            "metrics": [{"name": "rolling_case_count", "kind": "window", "depends_on": ["ops_case_num"]}],
+        }
+        tool = next(tool for tool in node.tools if tool.name == "write_semantic_model_plan_file")
+        running = asyncio.create_task(
+            tool.on_invoke_tool(
+                SimpleNamespace(tool_call_id="incremental-plan"),
+                json.dumps({"model_name": model.stem, "plan_json": proposal}),
+            )
+        )
+        waiting = asyncio.create_task(node.tool_channel.waiting.wait())
+        try:
+            await asyncio.wait((running, waiting), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            assert waiting.done(), running.result() if running.done() else "Review did not start"
+            preview = node.tool_review_previews["incremental-plan"]
+            assert not (root / preview["filePath"]).exists()
+            await node.tool_channel.publish("incremental-plan", {"success": 1})
+            saved = await asyncio.wait_for(running, timeout=5)
+            assert saved["success"] == 1, saved
+        finally:
+            waiting.cancel()
+            running.cancel()
+            await asyncio.gather(waiting, running, return_exceptions=True)
+
+        path = saved["result"]["path"]
+        fs = session.filesystem_func_tool
+        read = fs.read_file(path)
+        assert read.success == 1, read.error
+        graph = json.loads(read.result)
+        objects = {item["id"]: item for item in graph["nodes"]}
+        assert graph["plan"]["model_file"] == relative
+        assert graph == json.loads(preview["newText"])
+        assert objects["metric:ops_case_num"]["detail"]["definition"] == (
+            "Draft case count" if use_draft else "Live case count"
+        )
+        assert objects["dataset:ops_case_detail"]["detail"]["source_tables"] == ["main.schools"]
+        assert any(
+            edge["source"] == "metric:ops_case_num" and edge["target"] == "metric:rolling_case_count"
+            for edge in graph["edges"]
+        )
+        foreign = plan_writer(root, model.stem, chat_id="foreign", model_path=model).write_semantic_model_plan_file(
+            model.stem, {"summary": "Private foreign plan"}
+        )
+        assert foreign.success == 1, foreign.error
+        assert fs.read_file(foreign.result["path"]).success == 0
+        assert fs.glob("**/semantic-model-plan.json").result["files"] == [path]
+        assert fs.grep("Private foreign plan").result["matches"] == []
+
+        if use_draft:
+            await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
+            live_session = node._get_semantic_authoring_session()
+            assert live_session.semantic_plan_file_tool is session.semantic_plan_file_tool
+            assert live_session.osi_target_state.selected_path == str(model)
+            published_read = live_session.filesystem_func_tool.read_file(path)
+            assert published_read.success == 1, published_read.error
+            assert json.loads(published_read.result) == graph
+        else:
+            model.write_text(model.read_text().replace("Live case count", "Updated case count"))
+            node.input = ConfigurableNodeInput(user_message="Review the updated case model")
+            await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+            assert session.filesystem_func_tool.read_file(path).success == 0
+            assert session.list_existing_osi_semantic_models().success == 1
+            rebound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+            assert rebound.success == 1, rebound.error
+            revised = session.semantic_plan_file_tool.prepare(model.stem, proposal)
+            assert (revised.path, revised.revision) == (path, 2)
+            updated = {item["id"]: item for item in json.loads(revised.new_text)["nodes"]}
+            assert updated["metric:ops_case_num"]["detail"]["definition"] == "Updated case count"
+
+        node.execution_scope.prepare(ScopedContext(project_files=[".datus/semantic-model-plans/**"]))
+        try:
+            active_session = node._get_semantic_authoring_session()
+            rejected = active_session.semantic_plan_file_tool.write_semantic_model_plan_file(model.stem, proposal)
+            assert rejected.success == 0
+            assert "outside scoped_context.project_files" in rejected.error
+            assert active_session.filesystem_func_tool.read_file(path).success == 0
+        finally:
+            node.execution_scope.prepare(None)
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_draft_publish_keeps_plan_review_open(real_agent_config, mock_llm_create, ops_case_model):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    model = ops_case_model
+    root = Path(real_agent_config.project_root)
+    relative = model.relative_to(root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["list_existing_osi_semantic_models", "bind_osi_semantic_model_target"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [relative, ".datus/semantic-model-plans/**"],
+            },
+        ),
+        execution_mode="workflow",
+    )
+    try:
+        node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+        session = node._get_semantic_authoring_session()
+        assert session.list_existing_osi_semantic_models().success == 1
+        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+        assert bound.success == 1, bound.error
+        writer = session.semantic_plan_file_tool
+        proposal = writer.prepare(model.stem, {"summary": "Accept after a failed publish"})
+
+        with pytest.raises(ValueError, match="semantic model changed after joint validation"):
+            await node._publish_semantic_draft({"expected_revision": "stale-revision"})
+
+        accepted = await writer.commit_review(proposal)
+        assert accepted.success == 1, accepted.error
+        assert (root / proposal.path).read_text() == proposal.new_text
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["publish", "close", "next-turn", "stream-cancel"])
+async def test_draft_transition_waits_for_accepted_plan(
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch, transition
+):
+    from threading import Event
+
+    from datus.agent.node.agentic_node import AgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.schemas.action_history import ActionHistoryManager
+
+    model = ops_case_model
+    root = Path(real_agent_config.project_root)
+    relative = model.relative_to(root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["list_existing_osi_semantic_models", "bind_osi_semantic_model_target"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [relative, ".datus/semantic-model-plans/**"],
+            },
+        ),
+        execution_mode="workflow",
+    )
+    release = Event()
+    accepting = transitioning = stream = None
+    parent_closed = asyncio.Event()
+
+    async def parent_stream(_node, _manager):
+        try:
+            yield "plan review"
+        finally:
+            parent_closed.set()
+
+    try:
+        draft = node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+        session = node._get_semantic_authoring_session()
+        assert session.list_existing_osi_semantic_models().success == 1
+        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+        assert bound.success == 1, bound.error
+        expected_revision = session.snapshot()["artifact_sha256"]
+        writer = session.semantic_plan_file_tool
+        proposal = writer.prepare(model.stem, {"summary": "Accepted before transition"})
+        destination = root / proposal.path
+        commit = writer.commit
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def delayed_commit(prepared):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5), "Test did not release the commit worker"
+            assert draft.root.exists()
+            return commit(prepared)
+
+        rollback = node._rollback_authoring
+        rollbacks_with_saved_plan = []
+
+        def observe_rollback():
+            rollbacks_with_saved_plan.append(destination.is_file())
+            rollback()
+
+        monkeypatch.setattr(writer, "commit", delayed_commit)
+        monkeypatch.setattr(node, "_rollback_authoring", observe_rollback)
+        if transition == "stream-cancel":
+            monkeypatch.setattr(AgenticNode, "execute_stream", parent_stream)
+            stream = node.execute_stream()
+            await anext(stream)
+        accepting = asyncio.create_task(writer.commit_review(proposal))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if transition == "publish":
+            operation = node._publish_semantic_draft({"expected_revision": expected_revision})
+        elif transition == "close":
+            operation = node.aclose()
+        elif transition == "next-turn":
+            node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+            operation = node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+        else:
+            accepting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await accepting
+            operation = stream.aclose()
+        transitioning = asyncio.create_task(operation)
+        await asyncio.sleep(0)
+        assert parent_closed.is_set() is (transition == "stream-cancel")
+        if transition == "stream-cancel":
+            transitioning.cancel()
+            await asyncio.sleep(0)
+        assert not transitioning.done()
+        assert not rollbacks_with_saved_plan
+        assert not draft.published
+        assert draft.root.exists()
+
+        release.set()
+        if transition == "stream-cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(transitioning, timeout=5)
+        else:
+            accepted = await asyncio.wait_for(accepting, timeout=5)
+            assert accepted.success == 1, accepted.error
+            await asyncio.wait_for(transitioning, timeout=5)
+        assert destination.read_text() == proposal.new_text
+        if transition == "publish":
+            assert model.read_bytes() == draft.published[relative]
+        else:
+            assert rollbacks_with_saved_plan == [True]
+            assert draft.root.exists() is (transition == "stream-cancel")
+    finally:
+        release.set()
+        for task in (accepting, transitioning):
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+        if stream is not None:
+            await stream.aclose()
         await node.aclose()
 
 

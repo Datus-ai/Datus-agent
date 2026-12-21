@@ -837,6 +837,55 @@ def test_scoped_plan_rechecks_file_access_when_a_review_is_committed(tmp_path):
     assert not (tmp_path / proposal.path).exists()
 
 
+@pytest.mark.parametrize(
+    ("proposal", "error"),
+    [
+        ({"field_decisions": [{"dataset": "missing", "field": "amount"}]}, "unplanned dataset"),
+        ({"metrics": [{"name": "rolling", "depends_on": ["missing"]}]}, "unplanned metric"),
+        (
+            {"relationships": [{"name": "orders_join", "from_dataset": "orders", "to_dataset": "missing"}]},
+            "unplanned dataset",
+        ),
+    ],
+)
+def test_existing_baseline_still_rejects_missing_references(tmp_path, existing_sales, proposal, error):
+    writer = plan_writer(tmp_path, model_path=existing_sales)
+    rejected = writer.write_semantic_model_plan_file("sales", proposal)
+    assert rejected.success == 0
+    assert error in rejected.error
+    assert not list(tmp_path.glob(".datus/semantic-model-plans/*/semantic-model-plan.json"))
+
+
+def test_newly_planned_model_starts_with_an_empty_baseline(tmp_path):
+    writer = plan_writer(tmp_path)
+    rejected = writer.write_semantic_model_plan_file(
+        "sales", {"field_decisions": [{"dataset": "orders", "field": "amount"}]}
+    )
+    assert rejected.success == 0
+    assert "unplanned dataset" in rejected.error
+    prepared = writer.prepare("sales", {"datasets": [{"name": "orders", "action": "create"}]})
+    assert prepared.preview()["oldText"] == ""
+    assert writer.commit(prepared).success == 1
+    assert not prepared.model_path.exists()
+
+
+def test_plan_prepare_and_read_require_selected_model_scope(tmp_path, existing_sales):
+    model_allowed = True
+    writer = plan_writer(tmp_path, model_path=existing_sales)
+    writer.model_path_allowed = lambda path: model_allowed
+    saved = writer.write_semantic_model_plan_file("sales", {"summary": "Review sales"})
+    assert saved.success == 1, saved.error
+    plan_path = tmp_path / saved.result["path"]
+    assert writer.allows_chat_plan_read(plan_path)
+    model_allowed = False
+    # A stale file would fail the revision check if the writer read it before checking scope.
+    existing_sales.write_text("name: sales\n")
+    rejected = writer.write_semantic_model_plan_file("sales", {"summary": "Review again"})
+    assert rejected.success == 0
+    assert "outside scoped_context.project_files" in rejected.error
+    assert not writer.allows_chat_plan_read(plan_path)
+
+
 def test_standalone_review_reuses_only_its_own_plan(tmp_path, existing_sales):
     standalone = SemanticPlanFileTools(tmp_path)
     first = standalone.write_semantic_model_plan_file("sales", {"summary": "Standalone plan"})

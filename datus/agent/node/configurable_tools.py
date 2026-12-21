@@ -196,6 +196,8 @@ class ConfigurableToolSet:
                     ErrorCode.COMMON_CONFIG_ERROR,
                     message=f"Native factory returned a different tool contract for {tool_id!r}.",
                 )
+            if self.node._uses_semantic_authoring and tool_id.startswith("semantic_tools."):
+                tool = self.node._get_semantic_authoring_session().mount_read_boundary(tool)
             original = tool.on_invoke_tool
 
             def guard(invoke, identity):
@@ -206,14 +208,6 @@ class ConfigurableToolSet:
                     try:
                         with self.node.execution_scope.activate():
                             self.node.execution_scope.require_tool_scope(identity, json.loads(arguments or "{}"))
-                            if self.node._uses_semantic_authoring and identity in {
-                                "semantic_tools.validate_semantic",
-                                "semantic_tools.query_metrics",
-                                "semantic_tools.get_metric",
-                                "semantic_tools.list_metrics",
-                                "semantic_tools.search_metrics",
-                            }:
-                                self.node._get_semantic_authoring_session()._selected_osi_artifact()
                             draft = self.node._semantic_draft
                             if draft is not None and not draft.published:
                                 args = json.loads(arguments or "{}")
@@ -230,7 +224,7 @@ class ConfigurableToolSet:
                     except (InteractionCancelled, PermissionDeniedException):
                         raise
                     except Exception as exc:
-                        # Keep scope and target failures visible to the model, just
+                        # Keep scope failures visible to the model, just
                         # like a native tool's failed result. Cancellation still
                         # propagates, and a failed guard never invokes the tool.
                         return {"success": 0, "error": str(exc), "result": None}

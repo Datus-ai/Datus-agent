@@ -11,7 +11,7 @@ from copy import copy
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from pydantic import Field
 from wcmatch import glob
@@ -23,7 +23,7 @@ from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
 from datus.tools.func_tool.fs_path_policy import PathAllowlist, PathZone, ResolvedPath, classify_path
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
-from datus.tools.func_tool.semantic_plan_file_tools import standalone_plan_model
+from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools, standalone_plan_model
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.exceptions import DatusException, ErrorCode, InvalidToolArgument, ToolScopeDenied
 from datus.utils.reference_paths import EXACT_SCOPE_PREFIX, split_reference_path, split_scope_reference
@@ -455,7 +455,9 @@ def _is_draft_artifact(path: Path, root: Path) -> bool:
     )
 
 
-def _classify_plan_reference(path: str, resolved: ResolvedPath, scope: ConfigurableScope) -> ResolvedPath:
+def _classify_plan_reference(
+    path: str, resolved: ResolvedPath, scope: ConfigurableScope, plan_files: SemanticPlanFileTools | None = None
+) -> ResolvedPath:
     plans = scope.root / ".datus/semantic-model-plans"
     candidate = scope.root / path
     if not (candidate.is_relative_to(plans) or resolved.resolved.is_relative_to(plans)):
@@ -465,21 +467,45 @@ def _classify_plan_reference(path: str, resolved: ResolvedPath, scope: Configura
             candidate.parent.parent == plans
             and candidate.name == "semantic-model-plan.json"
             and candidate.is_file()
-            and standalone_plan_model(candidate) is not None
+            and (
+                (plan_files is not None and plan_files.allows_chat_plan_read(candidate))
+                or standalone_plan_model(candidate) is not None
+            )
         ):
             return replace(resolved, zone=PathZone.WHITELIST, read_only=True)
     return replace(resolved, zone=PathZone.HIDDEN)
 
 
+def _walk_plan_references(
+    seed: ResolvedPath, include_pattern: str, scope: ConfigurableScope, allowed: Callable[[Path], bool]
+) -> Iterator[Path]:
+    plans = scope.root / ".datus/semantic-model-plans"
+    if plans.is_relative_to(seed.resolved):
+        target = plans
+    elif seed.resolved.is_relative_to(plans):
+        target = seed.resolved
+    else:
+        return
+    # The ordinary project walker hides .datus internals.
+    tool = ScopedAgentFilesystem(execution_scope=scope, root_path=str(plans), strict=True)
+    for path in tool._walk_files(tool._classify(str(target)), include_pattern):
+        if path.is_relative_to(plans) and allowed(path):
+            yield path
+
+
 class _SemanticReferenceFilesystem(ScopedAgentFilesystem):
     """Read authorized live references without exposing stale business models."""
+
+    def __init__(self, *, plan_files: SemanticPlanFileTools | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._plan_files = plan_files
 
     def _classify(self, path: str):
         resolved = classify_path(path, root_path=self._root_resolved)
         if _is_draft_artifact(resolved.resolved, self._root_resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
         resolved = super()._classify(path)
-        resolved = _classify_plan_reference(path, resolved, self.execution_scope)
+        resolved = _classify_plan_reference(path, resolved, self.execution_scope, self._plan_files)
         return replace(resolved, read_only=True)
 
     def _walk_files(self, seed, include_pattern: str = ""):
@@ -487,25 +513,26 @@ class _SemanticReferenceFilesystem(ScopedAgentFilesystem):
         for path in super()._walk_files(seed, include_pattern):
             if not path.is_relative_to(plans) and not _is_draft_artifact(path, self._root_resolved):
                 yield path
-        if plans.is_relative_to(seed.resolved):
-            target = plans
-        elif seed.resolved.is_relative_to(plans):
-            target = seed.resolved
-        else:
-            return
-        # The ordinary project walker deliberately hides .datus internals.
-        # Only this host-owned plan directory is a searchable reference root.
-        tool = ScopedAgentFilesystem(execution_scope=self.execution_scope, root_path=str(plans), strict=True)
-        for path in tool._walk_files(tool._classify(str(target)), include_pattern):
-            if path.is_relative_to(plans) and self._classify(str(path)).zone == PathZone.WHITELIST:
-                yield path
+        yield from _walk_plan_references(
+            seed,
+            include_pattern,
+            self.execution_scope,
+            lambda path: self._classify(str(path)).zone == PathZone.WHITELIST,
+        )
 
 
 class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemTools):
     """Edit the isolated model while reading authorized live project references."""
 
-    def __init__(self, *, reference_scope: ConfigurableScope | None = None, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        reference_scope: ConfigurableScope | None = None,
+        plan_files: SemanticPlanFileTools | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
+        self._scoped_plan_files = plan_files
         self._references = None
         if reference_scope is not None:
 
@@ -517,6 +544,7 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
 
             self._references = _SemanticReferenceFilesystem(
                 execution_scope=reference_scope,
+                plan_files=plan_files,
                 root_path=str(reference_scope.root),
                 current_node=self._current_node,
                 datus_home=str(self._datus_home) if self._datus_home is not None else None,
@@ -530,7 +558,25 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
         resolved = super()._classify(path)
         if self._references is not None or resolved.resolved.is_dir():
             return resolved
-        return _classify_plan_reference(path, resolved, self.execution_scope)
+        return _classify_plan_reference(path, resolved, self.execution_scope, self._scoped_plan_files)
+
+    def _walk_files(self, seed: ResolvedPath, include_pattern: str = "") -> Iterator[Path]:
+        plans = self.execution_scope.root / ".datus/semantic-model-plans"
+        seen_plans: set[Path] = set()
+        for path in super()._walk_files(seed, include_pattern):
+            if path.is_relative_to(plans):
+                if self._classify(str(path)).zone != PathZone.WHITELIST:
+                    continue
+                seen_plans.add(path)
+            yield path
+        writer = self._scoped_plan_files
+        if self._references is None and writer is not None:
+            yield from _walk_plan_references(
+                seed,
+                include_pattern,
+                self.execution_scope,
+                lambda path: path not in seen_plans and writer.allows_chat_plan_read(path),
+            )
 
     def _reference_path(self, path: str) -> str:
         resolved = Path(path)
