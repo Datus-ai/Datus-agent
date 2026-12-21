@@ -482,27 +482,44 @@ async def test_loaded_tavily_failure_does_not_switch_provider(search_service, tm
     assert [call["path"] for call in search_service.calls] == ["/tavily"]
 
 
-def test_native_project_export_removes_whole_uri_password_default(tmp_path):
+@pytest.mark.parametrize(
+    "password,expected_uri,receiver_env",
+    [
+        (
+            "${DB_PASSWORD:-synthetic-p@ss}",
+            "postgresql://user:${DB_PASSWORD}@db.example/warehouse",
+            {"DB_PASSWORD": "synthetic-p@ss"},
+        ),
+        (
+            "prefix-${DB_PASSWORD:-synthetic-p@ss}",
+            "postgresql://user:${DATUS_DS_PG_URI_PASSWORD}@db.example/warehouse",
+            {"DATUS_DS_PG_URI_PASSWORD": "prefix-synthetic-p@ss"},
+        ),
+        ("${OPTIONAL_PASSWORD:-}", "postgresql://user:${OPTIONAL_PASSWORD:-}@db.example/warehouse", {}),
+    ],
+)
+def test_native_project_export_removes_whole_uri_password_default(
+    tmp_path, monkeypatch, password, expected_uri, receiver_env
+):
+    monkeypatch.delenv("OPTIONAL_PASSWORD", raising=False)
+    monkeypatch.delenv("DB_PASSWORD", raising=False)
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
-    original = yaml.safe_dump(
-        {
-            "agent": {
-                "home": str(tmp_path / "home"),
-                "project_name": "uri_password",
-                "services": {
-                    "datasources": {
-                        "pg": {
-                            "type": "postgres",
-                            "uri": "postgresql://user:${DB_PASSWORD:-synthetic-p@ss}@db.example/warehouse",
-                        }
-                    }
-                },
+    services = {
+        "datasources": {
+            "pg": {
+                "type": "postgres",
+                "uri": f"postgresql://user:{password}@db.example/warehouse",
+                "port": "${DB_PORT:-5432}",
             }
         }
+    }
+    original = yaml.safe_dump(
+        {"agent": {"home": str(tmp_path / "home"), "project_name": "uri_password", "services": services}}
     ).encode()
     config.write_bytes(original)
+    before, _ = _load_web_config(tmp_path / "before", {}, services=services)
     process = subprocess.run(
         [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
         cwd=project,
@@ -514,5 +531,38 @@ def test_native_project_export_removes_whole_uri_password_default(tmp_path):
     assert process.returncode == 0, process.stdout + process.stderr
     with zipfile.ZipFile(project / "uri_password.zip") as archive:
         exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
-    assert exported["services"]["datasources"]["pg"]["uri"] == ("postgresql://user:${DB_PASSWORD}@db.example/warehouse")
+    assert exported["services"]["datasources"]["pg"]["uri"] == expected_uri
+    assert exported["services"]["datasources"]["pg"]["port"] == "${DB_PORT:-5432}"
+    for variable, value in receiver_env.items():
+        monkeypatch.setenv(variable, value)
+    after, _ = _load_web_config(tmp_path / "received", {}, services=exported["services"])
+    assert before.services.datasources["pg"].uri == after.services.datasources["pg"].uri
     assert config.read_bytes() == original
+
+
+def test_native_project_export_keeps_empty_model_secret_default_disabled(search_service, tmp_path, monkeypatch):
+    monkeypatch.delenv("OPTIONAL_MODEL", raising=False)
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    models = {"optional": {"type": "openai", "model": "gpt-4.1", "api_key": "${OPTIONAL_MODEL:-}"}}
+    original = yaml.safe_dump(
+        {"agent": {"home": str(tmp_path / "home"), "project_name": "empty_model", "models": models}}
+    ).encode()
+    config.write_bytes(original)
+    before, _ = _load_web_config(tmp_path / "before", {}, models=models)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "empty_model.zip") as archive:
+        exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
+    after, _ = _load_web_config(tmp_path / "received", {}, models=exported["models"])
+    assert before.model_config("optional").api_key == after.model_config("optional").api_key == ""
+    assert config.read_bytes() == original
+    assert search_service.calls == []
