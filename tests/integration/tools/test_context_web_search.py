@@ -333,16 +333,19 @@ def _load_web_config(tmp_path: Path, document: dict[str, Any], **sections: Any) 
 async def test_loaded_context_key_survives_manager_save_reload_and_native_search(search_service, tmp_path):
     from datus.configuration.agent_config_loader import configuration_manager, load_agent_config
 
-    first, config = _load_web_config(tmp_path, {"context_dev_api_key": _KEY})
+    first, config = _load_web_config(tmp_path, {"context_dev_api_key": _KEY, "tavily_api_key": _KEY})
     first_result = await _invoke(WebTool(first))
     assert first_result["success"] == 1
     assert configuration_manager(str(config)).update_item("language", "en")
     second = load_agent_config(config=str(config), action="platform-doc", reload=True)
     second_result = await _invoke(WebTool(second))
     assert second_result["success"] == 1
-    assert yaml.safe_load(config.read_text())["agent"]["document"] == {"context_dev_api_key": _KEY}
+    assert yaml.safe_load(config.read_text())["agent"]["document"] == {
+        "context_dev_api_key": _KEY,
+        "tavily_api_key": _KEY,
+    }
     assert [call["authorized"] for call in search_service.calls] == [True, True]
-    assert [call["path"] for call in search_service.calls] == ["/context", "/context"]
+    assert [call["path"] for call in search_service.calls] == ["/tavily", "/tavily"]
 
 
 @pytest.mark.asyncio
