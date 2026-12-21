@@ -4754,3 +4754,64 @@ async def test_chat_interruption_returns_real_database_leases(real_agent_config,
         if task is not None:
             await asyncio.wait_for(lease_returned.wait(), timeout=3)
         pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["blocks", "aggregate", "failed", "incomplete", "legacy", "tool_only"])
+async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    def action(key, text, kind="response", role=ActionRole.ASSISTANT, depth=0, **extra):
+        return ActionHistory(
+            action_id=key,
+            role=role,
+            depth=depth,
+            messages=text,
+            input={},
+            action_type=kind,
+            output={"raw_output": text, "is_thinking": False, **extra},
+            status=ActionStatus.FAILED if kind == "error" else ActionStatus.SUCCESS,
+        )
+
+    class Node:
+        session_id = "s-final"
+
+        async def execute_stream_with_interactions(self, history):
+            yield action("progress", "Looking up orders")
+            yield action("tool", "raw rows", "list_tables", ActionRole.TOOL)
+            if mode != "tool_only":
+                yield action("a", "Orders")
+                yield action("nested", "nested", depth=1)
+                yield action("thinking", "thoughts", is_thinking=True)
+                yield action("b", "Revenue")
+            if mode == "aggregate":
+                yield action("aggregate", "Complete", "final_response")
+            if mode == "incomplete":
+                yield action("stop", "max turns", "final_response", incomplete=True)
+            yield action("wrapper", "fallback", "chat_response")
+            if mode == "failed":
+                yield action("failed", "aborted", "error")
+
+        async def get_last_turn_usage(self):
+            return None
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, **kwargs: Node()
+    task = ChatTask(session_id="s-final", asyncio_task=MagicMock())
+    await manager._run_loop(
+        task,
+        real_agent_config,
+        StreamChatInput(message="orders", session_id=task.session_id, include_final_answer=mode != "legacy"),
+    )
+    answers = [event for event in task.events if event.event == "final_answer"]
+    assert task.events[-1].event == "end"
+    if mode in ("blocks", "aggregate"):
+        assert answers == [task.events[-2]]
+        assert answers[0].data.model_dump() == {
+            "blocks": ["Complete"] if mode == "aggregate" else ["Orders", "Revenue"],
+            "session_id": task.session_id,
+            "run_id": task.run_id,
+        }
+    else:
+        assert answers == []
