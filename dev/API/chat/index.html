@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/API/chat/">
       
       
         <link rel="prev" href="../deployment/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/API/chat/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/API/chat/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/API/chat/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/API/chat/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5997,6 +5991,11 @@ else returns the standard <a href="../introduction/#response-envelope"><code>Res
 <td>Optional response language override (e.g. <code>en</code>, <code>zh</code>, <code>ja</code>). Falls back to <code>agent.language</code> from yaml; when neither is set, no language directive is injected and the model chooses its own response language. Controls the natural language every agentic node uses for replies, file comments, sub-agent prompts, and <code>ask_user</code> questions. Code/SQL/identifiers stay in their original form.</td>
 </tr>
 <tr>
+<td><code>include_final_answer</code></td>
+<td>bool</td>
+<td>Defaults to <code>false</code>. Request a separate <code>final_answer</code> event before <code>end</code> when a complete answer is available.</td>
+</tr>
+<tr>
 <td><code>stream_response</code></td>
 <td>bool?</td>
 <td>Stream thinking deltas token-by-token; <code>null</code> defers to server <code>--stream</code> flag (default <code>false</code>)</td>
@@ -6152,6 +6151,10 @@ created_at, last_updated, total_turns, token_count, last_sql_queries, is_active 
 <td><code>message</code> is empty/whitespace-only after stripping</td>
 </tr>
 <tr>
+<td><code>QUEUE_FULL</code></td>
+<td>The queue is full. Retry this message when space is available.</td>
+</tr>
+<tr>
 <td><code>QUEUE_UNAVAILABLE</code></td>
 <td>The session's agent node has no pending input queue (not a chat-style run)</td>
 </tr>
@@ -6160,9 +6163,9 @@ created_at, last_updated, total_turns, token_count, last_sql_queries, is_active 
 <p><strong>Semantics</strong>:</p>
 <ul>
 <li>At each LLM turn, the agent drains every queued message, appends them as <code>user</code> items, and persists them to the session.</li>
-<li>If the run finishes with the queue still non-empty, it <strong>auto-continues</strong> in a fresh run until the queue is empty.</li>
+<li>If messages remain after a pass, the task automatically continues for up to 20 more passes. If input remains at the limit, the stream emits an <code>error</code> with <code>error_type=UNPROCESSED_INPUT</code>, then <code>end</code>, without a <code>final_answer</code>. Resend the unprocessed messages in a new turn.</li>
 <li>The injected text is also broadcast as a <code>user_insert</code> ActionHistory to every connected SSE client (TUI and <code>/chat/stream</code> consumers) — see <a href="#user_insert"><code>user_insert</code> in MessageData content</a>.</li>
-<li>The queue has a hard ceiling of <strong>200</strong> pending items; further pushes drop the oldest staged input.</li>
+<li>The queue holds up to <strong>200</strong> pending items. A full queue rejects new inserts and retains every accepted message.</li>
 </ul>
 <hr />
 <h2 id="streaming-format">Streaming format<a class="headerlink" href="#streaming-format" title="Permanent link">&para;</a></h2>
@@ -6184,8 +6187,7 @@ created_at, last_updated, total_turns, token_count, last_sql_queries, is_active 
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>X-Accel-Buffering: no
 </span></code></pre></div>
 <h3 id="event-types">Event types<a class="headerlink" href="#event-types" title="Permanent link">&para;</a></h3>
-<p>The stream emits five top-level event types. Most of the conversation flows through <code>message</code> events; the others
-are infrastructure.</p>
+<p>Most conversation content arrives in <code>message</code> events.</p>
 <table>
 <thead>
 <tr>
@@ -6207,7 +6209,7 @@ are infrastructure.</p>
 </tr>
 <tr>
 <td><code>error</code></td>
-<td>Once, on fatal failure (terminates the task)</td>
+<td>The run failed. An <code>end</code> event may follow.</td>
 <td><code>ErrorData</code></td>
 </tr>
 <tr>
@@ -6216,8 +6218,13 @@ are infrastructure.</p>
 <td><code>{}</code></td>
 </tr>
 <tr>
+<td><code>final_answer</code></td>
+<td>Only when requested and a complete answer is available. Blocks are ordered.</td>
+<td><code>{session_id, run_id, blocks: string[]}</code></td>
+</tr>
+<tr>
 <td><code>end</code></td>
-<td>Once, as the final event of a successful run</td>
+<td>The stream ended. Check for a preceding <code>error</code>. This event alone does not guarantee a complete answer.</td>
 <td><code>EndData</code></td>
 </tr>
 </tbody>
