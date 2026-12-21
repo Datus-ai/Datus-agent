@@ -1,6 +1,10 @@
 import json
+import subprocess
+import sys
 import urllib.parse
+from pathlib import Path
 
+from ci import collect_nightly_trace_summary as collector
 from ci.collect_nightly_trace_summary import (
     _collect_token_usage,
     build_process_diagnostics,
@@ -104,8 +108,83 @@ def test_dedupe_trace_refs_keeps_latest_row_for_same_case():
     ]
 
 
+def test_standalone_replay_needs_no_site_packages_or_checkout(tmp_path):
+    script = tmp_path / "collector.py"
+    script.write_bytes(Path(collector.__file__).read_bytes())
+    refs = tmp_path / "refs.jsonl"
+    refs.write_text('{"nodeid":"a"}\n{"nodeid":"b","trace_id":"abc"}\n')
+    rows = tmp_path / "summary.jsonl"
+    details = tmp_path / "diagnostics.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(script),
+            "--trace-references-jsonl",
+            str(refs),
+            "--output-jsonl",
+            str(rows),
+            "--diagnostics-json",
+            str(details),
+            "--public-key",
+            "",
+            "--secret-key",
+            "",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+    statuses = [json.loads(line)["trace_fetch_status"] for line in rows.read_text().splitlines()]
+    assert statuses == ["missing_trace_reference", "no_credentials"]
+    assert json.loads(details.read_text())["summary"]["trace_fetch_status_counts"] == {
+        "missing_trace_reference": 1,
+        "no_credentials": 1,
+    }
+
+
+def test_managed_run_retries_only_passing_configured_sources(tmp_path, monkeypatch):
+    coverage = tmp_path / "map.yml"
+    coverage.write_text("layers: {nightly: {langfuse_sources: [selected]}}\n")
+    refs = tmp_path / "refs.jsonl"
+    refs.write_text(
+        "".join(
+            json.dumps({"nodeid": name, "trace_id": str(i), "outcome": outcome}) + "\n"
+            for i, (name, outcome) in enumerate([("selected", "passed"), ("selected", "failed"), ("other", "passed")])
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "collector",
+            "--coverage-map",
+            str(coverage),
+            "--trace-references-jsonl",
+            str(refs),
+            "--output-jsonl",
+            str(tmp_path / "rows.jsonl"),
+            "--diagnostics-json",
+            str(tmp_path / "diagnostics.json"),
+            "--public-key",
+            "fake",
+            "--secret-key",
+            "fake",
+        ],
+    )
+    retries = {}
+
+    def fetch(*, retry_empty, **kwargs):
+        retries[kwargs["trace_id"]] = retry_empty
+        return []
+
+    monkeypatch.setattr(collector, "fetch_with_retry", fetch)
+    assert collector.main() == 0
+    assert retries == {"0": True, "1": False, "2": False}
+
+
 def test_retry_only_empty_trace_reads_with_a_bounded_budget(monkeypatch):
-    from ci import collect_nightly_trace_summary as collector
 
     sleeps = []
     monkeypatch.setattr(collector.time, "sleep", sleeps.append)

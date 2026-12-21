@@ -19,14 +19,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 DEFAULT_BASE_URL = "https://us.cloud.langfuse.com"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect nightly Langfuse trace diagnostics")
     parser.add_argument("--trace-references-jsonl", required=True)
+    parser.add_argument(
+        "--coverage-map", type=Path, help="Enable retry for configured Nightly trace sources (requires PyYAML)"
+    )
     parser.add_argument("--output-jsonl", required=True)
     parser.add_argument("--diagnostics-json", required=True)
     parser.add_argument("--from-start-time", default="")
@@ -48,8 +49,13 @@ def main() -> int:
     refs = load_jsonl(Path(args.trace_references_jsonl))
     from_start_time, to_start_time = default_time_bounds(args.from_start_time, args.to_start_time)
     has_credentials = bool(args.public_key and args.secret_key)
-    coverage = yaml.safe_load((Path(__file__).parent / "harness" / "coverage-map.yml").read_text())
-    sources = set(coverage["layers"]["nightly"]["langfuse_sources"])
+    sources = set()
+    if args.coverage_map is not None:
+        # Standalone replay and the plain-Python fallback need only the standard library.
+        import yaml
+
+        coverage = yaml.safe_load(args.coverage_map.read_text(encoding="utf-8"))
+        sources = set(coverage["layers"]["nightly"]["langfuse_sources"])
 
     rows: list[dict[str, Any]] = []
     for ref in refs:

@@ -170,7 +170,7 @@ in merge-group runs.
 
 For each flow gated by nightly, `coverage.nightly.required_e2e` in `coverage-map.yml` names the individual pytest cases (including each required parameter). The full daily run checks the execution manifest after all groups finish. Every required case must be collected, executed and passed in a completed blocking suite. The trace summary must contain a real Langfuse observation for a passing required case. Targeted branch and group runs verify their selected scope separately.
 
-Declare `layers.nightly.langfuse_sources` even if flows are renamed or reorganized. Each source must be a required Nightly E2E case. Include cases from at least two different test modules so trace collection can retry independent sources.
+Declare `layers.nightly.langfuse_sources` even if flows are renamed or reorganized. Each source must be a required Nightly E2E case. Include cases from at least two different test modules so trace collection can retry independent sources. The managed runner passes this file to the collector with `--coverage-map`. Omit that option for standard-library replay without source-specific retries.
 
 ### Accounts and runner services
 

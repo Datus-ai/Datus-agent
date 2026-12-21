@@ -787,6 +787,7 @@ collect_nightly_trace_diagnostics() {
 
   if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
     "${REPO_ROOT}/.venv/bin/python" ci/collect_nightly_trace_summary.py \
+      --coverage-map "$REPO_ROOT/ci/harness/coverage-map.yml" \
       --trace-references-jsonl "$NIGHTLY_TRACE_REFERENCES_FILE" \
       --output-jsonl "$NIGHTLY_TRACE_SUMMARY_FILE" \
       --diagnostics-json "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
@@ -794,6 +795,7 @@ collect_nightly_trace_diagnostics() {
       --to-start-time "$ended_at" 2>>"$LOG_FILE"
   elif command -v uv >/dev/null 2>&1; then
     uv run python ci/collect_nightly_trace_summary.py \
+      --coverage-map "$REPO_ROOT/ci/harness/coverage-map.yml" \
       --trace-references-jsonl "$NIGHTLY_TRACE_REFERENCES_FILE" \
       --output-jsonl "$NIGHTLY_TRACE_SUMMARY_FILE" \
       --diagnostics-json "$NIGHTLY_PROCESS_DIAGNOSTICS_FILE" \
