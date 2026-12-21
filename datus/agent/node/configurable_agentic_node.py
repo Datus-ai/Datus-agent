@@ -185,6 +185,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self.spec = self.definition.spec
         self._uses_semantic_authoring = requests_semantic_authoring(self.spec.tools)
         self._semantic_authoring_session: SemanticAuthoringSession | None = None
+        self.semantic_plan_file_tool: SemanticPlanFileTools | None = None
         self._pending_plan_outcomes: dict[str, SemanticPlanOutcome] = {}
         self._semantic_draft: SemanticAuthoringDraft | None = None
         self._semantic_draft_creating = False
@@ -403,8 +404,8 @@ class ConfigurableAgenticNode(AgenticNode):
         self._semantic_draft_completed = False
         if self._semantic_authoring_session is not None:
             self._semantic_authoring_session.begin_turn()
-        elif (writer := getattr(self, "semantic_plan_file_tool", None)) is not None:
-            writer.reset_turn()
+        elif self.semantic_plan_file_tool is not None:
+            self.semantic_plan_file_tool.reset_turn()
         self.definition.validate_runtime_config()
         self.execution_scope.prepare(None, ctx.user_input)
         await self._refresh_native_tools()
@@ -582,6 +583,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
             await self._retire_database_tools()
             self._semantic_authoring_session = None
+            self.semantic_plan_file_tool = None
             self.context_search_tools = None
             self.semantic_tools = None
             self.filesystem_func_tool = None
@@ -1017,6 +1019,7 @@ class ConfigurableAgenticNode(AgenticNode):
         if self._stream_stop_requested():
             outcome = self._get_semantic_authoring_session().repeat_failure_outcome(self.execution_mode)
             return ConfigurableNodeResult(**outcome, tokens_used=tokens_used)
+        plan_path = self.semantic_plan_file_tool.saved_plan_path if self.semantic_plan_file_tool is not None else None
         # Use the native selection so filtering a denied tool cannot enable text delivery.
         if self._semantic_delivery_selected():
             session = self._get_semantic_authoring_session()
@@ -1034,6 +1037,7 @@ class ConfigurableAgenticNode(AgenticNode):
                     response=delivery["output"],
                     data=delivery,
                     tokens_used=tokens_used,
+                    plan_path=plan_path,
                     status=delivery["status"],
                     blocker_code=delivery["blocker_code"],
                     skip_reason=delivery["skip_reason"],
@@ -1042,6 +1046,9 @@ class ConfigurableAgenticNode(AgenticNode):
                 error = "Draft changes were not published."
             elif self.execution_mode == "workflow":
                 error = "No valid semantic delivery was submitted for this turn."
+            elif plan_path:
+                response = response if response.strip() else "Saved the semantic model plan."
+                error = None
             elif not response.strip():
                 error = "The model returned an empty response."
             else:
@@ -1049,13 +1056,14 @@ class ConfigurableAgenticNode(AgenticNode):
             if error:
                 response = "\n\n".join(filter(None, [response, error]))
             return ConfigurableNodeResult(
-                success=error is None, error=error, response=response, tokens_used=tokens_used
+                success=error is None, error=error, response=response, tokens_used=tokens_used, plan_path=plan_path
             )
         return ConfigurableNodeResult(
             success=True,
             response=response,
             data=json.loads(response) if self.spec.output.format == "json" else None,
             tokens_used=tokens_used,
+            plan_path=plan_path,
         )
 
     async def _stream_post_build(

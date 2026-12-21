@@ -328,6 +328,7 @@ class TestConstants:
             "semantic_tools.get_query_metrics_result",
             "semantic_tools.attribute_metrics",
             "semantic_tools.attribute_dimensions",
+            "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
             "reference_template_tools.*",
@@ -341,6 +342,7 @@ class TestConstants:
         # ``platform_doc_tools`` stays in default_tools but not in tool_types
         # (matches the documented "valid tool, hidden from picker" precedent).
         assert set(entry["tool_types"].keys()) == set(_USER_FACING_TOOL_CATEGORIES) | {"memory_tools"}
+        assert "list_existing_osi_semantic_models" in entry["tool_types"]["semantic_tools"]["tools"]
         assert "platform_doc_tools" not in entry["tool_types"]
 
     def test_reference_template_tools_registered(self):
@@ -533,7 +535,7 @@ class TestPerAgentTypeCategoryWhitelist:
                         else VALID_TOOL_METHODS[category]
                     )
                     if category == "semantic_tools" and agent_type == "chat":
-                        expected = expected | {"get_query_metrics_result"}
+                        expected = expected | {"get_query_metrics_result", "list_existing_osi_semantic_models"}
                     assert payload["tools"] == sorted(expected)
 
     def test_payload_no_longer_wraps_in_tools_key(self):

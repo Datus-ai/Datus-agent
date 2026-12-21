@@ -655,7 +655,7 @@ class SemanticModelEditingTools:
                 result={"code": "semantic_model_required"},
             )
 
-        with semantic_artifact_lock(target_path):
+        with semantic_artifact_lock(target_path, load_before_lock=False):
             try:
                 self.workspace.require_metric_revision(target_path)
             except ValueError as exc:

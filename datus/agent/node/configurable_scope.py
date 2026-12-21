@@ -438,7 +438,8 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
             return resolved
         if not self.execution_scope.allows_file(resolved.resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
-        return super()._classify(path)
+        # Classifying a reference must leave the selected artifact revision intact.
+        return resolved
 
     def _walk_files(self, seed, include_pattern: str = ""):
         for path in super()._walk_files(seed, include_pattern):
