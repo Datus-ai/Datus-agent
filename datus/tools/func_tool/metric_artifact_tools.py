@@ -112,6 +112,7 @@ def execute_metric_artifact_query(
     params: dict[str, Any] | None = None,
     policy_context: dict[str, Any] | None = None,
     saved: MetricQueryFile | None = None,
+    saved_columns: list[QueryColumnMeta] | None = None,
 ) -> tuple[QueryResultFile, dict[str, Any]]:
     """The engine owns calculation; DBFuncTool owns warehouse read enforcement."""
     from datus.tools.func_tool.report_artifact_tools import _infer_column_type, _normalize_value
@@ -222,8 +223,6 @@ def execute_metric_artifact_query(
         if getattr(result, "error_code", None) == ErrorCode.POLICY_DENIED.code:
             raise DatusException(ErrorCode.POLICY_DENIED, result.error)
         raise ValueError(result.error or "metric query execution failed")
-    # Arrow retains every projected column even when no rows match. Compiler
-    # outputs describe metric aliases, not the complete grouped projection.
     table = result.sql_return
     if not hasattr(table, "column_names") or not hasattr(table, "to_pylist"):
         raise ValueError("metric execution must return an Arrow result with projection columns")
@@ -234,8 +233,6 @@ def execute_metric_artifact_query(
     if len(raw_rows) > query.limit:
         raise ValueError("metric execution exceeded the saved row limit")
     rows = [{key: _normalize_value(value) for key, value in row.items()} for row in raw_rows]
-    if not names:
-        raise ValueError("metric engine returned no output columns")
     columns = [
         QueryColumnMeta(
             name=name,
@@ -247,6 +244,13 @@ def execute_metric_artifact_query(
         )
         for index, name in enumerate(names)
     ]
+    if not columns:
+        # Some adapters infer the Arrow schema from rows. Only a confirmed
+        # empty dashboard read can reuse the saved projection, including groups.
+        if rows or getattr(result, "row_count", None) != 0 or not saved_columns:
+            raise ValueError("metric engine returned no output columns")
+        columns = saved_columns
+
     from datus.tools.func_tool._visual_artifact_helpers import utc_now_iso
 
     # Metric policies inject private scope values before compilation. Keep that
@@ -279,7 +283,15 @@ def execute_metric_artifact_query(
     }
 
 
-def execute_published_metric_query(query: MetricQueryFile, *, runtime_config, db_tool, params, policy_context):
+def execute_published_metric_query(
+    query: MetricQueryFile,
+    *,
+    runtime_config,
+    db_tool,
+    params,
+    policy_context,
+    saved_columns: list[QueryColumnMeta] | None = None,
+):
     """Compile only the artifact's frozen model, including standalone dashboards."""
     from tempfile import TemporaryDirectory
     from types import SimpleNamespace
@@ -315,6 +327,7 @@ def execute_published_metric_query(query: MetricQueryFile, *, runtime_config, db
             params=params,
             policy_context=policy_context,
             saved=query,
+            saved_columns=saved_columns,
         )
 
 

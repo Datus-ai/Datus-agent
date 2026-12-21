@@ -429,6 +429,7 @@ class DashboardService:
                             db_tool=db_tool,
                             params=params,
                             policy_context=policy_context,
+                            saved_columns=meta.columns,
                         )
                     return execute_metric_artifact_query(
                         query,
@@ -438,6 +439,7 @@ class DashboardService:
                         params=params,
                         policy_context=policy_context,
                         saved=query,
+                        saved_columns=meta.columns,
                     )
                 finally:
                     _close_db_tool(db_tool)
