@@ -398,6 +398,9 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         delivery_contract = delivery_denied or SEMANTIC_DELIVERY_TOOL in self._visible_tool_names()
         submission = None if delivery_denied else self.authoring_session.delivery_submission
         if submission is not None:
+            # The validated submission supplies the answer independently of any
+            # trailing provider text, which may have hit a turn or token limit.
+            ctx.last_successful_output = submission
             payload = submission
         elif delivery_contract:
             payload = {}

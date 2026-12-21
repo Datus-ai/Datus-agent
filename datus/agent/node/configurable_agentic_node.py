@@ -953,6 +953,8 @@ class ConfigurableAgenticNode(AgenticNode):
                     raise RuntimeError(
                         "status='generated' requires semantic draft changes or pending KB reconciliation."
                     )
+                # The submitted result supersedes any incomplete provider prose.
+                ctx.last_successful_output = delivery
                 return ConfigurableNodeResult(
                     success=delivery["status"] != "blocked",
                     error=delivery["output"] if delivery["status"] == "blocked" else None,

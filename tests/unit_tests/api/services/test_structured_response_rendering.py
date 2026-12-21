@@ -482,6 +482,19 @@ def test_wrapper_and_history_use_the_same_protocol(node, payload, sql):
     _assert_summary(messages[0].content, sql)
 
 
+@pytest.mark.parametrize("path", [None, "query.sql"])
+def test_truncated_gen_sql_only_delivers_independently_resolved_sql(path):
+    from datus.api.services.chat_task_manager import _collect_answer
+
+    wrapper = _action(
+        action_type="gen_sql_response",
+        output={"sql": "SELECT 1", "sql_file_path": path, "response": "Unfinished", "incomplete": True},
+    )
+    blocks = {}
+    _collect_answer(blocks, wrapper)
+    assert list(blocks.values()) == (["```sql\nSELECT 1\n```"] if path else [])
+
+
 def test_wrapper_prefers_resolved_sql_over_enclosed_file_path():
     wrapper = _action(
         action_type="gen_sql_response",
@@ -750,9 +763,15 @@ async def test_sql_file_is_updated_with_resolved_sql_and_persisted(
     manager._create_node = lambda *args, **kwargs: FakeNode()
     task = ChatTask(session_id=parent_id, asyncio_task=MagicMock())
     await manager._run_loop(
-        task, real_agent_config, StreamChatInput(message="Generate SQL", session_id=parent_id, stream_response=stream)
+        task,
+        real_agent_config,
+        StreamChatInput(
+            message="Generate SQL", session_id=parent_id, stream_response=stream, include_final_answer=True
+        ),
     )
     assert task.status == "completed"
+    answers = [event.data.blocks for event in task.events if event.event == "final_answer"]
+    assert answers == ([] if delegated else [[f"```sql\n{sql}\n```\n\n{SUMMARY}"]])
     assert (await session.get_items())[-1]["content"] == sdk_blocks
     messages = [event for event in task.events if event.event == "message"]
     sql_messages = [event for event in messages if event.data.payload.message_id == "sql-stream"]
