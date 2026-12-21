@@ -650,7 +650,8 @@ def search_by_context(
                 or not isinstance(description, str)
             ):
                 raise ValueError("Invalid Context search content")
-            items.append({"title": item["title"], "url": item["url"], "snippet": "\n".join(highlights) or description})
+            snippet = "\n".join(highlights).strip() or description
+            items.append({"title": item["title"], "url": item["url"], "snippet": snippet})
         items = items[:max_results]
         return DocSearchResult(success=True, docs={query: items}, doc_count=len(items))
     except Exception:
