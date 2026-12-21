@@ -1,0 +1,9 @@
+execution:
+  integration_rules:
+    - id: web-tools
+      paths:
+        - datus/tools/func_tool/web_tool.py
+        - datus/tools/search_tools/search_tool.py
+        - datus/cli/package_builder.py
+      targets:
+        - tests/integration/tools/test_context_web_search.py

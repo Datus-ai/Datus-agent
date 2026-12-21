@@ -22,7 +22,7 @@ import yaml
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.web_tool import WebTool
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.component]
 _KEY = "synthetic-'\\-context-key"
 _CONTEXT_URL = "https://api.context.dev/v1/search"
 _TAVILY_URL = "https://api.tavily.com/search"
