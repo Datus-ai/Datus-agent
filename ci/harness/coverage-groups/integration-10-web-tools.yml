@@ -5,5 +5,15 @@ execution:
         - datus/tools/func_tool/web_tool.py
         - datus/tools/search_tools/search_tool.py
         - datus/cli/package_builder.py
+        - datus/main.py
+        - datus/api/__init__.py
+        - datus/api/deps.py
+        - datus/storage/__init__.py
+        - datus/api/routes/__init__.py
+        - datus/api/routes/kb_routes.py
+        - datus/api/services/__init__.py
+        - datus/api/services/kb_service.py
+        - datus/storage/document/__init__.py
+        - datus/storage/document/doc_init.py
       targets:
         - tests/integration/tools/test_context_web_search.py
