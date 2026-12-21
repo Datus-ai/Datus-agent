@@ -39,7 +39,9 @@ Agent 看到的永远是同样的两个工具；由谁来处理请求则按当�
 只有本地 `web_search` 后端需要搜索服务的 API key。Tavily key 按以下顺序解析：
 
 1. `agent.yml` 中的 `agent.document.tavily_api_key`（支持 `${ENV_VAR}` 环境变量替换）
-2. 环境变量 `TAVILY_API_KEY`
+2. 仅在 YAML 中没有该字段时使用环境变量 `TAVILY_API_KEY`
+
+YAML 中显式为空、null 或未解析的 Tavily key 会禁用该服务，不再回退到环境变量。
 
 ```yaml title="agent.yml"
 agent:
@@ -47,7 +49,7 @@ agent:
     tavily_api_key: ${TAVILY_API_KEY}
 ```
 
-如需使用 Context.dev，可配置 `agent.document.context_dev_api_key` 或设置环境变量 `CONTEXT_DEV_API_KEY`：
+如需使用 Context.dev，请显式配置 `agent.document.context_dev_api_key`，例如引用环境变量：
 
 ```yaml title="agent.yml"
 agent:
@@ -55,7 +57,9 @@ agent:
     context_dev_api_key: ${CONTEXT_DEV_API_KEY}
 ```
 
-YAML 中显式为空、null 或未解析的 Context key 会禁用环境变量回退。两者都配置时仍优先使用 Tavily，请求失败时不会切换服务。Context 默认请求 Highlights，并将这些相关段落映射为现有结果摘要；未返回段落时使用描述。其域名过滤最多支持 100 个域名。搜索调用会消耗你的 Context.dev API 额度。
+仅设置 `CONTEXT_DEV_API_KEY` 环境变量不会启用 Context。该 YAML 字段必须解析为非空字符串；空值、null 或未解析的值均禁用 Context。同名映射仍是平台文档配置，不作为搜索凭据。
+
+两者都配置时仍优先使用 Tavily，请求失败时不会切换服务。Context 默认请求 Highlights，并将这些相关段落映射为现有结果摘要；没有可用段落时使用描述。其域名过滤最多支持 100 个域名。搜索调用会消耗你的 Context.dev API 额度。
 
 没有 key（且没有厂商原生搜索）时，`web_search` 不会暴露给 agent，日志中会有一条提示。`web_fetch` 始终可用。
 

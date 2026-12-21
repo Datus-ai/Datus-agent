@@ -39,7 +39,9 @@ Switching models with `/model` mid-session re-resolves the backends immediately.
 Only the local `web_search` backend needs a search-provider key. Tavily configuration is resolved in this order:
 
 1. `agent.document.tavily_api_key` in `agent.yml` (supports `${ENV_VAR}` substitution)
-2. The `TAVILY_API_KEY` environment variable
+2. The `TAVILY_API_KEY` environment variable, only when the YAML field is absent
+
+An explicit empty, null, or unresolved Tavily key in YAML disables Tavily; it does not fall back to the environment.
 
 ```yaml title="agent.yml"
 agent:
@@ -47,7 +49,7 @@ agent:
     tavily_api_key: ${TAVILY_API_KEY}
 ```
 
-To use Context.dev instead, configure `agent.document.context_dev_api_key` or set `CONTEXT_DEV_API_KEY`:
+To use Context.dev instead, explicitly configure `agent.document.context_dev_api_key`, for example with an environment-variable reference:
 
 ```yaml title="agent.yml"
 agent:
@@ -55,7 +57,9 @@ agent:
     context_dev_api_key: ${CONTEXT_DEV_API_KEY}
 ```
 
-An explicit empty, null, or unresolved Context key in YAML disables its environment fallback. If both providers are configured, Tavily keeps priority; a failed request does not switch providers. Context requests Highlights by default and maps those passages to the existing result snippets, using the description when no passages are returned. Its domain filter supports up to 100 domains. Searches use your Context.dev API credits.
+Setting `CONTEXT_DEV_API_KEY` alone does not enable Context. The YAML field must resolve to a nonempty key string; empty, null, or unresolved values leave Context disabled. A mapping under the same name remains a document platform, not a search credential.
+
+If both providers are configured, Tavily keeps priority; a failed request does not switch providers. Context requests Highlights by default and maps those passages to the existing result snippets, using the description when no usable passages are returned. Its domain filter supports up to 100 domains. Searches use your Context.dev API credits.
 
 Without a key (and without vendor-native search), `web_search` is simply not exposed to the agent — a note is written to the log. `web_fetch` is always available.
 
