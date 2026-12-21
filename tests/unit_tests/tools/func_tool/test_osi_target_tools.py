@@ -705,3 +705,95 @@ def test_plan_reuses_an_existing_plain_model_beside_an_inline_mapping(tmp_path, 
     assert result.result["exists"] is True
     assert result.result["semantic_model_name"] == "orders_model"
     assert state.selected["absolute_path"] == str((model_dir / "orders.yml").resolve())
+
+
+@pytest.fixture
+def semantics_engine(monkeypatch):
+    """An engine with the 1.16 source-semantics keys."""
+    from datus.tools.semantic_tools.dosi import source_semantics
+
+    engine = SimpleNamespace(
+        DATUS_EXT={"version": "1.16", "keys": [{"key": "semantics"}, {"key": "decimal"}]},
+        semantics_dialects=lambda: ["postgres", "spark", "trino"],
+        decimal_size=lambda dialect, type_string: None,
+    )
+    monkeypatch.setattr(source_semantics, "_binding", lambda binding=None: binding or engine)
+    return engine
+
+
+def _on_datasource(config, datasource_type: str, extra=None):
+    from datus.configuration.agent_config import DbConfig
+
+    config.current_db_config = lambda *_: DbConfig(type=datasource_type, extra=extra)
+    return config
+
+
+def test_new_model_from_existing_sql_declares_the_source_database(tmp_path, semantics_engine):
+    config, _ = _config(tmp_path)
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "hive", {"server_type": "spark"}))
+
+    result = tools.plan_osi_semantic_model_target(semantic_model_name="ads", from_existing_sql=True)
+
+    assert result.success and result.result["semantics"] == "spark"
+    assert tools.target_state.planned["source_semantics"] == "spark"
+
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "spark"))
+    result = tools.plan_osi_semantic_model_target(
+        semantic_model_name="ads", from_existing_sql=True, source_sql_database="trino"
+    )
+    assert result.result["semantics"] == "trino"
+    assert tools.target_state.planned["source_semantics"] == "trino"
+
+
+def test_model_from_scratch_declares_nothing(tmp_path, semantics_engine):
+    config, _ = _config(tmp_path)
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "spark"))
+
+    result = tools.plan_osi_semantic_model_target(semantic_model_name="ads")
+
+    assert result.success and "semantics" not in result.result
+    assert "source_semantics" not in tools.target_state.planned
+
+
+def test_undeclarable_source_semantics_only_warn(tmp_path, semantics_engine, monkeypatch):
+    from datus.tools.semantic_tools.dosi import source_semantics
+
+    config, _ = _config(tmp_path)
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "sqlite"))
+    result = tools.plan_osi_semantic_model_target(semantic_model_name="ads", from_existing_sql=True)
+    assert result.success
+    assert "Accepted values: postgres, spark, trino" in result.result["semantics_warning"]
+    assert "source_semantics" not in tools.target_state.planned
+
+    old = SimpleNamespace(DATUS_EXT={"version": "1.15", "keys": [{"key": "time"}]})
+    monkeypatch.setattr(source_semantics, "_binding", lambda binding=None: binding or old)
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "spark"))
+    result = tools.plan_osi_semantic_model_target(semantic_model_name="ads", from_existing_sql=True)
+    assert result.success
+    assert "cannot declare source semantics" in result.result["semantics_warning"]
+    assert "source_semantics" not in tools.target_state.planned
+
+
+def test_existing_model_keeps_its_declared_semantics(tmp_path, semantics_engine):
+    config, model_dir = _config(tmp_path)
+    target = model_dir / "ads.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "version: 0.3.0.dev0\n"
+        "name: ads\n"
+        "nonportable_extensions:\n"
+        "  - vendor_name: DATUS\n"
+        '    data: {"v": "1.16", "requires": ["semantics"], "semantics": "trino"}\n'
+        "datasets:\n"
+        "  - name: ads\n"
+        "    source: analytics.ads\n",
+        encoding="utf-8",
+    )
+    tools = OsiSemanticModelTargetTools(_on_datasource(config, "spark"))
+
+    result = tools.plan_osi_semantic_model_target(semantic_model_name="ads", from_existing_sql=True)
+
+    assert result.success and result.result["exists"]
+    assert result.result["semantics"] == "trino"
+    assert "separate new model" in result.result["semantics_warning"]
+    assert "source_semantics" not in tools.target_state.planned

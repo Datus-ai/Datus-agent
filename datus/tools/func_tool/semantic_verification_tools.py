@@ -365,6 +365,16 @@ class SemanticVerificationTools:
             raise ValueError("Complete metric result is unavailable")
         actual = _rows(cache["data"], cache["columns"])
         metadata = cache.get("metadata") or {}
+        # Constructs this warehouse evaluated with neutral semantics because
+        # Dosi has no rewrite yet for the model's source semantics here: their
+        # results can differ from the source SQL on its own warehouse.
+        untranslated = [
+            warning
+            for warning in metadata.get("warnings") or []
+            if isinstance(warning, dict) and warning.get("code") == "semantics_untranslated"
+        ]
+        if untranslated:
+            result["semantics_untranslated"] = untranslated
         bindings = metadata.get("outputs") or []
         metric_columns = list(
             dict.fromkeys(

@@ -172,6 +172,7 @@ class SemanticModelEditingTools:
             if name in incoming_by_name:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
+        decimal_sizes = self._sync_decimal_sizes(list(incoming_by_name.values()))
 
         with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
             guard_error = self.workspace.mutation_guard_error(target_path)
@@ -195,6 +196,12 @@ class SemanticModelEditingTools:
                     "relationships": [],
                     "metrics": [],
                 }
+                declared = str((planned or {}).get("source_semantics") or "").strip()
+                if declared:
+                    from datus.tools.semantic_tools.dosi.engine import datus_extension_version
+                    from datus.tools.semantic_tools.dosi.source_semantics import declare_model_semantics
+
+                    declare_model_semantics(document, declared, datus_extension_version())
             else:
                 if not target_path.is_file():
                     return FuncToolResult(
@@ -283,15 +290,43 @@ class SemanticModelEditingTools:
             elif self.workspace.target_state is not None and self.workspace.target_state.planned is not None:
                 self.workspace.target_state.record_planned_dataset_touch([*created, *updated])
 
-        return FuncToolResult(
-            result={
-                "message": f"Upserted {len(incoming_by_name)} OSI dataset(s)",
-                "semantic_model_file": resolved.display,
-                "created": created,
-                "updated": updated,
-                "unchanged": unchanged,
-            }
-        )
+        result = {
+            "message": f"Upserted {len(incoming_by_name)} OSI dataset(s)",
+            "semantic_model_file": resolved.display,
+            "created": created,
+            "updated": updated,
+            "unchanged": unchanged,
+        }
+        if decimal_sizes:
+            result["decimal_sizes_from_live_schema"] = decimal_sizes
+        return FuncToolResult(result=result)
+
+    def _sync_decimal_sizes(self, datasets: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+        """Record each bare-column field's decimal size from the live table, when the host can read it.
+
+        The size is the warehouse's, never the model author's: a size written
+        in the incoming dataset is replaced by the live one, and dropped once
+        the column is no longer a sized decimal.
+        """
+        provider = self.workspace.column_types
+        dialect = self.workspace.column_type_dialect
+        if provider is None or not dialect:
+            return {}
+        from datus.tools.semantic_tools.dosi import source_semantics
+        from datus.tools.semantic_tools.dosi.engine import datus_extension_version
+
+        def column_types(source: str):
+            try:
+                return provider(source)
+            except Exception:
+                return None
+
+        try:
+            if not source_semantics.supports_decimal_sizes():
+                return {}
+            return source_semantics.sync_datasets(datasets, column_types, dialect, datus_extension_version())
+        except SemanticCoreException:
+            return {}
 
     @tool_contract(access="write", direct_call=False)
     def delete_osi_datasets(self, path: str, dataset_names: List[str]) -> FuncToolResult:

@@ -6,7 +6,7 @@ tags:
   - metrics
   - osi
   - dosi
-version: "1.7.0"
+version: "1.8.0"
 user_invocable: false
 disable_model_invocation: false
 allowed_agents:
@@ -110,6 +110,7 @@ The score's basic SQL is the mechanical expansion required by validation: `SUM(o
 
 - Keep one model per file and stable `snake_case` names. Upserts replace complete same-named objects: read before updating and preserve unrelated properties. Preserve an existing metric's host-managed `uid` verbatim, including a rename; omit it for new metrics or those without one. Never generate or copy a UID, or use `locked_metadata.uid` as its source.
 - Preserve aggregate/DISTINCT semantics, complete Boolean logic, CASE constants, NULL versus zero, weighting, denominators and arithmetic/rounding order. Follow UNION branches and ALL/DISTINCT. Keep JOIN ON, WHERE, conditional aggregates, HAVING and post-window filtering at their original stages, including LEFT JOIN retained populations and zero-result cohorts.
+- When metrics are rebuilt from existing SQL, copy each calculation as written: change only function names and syntax into Ossie SQL, such as Trino `date_diff('day', a, b)` into `DATEDIFF`. Do not add `CAST(... AS DOUBLE)`, `NULLIF`, `ROUND` or other guards the source does not have. The model's source semantics keep the source warehouse's arithmetic and rounding on every target, and an added operation changes the result. Never write the `semantics` or `decimal` extension keys yourself: the target tool declares `semantics` and the dataset tool records `decimal` from the live schema.
 - Follow upstream evidence for passthrough calculations and their original grain. Numeric types/samples or missing producer SQL cannot establish a definition. Unknown UDFs/templates and missing dependencies are specific gaps. Reuse a metric only when its definition agrees. Use the node's verification workflow to distinguish compilation, execution and numerical equivalence.
 
 ## Minimal physical model
