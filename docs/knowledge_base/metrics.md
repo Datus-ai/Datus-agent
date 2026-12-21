@@ -1,5 +1,8 @@
 # Metrics
 
+!!! info "Dosi semantic layer"
+    Metrics are compiled and executed by [Dosi](https://dosi.datus.ai/), the Datus semantic layer. See [derived metrics](https://dosi.datus.ai/derived-metrics/), [parameterized metrics](https://dosi.datus.ai/parameterized-metrics/), and [querying metrics](https://dosi.datus.ai/query/) in the Dosi docs.
+
 A metric is a reusable, executable business calculation such as revenue, active customers, or failed-bank assets. It gives a calculation one stable name and definition so users can ask business questions without rewriting its aggregation logic.
 
 Metrics are part of a [semantic model](semantic_model.md). Their definitions live in the model's OSI YAML; Datus projects them into a separate Knowledge Base store for discovery, and the built-in Dosi engine compiles and executes metric queries.

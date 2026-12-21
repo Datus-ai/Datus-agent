@@ -1,5 +1,8 @@
 # Semantic Modeling
 
+!!! info "Dosi semantic layer"
+    Models authored here follow the [Dosi](https://dosi.datus.ai/) semantics contract. See the [semantics contract](https://dosi.datus.ai/semantics/) and the [LOD commerce modeling walkthrough](https://dosi.datus.ai/tutorials/lod-commerce/) for the model format in depth.
+
 `semantic_modeling` turns physical database structures and business definitions into a reusable semantic layer. Instead of embedding table joins and metric formulas in every question, you define datasets, fields, relationships, and metrics once. Datus can then use the model to generate consistent SQL, answer metric questions, and index the definitions in the Knowledge Base.
 
 The subagent is an authoring workflow for Dosi. It can create a business-domain model from database metadata, update an existing model, translate reusable SQL logic into datasets and metrics, and validate the result before it becomes available to other agents.

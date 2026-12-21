@@ -94,6 +94,7 @@ flow_groups:
             required_e2e:
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[braintrust]
               - tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[otlp]
+              - tests/integration/tools/test_date_parser.py::TestChineseDateParser::test_chinese_expressions
               - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_stream_and_session_lifecycle
             notes: Require a retrievable Langfuse observation for a passing required test and successful exports to Braintrust and the local OTLP receiver.
           weekly_benchmark:

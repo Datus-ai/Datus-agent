@@ -50,16 +50,25 @@ jobs:
             ci/harness/coverage-map-report.json
             ci/harness/coverage-map-report.md
 
+  e2e:
+    if: github.event_name == 'merge_group'
+    uses: ./.github/workflows/e2e-admission.yml
+
   merge-queue-gate:
-    name: Merge Queue Gate
-    needs: deterministic
+    name: ${{ github.event_name == 'merge_group' && 'Merge Queue Gate' || 'Manual queue gate' }}
+    needs: [deterministic, e2e]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require consistency checks to succeed
         env:
           DETERMINISTIC_RESULT: ${{ needs.deterministic.result }}
-        run: test "$DETERMINISTIC_RESULT" = success
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          test "$DETERMINISTIC_RESULT" = success || exit 1
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            test "$E2E_RESULT" = success
+          fi
 
   # Skipped jobs still publish checks. Manual dispatches must not publish
   # successful checks under the names reserved for real PR validation.

@@ -7,6 +7,7 @@ execution:
       paths:
         - datus/tools/func_tool/
       targets:
+        - tests/unit_tests/ci/test_hana_nightly_runner.py
         - tests/unit_tests/agent/
         - tests/unit_tests/api/
         - tests/unit_tests/cli/

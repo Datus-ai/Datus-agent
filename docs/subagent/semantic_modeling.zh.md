@@ -1,5 +1,8 @@
 # 语义建模
 
+!!! info "Dosi 语义层"
+    这里生成的模型遵循 [Dosi](https://dosi.datus.ai/) 语义契约。模型格式详见[语义契约](https://dosi.datus.ai/semantics/)与 [LOD 电商建模教程](https://dosi.datus.ai/tutorials/lod-commerce/)。
+
 `semantic_modeling` 把数据库的物理结构和业务定义整理成可复用的语义层。建模以后，表之间如何关联、收入如何计算、时间字段如何使用等规则只需定义一次，Datus 就能据此生成一致的 SQL、回答指标问题，并把模型索引到 Knowledge Base 中。
 
 该 subagent 是 Dosi 的语义创作工作流。它可以根据数据库元数据创建一个业务域模型、更新已有模型、把可复用的 SQL 逻辑沉淀为 dataset 和 metric，并在结果对其他 agent 可见之前完成校验。

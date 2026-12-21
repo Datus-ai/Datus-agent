@@ -237,8 +237,8 @@ def bind(current, previous, new, surfaces, exempt=(), *, owners=None):
     return {"run": sorted(run), "nightly": sorted(nightly)}
 
 
-def added_surface(tree):
-    surfaces = set()
+def surface_definitions(tree):
+    surfaces = {}
     for fn in ast.walk(tree):
         if not isinstance(fn, FUNCTIONS):
             continue
@@ -252,8 +252,34 @@ def added_surface(tree):
             )
             if route or key.split(".")[-1] in SURFACE_MARKS:
                 route = ast.unparse(d.args[0]) if isinstance(d, ast.Call) and d.args else fn.name
-                surfaces.add(f"{key}:{route}")
+                surfaces.setdefault(f"{key}:{route}", []).append(ast.dump(fn))
     return surfaces
+
+
+def unchanged_exempt_surfaces(path, changes, head, additions):
+    """Keep a merge-group exemption only for handlers introduced intact by exempt commits."""
+    if not additions:
+        return False
+
+    def definitions(revision):
+        return surface_definitions(ast.parse(file_at(revision, path), filename=path))
+
+    introduced = set()
+    try:
+        final = definitions(head)
+        for sha, exempt in changes:
+            before, after = definitions(sha + "^"), definitions(sha)
+            for key in additions:
+                if before.get(key) == after.get(key):
+                    continue
+                if not exempt:
+                    return False
+                if key not in before and after.get(key) == final[key] and len(final[key]) == 1:
+                    introduced.add(key)
+    except SyntaxError:
+        # Intermediate commits need not parse. Fall back to requiring evidence.
+        return False
+    return introduced == set(additions)
 
 
 def plan(base, head):
@@ -273,7 +299,7 @@ def plan(base, head):
         if test:
             new.update(new_cases(path, before, after))
         else:
-            extra = added_surface(after) - added_surface(before)
+            extra = surface_definitions(after).keys() - surface_definitions(before).keys()
             if extra:
                 surfaces[path] = sorted(extra)
     if not new and not surfaces and not any(map(is_map_path, diff)):
@@ -281,7 +307,13 @@ def plan(base, head):
     owners = {}
     current = load_git_map(head, owners=owners)
     previous = load_git_map(base)
-    return bind(current, previous, new, surfaces, exempt_paths(base, head), owners=owners)
+
+    def allow_mixed(path, changes):
+        return unchanged_exempt_surfaces(path, changes, head, surfaces.get(path))
+
+    queue = os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
+    exempt = exempt_paths(base, head, allow_mixed=allow_mixed if queue else None)
+    return bind(current, previous, new, surfaces, exempt, owners=owners)
 
 
 def execute(plan_path):

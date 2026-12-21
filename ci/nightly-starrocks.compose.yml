@@ -1,0 +1,11 @@
+services:
+  starrocks:
+    # Keep only disposable BE tables off the shared Docker disk. Its usage
+    # can exceed StarRocks' high watermark even with space for the fixture.
+    # Compose merges volumes by target. Replace the adapter's named volume
+    # instead of adding a second mount for the same directory.
+    volumes:
+      - type: tmpfs
+        target: /data/deploy/starrocks/be/storage
+        tmpfs:
+          size: 2147483648

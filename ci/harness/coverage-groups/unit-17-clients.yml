@@ -42,6 +42,7 @@ execution:
         - datus/models/sdk_patches.py
         - datus/models/observed_model.py
       targets:
+        - tests/unit_tests/ci/test_nightly_process_capture.py
         - tests/unit_tests/agent/node/
         - tests/unit_tests/models/
         - tests/unit_tests/observability/
