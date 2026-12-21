@@ -1771,6 +1771,25 @@ class TestGenerateWithToolsStream:
         assert actions[0].action_id == "s1"
 
     @pytest.mark.asyncio
+    async def test_closing_node_stream_waits_for_provider_cleanup(self):
+        model = _make_model()
+        closed = []
+
+        async def internal(*args, **kwargs):
+            try:
+                yield ActionHistory.create_action(
+                    role=ActionRole.TOOL, action_type="validate_semantic", messages="Repeated failure", input_data={}
+                )
+            finally:
+                closed.append("provider closed")
+
+        with patch.object(model, "_generate_with_tools_stream_internal", side_effect=internal):
+            stream = model.generate_with_tools_stream(prompt="test")
+            await anext(stream)
+            await stream.aclose()
+            assert closed == ["provider closed"]
+
+    @pytest.mark.asyncio
     async def test_creates_action_history_manager_if_none(self):
         model = _make_model()
 

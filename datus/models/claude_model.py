@@ -16,7 +16,7 @@ import json
 import os
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +34,7 @@ from datus.configuration.agent_config import ModelConfig
 from datus.models.litellm_adapter import is_official_anthropic_endpoint
 from datus.models.mcp_utils import multiple_mcp_servers
 from datus.models.openai_compatible import OpenAICompatibleModel
+from datus.models.sqlite_session import DatusSQLiteSession
 from datus.models.tool_preflight import tool_rejection
 from datus.observability.model_call import native_model_call, observe_model_phase
 from datus.observability.native_agents import (
@@ -55,6 +56,11 @@ from datus.utils.sql_utils import parse_sql_type
 from datus.utils.ssl_utils import is_ssl_cert_verification_error
 
 logger = get_logger(__name__)
+
+
+@dataclass(eq=False)
+class _NativeClaudeRunContext(RunContextWrapper[None]):
+    usage_run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
 @dataclass
@@ -921,13 +927,6 @@ class ClaudeModel(OpenAICompatibleModel):
                 # sets this once it has committed the turn, so the ``except``
                 # handler never double-writes a turn it already saved.
                 turn_persisted = False
-                # Accumulate token usage across all turns
-                cumulative_input_tokens = 0
-                cumulative_output_tokens = 0
-                cache_write_tokens = 0
-                cache_read_tokens = 0
-                last_call_input_tokens = 0
-
                 # Drive the composed run hooks through their standard lifecycle
                 # so the native loop behaves exactly like the SDK Runner path.
                 # ``run_ctx`` carries a real SDK ``Usage`` accumulator that
@@ -935,7 +934,8 @@ class ClaudeModel(OpenAICompatibleModel):
                 # (inherited from OpenAICompatibleModel) — no bespoke per-hook
                 # plumbing. ``on_start`` resets each hook's per-turn baseline so
                 # the first response reports its full usage as a delta.
-                run_ctx = RunContextWrapper(context=None, usage=Usage())
+                run_ctx = _NativeClaudeRunContext(context=None)
+                open_response = None
                 await self._invoke_hook(hooks, "on_start", run_ctx, hook_agent)
 
                 # Execute conversation loop
@@ -1035,6 +1035,7 @@ class ClaudeModel(OpenAICompatibleModel):
                         thinking_stream_id: Optional[str] = None
                         thinking_accumulated = ""
                         async with self._anthropic_messages_stream(**request_kwargs) as stream:
+                            open_response = stream
                             async for event in stream:
                                 if interrupt_controller and interrupt_controller.is_interrupted:
                                     from datus.cli.execution_state import ExecutionInterrupted
@@ -1143,6 +1144,7 @@ class ClaudeModel(OpenAICompatibleModel):
                                     thinking_stream_id = None
                                     thinking_accumulated = ""
                             response = await stream.get_final_message()
+                            open_response = None
                     else:
                         # Fallback non-streaming path (kept so existing tests that
                         # mock ``anthropic_client.messages.create`` still work, and
@@ -1161,34 +1163,8 @@ class ClaudeModel(OpenAICompatibleModel):
                     # heavy prompt caching (Claude Code subscription) collapses the
                     # reported input to a handful of tokens and inflates the
                     # cache-hit-rate / context-usage ratios into nonsense.
-                    if hasattr(response, "usage") and response.usage:
-                        call_input = getattr(response.usage, "input_tokens", 0)
-                        call_cache_read = getattr(response.usage, "cache_read_input_tokens", 0)
-                        raw_call_cache_write = getattr(response.usage, "cache_creation_input_tokens", 0)
-                        call_total_input = call_input + call_cache_read + raw_call_cache_write
-                        call_cache_write = raw_call_cache_write if self._supports_cache_write_usage() else 0
-                        cumulative_input_tokens += call_total_input
-                        cumulative_output_tokens += getattr(response.usage, "output_tokens", 0)
-                        cache_write_tokens += call_cache_write
-                        cache_read_tokens += call_cache_read
-                        last_call_input_tokens = call_total_input
-
-                        # Drive the per-LLM-call usage update through the standard
-                        # ``on_llm_end`` hook so the CLI status bar / API ``usage``
-                        # events refresh mid-turn. The native loop bypasses the SDK
-                        # Runner, so we mutate the shared ``run_ctx.usage`` with an
-                        # SDK ``Usage`` snapshot and fire the hook exactly as the
-                        # Runner would after each model response.
-                        run_ctx.usage = self._build_sdk_usage(
-                            requests=turn + 1,
-                            cumulative_input_tokens=cumulative_input_tokens,
-                            cumulative_output_tokens=cumulative_output_tokens,
-                            cache_read_tokens=cache_read_tokens,
-                            cache_write_tokens=cache_write_tokens,
-                            last_call_input_tokens=last_call_input_tokens,
-                            last_call_cache_read_tokens=call_cache_read,
-                            last_call_cache_write_tokens=call_cache_write,
-                        )
+                    if provider_usage := getattr(response, "usage", None):
+                        run_ctx.usage = self._accumulate_native_usage(run_ctx.usage, provider_usage, requests=turn + 1)
                         await self._invoke_hook(hooks, "on_llm_end", run_ctx, hook_agent, response)
 
                     active_generation_span.span_data.usage = _anthropic_trace_usage(
@@ -1652,10 +1628,7 @@ class ClaudeModel(OpenAICompatibleModel):
                     # The native loop never calls Runner.run (which normally
                     # drives ``store_run_usage``), so commit the durable usage
                     # only after every message in this turn is safely stored.
-                    try:
-                        await self._store_native_turn_usage(session, run_ctx.usage)
-                    except Exception as e:
-                        logger.warning(f"Failed to persist usage for native Claude turn: {e}")
+                    await self._store_native_turn_usage(session, run_ctx.usage, run_id=run_ctx.usage_run_id)
 
                 # Close out the composed hooks' lifecycle, completing parity with
                 # the SDK Runner path (current ``on_end`` implementations are
@@ -1675,6 +1648,20 @@ class ClaudeModel(OpenAICompatibleModel):
             if is_ssl_cert_verification_error(e):
                 raise DatusException(ErrorCode.MODEL_SSL_CERT_ERROR) from e
             logger.error(f"Error in _generate_with_mcp_stream: {str(e)}")
+            raise
+        except GeneratorExit as e:
+            trace_failure = e
+            if open_response is not None:
+                # Inspect only the events already received. The final-message
+                # API would drain the provider stream after the caller closed it.
+                try:
+                    partial_usage = open_response.current_message_snapshot.usage
+                except (AssertionError, AttributeError):
+                    partial_usage = None
+                if partial_usage is not None:
+                    run_ctx.usage = self._accumulate_native_usage(run_ctx.usage, partial_usage, requests=turn + 1)
+            if await self._persist_failed_turn(locals(), e) and run_ctx.usage.requests:
+                await self._store_native_turn_usage(session, run_ctx.usage, run_id=run_ctx.usage_run_id)
             raise
         except BaseException as e:
             trace_failure = e
@@ -1735,7 +1722,7 @@ class ClaudeModel(OpenAICompatibleModel):
         await session.add_items([marker])
         messages.append(marker)
 
-    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: Exception) -> None:
+    async def _persist_failed_turn(self, frame_locals: Dict[str, Any], error: BaseException) -> bool:
         """Best-effort save of an interrupted turn so the next turn isn't amnesiac.
 
         When the native loop raises mid-turn (e.g. a 400 on replay, a network
@@ -1749,10 +1736,10 @@ class ClaudeModel(OpenAICompatibleModel):
         """
         session = frame_locals.get("session")
         if session is None or frame_locals.get("turn_persisted"):
-            return
+            return False
         user_turn_message = frame_locals.get("user_turn_message")
         if not user_turn_message:
-            return
+            return False
         try:
             partial = (frame_locals.get("final_content") or "").strip()
             if not partial:
@@ -1796,8 +1783,10 @@ class ClaudeModel(OpenAICompatibleModel):
                 ]
             await session.add_items(turn_items)
             logger.info("Persisted interrupted native Claude turn so history survives the failure.")
+            return True
         except Exception as persist_err:
             logger.warning(f"Failed to persist interrupted native Claude turn: {persist_err}")
+            return False
 
     @staticmethod
     def _replay_safe_turn_items(
@@ -1850,6 +1839,22 @@ class ClaudeModel(OpenAICompatibleModel):
         if items[-1].get("role") != "assistant":
             items.append({"role": "assistant", "content": [{"type": "text", "text": fallback_text or "[empty turn]"}]})
         return items
+
+    def _accumulate_native_usage(self, previous: Usage, provider_usage: Any, *, requests: int) -> Usage:
+        cached = getattr(provider_usage, "cache_read_input_tokens", None) or 0
+        raw_cache_write = getattr(provider_usage, "cache_creation_input_tokens", None) or 0
+        cache_write = raw_cache_write if self._supports_cache_write_usage() else 0
+        call_input = (getattr(provider_usage, "input_tokens", None) or 0) + cached + raw_cache_write
+        return self._build_sdk_usage(
+            requests=requests,
+            cumulative_input_tokens=previous.input_tokens + call_input,
+            cumulative_output_tokens=previous.output_tokens + (getattr(provider_usage, "output_tokens", None) or 0),
+            cache_read_tokens=previous.input_tokens_details.cached_tokens + cached,
+            cache_write_tokens=(getattr(previous.input_tokens_details, "cache_write_tokens", None) or 0) + cache_write,
+            last_call_input_tokens=call_input,
+            last_call_cache_read_tokens=cached,
+            last_call_cache_write_tokens=cache_write,
+        )
 
     def _build_sdk_usage(
         self,
@@ -1935,7 +1940,7 @@ class ClaudeModel(OpenAICompatibleModel):
         except Exception:  # noqa: BLE001 — best-effort hooks never break the loop
             logger.debug("Hook '%s' raised; ignoring", method_name, exc_info=True)
 
-    async def _store_native_turn_usage(self, session, usage: Usage) -> None:
+    async def _store_native_turn_usage(self, session, usage: Usage, *, run_id: str | None = None) -> None:
         """Persist the native turn's cumulative usage into ``turn_usage``.
 
         Feeds the same SDK :class:`Usage` snapshot used by ``TokenUsageHook``
@@ -1945,6 +1950,9 @@ class ClaudeModel(OpenAICompatibleModel):
         if session is None or not hasattr(session, "store_run_usage"):
             return
         try:
+            if run_id is not None and isinstance(session, DatusSQLiteSession):
+                await session.store_native_turn_usage(usage, run_id=run_id)
+                return
 
             class _NativeUsageResult:
                 """Minimal ``RunResult`` stand-in exposing ``context_wrapper.usage``."""
@@ -2238,7 +2246,7 @@ class ClaudeModel(OpenAICompatibleModel):
         if (self.use_native_api and self._is_oauth_token) or _want_builtin_web:
             if action_history_manager is None:
                 action_history_manager = ActionHistoryManager()
-            async for action in self._generate_with_mcp_stream(
+            stream = self._generate_with_mcp_stream(
                 prompt=prompt,
                 mcp_servers=mcp_servers or {},
                 instruction=instruction,
@@ -2253,13 +2261,15 @@ class ClaudeModel(OpenAICompatibleModel):
                 interaction_broker=interaction_broker,
                 context_rewriter=context_rewriter,
                 **kwargs,
-            ):
-                yield action
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    yield action
             return
 
         self._inject_oauth_headers(kwargs)
         try:
-            async for action in super().generate_with_tools_stream(
+            stream = super().generate_with_tools_stream(
                 prompt=prompt,
                 mcp_servers=mcp_servers,
                 tools=tools,
@@ -2275,8 +2285,10 @@ class ClaudeModel(OpenAICompatibleModel):
                 interaction_broker=interaction_broker,
                 context_rewriter=context_rewriter,
                 **kwargs,
-            ):
-                yield action
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    yield action
         except DatusException as e:
             if self._is_oauth_token and e.code == ErrorCode.MODEL_AUTHENTICATION_ERROR:
                 self._diagnose_oauth_401(e)

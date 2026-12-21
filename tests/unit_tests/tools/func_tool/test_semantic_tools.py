@@ -1575,6 +1575,24 @@ class TestListMetrics:
         assert result.success == 0
         assert "no OSI model file" in result.error
 
+    def test_explicit_datasource_preserves_model_file_authorization(self, model_catalog):
+        original, model = model_catalog
+        config = original.agent_config
+        config.services.datasources["alternate"] = config.services.datasources[config.current_datasource]
+        alternate = config.path_manager.semantic_model_path("alternate")
+        allowed = alternate / "allowed.yaml"
+        denied = alternate / "denied.yaml"
+        allowed.write_bytes(model.read_bytes())
+        denied.write_text(model.read_text().replace("window_filters_model", "denied_model"), encoding="utf-8")
+        tool = SemanticTools(
+            config, sub_agent_name="chat", initialize_runtime=False, path_allowed=lambda path: path == allowed
+        )
+
+        listed = tool.list_metrics(datasource="alternate")
+
+        assert listed.success == 1, listed.error
+        assert "- score_total -- Total score" in listed.result.splitlines()
+
     def test_success_from_runtime(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Commerce", "Orders"]}]

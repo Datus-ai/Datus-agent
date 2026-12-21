@@ -64,6 +64,7 @@ execution:
         - datus/tools/func_tool/base.py
       targets:
         - tests/unit_tests/agent/node/
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/api/
         - tests/unit_tests/cli/
         - tests/unit_tests/models/

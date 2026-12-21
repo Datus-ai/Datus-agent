@@ -114,6 +114,7 @@ execution:
         - datus/tools/semantic_tools/policy_executor.py
       targets:
         - tests/unit_tests/agent/node/
+        - tests/unit_tests/agent/test_semantic_authoring_session.py
         - tests/unit_tests/api/hooks/test_metric_hooks.py
         - tests/unit_tests/api/routes/test_chat_routes.py
         - tests/unit_tests/api/services/test_agent_service.py

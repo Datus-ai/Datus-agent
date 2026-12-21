@@ -238,11 +238,20 @@ def compare_output_rows(
 class SemanticVerificationTools:
     permission_category = "semantic_tools"
 
-    def __init__(self, db_tool, semantic_tools, generation_evidence, artifact_provider: Callable):
+    def __init__(
+        self,
+        db_tool,
+        semantic_tools,
+        generation_evidence,
+        artifact_provider: Callable,
+        *,
+        authoring_precondition: Callable[[], FuncToolResult | None] | None = None,
+    ):
         self.db_tool = db_tool
         self.semantic_tools = semantic_tools
         self.evidence = generation_evidence
         self.artifact_provider = artifact_provider
+        self._authoring_precondition = authoring_precondition
 
     def available_tools(self):
         return [trans_to_function_tool(self.verify_semantic_outputs)]
@@ -279,6 +288,8 @@ class SemanticVerificationTools:
                 returns month, n and the metric groups by metric_time, returning metric_time__month.
                 Set reference_column="n" and dimension_mapping={"month": "metric_time"}.
         """
+        if self._authoring_precondition is not None and (error := self._authoring_precondition()):
+            return error
         try:
             validated = [
                 c if isinstance(c, SemanticOutputCheck) else SemanticOutputCheck.model_validate(c) for c in checks
