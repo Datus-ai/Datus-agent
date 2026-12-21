@@ -362,14 +362,16 @@ def _collect_answer(blocks: dict[str, str], action: ActionHistory) -> None:
     # earlier prose, including a provisional SQL file reference.
     if kind != "response":
         blocks.clear()
-    if output.get("incomplete"):
+    # A host can recover the full SQL file despite truncated provider prose.
+    incomplete = output.get("incomplete")
+    if incomplete and not _is_resolved_sql_file_response(action):
         return
     parts = []
     for part in _build_response_content(action):
         content = part.payload.get("content")
         if not isinstance(content, str) or not content.strip():
             continue
-        if part.type == "markdown":
+        if part.type == "markdown" and not incomplete:
             parts.append(content)
         elif part.type == "code" and part.payload.get("codeType") == "sql":
             # A SQL literal or comment may itself contain a Markdown fence.

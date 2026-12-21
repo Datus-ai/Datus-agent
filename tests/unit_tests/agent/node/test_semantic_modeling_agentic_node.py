@@ -1490,8 +1490,9 @@ async def test_multipart_terminal_reply_preserves_provider_text(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("submitted", [False, True])
+@pytest.mark.parametrize("configurable", [False, True])
 async def test_truncated_provider_only_suppresses_provider_text(
-    real_agent_config, mock_llm_create, monkeypatch, submitted
+    real_agent_config, mock_llm_create, monkeypatch, submitted, configurable
 ):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.api.services.chat_task_manager import _collect_answer
@@ -1508,9 +1509,28 @@ async def test_truncated_provider_only_suppresses_provider_text(
             yield action
 
     monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
-    node = SemanticModelingAgenticNode(real_agent_config)
-    node.input = SemanticNodeInput(user_message="Check whether the model is up to date.")
+    if configurable:
+        from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+        real_agent_config.agentic_nodes["research"] = {
+            "node_class": "configurable",
+            "instructions": "Check the current semantic model.",
+            "tools": ["list_existing_osi_semantic_models", "submit_semantic_delivery"],
+            "scoped_context": {
+                "datasource": real_agent_config.current_datasource,
+                "project_files": ["subject/semantic_models/**"],
+            },
+        }
+        node = create_interactive_node("research", real_agent_config)
+        node.input = create_node_input("Check the model.", node)
+    else:
+        node = SemanticModelingAgenticNode(real_agent_config)
+        node.input = SemanticNodeInput(user_message="Check the model.")
     blocks = {}
-    async for action in node.execute_stream():
-        _collect_answer(blocks, action)
-    assert list(blocks.values()) == ([payload["output"]] if submitted else [])
+    try:
+        async for action in node.execute_stream():
+            _collect_answer(blocks, action)
+        assert list(blocks.values()) == ([payload["output"]] if submitted else [])
+    finally:
+        if configurable:
+            await node.aclose()

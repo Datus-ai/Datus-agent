@@ -603,6 +603,15 @@ async def insert_message(
             errorMessage="Pending input queue is not initialized for this session",
         )
 
+    # This route is the only producer for an API task. No await between the
+    # capacity check and push, so another insert cannot evict accepted input.
+    if len(queue) >= queue.MAX_PENDING_ITEMS:
+        return Result[InsertMessageData](
+            success=False,
+            errorCode="QUEUE_FULL",
+            errorMessage="Pending input queue is full. Retry after it drains.",
+        )
+
     text = task.register_message_contents(
         text,
         [part.model_dump(mode="json") for part in request.messages]

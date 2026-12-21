@@ -576,6 +576,25 @@ class TestInsertMessageEndpoint:
         assert task.pending_input_queue.snapshot() == successor.pending_input_queue.snapshot() == []
 
     @pytest.mark.asyncio
+    async def test_full_queue_keeps_all_acknowledged_inserts(self):
+        from datus.api.routes.chat_routes import insert_message
+
+        task = self._make_task_with_queue()
+        svc = _mock_svc(task=task)
+        queue = task.pending_input_queue
+        messages = [str(i) for i in range(queue.MAX_PENDING_ITEMS)]
+        for count, message in enumerate(messages, start=1):
+            result = await insert_message(self._make_request(message), svc)
+            assert result.success is True and result.data.queued_count == count
+
+        rejected = await insert_message(self._make_request("late"), svc)
+        assert not rejected.success and rejected.errorCode == "QUEUE_FULL"
+        assert len(task.message_contents) == len(messages)
+        assert queue.drain() == messages
+        retry = await insert_message(self._make_request("retry"), svc)
+        assert retry.success is True and queue.snapshot() == ["retry"]
+
+    @pytest.mark.asyncio
     async def test_push_success_returns_queued_count(self):
         from datus.api.routes.chat_routes import insert_message
 

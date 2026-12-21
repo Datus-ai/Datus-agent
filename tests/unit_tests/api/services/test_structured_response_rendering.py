@@ -482,6 +482,19 @@ def test_wrapper_and_history_use_the_same_protocol(node, payload, sql):
     _assert_summary(messages[0].content, sql)
 
 
+@pytest.mark.parametrize("path", [None, "query.sql"])
+def test_truncated_gen_sql_only_delivers_independently_resolved_sql(path):
+    from datus.api.services.chat_task_manager import _collect_answer
+
+    wrapper = _action(
+        action_type="gen_sql_response",
+        output={"sql": "SELECT 1", "sql_file_path": path, "response": "Unfinished", "incomplete": True},
+    )
+    blocks = {}
+    _collect_answer(blocks, wrapper)
+    assert list(blocks.values()) == (["```sql\nSELECT 1\n```"] if path else [])
+
+
 def test_wrapper_prefers_resolved_sql_over_enclosed_file_path():
     wrapper = _action(
         action_type="gen_sql_response",

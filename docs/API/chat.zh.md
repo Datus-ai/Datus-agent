@@ -25,6 +25,7 @@ Chat 相关接口驱动 Agent 的对话循环。流式接口以 Server-Sent Even
 | `max_turns`      | int      | 单次请求覆盖值。省略时沿用所选节点配置的上限；Chat 未配置 `agentic_nodes.chat.max_turns` 时为 `200`。 |
 | `prompt_language`| string   | `en`(默认)或 `zh`——选择 prompt 模板变体 |
 | `language`       | string?  | 响应语言覆盖（如 `en`、`zh`、`ja`）。留空时回退到 yaml 中的 `agent.language`；若 yaml 也未设置，则不向 system prompt 注入语言指令，由模型自行选择回答语言。控制所有 agentic 节点的回答文本、写入文件的注释、调用子 agent 的 prompt 及 `ask_user` 问题所使用的自然语言；代码、SQL、标识符保持原样。 |
+| `include_final_answer` | bool | 默认关闭。开启后，若有完整回答，在 `end` 前发送一次 `final_answer`。 |
 | `stream_response`| bool?   | 是否逐 token 流式下发 thinking 内容;`null` 时使用服务端 `--stream` 启动参数(默认 `false`) |
 
 **响应**:`text/event-stream`,格式见下文 [流式格式](#streaming-format)。
@@ -120,6 +121,7 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }`。
 |-------------------------|------|
 | `SESSION_NOT_RUNNING`   | 当前会话没有运行中的 chat 任务 |
 | `INVALID_INPUT`         | `message` 去空白后为空 |
+| `QUEUE_FULL` | 队列已满，未接收本条消息。待队列腾出空间后重试。 |
 | `QUEUE_UNAVAILABLE`     | 该会话的 agent 节点没有待发送输入队列（非 chat 类型运行） |
 
 **语义**：
@@ -127,7 +129,7 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }`。
 - 每次 LLM turn 之前，Agent 会 drain 队列中所有排队消息，作为 `user` 项追加并持久化到会话历史。
 - 如果运行结束时队列仍非空，任务最多再自动续跑 20 次。达到上限后仍有未处理的消息时，流会先发送 `error`（`error_type=UNPROCESSED_INPUT`），再发送 `end`，不发送 `final_answer`。请在新一轮对话中重新发送未处理的消息。
 - 注入的文本会以 `user_insert` ActionHistory 的形式广播给所有连接的 SSE 客户端（TUI 与 `/chat/stream` 的消费者均会收到）——见 [MessageData content 中的 `user_insert`](#user_insert)。
-- 队列硬上限为 **200** 条待发送项；超出后新 push 会丢弃最旧的入队项。
+- 队列最多容纳 **200** 条待发送消息。队列满时，接口拒绝新消息，保留所有已接收的消息。
 
 ---
 
@@ -158,15 +160,16 @@ X-Accel-Buffering: no
 
 ### 事件类型
 
-流上共有 5 种顶层事件。绝大多数对话内容通过 `message` 事件下发,其余为基础设施事件。
+绝大多数对话内容通过 `message` 事件下发。
 
 | 事件      | 何时发送 | `data` 类型 |
 |-----------|---------|-------------|
 | `session` | 会话创建后立即发送一次 | `SessionData` |
 | `message` | 每个 Agent action 都会下发一条 | `MessageData` |
-| `error`   | 致命错误时发送一次,流终止 | `ErrorData` |
+| `error`   | 任务失败。此后仍可能收到 `end`。 | `ErrorData` |
 | `ping`    | 任务空闲但仍在运行时,每 ~10 秒一次 | `{}` |
-| `end`     | 成功结束时作为最后一个事件 | `EndData` |
+| `final_answer` | 仅在请求开启且有完整回答时发送，`blocks` 按顺序排列。 | `{session_id, run_id, blocks: string[]}` |
+| `end`     | 流已结束。判断成功前须检查此前是否有 `error`。仅凭 `end` 无法确认已生成完整回答。 | `EndData` |
 
 #### `SessionData`
 
