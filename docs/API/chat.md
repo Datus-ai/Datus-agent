@@ -25,6 +25,7 @@ Send a chat message and stream the response as Server-Sent Events.
 | `max_turns`      | int      | Per-request override. If omitted, uses the selected node's configured limit; Chat defaults to `200` when `agentic_nodes.chat.max_turns` is unset. |
 | `prompt_language`| string   | `en` (default) or `zh` — selects the prompt template variant |
 | `language`       | string?  | Optional response language override (e.g. `en`, `zh`, `ja`). Falls back to `agent.language` from yaml; when neither is set, no language directive is injected and the model chooses its own response language. Controls the natural language every agentic node uses for replies, file comments, sub-agent prompts, and `ask_user` questions. Code/SQL/identifiers stay in their original form. |
+| `include_final_answer` | bool | Defaults to `false`. Request a separate `final_answer` event before `end` when a complete answer is available. |
 | `stream_response`| bool?   | Stream thinking deltas token-by-token; `null` defers to server `--stream` flag (default `false`) |
 
 **Response**: `text/event-stream`. See [Streaming format](#streaming-format) below.
@@ -122,14 +123,15 @@ Append a free-text user message to the agent's **pending input queue** while a c
 |-------------------------|---------|
 | `SESSION_NOT_RUNNING`   | No active chat task for this session |
 | `INVALID_INPUT`         | `message` is empty/whitespace-only after stripping |
+| `QUEUE_FULL` | The queue is full. Retry this message when space is available. |
 | `QUEUE_UNAVAILABLE`     | The session's agent node has no pending input queue (not a chat-style run) |
 
 **Semantics**:
 
 - At each LLM turn, the agent drains every queued message, appends them as `user` items, and persists them to the session.
-- If the run finishes with the queue still non-empty, it **auto-continues** in a fresh run until the queue is empty.
+- If messages remain after a pass, the task automatically continues for up to 20 more passes. If input remains at the limit, the stream emits an `error` with `error_type=UNPROCESSED_INPUT`, then `end`, without a `final_answer`. Resend the unprocessed messages in a new turn.
 - The injected text is also broadcast as a `user_insert` ActionHistory to every connected SSE client (TUI and `/chat/stream` consumers) — see [`user_insert` in MessageData content](#user_insert).
-- The queue has a hard ceiling of **200** pending items; further pushes drop the oldest staged input.
+- The queue holds up to **200** pending items. A full queue rejects new inserts and retains every accepted message.
 
 ---
 
@@ -160,16 +162,16 @@ X-Accel-Buffering: no
 
 ### Event types
 
-The stream emits five top-level event types. Most of the conversation flows through `message` events; the others
-are infrastructure.
+Most conversation content arrives in `message` events.
 
 | Event     | When | `data` shape |
 |-----------|------|--------------|
 | `session` | Once, immediately after the session is created | `SessionData` |
 | `message` | Repeatedly, for every action produced by the agent | `MessageData` |
-| `error`   | Once, on fatal failure (terminates the task) | `ErrorData` |
+| `error`   | The run failed. An `end` event may follow. | `ErrorData` |
 | `ping`    | Every ~10 s while the task is idle but still running | `{}` |
-| `end`     | Once, as the final event of a successful run | `EndData` |
+| `final_answer` | Only when requested and a complete answer is available. Blocks are ordered. | `{session_id, run_id, blocks: string[]}` |
+| `end`     | The stream ended. Check for a preceding `error`. This event alone does not guarantee a complete answer. | `EndData` |
 
 #### `SessionData`
 

@@ -1183,7 +1183,7 @@ class TestChatTaskManagerBehavior:
                 yield ActionHistory(
                     action_id=f"r{self.run_count}",
                     role=ActionRole.ASSISTANT,
-                    action_type="chat_response",
+                    action_type="final_response",
                     messages="x",
                     input={},
                     output={"response": "y"},
@@ -1199,11 +1199,18 @@ class TestChatTaskManagerBehavior:
         manager._create_node_input = lambda **kwargs: SimpleNamespace(**kwargs)  # type: ignore[method-assign]
         task = ChatTask(session_id="s-cap", asyncio_task=MagicMock())
 
-        await manager._run_loop(task, real_agent_config, StreamChatInput(message="go", session_id="s-cap"))
+        await manager._run_loop(
+            task, real_agent_config, StreamChatInput(message="go", session_id="s-cap", include_final_answer=True)
+        )
 
         # Initial run + the cap in continuations, then it stops.
         assert node.run_count == ctm._MAX_INSERT_CONTINUATIONS + 1
         assert task.accepting_inserts is False
+        assert not any(event.event == "final_answer" for event in task.events)
+        assert task.status == "error"
+        assert task.events[-2].event == "error"
+        assert task.events[-2].data.error_type == "UNPROCESSED_INPUT"
+        assert task.events[-1].event == "end"
 
     @pytest.mark.asyncio
     async def test_run_loop_reopens_window_for_tail_race_insert(self, real_agent_config):
@@ -4754,3 +4761,103 @@ async def test_chat_interruption_returns_real_database_leases(real_agent_config,
         if task is not None:
             await asyncio.wait_for(lease_returned.wait(), timeout=3)
         pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["blocks", "aggregate", "failed", "incomplete", "legacy", "tool_only", "validation_retry"]
+)
+async def test_opt_in_final_answer_turn_boundary(real_agent_config, mode):
+    from datus.api.models.cli_models import StreamChatInput
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    def action(key, text, kind="response", role=ActionRole.ASSISTANT, depth=0, **extra):
+        return ActionHistory(
+            action_id=key,
+            role=role,
+            depth=depth,
+            messages=text,
+            input={},
+            action_type=kind,
+            output={"raw_output": text, "is_thinking": False, **extra},
+            status=ActionStatus.FAILED if kind == "error" else ActionStatus.SUCCESS,
+        )
+
+    class Node:
+        session_id = "s-final"
+
+        async def execute_stream_with_interactions(self, history):
+            yield action("progress", "Looking up orders")
+            yield action("tool", "raw rows", "list_tables", ActionRole.TOOL)
+            if mode != "tool_only":
+                yield action("a", "Orders")
+                yield action("nested", "nested", depth=1)
+                yield action("thinking", "thoughts", is_thinking=True)
+                yield action("b", "Revenue")
+            if mode == "validation_retry":
+                accepted = action("retry", "Accepted")
+                accepted.input["_response_retry"] = True
+                yield accepted
+            if mode == "aggregate":
+                yield action("aggregate", "Complete", "final_response")
+            if mode == "incomplete":
+                yield action("stop", "max turns", "final_response", incomplete=True)
+            yield action("wrapper", "fallback", "chat_response")
+            if mode == "failed":
+                yield action("failed", "aborted", "error")
+
+        async def get_last_turn_usage(self):
+            return None
+
+    manager = ChatTaskManager()
+    manager._create_node = lambda *args, **kwargs: Node()
+    task = ChatTask(session_id="s-final", asyncio_task=MagicMock())
+    await manager._run_loop(
+        task,
+        real_agent_config,
+        StreamChatInput(message="orders", session_id=task.session_id, include_final_answer=mode != "legacy"),
+    )
+    answers = [event for event in task.events if event.event == "final_answer"]
+    assert task.events[-1].event == "end"
+    if mode == "validation_retry":
+        assert [answer.data.blocks for answer in answers] == [["Accepted"]]
+    elif mode in ("blocks", "aggregate"):
+        assert answers == [task.events[-2]]
+        assert answers[0].data.model_dump() == {
+            "blocks": ["Complete"] if mode == "aggregate" else ["Orders", "Revenue"],
+            "session_id": task.session_id,
+            "run_id": task.run_id,
+        }
+    else:
+        assert answers == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "description", "fence"),
+    [
+        ("SELECT COUNT(*) FROM orders", "Generated query.", "```"),
+        ("SELECT 1", "", "```"),
+        ("SELECT '```' AS fence", "", "````"),
+    ],
+)
+def test_final_answer_keeps_gen_sql_code_before_explanation(sql, description, fence):
+    import json
+
+    from datus.api.services.chat_task_manager import _collect_answer
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    action = ActionHistory(
+        action_id="sql-answer",
+        role=ActionRole.ASSISTANT,
+        action_type="final_response",
+        input={"_node_class": "gen_sql"},
+        output={"raw_output": json.dumps({"sql": sql, "output": description})},
+        messages="",
+        status=ActionStatus.SUCCESS,
+    )
+    blocks = {"earlier": "Checking orders"}
+    _collect_answer(blocks, action)
+    expected = f"{fence}sql\n{sql}\n{fence}"
+    if description:
+        expected += "\n\n" + description
+    assert list(blocks.values()) == [expected]

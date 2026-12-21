@@ -4090,7 +4090,14 @@ class AgenticNode(Node):
                 ctx.attempt = attempt
                 policy.reset(ctx)
 
+                # Some validation policies retry without a visible notification.
+                # Mark the first top-level action so consumers discard rejected text.
+                retry_boundary = attempt > 1
                 async for stream_action in self._stream_once(ctx):
+                    if retry_boundary and stream_action.depth == 0:
+                        original = stream_action.input if isinstance(stream_action.input, dict) else {}
+                        stream_action.input = {**original, "_response_retry": True}
+                        retry_boundary = False
                     yield stream_action
 
                 # Always probe ``should_retry`` so the policy can stash
@@ -4138,6 +4145,10 @@ class AgenticNode(Node):
                 status=ActionStatus.SUCCESS if getattr(result, "success", True) else ActionStatus.FAILED,
             )
             final_action.input.update(self._response_provenance(ctx.user_input))
+            if retry_boundary:
+                final_action.input["_response_retry"] = True
+            if (ctx.last_successful_output or {}).get("incomplete"):
+                final_action.output["incomplete"] = True
             ahm.add_action(final_action)
             yield final_action
 
