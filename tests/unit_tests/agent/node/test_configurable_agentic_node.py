@@ -882,13 +882,14 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
                     {"success": int(accept), "result": {"review_status": "accepted" if accept else "cancelled"}},
                 )
                 result = await asyncio.wait_for(running, timeout=2)
-                assert bool(result["success"]) is accept
+                assert result["success"] == 1, result
                 if accept:
                     assert result["result"]["review_status"] == "accepted"
                     assert result["result"]["revision"] == turn + 1
                     accepted_paths.add(result["result"]["path"])
                     assert path.read_text() == preview["newText"]
                 else:
+                    assert result["result"]["review_status"] == "cancelled"
                     assert not path.exists()
             finally:
                 running.cancel()
@@ -1569,5 +1570,167 @@ def create_runtime(config, host):
             assert result["status"] == status
             assert result["response"] == payload["output"]
             assert result["error"] == (payload["output"] if status == "blocked" else None)
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_plan_discards_isolated_model_and_plugin_drafts(
+    real_agent_config, mock_llm_create, plugin_env, ops_case_model
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import TOOL_PREVIEW_ACTION_TYPE, ActionHistoryManager
+    from datus.tools.permission.profiles import get_profile
+    from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
+
+    plugin_env(
+        "datus-semantic-plugin",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+    tool_definitions:
+      - tool_id: ontology_tools.upsert_concept
+        description: Write a concept to the private draft.
+        access: write
+        input_schema: {type: object}
+""",
+        files={
+            "runtime.py": """
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+        self.concepts = []
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+        return {"tool_bindings": {"ontology_tools.upsert_concept": self.upsert_concept}}
+
+    def upsert_concept(self):
+        self.concepts.append("orders")
+        return {"success": 1, "result": list(self.concepts)}
+
+    def draft_state(self):
+        return {"draft_id": str(len(self.concepts)), "has_changes": bool(self.concepts)}
+
+    async def finalize(self, result, context):
+        raise RuntimeError("Cancelled drafts must not enter the plugin finalizer")
+
+    def close(self):
+        self.concepts.clear()
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+        },
+    )
+    config = real_agent_config
+    config.active_profile_name = "dangerous"
+    config.permissions_config = get_profile("dangerous")
+    model = ops_case_model
+    relative = str(model.relative_to(config.project_root))
+    baseline = model.read_bytes()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            config,
+            source={"plugin": "datus-semantic-plugin", "agent": "research"},
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+                "filesystem_tools.edit_file",
+                "submit_semantic_delivery",
+            ],
+            scoped_context={
+                "datasource": config.current_datasource,
+                "project_files": [relative, ".datus/semantic-model-plans/**"],
+            },
+        ),
+        execution_mode="workflow",
+    )
+    node.input = ConfigurableNodeInput(user_message="Change the case model and ontology.")
+    node.tool_channel = ReviewChannel()
+    apply_semantic_plan_review(node)
+    write_concept = MockToolCall("upsert_concept", {})
+    edit = MockToolCall(
+        "edit_file", {"path": relative, "old_string": "Live case count", "new_string": "Draft case count"}
+    )
+    submit = MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Ready to publish"})
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content='{"status":"generated","output":"Ready to publish"}',
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": model.stem}),
+                    edit,
+                    write_concept,
+                    submit,
+                    MockToolCall(
+                        "write_semantic_model_plan_file",
+                        {"model_name": model.stem, "plan_json": {"summary": "Case model"}},
+                    ),
+                    write_concept,
+                    edit,
+                    submit,
+                ],
+            )
+        ]
+    )
+    drafts = []
+    reported = []
+    try:
+        async for action in node.execute_stream_with_interactions():
+            if action.action_type != TOOL_PREVIEW_ACTION_TYPE:
+                continue
+            draft_root = node._semantic_draft.root
+            plugin = node._runtime
+            plan = Path(config.project_root) / action.output["preview"]["filePath"]
+            drafts.append(
+                (
+                    draft_root,
+                    plugin,
+                    plan,
+                    (draft_root / relative).read_bytes(),
+                    plugin.draft_state(),
+                    node._semantic_authoring_session.delivery_submission,
+                )
+            )
+            reported.append(
+                await node.tool_channel.publish(
+                    action.action_id, {"success": 0, "result": {"review_status": "cancelled"}}
+                )
+            )
+        assert reported == [True]
+        assert len(drafts) == 1
+        draft_root, plugin, plan, staged_bytes, plugin_draft, submission = drafts[0]
+        assert b"Draft case count" in staged_bytes
+        assert plugin_draft["has_changes"]
+        assert submission["status"] == "generated"
+        assert node.result.success is True
+        assert "cancelled" in node.result.response
+        assert not draft_root.exists()
+        assert not plugin.draft_state()["has_changes"]
+        assert not plan.exists()
+        assert model.read_bytes() == baseline
+        assert node._semantic_authoring_session.delivery_state() == {"delivery": None, "delivery_stale": False}
+        for tool in ("upsert_concept", "edit_file", "submit_semantic_delivery"):
+            results = [entry["output"] for entry in mock_llm_create.tool_results if entry["tool"] == tool]
+            assert [result["success"] for result in results] == [1, 0]
+            assert "cancelled" in results[1]["error"]
+        for operation in ("publish", "reconcile_artifact"):
+            with pytest.raises(PermissionError, match="cancelled"):
+                await node._call_semantic_authoring(operation)
+
+        await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+        assert (node._semantic_draft.root / relative).read_bytes() == baseline
+        assert (await node._host.call_tool("semantic_tools.list_existing_osi_semantic_models", {}))["success"] == 1
+        bound = await node._host.call_tool(
+            "semantic_tools.bind_osi_semantic_model_target", {"semantic_model_name": model.stem}
+        )
+        assert bound["success"] == 1, bound
+        edited = await node._host.call_tool("filesystem_tools.edit_file", edit.arguments)
+        assert edited["success"] == 1, edited
     finally:
         await node.aclose()
