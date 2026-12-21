@@ -96,7 +96,7 @@ async def test_metric_failure_logs_traceback_only_for_unexpected_errors(
         model_snapshot=None,
         parameter_names=lambda: set(),
     )
-    meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
+    meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[], columns=[])
     result = await DashboardService(agent_config=_artifact_config())._run_metric_query(query, meta, {}, None, None)
     assert result.success is False
     assert result.errorCode == expected_code
@@ -134,7 +134,7 @@ async def test_dashboard_metric_tools_keep_explicit_request_policy_context(monke
         model_snapshot=None,
         parameter_names=lambda: set(),
     )
-    meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
+    meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[], columns=[])
     result = await DashboardService(agent_config=config)._run_metric_query(query, meta, {}, None, request_context)
     assert result.errorCode == "POLICY_DENIED"
     assert captured == [request_context]
@@ -162,7 +162,7 @@ async def test_metric_preview_uses_saved_model_with_destination_policy(monkeypat
         model_snapshot_path="models/shop.yml",
         parameter_names=lambda: set(),
     )
-    meta = SimpleNamespace(slug="sales", datasource="destination", params=[])
+    meta = SimpleNamespace(slug="sales", datasource="destination", params=[], columns=[])
 
     def build_semantic_tools(**kwargs):
         assert kwargs["runtime_db_context_provider"]() == query.execution_context
@@ -854,7 +854,7 @@ async def test_dashboard_returns_datasource_busy_for_duckdb_lock(tmp_path, monke
 
     if metric:
         query = SimpleNamespace(name="sales", datasource="warehouse", parameter_names=set)
-        meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[])
+        meta = SimpleNamespace(slug="sales", datasource="warehouse", params=[], columns=[])
         result = await service._run_metric_query(query, meta, {}, tmp_path, None)
     else:
         _write_dashboard(tmp_path)

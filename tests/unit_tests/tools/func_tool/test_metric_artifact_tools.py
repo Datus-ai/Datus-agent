@@ -284,6 +284,78 @@ async def test_dashboard_producer_loads_as_metric_and_live_values_are_bound(envi
     assert env.runtime.calls[-1]["where"] == "(orders.region = 'North')"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True], ids=["preview", "published"])
+async def test_empty_dashboard_metric_restores_saved_projection(environment, monkeypatch, published):
+    from unittest.mock import AsyncMock
+
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+
+    env = environment
+    tools, saved = _save(
+        env,
+        "dashboard",
+        query={
+            "metric": REF,
+            "dimensions": ["orders.region"],
+            "filters": [{"dimension": "orders.region", "op": "eq", "value": {"param": "region"}}],
+        },
+        params=[{"name": "region", "type": "string"}],
+        sample_params={"region": "South"},
+    )
+    assert saved.success == 1, saved.error
+    meta = json.loads((tools.queries_dir / "sales.params.json").read_text())
+    assert meta["sample_row_count"] == 1
+
+    def frozen_runtime(config):
+        return SimpleNamespace(
+            query_metrics=env.runtime.query_metrics,
+            artifact_metric_binding=lambda name: {
+                **env.runtime.artifact_metric_binding(name),
+                "model_path": config.semantic_model_path,
+            },
+        )
+
+    env.semantic.runtime_connection_config = DosiConfig
+    monkeypatch.setattr("datus.tools.semantic_tools.dosi.DosiRuntime", frozen_runtime)
+    monkeypatch.setattr("datus.tools.func_tool.DBFuncTool", lambda **kwargs: env.db)
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.SemanticTools", lambda **kwargs: env.semantic)
+    # Model adapters that infer Arrow columns from the first returned row.
+    env.db.execute_read_enforced.return_value = SimpleNamespace(success=True, row_count=0, sql_return=pa.table({}))
+    template = await _load_local_template_pair(env.root, "demo", "sales")
+    result = await DashboardService(agent_config=env.config).run_query(
+        project_files_root=env.root,
+        dashboard_slug="demo",
+        query_slug="sales",
+        params={"region": "Missing"},
+        published_version=1 if published else None,
+        published_template_loader=AsyncMock(return_value=template),
+    )
+    assert result.success is True, result.errorMessage
+    assert result.data.row_count == 0
+    assert result.data.rows == []
+    assert [column.model_dump() for column in result.data.columns] == meta["columns"]
+    assert env.runtime.calls[-1]["where"] == "(orders.region = 'Missing')"
+
+
+@pytest.mark.parametrize("row_count", [None, 1])
+def test_columnless_metric_requires_confirmed_zero_rows(environment, row_count):
+    from datus.schemas.gen_visual_report_models import QueryColumnMeta
+
+    env = environment
+    env.db.execute_read_enforced.return_value = SimpleNamespace(
+        success=True, row_count=row_count, sql_return=pa.table({})
+    )
+    with pytest.raises(ValueError, match="no output columns"):
+        execute_metric_artifact_query(
+            MetricQueryRequest(metric=REF),
+            semantic_tools=env.semantic,
+            db_tool=env.db,
+            project_root=env.root,
+            saved_columns=[QueryColumnMeta(name="revenue", type="number")],
+        )
+
+
 def test_preview_uses_current_metric_compilation_after_model_changes(environment, monkeypatch):
     from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
