@@ -191,7 +191,7 @@ async def test_context_valid_empty_and_partial_responses(search_service, tmp_pat
         ("503", {}),
         ("invalid_json", {}),
         ("redirect", {}),
-        ("timeout", {}),
+        ("timeout", {"results": [{**_ROW, "highlights": ["Delayed valid result"]}]}),
         ("transport_error", {}),
         ("ok", []),
         ("ok", {}),
