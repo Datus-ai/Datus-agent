@@ -4,8 +4,11 @@
 """Exercise the registered web-search tool against a real local HTTP service."""
 
 import json
+import subprocess
+import sys
 import threading
 import time
+import zipfile
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +17,7 @@ from typing import Any
 
 import pytest
 import requests
+import yaml
 
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.web_tool import WebTool
@@ -256,3 +260,43 @@ async def test_existing_tavily_key_keeps_priority_on_the_real_wire(search_servic
     assert result["result"]["results"][0]["snippet"] == "Existing Tavily result"
     assert [call["path"] for call in search_service.calls] == ["/tavily"]
     assert search_service.wire[0]["origin"] == _TAVILY_URL
+
+
+@pytest.mark.parametrize(
+    "value,variable,preexisting",
+    [(_KEY, "CONTEXT_DEV_API_KEY", False), ("${CUSTOM_CONTEXT_SEARCH_KEY}", "CUSTOM_CONTEXT_SEARCH_KEY", True)],
+)
+def test_native_project_export_preserves_context_binding_without_the_key(tmp_path, value, variable, preexisting):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "ctx_project",
+                "document": {"context_dev_api_key": value},
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "ctx_project.zip") as archive:
+        entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+    assert config.read_bytes() == original
+    assert all(_KEY.encode() not in content for content in entries.values())
+    assert _KEY not in process.stdout + process.stderr
+    assert (
+        yaml.safe_load(entries["conf/agent.yml"])["agent"]["document"]["context_dev_api_key"] == "${" + variable + "}"
+    )
+    assert json.loads(entries["package_manifest.json"])["env_vars"] == [
+        {"var": variable, "config_paths": ["document.context_dev_api_key"], "preexisting": preexisting}
+    ]
