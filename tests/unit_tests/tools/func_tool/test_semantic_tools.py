@@ -2529,7 +2529,7 @@ class TestValidateSemantic:
         tool, _ = semantic_tools_with_runtime
         schema = trans_to_function_tool(tool.validate_semantic).params_json_schema
 
-        assert set(schema["properties"]) == {"scope", "semantic_model_name"}
+        assert set(schema["properties"]) == {"scope", "semantic_model_name", "semantic_model_file"}
 
     def test_records_target_artifact_validation_evidence(self, semantic_tools_with_runtime, tmp_path):
         tool, _ = semantic_tools_with_runtime

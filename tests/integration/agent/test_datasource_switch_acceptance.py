@@ -105,17 +105,11 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             target = "subject/semantic_models/source_b/switched_orders.yml"
             server.enqueue(
                 tool_call("execute_sql", {"sql": query}, "query_b"),
-                tool_call("list_existing_osi_semantic_models", {}, "inventory_b"),
                 tool_call(
-                    "plan_osi_semantic_model_target",
-                    {
-                        "semantic_model_name": "switched_orders",
-                        "business_domain": "sales",
-                        "fact_tables": ["main.orders"],
-                    },
-                    "plan_b",
+                    "upsert_osi_datasets",
+                    {"path": target, "datasets_json": [_orders_dataset()], "create_model_name": "switched_orders"},
+                    "dataset_b",
                 ),
-                tool_call("upsert_osi_datasets", {"path": target, "datasets_json": [_orders_dataset()]}, "dataset_b"),
                 tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric_b"),
                 tool_call(
                     "submit_semantic_delivery",
@@ -226,16 +220,11 @@ def sales_reader(tmp_path, monkeypatch):
             for name in ("east", "west"):
                 config.current_datasource = name
                 author = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
-                assert author.list_existing_osi_semantic_models().success == 1
-                plan = author.plan_osi_semantic_model_target(
-                    semantic_model_name=f"{name}_model", business_domain="sales", fact_tables=["main.orders"]
-                )
-                assert plan.success == 1, plan.error
-                target = author.osi_target_state.selected_path
+                target = f"subject/semantic_models/{name}/{name}_model.yml"
                 edit = author.semantic_model_editing_tools
                 orders = _orders_dataset()
                 orders["fields"].append({"name": "day", "expression": {"sql": "day"}, "dimension": {"is_time": True}})
-                dataset = edit.upsert_osi_datasets(target, json.dumps([orders]))
+                dataset = edit.upsert_osi_datasets(target, json.dumps([orders]), create_model_name=f"{name}_model")
                 assert dataset.success == 1, dataset.error
                 metric = _revenue_metric()
                 metric["nonportable_extensions"][0]["data"]["subject_path"] = [name, "orders"]

@@ -3721,11 +3721,13 @@ async def test_chat_task_returns_saved_plan_without_model_changes(real_agent_con
             MockLLMResponse(
                 content="",
                 tool_calls=[
-                    MockToolCall("list_existing_osi_semantic_models", {}),
-                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "sales"}),
                     MockToolCall(
                         "write_semantic_model_plan_file",
-                        {"model_name": "sales", "plan_json": {"summary": "Review the revenue definition"}},
+                        {
+                            "model_name": "sales",
+                            "plan_json": {"summary": "Review the revenue definition"},
+                            "semantic_model_file": str(model),
+                        },
                     ),
                 ],
             ),

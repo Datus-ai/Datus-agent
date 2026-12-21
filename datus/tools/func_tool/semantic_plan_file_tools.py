@@ -653,8 +653,10 @@ class SemanticPlanFileTools:
         model_path_allowed: Callable[[Path], bool] | None = None,
         model_live_path: Callable[[Path], Path] | None = None,
         pending_outcomes: dict[str, SemanticPlanOutcome] | None = None,
+        resolve_target: Callable[[str, str], None] | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
+        self._resolve_target = resolve_target
         self._target_state = target_state
         self._chat_identity = chat_identity
         self._missing_target_guidance = missing_target_guidance
@@ -693,7 +695,9 @@ class SemanticPlanFileTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def write_semantic_model_plan_file(self, model_name: str, plan_json: dict[str, Any] | str) -> FuncToolResult:
+    def write_semantic_model_plan_file(
+        self, model_name: str, plan_json: dict[str, Any] | str, semantic_model_file: str = ""
+    ) -> FuncToolResult:
         """Convert planning JSON to a graph and write it without changing the model.
 
         Optional human-review artifact, not a prerequisite for authoring or target
@@ -702,6 +706,8 @@ class SemanticPlanFileTools:
         approve a source choice or execute a query.
 
         Args:
+            semantic_model_file: Exact model YAML path for authoring. When omitted, use the active target
+                or resolve an unambiguous model_name. Standalone plans omit this argument.
             model_name: Use the selected name when authoring a model. Standalone plans use this name
                 as their identity.
             plan_json: The complete proposal for this turn, not a copy of the existing model.
@@ -737,7 +743,7 @@ class SemanticPlanFileTools:
         # CLI and non-reviewed API calls still execute directly. The web review
         # adapter calls prepare/commit separately and never writes before Accept.
         with self._write_lock:
-            prepared = self.prepare(model_name, plan_json)
+            prepared = self.prepare(model_name, plan_json, semantic_model_file)
             if isinstance(prepared, FuncToolResult):
                 return prepared
             result = self.commit(prepared)
@@ -836,10 +842,14 @@ class SemanticPlanFileTools:
             {key: len(plan.get(key, [])) for key in ("datasets", "relationships", "metrics")},
         )
 
-    def prepare(self, model_name: str, plan_json: dict[str, Any] | str) -> PreparedSemanticPlan | FuncToolResult:
+    def prepare(
+        self, model_name: str, plan_json: dict[str, Any] | str, semantic_model_file: str = ""
+    ) -> PreparedSemanticPlan | FuncToolResult:
         """Validate and freeze a proposal without changing its on-disk baseline."""
         if not isinstance(model_name, str) or not self._MODEL_NAME.fullmatch(model_name):
             return FuncToolResult(success=0, error="model_name must be a simple semantic-model name")
+        if not isinstance(semantic_model_file, str):
+            return FuncToolResult(success=0, error="semantic_model_file must be a path string")
         try:
             plan = (
                 json.loads(plan_json, parse_constant=_reject_non_finite_number)
@@ -857,7 +867,11 @@ class SemanticPlanFileTools:
                 self.require_open_turn()
                 state = self._target_state
                 if state is None and self._chat_identity is None:
+                    if semantic_model_file:
+                        raise ValueError("semantic_model_file is only supported for an authoring plan")
                     return self._prepare_standalone(model_name, plan)
+                if self._resolve_target is not None:
+                    self._resolve_target(semantic_model_file, model_name)
                 if state is not None and state.selected is None and self._missing_target_guidance is not None:
                     raise ValueError(self._missing_target_guidance())
                 if state is None or not state.selected or not state.selected_path or state.last_error_code:
@@ -891,7 +905,8 @@ class SemanticPlanFileTools:
                             model_content,
                             model_name,
                             model_file,
-                            repairable=state.mode == "planned" and state.selected.get("repair_required") is True,
+                            repairable=self._resolve_target is not None
+                            or state.selected.get("repair_required") is True,
                         ),
                     }
                     if previous:

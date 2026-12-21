@@ -813,6 +813,15 @@ class PermissionHooks(AgentHooks):
             )
             return False
         path_arg = args.get(path_arg_name, "")
+        if tool_name in {
+            "edit_file",
+            "upsert_osi_datasets",
+            "delete_osi_datasets",
+            "upsert_osi_metrics",
+            "delete_osi_metrics",
+        } and (not isinstance(path_arg, str) or not path_arg.strip()):
+            # The required path is validated by the tool; there is no file to authorize.
+            return False
         try:
             resolved = classify_path(
                 path_arg,

@@ -245,7 +245,7 @@ class SemanticVerificationTools:
         generation_evidence,
         artifact_provider: Callable,
         *,
-        authoring_precondition: Callable[[], FuncToolResult | None] | None = None,
+        authoring_precondition: Callable[[str], FuncToolResult | None] | None = None,
     ):
         self.db_tool = db_tool
         self.semantic_tools = semantic_tools
@@ -258,7 +258,9 @@ class SemanticVerificationTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="read", direct_call=True)
-    def verify_semantic_outputs(self, checks: list[SemanticOutputCheck]) -> FuncToolResult:
+    def verify_semantic_outputs(
+        self, checks: list[SemanticOutputCheck], semantic_model_file: str = ""
+    ) -> FuncToolResult:
         """Compare each business output with an explicit reference SELECT.
 
         Each check queries exactly one metric and executes reference_sql once through
@@ -287,8 +289,9 @@ class SemanticVerificationTools:
                 reference_column and dimension_mapping. For example, reference_sql
                 returns month, n and the metric groups by metric_time, returning metric_time__month.
                 Set reference_column="n" and dimension_mapping={"month": "metric_time"}.
+            semantic_model_file: Exact existing model YAML path. Omit to use the active target.
         """
-        if self._authoring_precondition is not None and (error := self._authoring_precondition()):
+        if self._authoring_precondition is not None and (error := self._authoring_precondition(semantic_model_file)):
             return error
         try:
             validated = [

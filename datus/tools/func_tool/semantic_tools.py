@@ -737,7 +737,7 @@ class SemanticTools:
         artifact_live_path: Callable[[Path], Path] | None = None,
         live_project_root: str | None = None,
         target_revision_provider: Callable[[], tuple[str, str] | None] | None = None,
-        authoring_precondition: Callable[[str, str | None], FuncToolResult | None] | None = None,
+        authoring_precondition: Callable[..., FuncToolResult | None] | None = None,
     ):
         """
         Initialize semantic function tool.
@@ -822,9 +822,15 @@ class SemanticTools:
     def _query_datasource(self):
         return self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
 
-    def _check_authoring_target(self, tool: str, datasource: str | None = None) -> FuncToolResult | None:
+    def _check_authoring_target(
+        self, tool: str, datasource: str | None = None, *, semantic_model_file: str = ""
+    ) -> FuncToolResult | None:
         check = getattr(self, "_authoring_precondition", None)
-        return check(tool, datasource or self._query_datasource()) if check is not None else None
+        if check is not None:
+            return check(tool, datasource or self._query_datasource(), semantic_model_file=semantic_model_file)
+        if semantic_model_file:
+            return FuncToolResult(success=0, error="semantic_model_file requires a semantic authoring session")
+        return None
 
     def _for_datasource(self, datasource: str):
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
@@ -2874,6 +2880,7 @@ class SemanticTools:
         self,
         scope: Literal["all", "semantic_model"] = "all",
         semantic_model_name: str = "",
+        semantic_model_file: str = "",
     ) -> FuncToolResult:
         """
         Check model structure, references and metric compilation (requires runtime).
@@ -2893,11 +2900,13 @@ class SemanticTools:
                 semantic model errors but ignores the expected no-metrics issue.
             semantic_model_name: Optional OSI model to validate. Required with
                 scope="semantic_model" when a datasource contains multiple models.
+            semantic_model_file: Exact existing YAML path in a semantic authoring session.
+                Omit to use the active target when authoring.
 
         Returns:
             FuncToolResult with validation status and issues
         """
-        if error := self._check_authoring_target("validate_semantic"):
+        if error := self._check_authoring_target("validate_semantic", semantic_model_file=semantic_model_file):
             return error
         scope = normalize_null(scope) or "all"
         semantic_model_name = str(normalize_null(semantic_model_name) or "").strip()

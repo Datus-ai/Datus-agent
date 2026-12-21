@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator
 from pydantic import Field
 from wcmatch import glob
 
+from datus.agent.semantic_authoring_session import AUTHORING_MUTATION_TOOL_IDS
 from datus.configuration.scoped_context_overrides import effective_subagent
 from datus.schemas.agent_models import ScopedContext, SubAgentConfig
 from datus.schemas.agent_spec import AgentSpec
@@ -371,7 +372,14 @@ class ConfigurableScope:
     def require_tool_scope(self, tool_id: str, arguments: dict[str, Any]) -> None:
         """Check per-turn restrictions before existing tool-level table/policy checks."""
         category, method = tool_id.split(".", 1)
-        if arguments and category == "filesystem_tools":
+        if arguments and tool_id in AUTHORING_MUTATION_TOOL_IDS:
+            value = arguments.get("path")
+            if not isinstance(value, str) or not value.strip():
+                raise InvalidToolArgument("path", "an explicit file path")
+            path = self._argument_path("path", str(Path(value.strip()).expanduser()))
+            if not self.allows_file(path):
+                raise ToolScopeDenied("File operation is outside scoped_context.project_files.")
+        elif arguments and category == "filesystem_tools":
             path = self._argument_path("path", arguments.get("path", ".")).resolve()
             if method in {"glob", "grep"}:
                 if not path.is_relative_to(self.root) or not self.effective.project_files:

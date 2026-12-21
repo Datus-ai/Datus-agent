@@ -115,15 +115,13 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
     message = node._build_enhanced_message(node.input)
     assert node.input.user_message in message
     assert "If this turn requires a mutation" in message
-    assert message.index("list_existing_osi_semantic_models") < message.index("bind_osi_semantic_model_target")
-    assert "planning selects the target" in message
+    assert "Supply the exact model path" in message
+    assert "Use list_existing_osi_semantic_models to discover model files" in message
     tool_names = {tool.name for tool in node.tools}
 
     assert node.get_node_name() == "semantic_modeling"
     assert {
         "list_existing_osi_semantic_models",
-        "plan_osi_semantic_model_target",
-        "bind_osi_semantic_model_target",
         "list_tables",
         "describe_table",
         "execute_sql",
@@ -153,10 +151,9 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
     with patch("datus.storage.metric.store.MetricStorage.get_subject_tree_flat") as subject_tree_lookup:
         prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
     subject_tree_lookup.assert_not_called()
-    assert "Select one target" in prompt
-    assert "compact dataset, table, relationship, and metric coverage" in prompt
-    assert "use the returned authoring outline" in prompt
-    assert "plan that same model name so it can be repaired in place" in prompt
+    assert "Resolve one model file" in prompt
+    assert "The first operation on an existing file selects it for the turn" in prompt
+    assert "pass the intended name as `create_model_name`" in prompt
     assert "Treat SQL as evidence rather than a required persisted result shape" in prompt
     assert "extract reusable fields, relationships, and native business metrics" in prompt
     assert '<required_skill name="dosi-semantic-authoring">' in prompt
@@ -192,15 +189,8 @@ def test_plan_file_tool_available_with_default_and_wildcard_configs(real_agent_c
     assert node.tool_registry.get("write_semantic_model_plan_file") == "semantic_tools"
 
 
-@pytest.mark.parametrize(
-    ("denied", "expected"),
-    [
-        ("list_existing_osi_semantic_models", "Model discovery is unavailable"),
-        ("bind_osi_semantic_model_target", "plan_osi_semantic_model_target"),
-        ("plan_osi_semantic_model_target", "bind_osi_semantic_model_target"),
-    ],
-)
-def test_unselected_plan_guidance_uses_visible_tools(real_agent_config, mock_llm_create, denied, expected):
+def test_unselected_guidance_respects_discovery_permission(real_agent_config, mock_llm_create):
+    denied = "list_existing_osi_semantic_models"
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.tools.permission.permission_config import PermissionConfig
 
@@ -214,13 +204,8 @@ def test_unselected_plan_guidance_uses_visible_tools(real_agent_config, mock_llm
     real_agent_config.workflow_permission_profile = "normal"
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
     message = node._build_enhanced_message(SemanticNodeInput(user_message="Update sales"))
-    assert expected in message
+    assert "Supply the exact model path" in message
     assert denied not in message
-    node._filter_permission_denied_tools()
-    failed = node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {})
-    assert failed.success == 0
-    assert expected in failed.error
-    assert denied not in failed.error
 
 
 def test_plan_file_uses_project_root_for_vscode_source(real_agent_config, mock_llm_create, tmp_path, monkeypatch):
@@ -241,7 +226,9 @@ def test_plan_file_uses_project_root_for_vscode_source(real_agent_config, mock_l
     node._populate_tool_registry()
     assert node.tool_registry.get("write_semantic_model_plan_file") == "semantic_tools"
 
-    model_path = Path(real_agent_config.project_root) / "subject/semantic_models/sales_model.yaml"
+    model_path = (
+        real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "sales_model.yaml"
+    )
     select_plan_model(node.osi_target_state, model_path, "sales_model")
     result = node.semantic_plan_file_tool.write_semantic_model_plan_file("sales_model", '{"summary":"plan"}')
 
@@ -306,7 +293,11 @@ def test_search_from_containing_workspace_excludes_other_chat_plans(real_agent_c
     root = Path(real_agent_config.project_root)
     real_agent_config.agentic_nodes["semantic_modeling"]["workspace_root"] = str(root.parent)
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow", session_id="current")
-    select_plan_model(node.osi_target_state, root / "subject/semantic_models/sales.yaml", "sales")
+    select_plan_model(
+        node.osi_target_state,
+        real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "sales.yaml",
+        "sales",
+    )
     own = node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {"summary": "Review local"})
     foreign = plan_writer(root, chat_id="foreign").write_semantic_model_plan_file(
         "sales", {"summary": "Review foreign"}
@@ -486,7 +477,7 @@ metrics:
     assert target.read_text(encoding="utf-8") == original
 
 
-def test_interactive_prompt_confirms_ambiguous_semantics_and_target(real_agent_config, mock_llm_create):
+def test_interactive_prompt_asks_only_about_genuine_ambiguities(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="interactive")
@@ -495,25 +486,34 @@ def test_interactive_prompt_confirms_ambiguous_semantics_and_target(real_agent_c
     prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
 
     assert "multiple materially different interpretations remain plausible" in prompt
-    assert "confirm the target once before selecting it" in prompt
-    assert "other plausible existing models, and creating a new semantic model" in prompt
-    assert "all currently known semantic ambiguities and the target choice into one `ask_user` call" in prompt
+    assert "Combine genuine target and business ambiguities" in prompt
+    assert "Use an explicit existing path" in prompt
 
 
-def test_dosi_target_selection_requires_existing_model_check(real_agent_config, mock_llm_create):
+def test_legacy_planner_reserves_the_exact_path_for_dataset_creation(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
 
-    rejected = node.plan_osi_semantic_model_target(semantic_model_name="orders")
-    assert rejected.success == 0
-    assert rejected.result["code"] == "existing_semantic_models_check_required"
-
-    inventory = node.list_existing_osi_semantic_models()
-    assert inventory.success == 1
     planned = node.plan_osi_semantic_model_target(semantic_model_name="orders")
     assert planned.success == 1
     assert node.osi_target_state.planned["semantic_model_name"] == "orders"
+    path = planned.result["semantic_model_file"]
+    model = Path(real_agent_config.project_root) / path
+    assert not model.exists()
+
+    editor = node.semantic_model_editing_tools
+    datasets = [{"name": "orders", "source": "main.orders", "fields": []}]
+    typo = model.with_name("ordres.yml")
+    rejected = editor.upsert_osi_datasets(str(typo), datasets)
+    assert rejected.success == 0 and "refusing target" in rejected.error
+    assert not typo.exists()
+
+    result = editor.upsert_osi_datasets(path, datasets)
+    assert result.success == 1, result.error
+    document = yaml.safe_load(model.read_bytes())
+    assert document["name"] == "orders"
+    assert document["datasets"] == datasets
 
 
 def test_unified_dosi_selects_existing_model_once_for_dataset_and_metric_changes(
@@ -538,14 +538,6 @@ metrics: []
         encoding="utf-8",
     )
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
-
-    assert node.list_existing_osi_semantic_models().success == 1
-    bound = node.bind_osi_semantic_model_target(
-        semantic_model_file=str(target),
-        semantic_model_name="commerce",
-    )
-    assert bound.success == 1
-    assert node.semantic_tools._selected_semantic_model_path() == str(target.resolve())
 
     dataset = {
         "name": "orders",
@@ -573,7 +565,7 @@ metrics: []
     assert node.osi_target_state.touched_metric_names == ["order_count"]
 
 
-def test_unified_dosi_plans_new_model_once_for_dataset_and_metric_changes(
+def test_unified_dosi_explicitly_creates_a_model_for_dataset_and_metric_changes(
     real_agent_config,
     mock_llm_create,
 ):
@@ -581,21 +573,12 @@ def test_unified_dosi_plans_new_model_once_for_dataset_and_metric_changes(
 
     node = SemanticModelingAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
 
-    missing = node.filesystem_func_tool.edit_file("sales.yml", "before", "after")
-    assert not missing.success
-    assert "Call list_existing_osi_semantic_models, then select a target with" in missing.error
-    assert "plan_osi_semantic_model_target" in missing.error
-    assert "bind_osi_semantic_model_target" in missing.error
-
-    assert node.list_existing_osi_semantic_models().success == 1
-    planned = node.plan_osi_semantic_model_target(
-        semantic_model_name="commerce",
-        fact_tables=["analytics.orders"],
-    )
-    assert planned.success == 1
-    target = node.osi_target_state.selected_path
     model_dir = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
-    assert target == str((model_dir / "commerce.yml").resolve())
+    target = str(model_dir / "commerce.yml")
+    missing = node.filesystem_func_tool.edit_file(target, "before", "after")
+    assert not missing.success
+    assert "file not found" in missing.error
+    assert not Path(target).exists()
 
     dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(
         target,
@@ -613,6 +596,7 @@ def test_unified_dosi_plans_new_model_once_for_dataset_and_metric_changes(
                 }
             ]
         ),
+        create_model_name="commerce",
     )
     metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(
         target,
@@ -768,8 +752,6 @@ async def test_retries_compile_diagnostic_reported_as_a_blocker(real_agent_confi
             MockLLMResponse(
                 content=json.dumps({"status": "generated", "output": "Repaired average_order_value"}),
                 tool_calls=[
-                    MockToolCall("list_existing_osi_semantic_models", {}),
-                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
                     MockToolCall(
                         "edit_file",
                         {"path": str(target), "old_string": "Before repair", "new_string": "After repair"},
@@ -1311,10 +1293,7 @@ async def test_conditional_edit_delivers_or_rolls_back(
     denominator = "opened" if change else "closed"
     original = f"version: 0.3.0.dev0\nname: orders\ndescription: {denominator} orders\ndatasets:\n  - name: orders\n    source: orders\n    fields: []\n"
     model.write_text(original)
-    tools = [
-        MockToolCall("list_existing_osi_semantic_models", {}),
-        MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
-    ]
+    tools = []
     if change:
         tools.append(
             MockToolCall(
@@ -1578,8 +1557,6 @@ datasets:
             MockLLMResponse(
                 content="",
                 tool_calls=[
-                    MockToolCall("list_existing_osi_semantic_models", {}),
-                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
                     edit,
                     delivery,
                     planned,

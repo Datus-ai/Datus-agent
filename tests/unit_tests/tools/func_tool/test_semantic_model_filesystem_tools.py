@@ -422,7 +422,9 @@ def test_first_dataset_upsert_rechecks_model_name_after_planning(tmp_path, osi_s
     (directory / "private.yml").write_text("version: 0.3.0.dev0\nname: sales\ndatasets: []\n")
 
     result = SemanticModelEditingTools(tool.workspace).upsert_osi_datasets(
-        str(target), [{"name": "orders", "source": "orders"}]
+        str(target),
+        [{"name": "orders", "source": "orders"}],
+        create_model_name="sales",
     )
 
     assert result.success == 0
@@ -1136,6 +1138,7 @@ class TestSemanticModelFilesystemTools:
         result = SemanticModelEditingTools(tool.workspace).upsert_osi_datasets(
             str(target.relative_to(tmp_path)),
             json.dumps([{"name": "orders", "source": "analytics.orders"}]),
+            create_model_name="sales",
         )
 
         assert result.success == 1
@@ -1304,6 +1307,7 @@ class TestSemanticModelFilesystemTools:
                     }
                 ]
             ),
+            create_model_name="sales",
         )
 
         assert result.success == 1
@@ -1799,6 +1803,7 @@ metrics:
         result = SemanticModelEditingTools(tool.workspace).upsert_osi_datasets(
             str(target.relative_to(tmp_path)),
             json.dumps([{"name": "orders", "source": "orders"}]),
+            create_model_name="sales",
         )
 
         assert result.success == 1

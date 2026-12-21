@@ -24,7 +24,7 @@ from agents.tool_context import ToolContext
 from datus.agent.agent_registry import ResolvedAgentDefinition, resolve_configurable_agent
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
-from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers, resolve_native_tool_ids
+from datus.agent.node.configurable_tools import ConfigurableToolSet, build_mcp_servers
 from datus.agent.node.semantic_modeling_agentic_node import (
     SemanticModelingResultRetryPolicy,
     is_generated_modeling_response,
@@ -653,20 +653,17 @@ class ConfigurableAgenticNode(AgenticNode):
                 plugin_draft_state=self._plugin_draft_state,
                 host_has_net_changes=self._has_net_semantic_changes,
             )
-            # Permission filtering changes guidance, while the declaration determines plan identity.
-            target_bound = not {
-                "semantic_tools.bind_osi_semantic_model_target",
-                "semantic_tools.plan_osi_semantic_model_target",
-            }.isdisjoint(resolve_native_tool_ids(self.spec.tools))
             # Plans are reviewed project artifacts, separate from business drafts.
             session.semantic_plan_file_tool = SemanticPlanFileTools(
                 project_root=self.agent_config.project_root,
                 path_allowed=self.execution_scope.allows_file,
-                target_state=session.osi_target_state if target_bound else None,
-                chat_identity=(lambda: (self.scope, self.session_subdir or self.session_id)) if target_bound else None,
-                missing_target_guidance=self._target_selection_guidance if target_bound else None,
-                model_path_allowed=self._allows_authoring_path if target_bound else None,
-                model_live_path=draft.live_path if target_bound and draft is not None else None,
+                target_state=session.osi_target_state,
+                chat_identity=lambda: (self.scope, self.session_subdir or self.session_id),
+                resolve_target=lambda path, name: self._get_semantic_authoring_session().resolve_plan_target(
+                    path, name
+                ),
+                model_path_allowed=self._allows_authoring_path,
+                model_live_path=draft.live_path if draft is not None else None,
                 pending_outcomes=self._pending_plan_outcomes,
             )
             self._semantic_authoring_session = session
@@ -820,7 +817,6 @@ class ConfigurableAgenticNode(AgenticNode):
             runtime_db_context=self._semantic_runtime_db_context,
             filesystem_root=str(self.execution_scope.root),
         )
-        new_session._existing_models_checked = True
         native_ids = {tool_definition(tool).tool_id for tool in self._native_tools}
         contributed = [tool for tool in self.tools if tool_definition(tool).tool_id not in native_ids]
         self._tool_set = self.tool_set_class(self)
@@ -888,7 +884,12 @@ class ConfigurableAgenticNode(AgenticNode):
                 "pending_kb_reconcile": session.has_pending_kb_reconcile(),
                 **session.delivery_state(),
             }
-        path = session.osi_target_state.selected_path
+        selector = (arguments or {}).get("semantic_model_file", "") if operation == "snapshot" else ""
+        path = (
+            str(session.osi_target_tools.canonical_path(selector))
+            if selector
+            else session.osi_target_state.selected_path
+        )
         if not path:
             raise RuntimeError(self._target_selection_guidance())
         if not self._allows_authoring_path(Path(path)):
@@ -917,7 +918,7 @@ class ConfigurableAgenticNode(AgenticNode):
             ):
                 raise RuntimeError("Publish the validated bundle before KB reconciliation")
             try:
-                value = getattr(session, operation)()
+                value = session.snapshot(selector) if operation == "snapshot" else getattr(session, operation)()
             except Exception as exc:
                 if operation == "reconcile_artifact" and self._semantic_draft is not None and session.kb_sync_attempted:
                     self._semantic_draft.kb_sync_pending = True

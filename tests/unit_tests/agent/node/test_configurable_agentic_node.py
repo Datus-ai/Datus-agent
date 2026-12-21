@@ -694,55 +694,9 @@ async def test_task_route_and_result_preserve_generic_business_fields(real_agent
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tools", "permissions", "execution_mode", "guidance"),
-    [
-        pytest.param(
-            ["list_existing_osi_semantic_models"],
-            {},
-            "interactive",
-            "No target-selection tool is available for this agent.",
-            id="discovery-only",
-        ),
-        pytest.param(
-            ["bind_osi_semantic_model_target"],
-            {},
-            "interactive",
-            "Model discovery is unavailable for this agent.",
-            id="missing-discovery",
-        ),
-        pytest.param(
-            ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "plan_osi_semantic_model_target"],
-            {"plan_osi_semantic_model_target": "deny"},
-            "interactive",
-            "Call list_existing_osi_semantic_models, then select a target with bind_osi_semantic_model_target.",
-            id="bind-allowed-plan-denied",
-        ),
-        pytest.param(
-            ["list_existing_osi_semantic_models", "bind_osi_semantic_model_target", "plan_osi_semantic_model_target"],
-            {"bind_osi_semantic_model_target": "deny", "plan_osi_semantic_model_target": "deny"},
-            "workflow",
-            "No target-selection tool is available for this agent.",
-            id="all-selection-denied",
-        ),
-        pytest.param(
-            ["list_existing_osi_semantic_models", "plan_osi_semantic_model_target"],
-            {"plan_osi_semantic_model_target": "ask"},
-            "interactive",
-            "Call list_existing_osi_semantic_models, then select a target with plan_osi_semantic_model_target.",
-            id="plan-with-confirmation",
-        ),
-        pytest.param(
-            ["list_existing_osi_semantic_models", "plan_osi_semantic_model_target"],
-            {"plan_osi_semantic_model_target": "ask"},
-            "workflow",
-            "No target-selection tool is available for this agent.",
-            id="confirmation-unavailable",
-        ),
-    ],
-)
+@pytest.mark.parametrize("deny_discovery", [False, True])
 async def test_unselected_semantic_model_guidance_uses_available_tools(
-    real_agent_config, mock_llm_create, tools, permissions, execution_mode, guidance
+    real_agent_config, mock_llm_create, deny_discovery
 ):
     from datus.agent.node.stream_run_context import StreamRunContext
     from datus.schemas.action_history import ActionHistoryManager
@@ -750,7 +704,7 @@ async def test_unselected_semantic_model_guidance_uses_available_tools(
 
     config = _configure(
         real_agent_config,
-        tools=[*tools, "write_semantic_model_plan_file"],
+        tools=["list_existing_osi_semantic_models", "upsert_osi_datasets", "write_semantic_model_plan_file"],
         scoped_context={
             "datasource": real_agent_config.current_datasource,
             "project_files": ["subject/semantic_models/**", ".datus/semantic-model-plans/**"],
@@ -758,25 +712,23 @@ async def test_unselected_semantic_model_guidance_uses_available_tools(
     )
     config.permissions_config = PermissionConfig(
         default_permission="allow",
-        rules=[
-            PermissionRule(tool="semantic_tools", pattern=name, permission=permission)
-            for name, permission in permissions.items()
-        ],
+        rules=[PermissionRule(tool="semantic_tools", pattern="list_existing_osi_semantic_models", permission="deny")]
+        if deny_discovery
+        else [],
     )
     config.workflow_permission_profile = "normal"
-    node = create_interactive_node("research", config, execution_mode=execution_mode)
+    node = create_interactive_node("research", config, execution_mode="workflow")
     try:
         node.input = create_node_input("Inspect the selected semantic model.", node)
         await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
         with pytest.raises(RuntimeError) as error:
             await node._host.semantic_authoring.snapshot()
-        assert str(error.value) == f"No semantic model is selected for this turn. {guidance}"
+        assert "Supply the exact model path" in str(error.value)
+        assert ("list_existing_osi_semantic_models" in str(error.value)) is not deny_discovery
         saved = node.semantic_plan_file_tool.write_semantic_model_plan_file("schools", {"summary": "Review schools"})
-        if any(name.startswith(("bind_", "plan_")) for name in tools):
-            assert saved.success == 0
-            assert saved.error == f"Invalid semantic plan: No semantic model is selected for this turn. {guidance}"
-        else:
-            assert saved.success == 1, saved.error
+        assert saved.success == 1, saved.error
+        plan = json.loads((Path(config.project_root) / saved.result["path"]).read_text())
+        assert plan["plan"]["model_file"].endswith("/schools.yml")
     finally:
         await node.aclose()
 
@@ -795,7 +747,7 @@ async def test_semantic_host_reads_committed_plan_within_current_file_scope(
         tools=["list_existing_osi_semantic_models", "write_semantic_model_plan_file", "read_file"],
         scoped_context={
             "datasource": real_agent_config.current_datasource,
-            "project_files": [".datus/semantic-model-plans/**"],
+            "project_files": ["subject/semantic_models/**", ".datus/semantic-model-plans/**"],
         },
     )
     node = create_interactive_node("research", config, execution_mode="workflow")
@@ -950,8 +902,6 @@ async def test_review_incremental_plan_against_selected_model(
         _configure(
             real_agent_config,
             tools=[
-                "list_existing_osi_semantic_models",
-                "bind_osi_semantic_model_target",
                 "write_semantic_model_plan_file",
                 "read_file",
                 "upsert_osi_metrics",
@@ -974,10 +924,6 @@ async def test_review_incremental_plan_against_selected_model(
         node.tools = list(node._native_tools)
         apply_semantic_plan_review(node)
         session = node._get_semantic_authoring_session()
-        inventory = session.list_existing_osi_semantic_models()
-        assert inventory.success == 1, inventory.error
-        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
-        assert bound.success == 1, bound.error
 
         proposal = {
             "field_decisions": [{"dataset": "ops_case_detail", "field": "IfWorkorder", "role": "dimension"}],
@@ -987,7 +933,7 @@ async def test_review_incremental_plan_against_selected_model(
         running = asyncio.create_task(
             tool.on_invoke_tool(
                 SimpleNamespace(tool_call_id="incremental-plan"),
-                json.dumps({"model_name": model.stem, "plan_json": proposal}),
+                json.dumps({"model_name": model.stem, "plan_json": proposal, "semantic_model_file": str(model)}),
             )
         )
         waiting = asyncio.create_task(node.tool_channel.waiting.wait())
@@ -1048,9 +994,6 @@ async def test_review_incremental_plan_against_selected_model(
             node.input = ConfigurableNodeInput(user_message="Review the updated case model")
             await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
             assert session.filesystem_func_tool.read_file(path).success == 0
-            assert session.list_existing_osi_semantic_models().success == 1
-            rebound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
-            assert rebound.success == 1, rebound.error
             revised = session.semantic_plan_file_tool.prepare(model.stem, proposal)
             assert (revised.path, revised.revision) == (path, 2)
             updated = {item["id"]: item for item in json.loads(revised.new_text)["nodes"]}
@@ -1819,5 +1762,132 @@ def create_runtime(config, host):
         assert bound["success"] == 1, bound
         edited = await node._host.call_tool("filesystem_tools.edit_file", edit.arguments)
         assert edited["success"] == 1, edited
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_configurable_edit_checks_canonical_live_path_before_draft_mapping(
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch
+):
+    from agents.tool_context import ToolContext
+
+    from datus.agent.node.configurable_agentic_node import _ScopeHooks
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.tools.permission import permission_hooks
+    from datus.tools.permission.profiles import get_profile
+    from datus.utils.exceptions import ToolScopeDenied
+
+    config = real_agent_config
+    config.permissions_config = get_profile("dangerous")
+    config.workflow_permission_profile = "dangerous"
+    root = Path(config.project_root)
+    model = ops_case_model
+    allowed_alias = model.with_name("allowed_alias.yml")
+    other = model.with_name("other.yml")
+    other.write_text("name: other\ndatasets: []\n")
+    denied_alias = model.with_name("denied_alias.yml")
+    denied_alias.symlink_to(other)
+    files = [path.relative_to(root).as_posix() for path in (model, denied_alias)]
+    node = create_interactive_node(
+        "research",
+        _configure(
+            config,
+            tools=["upsert_osi_datasets", "filesystem_tools.edit_file"],
+            scoped_context={"datasource": config.current_datasource, "project_files": files},
+        ),
+        execution_mode="workflow",
+    )
+    checked = []
+    classify = permission_hooks.classify_path
+
+    def record_permission_path(path, **kwargs):
+        resolved = classify(path, **kwargs)
+        checked.append(resolved.resolved)
+        return resolved
+
+    monkeypatch.setattr(permission_hooks, "classify_path", record_permission_path)
+    baseline = model.read_bytes()
+    try:
+        node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+        allowed_alias.symlink_to(model)
+        await node._refresh_native_tools()
+        node.tools = list(node._native_tools)
+        node._populate_tool_registry()
+        node._ensure_permission_hooks()
+        hooks = _ScopeHooks(node, node.permission_hooks)
+        tool = next(tool for tool in node.tools if tool.name == "edit_file")
+
+        def context_for(path):
+            return ToolContext(
+                context=None,
+                tool_name=tool.name,
+                tool_call_id="draft-edit",
+                tool_arguments=json.dumps(
+                    {"path": str(path), "old_string": "Live case count", "new_string": "Draft edit"}
+                ),
+            )
+
+        with pytest.raises(ToolScopeDenied, match="project_files"):
+            await hooks.on_tool_start(context_for(denied_alias), None, tool)
+        assert checked == []
+
+        context = context_for(allowed_alias.relative_to(root))
+        await hooks.on_tool_start(context, None, tool)
+        assert checked == [model]
+        result = await tool.on_invoke_tool(context, context.tool_arguments)
+        assert result["success"] == 1, result
+        session = node._get_semantic_authoring_session()
+        draft_model = node._semantic_draft.root / model.relative_to(root)
+        assert session.osi_target_state.selected_path == str(draft_model)
+        assert "Draft edit" in draft_model.read_text()
+        assert model.read_bytes() == baseline
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_plugin_can_snapshot_an_existing_model_without_legacy_selectors(
+    real_agent_config, mock_llm_create, ops_case_model, plugin_env
+):
+    from datus.tools.permission.profiles import get_profile
+
+    plugin_env(
+        "ontology-host",
+        """manifest_version: 1
+agents:
+  ontology:
+    instructions: Edit only ontology metadata.
+    tools: [upsert_osi_datasets]
+""",
+    )
+    root = Path(real_agent_config.project_root)
+    model = ops_case_model
+    relative = model.relative_to(root).as_posix()
+    real_agent_config.workflow_permission_profile = "dangerous"
+    real_agent_config.permissions_config = get_profile("dangerous")
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            source={"plugin": "ontology-host", "agent": "ontology"},
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        ),
+        execution_mode="workflow",
+    )
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Ontology only.")])
+    try:
+        await _run(node)
+        host = node._host.semantic_authoring
+        with pytest.raises(ValueError, match="project_files"):
+            await host.snapshot(str(model.with_name("private.yml")))
+        assert (await host.state())["selected"] is False
+        await host.begin_draft()
+        snapshot = await host.snapshot(semantic_model_file=relative)
+        assert snapshot["semantic_model_file"] == relative
+        assert snapshot["document"]["datasets"][0]["name"] == "ops_case_detail"
+        assert (await host.state())["selected"] is True
+        assert await host.snapshot() == snapshot
+        assert snapshot["changed"] is False
     finally:
         await node.aclose()
