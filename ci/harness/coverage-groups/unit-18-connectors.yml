@@ -1,0 +1,35 @@
+execution:
+  unit_rules:
+    - id: database-connectors
+      paths:
+        - datus/tools/db_tools/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+        - tests/unit_tests/validation/
+    - id: mcp-clients
+      paths:
+        - datus/tools/mcp_tools/
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node.py
+        - tests/unit_tests/agent/node/test_chat_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_sql_agentic_node.py
+        - tests/unit_tests/models/test_mcp_utils.py
+        - tests/unit_tests/tools/mcp_tools/
+    - id: permissions
+      paths:
+        - datus/tools/permission/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/ci/test_skill_stream.py
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/models/
+        - tests/unit_tests/tools/

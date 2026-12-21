@@ -1,0 +1,29 @@
+execution:
+  unit_rules:
+    - id: datus-utils
+      paths:
+        - datus/utils/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/api/
+        - tests/unit_tests/auth/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/gateway/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+        - tests/unit_tests/plugins/
+        - tests/unit_tests/prompts/
+        - tests/unit_tests/schemas/
+        - tests/unit_tests/storage/
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/
+        - tests/unit_tests/utils/
+        - tests/unit_tests/validation/
+    - id: datus-validation
+      paths:
+        - datus/validation/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/validation/

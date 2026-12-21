@@ -1,0 +1,209 @@
+flow_groups:
+  data_access:
+    description: Datasource configuration, SQL execution, adapter contracts, and context injection.
+    flows:
+      - id: data_access.datasource_configuration
+        title: Datasource configuration and SQL execution commands
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/configuration/datasources.md
+          - docs/configuration/datasources/athena.md
+          - docs/configuration/datasources/aurora.md
+          - docs/configuration/datasources/bigquery.md
+          - docs/configuration/datasources/clickhouse.md
+          - docs/configuration/datasources/clickzetta.md
+          - docs/configuration/datasources/databricks.md
+          - docs/configuration/datasources/doris.md
+          - docs/configuration/datasources/duckdb.md
+          - docs/configuration/datasources/dws.zh.md
+          - docs/configuration/datasources/gaussdb.zh.md
+          - docs/configuration/datasources/greenplum.md
+          - docs/configuration/datasources/hana.md
+          - docs/configuration/datasources/hive.md
+          - docs/configuration/datasources/hologres.md
+          - docs/configuration/datasources/maxcompute.md
+          - docs/configuration/datasources/mongodb.md
+          - docs/configuration/datasources/mssql.md
+          - docs/configuration/datasources/mysql.md
+          - docs/configuration/datasources/oracle.md
+          - docs/configuration/datasources/postgresql.md
+          - docs/configuration/datasources/redshift.md
+          - docs/configuration/datasources/snowflake.md
+          - docs/configuration/datasources/spark.md
+          - docs/configuration/datasources/sqlite.md
+          - docs/configuration/datasources/starrocks.md
+          - docs/configuration/datasources/tidb.md
+          - docs/configuration/datasources/trino.md
+          - docs/cli/sql_execution.md
+          - docs/cli/execution_command.md
+        entrypoints:
+          - "CLI slash commands: /datasource, /sql"
+          - DBFuncTool
+        contracts:
+          - Datasource selection routes SQL tools to the configured connector.
+          - Read-only SQL execution rejects unsafe statements where required.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/integration/tools/test_func_tools_db.py
+              - tests/integration/tools/db_tools/test_connector_duckdb.py
+              - tests/unit_tests/tools/db_tools/test_db_func_tools.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/tools/test_mcp_server.py::TestDynamicModeHTTPStreamable::test_multi_datasource_isolation
+              - tests/integration/adapters/test_postgresql.py::test_read_query_rejects_dml
+            nodeids:
+              - tests/integration/adapters/test_postgresql.py
+              - tests/integration/adapters/test_mysql.py
+              - tests/integration/adapters/test_clickhouse.py
+              - tests/integration/adapters/test_starrocks.py
+              - tests/integration/adapters/test_doris.py
+              - tests/integration/adapters/test_tidb.py
+              - tests/integration/adapters/test_trino.py
+              - tests/integration/adapters/test_greenplum.py
+              - tests/integration/adapters/test_hive.py
+              - tests/integration/adapters/test_spark.py
+              - tests/integration/adapters/test_gaussdb.py
+              - tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
+              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn
+          weekly_benchmark:
+            status: covered
+            notes: Baisheng weekly benchmark runs Datus queries against StarRocks.
+        gaps: []
+
+      - id: data_access.sql_policy_enforcement
+        title: Request-scoped SQL policy enforcement
+        priority: p0
+        quality_sensitive: true
+        docs:
+          - docs/API/introduction.md
+        entrypoints:
+          - "REST API: /api/v1/chat/stream"
+          - "REST API header: X-Datus-Policy-Context"
+          - DBFuncTool policy runtime enforcement
+        contracts:
+          - The default API provider parses execution policy inputs from X-Datus-Policy-Context JSON.
+          - X-Datus-User-Id remains session identity and is not merged into policy context.
+          - Active policy runtimes validate context before any subagent starts.
+          - Policy plugins can rewrite or deny reads before execution and transform successful results afterward.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/api/auth/test_header_context_provider.py
+              - tests/unit_tests/api/routes/test_chat_routes.py::TestStreamChatPolicyContextPreCheck
+              - tests/unit_tests/tools/test_policy_runtime.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
+            nodeids:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
+              - tests/integration/api/test_api_chat.py
+              - tests/integration/adapters/test_starrocks.py
+            notes: >
+              The managed-plugin test installs the real policy package and exercises fresh-process
+              CLI discovery, SQL row filtering, semantic argument rewriting, API context validation,
+              deny behavior, and user-permission precedence. A live DeepSeek HTTP chat must return only
+              the scoped store and its freshly seeded amount after submitting unfiltered SQL.
+          weekly_benchmark:
+            status: covered
+            notes: Baisheng weekly benchmark can run against StarRocks with request-scoped market filters.
+        gaps: []
+
+      - id: data_access.adapter_contracts
+        title: Database adapter contracts
+        priority: p0
+        quality_sensitive: false
+        docs:
+          - docs/adapters/db_adapters.md
+        entrypoints:
+          - DB adapters
+        contracts:
+          - Adapter packages keep the contract consumed by Datus-agent stable.
+          - Datus-agent nightly installs sibling/source adapters where required and exercises real integrations.
+        coverage:
+          pr_acceptance:
+            status: partial
+            notes: Adapter repos run their own unit/build checks; Datus-agent PR covers consuming contracts.
+            nodeids:
+              - tests/unit_tests/tools/db_tools/test_registry.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/adapters/test_postgresql.py::test_read_query_executes_select
+              - tests/integration/adapters/test_mysql.py::test_read_query_executes_select
+              - tests/integration/adapters/test_clickhouse.py::test_read_query_executes_select
+              - tests/integration/adapters/test_starrocks.py::test_read_query_executes_select
+              - tests/integration/adapters/test_doris.py::test_read_query_executes_select
+              - tests/integration/adapters/test_tidb.py::test_read_query_executes_select
+              - tests/integration/adapters/test_trino.py::test_read_query_executes_select
+              - tests/integration/adapters/test_greenplum.py::test_read_query_executes_select
+              - tests/integration/adapters/test_hive.py::test_read_query_executes_select
+              - tests/integration/adapters/test_spark.py::test_read_query_executes_select
+              - tests/integration/adapters/test_gaussdb.py::test_read_query_executes_select
+            nodeids:
+              - tests/integration/adapters/test_starrocks.py
+              - tests/integration/adapters/test_doris.py
+              - tests/integration/adapters/test_tidb.py
+          weekly_benchmark:
+            status: covered
+            notes: Weekly benchmark uses datus-agent with released/source adapter packages for the selected scenario.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/910
+
+      - id: data_access.context_injection
+        title: Catalog, subject, historical SQL, and fuzzy-search context injection
+        priority: p1
+        quality_sensitive: true
+        docs:
+          - docs/cli/context_command.md
+          - docs/getting_started/contextual_data_engineering.md
+          - docs/assets/context_fuzzy.png
+        entrypoints:
+          - CLI context command
+          - Context search tools
+          - Agent SQL generation prompts
+        contracts:
+          - SQL generation can retrieve catalog, subject, historical SQL, metric, and knowledge context.
+          - Fuzzy search and subject-tree context remain available to context-search tools.
+        coverage:
+          pr_acceptance:
+            status: partial
+            nodeids:
+              - tests/unit_tests/tools/func_tool/test_context_search.py
+              - tests/integration/tools/test_context_search.py
+          merge_queue:
+            status: not_applicable
+          nightly:
+            status: covered
+            required_e2e:
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_execute_stream_invokes_context_tools
+            nodeids:
+              - tests/integration/tools/test_context_search.py
+              - tests/integration/tools/test_context_injection.py
+              - tests/integration/tools/test_context_injection.py::TestContextRetrievalInjection::test_search_semantic_objects_surfaces_catalog_table
+              - tests/integration/tools/test_context_injection.py::TestContextRetrievalInjection::test_list_subject_tree_nests_all_sources
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_context_tools_wired_into_node
+              - tests/integration/tools/test_context_injection.py::TestContextInjectionRealLLM::test_execute_stream_invokes_context_tools
+            notes: >
+              Catalog/semantic, subject-tree, historical reference SQL, external knowledge, and
+              fuzzy-search retrieval are each exercised, plus a real-LLM check that the SQL-generation
+              node wires in and invokes the context-search tools during generation.
+          weekly_benchmark:
+            status: covered
+            notes: Baisheng weekly benchmark measures query quality under contextual retrieval.
+        gaps:
+          - https://github.com/Datus-ai/Datus-agent/issues/856

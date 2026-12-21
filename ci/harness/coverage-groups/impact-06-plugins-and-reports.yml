@@ -1,0 +1,24 @@
+execution:
+  impact_rules:
+    - id: superset-plugin
+      paths: [tests/integration/plugins/test_dashboard_bootstrap_plugin.py, datus/resources/skills/dashboard-bootstrap/, pyproject.toml, uv.lock, ci/, .github/workflows/]
+      live_targets: []
+      required_targets:
+        - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
+        - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest
+        - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_bootstrap_bi_shortcut_persists_queryable_agent_pair
+      nightly_groups: [Superset Product Tests]
+    - id: node-gen_visual_report
+      paths: [datus/agent/node/gen_visual_report_agentic_node.py, tests/integration/agent/test_gen_visual_report_agentic.py]
+      live_targets: [tests/integration/agent/test_gen_visual_report_agentic.py]
+    - id: node-gen_visual_dashboard
+      paths: [datus/agent/node/gen_visual_dashboard_agentic_node.py, tests/integration/agent/test_gen_visual_dashboard_agentic.py]
+      live_targets: [tests/integration/agent/test_gen_visual_dashboard_agentic.py]
+    - id: airflow-plugin
+      paths: [tests/integration/plugins/test_airflow_plugin.py, ci/run-nightly-tests.sh]
+      live_targets: []
+      required_targets: [tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin]
+      nightly_groups: [Airflow Nightly Tests]
+    - id: node-sql_summary
+      paths: [datus/agent/node/sql_summary_agentic_node.py, tests/integration/agent/test_sql_summary_agentic.py]
+      live_targets: [tests/integration/agent/test_sql_summary_agentic.py]

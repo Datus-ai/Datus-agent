@@ -1,0 +1,109 @@
+execution:
+  unit_rules:
+    - id: leaf-agent-node-feedback-agentic-node
+      paths:
+        - datus/agent/node/feedback_agentic_node.py
+      targets:
+        - tests/unit_tests/agent/node/test_agentic_node_inherited_memory.py
+        - tests/unit_tests/agent/node/test_agentic_node_tool_lifecycle.py
+        - tests/unit_tests/agent/node/test_build_success_result_fallbacks.py
+        - tests/unit_tests/agent/node/test_feedback_agentic_node.py
+        - tests/unit_tests/agent/node/test_node.py
+        - tests/unit_tests/agent/node/test_node_factory.py
+        - tests/unit_tests/agent/node/test_tool_category_maps.py
+        - tests/unit_tests/api/services/test_chat_service.py
+        - tests/unit_tests/api/services/test_chat_task_manager.py
+        - tests/unit_tests/api/test_service.py
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/cli/test_print_mode.py
+        - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-visual-artifact-dashboard-html-renderer
+      paths:
+        - datus/agent/node/visual_artifact/dashboard_html_renderer.py
+      targets:
+        - tests/unit_tests/agent/node/test_dashboard_html_renderer.py
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-visual-artifact-report-html-renderer
+      paths:
+        - datus/agent/node/visual_artifact/report_html_renderer.py
+      targets:
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_report_html_renderer.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-visual-artifact--artifact-html-renderer
+      paths:
+        - datus/agent/node/visual_artifact/_artifact_html_renderer.py
+      targets:
+        - tests/unit_tests/agent/node/test_dashboard_html_renderer.py
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_report_html_renderer.py
+        - tests/unit_tests/agent/node/test_visual_artifact_finalize.py
+        - tests/unit_tests/agent/node/visual_artifact/test_insight_snapshot.py
+        - tests/unit_tests/cli/test_package_builder.py
+        - tests/unit_tests/cli/test_package_cli.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-visual-artifact--insight-snapshot
+      paths:
+        - datus/agent/node/visual_artifact/_insight_snapshot.py
+      targets:
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_visual_artifact_finalize.py
+        - tests/unit_tests/agent/node/visual_artifact/test_insight_snapshot.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-visual-artifact--visual-artifact-finalize
+      paths:
+        - datus/agent/node/visual_artifact/_visual_artifact_finalize.py
+      targets:
+        - tests/unit_tests/agent/node/test_gen_visual_dashboard_agentic_node.py
+        - tests/unit_tests/agent/node/test_gen_visual_report_agentic_node.py
+        - tests/unit_tests/agent/node/test_visual_artifact_finalize.py
+        - tests/unit_tests/agent/node/visual_artifact/test_insight_snapshot.py
+        - tests/unit_tests/api/services/test_dashboard_service.py
+        - tests/unit_tests/api/services/test_report_service.py
+        - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-compact-prompts
+      paths:
+        - datus/agent/node/compact_prompts.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/cli/test_chat_commands.py
+        - tests/unit_tests/cli/test_init_context.py
+        - tests/unit_tests/models/
+        - tests/unit_tests/utils/test_tool_result_store.py
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-token-usage-hook
+      paths:
+        - datus/agent/node/token_usage_hook.py
+      targets:
+        - tests/unit_tests/agent/node/
+        - tests/unit_tests/models/
+        - tests/unit_tests/observability/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.
+    - id: leaf-agent-node-retry-policy
+      paths:
+        - datus/agent/node/retry_policy.py
+      targets:
+        - tests/unit_tests/agent/node/
+      rationale: Retain direct consumers and reviewed caller-family contracts; shared factories, base classes and configuration
+        keep their broader owners.

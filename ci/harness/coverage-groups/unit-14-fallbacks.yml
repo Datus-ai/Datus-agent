@@ -1,0 +1,10 @@
+execution:
+  unit_rules:
+    - id: ci
+      paths: [ci/, .github/workflows/]
+      targets: [tests/unit_tests/ci/]
+    - id: datus
+      paths: [datus/]
+      targets: [tests/unit_tests/]
+      fallback: true
+      rationale: Unknown runtime modules retain full unit coverage until an owner is added.

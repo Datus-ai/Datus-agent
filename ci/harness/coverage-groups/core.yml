@@ -1,0 +1,21 @@
+execution:
+  core_nodeids:
+    - tests/unit_tests/tools/registry/test_capabilities.py::test_generated_catalog_matches_source
+    - tests/integration/agent/test_core_acceptance.py::test_table_node_creates_a_queryable_data_product
+    - tests/integration/agent/test_semantic_modeling_agentic.py::test_dosi_authoring_validates_reconciles_and_queries_without_llm
+    - tests/integration/agent/test_core_acceptance.py::test_chat_stream_reaches_model_and_completes
+    - tests/integration/agent/test_core_acceptance.py::test_sql_result_reaches_followup_request
+    - tests/integration/agent/test_core_acceptance.py::test_multiturn_retains_question_and_tool_results
+    - tests/integration/agent/test_core_acceptance.py::test_tool_error_can_be_corrected
+    - tests/integration/agent/test_core_acceptance.py::test_metadata_exploration_uses_real_schema
+    - tests/integration/agent/test_core_acceptance.py::test_memory_written_in_one_session_is_loaded_in_another
+    - tests/integration/agent/test_core_acceptance.py::test_init_metadata_and_knowledge_are_reusable
+    - tests/integration/agent/test_core_acceptance.py::test_read_only_refuses_a_write_without_changing_data
+    - tests/integration/agent/test_core_acceptance.py::test_large_tool_result_is_bounded_and_archived
+    - tests/integration/agent/test_core_acceptance.py::test_plan_confirmation_resumes_the_real_agent_loop
+    - tests/integration/api/test_chat_acceptance.py::test_chat_http_sql_multiturn_history_and_delete
+    - tests/integration/api/test_chat_acceptance.py::test_chat_history_is_isolated_by_user
+    - tests/integration/api/test_chat_acceptance.py::test_stop_releases_session_for_the_next_request
+    - tests/integration/agent/test_datasource_switch_acceptance.py::test_same_session_switches_source_before_querying_and_authoring_metrics
+    - tests/integration/api/test_chat_acceptance.py::test_http_running_session_consumes_queued_message_once
+    - tests/integration/api/test_semantic_session_acceptance.py::test_http_semantic_generation_finishes_and_releases_session

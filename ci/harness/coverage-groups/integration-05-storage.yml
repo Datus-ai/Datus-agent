@@ -1,0 +1,15 @@
+execution:
+  integration_rules:
+    - id: storage
+      paths:
+        - datus/plugins/
+        - datus/storage/
+        - datus/tools/func_tool/context_search.py
+        - datus/tools/func_tool/platform_doc_search.py
+        - datus/tools/search_tools/
+        - datus/utils/loggings.py
+      targets:
+        - tests/integration/storage/test_storage_layout.py
+        - tests/integration/storage/test_doc_search.py
+        - tests/integration/storage/test_platform_doc_acceptance.py
+        - tests/integration/storage/test_platform_doc.py

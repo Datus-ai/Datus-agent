@@ -11,9 +11,9 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from ci.harness.test_plan import MAP, ROOT
+from ci.harness.coverage_map import MAP_PATH, is_map_path, load_git_map, load_map
+from ci.harness.test_plan import ROOT
 
-MAP_PATH = MAP.relative_to(ROOT).as_posix()
 DOC_SUFFIXES = {".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"}
 VERSION_FILES = {"pyproject.toml", "uv.lock", "requirements.txt", "requirements-test.txt"}
 GATE_PATHS = (
@@ -106,9 +106,10 @@ def _without_docs(data: dict) -> dict:
     return result
 
 
-def documentation_map_change(before: str, after: str) -> bool:
+def documentation_map_change(before: str | dict, after: str | dict) -> bool:
     """Allow only flow docs lists; execution rules and coverage claims stay gated."""
-    old, new = yaml.safe_load(before), yaml.safe_load(after)
+    old = yaml.safe_load(before) if isinstance(before, str) else before
+    new = yaml.safe_load(after) if isinstance(after, str) else after
     if not isinstance(old, dict) or not isinstance(new, dict):
         return False
     return _without_docs(old) == _without_docs(new)
@@ -117,8 +118,8 @@ def documentation_map_change(before: str, after: str) -> bool:
 def select_profile(
     changed: list[str],
     *,
-    map_before: str | None = None,
-    map_after: str | None = None,
+    map_before: str | dict | None = None,
+    map_after: str | dict | None = None,
     version_changes: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> dict:
     profile = {"profile": "code", "changed_files": sorted(set(changed)), "ci_tests": False}
@@ -137,7 +138,7 @@ def select_profile(
         if name in changed and version_metadata_change(name, *texts)
     ]
     map_docs = (
-        MAP_PATH in changed
+        any(map(is_map_path, changed))
         and map_before is not None
         and map_after is not None
         and documentation_map_change(map_before, map_after)
@@ -145,7 +146,7 @@ def select_profile(
     effective = [
         name
         for name in changed
-        if name not in metadata and not _documentation(name) and not (name == MAP_PATH and map_docs)
+        if name not in metadata and not _documentation(name) and not (map_docs and is_map_path(name))
     ]
     critical = [name for name in effective if _matches(name, GATE_PATHS)]
     runtime = [name for name in effective if not name.startswith(("ci/", ".github/workflows/", "tests/"))]
@@ -168,16 +169,17 @@ def select_profile(
 def repository_profile(changed: list[str], base_ref: str | None = None, *, root: Path = ROOT) -> dict:
     before = after = None
     version_changes = {}
-    if MAP_PATH in changed or VERSION_FILES.intersection(changed):
+    map_changed = any(map(is_map_path, changed))
+    if map_changed or VERSION_FILES.intersection(changed):
         base = compare_base(base_ref, root=root)
-        for name in sorted(({MAP_PATH} | VERSION_FILES).intersection(changed)):
+        if map_changed:
+            before = load_git_map(base, root=root)
+            after = load_map(root / MAP_PATH)
+        for name in sorted(VERSION_FILES.intersection(changed)):
             old = subprocess.run(
                 ["git", "show", f"{base}:{name}"], cwd=root, capture_output=True, text=True, check=False, timeout=60
             )
             old_text = old.stdout if old.returncode == 0 else None
             new_text = (root / name).read_text() if (root / name).is_file() else None
-            if name == MAP_PATH:
-                before, after = old_text, new_text
-            else:
-                version_changes[name] = (old_text, new_text)
+            version_changes[name] = (old_text, new_text)
     return select_profile(changed, map_before=before, map_after=after, version_changes=version_changes)

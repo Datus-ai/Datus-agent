@@ -1,0 +1,81 @@
+execution:
+  unit_rules:
+    - id: mcp-runtime
+      paths:
+        - datus/mcp_server.py
+        - datus/utils/mcp_decorators.py
+        - datus/utils/mcp_execution.py
+      targets:
+        - tests/unit_tests/tools/registry/
+        - tests/unit_tests/api/services/test_mcp_service.py
+        - tests/unit_tests/observability/test_mcp_tracing.py
+        - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/mcp_tools/
+        - tests/unit_tests/utils/test_mcp_decorators.py
+        - tests/unit_tests/utils/test_mcp_execution.py
+        - tests/unit_tests/utils/test_windows_compatibility.py
+    - id: entrypoints
+      paths:
+        - datus/entrypoints.py
+        - datus/utils/multiprocessing_utils.py
+      targets:
+        - tests/unit_tests/
+      fallback: true
+      rationale: Console entrypoints and multiprocessing policy initialize shared process state across application surfaces.
+    - id: agent-main
+      paths:
+        - datus/main.py
+      targets:
+        - tests/unit_tests/
+      fallback: true
+      rationale: The process entrypoint wires shared initialization and dispatches into every agent surface.
+    - id: benchmark-main
+      paths: [datus/multi_round_benchmark.py]
+      targets: [tests/unit_tests/test_multi_round_benchmark.py]
+    - id: plugins
+      paths:
+        - datus/plugins/
+      targets:
+        - tests/unit_tests/agent/
+        - tests/unit_tests/cli/
+        - tests/unit_tests/configuration/
+        - tests/unit_tests/plugins/
+        - tests/unit_tests/tools/
+    - id: shared-plugin-registry
+      paths:
+        - datus/plugins/base.py
+        - datus/plugins/registry.py
+        - datus/plugins/activation.py
+        - datus/plugins/runtime_context.py
+      targets: [tests/unit_tests/]
+      rationale: Plugin registration and activation configure process-wide policy and runtime behavior.
+    - id: logging
+      paths:
+        - datus/configuration/logging_config.py
+        - datus/utils/loggings.py
+      targets:
+        - tests/unit_tests/agent/node/test_node.py
+        - tests/unit_tests/agent/node/test_schema_linking.py
+        - tests/unit_tests/configuration/test_logging_config.py
+        - tests/unit_tests/plugins/test_runtime_context.py
+        - tests/unit_tests/observability/test_capability_evidence.py
+        - tests/unit_tests/observability/test_privacy.py
+        - tests/unit_tests/schemas/test_input_result.py
+        - tests/unit_tests/storage/test_storage.py
+        - tests/unit_tests/test_saas_adaptation.py
+        - tests/unit_tests/tools/func_tool/test_read_image.py
+        - tests/unit_tests/utils/test_loggings.py
+    - id: ssl
+      paths:
+        - datus/utils/ssl_utils.py
+      targets:
+        - tests/unit_tests/tools/db_tools/test_db_manager.py
+        - tests/unit_tests/utils/test_ssl_utils.py
+    - id: image-content
+      paths:
+        - datus/utils/image_content.py
+      targets:
+        - tests/unit_tests/models/test_image_model_roundtrip.py
+        - tests/unit_tests/models/test_request_capacity.py
+        - tests/unit_tests/tools/func_tool/test_read_image.py
+        - tests/unit_tests/tools/mcp_tools/test_mcp_registration.py

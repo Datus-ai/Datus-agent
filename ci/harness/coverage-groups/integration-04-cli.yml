@@ -1,0 +1,11 @@
+execution:
+  integration_rules:
+    - id: cli
+      paths:
+        - datus/utils/constants.py
+        - datus/cli/
+        - datus/entrypoints.py
+        - datus/tools/db_tools/
+      targets:
+        - tests/integration/cli/test_cli_commands.py
+        - tests/integration/cli/test_cli_textual.py

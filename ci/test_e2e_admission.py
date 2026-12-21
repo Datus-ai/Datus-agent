@@ -101,7 +101,7 @@ class TestOuter:
             path = Path("datus/api/chat.py")
             path.parent.mkdir(parents=True)
             path.write_text("DEFAULT = 1\n\n\ndef helper(): return 0\n")
-            registry = Path(gate.MAP)
+            registry = Path(gate.MAP_PATH)
             registry.parent.mkdir(parents=True)
             registry.write_text(
                 "flow_groups: {}\nexecution: {integration_rules: [], impact_rules: [], core_nodeids: []}\n"
