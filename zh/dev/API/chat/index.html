@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/API/chat/">
       
       
         <link rel="prev" href="../deployment/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/API/chat/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/API/chat/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/API/chat/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/API/chat/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -6023,6 +6017,11 @@
 <td>响应语言覆盖（如 <code>en</code>、<code>zh</code>、<code>ja</code>）。留空时回退到 yaml 中的 <code>agent.language</code>；若 yaml 也未设置，则不向 system prompt 注入语言指令，由模型自行选择回答语言。控制所有 agentic 节点的回答文本、写入文件的注释、调用子 agent 的 prompt 及 <code>ask_user</code> 问题所使用的自然语言；代码、SQL、标识符保持原样。</td>
 </tr>
 <tr>
+<td><code>include_final_answer</code></td>
+<td>bool</td>
+<td>默认关闭。开启后，若有完整回答，在 <code>end</code> 前发送一次 <code>final_answer</code>。</td>
+</tr>
+<tr>
 <td><code>stream_response</code></td>
 <td>bool?</td>
 <td>是否逐 token 流式下发 thinking 内容;<code>null</code> 时使用服务端 <code>--stream</code> 启动参数(默认 <code>false</code>)</td>
@@ -6176,6 +6175,10 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }</code>。<
 <td><code>message</code> 去空白后为空</td>
 </tr>
 <tr>
+<td><code>QUEUE_FULL</code></td>
+<td>队列已满，未接收本条消息。待队列腾出空间后重试。</td>
+</tr>
+<tr>
 <td><code>QUEUE_UNAVAILABLE</code></td>
 <td>该会话的 agent 节点没有待发送输入队列（非 chat 类型运行）</td>
 </tr>
@@ -6184,9 +6187,9 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }</code>。<
 <p><strong>语义</strong>：</p>
 <ul>
 <li>每次 LLM turn 之前，Agent 会 drain 队列中所有排队消息，作为 <code>user</code> 项追加并持久化到会话历史。</li>
-<li>如果运行结束时队列仍非空，会<strong>自动续跑</strong>到一段新的运行中，直到队列清空为止。</li>
+<li>如果运行结束时队列仍非空，任务最多再自动续跑 20 次。达到上限后仍有未处理的消息时，流会先发送 <code>error</code>（<code>error_type=UNPROCESSED_INPUT</code>），再发送 <code>end</code>，不发送 <code>final_answer</code>。请在新一轮对话中重新发送未处理的消息。</li>
 <li>注入的文本会以 <code>user_insert</code> ActionHistory 的形式广播给所有连接的 SSE 客户端（TUI 与 <code>/chat/stream</code> 的消费者均会收到）——见 <a href="#user_insert">MessageData content 中的 <code>user_insert</code></a>。</li>
-<li>队列硬上限为 <strong>200</strong> 条待发送项；超出后新 push 会丢弃最旧的入队项。</li>
+<li>队列最多容纳 <strong>200</strong> 条待发送消息。队列满时，接口拒绝新消息，保留所有已接收的消息。</li>
 </ul>
 <hr />
 <h2 id="streaming-format">流式格式<a class="headerlink" href="#streaming-format" title="Permanent link">&para;</a></h2>
@@ -6208,7 +6211,7 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }</code>。<
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>X-Accel-Buffering: no
 </span></code></pre></div>
 <h3 id="_2">事件类型<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h3>
-<p>流上共有 5 种顶层事件。绝大多数对话内容通过 <code>message</code> 事件下发,其余为基础设施事件。</p>
+<p>绝大多数对话内容通过 <code>message</code> 事件下发。</p>
 <table>
 <thead>
 <tr>
@@ -6230,7 +6233,7 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }</code>。<
 </tr>
 <tr>
 <td><code>error</code></td>
-<td>致命错误时发送一次,流终止</td>
+<td>任务失败。此后仍可能收到 <code>end</code>。</td>
 <td><code>ErrorData</code></td>
 </tr>
 <tr>
@@ -6239,8 +6242,13 @@ last_updated, total_turns, token_count, last_sql_queries, is_active }</code>。<
 <td><code>{}</code></td>
 </tr>
 <tr>
+<td><code>final_answer</code></td>
+<td>仅在请求开启且有完整回答时发送，<code>blocks</code> 按顺序排列。</td>
+<td><code>{session_id, run_id, blocks: string[]}</code></td>
+</tr>
+<tr>
 <td><code>end</code></td>
-<td>成功结束时作为最后一个事件</td>
+<td>流已结束。判断成功前须检查此前是否有 <code>error</code>。仅凭 <code>end</code> 无法确认已生成完整回答。</td>
 <td><code>EndData</code></td>
 </tr>
 </tbody>
