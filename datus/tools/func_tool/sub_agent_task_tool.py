@@ -1522,6 +1522,7 @@ class SubAgentTaskTool:
                         "blocker_code",
                         "skip_reason",
                         "business_validation",
+                        "plan_path",
                         "validation",
                         "reconciliation",
                     )

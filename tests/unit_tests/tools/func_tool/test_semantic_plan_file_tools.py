@@ -796,6 +796,12 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
   - name: landed
     expression:
       dialects: [{dialect: ANSI_SQL, expression: MAX(orders.amount)}]
+  - name: average_revenue
+    expression:
+      dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount) / COUNT(orders.amount)}]
+    custom_extensions:
+      - vendor_name: DATUS
+        data: '{"v":"1.9","derive":{"type":"compose","expr":"revenue / order_count"}}'
 """
         )
         select_plan_model(writer._target_state, existing_sales, "sales")
@@ -833,11 +839,22 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
         assert "applied" not in recorded
     select_plan_model(writer._target_state, existing_sales, "sales")
     later = writer.prepare("sales", {"metrics": [{"name": "another_metric", "action": "create"}]})
-    actual_baseline = _graph_nodes(json.loads(later.baseline_text))
+    baseline = json.loads(later.baseline_text)
+    actual_baseline = _graph_nodes(baseline)
     assert later.path == accepted.path
     assert later.revision == 2
     assert "metric:unlanded" not in actual_baseline
     assert ("metric:landed" in actual_baseline) is completed
+    assert baseline["edges"] == json.loads(later.new_text)["edges"]
+    assert {edge["target"] for edge in baseline["edges"] if edge["source"] == "dataset:orders"} >= {
+        "metric:revenue",
+        "metric:order_count",
+        *({"metric:landed"} if completed else set()),
+        *({"metric:later_change"} if completed and write_outage else set()),
+    }
+    assert {edge["source"] for edge in baseline["edges"] if edge["target"] == "metric:average_revenue"} == (
+        {"metric:revenue", "metric:order_count"} if completed else set()
+    )
 
 
 def test_unreadable_existing_model_is_not_an_empty_baseline(tmp_path, existing_sales):

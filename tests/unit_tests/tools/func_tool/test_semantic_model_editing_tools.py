@@ -187,6 +187,17 @@ def _expression(sql, dialect="ANSI_SQL"):
     return {"dialects": [{"dialect": dialect, "expression": sql}]}
 
 
+@pytest.mark.parametrize("bound_editor", ["0.2.0.dev0"], indirect=True)
+def test_delete_metric_uses_the_bound_legacy_revision(bound_editor):
+    editor, target, _ = bound_editor
+
+    result = editor.delete_osi_metrics(str(target), ["revenue"])
+
+    assert result.success == 1, result.error
+    assert result.result["deleted"] == ["revenue"]
+    assert yaml.safe_load(target.read_bytes())["metrics"] == []
+
+
 def _datus_extension(**payload):
     return [{"vendor_name": "DATUS", "data": json.dumps({"v": datus_extension_version(), **payload})}]
 

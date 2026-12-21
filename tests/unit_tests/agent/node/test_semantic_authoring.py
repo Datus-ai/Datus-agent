@@ -58,6 +58,37 @@ def test_validate_dosi_authoring_document_uses_native_validator(monkeypatch):
     assert calls == [document]
 
 
+def test_inventory_normalizes_legacy_wrapper_without_rewriting_it(tmp_path, monkeypatch):
+    config = _osi_config(tmp_path)
+    monkeypatch.setattr(semantic_authoring, "validate_osi_authoring_document", validate_osi_authoring_document)
+    model = config.path_manager.semantic_model_path("warehouse") / "orders.yml"
+    model.parent.mkdir(parents=True)
+    content = b"""# Preserve the original wrapper and comments.
+version: 0.2.0.dev0
+semantic_model:
+  - name: orders
+    datasets:
+      - name: orders
+        source: main.orders
+        fields:
+          - name: amount
+            expression:
+              dialects: [{dialect: ANSI_SQL, expression: amount}]
+"""
+    model.write_bytes(content)
+    mtime = model.stat().st_mtime_ns
+
+    inventory = semantic_authoring.inspect_osi_semantic_model_inventory(config)
+
+    assert model.read_bytes() == content
+    assert model.stat().st_mtime_ns == mtime
+    assert sorted(model.parent.iterdir()) == [model]
+    assert inventory["issues"] == []
+    assert [(entry["semantic_model_name"], entry["artifact_sha256"]) for entry in inventory["models"]] == [
+        ("orders", hashlib.sha256(content).hexdigest())
+    ]
+
+
 def test_dosi_prompt_uses_engine_owned_contract(monkeypatch):
     from datus.tools.semantic_tools.dosi import authoring_spec, engine
 

@@ -3703,6 +3703,56 @@ async def test_task_closes_stream_before_node_on_consumer_failure(task_tool, can
 
 
 @pytest.mark.asyncio
+async def test_chat_task_returns_saved_plan_without_model_changes(real_agent_config, mock_llm_create):
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.tools.permission.profiles import get_profile
+    from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
+    from tests.unit_tests.tools.func_tool.test_semantic_plan_file_tools import SALES_YAML
+
+    config = real_agent_config
+    config.permissions_config = get_profile("dangerous")
+    config.active_profile_name = "dangerous"
+    model = config.path_manager.semantic_model_path(config.current_datasource) / "sales.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(SALES_YAML.replace("0.2.0.dev0", "0.3.0.dev0"))
+    original = model.read_bytes(), model.stat().st_mtime_ns
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "sales"}),
+                    MockToolCall(
+                        "write_semantic_model_plan_file",
+                        {"model_name": "sales", "plan_json": {"summary": "Review the revenue definition"}},
+                    ),
+                ],
+            ),
+        ]
+    )
+    chat = ChatAgenticNode("chat", "Chat", NodeType.TYPE_CHAT, agent_config=config)
+    try:
+        task = next(tool for tool in chat.tools if tool.name == "task")
+        result = await task.on_invoke_tool(
+            None,
+            json.dumps({"type": "semantic_modeling", "prompt": "Save a plan only.", "description": "Plan sales"}),
+        )
+        written = next(
+            call["output"] for call in mock_llm_create.tool_results if call["tool"] == "write_semantic_model_plan_file"
+        )
+        assert written["success"] == 1, written["error"]
+        assert result["success"] == 1, result["error"]
+        assert result["result"]["plan_path"] == written["result"]["path"]
+        assert result["result"]["semantic_models"] == []
+        saved = Path(config.project_root) / result["result"]["plan_path"]
+        assert json.loads(saved.read_text())["plan"]["execution"] == "not_applied"
+        assert (model.read_bytes(), model.stat().st_mtime_ns) == original
+    finally:
+        await chat.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("close_timeout", [False, True], ids=["drains", "times-out"])
 async def test_visual_task_drains_finalizer_before_closing_database(
     real_agent_config, mock_llm_create, monkeypatch, close_timeout

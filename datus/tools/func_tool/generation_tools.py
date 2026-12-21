@@ -37,6 +37,7 @@ from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi.model import document_model_names
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
+from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
 from datus.utils.path_manager import get_path_manager
 
 logger = get_logger(__name__)
@@ -657,15 +658,16 @@ class GenerationTools:
         subject_root = str(get_path_manager(agent_config=self.agent_config).subject_dir)
         return resolve_kb_sandbox_path(path, kind, subject_root) or ""
 
-    def _iter_yaml_docs(self, path: str) -> List[dict]:
+    def _iter_yaml_docs(self, path: str, *, load_engine: bool = True) -> List[dict]:
         p = Path(path)
         files = sorted(p.rglob("*.yml")) + sorted(p.rglob("*.yaml")) if p.is_dir() else [p]
         docs: List[dict] = []
         for file_path in files:
             try:
-                from datus.tools.semantic_tools.dosi.files import file_engine
+                if load_engine:
+                    from datus.tools.semantic_tools.dosi.files import file_engine
 
-                file_engine(file_path, self.agent_config, allow_invalid=True)
+                    file_engine(file_path, self.agent_config, allow_invalid=True)
                 with open(file_path, "r", encoding="utf-8") as f:
                     loaded = list(yaml.safe_load_all(f))
             except (OSError, yaml.YAMLError):
@@ -687,10 +689,16 @@ class GenerationTools:
                         names.append(item["name"])
         return names
 
-    def extract_osi_model_names(self, osi_path: str) -> List[str]:
+    def extract_osi_model_names(self, osi_path: str, *, load_engine: bool = True) -> List[str]:
         """Return semantic-model names declared by one OSI artifact."""
         names: List[str] = []
-        for doc in self._iter_yaml_docs(osi_path):
+        for doc in self._iter_yaml_docs(osi_path, load_engine=load_engine):
+            if not load_engine and doc.get("version") == LEGACY_VERSION:
+                try:
+                    upgrade_document(doc)
+                except ValueError:
+                    # Identification also serves repairable artifacts.
+                    pass
             names.extend(document_model_names(doc))
         return self._dedupe_strings(names)
 

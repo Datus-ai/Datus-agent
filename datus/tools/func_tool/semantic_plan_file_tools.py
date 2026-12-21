@@ -673,6 +673,7 @@ class SemanticPlanFileTools:
             self._plan_id: str | None = None
             self._revision = 0
             self._saved: PreparedSemanticPlan | None = None
+            self.saved_plan_path: str | None = None
 
     def available_tools(self):
         from datus.tools.func_tool import trans_to_function_tool
@@ -978,6 +979,7 @@ class SemanticPlanFileTools:
                 self._revision = max(self._revision, prepared.revision)
                 self._saved = prepared
                 self._pending_outcomes.pop(prepared.path, None)
+            self.saved_plan_path = prepared.path
             return FuncToolResult(
                 result={"path": prepared.path, "revision": prepared.revision, "counts": prepared.counts}
             )

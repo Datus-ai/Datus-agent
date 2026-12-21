@@ -811,7 +811,7 @@ class SemanticAuthoringSession:
 
         if not self.generation_tools:
             raise RuntimeError("Semantic-model generation tools are unavailable.")
-        declared_names = self.generation_tools.extract_osi_model_names(resolved)
+        declared_names = self.generation_tools.extract_osi_model_names(resolved, load_engine=False)
         if declared_names != [model_name]:
             raise RuntimeError(
                 f"The selected OSI artifact must declare exactly model {model_name!r}; "
