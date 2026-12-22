@@ -811,3 +811,163 @@ def test_native_export_preserves_noncredential_token_and_secret_settings(
     ] == expected_ttls
     assert config.read_bytes() == original
     assert search_service.calls == []
+
+
+@pytest.mark.parametrize(
+    "sections,mcp",
+    [
+        (
+            {
+                "services": {
+                    "datasources": {
+                        "alpha": {"type": "postgres", "password": "${SHARED_DEFAULT:-" + _KEY + "-first}"},
+                        "beta": {"type": "postgres", "password": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
+                    }
+                }
+            },
+            None,
+        ),
+        (
+            {
+                "services": {
+                    "datasources": {
+                        "alpha": {
+                            "type": "postgres",
+                            "uri": "postgresql://user:${SHARED_DEFAULT:-" + _KEY + "-first}@db.example/a",
+                        },
+                        "beta": {
+                            "type": "postgres",
+                            "uri": "postgresql://user:${SHARED_DEFAULT:-" + _KEY + "-second}@db.example/b",
+                        },
+                    }
+                }
+            },
+            None,
+        ),
+        (
+            {
+                "models": {
+                    "primary": {
+                        "type": "openai",
+                        "model": "synthetic-model",
+                        "api_key": "${SHARED_DEFAULT:-" + _KEY + "-first}",
+                    }
+                },
+                "document": {"context_dev_api_key": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
+            },
+            None,
+        ),
+        (
+            {"document": {"context_dev_api_key": "${SHARED_DEFAULT:-" + _KEY + "-first}"}},
+            {
+                "mcpServers": {
+                    "lookup": {
+                        "url": "https://mcp.example",
+                        "headers": {"Authorization": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
+                    }
+                }
+            },
+        ),
+    ],
+)
+def test_native_export_rejects_conflicting_credential_defaults(search_service, tmp_path, sections, mcp):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    home = tmp_path / "home"
+    original = yaml.safe_dump(
+        {"agent": {"home": str(home), "project_name": "conflicting_defaults", **sections}}
+    ).encode()
+    config.write_bytes(original)
+    sources = {config: original}
+    if mcp is not None:
+        mcp_config = home / "conf" / ".mcp.json"
+        mcp_config.parent.mkdir(parents=True)
+        sources[mcp_config] = json.dumps(mcp).encode()
+        mcp_config.write_bytes(sources[mcp_config])
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    output = process.stdout + process.stderr
+    assert process.returncode == 1
+    assert "conflicting credential defaults" in output.lower()
+    assert "distinct environment variable names" in output.lower()
+    assert all(
+        variant not in output
+        for secret in (_KEY + "-first", _KEY + "-second")
+        for variant in (secret, repr(secret), json.dumps(secret))
+    )
+    assert not (project / "conflicting_defaults.zip").exists()
+    assert all(path.read_bytes() == value for path, value in sources.items())
+    assert search_service.calls == []
+
+
+@pytest.mark.parametrize(
+    "value,initial_env,receiver_env",
+    [
+        ("${SHARED_DEFAULT:-" + _KEY + "}", None, _KEY),
+        ("${SHARED_DEFAULT}", _KEY, _KEY),
+        ("${SHARED_DEFAULT:-}", None, None),
+    ],
+)
+def test_native_export_retains_compatible_shared_credential_references(
+    search_service, tmp_path, monkeypatch, value, initial_env, receiver_env
+):
+    monkeypatch.delenv("SHARED_DEFAULT", raising=False)
+    monkeypatch.delenv("NONSECRET_SETTING", raising=False)
+    if initial_env is not None:
+        monkeypatch.setenv("SHARED_DEFAULT", initial_env)
+    models = {"primary": {"type": "openai", "model": "synthetic-model", "api_key": value}}
+    document = {"context_dev_api_key": value}
+    services = {
+        "datasources": {
+            "pg": {"type": "postgres", "host": "${NONSECRET_SETTING:-db.example}", "port": "${NONSECRET_SETTING:-5432}"}
+        }
+    }
+    before, _ = _load_web_config(tmp_path / "before", document, models=models, services=services)
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {
+            "agent": {
+                "home": str(tmp_path / "home"),
+                "project_name": "compatible_defaults",
+                "models": models,
+                "document": document,
+                "services": services,
+            }
+        }
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "compatible_defaults.zip") as archive:
+        entries = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+    agent = yaml.safe_load(entries["conf/agent.yml"])["agent"]
+    bindings = {row["var"]: row for row in json.loads(entries["package_manifest.json"])["env_vars"]}
+    monkeypatch.delenv("SHARED_DEFAULT", raising=False)
+    if receiver_env is not None:
+        monkeypatch.setenv("SHARED_DEFAULT", receiver_env)
+    after, _ = _load_web_config(
+        tmp_path / "received", agent["document"], models=agent["models"], services=agent["services"]
+    )
+    assert after.model_config("primary").api_key == before.model_config("primary").api_key
+    assert after.context_dev_api_key == before.context_dev_api_key
+    assert agent["services"] == services
+    assert set(bindings["SHARED_DEFAULT"]["config_paths"]) == {"models.primary.api_key", "document.context_dev_api_key"}
+    assert all(_KEY.encode() not in content for content in entries.values())
+    assert config.read_bytes() == original
+    assert search_service.calls == []
