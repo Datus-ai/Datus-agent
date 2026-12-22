@@ -859,6 +859,7 @@ class SemanticPlanFileTools:
             return FuncToolResult(success=0, error="model_name must be a simple semantic-model name")
         if not isinstance(semantic_model_file, str):
             return FuncToolResult(success=0, error="semantic_model_file must be a path string")
+        semantic_model_file = semantic_model_file.strip()
         try:
             plan = (
                 json.loads(plan_json, parse_constant=_reject_non_finite_number)
@@ -876,12 +877,12 @@ class SemanticPlanFileTools:
                 self.require_open_turn()
                 state = self._target_state
                 if state is None and self._chat_identity is None:
-                    if semantic_model_file.strip():
+                    if semantic_model_file:
                         raise ValueError("semantic_model_file is only supported for an authoring plan")
                     return self._prepare_standalone(model_name, plan)
                 if self._resolve_target is not None:
                     self._resolve_target(semantic_model_file, model_name)
-                elif semantic_model_file.strip():
+                elif semantic_model_file:
                     raise ValueError("semantic_model_file is only supported when target resolution is configured")
                 if state is not None and state.selected is None and self._missing_target_guidance is not None:
                     raise ValueError(self._missing_target_guidance())

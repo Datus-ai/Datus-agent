@@ -374,6 +374,7 @@ class OsiSemanticModelTargetTools:
         """Pin the exact authorized artifact and its raw revision without loading Dosi."""
         from datus.agent.node.semantic_authoring import inline_mapping_models, require_unique_model_target
 
+        semantic_model_file = semantic_model_file.strip()
         with self.selection_lock:
             state = self.target_state
             if semantic_model_file:

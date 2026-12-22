@@ -1561,6 +1561,9 @@ def test_direct_plan_uses_repairable_baseline_and_rejects_ambiguous_name(
     assert ambiguous.success == 0 and "multiple files" in ambiguous.error
     saved = writer.write_semantic_model_plan_file("schools", proposal, semantic_model_file=str(model))
     assert saved.success == 1, saved.error
+    revised = writer.write_semantic_model_plan_file("schools", proposal, semantic_model_file=" \t")
+    assert revised.success == 1, revised.error
+    assert (revised.result["path"], revised.result["revision"]) == (saved.result["path"], 2)
     graph = json.loads((Path(real_agent_config.project_root) / saved.result["path"]).read_text())
     assert "needs repair" in graph["plan"]["summary"]
     assert {item["id"] for item in graph["nodes"]} >= {"metric:school_count", "metric:new_count"}
