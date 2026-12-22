@@ -1734,3 +1734,90 @@ def create_runtime(config, host):
         assert edited["success"] == 1, edited
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["snapshot", "cleanup_error"])
+async def test_cancelled_configurable_node_reports_cleanup_failure(real_agent_config, mock_llm_create, source):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": ["subject/**"]},
+        ),
+    )
+    try:
+        node.input = ConfigurableNodeInput(user_message="Cancel the plan")
+        ctx = StreamRunContext(node.input, ActionHistoryManager())
+        await node._before_stream(ctx)
+        writer = node.semantic_plan_file_tool
+        writer.cancel_turn()
+        if source == "snapshot":
+            state = node._semantic_authoring_session.osi_target_state
+            state.artifact_snapshot_path = "orders.yml"
+            expected = "Could not restore the semantic model snapshot"
+        else:
+            expected = "Plugin cleanup could not finish"
+            writer.record_cancel_error(expected)
+
+        result = node._build_success_result(ctx)
+        assert result.success is False
+        assert expected in result.error
+        assert result.response == result.error
+    finally:
+        node._semantic_authoring_session.osi_target_state.clear_artifact_snapshot()
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_configurable_node_retries_unrestored_live_snapshot_before_reset(
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+    from datus.tools.func_tool import semantic_model_workspace
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    target = ops_case_model
+    relative = target.relative_to(real_agent_config.project_root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        ),
+    )
+    node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    await node._before_stream(ctx)
+    state = node._semantic_authoring_session.osi_target_state
+    original = target.read_bytes()
+    edited = original.replace(b"Live case count", b"Edited case count")
+    target.write_bytes(edited)
+    select_plan_model(state, target, target.stem)
+    state.record_artifact_snapshot(target, original)
+    node.semantic_plan_file_tool.cancel_turn()
+
+    def fail_restore(*args):
+        raise OSError("Temporary snapshot restore failure")
+
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
+                await node._before_stream(ctx)
+            assert target.read_bytes() == edited
+            assert state.artifact_snapshot_path == str(target.resolve())
+            assert state.artifact_snapshot_content == original
+
+        await node._before_stream(ctx)
+        assert target.read_bytes() == original
+        assert not state.artifact_snapshot_path
+        assert node.semantic_plan_file_tool.turn_cancelled is False
+    finally:
+        await node.aclose()

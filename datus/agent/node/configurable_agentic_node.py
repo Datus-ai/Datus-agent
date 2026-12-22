@@ -401,8 +401,14 @@ class ConfigurableAgenticNode(AgenticNode):
                 finally:
                     await self._retire_database_tools(authoring_session=session)
         self._semantic_draft_completed = False
-        if self._semantic_authoring_session is not None:
-            self._semantic_authoring_session.begin_turn()
+        if (session := self._semantic_authoring_session) is not None:
+            if self._semantic_draft is None and session.osi_target_state.artifact_snapshot_path:
+                try:
+                    self._rollback_authoring()
+                finally:
+                    if session.osi_target_state.artifact_snapshot_path:
+                        raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
+            session.begin_turn()
         elif (writer := getattr(self, "semantic_plan_file_tool", None)) is not None:
             writer.reset_turn()
         self.definition.validate_runtime_config()
@@ -1013,7 +1019,13 @@ class ConfigurableAgenticNode(AgenticNode):
         response = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
         tokens_used = self._extract_total_tokens(ctx.get_run_actions())
         if self._semantic_turn_cancelled:
-            return ConfigurableNodeResult(success=True, response=SEMANTIC_PLAN_CANCELLED, tokens_used=tokens_used)
+            error = self.semantic_plan_file_tool.cancel_error
+            session = self._semantic_authoring_session
+            if not error and session is not None and session.osi_target_state.artifact_snapshot_path:
+                error = "Could not restore the semantic model snapshot after cancelling the plan."
+            return ConfigurableNodeResult(
+                success=error is None, response=error or SEMANTIC_PLAN_CANCELLED, error=error, tokens_used=tokens_used
+            )
         if self._stream_stop_requested():
             outcome = self._get_semantic_authoring_session().repeat_failure_outcome(self.execution_mode)
             return ConfigurableNodeResult(**outcome, tokens_used=tokens_used)

@@ -1640,3 +1640,65 @@ datasets:
     assert parent.result.success is True
     assert "I can still help with orders." in parent.result.response
     assert model.read_text() == original
+
+
+@pytest.mark.parametrize("source", ["snapshot", "cleanup_error"])
+def test_cancelled_modeling_reports_cleanup_failure(real_agent_config, mock_llm_create, source):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    writer = node.semantic_plan_file_tool
+    writer.cancel_turn()
+    if source == "snapshot":
+        node.osi_target_state.artifact_snapshot_path = "orders.yml"
+        expected = "Could not restore the semantic model snapshot"
+    else:
+        expected = "Cleanup could not finish"
+        writer.record_cancel_error(expected)
+
+    ctx = StreamRunContext(SemanticNodeInput(user_message="Cancel the plan"), ActionHistoryManager())
+    result = node._build_success_result(ctx)
+    assert result.success is False
+    assert expected in result.error
+    assert result.response == result.error
+
+
+@pytest.mark.asyncio
+async def test_modeling_retries_unrestored_snapshot_before_reset(real_agent_config, mock_llm_create, monkeypatch):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.tools.func_tool import semantic_model_workspace
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = b"name: orders\ndescription: Original orders\n"
+    edited = b"name: orders\ndescription: Edited orders\n"
+    target.write_bytes(edited)
+    state = node.osi_target_state
+    select_plan_model(state, target, "orders")
+    state.record_artifact_snapshot(target, original)
+    node.semantic_plan_file_tool.cancel_turn()
+    node.input = SemanticNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+
+    def fail_restore(*args):
+        raise OSError("Temporary snapshot restore failure")
+
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
+                await node._before_stream(ctx)
+            assert target.read_bytes() == edited
+            assert state.artifact_snapshot_path == str(target.resolve())
+            assert state.artifact_snapshot_content == original
+
+        await node._before_stream(ctx)
+        assert target.read_bytes() == original
+        assert not state.artifact_snapshot_path
+        assert node.semantic_plan_file_tool.turn_cancelled is False
+    finally:
+        await node.aclose()
