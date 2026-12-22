@@ -1066,6 +1066,9 @@ def _is_secret_key(key: str) -> bool:
     # Split camelCase before lowering so ``appSecret`` matches ``app_secret``.
     decamel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key))
     normalized = "_".join(part for part in re.split(r"[^a-z0-9]+", decamel.lower()) if part)
+    # Supported budget thresholds and credential-cache policy are not credentials.
+    if normalized in {"token_threshold", "mid_turn_token_threshold", "secret_cache_ttl_seconds"}:
+        return False
     if normalized in _SECRET_KEY_NAMES:
         return True
     padded = f"_{normalized}_"
