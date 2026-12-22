@@ -5,12 +5,14 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import duckdb
 import pytest
+from sqlglot import exp, parse_one
 
 from datus.configuration.agent_config import AgentConfig
+from datus.tools.policy_runtime import PolicyRuntime
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 from datus.tools.semantic_tools.policy_executor import PolicyMetricExecutor
 from datus.utils.exceptions import DatusException
@@ -120,8 +122,6 @@ def install_policy(monkeypatch, *, kind="metric", deny=None):
 
         def before_sql_read(self, sql, **kwargs):
             """Rewrite each orders source with the SQL row policy or reject it."""
-            from sqlglot import exp, parse_one
-
             calls.append(("sql", kwargs))
             assert kwargs["connector"].dialect == "duckdb"
             if kind == "sql":
@@ -235,6 +235,134 @@ def test_attribution_accepts_only_known_row_policy_forms():
         is None
     )
     assert PolicyMetricExecutor.validate_attribution_support(config, SimpleNamespace(runtime_names=())) is None
+
+
+@pytest.fixture
+def mapping_policy(execution, monkeypatch):
+    """Use the real Agent policy lifecycle with a stand-in for the SQL policy plugin."""
+    config, _, _ = execution
+    config.plugin_services["sql-policy"] = {
+        "default": {
+            "policies": [
+                {
+                    "id": "region_scope",
+                    "type": "row_filter",
+                    "applies_to": {"datasources": ["warehouse"], "tables": ["orders"]},
+                    "condition": {"column": "region", "operator": "in_mapping"},
+                }
+            ]
+        }
+    }
+
+    def restrict_orders(sql, target):
+        tree = parse_one(sql, read=target)
+        for table in list(tree.find_all(exp.Table)):
+            if table.name == "orders":
+                allowed = parse_one("SELECT * FROM orders WHERE region = 'west'")
+                table.replace(allowed.subquery(table.alias_or_name))
+        return tree.sql(dialect=target)
+
+    bound = SimpleNamespace(target="duckdb", rewrite_sql=Mock(side_effect=restrict_orders), verify_context=Mock())
+    provider = SimpleNamespace(
+        bind_read=Mock(return_value=bound),
+        before_metric_read=Mock(return_value=SimpleNamespace(allowed=False, reason="Native enforcement required")),
+    )
+    monkeypatch.setattr(
+        "datus.tools.policy_runtime.collect_plugin_policy_runtime_factories",
+        lambda _: {"sql-policy": lambda _: provider},
+    )
+    scope_calls = []
+    before_metric_read = PolicyRuntime.before_metric_read
+
+    def capture_scope(policy, **kwargs):
+        scope_calls.append(kwargs)
+        return before_metric_read(policy, **kwargs)
+
+    monkeypatch.setattr(PolicyRuntime, "before_metric_read", capture_scope)
+    return provider, bound, scope_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["attribute_metrics", "attribute_dimensions"])
+@pytest.mark.parametrize("failure", [None, "unsupported_wheel", "binding_denied", "ontology"])
+async def test_bound_mapping_attribution_requires_native_enforcement(
+    execution, mapping_policy, monkeypatch, method, failure
+):
+    _, executor, _ = execution
+    provider, bound, scope_calls = mapping_policy
+    context = {"row_filter": {"access_mode": "scoped"}}
+    request = native_request(where_sql="orders.amount > 0")
+    if method == "attribute_dimensions":
+        request["dimensions"] = ["orders.region"]
+    evidence = {"tree": {"baseline": 10, "current": 8}}
+    execute = Mock(return_value=evidence)
+
+    def native(request, *, connection, timeout_secs, policy, policy_required):
+        return execute(
+            request, connection=connection, timeout_secs=timeout_secs, policy=policy, policy_required=policy_required
+        )
+
+    def legacy(request, *, connection, timeout_secs):
+        return execute(request, connection=connection, timeout_secs=timeout_secs)
+
+    engine = type("Engine", (), {method: staticmethod(legacy if failure == "unsupported_wheel" else native)})
+    monkeypatch.setattr(
+        "datus.tools.semantic_tools.policy_executor.load_binding", lambda: SimpleNamespace(Engine=engine)
+    )
+    monkeypatch.setattr(
+        executor.runtime,
+        "_handle_for_metric",
+        lambda _: SimpleNamespace(get=engine, profile_name="warehouse", has_ontology=failure == "ontology"),
+    )
+    if failure == "binding_denied":
+        provider.bind_read.return_value = None
+
+    if failure:
+        reason = {
+            "unsupported_wheel": "analysis_runtime_unavailable",
+            "binding_denied": "returned no bound policy",
+            "ontology": "MAPPING_UNSUPPORTED",
+        }[failure]
+        with pytest.raises(DatusException, match=reason):
+            await getattr(executor, method)(request, policy_context=context)
+        execute.assert_not_called()
+    else:
+        result = await getattr(executor, method)(request, policy_context=context)
+        assert result == evidence
+        assert scope_calls == [
+            {
+                "datasets": {"orders"},
+                "where": request["where_sql"],
+                "policy_context": context,
+                "datasource": "warehouse",
+                "native_sql_execution": True,
+            }
+        ]
+        binding = provider.bind_read.call_args.kwargs
+        assert binding["policy_context"] == context
+        assert binding["read_context"].datasource == "warehouse"
+        execute.assert_called_once_with(
+            request, connection="warehouse", timeout_secs=30.0, policy=bound, policy_required=True
+        )
+        provider.before_metric_read.assert_not_called()
+        bound.rewrite_sql.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bound_mapping_query_uses_sql_enforcement(execution, mapping_policy, monkeypatch):
+    _, executor, _ = execution
+    provider, bound, scope_calls = mapping_policy
+    ambient_provider = Mock(side_effect=AssertionError("Expected policy enforcement on the final SQL read"))
+    monkeypatch.setattr(executor.runtime, "_read_policy_provider", ambient_provider)
+    result = await executor.query_metrics(
+        "revenue", where="orders.amount > 9", policy_context={"row_filter": {"access_mode": "scoped"}}
+    )
+    assert result.data == [{"revenue": 10.0}]
+    assert scope_calls[0]["native_sql_execution"] is True
+    ambient_provider.assert_not_called()
+    provider.before_metric_read.assert_not_called()
+    bound.rewrite_sql.assert_called_once()
+    bound.verify_context.assert_called_once_with()
 
 
 @pytest.mark.asyncio
