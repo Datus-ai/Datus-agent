@@ -771,15 +771,17 @@ async def test_blank_tavily_environment_selects_explicit_context(search_service,
 
 
 @pytest.mark.parametrize(
-    "sections",
+    "sections,expected_ttls",
     [
-        {"compact": {"major": {"token_threshold": 0.9}}},
-        {"compact": {"minor": {"mid_turn_token_threshold": 0.75}}},
-        {"services": {"datasources": {"snow": {"type": "snowflake", "secret_cache_ttl_seconds": 300}}}},
-        {"compact": {"major": {"token_threshold": "0.9"}, "minor": {"mid_turn_token_threshold": "0.75"}}},
+        ({"compact": {"major": {"token_threshold": 0.9}}}, []),
+        ({"compact": {"minor": {"mid_turn_token_threshold": 0.75}}}, []),
+        ({"services": {"datasources": {"snow": {"type": "snowflake", "secret_cache_ttl_seconds": 300}}}}, [300]),
+        ({"compact": {"major": {"token_threshold": "0.9"}, "minor": {"mid_turn_token_threshold": "0.75"}}}, []),
     ],
 )
-def test_native_export_preserves_noncredential_token_and_secret_settings(search_service, tmp_path, sections):
+def test_native_export_preserves_noncredential_token_and_secret_settings(
+    search_service, tmp_path, sections, expected_ttls
+):
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
@@ -804,7 +806,6 @@ def test_native_export_preserves_noncredential_token_and_secret_settings(search_
     received, _ = _load_web_config(tmp_path / "received", {}, **sections)
     assert received.compact.major.token_threshold == 0.9
     assert received.compact.minor.mid_turn_token_threshold == 0.75
-    if "services" in sections:
-        assert received.services.datasources["snow"].extra["secret_cache_ttl_seconds"] == 300
+    assert [source.extra["secret_cache_ttl_seconds"] for source in received.services.datasources.values()] == expected_ttls
     assert config.read_bytes() == original
     assert search_service.calls == []
