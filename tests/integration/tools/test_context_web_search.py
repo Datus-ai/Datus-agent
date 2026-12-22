@@ -678,7 +678,8 @@ def test_native_export_preserves_disabled_values_and_numeric_ports(search_servic
 
 
 @pytest.mark.asyncio
-async def test_native_auth_cache_refreshes_context_credentials(search_service, tmp_path):
+@pytest.mark.parametrize("provider", ["context_dev_api_key", "tavily_api_key"])
+async def test_native_auth_cache_refreshes_search_credentials(search_service, tmp_path, provider):
     """Hot configuration changes reach the native tool through the official service dependency."""
     import httpx
     from fastapi import FastAPI
@@ -696,7 +697,7 @@ async def test_native_auth_cache_refreshes_context_credentials(search_service, t
             home=str(tmp_path),
             project_root=str(tmp_path),
             skip_init_dirs=True,
-            document={"tavily_api_key": None, "context_dev_api_key": key},
+            document={"context_dev_api_key": None, "tavily_api_key": None, provider: key},
         )
         for revision, key in choices.items()
     }
