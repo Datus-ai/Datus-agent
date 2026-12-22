@@ -1638,3 +1638,25 @@ def test_explicit_model_creation_refuses_project_identity_conflicts(
     assert result.success == 0 and expected.get(conflict, "inline model") in result.error
     assert (target.read_bytes() if target.exists() else None) == old_content
     assert node.authoring_session.osi_target_state.selected is None
+
+
+def test_explicit_model_creation_rejects_legacy_wrapper_duplicate(
+    real_agent_config, mock_llm_create, authoring_read_model
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    model = authoring_read_model
+    document = yaml.safe_load(model.read_bytes())
+    document.pop("version")
+    content = yaml.safe_dump({"version": "0.2.0.dev0", "semantic_model": [document]}).encode()
+    model.write_bytes(content)
+    original_mtime = model.stat().st_mtime_ns
+    target = model.with_name("duplicate.yaml")
+
+    result = node.authoring_session.semantic_model_editing_tools.upsert_osi_datasets(
+        str(target), document["datasets"], create_model_name="schools"
+    )
+
+    assert result.success == 0
+    assert result.error == "The model name conflicts with another artifact in this datasource"
+    assert not target.exists()
+    assert (model.read_bytes(), model.stat().st_mtime_ns) == (content, original_mtime)

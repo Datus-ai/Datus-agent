@@ -291,8 +291,11 @@ class SemanticVerificationTools:
                 Set reference_column="n" and dimension_mapping={"month": "metric_time"}.
             semantic_model_file: Exact existing model YAML path. Omit to use the active target.
         """
-        if self._authoring_precondition is not None and (error := self._authoring_precondition(semantic_model_file)):
-            return error
+        if self._authoring_precondition is not None:
+            if error := self._authoring_precondition(semantic_model_file):
+                return error
+        elif not isinstance(semantic_model_file, str) or semantic_model_file.strip():
+            return FuncToolResult(success=0, error="semantic_model_file requires a semantic authoring session")
         try:
             validated = [
                 c if isinstance(c, SemanticOutputCheck) else SemanticOutputCheck.model_validate(c) for c in checks

@@ -929,6 +929,32 @@ def test_plan_prepare_and_read_require_selected_model_scope(tmp_path, existing_s
     assert not writer.allows_chat_plan_read(plan_path)
 
 
+@pytest.mark.parametrize(
+    ("target_bound", "error"),
+    [
+        (True, "semantic_model_file is only supported when target resolution is configured"),
+        (False, "semantic_model_file is only supported for an authoring plan"),
+    ],
+    ids=["target-bound", "standalone"],
+)
+def test_plan_writer_without_resolver_rejects_explicit_model_file(tmp_path, existing_sales, target_bound, error):
+    writer = plan_writer(tmp_path, model_path=existing_sales) if target_bound else SemanticPlanFileTools(tmp_path)
+    proposal = {"summary": "Review sales"}
+
+    rejected = writer.write_semantic_model_plan_file(
+        "sales", proposal, semantic_model_file="subject/semantic_models/other.yaml"
+    )
+    assert rejected.success == 0
+    assert rejected.error == f"Invalid semantic plan: {error}"
+
+    saved = writer.write_semantic_model_plan_file("sales", proposal)
+    assert saved.success == 1, saved.error
+    assert saved.result["revision"] == 1
+    revised = writer.write_semantic_model_plan_file("sales", proposal, semantic_model_file=" \t")
+    assert revised.success == 1, revised.error
+    assert revised.result["path"] == saved.result["path"]
+
+
 def test_standalone_review_reuses_only_its_own_plan(tmp_path, existing_sales):
     standalone = SemanticPlanFileTools(tmp_path)
     first = standalone.write_semantic_model_plan_file("sales", {"summary": "Standalone plan"})
