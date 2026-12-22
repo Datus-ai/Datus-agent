@@ -1821,3 +1821,60 @@ async def test_configurable_node_retries_unrestored_live_snapshot_before_reset(
         assert node.semantic_plan_file_tool.turn_cancelled is False
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["resume", "cancel-and-resume"])
+async def test_configurable_node_releases_reconciled_checkpoint_before_next_turn(
+    real_agent_config, mock_llm_create, ops_case_model, cancelled
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    target = ops_case_model
+    root = Path(real_agent_config.project_root)
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [target.relative_to(root).as_posix(), ".datus/semantic-model-plans/**"],
+            },
+        ),
+    )
+    node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    try:
+        await node._before_stream(ctx)
+        session = node._semantic_authoring_session
+        state = session.osi_target_state
+        original = target.read_bytes()
+        select_plan_model(state, target, target.stem)
+        plan = node.semantic_plan_file_tool.write_semantic_model_plan_file(
+            target.stem, {"summary": "Update case count"}
+        )
+        assert plan.success == 1, plan.error
+        plan_path = root / plan.result["path"]
+        reconciled = original.replace(b"Live case count", b"Reconciled case count")
+        state.record_artifact_snapshot(target, original)
+        target.write_bytes(reconciled)
+        state.record_selected_write()
+        session._reconciled_sha256 = state.artifact_sha256
+        if cancelled:
+            node.semantic_plan_file_tool.cancel_turn()
+            await node.cancel_semantic_authoring()
+        result = node._build_success_result(ctx)
+        assert result.success is True, result.error
+
+        await node._before_stream(ctx)
+
+        assert target.read_bytes() == reconciled
+        assert not state.artifact_snapshot_path
+        assert state.artifact_snapshot_content is None
+        assert not session._reconciled_sha256
+        assert json.loads(plan_path.read_text())["plan"]["execution"] == "completed"
+    finally:
+        await node.aclose()
