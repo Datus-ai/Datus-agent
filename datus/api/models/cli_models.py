@@ -157,8 +157,8 @@ class ChatInput(BaseModel):
     def validate_message(self):
         if self.messages is not None:
             self.message = "\n\n".join(part.payload.content for part in self.messages if part.type == "markdown")
-            if not self.message.strip() and not any(part.type == "image" for part in self.messages):
-                raise ValueError("messages must contain text or an image")
+            if not self.message.strip() and not any(part.type != "markdown" for part in self.messages):
+                raise ValueError("messages must contain text or an attachment")
         elif not self.message.strip():
             raise ValueError("message or messages is required")
         return self

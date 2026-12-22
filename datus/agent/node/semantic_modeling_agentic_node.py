@@ -140,7 +140,7 @@ class _LegacySemanticModelingRetryPolicy(NoRetryPolicy):
         blocker_code = payload.get("blocker_code")
         if self.node.execution_mode != "workflow":
             if isinstance(response_content, str) and not response_content.strip():
-                return True
+                return self.node._needs_blank_response_retry(ctx)
             if not self.node.authoring_session.has_net_changes() or status in ("blocked", "skipped"):
                 return False
         if status == "blocked" and blocker_code not in _SUPPORTED_SEMANTIC_MODELING_BLOCKERS:
@@ -373,14 +373,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         if self._delivery_denied():
             if self.execution_mode == "workflow":
                 return NoRetryPolicy()
-            return SemanticModelingResultRetryPolicy(
-                lambda ctx: (
-                    not self.semantic_plan_file_tool.turn_cancelled
-                    and isinstance(ctx.response_content, str)
-                    and not ctx.response_content.strip()
-                ),
-                delivery_available=False,
-            )
+            return SemanticModelingResultRetryPolicy(self._needs_blank_response_retry, delivery_available=False)
         if SEMANTIC_DELIVERY_TOOL not in self._visible_tool_names():
             return _LegacySemanticModelingRetryPolicy(self)
         return SemanticModelingResultRetryPolicy(self._needs_delivery_confirmation)
@@ -393,6 +386,14 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             == PermissionLevel.DENY
         )
 
+    def _needs_blank_response_retry(self, ctx: StreamRunContext) -> bool:
+        return (
+            not self.semantic_plan_file_tool.turn_cancelled
+            and isinstance(ctx.response_content, str)
+            and not ctx.response_content.strip()
+            and (self.semantic_plan_file_tool.saved_plan_path is None or self.authoring_session.has_delivery_work())
+        )
+
     def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
         session = self.authoring_session
         return (
@@ -402,7 +403,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 self.execution_mode == "workflow"
                 or session.has_net_changes()
                 or session.has_pending_kb_reconcile()
-                or (isinstance(ctx.response_content, str) and not ctx.response_content.strip())
+                or self._needs_blank_response_retry(ctx)
             )
         )
 
@@ -448,6 +449,9 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         delivery_target = self.osi_target_state.selected is not None and (
             net_changes or self.authoring_session.has_pending_kb_reconcile()
         )
+        plan_path = self.semantic_plan_file_tool.saved_plan_path
+        if interactive and plan_path and not response_content and not self.authoring_session.has_delivery_work():
+            response_content = "Saved the semantic model plan."
         if (
             submission is None
             and interactive
@@ -459,6 +463,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 response=response_content if isinstance(response_content, str) else json.dumps(response_content),
                 tokens_used=tokens_used,
                 semantic_models=[],
+                plan_path=plan_path,
             )
         if interactive and changed and (invalid or status != "generated"):
             progress = payload.get("output") or response_content or "No final response was received."
@@ -503,6 +508,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             error=response_content if status == "blocked" else None,
             response=response_content,
             semantic_models=semantic_model_files,
+            plan_path=plan_path,
             tokens_used=int(tokens_used),
             status=status,
             blocker_code=payload.get("blocker_code"),

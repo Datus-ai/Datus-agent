@@ -27,6 +27,16 @@ class ImagePayload(AttachmentPayload):
     height: int = Field(gt=0, le=2048)
 
 
+class TextFilePayload(AttachmentPayload):
+    fileName: str = Field(min_length=1, max_length=255)
+    size: int = Field(gt=0)
+
+
+class TextFileMessageContent(BaseModel):
+    type: Literal["text_file"]
+    payload: TextFilePayload
+
+
 class MarkdownMessageContent(BaseModel):
     type: Literal["markdown"]
     payload: MarkdownPayload
@@ -37,7 +47,9 @@ class ImageMessageContent(BaseModel):
     payload: ImagePayload
 
 
-ChatMessageContent = Annotated[MarkdownMessageContent | ImageMessageContent, Field(discriminator="type")]
+ChatMessageContent = Annotated[
+    MarkdownMessageContent | ImageMessageContent | TextFileMessageContent, Field(discriminator="type")
+]
 
 
 class PreparedChatMessage(str):

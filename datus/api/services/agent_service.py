@@ -35,7 +35,10 @@ logger = get_logger(__name__)
 # Valid tool categories and their methods, derived from tool classes in datus-agent.
 # Matches GenSQLAgenticNode._setup_tool_pattern() categories.
 
-_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {"get_query_metrics_result"}
+_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {
+    "get_query_metrics_result",
+    "list_existing_osi_semantic_models",
+}
 
 VALID_TOOL_METHODS: dict[str, set[str]] = {
     "db_tools": set(DBFuncTool.all_tools_name()),
@@ -155,6 +158,7 @@ SUBAGENT_TOOL_REFERENCE: dict[str, dict[str, Any]] = {
             "semantic_tools.get_query_metrics_result",
             "semantic_tools.attribute_metrics",
             "semantic_tools.attribute_dimensions",
+            "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
             "reference_template_tools.*",

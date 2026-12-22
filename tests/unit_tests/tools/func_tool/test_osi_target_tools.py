@@ -630,6 +630,36 @@ def test_list_reports_a_model_inline_in_a_mapping_instead_of_missing(tmp_path):
     assert state.selected is None
 
 
+def test_scoped_inventory_distinguishes_yaml_diagnostics_and_refreshes_scope(tmp_path, monkeypatch):
+    config, models, ontology = _config_with_ontology(tmp_path)
+    repairable, broken, hidden = (models / name for name in ("repair.yml", "broken.yml", "hidden.yml"))
+    mapping = ontology / "allowed.mapping.yml"
+    _write_model(repairable, name="repairable_orders")
+    broken.write_text("datasets: [\n")
+    hidden.write_text("hidden_diagnostic: [\n")
+    _write_mapping(mapping, model_name="inline_orders")
+    _write_mapping(ontology / "hidden.mapping.yml", model_name="hidden_model")
+    monkeypatch.setattr(semantic_authoring, "validate_osi_authoring_document", lambda _: "Invalid dataset fields")
+    allowed = {repairable, broken, mapping}
+    tools = OsiSemanticModelTargetTools(config, path_allowed=allowed.__contains__)
+
+    inventory = tools.list_existing_osi_semantic_models().result
+
+    assert inventory["status"] == "repairable"
+    assert inventory["files_scanned"] == 2
+    assert {issue["code"] for issue in inventory["issues"]} == {"invalid_yaml", "invalid_dosi_model"}
+    assert [model["semantic_model_name"] for model in inventory["repairable_semantic_models"]] == ["repairable_orders"]
+    assert inventory["inline_mapping_models"] == [
+        {"semantic_model_name": "inline_orders", "mapping_file": "subject/ontology/allowed.mapping.yml"}
+    ]
+    assert "hidden" not in str(inventory)
+
+    allowed.difference_update({repairable, broken})
+    narrowed = tools.list_existing_osi_semantic_models().result
+    assert narrowed["status"] == "inline_in_mapping"
+    assert narrowed["issues"] == narrowed["repairable_semantic_models"] == []
+
+
 def test_a_mapping_that_names_a_plain_model_leaves_authoring_unchanged(tmp_path):
     config, model_dir, ontology_dir = _config_with_ontology(tmp_path)
     _write_model(model_dir / "northstar.yml", name="northstar")
