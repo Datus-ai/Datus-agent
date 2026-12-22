@@ -73,8 +73,8 @@ class InsertMessageInput(BaseModel):
             if len(text) > 4000:
                 raise ValueError("Joined Markdown message must be at most 4000 characters")
             self.message = text
-            if not self.message.strip() and not any(part.type == "image" for part in self.messages):
-                raise ValueError("messages must contain text or an image")
+            if not self.message.strip() and not any(part.type != "markdown" for part in self.messages):
+                raise ValueError("messages must contain text or an attachment")
         elif not self.message:
             raise ValueError("message or messages is required")
         return self
