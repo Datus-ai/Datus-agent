@@ -1711,3 +1711,31 @@ async def test_modeling_retries_unrestored_snapshot_before_reset(real_agent_conf
         assert node.semantic_plan_file_tool.turn_cancelled is False
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_modeling_releases_reconciled_checkpoint_before_next_turn(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = b"name: orders\ndescription: Original orders\n"
+    reconciled = b"name: orders\ndescription: Reconciled orders\n"
+    target.write_bytes(reconciled)
+    state = node.osi_target_state
+    select_plan_model(state, target, "orders")
+    state.record_artifact_snapshot(target, original)
+    node.authoring_session._reconciled_sha256 = state.artifact_sha256
+    node.input = SemanticNodeInput(user_message="Start the next modeling turn")
+
+    try:
+        await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+        assert target.read_bytes() == reconciled
+        assert not state.artifact_snapshot_path
+        assert state.artifact_snapshot_content is None
+        assert not node.authoring_session._reconciled_sha256
+    finally:
+        await node.aclose()

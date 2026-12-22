@@ -226,7 +226,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         logger.info("Setup %s tools for %s: %s", len(self.tools), self.NODE_NAME, [tool.name for tool in self.tools])
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
-        if self.osi_target_state.artifact_snapshot_path:
+        if self.osi_target_state.artifact_snapshot_path and not self.authoring_session._reconciled_sha256:
             try:
                 self.authoring_session.rollback()
             finally:

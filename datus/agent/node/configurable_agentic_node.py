@@ -404,11 +404,16 @@ class ConfigurableAgenticNode(AgenticNode):
         self._semantic_draft_completed = False
         if (session := self._semantic_authoring_session) is not None:
             if self._semantic_draft is None and session.osi_target_state.artifact_snapshot_path:
-                try:
-                    self._rollback_authoring()
-                finally:
-                    if session.osi_target_state.artifact_snapshot_path:
-                        raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
+                if session._reconciled_sha256:
+                    self._record_plan_outcome(session, completed=True)
+                else:
+                    try:
+                        self._rollback_authoring()
+                    finally:
+                        if session.osi_target_state.artifact_snapshot_path:
+                            raise RuntimeError(
+                                "Could not restore the semantic model snapshot before starting a new turn."
+                            )
             session.begin_turn()
         elif (writer := getattr(self, "semantic_plan_file_tool", None)) is not None:
             writer.reset_turn()
@@ -1024,7 +1029,12 @@ class ConfigurableAgenticNode(AgenticNode):
         if self._semantic_turn_cancelled:
             error = self.semantic_plan_file_tool.cancel_error
             session = self._semantic_authoring_session
-            if not error and session is not None and session.osi_target_state.artifact_snapshot_path:
+            if (
+                not error
+                and session is not None
+                and session.osi_target_state.artifact_snapshot_path
+                and not session._reconciled_sha256
+            ):
                 error = "Could not restore the semantic model snapshot after cancelling the plan."
             return ConfigurableNodeResult(
                 success=error is None, response=error or SEMANTIC_PLAN_CANCELLED, error=error, tokens_used=tokens_used
