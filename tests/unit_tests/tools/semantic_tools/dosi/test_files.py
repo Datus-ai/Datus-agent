@@ -10,6 +10,8 @@ from datus.agent.node.semantic_authoring import inspect_osi_semantic_model_inven
 from datus.api.services.database_service import DatasourceService
 from datus.storage.semantic_model.artifact_file import artifact_revision
 from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetTools
+from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.files import _file_config, file_engine
@@ -120,7 +122,62 @@ def test_inventory_reads_historical_model_without_rewriting_disk(project):
     result = inspect_osi_semantic_model_inventory(config)
     assert [item["semantic_model_name"] for item in result["models"]] == ["shop"]
     assert path.read_bytes() == before
-    assert sorted(p.name for p in path.parent.iterdir() if p.name.startswith(".")) == []
+    assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+
+
+@pytest.fixture
+def bound_historical_workspace(project):
+    root, path, config = project
+    targets = OsiSemanticModelTargetTools(config)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    inventory = targets.list_existing_osi_semantic_models()
+    assert inventory.success == 1, inventory.error
+    candidate = inventory.result["semantic_models"][0]
+    bound = targets.bind_osi_semantic_model_target(semantic_model_file=candidate["semantic_model_file"])
+    assert bound.success == 1, bound.error
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    tool = SemanticModelFilesystemTools(
+        root_path=str(root), current_node="semantic_modeling", osi_target_state=targets.target_state
+    )
+    return tool.workspace, path, before
+
+
+@pytest.mark.parametrize("operation", ["upsert", "delete"])
+def test_rejected_dataset_change_preserves_bound_legacy_file(bound_historical_workspace, operation):
+    workspace, path, before = bound_historical_workspace
+    editor = SemanticModelEditingTools(workspace)
+
+    if operation == "upsert":
+        result = editor.upsert_osi_datasets(
+            str(path),
+            [{"name": "orders", "source": "orders", "fields": []}],
+        )
+    else:
+        result = editor.delete_osi_datasets(str(path), ["orders"])
+
+    assert result.success == 0
+    assert result.result["written"] is False
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    workspace.target_state.require_selected_revision(path)
+
+
+@pytest.mark.parametrize("operation", ["delete_metric", "ensure_uids"])
+def test_metric_mutation_uses_bound_legacy_file_revision(bound_historical_workspace, operation):
+    workspace, path, before = bound_historical_workspace
+
+    if operation == "delete_metric":
+        result = SemanticModelEditingTools(workspace).delete_osi_metrics(str(path), ["revenue"])
+        assert result.success == 1, result.error
+        assert result.result["deleted"] == ["revenue"]
+        assert yaml.safe_load(path.read_bytes())["metrics"] == []
+    else:
+        assert workspace.ensure_metric_uids(str(path)) == {"revenue": "tz4a98xxat96iws9zmbrgj3a"}
+        assert yaml.safe_load(path.read_bytes())["metrics"][0]["name"] == "revenue"
+
+    assert yaml.safe_load(path.read_bytes())["version"] == "0.3.0.dev0"
+    workspace.target_state.require_selected_revision(path)
+    assert workspace.rollback_failed_authoring() is True
+    assert path.read_bytes() == before[0]
 
 
 def test_engine_reuse_and_external_historical_replacement(project):

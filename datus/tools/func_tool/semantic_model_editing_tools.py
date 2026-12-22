@@ -189,7 +189,7 @@ class SemanticModelEditingTools:
 
         with (
             self.workspace.identity_mutation_lock(target_path) as directory,
-            semantic_artifact_lock(target_path, load_before_lock=self.workspace.resolve_target is None),
+            semantic_artifact_lock(target_path, load_before_lock=False),
         ):
             guard_error = self.workspace.check_write_target(target_path, create_name)
             if guard_error is not None:
@@ -343,7 +343,7 @@ class SemanticModelEditingTools:
         if not requested:
             return FuncToolResult(success=0, error="dataset_names must contain at least one non-empty name")
 
-        with semantic_artifact_lock(target_path, load_before_lock=self.workspace.resolve_target is None):
+        with semantic_artifact_lock(target_path, load_before_lock=False):
             guard_error = self.workspace.check_write_target(target_path)
             if guard_error is not None:
                 return guard_error

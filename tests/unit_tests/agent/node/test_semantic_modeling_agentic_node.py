@@ -702,6 +702,38 @@ async def test_closing_stream_finishes_parent_cleanup_before_recording_outcome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("save_plan", "pending_kb", "expected"),
+    [(True, False, False), (False, False, True), (True, True, True)],
+    ids=["plan-only", "no-plan", "pending-delivery"],
+)
+async def test_denied_delivery_blank_response_retry(
+    real_agent_config, mock_llm_create, tmp_path, monkeypatch, save_plan, pending_kb, expected
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config)
+    try:
+        monkeypatch.setattr(node, "_delivery_denied", lambda: True)
+        node.semantic_plan_file_tool = plan_writer(tmp_path)
+        if save_plan:
+            node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {"summary": "Review sales"})
+        assert bool(node.semantic_plan_file_tool.saved_plan_path) is save_plan
+        if pending_kb:
+            node.osi_target_state.touched_metric_names = ["revenue"]
+
+        ctx = StreamRunContext(
+            user_input=SemanticNodeInput(user_message="Plan the sales model"),
+            action_history_manager=ActionHistoryManager(),
+            response_content="  \n",
+        )
+        assert node._get_retry_policy().should_retry(ctx) is expected
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
 async def test_retries_unsupported_outcome_once_before_finalizing(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
