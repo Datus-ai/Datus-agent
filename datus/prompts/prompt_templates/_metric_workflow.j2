@@ -1,10 +1,11 @@
 {% set tools = tool_names or [] %}
+{% set can_select_source = metric_datasources is not defined or metric_datasources | length > 1 %}
 {% if "query_metrics" in tools %}
 ## Metric Queries
 
-- `query_metrics` returns continuous result pages. When more rows are needed, continue with the same `result_id`, the page's `next_offset` as `offset`, and `page_size`. Repeat the original `datasource` if specified. Omit all other query arguments. This reads the cached result without executing SQL again; stop once the required rows are available.
+- `query_metrics` returns continuous result pages. When more rows are needed, continue with the same `result_id`, the page's `next_offset` as `offset`, and `page_size`.{% if can_select_source %} Repeat the original `datasource` if specified.{% endif %} Omit all other query arguments. This reads the cached result without executing SQL again; stop once the required rows are available.
 {% if "get_query_metrics_result" in tools %}
-- For a compressed preview or a bounded cached-result read, `get_query_metrics_result` also accepts the same `result_id`. Repeat the original `datasource` if specified. Read only the needed pages, using `offset + returned` while `has_more` is true. If the cache is unavailable, report the gap rather than inventing omitted values.
+- For a compressed preview or a bounded cached-result read, `get_query_metrics_result` also accepts the same `result_id`.{% if can_select_source %} Repeat the original `datasource` if specified.{% endif %} Read only the needed pages, using `offset + returned` while `has_more` is true. If the cache is unavailable, report the gap rather than inventing omitted values.
 {% endif %}
 {% if "get_metric" in tools %}
 - Read each metric with `get_metric` before querying it. Match the user's business meaning, not only its name.

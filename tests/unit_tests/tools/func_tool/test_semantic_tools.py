@@ -3182,10 +3182,11 @@ def test_ungrouped_pages_remain_bound_to_the_executing_datasource(semantic_tools
     assert page.success == 1 and page.result["csv"].splitlines() == ["orders", "13"]
 
 
-def test_empty_group_denies_explicit_current_datasource(grouped_tool):
+@pytest.mark.parametrize("source", ["ns1", None])
+def test_empty_group_denies_current_datasource(grouped_tool, source):
     tool, scope = grouped_tool
     scope.subjects_by_datasource.clear()
-    result = tool.get_dataset("orders", datasource="ns1")
+    result = tool.get_dataset("orders", datasource=source)
     assert not result.success and "outside the subject scope" in result.error
 
 

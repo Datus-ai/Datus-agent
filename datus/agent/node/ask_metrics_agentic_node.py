@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Literal, Optional
+from copy import copy
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional
 
 from datus.tools.registry.contracts import tool_contract
 
@@ -20,8 +22,9 @@ from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionRole, ActionStatus
-from datus.schemas.agent_models import ScopedContext
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput, AskMetricsNodeResult
+from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
+from datus.storage.rag_scope import subject_datasources
 from datus.tools.func_tool import (
     ContextSearchTools,
     DateParsingTools,
@@ -165,13 +168,28 @@ class AskMetricsAgenticNode(AgenticNode):
 
         self._retire_db_func_tool(self.db_func_tool, getattr(self.reference_template_tools, "db_func_tool", None))
         self.tools = []
+        self._tool_transformers_applied = False
+        self.startup_error = None
+        self._metric_target, self._metric_sources, self._metric_scope = self._metric_context()
         self.db_func_tool = None
         self.reference_template_tools = None
+        self.semantic_tools = None
+        self.context_search_tools = None
+        if self._metric_target not in self._metric_sources:
+            self._set_subject_tree_prompt({}, [])
+            return
         sub_agent_name = self.get_node_name()
         tool_patterns = self._configured_tool_patterns()
 
+        # KB readers bind to the configured default at construction. A turn can
+        # pin a different connection without changing the session default.
+        metric_config = self.agent_config
+        if self._metric_target != metric_config.current_datasource:
+            metric_config = copy(metric_config)
+            metric_config.current_datasource = self._metric_target
+
         try:
-            self.context_search_tools = ContextSearchTools(self.agent_config, sub_agent_name=sub_agent_name)
+            self.context_search_tools = ContextSearchTools(metric_config, sub_agent_name=sub_agent_name)
             self._prepare_subject_tree_context()
         except Exception as exc:  # noqa: BLE001
             message = self._record_context_search_degraded(exc)
@@ -181,7 +199,7 @@ class AskMetricsAgenticNode(AgenticNode):
 
         try:
             self.semantic_tools = SemanticTools(
-                agent_config=self.agent_config,
+                agent_config=metric_config,
                 sub_agent_name=sub_agent_name,
                 runtime_db_context_provider=self._semantic_runtime_db_context,
                 **self._semantic_tools_kwargs(),
@@ -214,8 +232,23 @@ class AskMetricsAgenticNode(AgenticNode):
         patterns = [str(item).strip() for item in items if str(item).strip()]
         return patterns or list(self.DEFAULT_TOOLS)
 
-    def _input_database(self) -> Optional[str]:
-        return getattr(self.input, "database", None) if self.input else None
+    def _resolve_turn_context(self, user_input: Any) -> tuple[DatabaseExecutionContext, bool]:
+        """Metric targets are authorized by subject scope, independently of SQL tools."""
+        return resolve_execution_context(
+            self.agent_config, user_input, requested_datasource=getattr(user_input, "datasource", None)
+        )
+
+    def _make_db_tool(self) -> DBFuncTool:
+        context, _ = self._resolve_turn_context(self.input)
+        return DBFuncTool(
+            filesystem_root=self._resolve_workspace_root(),
+            agent_config=self.agent_config,
+            default_datasource=context.datasource
+            if context.datasource != self.agent_config.current_datasource
+            else None,
+            default_database=context.database,
+            sub_agent_name=self.get_node_name(),
+        )
 
     def _setup_tool_pattern(self, pattern: str) -> None:
         try:
@@ -266,6 +299,8 @@ class AskMetricsAgenticNode(AgenticNode):
         method = getattr(tool_instance, method_name)
         if category == "db_tools" and callable(getattr(tool_instance, "to_function_tool", None)):
             tool = tool_instance.to_function_tool(method)
+        elif category in {"semantic_tools", "context_search_tools"}:
+            tool = self._metric_tool(method)
         else:
             tool = trans_to_function_tool(method)
         self._append_tool(tool)
@@ -278,28 +313,14 @@ class AskMetricsAgenticNode(AgenticNode):
             return self.semantic_tools
         if category == "db_tools":
             if not self.db_func_tool:
-                self.db_func_tool = DBFuncTool(
-                    # Same anchor the filesystem tools use, so a path the model got
-                    # from glob resolves identically in load_file_as_table.
-                    filesystem_root=self._resolve_workspace_root(),
-                    agent_config=self.agent_config,
-                    default_database=self._input_database(),
-                    sub_agent_name=sub_agent_name,
-                )
+                self.db_func_tool = self._make_db_tool()
             return self.db_func_tool
         if category == "reference_template_tools":
             if not self.reference_template_tools:
                 db_tool = self.db_func_tool
                 if not db_tool:
                     try:
-                        db_tool = DBFuncTool(
-                            # Same anchor the filesystem tools use, so a path the model got
-                            # from glob resolves identically in load_file_as_table.
-                            filesystem_root=self._resolve_workspace_root(),
-                            agent_config=self.agent_config,
-                            default_database=self._input_database(),
-                            sub_agent_name=sub_agent_name,
-                        )
+                        db_tool = self._make_db_tool()
                         self.db_func_tool = db_tool
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Reference template tools will run without db_tools: %s", exc)
@@ -327,7 +348,12 @@ class AskMetricsAgenticNode(AgenticNode):
         available_tools = getattr(tool_instance, "available_tools", None)
         if not callable(available_tools):
             return
-        for tool in available_tools():
+        tools = (
+            available_tools(tool_factory=self._metric_tool)
+            if tool_instance is self.semantic_tools
+            else available_tools()
+        )
+        for tool in tools:
             self._append_tool(tool)
 
     def _add_available_context_tools(self) -> None:
@@ -336,24 +362,52 @@ class AskMetricsAgenticNode(AgenticNode):
         available_tools = getattr(self.context_search_tools, "available_tools", None)
         if not callable(available_tools):
             return
-        for tool in available_tools():
+        for tool in available_tools(tool_factory=self._metric_tool):
             if getattr(tool, "name", "") == "list_subject_tree":
                 self._add_subject_tree_tool()
             else:
                 self._append_tool(tool)
 
-    def _metric_datasources(self) -> List[str]:
-        """Use only subject groups in the effective (possibly inherited) scope."""
-        scope = self.node_config.get("scoped_context")
-        if not scope:
-            return []
-        groups = ScopedContext.model_validate(scope).subjects_by_datasource or {}
-        return sorted(name for name in groups if name in self.agent_config.services.datasources)
+    def _metric_context(self) -> tuple[str, list[str], dict | None]:
+        context, pinned = self._resolve_turn_context(self.input)
+        target = context.datasource
+        # An untrusted workflow selection cannot grant itself access when no groups are configured.
+        default = target if pinned else self.agent_config.current_datasource
+        sources, config = subject_datasources(self.agent_config, self.get_node_name(), default)
+        scope = config.model_dump(include={"scoped_context", "scoped_kb_path"}) if config else None
+        return target, sorted(sources.intersection(self.agent_config.services.datasources)), scope
+
+    def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
+        if self._metric_context() == (self._metric_target, self._metric_sources, self._metric_scope):
+            return
+        self.setup_tools()
+        self._check_startup()
+        self._populate_tool_registry()
+        if self.proxy_tool_patterns:
+            from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+            apply_proxy_tools(self, self.proxy_tool_patterns, channel=getattr(self, "_proxy_tool_channel", None))
+
+    def _metric_tool(self, method: Callable) -> Tool:
+        if "datasource" not in inspect.signature(method).parameters:
+            return trans_to_function_tool(method)
+        if len(self._metric_sources) <= 1:
+            return trans_to_function_tool(method, excluded_params={"datasource"})
+        tool = trans_to_function_tool(method)
+        properties = tool.params_json_schema["properties"]
+        source = properties["datasource"]
+        source["description"] = "Allowed connection name, or null for the current connection."
+        if "offset" in properties:
+            source["description"] += " Use the original source for pagination."
+        for option in source["anyOf"]:
+            if option.get("type") == "string":
+                option["enum"] = self._metric_sources
+        return tool
 
     def _add_subject_tree_tool(self) -> None:
         # Even a complete startup catalog covers only the current datasource.
-        if self.context_search_tools and (self.subject_tree_mode == "partial" or len(self._metric_datasources()) > 1):
-            self._append_tool(trans_to_function_tool(self.list_subject_tree))
+        if self.context_search_tools and (self.subject_tree_mode == "partial" or len(self._metric_sources) > 1):
+            self._append_tool(self._metric_tool(self.list_subject_tree))
 
     def _append_tool(self, tool: Optional[Tool]) -> None:
         if not tool:
@@ -426,8 +480,13 @@ class AskMetricsAgenticNode(AgenticNode):
         intentionally omitted from this subagent surface.
         """
         entries = self.subject_tree_metric_entries
-        if datasource:
-            tree = self.context_search_tools._metric_subject_tree(datasource=datasource)
+        target, sources, scope = self._metric_context()
+        if (datasource or target) not in sources:
+            return FuncToolResult(success=0, error=f"Datasource '{datasource or target}' is outside the subject scope.")
+        if self.context_search_tools is None:
+            return FuncToolResult(success=0, error="Metric subject tree is unavailable.")
+        if datasource or target != self._metric_target or scope != self._metric_scope:
+            tree = self.context_search_tools._metric_subject_tree(datasource=datasource or target)
             if not tree.success:
                 return tree
             entries = self._extract_subject_tree_metric_entries(tree.result)
@@ -467,6 +526,16 @@ class AskMetricsAgenticNode(AgenticNode):
         return [str(item).strip() for item in values if str(item).strip()]
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
+        target, sources, scope = self._metric_context()
+        if target not in sources:
+            raise DatusException(
+                ErrorCode.COMMON_CONFIG_ERROR, message=f"Datasource '{target}' is outside the subject scope."
+            )
+        # A changed context is checked after _refresh_turn_tools rebuilds its readers.
+        if (target, sources, scope) == (self._metric_target, self._metric_sources, self._metric_scope):
+            self._check_startup()
+
+    def _check_startup(self) -> None:
         if self.startup_error:
             raise DatusException(
                 code=ErrorCode.COMMON_CONFIG_ERROR,
@@ -484,7 +553,7 @@ class AskMetricsAgenticNode(AgenticNode):
         import hashlib
 
         meta = super()._system_prompt_snapshot_meta(prompt_version)
-        catalog = json.dumps([self._metric_datasources(), self.subject_tree_prompt], ensure_ascii=False)
+        catalog = json.dumps([self._metric_sources, self.subject_tree_prompt], ensure_ascii=False)
         meta["metric_catalog_sha256"] = hashlib.sha256(catalog.encode()).hexdigest()
         return meta
 
@@ -494,7 +563,7 @@ class AskMetricsAgenticNode(AgenticNode):
             "rules": self.node_config.get("rules", []),
             "agent_description": self.node_config.get("agent_description", ""),
             "subject_tree_mode": self.subject_tree_mode,
-            "metric_datasources": self._metric_datasources(),
+            "metric_datasources": self._metric_sources,
             "subject_tree_count": len(self.subject_tree_metric_entries),
             "subject_tree_prompt": self.subject_tree_prompt,
             "subject_tree_prompt_limit": self.subject_tree_prompt_limit,
@@ -508,7 +577,8 @@ class AskMetricsAgenticNode(AgenticNode):
             from datus.utils.node_utils import build_datasource_prompt_context
 
             context.update(build_datasource_prompt_context(self.agent_config))
-            context["db_name"] = context.get("datasource")
+            context["datasource"] = self._metric_target
+            context["db_name"] = self._metric_target
 
         version_value = prompt_version if prompt_version not in (None, "") else self.node_config.get("prompt_version")
         version = None if version_value in (None, "") else str(version_value)

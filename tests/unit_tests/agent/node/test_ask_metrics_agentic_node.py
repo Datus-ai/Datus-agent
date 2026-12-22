@@ -799,6 +799,8 @@ class TestAskMetricsAgenticNode:
 
         assert node.context_search_tools is None
         assert node.subject_tree_mode == "none"
+        tree = node.list_subject_tree(datasource=real_agent_config.current_datasource)
+        assert not tree.success and "unavailable" in tree.error
         assert [tool.name for tool in node.tools] == [
             "list_metrics",
             "get_metric",

@@ -644,6 +644,10 @@ class DBFuncTool(BulkQueryTools):
         """Get the primary/default connector (for backward compatibility)."""
         return self._primary_connector
 
+    def selected_database(self, datasource: str) -> str:
+        """Return an explicit database binding only for the source that owns it."""
+        return self._default_database if datasource == self._default_datasource else ""
+
     @property
     def routable_datasources(self) -> tuple[str, ...]:
         """Named overrides this tool can route within its configured scope."""
@@ -1524,6 +1528,7 @@ class DBFuncTool(BulkQueryTools):
             "connector_for_execution_context",
             "connector_for_datasource_default",
             "execution_context",
+            "selected_database",
         }
     )
 

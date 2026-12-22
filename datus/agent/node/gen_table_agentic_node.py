@@ -44,7 +44,7 @@ class GenTableAgenticNode(DeliverableAgenticNode):
         from datus.schemas.database_context import (
             EXECUTION_CONTEXT_META_KEY,
             DatabaseExecutionContext,
-            execution_context_for_node,
+            resolve_execution_context,
         )
 
         saved = self.session_manager.load_session_meta(self.session_id, EXECUTION_CONTEXT_META_KEY)
@@ -54,7 +54,9 @@ class GenTableAgenticNode(DeliverableAgenticNode):
             previous = None
         if previous is None or not previous.datasource:
             return "The original table's execution target is unavailable. Establish its exact datasource and database before continuing in a new specialist session."
-        current = execution_context_for_node(self.agent_config, self.input)
+        current, _ = resolve_execution_context(
+            self.agent_config, self.input, requested_datasource=getattr(self.input, "datasource", None)
+        )
         if previous != current:
             return (
                 f"The table session is bound to {previous.identity}, but this turn targets {current.identity}. "

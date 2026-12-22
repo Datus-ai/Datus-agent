@@ -56,21 +56,60 @@ class DatabaseExecutionContext:
 
 
 def execution_context_for_node(agent_config: Any, user_input: Any = None) -> DatabaseExecutionContext:
-    """Use the API's resolved context; retain CLI/workflow input compatibility."""
+    """Return the effective coordinates used for session identity and routing."""
+    context, _ = resolve_execution_context(agent_config, user_input)
+    return context
+
+
+def resolve_execution_context(
+    agent_config: Any, user_input: Any = None, *, requested_datasource: str | None = None, active_database: str = ""
+) -> tuple[DatabaseExecutionContext, bool]:
+    """Resolve a turn without tools. A pinned snapshot also owns explicitly empty fields."""
     getter = getattr(agent_config, "runtime_db_context", None)
-    runtime = getter() if callable(getter) else {}
-    if isinstance(runtime, dict) and runtime:
-        return DatabaseExecutionContext.from_mapping(runtime)
-    datasource = getattr(agent_config, "current_datasource", "") or ""
     try:
-        config = agent_config.current_db_config(datasource)
+        runtime = getter() if callable(getter) else {}
+    except Exception as exc:
+        from datus.utils.loggings import get_logger
+
+        get_logger(__name__).debug("Unable to read runtime database context: %s", exc)
+        runtime = {}
+    runtime = runtime if isinstance(runtime, dict) else {}
+    selected = DatabaseExecutionContext.from_mapping(runtime)
+    if selected.datasource:
+        return selected, True
+
+    current = getattr(agent_config, "current_datasource", "") or ""
+    datasource = (requested_datasource or "").strip() or current
+    if datasource != current:
+        # A partial runtime belongs to the configured source. In particular,
+        # current_db_config(unknown) would silently return that source's config.
+        selected = DatabaseExecutionContext()
+        active_database = ""
+        services = getattr(agent_config, "services", None)
+        if datasource not in (getattr(services, "datasources", None) or {}):
+            return DatabaseExecutionContext(datasource=datasource), False
+    try:
+        config = agent_config.current_db_config(datasource) if datasource else None
     except Exception:
         config = None
-    return DatabaseExecutionContext.from_mapping(
+    database = (
+        getattr(user_input, "database", None)
+        or selected.database
+        or active_database
+        or getattr(config, "database", None)
+    )
+    # Only a workflow choosing a secondary needs its file-derived default.
+    # Existing session identities omit databases inferred from a URI.
+    if datasource != current and not database and config and not getattr(config, "path_pattern", None):
+        default_name = getattr(agent_config, "default_database_name", None)
+        if callable(default_name):
+            database = default_name(datasource)
+    context = DatabaseExecutionContext.from_mapping(
         {
             "datasource": datasource,
-            "catalog": getattr(user_input, "catalog", None) or getattr(config, "catalog", None),
-            "database": getattr(user_input, "database", None) or getattr(config, "database", None),
-            "schema": getattr(user_input, "db_schema", None) or getattr(config, "schema", None),
+            "catalog": getattr(user_input, "catalog", None) or selected.catalog or getattr(config, "catalog", None),
+            "database": database,
+            "schema": getattr(user_input, "db_schema", None) or selected.schema or getattr(config, "schema", None),
         }
     )
+    return context, False

@@ -4,8 +4,8 @@
 
 """``AgenticNode._apply_turn_db_context``: the turn's schema reaches the connector.
 
-The prompt names ``user_input.db_schema`` as the authoritative target, but the
-connector used to keep the datasource's configured schema — so unqualified SQL
+The prompt names the resolved schema as the target, but the connector
+used to keep the datasource's configured schema — so unqualified SQL
 ran somewhere other than where the model was told it would. These tests use a
 real ``BaseSqlConnector`` subclass, because the isolation guarantee lives in its
 ContextVars, not in anything a mock would reproduce.
@@ -24,7 +24,23 @@ from datus_db_core.config import ConnectionConfig
 from datus.agent.node import agentic_node as agentic_node_module
 from datus.agent.node.agentic_node import AgenticNode
 from datus.schemas.action_bus import ActionBus
+from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
 from tests.unit_tests.agent.node.test_agentic_node_template import FakeAgenticNode, FakeInput, _ok_action, _StreamModel
+
+
+def test_requested_source_does_not_inherit_the_active_database():
+    sources = {"west": SimpleNamespace(database="warehouse_west")}
+    config = SimpleNamespace(
+        current_datasource="east", services=SimpleNamespace(datasources=sources), current_db_config=sources.get
+    )
+    context, _ = resolve_execution_context(config, requested_datasource="west", active_database="warehouse_east")
+    assert context == DatabaseExecutionContext(datasource="west", database="warehouse_west")
+
+
+def test_unconfigured_requested_source_keeps_only_its_identity():
+    context, pinned = resolve_execution_context(None, requested_datasource="west", active_database="warehouse_east")
+    assert context == DatabaseExecutionContext(datasource="west")
+    assert not pinned
 
 
 class _PooledConnector(BaseSqlConnector):
@@ -60,6 +76,14 @@ def _node(connector, db_schema: str = "", database: str = "", catalog: str = "")
         db_func_tool=SimpleNamespace(connector=connector),
         input=SimpleNamespace(db_schema=db_schema, database=database, catalog=catalog),
     )
+
+
+def test_pinned_schema_reaches_connector_instead_of_stale_input():
+    connector = _PooledConnector()
+    node = _node(connector, db_schema="previous")
+    node.agent_config = SimpleNamespace(runtime_db_context=lambda: {"datasource": "app", "schema": "selected"})
+    AgenticNode._apply_turn_db_context(node)
+    assert connector.schema_name == "selected"
 
 
 def test_applies_the_turn_schema_but_not_the_database():
@@ -165,20 +189,30 @@ class _RecordingModel(_StreamModel):
 
 
 @pytest.mark.asyncio
-async def test_execute_stream_applies_it_before_the_model_runs():
+@pytest.mark.parametrize("switch_source", [False, True])
+async def test_execute_stream_applies_it_before_the_model_runs(switch_source):
+    previous = _PooledConnector(schema="original")
     connector = _PooledConnector()
     model = _RecordingModel(connector)
-    node = FakeAgenticNode(model)
-    node.db_func_tool = SimpleNamespace(connector=connector)
+
+    class SwitchingNode(FakeAgenticNode):
+        def _refresh_turn_tools(self, ctx):
+            if switch_source:
+                self.db_func_tool = SimpleNamespace(connector=connector)
+
+    node = SwitchingNode(model)
+    node.db_func_tool = SimpleNamespace(connector=previous if switch_source else connector)
     node.input = _DbInput(user_message="hi", db_schema="public")
 
     async def turn():
         async for _ in node.execute_stream():
             pass
+        return previous.schema_name
 
-    await asyncio.create_task(turn())
+    old_schema = await asyncio.create_task(turn())
 
     assert model.schema_at_call == "public"
+    assert old_schema == "original"
 
 
 @pytest.mark.asyncio
