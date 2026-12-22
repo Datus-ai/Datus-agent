@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -2027,9 +2028,10 @@ async def test_cancelled_plan_restores_published_bundle_before_kb_reconcile(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("swallow_cancellation", [False, True], ids=["propagated-cancel", "swallowed-cancel"])
 @pytest.mark.parametrize("rollback_error", [None, "Bundle rollback failed"], ids=["timeout", "rollback-and-timeout"])
 async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollback(
-    real_agent_config, mock_llm_create, monkeypatch, caplog, rollback_error
+    real_agent_config, mock_llm_create, monkeypatch, rollback_error, swallow_cancellation
 ):
     from types import SimpleNamespace
 
@@ -2039,6 +2041,13 @@ async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollbac
     from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
 
     monkeypatch.setattr(configurable_agentic_node, "_RUNTIME_CLOSE_TIMEOUT", 0.05)
+    monkeypatch.setattr(logging.getLogger(configurable_agentic_node.__name__), "propagate", False)
+    warnings = []
+    monkeypatch.setattr(
+        configurable_agentic_node.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
     node = create_interactive_node(
         "research",
         _configure(
@@ -2059,8 +2068,10 @@ async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollbac
     async def slow_close():
         try:
             await asyncio.sleep(60)
-        finally:
+        except asyncio.CancelledError:
             stopped.append("close interrupted")
+            if not swallow_cancellation:
+                raise
 
     def fail_rollback():
         raise OSError(rollback_error)
@@ -2098,10 +2109,10 @@ async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollbac
     warning = "Plugin runtime close timed out for research"
     expected = f"Cancellation cleanup failed: {rollback_error or warning}"
     assert stopped == ["close interrupted", "close interrupted"]
-    assert caplog.text.count(warning) == 2
     assert failure["success"] == 0, failure
     assert failure["result"]["review_status"] == "cancelled"
     assert failure["result"]["cleanup_failed"] is True
     assert failure["error"] == cancel_error == expected
     assert result.success is False
     assert result.error == expected
+    assert warnings.count(warning) == 2

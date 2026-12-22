@@ -1169,13 +1169,17 @@ class ConfigurableAgenticNode(AgenticNode):
             try:
                 async with deadline:
                     await _await_result(close())
-            except TimeoutError as exc:
+            except TimeoutError:
                 if not deadline.expired():
                     raise
+                timed_out = True
+            else:
+                timed_out = deadline.expired()
+            if timed_out:
                 name = self.get_node_name()
                 logger.warning("Plugin runtime close timed out for %s", name)
                 if raise_on_timeout:
-                    raise TimeoutError(f"Plugin runtime close timed out for {name}") from exc
+                    raise TimeoutError(f"Plugin runtime close timed out for {name}")
 
     async def aclose(self) -> None:
         try:
