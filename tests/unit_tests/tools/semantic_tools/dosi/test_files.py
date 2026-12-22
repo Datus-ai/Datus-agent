@@ -45,11 +45,12 @@ def historical_model():
 
 
 @pytest.fixture
-def project(tmp_path):
+def project(tmp_path, request):
     root = tmp_path / "subject" / "semantic_models"
     model = root / "warehouse" / "shop.yml"
     model.parent.mkdir(parents=True)
-    model.write_text(historical_model())
+    newline = getattr(request, "param", "\n")
+    model.write_bytes(historical_model().replace("\n", newline).encode("utf-8"))
     config = SimpleNamespace(
         current_datasource="warehouse",
         project_root=str(tmp_path),
@@ -199,6 +200,24 @@ def test_valid_raw_edit_upgrades_bound_legacy_file_and_rolls_back(bound_historic
     assert tool.workspace.rollback_failed_authoring() is True
     assert path.read_bytes() == original_content
     state.require_selected_revision(path)
+
+
+@pytest.mark.parametrize("project", ["\r\n"], indirect=True, ids=["crlf"])
+def test_edit_file_matches_multiline_text_read_from_bound_crlf_model(bound_historical_workspace):
+    tool, path, (original_content, _) = bound_historical_workspace
+    read = tool.read_file(str(path))
+    assert read.success == 1, read.error
+    assert "\r\n" in original_content.decode("utf-8")
+    assert read.result == original_content.decode("utf-8").replace("\r\n", "\n")
+
+    result = tool.edit_file(str(path), read.result, read.result.replace("source: orders", "source: sales_orders"))
+
+    assert result.success == 1, result.error
+    assert yaml.safe_load(path.read_bytes())["datasets"][0]["source"] == "sales_orders"
+    assert tool.workspace.target_state.artifact_snapshot_content == original_content
+    assert tool.workspace.rollback_failed_authoring() is True
+    assert path.read_bytes() == original_content
+    tool.workspace.target_state.require_selected_revision(path)
 
 
 @pytest.mark.parametrize("operation", ["upsert", "delete"])

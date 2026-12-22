@@ -144,7 +144,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 return FuncToolResult(success=0, error=f"Path is not a file: {resolved.display}")
             try:
                 original_content = target_path.read_bytes()
-                content = original_content.decode("utf-8")
+                # Match read_file's newline handling while preserving the raw rollback snapshot.
+                content = original_content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                 new_content, error = apply_single_replacement(content, old_string, new_string)
                 if error is not None:
                     return FuncToolResult(success=0, error=error)
