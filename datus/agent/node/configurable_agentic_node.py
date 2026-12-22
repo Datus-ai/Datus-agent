@@ -415,8 +415,8 @@ class ConfigurableAgenticNode(AgenticNode):
                                 "Could not restore the semantic model snapshot before starting a new turn."
                             )
             session.begin_turn()
-        elif (writer := getattr(self, "semantic_plan_file_tool", None)) is not None:
-            writer.reset_turn()
+        elif self.semantic_plan_file_tool is not None:
+            self.semantic_plan_file_tool.reset_turn()
         self.definition.validate_runtime_config()
         self.execution_scope.prepare(None, ctx.user_input)
         await self._refresh_native_tools()
@@ -1170,13 +1170,17 @@ class ConfigurableAgenticNode(AgenticNode):
             try:
                 async with deadline:
                     await _await_result(close())
-            except TimeoutError as exc:
+            except TimeoutError:
                 if not deadline.expired():
                     raise
+                timed_out = True
+            else:
+                timed_out = deadline.expired()
+            if timed_out:
                 name = self.get_node_name()
                 logger.warning("Plugin runtime close timed out for %s", name)
                 if raise_on_timeout:
-                    raise TimeoutError(f"Plugin runtime close timed out for {name}") from exc
+                    raise TimeoutError(f"Plugin runtime close timed out for {name}")
 
     async def aclose(self) -> None:
         try:

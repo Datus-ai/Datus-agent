@@ -1609,7 +1609,7 @@ def test_edit_repairs_unparseable_model_and_keeps_original_bytes_for_rollback(
     broken = baseline + b"broken: [\r\n"
     model.write_bytes(broken)
     node = _authoring_read_node(real_agent_config, "builtin", "interactive")
-    repaired = node.authoring_session.filesystem_func_tool.edit_file(str(model), "broken: [\r\n", "")
+    repaired = node.authoring_session.filesystem_func_tool.edit_file(str(model), "broken: [\n", "")
     assert repaired.success == 1, repaired.error
     assert yaml.safe_load(model.read_bytes())["name"] == "schools"
     assert node.authoring_session.rollback()

@@ -26,7 +26,7 @@ async def prepare_chat_messages(http_request: Request, request) -> None:
 
     if _resolver is not None:
         request.message, request.messages = await _resolver(http_request, request.messages)
-    elif any(part.type == "image" for part in request.messages):
+    elif any(part.type != "markdown" for part in request.messages):
         raise HTTPException(status_code=400, detail="This host does not support chat attachments")
     else:
         request.message = "\n\n".join(part.payload.content for part in request.messages)
