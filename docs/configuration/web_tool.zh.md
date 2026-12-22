@@ -118,7 +118,7 @@ agent:
 
 ## 权限
 
-两个工具同属 `web_tool` 权限类别，在所有内置 profile 中**默认允许**：它们只读取公共互联网，不会发送任何来自你数据库的数据。如需改为确认后执行或禁用，在 `agent.permissions` 下添加规则：
+两个工具同属 `web_tool` 权限类别，在所有内置 profile 中**默认允许**。本地 `web_search` 会将模型提供的查询文本发送给所选的外部搜索服务，其中可能包含智能体从数据库信息中提取或推导的内容。`include_domains` 仅过滤结果域名，不限制查询文本的披露。如需改为确认后执行或禁用工具，在 `agent.permissions` 下添加规则：
 
 ```yaml title="agent.yml"
 agent:
@@ -134,6 +134,8 @@ agent:
 `web_tool.web_search` 搜索公网内容；[`platform_doc_search_tools.search_document`](../knowledge_base/platform_doc.zh.md) 搜索已索引的平台文档。Context key 只配置公网搜索，不改变文档索引或本地检索。
 
 ## 常见问题排查
+
+修改 `agent.yml` 或进程环境中的搜索凭据后，请重启 CLI 或默认 API 服务。默认 API 服务会复用已加载的配置。凭据指纹刷新适用于为请求提供新 `AgentConfig` 的自定义 API 认证提供方。
 
 | 现象 | 原因 / 处理 |
 |---|---|

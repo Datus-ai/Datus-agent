@@ -118,7 +118,7 @@ The local `web_fetch` backend enforces:
 
 ## Permissions
 
-Both tools belong to the `web_tool` permission category and are **allowed by default** in every built-in profile: they only read the public web and send nothing derived from your databases. To require confirmation or disable them, add a rule under `agent.permissions`:
+Both tools belong to the `web_tool` permission category and are **allowed by default** in every built-in profile. Local `web_search` sends model-supplied query text to the selected external search provider; it may include database-derived information available to the agent. `include_domains` filters results, not disclosure of query text. To require confirmation or disable the tools, add a rule under `agent.permissions`:
 
 ```yaml title="agent.yml"
 agent:
@@ -134,6 +134,8 @@ agent:
 `web_tool.web_search` searches the public web. [`platform_doc_search_tools.search_document`](../knowledge_base/platform_doc.md) searches indexed platform documentation. The Context key configures only public web search; document indexing and local retrieval are unchanged.
 
 ## Troubleshooting
+
+After changing search credentials in `agent.yml` or the process environment, restart the CLI or default API server. The default API service reuses its loaded configuration. Credential fingerprint refresh applies to custom API auth providers that supply a fresh `AgentConfig` for the request.
 
 | Symptom | Cause / fix |
 |---|---|
