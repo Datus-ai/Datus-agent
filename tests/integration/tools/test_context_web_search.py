@@ -474,6 +474,7 @@ async def test_native_export_reimport_keeps_model_and_context_credentials_separa
     monkeypatch.setenv("CONTEXT_DEV_API_KEY_2", _KEY)
     received, _ = _load_web_config(tmp_path / "received", agent["document"], providers=agent["providers"])
     result = await _invoke(WebTool(received))
+    received.set_provider_catalog({"providers": {"openai": {"type": "openai", "models": ["gpt-4.1"]}}})
     assert received.resolve_model_ref("openai/gpt-4.1").api_key == "synthetic-model-only-key"
     assert result["success"] == 1
     assert search_service.calls[0]["path"] == "/context"
@@ -767,3 +768,43 @@ async def test_blank_tavily_environment_selects_explicit_context(search_service,
     assert result["success"] == 1
     assert [call["path"] for call in search_service.calls] == ["/context"]
     assert search_service.calls[0]["authorized"] is True
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        {"compact": {"major": {"token_threshold": 0.9}}},
+        {"compact": {"minor": {"mid_turn_token_threshold": 0.75}}},
+        {"services": {"datasources": {"snow": {"type": "snowflake", "secret_cache_ttl_seconds": 300}}}},
+        {"compact": {"major": {"token_threshold": "0.9"}, "minor": {"mid_turn_token_threshold": "0.75"}}},
+    ],
+)
+def test_native_export_preserves_noncredential_token_and_secret_settings(search_service, tmp_path, sections):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    original = yaml.safe_dump(
+        {"agent": {"home": str(tmp_path / "home"), "project_name": "numeric_settings", **sections}}
+    ).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "numeric_settings.zip") as archive:
+        exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
+        bindings = json.loads(archive.read("package_manifest.json"))["env_vars"]
+    assert {name: exported[name] for name in sections} == sections
+    assert bindings == []
+    received, _ = _load_web_config(tmp_path / "received", {}, **sections)
+    assert received.compact.major.token_threshold == 0.9
+    assert received.compact.minor.mid_turn_token_threshold == 0.75
+    if "services" in sections:
+        assert received.services.datasources["snow"].secret_cache_ttl_seconds == 300
+    assert config.read_bytes() == original
+    assert search_service.calls == []
