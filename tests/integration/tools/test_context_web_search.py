@@ -805,6 +805,6 @@ def test_native_export_preserves_noncredential_token_and_secret_settings(search_
     assert received.compact.major.token_threshold == 0.9
     assert received.compact.minor.mid_turn_token_threshold == 0.75
     if "services" in sections:
-        assert received.services.datasources["snow"].secret_cache_ttl_seconds == 300
+        assert received.services.datasources["snow"].extra["secret_cache_ttl_seconds"] == 300
     assert config.read_bytes() == original
     assert search_service.calls == []
