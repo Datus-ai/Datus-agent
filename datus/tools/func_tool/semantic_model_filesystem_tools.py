@@ -52,7 +52,11 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
     def _classify(self, path: str) -> ResolvedPath:
         resolved = self._classify_policy(path)
         # Authoring sessions pin the raw revision before any YAML migration.
-        if self.workspace.resolve_target is not None or resolved.zone != PathZone.INTERNAL:
+        if (
+            self.workspace.resolve_target is not None
+            or self.workspace.target_state is not None
+            or resolved.zone != PathZone.INTERNAL
+        ):
             return resolved
         return super()._classify(path)
 
@@ -106,7 +110,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         """Apply one exact text replacement on an existing model after whole-model validation.
 
         Prefer dataset/metric upserts for those objects; use this for relationships or metadata.
-        Loading a legacy model may upgrade its on-disk format before validation.
+        Standalone edits may upgrade a legacy model during loading.
+        Authoring sessions upgrade a legacy model when the validated edit is saved.
         On validation failure, written=False means the requested replacement was not applied.
 
         Args:
@@ -122,10 +127,13 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         if policy_error is not None:
             return policy_error
         target_path = resolved.resolved
+        target_state = self.workspace.target_state
 
         with (
             self.workspace.identity_mutation_lock(target_path) as directory,
-            semantic_artifact_lock(target_path, load_before_lock=self.workspace.resolve_target is None),
+            semantic_artifact_lock(
+                target_path, load_before_lock=target_state is None and self.workspace.resolve_target is None
+            ),
         ):
             guard_error = self.workspace.check_write_target(target_path)
             if guard_error is not None:
@@ -161,7 +169,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI semantic model: {exc}")
 
-            selected = self.workspace.target_state.selected if self.workspace.target_state is not None else None
+            selected = target_state.selected if target_state is not None else None
             if selected and selected["semantic_model_name"] and document.get("name") != selected["semantic_model_name"]:
                 return FuncToolResult(
                     success=0,
@@ -190,8 +198,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:
-                if self.workspace.target_state is not None:
-                    self.workspace.target_state.record_artifact_snapshot(target_path, original_content)
+                if target_state is not None:
+                    target_state.record_artifact_snapshot(target_path, original_content)
                 atomic_write_text(target_path, new_content)
             except OSError as exc:
                 return FuncToolResult(success=0, error=f"Cannot update {resolved.display}: {exc}")
