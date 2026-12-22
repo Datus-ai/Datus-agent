@@ -140,7 +140,7 @@ class SemanticModelWorkspace:
     def ensure_metric_uids(self, path: str) -> dict[str, str]:
         """Host-only preparation before final validation; never an LLM tool."""
         target_path = self.resolve_path(path).resolved
-        with semantic_artifact_lock(target_path):
+        with semantic_artifact_lock(target_path, load_before_lock=False):
             self.require_metric_revision(target_path)
             original_content = target_path.read_bytes()
             document = yaml.safe_load(original_content)

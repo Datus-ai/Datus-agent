@@ -968,6 +968,7 @@ async def test_review_incremental_plan_against_selected_model(
             node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
             draft_model = node._semantic_draft.root / relative
             draft_model.write_text(model.read_text().replace("Live case count", "Draft case count"))
+            draft_before_review = draft_model.read_bytes(), draft_model.stat().st_mtime_ns
         await node._refresh_native_tools()
         node.tools = list(node._native_tools)
         apply_semantic_plan_review(node)
@@ -1027,6 +1028,7 @@ async def test_review_incremental_plan_against_selected_model(
         assert fs.grep("Private foreign plan").result["matches"] == []
 
         if use_draft:
+            assert (draft_model.read_bytes(), draft_model.stat().st_mtime_ns) == draft_before_review
             await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
             live_session = node._get_semantic_authoring_session()
             assert live_session.semantic_plan_file_tool is session.semantic_plan_file_tool
@@ -1435,6 +1437,91 @@ datasets:
         assert (node._semantic_draft.root / relative).read_bytes() == baseline
         publish.assert_not_called()
         reconcile.assert_not_called()
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interactive_semantic_plan_only_returns_path_without_publishing(
+    real_agent_config, mock_llm_create, plugin_env
+):
+    from datus.tools.permission.profiles import get_profile
+    from tests.unit_tests.tools.func_tool.test_semantic_plan_file_tools import SALES_YAML
+
+    plugin_env(
+        "private",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+        files={
+            "runtime.py": """
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+        },
+    )
+    config = real_agent_config
+    config.permissions_config = get_profile("dangerous")
+    config.active_profile_name = "dangerous"
+    model = config.path_manager.semantic_model_path(config.current_datasource) / "sales.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(SALES_YAML)
+    original = model.read_bytes(), model.stat().st_mtime_ns
+    node = create_interactive_node(
+        "research",
+        _configure(
+            config,
+            source={"plugin": "private", "agent": "research"},
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+                "submit_semantic_delivery",
+            ],
+            scoped_context={
+                "datasource": config.current_datasource,
+                "project_files": [
+                    model.relative_to(config.project_root).as_posix(),
+                    ".datus/semantic-model-plans/**",
+                ],
+            },
+        ),
+    )
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "sales"}),
+                    MockToolCall("write_semantic_model_plan_file", {"model_name": "sales", "plan_json": {}}),
+                ],
+            ),
+        ]
+    )
+    try:
+        actions = await _run(node, "Save a plan only")
+        result = actions[-1].output
+        assert result["success"] is True, result
+        written = mock_llm_create.tool_results[-1]["output"]
+        assert written["success"] == 1, written["error"]
+        assert result["plan_path"] == written["result"]["path"]
+        assert (model.read_bytes(), model.stat().st_mtime_ns) == original
+        assert not node._semantic_draft.published
+
+        mock_llm_create.reset(responses=[MockLLMResponse(content="Ready for your review.")])
+        followup = (await _run(node, "Is it ready?"))[-1].output
+        assert followup["success"] is True
+        assert followup["plan_path"] is None
     finally:
         await node.aclose()
 

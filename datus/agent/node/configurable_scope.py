@@ -438,7 +438,8 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
             return resolved
         if not self.execution_scope.allows_file(resolved.resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
-        return super()._classify(path)
+        # Classifying a reference must leave the selected artifact revision intact.
+        return resolved
 
     def _walk_files(self, seed, include_pattern: str = ""):
         for path in super()._walk_files(seed, include_pattern):
@@ -554,7 +555,10 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
                 report_search_paths=self.report_search_paths,
             )
 
-    def _classify(self, path: str):
+    def _classify(self, path: str) -> ResolvedPath:
+        return self._classify_policy(path)
+
+    def _classify_policy(self, path: str) -> ResolvedPath:
         resolved = super()._classify(path)
         if self._references is not None or resolved.resolved.is_dir():
             return resolved

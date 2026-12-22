@@ -1452,6 +1452,10 @@ class SubAgentTaskTool:
                 # The SDK stringifies tool results before saving them or sending them
                 # to the model. Keep timestamps in the partial trace readable on replay.
                 result_payload = to_jsonable_python(output_payload)
+            if output_payload is not None and (plan_path := output_payload.get("plan_path")) is not None:
+                result_payload["plan_path"] = plan_path
+            else:
+                result_payload.pop("plan_path", None)
             if session_id:
                 result_payload["session_id"] = session_id
             if subagent_type:
@@ -1522,6 +1526,7 @@ class SubAgentTaskTool:
                         "blocker_code",
                         "skip_reason",
                         "business_validation",
+                        "plan_path",
                         "validation",
                         "reconciliation",
                     )
