@@ -24,6 +24,18 @@ class SemanticPlanReviewContext:
     decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
+def _cancel_cleanup_failure(error: str) -> dict[str, Any]:
+    return FuncToolResult(
+        success=0,
+        error=error,
+        result={
+            "review_status": "cancelled",
+            "cleanup_failed": True,
+            "next_action": "Cancellation cleanup failed. Inform the user and do not write further edits.",
+        },
+    ).model_dump()
+
+
 def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext | None = None) -> None:
     """Use the existing tool-result channel for Accept/Cancel, never for content.
 
@@ -44,6 +56,9 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
         return
 
     async def invoke(tool_ctx, args_str):
+        if cancel_error := writer.cancel_error:
+            return _cancel_cleanup_failure(cancel_error)
+
         args, _, error = parse_tool_args(args_str, tool_name=PLAN_WRITER)
         required = {"model_name", "plan_json"}
         if error or not required <= args.keys() or args.keys() - required - {"semantic_model_file"}:
@@ -88,7 +103,12 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
                     writer.cancel_turn()
                     discard = getattr(node, "cancel_semantic_authoring", None)
                     if discard is not None:
-                        await discard()
+                        try:
+                            await discard()
+                        except Exception as exc:
+                            writer.record_cancel_error(f"Cancellation cleanup failed: {str(exc) or type(exc).__name__}")
+                if cancel_error := writer.cancel_error:
+                    return _cancel_cleanup_failure(cancel_error)
                 return FuncToolResult(
                     result={
                         "review_status": "cancelled",

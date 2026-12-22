@@ -668,6 +668,7 @@ class SemanticPlanFileTools:
         self._write_lock = RLock()
         self._review_commits: set[asyncio.Task[FuncToolResult]] = set()
         self._pending_outcomes = pending_outcomes if pending_outcomes is not None else {}
+        self._cancel_error: str | None = None
         self.reset_turn()
 
     def reset_turn(self) -> None:
@@ -676,6 +677,7 @@ class SemanticPlanFileTools:
             self._baseline: tuple[str | None, dict] | None = None
             self._accepting_reviews = True
             self.turn_cancelled = False
+            self._cancel_error = None
             self._plan_id: str | None = None
             self._revision = 0
             self._saved: PreparedSemanticPlan | None = None
@@ -683,6 +685,13 @@ class SemanticPlanFileTools:
 
     def cancel_turn(self) -> None:
         self.turn_cancelled = True
+
+    @property
+    def cancel_error(self) -> str | None:
+        return self._cancel_error
+
+    def record_cancel_error(self, error: str) -> None:
+        self._cancel_error = error
 
     def require_open_turn(self) -> None:
         if self.turn_cancelled:

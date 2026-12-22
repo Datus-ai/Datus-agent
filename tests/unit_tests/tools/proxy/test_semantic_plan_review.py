@@ -427,3 +427,64 @@ async def test_invalid_review_decisions_cannot_write(tmp_path, decision):
     await node.tool_channel.publish("call-1", decision)
     assert (await running)["success"] == 0
     assert not (tmp_path / preview["filePath"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_cancel_cleanup_failure_reaches_sse_and_later_calls(tmp_path):
+    node = node_for(tmp_path)
+    writer = node.semantic_plan_file_tool
+    locked_at_cleanup = []
+
+    async def fail_cleanup():
+        locked_at_cleanup.append(writer.turn_cancelled)
+        raise RuntimeError("Could not restore snapshot")
+
+    node.cancel_semantic_authoring = fail_cleanup
+    apply_semantic_plan_review(node)
+    decision = {"success": 0, "result": {"review_status": "cancelled"}}
+    first, preview = await start_review(node)
+    pending, _ = await start_review(node, call_id="pending")
+    try:
+        await node.tool_channel.publish("call-1", decision)
+        failure = await asyncio.wait_for(first, 5)
+        await node.tool_channel.publish("pending", decision)
+        assert await asyncio.wait_for(pending, 5) == failure
+        repeated = await asyncio.wait_for(
+            node.tools[0].on_invoke_tool(
+                SimpleNamespace(tool_call_id="later"), '{"model_name":"sales","plan_json":{}}'
+            ),
+            5,
+        )
+        assert repeated == failure
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    assert locked_at_cleanup == [True]
+    assert writer.turn_cancelled is True
+    assert "Could not restore snapshot" in failure["error"]
+    assert writer.cancel_error == failure["error"]
+    assert failure["success"] == 0
+    assert failure["result"] == {
+        "review_status": "cancelled",
+        "cleanup_failed": True,
+        "next_action": "Cancellation cleanup failed. Inform the user and do not write further edits.",
+    }
+
+    completion = ActionHistory(
+        action_id="complete_call-1",
+        action_type="tool_result",
+        role=ActionRole.TOOL,
+        status=ActionStatus.FAILED,
+        input={"function_name": node.tools[0].name},
+        output={"raw_output": json.dumps(failure)},
+    )
+    event = action_to_sse_event(completion, 1, completion.action_id)
+    card = event.data.payload.content[0].payload
+    assert card["callToolId"] == "call-1"
+    assert card["result"] == {key: failure[key] for key in ("success", "error", "result")}
+    assert not (tmp_path / preview["filePath"]).exists()
+    assert not node.tool_review_previews
+    writer.reset_turn()
+    assert writer.cancel_error is None
+    assert writer.turn_cancelled is False

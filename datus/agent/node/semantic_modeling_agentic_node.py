@@ -229,6 +229,12 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         logger.info("Setup %s tools for %s: %s", len(self.tools), self.NODE_NAME, [tool.name for tool in self.tools])
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
+        if self.osi_target_state.artifact_snapshot_path:
+            try:
+                self.authoring_session.rollback()
+            finally:
+                if self.osi_target_state.artifact_snapshot_path:
+                    raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
         self.authoring_session.reset_completion()
         self.semantic_plan_file_tool.reset_turn()
@@ -413,9 +419,13 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
         if self.semantic_plan_file_tool.turn_cancelled:
+            error = self.semantic_plan_file_tool.cancel_error
+            if not error and self.osi_target_state.artifact_snapshot_path:
+                error = "Could not restore the semantic model snapshot after cancelling the plan."
             return SemanticModelingNodeResult(
-                success=True,
-                response=SEMANTIC_PLAN_CANCELLED,
+                success=error is None,
+                response=error or SEMANTIC_PLAN_CANCELLED,
+                error=error,
                 tokens_used=self._extract_total_tokens(ctx.get_run_actions()),
             )
         if outcome := self.authoring_session.repeat_failure_outcome(self.execution_mode):
