@@ -1156,11 +1156,11 @@ class AgentConfig:
         _missing = object()
         tavily_key_raw = document_raw.pop("tavily_api_key", _missing)
         if tavily_key_raw is _missing:
-            self.tavily_api_key = os.environ.get("TAVILY_API_KEY") or None
+            self.tavily_api_key = (os.environ.get("TAVILY_API_KEY") or "").strip() or None
         elif tavily_key_raw is None:
             self.tavily_api_key = None
         else:
-            resolved = resolve_env(str(tavily_key_raw))
+            resolved = resolve_env(str(tavily_key_raw)).strip()
             if not resolved or "<MISSING:" in resolved:
                 self.tavily_api_key = None
             else:
