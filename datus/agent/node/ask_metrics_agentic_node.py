@@ -54,6 +54,7 @@ class AskMetricsAgenticNode(AgenticNode):
     ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME = "ask_metrics"
+    HIDE_SINGLE_DATASOURCE = True
     result_class = AskMetricsNodeResult
     SUBJECT_TREE_PROMPT_LIMIT = 100
     #: Tool calls whose successful result can become the node's final structured answer.
@@ -391,7 +392,7 @@ class AskMetricsAgenticNode(AgenticNode):
     def _metric_tool(self, method: Callable) -> Tool:
         if "datasource" not in inspect.signature(method).parameters:
             return trans_to_function_tool(method)
-        if len(self._metric_sources) <= 1:
+        if self.HIDE_SINGLE_DATASOURCE and len(self._metric_sources) <= 1:
             return trans_to_function_tool(method, excluded_params={"datasource"})
         tool = trans_to_function_tool(method)
         properties = tool.params_json_schema["properties"]

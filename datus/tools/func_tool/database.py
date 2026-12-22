@@ -646,6 +646,8 @@ class DBFuncTool(BulkQueryTools):
 
     def selected_database(self, datasource: str) -> str:
         """Return an explicit database binding only for the source that owns it."""
+        if self._db_manager is None and (not self._default_datasource or datasource == self._default_datasource):
+            return self._active_database_of(self._primary_connector)
         return self._default_database if datasource == self._default_datasource else ""
 
     @property
