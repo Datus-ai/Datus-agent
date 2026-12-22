@@ -8,6 +8,9 @@ execution:
         - datus/main.py
         - datus/api/__init__.py
         - datus/api/deps.py
+        - datus/api/auth/__init__.py
+        - datus/api/services/datus_service.py
+        - datus/api/services/datus_service_cache.py
         - datus/storage/__init__.py
         - datus/api/routes/__init__.py
         - datus/api/routes/kb_routes.py

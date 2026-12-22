@@ -33,10 +33,12 @@ _ROW = {"title": "SQLite SELECT", "url": "https://sqlite.org/lang_select.html", 
 @pytest.fixture
 def search_service(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     """Keep the real Requests transport; route only the expected origins locally."""
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
     state = SimpleNamespace(
         mode="ok",
+        expected_key=_KEY,
         payload={"results": [{**_ROW, "highlights": ["SELECT syntax"]}]},
         calls=[],
         wire=[],
@@ -57,7 +59,7 @@ def search_service(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
                 {
                     "path": self.path,
                     "body": json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
-                    "authorized": self.headers.get("Authorization") == "Bearer " + _KEY,
+                    "authorized": self.headers.get("Authorization") == "Bearer " + state.expected_key,
                 }
             )
             if state.mode == "timeout":
@@ -381,7 +383,7 @@ async def test_loaded_invalid_context_credential_never_exposes_search(search_ser
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "", "${UNSET_TAVILY_SEARCH_KEY}", "prefix-${UNSET_TAVILY_SEARCH_KEY}"])
+@pytest.mark.parametrize("value", [None, "", "   ", "${UNSET_TAVILY_SEARCH_KEY}", "prefix-${UNSET_TAVILY_SEARCH_KEY}"])
 async def test_loaded_disabled_tavily_selects_context_despite_ambient_key(search_service, tmp_path, monkeypatch, value):
     monkeypatch.setenv("TAVILY_API_KEY", "synthetic-other-service-key")
     monkeypatch.delenv("UNSET_TAVILY_SEARCH_KEY", raising=False)
@@ -673,3 +675,94 @@ def test_native_export_preserves_disabled_values_and_numeric_ports(search_servic
     assert before.services.datasources["pg"].port == after.services.datasources["pg"].port
     assert config.read_bytes() == original
     assert search_service.calls == []
+
+
+@pytest.mark.asyncio
+async def test_native_auth_cache_refreshes_context_credentials(search_service, tmp_path):
+    """Hot configuration changes reach the native tool through the official service dependency."""
+    import httpx
+    from fastapi import FastAPI
+
+    from datus.api import deps
+    from datus.api.auth import AppContext, HeaderContextProvider
+    from datus.api.deps import ServiceDep
+    from datus.api.services.datus_service_cache import DatusServiceCache
+
+    key_a, key_b = _KEY, _KEY + "-rotated"
+    choices = {"initial": key_a, "rotate": key_b, "disable": None, "enable": key_b, "same": key_b}
+    configs = {
+        revision: AgentConfig(
+            nodes={},
+            home=str(tmp_path),
+            project_root=str(tmp_path),
+            skip_init_dirs=True,
+            document={"tavily_api_key": None, "context_dev_api_key": key},
+        )
+        for revision, key in choices.items()
+    }
+
+    class Snapshots(HeaderContextProvider):
+        async def authenticate(self, request):
+            return AppContext(project_id="web-search-project", config=configs[request.headers["X-Test-Revision"]])
+
+    app = FastAPI()
+    cache = DatusServiceCache(max_size=1)
+
+    @app.post("/native-host/search")
+    async def search(svc: ServiceDep):
+        tools = {tool.name: tool for tool in WebTool(svc.agent_config).available_tools()}
+        result = None
+        if "web_search" in tools:
+            result = await tools["web_search"].on_invoke_tool(
+                None, json.dumps({"keywords": ["SQLite SELECT syntax"], "max_results": 1})
+            )
+        return {
+            "search_exposed": "web_search" in tools,
+            "success": result["success"] if result else None,
+            "facade": id(svc),
+            "task_manager": id(svc.task_manager),
+        }
+
+    names = (
+        "_auth_provider",
+        "_service_cache",
+        "_datasource",
+        "_default_source",
+        "_default_interactive",
+        "_stream_thinking",
+        "_task_manager_factory",
+    )
+    previous = {name: getattr(deps, name) for name in names}
+    rows = []
+    try:
+        deps.init_deps(Snapshots(), cache)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://native-host") as client:
+            for revision, key in choices.items():
+                search_service.expected_key = key or "synthetic-disabled-recipient"
+                before = len(search_service.calls)
+                response = await client.post("/native-host/search", headers={"X-Test-Revision": revision})
+                assert response.status_code == 200
+                body = response.json()
+                calls = search_service.calls[before:]
+                rows.append({**body, "calls": len(calls), "authorized": calls[-1]["authorized"] if calls else None})
+    finally:
+        for name, value in previous.items():
+            setattr(deps, name, value)
+        await cache.shutdown()
+
+    assert [row["search_exposed"] for row in rows] == [True, True, False, True, True]
+    assert [row["calls"] for row in rows] == [1, 1, 0, 1, 1]
+    assert [row["authorized"] for row in rows] == [True, True, None, True, True]
+    assert [row["success"] for row in rows] == [1, 1, None, 1, 1]
+    assert rows[-1]["facade"] == rows[-2]["facade"]
+    assert len({row["task_manager"] for row in rows}) == 1
+
+
+@pytest.mark.asyncio
+async def test_blank_tavily_environment_selects_explicit_context(search_service, tmp_path, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", " \t ")
+    config, _ = _load_web_config(tmp_path, {"context_dev_api_key": _KEY})
+    result = await _invoke(WebTool(config))
+    assert result["success"] == 1
+    assert [call["path"] for call in search_service.calls] == ["/context"]
+    assert search_service.calls[0]["authorized"] is True
