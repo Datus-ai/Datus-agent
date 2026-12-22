@@ -9,6 +9,8 @@ execution:
         - datus/api/__init__.py
         - datus/api/deps.py
         - datus/api/auth/__init__.py
+        - datus/api/auth/context.py
+        - datus/api/auth/header_context_provider.py
         - datus/api/services/datus_service.py
         - datus/api/services/datus_service_cache.py
         - datus/storage/__init__.py
