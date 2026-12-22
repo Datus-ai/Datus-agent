@@ -565,14 +565,16 @@ class ConfigurableAgenticNode(AgenticNode):
             session.discard_cancelled_delivery()
         await self.semantic_plan_file_tool.finish_review_commits()
         draft = self._semantic_draft
+        rollback_failed = True
         try:
             await asyncio.to_thread(self._rollback_authoring)
+            rollback_failed = False
         finally:
             if draft is not None and not draft.published:
                 draft.close()
             if self._runtime is not None:
                 try:
-                    await self._close_runtime()
+                    await self._close_runtime(raise_on_timeout=not rollback_failed)
                 finally:
                     self._runtime = None
                     self._runtime_initialized = False
@@ -729,6 +731,10 @@ class ConfigurableAgenticNode(AgenticNode):
             return
         if draft is not None and draft.published:
             draft.rollback()
+            state = session.osi_target_state
+            if state.artifact_snapshot_path:
+                original = state.artifact_snapshot_content if state.artifact_snapshot_existed else None
+                state.record_artifact_rollback(original)
         else:
             session.rollback()
             if draft is None and session.osi_target_state.artifact_snapshot_path:
@@ -1148,17 +1154,20 @@ class ConfigurableAgenticNode(AgenticNode):
         if False:  # pragma: no cover - async generator protocol
             yield
 
-    async def _close_runtime(self) -> None:
+    async def _close_runtime(self, *, raise_on_timeout: bool = False) -> None:
         close = getattr(self._runtime, "close", None)
         if close:
             deadline = asyncio.timeout(_RUNTIME_CLOSE_TIMEOUT)
             try:
                 async with deadline:
                     await _await_result(close())
-            except TimeoutError:
+            except TimeoutError as exc:
                 if not deadline.expired():
                     raise
-                logger.warning("Plugin runtime close timed out for %s", self.get_node_name())
+                name = self.get_node_name()
+                logger.warning("Plugin runtime close timed out for %s", name)
+                if raise_on_timeout:
+                    raise TimeoutError(f"Plugin runtime close timed out for {name}") from exc
 
     async def aclose(self) -> None:
         try:
