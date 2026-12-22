@@ -1088,6 +1088,7 @@ class _PlaceholderAllocator:
         self._by_value: Dict[str, str] = {}
         self._used: Dict[str, str] = {}
         self._reserved: Set[str] = set()
+        self._default_fingerprints: Dict[str, str] = {}
         self._seen: Set[Tuple[str, str]] = set()
 
     def reserve(self, tree: Any) -> None:
@@ -1110,6 +1111,15 @@ class _PlaceholderAllocator:
     def keep_preexisting(self, value: str, config_path: str) -> None:
         match = _PLACEHOLDER_RE.match(value)
         if match and match.group(1) not in self._used:
+            # Removed nonempty defaults must not collapse distinct credentials.
+            if not _SAFE_SECRET_PLACEHOLDER_RE.match(value):
+                fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()
+                previous = self._default_fingerprints.setdefault(match.group(1), fingerprint)
+                if previous != fingerprint:
+                    raise PackageError(
+                        "Conflicting credential defaults share an environment variable; "
+                        "use distinct environment variable names."
+                    )
             # Placeholders we allocated ourselves this run re-surface when a
             # later (recursive) pass revisits the same field — skip those.
             self._record(match.group(1), config_path, preexisting=True)
