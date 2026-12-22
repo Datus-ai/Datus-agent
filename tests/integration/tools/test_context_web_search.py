@@ -806,6 +806,8 @@ def test_native_export_preserves_noncredential_token_and_secret_settings(
     received, _ = _load_web_config(tmp_path / "received", {}, **sections)
     assert received.compact.major.token_threshold == 0.9
     assert received.compact.minor.mid_turn_token_threshold == 0.75
-    assert [source.extra["secret_cache_ttl_seconds"] for source in received.services.datasources.values()] == expected_ttls
+    assert [
+        source.extra["secret_cache_ttl_seconds"] for source in received.services.datasources.values()
+    ] == expected_ttls
     assert config.read_bytes() == original
     assert search_service.calls == []
