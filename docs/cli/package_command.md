@@ -149,7 +149,7 @@ agent:
         password: ${STARROCKS_PASSWORD}
 ```
 
-- Existing placeholder variable names are preserved, but nonempty defaults in credential fields and URI passwords are removed. Recipients must bind those credential variables. Empty defaults (`${VAR:-}`) and defaults in noncredential settings are preserved.
+- Whole-value credential placeholders, including URI passwords, keep their variable names but lose nonempty defaults. Recipients must bind those credential variables. Empty defaults (`${VAR:-}`) and defaults in noncredential settings are preserved.
 - Detection is **schema-driven** — the field's role decides, not the value, because a plaintext key and an ordinary string are indistinguishable.
 - Database URIs have only the password component replaced, so host, port and database name survive: `postgresql://svc:${DATUS_DS_PG_URI_PASSWORD}@db.example.com/warehouse`.
 - Plugin profiles are sanitized from each plugin's config schema. A plugin whose schema cannot be loaded degrades to replacing *every* string field, with a warning — safe by default.
@@ -172,7 +172,7 @@ bash scripts/init.sh
 datus-api        # or `datus` for the interactive console
 ```
 
-`init.sh` only warns when a listed environment variable is missing; steps that need it may fail. Bind the credential variables listed in the generated `README.md` before use. Successful export or initialization does not verify datasource credentials or connectivity.
+`init.sh` only warns when a listed environment variable is missing; steps that need it may fail. Bind the credential variables listed in the generated `README.md` before use. Successful export or initialization does not guarantee that datasource credentials or connections work.
 
 `init.sh` installs dependencies, then plugins, then rebuilds the knowledge base. It is safe to re-run: pip is idempotent, plugin installs pass `--force`, and the KB steps overwrite. Each step is also available on its own — `scripts/rebuild_kb.sh` is worth re-running after editing the subject YAML.
 
