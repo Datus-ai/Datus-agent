@@ -137,14 +137,74 @@ def bound_historical_workspace(project):
     assert bound.success == 1, bound.error
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     tool = SemanticModelFilesystemTools(
-        root_path=str(root), current_node="semantic_modeling", osi_target_state=targets.target_state
+        root_path=str(root),
+        current_node="semantic_modeling",
+        osi_target_state=targets.target_state,
+        mutation_callback=targets.target_state.record_selected_write,
     )
-    return tool.workspace, path, before
+    return tool, path, before
+
+
+@pytest.mark.parametrize("operation", ["read", "grep"])
+def test_bound_legacy_read_preserves_revision_for_metric_deletion(bound_historical_workspace, operation):
+    tool, path, before = bound_historical_workspace
+
+    result = tool.read_file(str(path)) if operation == "read" else tool.grep("name: shop", str(path.parent))
+
+    assert result.success == 1, result.error
+    assert "name: shop" in str(result.result)
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    tool.workspace.target_state.require_selected_revision(path)
+    deleted = SemanticModelEditingTools(tool.workspace).delete_osi_metrics(str(path), ["revenue"])
+    assert deleted.success == 1, deleted.error
+    assert deleted.result["deleted"] == ["revenue"]
+
+
+@pytest.mark.parametrize(
+    ("old_string", "new_string", "error"),
+    [
+        ("source: missing", "source: orders", "old_string not found"),
+        ("SUM(orders.amount)", "ROW_NUMBER() OVER (ORDER BY orders.amount)", "window_in_metric"),
+        ("name: shop", "name: other_shop", "The selected semantic model name must remain 'shop'"),
+    ],
+    ids=["missing-text", "invalid-metric", "changed-name"],
+)
+def test_rejected_raw_edit_preserves_bound_legacy_file(bound_historical_workspace, old_string, new_string, error):
+    tool, path, before = bound_historical_workspace
+
+    result = tool.edit_file(str(path), old_string, new_string)
+
+    assert result.success == 0
+    assert error in result.error
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    tool.workspace.target_state.require_selected_revision(path)
+
+
+def test_valid_raw_edit_upgrades_bound_legacy_file_and_rolls_back(bound_historical_workspace):
+    tool, path, (original_content, _) = bound_historical_workspace
+    state = tool.workspace.target_state
+
+    result = tool.edit_file(str(path), "source: orders", "source: sales_orders")
+
+    assert result.success == 1, result.error
+    edited = yaml.safe_load(path.read_bytes())
+    assert (edited["version"], edited["name"], edited["datasets"][0]["source"]) == (
+        "0.3.0.dev0",
+        "shop",
+        "sales_orders",
+    )
+    assert state.artifact_snapshot_content == original_content
+    assert state.touched_metric_names == []
+    state.require_selected_revision(path)
+    assert tool.workspace.rollback_failed_authoring() is True
+    assert path.read_bytes() == original_content
+    state.require_selected_revision(path)
 
 
 @pytest.mark.parametrize("operation", ["upsert", "delete"])
 def test_rejected_dataset_change_preserves_bound_legacy_file(bound_historical_workspace, operation):
-    workspace, path, before = bound_historical_workspace
+    tool, path, before = bound_historical_workspace
+    workspace = tool.workspace
     editor = SemanticModelEditingTools(workspace)
 
     if operation == "upsert":
@@ -163,7 +223,8 @@ def test_rejected_dataset_change_preserves_bound_legacy_file(bound_historical_wo
 
 @pytest.mark.parametrize("operation", ["delete_metric", "ensure_uids"])
 def test_metric_mutation_uses_bound_legacy_file_revision(bound_historical_workspace, operation):
-    workspace, path, before = bound_historical_workspace
+    tool, path, before = bound_historical_workspace
+    workspace = tool.workspace
 
     if operation == "delete_metric":
         result = SemanticModelEditingTools(workspace).delete_osi_metrics(str(path), ["revenue"])

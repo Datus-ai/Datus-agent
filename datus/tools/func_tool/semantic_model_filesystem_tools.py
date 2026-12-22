@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """Restricted file operations for OSI semantic-model authoring."""
 
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
@@ -20,7 +21,7 @@ from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.metric_identity import metric_definitions, prepare_metric_uids
 from datus.utils.memory_loader import apply_single_replacement
-from datus.utils.ossie_format import upgrade_document
+from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
 
 
 class SemanticModelFilesystemTools(FilesystemFuncTool):
@@ -50,7 +51,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
     def _classify(self, path: str) -> ResolvedPath:
         resolved = self._classify_policy(path)
-        if resolved.zone == PathZone.INTERNAL:
+        if resolved.zone == PathZone.INTERNAL and self.workspace.target_state is None:
             return super()._classify(path)
         return resolved
 
@@ -104,7 +105,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         """Apply one exact text replacement on the selected target after whole-model validation.
 
         Prefer dataset/metric upserts for those objects; use this for relationships or metadata.
-        Loading a legacy model may upgrade its on-disk format before validation.
+        Standalone edits may upgrade a legacy model during loading.
+        Authoring sessions upgrade a legacy model when the validated edit is saved.
         On validation failure, written=False means the requested replacement was not applied.
 
         Args:
@@ -120,8 +122,12 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         if policy_error is not None:
             return policy_error
         target_path = resolved.resolved
+        target_state = self.workspace.target_state
 
-        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
+        with (
+            self.workspace.identity_mutation_lock(target_path) as directory,
+            semantic_artifact_lock(target_path, load_before_lock=target_state is None),
+        ):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -130,7 +136,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
             if not target_path.is_file():
                 return FuncToolResult(success=0, error=f"Path is not a file: {resolved.display}")
             try:
-                content = target_path.read_text(encoding="utf-8")
+                original_content = target_path.read_bytes()
+                content = original_content.decode("utf-8")
                 new_content, error = apply_single_replacement(content, old_string, new_string)
                 if error is not None:
                     return FuncToolResult(success=0, error=error)
@@ -144,22 +151,25 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 original_document = yaml.safe_load(content)
             except yaml.YAMLError:
                 original_document = None
+            if isinstance(original_document, dict) and original_document.get("version") == LEGACY_VERSION:
+                with suppress(ValueError):
+                    upgrade_document(original_document)
 
             if not isinstance(document, dict):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
-            selected = self.workspace.target_state.selected if self.workspace.target_state is not None else None
-            if selected is not None and document.get("name") != selected["semantic_model_name"]:
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        f"The selected semantic model name must remain {selected['semantic_model_name']!r}; "
-                        f"the edit would declare {document.get('name')!r}. "
-                        "Keep the exact name returned by the target tool and edit descriptive metadata instead."
-                    ),
-                    result={"written": False, "semantic_model_file": resolved.display},
-                )
             try:
                 upgraded = upgrade_document(document)
+                selected = target_state.selected if target_state is not None else None
+                if selected is not None and document.get("name") != selected["semantic_model_name"]:
+                    return FuncToolResult(
+                        success=0,
+                        error=(
+                            f"The selected semantic model name must remain {selected['semantic_model_name']!r}; "
+                            f"the edit would declare {document.get('name')!r}. "
+                            "Keep the exact name returned by the target tool and edit descriptive metadata instead."
+                        ),
+                        result={"written": False, "semantic_model_file": resolved.display},
+                    )
                 identities_changed = prepare_metric_uids(document, original_document or {})
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
@@ -177,8 +187,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                     result={"written": False, "semantic_model_file": resolved.display},
                 )
             try:
-                if self.workspace.target_state is not None:
-                    self.workspace.target_state.record_artifact_snapshot(target_path, content.encode("utf-8"))
+                if target_state is not None:
+                    target_state.record_artifact_snapshot(target_path, original_content)
                 atomic_write_text(target_path, new_content)
             except OSError as exc:
                 return FuncToolResult(success=0, error=f"Cannot update {resolved.display}: {exc}")
