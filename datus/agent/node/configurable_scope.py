@@ -555,7 +555,10 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
                 report_search_paths=self.report_search_paths,
             )
 
-    def _classify(self, path: str):
+    def _classify(self, path: str) -> ResolvedPath:
+        return self._classify_policy(path)
+
+    def _classify_policy(self, path: str) -> ResolvedPath:
         resolved = super()._classify(path)
         if self._references is not None or resolved.resolved.is_dir():
             return resolved

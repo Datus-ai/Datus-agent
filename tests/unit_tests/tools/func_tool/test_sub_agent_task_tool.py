@@ -992,16 +992,19 @@ class TestConvertToFuncResult:
         assert result.success == 1
         assert result.result["response"] == "Some content"
 
-    def test_semantic_modeling_failure_preserves_blocker_contract(self, task_tool):
-        output = {
-            "success": False,
-            "error": "Multiple semantic models remain plausible.",
-            "status": "blocked",
-            "blocker_code": "semantic_model_selection_required",
-            "response": "Choose the intended semantic model.",
-            "semantic_models": [],
-            "tokens_used": 73,
-        }
+    @pytest.mark.parametrize("plan_path", [None, ".datus/semantic-model-plans/sales/semantic-model-plan.json"])
+    def test_semantic_modeling_failure_preserves_blocker_contract(self, task_tool, plan_path):
+        from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult
+
+        output = SemanticModelingNodeResult(
+            success=False,
+            error="Multiple semantic models remain plausible.",
+            status="blocked",
+            blocker_code="semantic_model_selection_required",
+            response="Choose the intended semantic model.",
+            tokens_used=73,
+            plan_path=plan_path,
+        ).model_dump()
 
         result = task_tool._convert_to_func_result(
             output,
@@ -1013,19 +1016,28 @@ class TestConvertToFuncResult:
         assert result.result == {
             "status": "blocked",
             "blocker_code": "semantic_model_selection_required",
+            "skip_reason": None,
             "response": "Choose the intended semantic model.",
             "semantic_models": [],
             "tokens_used": 73,
+            "business_validation": [],
             "session_id": "semantic_modeling_session_blocked01",
+            **({"plan_path": plan_path} if plan_path is not None else {}),
         }
 
     def test_configurable_failure_timestamps_are_serializable_without_changing_the_child_trace(self, task_tool):
         timestamp = datetime(2026, 11, 23, 8, 52, 43)
-        output = {"success": False, "error": "Subagent failed.", "action_history": [{"end_time": timestamp}]}
+        output = {
+            "success": False,
+            "error": "Subagent failed.",
+            "action_history": [{"end_time": timestamp}],
+            "plan_path": None,
+        }
 
         result = task_tool._convert_to_func_result(output, configurable=True)
 
         assert result.result["action_history"] == [{"end_time": "2026-11-23T08:52:43"}]
+        assert "plan_path" not in result.result
         assert output["action_history"] == [{"end_time": timestamp}]
 
     def test_markdown_report_result(self, task_tool):

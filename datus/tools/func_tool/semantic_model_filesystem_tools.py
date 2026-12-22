@@ -38,7 +38,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         super().__init__(*args, **kwargs)
         self._plan_files = plan_files
         self.workspace = SemanticModelWorkspace(
-            resolve_path=self._classify,
+            resolve_path=self._classify_policy,
             reject_external_path=self._strict_reject,
             strict=self.strict,
             mutation_guard=self._mutation_guard_error,
@@ -49,6 +49,13 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         )
 
     def _classify(self, path: str) -> ResolvedPath:
+        resolved = self._classify_policy(path)
+        if resolved.zone == PathZone.INTERNAL:
+            return super()._classify(path)
+        return resolved
+
+    def _classify_policy(self, path: str) -> ResolvedPath:
+        """Resolve an authoring path without loading or migrating its model."""
         writer = self._plan_files
         if writer is not None:
             project_path = writer.project_root / Path(path.strip()).expanduser()
@@ -57,7 +64,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 zone = PathZone.WHITELIST if writer.allows_chat_plan_read(project_path) else PathZone.HIDDEN
                 return ResolvedPath(path, project_path, zone, path, read_only=True)
 
-        resolved = super()._classify(path)
+        resolved = self.classify_path_policy(path)
         if (
             writer is not None
             and writer.project_root != self._root_resolved

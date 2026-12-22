@@ -173,7 +173,10 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"datasets_json contains duplicate dataset name: {name}")
             incoming_by_name[name] = dataset
 
-        with self.workspace.identity_mutation_lock(target_path) as directory, semantic_artifact_lock(target_path):
+        with (
+            self.workspace.identity_mutation_lock(target_path) as directory,
+            semantic_artifact_lock(target_path, load_before_lock=False),
+        ):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error
@@ -326,7 +329,7 @@ class SemanticModelEditingTools:
         if not requested:
             return FuncToolResult(success=0, error="dataset_names must contain at least one non-empty name")
 
-        with semantic_artifact_lock(target_path):
+        with semantic_artifact_lock(target_path, load_before_lock=False):
             guard_error = self.workspace.mutation_guard_error(target_path)
             if guard_error is not None:
                 return guard_error

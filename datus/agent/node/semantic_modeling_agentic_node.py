@@ -136,10 +136,7 @@ class _LegacySemanticModelingRetryPolicy(NoRetryPolicy):
         blocker_code = payload.get("blocker_code")
         if self.node.execution_mode != "workflow":
             if isinstance(response_content, str) and not response_content.strip():
-                return (
-                    self.node.semantic_plan_file_tool.saved_plan_path is None
-                    or self.node.authoring_session.has_delivery_work()
-                )
+                return self.node._needs_blank_response_retry(ctx)
             if not self.node.authoring_session.has_net_changes() or status in ("blocked", "skipped"):
                 return False
         if status == "blocked" and blocker_code not in _SUPPORTED_SEMANTIC_MODELING_BLOCKERS:
@@ -361,10 +358,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         if self._delivery_denied():
             if self.execution_mode == "workflow":
                 return NoRetryPolicy()
-            return SemanticModelingResultRetryPolicy(
-                lambda ctx: isinstance(ctx.response_content, str) and not ctx.response_content.strip(),
-                delivery_available=False,
-            )
+            return SemanticModelingResultRetryPolicy(self._needs_blank_response_retry, delivery_available=False)
         if SEMANTIC_DELIVERY_TOOL not in self._visible_tool_names():
             return _LegacySemanticModelingRetryPolicy(self)
         return SemanticModelingResultRetryPolicy(self._needs_delivery_confirmation)
@@ -377,17 +371,20 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             == PermissionLevel.DENY
         )
 
+    def _needs_blank_response_retry(self, ctx: StreamRunContext) -> bool:
+        return (
+            isinstance(ctx.response_content, str)
+            and not ctx.response_content.strip()
+            and (self.semantic_plan_file_tool.saved_plan_path is None or self.authoring_session.has_delivery_work())
+        )
+
     def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
         session = self.authoring_session
         return session.delivery_submission is None and (
             self.execution_mode == "workflow"
             or session.has_net_changes()
             or session.has_pending_kb_reconcile()
-            or (
-                self.semantic_plan_file_tool.saved_plan_path is None
-                and isinstance(ctx.response_content, str)
-                and not ctx.response_content.strip()
-            )
+            or self._needs_blank_response_retry(ctx)
         )
 
     def _stream_stop_requested(self) -> bool:
