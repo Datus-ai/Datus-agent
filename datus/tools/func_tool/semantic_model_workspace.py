@@ -56,6 +56,7 @@ class SemanticModelWorkspace:
         self.target_state = target_state
         self.generation_evidence = generation_evidence
         self.agent_config: Any = None
+        self.write_precondition: Callable[[], None] | None = None
 
     def require_metric_revision(self, path: str | Path) -> None:
         """Require the current bytes of the selected existing or planned model."""
@@ -72,6 +73,11 @@ class SemanticModelWorkspace:
             return self._reject_external_path(resolved)
         if resolved.read_only:
             return FuncToolResult(success=0, error=f"Read-only path: {resolved.display} cannot be modified.")
+        if self.write_precondition is not None:
+            try:
+                self.write_precondition()
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=str(exc))
         return None
 
     def rollback_failed_authoring(self) -> bool:
@@ -140,7 +146,7 @@ class SemanticModelWorkspace:
     def ensure_metric_uids(self, path: str) -> dict[str, str]:
         """Host-only preparation before final validation; never an LLM tool."""
         target_path = self.resolve_path(path).resolved
-        with semantic_artifact_lock(target_path):
+        with semantic_artifact_lock(target_path, load_before_lock=False):
             self.require_metric_revision(target_path)
             original_content = target_path.read_bytes()
             document = yaml.safe_load(original_content)

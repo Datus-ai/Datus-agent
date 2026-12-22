@@ -13,6 +13,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
+from functools import wraps
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
@@ -49,7 +50,11 @@ from datus.schemas.action_history import ActionHistory
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput, ConfigurableNodeResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool.base import parse_tool_args, write_back_tool_args
-from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools, SemanticPlanOutcome
+from datus.tools.func_tool.semantic_plan_file_tools import (
+    SEMANTIC_PLAN_CANCELLED,
+    SemanticPlanFileTools,
+    SemanticPlanOutcome,
+)
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.permission.permission_hooks import CompositeHooks
 from datus.tools.registry.contracts import tool_definition
@@ -180,6 +185,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self.spec = self.definition.spec
         self._uses_semantic_authoring = requests_semantic_authoring(self.spec.tools)
         self._semantic_authoring_session: SemanticAuthoringSession | None = None
+        self.semantic_plan_file_tool: SemanticPlanFileTools | None = None
         self._pending_plan_outcomes: dict[str, SemanticPlanOutcome] = {}
         self._semantic_draft: SemanticAuthoringDraft | None = None
         self._semantic_draft_creating = False
@@ -396,8 +402,21 @@ class ConfigurableAgenticNode(AgenticNode):
                 finally:
                     await self._retire_database_tools(authoring_session=session)
         self._semantic_draft_completed = False
-        if self._semantic_authoring_session is not None:
-            self._semantic_authoring_session.begin_turn()
+        if (session := self._semantic_authoring_session) is not None:
+            if self._semantic_draft is None and session.osi_target_state.artifact_snapshot_path:
+                if session._reconciled_sha256:
+                    self._record_plan_outcome(session, completed=True)
+                else:
+                    try:
+                        self._rollback_authoring()
+                    finally:
+                        if session.osi_target_state.artifact_snapshot_path:
+                            raise RuntimeError(
+                                "Could not restore the semantic model snapshot before starting a new turn."
+                            )
+            session.begin_turn()
+        elif self.semantic_plan_file_tool is not None:
+            self.semantic_plan_file_tool.reset_turn()
         self.definition.validate_runtime_config()
         self.execution_scope.prepare(None, ctx.user_input)
         await self._refresh_native_tools()
@@ -477,7 +496,13 @@ class ConfigurableAgenticNode(AgenticNode):
             tool.__datus_tool_local_only__ = True
             self.tools.append(tool)
         plugin = self.definition.plugin
-        self.tools.extend(bind_plugin_tools(plugin.tool_definitions if plugin else [], self._prepared.tool_bindings))
+        declarations = plugin.tool_definitions if plugin else []
+        write_ids = {tool.tool_id for tool in declarations if tool.access == "write"}
+        bindings = {
+            identity: self._guard_plugin_write(callback) if identity in write_ids else callback
+            for identity, callback in self._prepared.tool_bindings.items()
+        }
+        self.tools.extend(bind_plugin_tools(declarations, bindings))
         if ctx.user_input.plan_mode:
             self._register_plan_mode_tools()
         names = [tool.name for tool in self.tools]
@@ -518,6 +543,43 @@ class ConfigurableAgenticNode(AgenticNode):
         if isinstance(context, SemanticPlanReviewContext):
             apply_semantic_plan_review(self, context=context)
 
+    @property
+    def _semantic_turn_cancelled(self) -> bool:
+        writer = getattr(self, "semantic_plan_file_tool", None)
+        return writer is not None and writer.turn_cancelled
+
+    def _require_open_semantic_turn(self) -> None:
+        if self._semantic_turn_cancelled:
+            raise PermissionError(SEMANTIC_PLAN_CANCELLED)
+
+    def _guard_plugin_write(self, callback: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(callback)
+        def guarded(**arguments: Any) -> Any:
+            self._require_open_semantic_turn()
+            return callback(**arguments)
+
+        return guarded
+
+    async def cancel_semantic_authoring(self) -> None:
+        session = self._semantic_authoring_session
+        if session is not None:
+            session.discard_cancelled_delivery()
+        await self.semantic_plan_file_tool.finish_review_commits()
+        draft = self._semantic_draft
+        rollback_failed = True
+        try:
+            await asyncio.to_thread(self._rollback_authoring)
+            rollback_failed = False
+        finally:
+            if draft is not None and not draft.published:
+                draft.close()
+            if self._runtime is not None:
+                try:
+                    await self._close_runtime(raise_on_timeout=not rollback_failed)
+                finally:
+                    self._runtime = None
+                    self._runtime_initialized = False
+
     async def _refresh_native_tools(self) -> None:
         """Rebind data/RAG tools when the effective scope changes between turns."""
         self.node_config["scoped_context"] = self.execution_scope.effective.model_dump(exclude_none=True)
@@ -534,6 +596,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 self._semantic_authoring_session.semantic_plan_file_tool.retry_pending_outcome()
             await self._retire_database_tools()
             self._semantic_authoring_session = None
+            self.semantic_plan_file_tool = None
             self.context_search_tools = None
             self.semantic_tools = None
             self.filesystem_func_tool = None
@@ -670,6 +733,10 @@ class ConfigurableAgenticNode(AgenticNode):
             return
         if draft is not None and draft.published:
             draft.rollback()
+            state = session.osi_target_state
+            if state.artifact_snapshot_path:
+                original = state.artifact_snapshot_content if state.artifact_snapshot_existed else None
+                state.record_artifact_rollback(original)
         else:
             session.rollback()
             if draft is None and session.osi_target_state.artifact_snapshot_path:
@@ -693,6 +760,7 @@ class ConfigurableAgenticNode(AgenticNode):
         self._semantic_draft_creating = True
         try:
             await self._retire_database_tools()
+            self._require_open_semantic_turn()
             self._semantic_authoring_session = None
             self._semantic_draft = await _create_semantic_draft(self.execution_scope)
         finally:
@@ -736,6 +804,7 @@ class ConfigurableAgenticNode(AgenticNode):
             raise RuntimeError("Begin an isolated draft before publishing a bundle")
         session = self._get_semantic_authoring_session()
         await session.semantic_plan_file_tool.finish_review_commits(close=False)
+        self._require_open_semantic_turn()
         snapshot = session.snapshot()
         receipt = draft.publish(
             arguments.get("files", {}), snapshot["semantic_model_file"], arguments["expected_revision"]
@@ -804,6 +873,8 @@ class ConfigurableAgenticNode(AgenticNode):
         if self._runtime_closed or not self._uses_semantic_authoring:
             raise PermissionError("Semantic authoring is not available on this agent")
         write = operation in {"prepare_artifact", "reconcile_artifact", "complete", "publish"}
+        if write or operation == "begin_draft":
+            self._require_open_semantic_turn()
         native_ids = {tool_definition(tool).tool_id for tool in self._native_tools}
         selected = [tool_definition(tool).tool_id for tool in self.tools if tool_definition(tool).tool_id in native_ids]
         candidates = (
@@ -842,6 +913,8 @@ class ConfigurableAgenticNode(AgenticNode):
         live_path = str(self._semantic_draft.live_path(path)) if self._semantic_draft is not None else path
         await self._authorize_host_tool(candidates[0], {"path": live_path})
         with self.execution_scope.activate():
+            if write:
+                self._require_open_semantic_turn()
             if operation == "inspect_bundle":
                 if self._semantic_draft is None:
                     raise RuntimeError("Begin an isolated draft before inspecting a bundle")
@@ -958,9 +1031,23 @@ class ConfigurableAgenticNode(AgenticNode):
         content = ctx.response_content
         response = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
         tokens_used = self._extract_total_tokens(ctx.get_run_actions())
+        if self._semantic_turn_cancelled:
+            error = self.semantic_plan_file_tool.cancel_error
+            session = self._semantic_authoring_session
+            if (
+                not error
+                and session is not None
+                and session.osi_target_state.artifact_snapshot_path
+                and not session._reconciled_sha256
+            ):
+                error = "Could not restore the semantic model snapshot after cancelling the plan."
+            return ConfigurableNodeResult(
+                success=error is None, response=error or SEMANTIC_PLAN_CANCELLED, error=error, tokens_used=tokens_used
+            )
         if self._stream_stop_requested():
             outcome = self._get_semantic_authoring_session().repeat_failure_outcome(self.execution_mode)
             return ConfigurableNodeResult(**outcome, tokens_used=tokens_used)
+        plan_path = self.semantic_plan_file_tool.saved_plan_path if self.semantic_plan_file_tool is not None else None
         # Use the native selection so filtering a denied tool cannot enable text delivery.
         if self._semantic_delivery_selected():
             session = self._get_semantic_authoring_session()
@@ -978,6 +1065,7 @@ class ConfigurableAgenticNode(AgenticNode):
                     response=delivery["output"],
                     data=delivery,
                     tokens_used=tokens_used,
+                    plan_path=plan_path,
                     status=delivery["status"],
                     blocker_code=delivery["blocker_code"],
                     skip_reason=delivery["skip_reason"],
@@ -986,6 +1074,9 @@ class ConfigurableAgenticNode(AgenticNode):
                 error = "Draft changes were not published."
             elif self.execution_mode == "workflow":
                 error = "No valid semantic delivery was submitted for this turn."
+            elif plan_path:
+                response = response if response.strip() else "Saved the semantic model plan."
+                error = None
             elif not response.strip():
                 error = "The model returned an empty response."
             else:
@@ -993,19 +1084,20 @@ class ConfigurableAgenticNode(AgenticNode):
             if error:
                 response = "\n\n".join(filter(None, [response, error]))
             return ConfigurableNodeResult(
-                success=error is None, error=error, response=response, tokens_used=tokens_used
+                success=error is None, error=error, response=response, tokens_used=tokens_used, plan_path=plan_path
             )
         return ConfigurableNodeResult(
             success=True,
             response=response,
             data=json.loads(response) if self.spec.output.format == "json" else None,
             tokens_used=tokens_used,
+            plan_path=plan_path,
         )
 
     async def _stream_post_build(
         self, ctx: StreamRunContext, result: ConfigurableNodeResult
     ) -> AsyncGenerator[ActionHistory, None]:
-        if self._stream_stop_requested():
+        if self._semantic_turn_cancelled or self._stream_stop_requested():
             return
         formal_delivery = self._semantic_delivery_selected()
         if formal_delivery and self._get_semantic_authoring_session().delivery_submission is None:
@@ -1070,20 +1162,30 @@ class ConfigurableAgenticNode(AgenticNode):
         if False:  # pragma: no cover - async generator protocol
             yield
 
+    async def _close_runtime(self, *, raise_on_timeout: bool = False) -> None:
+        close = getattr(self._runtime, "close", None)
+        if close:
+            deadline = asyncio.timeout(_RUNTIME_CLOSE_TIMEOUT)
+            try:
+                async with deadline:
+                    await _await_result(close())
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                timed_out = True
+            else:
+                timed_out = deadline.expired()
+            if timed_out:
+                name = self.get_node_name()
+                logger.warning("Plugin runtime close timed out for %s", name)
+                if raise_on_timeout:
+                    raise TimeoutError(f"Plugin runtime close timed out for {name}")
+
     async def aclose(self) -> None:
         try:
             if not self._runtime_closed:
                 self._runtime_closed = True
-                close = getattr(self._runtime, "close", None)
-                if close:
-                    deadline = asyncio.timeout(_RUNTIME_CLOSE_TIMEOUT)
-                    try:
-                        async with deadline:
-                            await _await_result(close())
-                    except TimeoutError:
-                        if not deadline.expired():
-                            raise
-                        logger.warning("Plugin runtime close timed out for %s", self.get_node_name())
+                await self._close_runtime()
         finally:
             try:
                 try:

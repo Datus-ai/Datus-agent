@@ -496,8 +496,11 @@ class OsiSemanticModelTargetTools:
 
     @tool_contract(access="read", direct_call=True)
     def list_existing_osi_semantic_models(self) -> FuncToolResult:
-        """Return the live YAML inventory for LLM semantic target selection."""
+        """List existing OSI semantic models and discovery diagnostics in the active datasource and file scope."""
         try:
+            if self.path_allowed is not None:
+                # Scoped readers can outlive a turn or file grant.
+                self.invalidate_inventory()
             inventory = self._inventory()
             models = inventory["models"]
             repairable_models = inventory["recoverable_models"]
@@ -516,6 +519,14 @@ class OsiSemanticModelTargetTools:
                 status, code = "inline_in_mapping", "semantic_model_inline_in_mapping"
             else:
                 status, code = "missing", "semantic_model_required"
+            bound = self.target_state.bound
+            if bound is not None and self.path_allowed is not None:
+                if not any(
+                    model["semantic_model_file"] == bound["semantic_model_file"]
+                    and model["absolute_path"] == bound["absolute_path"]
+                    for model in (*models, *repairable_models)
+                ):
+                    bound = None
             result = {
                 "status": status,
                 "code": code,
@@ -525,9 +536,7 @@ class OsiSemanticModelTargetTools:
                 "repairable_semantic_models": [self._public_candidate(model) for model in repairable_models],
                 "issues": [self._public_issue(issue) for issue in issues],
                 "discovery_warnings": [self._public_issue(warning) for warning in discovery_warnings],
-                "bound_target": (
-                    self._public_candidate(self.target_state.bound) if self.target_state.bound is not None else None
-                ),
+                "bound_target": self._public_candidate(bound) if bound is not None else None,
             }
             if inline_mappings:
                 result["inline_mapping_models"] = [self._public_mapping(mapping) for mapping in inline_mappings]

@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -882,13 +883,14 @@ async def test_rebuilt_plan_tool_preserves_web_review_across_turns(real_agent_co
                     {"success": int(accept), "result": {"review_status": "accepted" if accept else "cancelled"}},
                 )
                 result = await asyncio.wait_for(running, timeout=2)
-                assert bool(result["success"]) is accept
+                assert result["success"] == 1, result
                 if accept:
                     assert result["result"]["review_status"] == "accepted"
                     assert result["result"]["revision"] == turn + 1
                     accepted_paths.add(result["result"]["path"])
                     assert path.read_text() == preview["newText"]
                 else:
+                    assert result["result"]["review_status"] == "cancelled"
                     assert not path.exists()
             finally:
                 running.cancel()
@@ -968,6 +970,7 @@ async def test_review_incremental_plan_against_selected_model(
             node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
             draft_model = node._semantic_draft.root / relative
             draft_model.write_text(model.read_text().replace("Live case count", "Draft case count"))
+            draft_before_review = draft_model.read_bytes(), draft_model.stat().st_mtime_ns
         await node._refresh_native_tools()
         node.tools = list(node._native_tools)
         apply_semantic_plan_review(node)
@@ -1027,6 +1030,7 @@ async def test_review_incremental_plan_against_selected_model(
         assert fs.grep("Private foreign plan").result["matches"] == []
 
         if use_draft:
+            assert (draft_model.read_bytes(), draft_model.stat().st_mtime_ns) == draft_before_review
             await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
             live_session = node._get_semantic_authoring_session()
             assert live_session.semantic_plan_file_tool is session.semantic_plan_file_tool
@@ -1272,7 +1276,8 @@ async def test_published_draft_retries_failed_restoration_on_next_turn(
         await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
         published_bytes = model.read_bytes()
         assert b"Published case count" in published_bytes
-        database = node._get_semantic_authoring_session().db_func_tool
+        live_session = node._get_semantic_authoring_session()
+        database = live_session.db_func_tool
         close = Mock(wraps=database.close)
         monkeypatch.setattr(database, "close", close)
 
@@ -1291,6 +1296,9 @@ async def test_published_draft_retries_failed_restoration_on_next_turn(
                 with pytest.raises(OSError, match="Recovery remains pending"):
                     await node._before_stream(ctx)
         assert model.read_bytes() == published_bytes
+        assert live_session.osi_target_state.artifact_snapshot_path == str(model)
+        assert live_session.osi_target_state.artifact_snapshot_content == baseline
+        assert draft.published[relative] == published_bytes
         await node._before_stream(ctx)
         assert close.call_count == (2 if fail_first else 1)
         assert model.read_bytes() == baseline
@@ -1440,6 +1448,91 @@ datasets:
 
 
 @pytest.mark.asyncio
+async def test_interactive_semantic_plan_only_returns_path_without_publishing(
+    real_agent_config, mock_llm_create, plugin_env
+):
+    from datus.tools.permission.profiles import get_profile
+    from tests.unit_tests.tools.func_tool.test_semantic_plan_file_tools import SALES_YAML
+
+    plugin_env(
+        "private",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+""",
+        files={
+            "runtime.py": """
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+        },
+    )
+    config = real_agent_config
+    config.permissions_config = get_profile("dangerous")
+    config.active_profile_name = "dangerous"
+    model = config.path_manager.semantic_model_path(config.current_datasource) / "sales.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(SALES_YAML)
+    original = model.read_bytes(), model.stat().st_mtime_ns
+    node = create_interactive_node(
+        "research",
+        _configure(
+            config,
+            source={"plugin": "private", "agent": "research"},
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+                "submit_semantic_delivery",
+            ],
+            scoped_context={
+                "datasource": config.current_datasource,
+                "project_files": [
+                    model.relative_to(config.project_root).as_posix(),
+                    ".datus/semantic-model-plans/**",
+                ],
+            },
+        ),
+    )
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "sales"}),
+                    MockToolCall("write_semantic_model_plan_file", {"model_name": "sales", "plan_json": {}}),
+                ],
+            ),
+        ]
+    )
+    try:
+        actions = await _run(node, "Save a plan only")
+        result = actions[-1].output
+        assert result["success"] is True, result
+        written = mock_llm_create.tool_results[-1]["output"]
+        assert written["success"] == 1, written["error"]
+        assert result["plan_path"] == written["result"]["path"]
+        assert (model.read_bytes(), model.stat().st_mtime_ns) == original
+        assert not node._semantic_draft.published
+
+        mock_llm_create.reset(responses=[MockLLMResponse(content="Ready for your review.")])
+        followup = (await _run(node, "Is it ready?"))[-1].output
+        assert followup["success"] is True
+        assert followup["plan_path"] is None
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
 async def test_generated_delivery_requires_changes_in_workflow(real_agent_config, mock_llm_create):
     config = _configure(
         real_agent_config,
@@ -1571,3 +1664,455 @@ def create_runtime(config, host):
             assert result["error"] == (payload["output"] if status == "blocked" else None)
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_plan_discards_isolated_model_and_plugin_drafts(
+    real_agent_config, mock_llm_create, plugin_env, ops_case_model
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import TOOL_PREVIEW_ACTION_TYPE, ActionHistoryManager
+    from datus.tools.permission.profiles import get_profile
+    from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
+
+    plugin_env(
+        "datus-semantic-plugin",
+        """manifest_version: 1
+agents:
+  research:
+    runtime_factory: '{pkg}.runtime:create_runtime'
+    tool_definitions:
+      - tool_id: ontology_tools.upsert_concept
+        description: Write a concept to the private draft.
+        access: write
+        input_schema: {type: object}
+""",
+        files={
+            "runtime.py": """
+class Runtime:
+    def __init__(self, host):
+        self.authoring = host.semantic_authoring
+        self.concepts = []
+
+    async def prepare_turn(self, context):
+        await self.authoring.begin_draft()
+        return {"tool_bindings": {"ontology_tools.upsert_concept": self.upsert_concept}}
+
+    def upsert_concept(self):
+        self.concepts.append("orders")
+        return {"success": 1, "result": list(self.concepts)}
+
+    def draft_state(self):
+        return {"draft_id": str(len(self.concepts)), "has_changes": bool(self.concepts)}
+
+    async def finalize(self, result, context):
+        raise RuntimeError("Cancelled drafts must not enter the plugin finalizer")
+
+    def close(self):
+        self.concepts.clear()
+
+def create_runtime(config, host):
+    return Runtime(host)
+"""
+        },
+    )
+    config = real_agent_config
+    config.active_profile_name = "dangerous"
+    config.permissions_config = get_profile("dangerous")
+    model = ops_case_model
+    relative = str(model.relative_to(config.project_root))
+    baseline = model.read_bytes()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            config,
+            source={"plugin": "datus-semantic-plugin", "agent": "research"},
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+                "filesystem_tools.edit_file",
+                "submit_semantic_delivery",
+            ],
+            scoped_context={
+                "datasource": config.current_datasource,
+                "project_files": [relative, ".datus/semantic-model-plans/**"],
+            },
+        ),
+        execution_mode="workflow",
+    )
+    node.input = ConfigurableNodeInput(user_message="Change the case model and ontology.")
+    node.tool_channel = ReviewChannel()
+    apply_semantic_plan_review(node)
+    write_concept = MockToolCall("upsert_concept", {})
+    edit = MockToolCall(
+        "edit_file", {"path": relative, "old_string": "Live case count", "new_string": "Draft case count"}
+    )
+    submit = MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Ready to publish"})
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content='{"status":"generated","output":"Ready to publish"}',
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": model.stem}),
+                    edit,
+                    write_concept,
+                    submit,
+                    MockToolCall(
+                        "write_semantic_model_plan_file",
+                        {"model_name": model.stem, "plan_json": {"summary": "Case model"}},
+                    ),
+                    write_concept,
+                    edit,
+                    submit,
+                ],
+            )
+        ]
+    )
+    drafts = []
+    reported = []
+    try:
+        async for action in node.execute_stream_with_interactions():
+            if action.action_type != TOOL_PREVIEW_ACTION_TYPE:
+                continue
+            draft_root = node._semantic_draft.root
+            plugin = node._runtime
+            plan = Path(config.project_root) / action.output["preview"]["filePath"]
+            drafts.append(
+                (
+                    draft_root,
+                    plugin,
+                    plan,
+                    (draft_root / relative).read_bytes(),
+                    plugin.draft_state(),
+                    node._semantic_authoring_session.delivery_submission,
+                )
+            )
+            reported.append(
+                await node.tool_channel.publish(
+                    action.action_id, {"success": 0, "result": {"review_status": "cancelled"}}
+                )
+            )
+        assert reported == [True]
+        assert len(drafts) == 1
+        draft_root, plugin, plan, staged_bytes, plugin_draft, submission = drafts[0]
+        assert b"Draft case count" in staged_bytes
+        assert plugin_draft["has_changes"]
+        assert submission["status"] == "generated"
+        assert node.result.success is True
+        assert "cancelled" in node.result.response
+        assert not draft_root.exists()
+        assert not plugin.draft_state()["has_changes"]
+        assert not plan.exists()
+        assert model.read_bytes() == baseline
+        assert node._semantic_authoring_session.delivery_state() == {"delivery": None, "delivery_stale": False}
+        for tool in ("upsert_concept", "edit_file", "submit_semantic_delivery"):
+            results = [entry["output"] for entry in mock_llm_create.tool_results if entry["tool"] == tool]
+            assert [result["success"] for result in results] == [1, 0]
+            assert "cancelled" in results[1]["error"]
+        for operation in ("publish", "reconcile_artifact"):
+            with pytest.raises(PermissionError, match="cancelled"):
+                await node._call_semantic_authoring(operation)
+
+        await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+        assert (node._semantic_draft.root / relative).read_bytes() == baseline
+        assert (await node._host.call_tool("semantic_tools.list_existing_osi_semantic_models", {}))["success"] == 1
+        bound = await node._host.call_tool(
+            "semantic_tools.bind_osi_semantic_model_target", {"semantic_model_name": model.stem}
+        )
+        assert bound["success"] == 1, bound
+        edited = await node._host.call_tool("filesystem_tools.edit_file", edit.arguments)
+        assert edited["success"] == 1, edited
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["snapshot", "cleanup_error"])
+async def test_cancelled_configurable_node_reports_cleanup_failure(real_agent_config, mock_llm_create, source):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": ["subject/**"]},
+        ),
+    )
+    try:
+        node.input = ConfigurableNodeInput(user_message="Cancel the plan")
+        ctx = StreamRunContext(node.input, ActionHistoryManager())
+        await node._before_stream(ctx)
+        writer = node.semantic_plan_file_tool
+        writer.cancel_turn()
+        if source == "snapshot":
+            state = node._semantic_authoring_session.osi_target_state
+            state.artifact_snapshot_path = "orders.yml"
+            expected = "Could not restore the semantic model snapshot"
+        else:
+            expected = "Plugin cleanup could not finish"
+            writer.record_cancel_error(expected)
+
+        result = node._build_success_result(ctx)
+        assert result.success is False
+        assert expected in result.error
+        assert result.response == result.error
+    finally:
+        node._semantic_authoring_session.osi_target_state.clear_artifact_snapshot()
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_configurable_node_retries_unrestored_live_snapshot_before_reset(
+    real_agent_config, mock_llm_create, ops_case_model, monkeypatch
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+    from datus.tools.func_tool import semantic_model_workspace
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    target = ops_case_model
+    relative = target.relative_to(real_agent_config.project_root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        ),
+    )
+    node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    await node._before_stream(ctx)
+    state = node._semantic_authoring_session.osi_target_state
+    original = target.read_bytes()
+    edited = original.replace(b"Live case count", b"Edited case count")
+    target.write_bytes(edited)
+    select_plan_model(state, target, target.stem)
+    state.record_artifact_snapshot(target, original)
+    node.semantic_plan_file_tool.cancel_turn()
+
+    def fail_restore(*args):
+        raise OSError("Temporary snapshot restore failure")
+
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
+                await node._before_stream(ctx)
+            assert target.read_bytes() == edited
+            assert state.artifact_snapshot_path == str(target.resolve())
+            assert state.artifact_snapshot_content == original
+
+        await node._before_stream(ctx)
+        assert target.read_bytes() == original
+        assert not state.artifact_snapshot_path
+        assert node.semantic_plan_file_tool.turn_cancelled is False
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["resume", "cancel-and-resume"])
+async def test_configurable_node_releases_reconciled_checkpoint_before_next_turn(
+    real_agent_config, mock_llm_create, ops_case_model, cancelled
+):
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    target = ops_case_model
+    root = Path(real_agent_config.project_root)
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["bind_osi_semantic_model_target", "write_semantic_model_plan_file"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [target.relative_to(root).as_posix(), ".datus/semantic-model-plans/**"],
+            },
+        ),
+    )
+    node.input = ConfigurableNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    try:
+        await node._before_stream(ctx)
+        session = node._semantic_authoring_session
+        state = session.osi_target_state
+        original = target.read_bytes()
+        select_plan_model(state, target, target.stem)
+        plan = node.semantic_plan_file_tool.write_semantic_model_plan_file(
+            target.stem, {"summary": "Update case count"}
+        )
+        assert plan.success == 1, plan.error
+        plan_path = root / plan.result["path"]
+        reconciled = original.replace(b"Live case count", b"Reconciled case count")
+        state.record_artifact_snapshot(target, original)
+        target.write_bytes(reconciled)
+        state.record_selected_write()
+        session._reconciled_sha256 = state.artifact_sha256
+        if cancelled:
+            node.semantic_plan_file_tool.cancel_turn()
+            await node.cancel_semantic_authoring()
+        result = node._build_success_result(ctx)
+        assert result.success is True, result.error
+
+        await node._before_stream(ctx)
+
+        assert target.read_bytes() == reconciled
+        assert not state.artifact_snapshot_path
+        assert state.artifact_snapshot_content is None
+        assert not session._reconciled_sha256
+        assert json.loads(plan_path.read_text())["plan"]["execution"] == "completed"
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_plan_restores_published_bundle_before_kb_reconcile(
+    real_agent_config, mock_llm_create, ops_case_model
+):
+    import hashlib
+
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+    from datus.schemas.action_history import ActionHistoryManager
+    from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
+
+    model = ops_case_model
+    baseline = model.read_bytes()
+    relative = model.relative_to(real_agent_config.project_root).as_posix()
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=[
+                "list_existing_osi_semantic_models",
+                "bind_osi_semantic_model_target",
+                "write_semantic_model_plan_file",
+            ],
+            scoped_context={"datasource": real_agent_config.current_datasource, "project_files": [relative]},
+        ),
+        execution_mode="workflow",
+    )
+    try:
+        draft = node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+        (draft.root / relative).write_bytes(baseline.replace(b"Live case count", b"Published case count"))
+        session = node._get_semantic_authoring_session()
+        assert session.list_existing_osi_semantic_models().success == 1
+        bound = session.bind_osi_semantic_model_target(semantic_model_name=model.stem)
+        assert bound.success == 1, bound.error
+        await node._publish_semantic_draft({"expected_revision": session.snapshot()["artifact_sha256"]})
+        live_state = node._semantic_authoring_session.osi_target_state
+        assert b"Published case count" in model.read_bytes()
+        assert live_state.artifact_snapshot_path == str(model)
+
+        node.semantic_plan_file_tool.cancel_turn()
+        await node.cancel_semantic_authoring()
+
+        assert model.read_bytes() == baseline
+        assert not draft.published
+        ctx = StreamRunContext(ConfigurableNodeInput(user_message="Cancel the plan"), ActionHistoryManager())
+        result = node._build_success_result(ctx)
+        assert result.success is True, result.error
+        assert result.response == SEMANTIC_PLAN_CANCELLED
+        assert not live_state.artifact_snapshot_path
+        assert live_state.artifact_snapshot_content is None
+        assert live_state.artifact_sha256 == hashlib.sha256(baseline).hexdigest()
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swallow_cancellation", [False, True], ids=["propagated-cancel", "swallowed-cancel"])
+@pytest.mark.parametrize("rollback_error", [None, "Bundle rollback failed"], ids=["timeout", "rollback-and-timeout"])
+async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollback(
+    real_agent_config, mock_llm_create, monkeypatch, rollback_error, swallow_cancellation
+):
+    from types import SimpleNamespace
+
+    from datus.agent.node import configurable_agentic_node
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.schemas.action_history import ActionHistoryManager
+    from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
+
+    monkeypatch.setattr(configurable_agentic_node, "_RUNTIME_CLOSE_TIMEOUT", 0.05)
+    monkeypatch.setattr(logging.getLogger(configurable_agentic_node.__name__), "propagate", False)
+    warnings = []
+    monkeypatch.setattr(
+        configurable_agentic_node.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args if args else msg),
+    )
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["semantic_tools.write_semantic_model_plan_file"],
+            scoped_context={
+                "datasource": real_agent_config.current_datasource,
+                "project_files": [".datus/semantic-model-plans/**"],
+            },
+        ),
+    )
+    node.tool_channel = ReviewChannel()
+    apply_semantic_plan_review(node)
+    node.input = ConfigurableNodeInput(user_message="Review a semantic plan")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    stopped = []
+
+    async def slow_close():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            stopped.append("close interrupted")
+            if not swallow_cancellation:
+                raise
+
+    def fail_rollback():
+        raise OSError(rollback_error)
+
+    try:
+        await node._before_stream(ctx)
+        node._runtime = SimpleNamespace(close=slow_close)
+        tool = next(tool for tool in node.tools if tool.name == "write_semantic_model_plan_file")
+        with monkeypatch.context() as fault:
+            if rollback_error is not None:
+                fault.setattr(node, "_rollback_authoring", fail_rollback)
+            running = asyncio.create_task(
+                tool.on_invoke_tool(
+                    SimpleNamespace(tool_call_id="cancel-review"),
+                    '{"model_name":"schools","plan_json":{"summary":"Review schools"}}',
+                )
+            )
+            try:
+                await asyncio.wait_for(node.tool_channel.waiting.wait(), timeout=5)
+                await node.tool_channel.publish(
+                    "cancel-review", {"success": 0, "result": {"review_status": "cancelled"}}
+                )
+                failure = await asyncio.wait_for(running, timeout=5)
+            finally:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+
+        assert node._runtime is None
+        result = node._build_success_result(ctx)
+        cancel_error = node.semantic_plan_file_tool.cancel_error
+        node._runtime = SimpleNamespace(close=slow_close)
+    finally:
+        await node.aclose()
+
+    warning = "Plugin runtime close timed out for research"
+    expected = f"Cancellation cleanup failed: {rollback_error or warning}"
+    assert stopped == ["close interrupted", "close interrupted"]
+    assert failure["success"] == 0, failure
+    assert failure["result"]["review_status"] == "cancelled"
+    assert failure["result"]["cleanup_failed"] is True
+    assert failure["error"] == cancel_error == expected
+    assert result.success is False
+    assert result.error == expected
+    assert warnings.count(warning) == 2

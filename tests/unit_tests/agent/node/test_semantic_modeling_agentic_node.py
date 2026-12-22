@@ -718,6 +718,51 @@ async def test_closing_stream_finishes_parent_cleanup_before_recording_outcome(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["open", "cancelled"])
+@pytest.mark.parametrize("delivery_denied", [False, True], ids=["delivery-allowed", "delivery-denied"])
+@pytest.mark.parametrize(
+    ("save_plan", "pending_kb", "expected"),
+    [(True, False, False), (False, False, True), (True, True, True)],
+    ids=["plan-only", "no-plan", "pending-delivery"],
+)
+async def test_blank_response_retry_respects_saved_plan_and_cancellation(
+    real_agent_config,
+    mock_llm_create,
+    tmp_path,
+    monkeypatch,
+    save_plan,
+    pending_kb,
+    expected,
+    delivery_denied,
+    cancelled,
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+
+    node = SemanticModelingAgenticNode(agent_config=real_agent_config)
+    try:
+        monkeypatch.setattr(node, "_delivery_denied", lambda: delivery_denied)
+        node.semantic_plan_file_tool = plan_writer(tmp_path)
+        if save_plan:
+            node.semantic_plan_file_tool.write_semantic_model_plan_file("sales", {"summary": "Review sales"})
+        assert bool(node.semantic_plan_file_tool.saved_plan_path) is save_plan
+        if pending_kb:
+            node.osi_target_state.touched_metric_names = ["revenue"]
+
+        if cancelled:
+            node.semantic_plan_file_tool.cancel_turn()
+
+        ctx = StreamRunContext(
+            user_input=SemanticNodeInput(user_message="Plan the sales model"),
+            action_history_manager=ActionHistoryManager(),
+            response_content="  \n",
+        )
+        assert node._get_retry_policy().should_retry(ctx) is (expected and not cancelled)
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
 async def test_retries_unsupported_outcome_once_before_finalizing(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
@@ -1534,3 +1579,199 @@ async def test_truncated_provider_only_suppresses_provider_text(
     finally:
         if configurable:
             await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_parent_chat_completes_after_delegated_plan_review_cancellation(real_agent_config, mock_llm_create):
+    from datus.agent.node.node_factory import create_interactive_node, create_node_input
+    from datus.api.services.action_sse_converter import action_to_sse_event
+    from datus.schemas.action_history import TOOL_PREVIEW_ACTION_TYPE
+    from datus.tools.permission.profiles import get_profile
+    from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
+    from datus.tools.proxy.tool_result_channel import ToolResultChannel
+
+    config = real_agent_config
+    config.agentic_nodes["chat"].update(tools="sub_agent_tools.task", subagents="semantic_modeling")
+    config.permissions_config = get_profile("dangerous")
+    config.active_profile_name = "dangerous"
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model = model_dir / "orders.yaml"
+    original = """version: 0.3.0.dev0
+name: orders
+description: Open orders
+datasets:
+  - name: orders
+    source: main.schools
+    fields:
+      - name: CDSCode
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: CDSCode}]
+"""
+    model.write_text(original)
+    edit = MockToolCall("edit_file", {"path": str(model), "old_string": "Open orders", "new_string": "Closed orders"})
+    planned = MockToolCall(
+        "write_semantic_model_plan_file", {"model_name": "orders", "plan_json": {"summary": "Orders"}}
+    )
+    delivery = MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Changed orders"})
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="I can still help with orders.",
+                tool_calls=[MockToolCall("task", {"type": "semantic_modeling", "prompt": "Model orders"})],
+            ),
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall("list_existing_osi_semantic_models", {}),
+                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "orders"}),
+                    edit,
+                    delivery,
+                    planned,
+                    edit,
+                    MockToolCall("delete_osi_datasets", {"path": str(model), "dataset_names": ["orders"]}),
+                    delivery,
+                    planned,
+                ],
+            ),
+        ]
+    )
+    parent = create_interactive_node(None, config, execution_mode="interactive")
+    parent.input = create_node_input("Model orders", parent)
+    parent.tool_channel = ToolResultChannel()
+    apply_semantic_plan_review(parent)
+    review_ids = []
+    actions = []
+    reported = []
+    try:
+        async for action in parent.execute_stream_with_interactions():
+            actions.append(action)
+            if action.action_type == TOOL_PREVIEW_ACTION_TYPE:
+                review_ids.append(action.action_id)
+                reported.append(
+                    await parent.tool_channel.publish(
+                        action.action_id, {"success": 0, "result": {"review_status": "cancelled"}}
+                    )
+                )
+    finally:
+        await parent.aclose()
+
+    assert len(review_ids) == 1, mock_llm_create.tool_results
+    assert reported == [True]
+    completions = [action for action in actions if action.action_id == f"complete_{review_ids[0]}"]
+    assert len(completions) == 1
+    event = action_to_sse_event(completions[0], 1, completions[0].action_id)
+    card = event.data.payload.content[0].payload
+    assert card["callToolId"] == review_ids[0]
+    assert card["result"]["success"] == 1
+    assert card["result"]["result"]["review_status"] == "cancelled"
+
+    outcomes = {
+        name: [entry["output"] for entry in mock_llm_create.tool_results if entry["tool"] == name]
+        for name in (
+            "edit_file",
+            "delete_osi_datasets",
+            "submit_semantic_delivery",
+            "write_semantic_model_plan_file",
+            "task",
+        )
+    }
+    for name in ("edit_file", "submit_semantic_delivery"):
+        assert [result["success"] for result in outcomes[name]] == [1, 0]
+        assert "cancelled" in outcomes[name][1]["error"]
+    assert "cancelled" in outcomes["delete_osi_datasets"][0]["error"]
+    assert "cancelled" in outcomes["write_semantic_model_plan_file"][1]["error"]
+    assert outcomes["task"][0]["success"] == 1, outcomes["task"]
+    assert parent.result.success is True
+    assert "I can still help with orders." in parent.result.response
+    assert model.read_text() == original
+
+
+@pytest.mark.parametrize("source", ["snapshot", "cleanup_error"])
+def test_cancelled_modeling_reports_cleanup_failure(real_agent_config, mock_llm_create, source):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    writer = node.semantic_plan_file_tool
+    writer.cancel_turn()
+    if source == "snapshot":
+        node.osi_target_state.artifact_snapshot_path = "orders.yml"
+        expected = "Could not restore the semantic model snapshot"
+    else:
+        expected = "Cleanup could not finish"
+        writer.record_cancel_error(expected)
+
+    ctx = StreamRunContext(SemanticNodeInput(user_message="Cancel the plan"), ActionHistoryManager())
+    result = node._build_success_result(ctx)
+    assert result.success is False
+    assert expected in result.error
+    assert result.response == result.error
+
+
+@pytest.mark.asyncio
+async def test_modeling_retries_unrestored_snapshot_before_reset(real_agent_config, mock_llm_create, monkeypatch):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.tools.func_tool import semantic_model_workspace
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = b"name: orders\ndescription: Original orders\n"
+    edited = b"name: orders\ndescription: Edited orders\n"
+    target.write_bytes(edited)
+    state = node.osi_target_state
+    select_plan_model(state, target, "orders")
+    state.record_artifact_snapshot(target, original)
+    node.semantic_plan_file_tool.cancel_turn()
+    node.input = SemanticNodeInput(user_message="Start the next modeling turn")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+
+    def fail_restore(*args):
+        raise OSError("Temporary snapshot restore failure")
+
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
+                await node._before_stream(ctx)
+            assert target.read_bytes() == edited
+            assert state.artifact_snapshot_path == str(target.resolve())
+            assert state.artifact_snapshot_content == original
+
+        await node._before_stream(ctx)
+        assert target.read_bytes() == original
+        assert not state.artifact_snapshot_path
+        assert node.semantic_plan_file_tool.turn_cancelled is False
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_modeling_releases_reconciled_checkpoint_before_next_turn(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from tests.unit_tests.semantic_plan_support import select_plan_model
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "orders.yml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = b"name: orders\ndescription: Original orders\n"
+    reconciled = b"name: orders\ndescription: Reconciled orders\n"
+    target.write_bytes(reconciled)
+    state = node.osi_target_state
+    select_plan_model(state, target, "orders")
+    state.record_artifact_snapshot(target, original)
+    node.authoring_session._reconciled_sha256 = state.artifact_sha256
+    node.input = SemanticNodeInput(user_message="Start the next modeling turn")
+
+    try:
+        await node._before_stream(StreamRunContext(node.input, ActionHistoryManager()))
+        assert target.read_bytes() == reconciled
+        assert not state.artifact_snapshot_path
+        assert state.artifact_snapshot_content is None
+        assert not node.authoring_session._reconciled_sha256
+    finally:
+        await node.aclose()

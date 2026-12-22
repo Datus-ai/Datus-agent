@@ -17,6 +17,7 @@ def _node():
         _semantic_draft_creating=False,
         _semantic_authoring_session=None,
         execution_scope=object(),
+        _require_open_semantic_turn=lambda: None,
         _retire_database_tools=AsyncMock(),
         _refresh_native_tools=AsyncMock(side_effect=RuntimeError("draft constructed")),
     )

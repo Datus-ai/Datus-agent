@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, Iterable, Optional
 
 import yaml
 
+from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
+
 _SEMANTIC_AUTHORING_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _DATUS_EXTENSION_VERSION_TOKEN = "<datus_extension_version>"
 
@@ -71,6 +73,18 @@ def _ontology_dir(agent_config: Any = None) -> Optional[Path]:
         return None
 
 
+def _inventory_path_allowed(path: Path, path_allowed: Callable[[Path], bool] | None) -> bool:
+    if path_allowed is None:
+        return True
+    try:
+        if not path_allowed(path):
+            return False
+        resolved = path.resolve()
+        return resolved == path or path_allowed(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def inline_mapping_models(
     agent_config: Any = None, *, path_allowed: Callable[[Path], bool] | None = None
 ) -> list[Dict[str, Any]]:
@@ -92,7 +106,7 @@ def inline_mapping_models(
         path for pattern in ("*.yml", "*.yaml", "*.json") for path in ontology_dir.glob(pattern) if path.is_file()
     )
     for path in paths:
-        if path_allowed is not None and not path_allowed(path):
+        if not _inventory_path_allowed(path, path_allowed):
             continue
         try:
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -302,7 +316,7 @@ def inspect_osi_semantic_model_inventory(
     paths = sorted(
         path
         for path in {*model_dir.rglob("*.yml"), *model_dir.rglob("*.yaml")}
-        if "metrics" not in path.relative_to(model_dir).parts and (path_allowed is None or path_allowed(path))
+        if "metrics" not in path.relative_to(model_dir).parts and _inventory_path_allowed(path, path_allowed)
     )
     for path in paths:
         relative_path = path.relative_to(model_dir).as_posix()
@@ -321,9 +335,6 @@ def inspect_osi_semantic_model_inventory(
             )
             continue
         try:
-            from datus.tools.semantic_tools.dosi.files import file_engine
-
-            file_engine(absolute_path, agent_config, allow_invalid=True)
             content = absolute_path.read_bytes()
             document = yaml.safe_load(content.decode("utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -336,6 +347,12 @@ def inspect_osi_semantic_model_inventory(
                 }
             )
             continue
+        upgrade_error = None
+        if isinstance(document, dict) and document.get("version") == LEGACY_VERSION:
+            try:
+                upgrade_document(document)
+            except ValueError as exc:
+                upgrade_error = str(exc)
         if not isinstance(document, dict) or "datasets" not in document:
             issues.append(
                 {
@@ -366,7 +383,7 @@ def inspect_osi_semantic_model_inventory(
             "absolute_path": str(absolute_path),
             "artifact_sha256": hashlib.sha256(content).hexdigest(),
         }
-        schema_error = validate_osi_authoring_document(document)
+        schema_error = upgrade_error or validate_osi_authoring_document(document)
         if schema_error:
             issue_code = (
                 "dosi_validator_unavailable"

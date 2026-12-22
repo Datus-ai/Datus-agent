@@ -633,6 +633,9 @@ def standalone_plan_model(path: Path) -> str | None:
     return None
 
 
+SEMANTIC_PLAN_CANCELLED = "The user cancelled the semantic plan. Authoring is closed for this turn."
+
+
 class SemanticPlanFileTools:
     """Store a reviewable plan graph without approving its design."""
 
@@ -663,6 +666,7 @@ class SemanticPlanFileTools:
         self._write_lock = RLock()
         self._review_commits: set[asyncio.Task[FuncToolResult]] = set()
         self._pending_outcomes = pending_outcomes if pending_outcomes is not None else {}
+        self._cancel_error: str | None = None
         self.reset_turn()
 
     def reset_turn(self) -> None:
@@ -670,9 +674,26 @@ class SemanticPlanFileTools:
             self.retry_pending_outcome()
             self._baseline: tuple[str | None, dict] | None = None
             self._accepting_reviews = True
+            self.turn_cancelled = False
+            self._cancel_error = None
             self._plan_id: str | None = None
             self._revision = 0
             self._saved: PreparedSemanticPlan | None = None
+            self.saved_plan_path: str | None = None
+
+    def cancel_turn(self) -> None:
+        self.turn_cancelled = True
+
+    @property
+    def cancel_error(self) -> str | None:
+        return self._cancel_error
+
+    def record_cancel_error(self, error: str) -> None:
+        self._cancel_error = error
+
+    def require_open_turn(self) -> None:
+        if self.turn_cancelled:
+            raise ValueError(SEMANTIC_PLAN_CANCELLED)
 
     def available_tools(self):
         from datus.tools.func_tool import trans_to_function_tool
@@ -842,6 +863,7 @@ class SemanticPlanFileTools:
 
         with self._write_lock:
             try:
+                self.require_open_turn()
                 state = self._target_state
                 if state is None and self._chat_identity is None:
                     return self._prepare_standalone(model_name, plan)
@@ -925,6 +947,7 @@ class SemanticPlanFileTools:
         target = self.project_root / prepared.path
         with self._write_lock:
             try:
+                self.require_open_turn()
                 self._check_plan_path(target)
                 if prepared.model_path is not None:
                     self._check_review_model(prepared.model_path)
@@ -966,6 +989,7 @@ class SemanticPlanFileTools:
                                 success=0,
                                 error="The semantic model changed during review. Start a fresh planning turn.",
                             )
+                    self.require_open_turn()
                     atomic_write_text(target, prepared.new_text)
             except ValueError as exc:
                 return FuncToolResult(success=0, error=str(exc))
@@ -978,6 +1002,7 @@ class SemanticPlanFileTools:
                 self._revision = max(self._revision, prepared.revision)
                 self._saved = prepared
                 self._pending_outcomes.pop(prepared.path, None)
+            self.saved_plan_path = prepared.path
             return FuncToolResult(
                 result={"path": prepared.path, "revision": prepared.revision, "counts": prepared.counts}
             )

@@ -33,3 +33,6 @@ class ConfigurableNodeResult(BaseResult):
     response: str = ""
     data: Any = None
     tokens_used: int = 0
+    plan_path: str | None = Field(
+        default=None, description="Project-relative path of the semantic plan saved this turn."
+    )

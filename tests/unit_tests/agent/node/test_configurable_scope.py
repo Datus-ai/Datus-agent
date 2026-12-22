@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem
+from datus.agent.node.configurable_scope import ConfigurableScope, ScopedAgentFilesystem, ScopedSemanticFilesystem
 from datus.configuration.scoped_context_overrides import effective_subagent
 from datus.schemas.agent_models import ScopedContext, SubAgentConfig
 from datus.schemas.agent_spec import AgentSpec
@@ -105,6 +105,22 @@ def test_project_file_filters_protect_sibling_files_at_every_entrypoint(real_age
         assert "sales.txt" in str(output.result)
         assert "private.txt" not in str(output.result)
     assert private.read_text() == "private revenue"
+
+
+def test_semantic_workspace_respects_project_file_scope(real_agent_config):
+    scope = _scope(real_agent_config, {"project_files": ["public/**"]})
+    relative = "subject/semantic_models/warehouse/private.yml"
+    model = scope.root / relative
+    model.parent.mkdir(parents=True)
+    before = "version: 0.3.0.dev0\nname: private\ndatasets: []\n"
+    model.write_text(before)
+    fs = ScopedSemanticFilesystem(execution_scope=scope, root_path=str(scope.root), strict=True)
+
+    result = fs.edit_file(relative, "name: private", "name: leaked")
+
+    assert result.success == 0
+    assert result.error.startswith("File not found:")
+    assert model.read_text() == before
 
 
 def test_symlink_and_traversal_cannot_escape_a_broad_project_glob(real_agent_config, tmp_path):
