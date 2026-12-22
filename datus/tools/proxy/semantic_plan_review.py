@@ -8,6 +8,7 @@ from agents import FunctionTool
 
 from datus.schemas.action_history import TOOL_PREVIEW_ACTION_TYPE, ActionHistory, ActionRole, ActionStatus
 from datus.tools.func_tool.base import FuncToolResult, parse_tool_args
+from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
 from datus.tools.proxy.tool_result_channel import DEFAULT_RESULT_TIMEOUT, ToolResultChannel
 from datus.tools.registry.contracts import clone_registered_tool
 
@@ -21,6 +22,18 @@ class SemanticPlanReviewContext:
     previews: dict[str, dict[str, Any]] = field(default_factory=dict)
     previous_proposals: dict[str, str] = field(default_factory=dict)
     decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _cancel_cleanup_failure(error: str) -> dict[str, Any]:
+    return FuncToolResult(
+        success=0,
+        error=error,
+        result={
+            "review_status": "cancelled",
+            "cleanup_failed": True,
+            "next_action": "Cancellation cleanup failed. Inform the user and do not write further edits.",
+        },
+    ).model_dump()
 
 
 def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext | None = None) -> None:
@@ -43,6 +56,9 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
         return
 
     async def invoke(tool_ctx, args_str):
+        if cancel_error := writer.cancel_error:
+            return _cancel_cleanup_failure(cancel_error)
+
         args, _, error = parse_tool_args(args_str, tool_name=PLAN_WRITER)
         if error or set(args) != {"model_name", "plan_json"}:
             return FuncToolResult(success=0, error=error or "model_name and plan_json are required").model_dump()
@@ -69,9 +85,33 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
                     output={"preview": preview},
                 )
             )
-            decision = await context.channel.wait_for(call_id, timeout=DEFAULT_RESULT_TIMEOUT)
+            try:
+                decision = await context.channel.wait_for(call_id, timeout=DEFAULT_RESULT_TIMEOUT)
+            except (TimeoutError, RuntimeError):
+                return FuncToolResult(
+                    success=0,
+                    error="Plan review expired or was stopped; no plan was written.",
+                    result={"review_status": "expired"},
+                ).model_dump()
             review = decision.get("result") if isinstance(decision, dict) else None
             status = review.get("review_status") if isinstance(review, dict) else None
+            if status == "cancelled" and decision.get("success") == 0:
+                if not writer.turn_cancelled:
+                    writer.cancel_turn()
+                    discard = getattr(node, "cancel_semantic_authoring", None)
+                    if discard is not None:
+                        try:
+                            await discard()
+                        except Exception as exc:
+                            writer.record_cancel_error(f"Cancellation cleanup failed: {str(exc) or type(exc).__name__}")
+                if cancel_error := writer.cancel_error:
+                    return _cancel_cleanup_failure(cancel_error)
+                return FuncToolResult(
+                    result={
+                        "review_status": "cancelled",
+                        "next_action": f"{SEMANTIC_PLAN_CANCELLED} Acknowledge the cancellation and finish.",
+                    }
+                ).model_dump()
             if status == "changes_requested" and decision.get("success") == 0:
                 feedback = review.get("feedback")
                 if not isinstance(feedback, str) or not feedback.strip() or len(feedback) > 4000:
@@ -95,12 +135,6 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
             if result.success:
                 result.result["review_status"] = "accepted"
             return result.model_dump()
-        except (TimeoutError, RuntimeError):
-            return FuncToolResult(
-                success=0,
-                error="Plan review expired or was stopped; no plan was written.",
-                result={"review_status": "expired"},
-            ).model_dump()
         finally:
             previews.pop(call_id, None)
 

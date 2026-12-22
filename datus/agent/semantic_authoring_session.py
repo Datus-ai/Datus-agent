@@ -241,6 +241,9 @@ class SemanticAuthoringSession:
             )
             self.semantic_model_workspace = self.filesystem_func_tool.workspace
             self.semantic_model_workspace.agent_config = self.agent_config
+            # Reject before locking a discarded draft path. The artifact lock
+            # can create missing directories and load a legacy model.
+            self.semantic_model_workspace.write_precondition = self.semantic_plan_file_tool.require_open_turn
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
@@ -472,6 +475,9 @@ class SemanticAuthoringSession:
         self._failed_calls.clear()
         self.repeat_limit_failure = None
 
+    def discard_cancelled_delivery(self) -> None:
+        self._submitted_delivery = None
+
     def plugin_draft_state(self) -> PluginDraftState:
         state = self._plugin_draft_state() if self._plugin_draft_state is not None else None
         if state is None:
@@ -502,7 +508,7 @@ class SemanticAuthoringSession:
 
     def delivery_state(self) -> dict[str, Any]:
         submitted = self._submitted_delivery
-        if submitted is None:
+        if submitted is None or self.semantic_plan_file_tool.turn_cancelled:
             return {"delivery": None, "delivery_stale": False}
         payload, revision = submitted
         stale = revision != self._delivery_revision(self.plugin_draft_state())
@@ -539,11 +545,13 @@ class SemanticAuthoringSession:
         if (status == "skipped") != (skip_reason is not None):
             return FuncToolResult(success=0, error="Provide skip_reason=no_semantic_change for skipped only.")
         try:
+            self.semantic_plan_file_tool.require_open_turn()
             selected_path = self.osi_target_state.selected_path
             path = Path(selected_path) if selected_path else None
             if path is not None and self.path_allowed is not None and not self.path_allowed(path):
                 raise PermissionError("Semantic model is outside scoped_context.project_files")
             with semantic_artifact_lock(path, load_before_lock=False) if path is not None else nullcontext():
+                self.semantic_plan_file_tool.require_open_turn()
                 plugin = self.plugin_draft_state()
                 if status == "generated":
                     if not self.has_delivery_work(plugin):
@@ -566,12 +574,14 @@ class SemanticAuthoringSession:
                     "knowledge_sources": [] if isinstance(knowledge_sources, FieldInfo) else list(knowledge_sources),
                     "decisions": [] if isinstance(decisions, FieldInfo) else list(decisions),
                 }
+                self.semantic_plan_file_tool.require_open_turn()
                 self._submitted_delivery = (payload, revision)
         except (OSError, ValueError) as exc:
             return FuncToolResult(success=0, error=f"Cannot bind delivery to the current draft: {exc}")
         return FuncToolResult(result={"status": status})
 
     def mutation_guard(self, path: Path) -> None:
+        self.semantic_plan_file_tool.require_open_turn()
         if self._reconciled_sha256:
             raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
         if self.osi_target_state.selected is None and self._missing_target_guidance is not None:
@@ -589,7 +599,21 @@ class SemanticAuthoringSession:
         if self._reconciled_sha256:
             return False
         self._reconciled_sha256 = ""
-        return bool(self.semantic_model_workspace and self.semantic_model_workspace.rollback_failed_authoring())
+        if self.semantic_model_workspace is None:
+            return False
+        selected = self.osi_target_state.selected_path
+        target = Path(selected) if selected else None
+        # An editor already inside its artifact lock can still be recording the snapshot.
+        lock = (
+            semantic_artifact_lock(target, load_before_lock=False)
+            if self.semantic_plan_file_tool.turn_cancelled and target is not None and target.parent.is_dir()
+            else nullcontext()
+        )
+        with lock:
+            restored = self.semantic_model_workspace.rollback_failed_authoring()
+            if self.semantic_plan_file_tool.turn_cancelled and self.osi_target_state.artifact_snapshot_path:
+                raise RuntimeError("Could not restore the semantic model snapshot after cancelling the plan.")
+            return restored
 
     def validation_metric_names(self) -> list[str]:
         path = self.osi_target_state.selected_path
@@ -733,7 +757,7 @@ class SemanticAuthoringSession:
         return bool(self.osi_target_state.touched_metric_names) and not self._reconciled_sha256
 
     def has_delivery_work(self, plugin: PluginDraftState | None = None) -> bool:
-        return (
+        return not self.semantic_plan_file_tool.turn_cancelled and (
             self._host_has_net_changes()
             or self.has_pending_kb_reconcile()
             or (self.plugin_draft_state() if plugin is None else plugin)["has_changes"]

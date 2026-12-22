@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator
@@ -22,6 +23,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.registry.contracts import tool_contract, tool_definition
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -130,6 +132,8 @@ class _LegacySemanticModelingRetryPolicy(NoRetryPolicy):
         ctx.last_successful_output = None
 
     def should_retry(self, ctx: StreamRunContext) -> bool:
+        if self.node.semantic_plan_file_tool.turn_cancelled:
+            return False
         response_content = ctx.response_content
         payload = _parse_semantic_modeling_response(response_content, self.node.execution_mode)
         status = payload.get("status")
@@ -222,9 +226,20 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         logger.info("Setup %s tools for %s: %s", len(self.tools), self.NODE_NAME, [tool.name for tool in self.tools])
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
+        if self.osi_target_state.artifact_snapshot_path and not self.authoring_session._reconciled_sha256:
+            try:
+                self.authoring_session.rollback()
+            finally:
+                if self.osi_target_state.artifact_snapshot_path:
+                    raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
         self.authoring_session.reset_completion()
         self.semantic_plan_file_tool.reset_turn()
+
+    async def cancel_semantic_authoring(self) -> None:
+        self.authoring_session.discard_cancelled_delivery()
+        await self.semantic_plan_file_tool.finish_review_commits()
+        await asyncio.to_thread(self.authoring_session.rollback)
 
     async def execute_stream(
         self, action_history_manager: Optional[ActionHistoryManager] = None
@@ -373,18 +388,23 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     def _needs_blank_response_retry(self, ctx: StreamRunContext) -> bool:
         return (
-            isinstance(ctx.response_content, str)
+            not self.semantic_plan_file_tool.turn_cancelled
+            and isinstance(ctx.response_content, str)
             and not ctx.response_content.strip()
             and (self.semantic_plan_file_tool.saved_plan_path is None or self.authoring_session.has_delivery_work())
         )
 
     def _needs_delivery_confirmation(self, ctx: StreamRunContext) -> bool:
         session = self.authoring_session
-        return session.delivery_submission is None and (
-            self.execution_mode == "workflow"
-            or session.has_net_changes()
-            or session.has_pending_kb_reconcile()
-            or self._needs_blank_response_retry(ctx)
+        return (
+            not self.semantic_plan_file_tool.turn_cancelled
+            and session.delivery_submission is None
+            and (
+                self.execution_mode == "workflow"
+                or session.has_net_changes()
+                or session.has_pending_kb_reconcile()
+                or self._needs_blank_response_retry(ctx)
+            )
         )
 
     def _stream_stop_requested(self) -> bool:
@@ -392,6 +412,16 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     def _build_success_result(self, ctx: StreamRunContext) -> SemanticModelingNodeResult:
         """Validate and reconcile the selected artifact after the LLM tool stream."""
+        if self.semantic_plan_file_tool.turn_cancelled:
+            error = self.semantic_plan_file_tool.cancel_error
+            if not error and self.osi_target_state.artifact_snapshot_path:
+                error = "Could not restore the semantic model snapshot after cancelling the plan."
+            return SemanticModelingNodeResult(
+                success=error is None,
+                response=error or SEMANTIC_PLAN_CANCELLED,
+                error=error,
+                tokens_used=self._extract_total_tokens(ctx.get_run_actions()),
+            )
         if outcome := self.authoring_session.repeat_failure_outcome(self.execution_mode):
             return SemanticModelingNodeResult(**outcome, tokens_used=self._extract_total_tokens(ctx.get_run_actions()))
         response_content = ctx.response_content
