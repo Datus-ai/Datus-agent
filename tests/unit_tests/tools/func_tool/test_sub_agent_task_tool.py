@@ -3069,6 +3069,31 @@ class TestNestedSessionLayout:
 
 class TestSessionPersistence:
     @pytest.mark.asyncio
+    async def test_table_resume_accepts_unchanged_file_datasource(self, real_agent_config, mock_llm_create):
+        from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY
+        from tests.unit_tests.mock_llm_model import build_simple_response
+
+        # Programmatic DbConfig instances can have a URI without a database.
+        # The YAML loader would otherwise prefill the file stem.
+        real_agent_config.current_db_config().database = ""
+        tool = SubAgentTaskTool(real_agent_config, allowed_subagents=["gen_table"])
+        sid = "gen_table_session_bound02"
+        node = tool._create_node("gen_table", session_id=sid)
+        try:
+            session = node.session_manager.get_session(sid)
+            await session.add_items([{"role": "user", "content": "Create a table."}])
+            # Previous releases persisted no database when the SQLite config contained only a URI.
+            saved = json.dumps({"datasource": real_agent_config.current_datasource})
+            node.session_manager.save_session_meta(sid, EXECUTION_CONTEXT_META_KEY, saved)
+            mock_llm_create.reset(responses=[build_simple_response("The table was created on the original target.")])
+            with patch.object(tool, "_create_node", return_value=node):
+                result = await tool.task(type="gen_table", session_id=sid, prompt="Summarize the previous task.")
+            assert result.success == 1, result.error
+            assert result.result["session_id"] == sid
+        finally:
+            await node.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("changed_coordinate", ["datasource", "database", "schema", None])
     async def test_table_resume_rejects_changed_or_unknown_target(
         self, real_agent_config, mock_llm_create, changed_coordinate

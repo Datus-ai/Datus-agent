@@ -302,14 +302,14 @@ class TestSearchSemanticObjects:
 )
 def test_explicit_current_datasource_uses_bound_subject_readers(build_tools, method, arguments):
     entry = {"subject_path": ["Sales"], "name": "orders"}
-    tools, metrics, _, _ = build_tools(
+    tools, metrics, sql, _ = build_tools(
         metric_cfg={"entries": [entry], "search_return": [entry]},
         sql_cfg={"search_return": [entry], "detail_return": [entry]},
         template_cfg={"entries": [{"subject_path": ["Ops"], "name": "forecast"}]},
         sub_agent_name="chat",
     )
     tools.agent_config.services.datasources = {"warehouse": object()}
-    metrics.datasource_id = "warehouse"
+    metrics.datasource_id = sql.datasource_id = "warehouse"
     call = getattr(tools, method)
     default = call(**arguments)
     assert default.success and default.result
@@ -317,7 +317,20 @@ def test_explicit_current_datasource_uses_bound_subject_readers(build_tools, met
     assert not call(**arguments, datasource="other").success
 
     tools.agent_config.sub_agent_config.return_value = {"scoped_context": {"subjects_by_datasource": {}}}
-    assert not call(**arguments, datasource="warehouse").success
+    for source in ("warehouse", None):
+        result = call(**arguments, datasource=source)
+        assert not result.success and "Datasource 'warehouse' is outside the subject scope" in result.error
+
+
+def test_grouped_default_tree_keeps_reference_templates(build_tools):
+    tools, metrics, sql, _ = build_tools(
+        template_cfg={"entries": [{"subject_path": ["Ops"], "name": "forecast"}]}, sub_agent_name="chat"
+    )
+    metrics.datasource_id = sql.datasource_id = "warehouse"
+    tools.agent_config.services.datasources = {"warehouse": object()}
+    tools.agent_config.sub_agent_config.return_value = {"scoped_context": {"subjects_by_datasource": {"warehouse": []}}}
+    tree = tools.list_subject_tree()
+    assert tree.success and tree.result == {"Ops": {"reference_template": ["forecast"]}}
 
 
 def test_chat_lists_only_the_requested_project_subjects(build_tools):

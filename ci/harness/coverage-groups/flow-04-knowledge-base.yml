@@ -80,7 +80,16 @@ flow_groups:
             nodeids:
               - tests/integration/agent/test_semantic_modeling_agentic.py::test_dosi_authoring_validates_reconciles_and_queries_without_llm
               - tests/unit_tests/agent/node/test_semantic_modeling_agentic_node.py
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_single_source_request
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_gen_sql_table_routing_does_not_grant_metric_access
               - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_routes_two_models_in_one_session
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_refreshes_metric_catalog_on_switch
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_rechecks_startup_on_source_change
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_search_follows_pinned_turn_source
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_turn_source_drives_catalog_and_metrics_without_sql
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_turn_source_drives_catalog_metrics_and_sql
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_denies_revoked_default
+              - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_rejects_unbound_turn_before_model_request
               - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_attribution_uses_requested_model
               - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_pages_keep_source
               - tests/integration/agent/test_datasource_switch_acceptance.py::test_ask_metrics_tree_does_not_read_reference_sql

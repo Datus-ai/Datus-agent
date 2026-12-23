@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 # -*- coding: utf-8 -*-
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 from agents import Tool
 
@@ -101,16 +101,17 @@ class ContextSearchTools:
         context = SubAgentConfig.model_validate(raw).scoped_context if raw else None
         return context if context and context.subjects_by_datasource is not None else None
 
-    def _needs_subject_routing(self, datasource: Optional[str]) -> bool:
-        """Use the bound readers for the default lookup, including its reference templates."""
-        if not datasource:
+    def _needs_subject_routing(self, datasource: Optional[str], store: MetricRAG | ReferenceSqlRAG) -> bool:
+        """Validate grouped defaults while keeping their bound readers and reference templates."""
+        if not datasource and self._grouped_context() is None:
             return False
-        return validate_subject_datasource(
+        routed = validate_subject_datasource(
             self.agent_config,
             self.sub_agent_name,
-            datasource=datasource,
-            current_datasource=self.metric_rag.datasource_id,
+            datasource=datasource or store.datasource_id,
+            current_datasource=store.datasource_id,
         )
+        return bool(datasource) and routed
 
     @property
     def has_metrics(self) -> bool:
@@ -210,33 +211,33 @@ class ContextSearchTools:
             result.append(name)
         return result
 
-    def available_tools(self) -> List[Tool]:
+    def available_tools(self, *, tool_factory: Callable = trans_to_function_tool) -> List[Tool]:
         tools = []
         has_subject_tree = False
 
         if self._show_subject_tree():
-            tools.append(trans_to_function_tool(self.list_subject_tree))
+            tools.append(tool_factory(self.list_subject_tree))
             has_subject_tree = True
 
         if self._show_metrics():
             if not has_subject_tree:
-                tools.append(trans_to_function_tool(self.list_subject_tree))
+                tools.append(tool_factory(self.list_subject_tree))
                 has_subject_tree = True
-            tools.append(trans_to_function_tool(self.search_metrics))
+            tools.append(tool_factory(self.search_metrics))
 
         if self._show_sql():
             if not has_subject_tree:
-                tools.append(trans_to_function_tool(self.list_subject_tree))
+                tools.append(tool_factory(self.list_subject_tree))
                 has_subject_tree = True
-            tools.append(trans_to_function_tool(self.search_reference_sql))
-            tools.append(trans_to_function_tool(self.get_reference_sql))
+            tools.append(tool_factory(self.search_reference_sql))
+            tools.append(tool_factory(self.get_reference_sql))
 
         if self._show_semantic_objects():
-            tools.append(trans_to_function_tool(self.search_semantic_objects))
+            tools.append(tool_factory(self.search_semantic_objects))
 
         if self._show_template():
             if not has_subject_tree:
-                tools.append(trans_to_function_tool(self.list_subject_tree))
+                tools.append(tool_factory(self.list_subject_tree))
             # Note: reference_template tools are registered via ReferenceTemplateTools class,
             # but we ensure list_subject_tree is available for navigation
 
@@ -276,7 +277,7 @@ class ContextSearchTools:
 
     def _subject_tree(self, datasource: Optional[str], *, metrics_only: bool) -> FuncToolResult:
         try:
-            routed = self._needs_subject_routing(datasource)
+            routed = self._needs_subject_routing(datasource, self.metric_rag)
             if routed:
                 metrics_entries = MetricRAG(self.agent_config, self.sub_agent_name, datasource).search_all_metrics(
                     select_fields=["name"]
@@ -362,7 +363,7 @@ class ContextSearchTools:
         subject_path = normalize_null(subject_path)
         try:
             store = self.metric_rag
-            if self._needs_subject_routing(datasource):
+            if self._needs_subject_routing(datasource, store):
                 store = MetricRAG(self.agent_config, self.sub_agent_name, datasource)
             metrics = store.search_metrics(
                 query_text=query_text,
@@ -419,7 +420,7 @@ class ContextSearchTools:
         subject_path = normalize_null(subject_path)
         try:
             store = self.reference_sql_store
-            if self._needs_subject_routing(datasource):
+            if self._needs_subject_routing(datasource, store):
                 store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
             result = store.search_reference_sql(
                 query_text=query_text,
@@ -458,7 +459,7 @@ class ContextSearchTools:
         name = normalize_null(name) or ""
         try:
             store = self.reference_sql_store
-            if self._needs_subject_routing(datasource):
+            if self._needs_subject_routing(datasource, store):
                 store = ReferenceSqlRAG(self.agent_config, self.sub_agent_name, datasource)
             result = store.get_reference_sql_detail(
                 subject_path=subject_path, name=name, selected_fields=["name", "sql", "summary", "tags"]

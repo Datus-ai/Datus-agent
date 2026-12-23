@@ -33,6 +33,25 @@ def can_read_project_subjects(sub_agent_name: Optional[str], config: Optional[Su
     )
 
 
+def subject_datasources(
+    agent_config: "AgentConfig", sub_agent_name: Optional[str], current_datasource: str
+) -> tuple[set[str], Optional[SubAgentConfig]]:
+    """Resolve the effective subject selection against the project's live connections."""
+    raw = agent_config.sub_agent_config(sub_agent_name) if sub_agent_name else None
+    # Tool registration may apply its own defaults for unrelated node settings.
+    config = raw or None
+    if raw and not isinstance(raw, SubAgentConfig):
+        config = SubAgentConfig(scoped_context=raw.get("scoped_context"), scoped_kb_path=raw.get("scoped_kb_path"))
+    scope = config.scoped_context if config else None
+    grouped = scope.subjects_by_datasource if scope else None
+    if grouped is not None:
+        return set(grouped).intersection(agent_config.services.datasources), config
+    if can_read_project_subjects(sub_agent_name, config):
+        return set(agent_config.services.datasources), config
+    # Ungrouped direct callers can supply a turn-local runtime.
+    return ({current_datasource} if current_datasource else set()), config
+
+
 def validate_subject_datasource(
     agent_config: "AgentConfig",
     sub_agent_name: Optional[str],
@@ -41,21 +60,11 @@ def validate_subject_datasource(
     current_datasource: str,
 ) -> bool:
     """Validate an explicit source and decide whether to use source-specific readers."""
-    raw = agent_config.sub_agent_config(sub_agent_name) if sub_agent_name else None
-    config = SubAgentConfig.model_validate(raw) if raw else None
-    scope = config.scoped_context if config else None
-    grouped = scope.subjects_by_datasource if scope else None
-    if grouped is None and datasource == current_datasource:
-        return False
-
-    # An explicit group takes precedence even when empty.
-    if grouped is not None:
-        allowed = datasource in grouped
-    else:
-        allowed = can_read_project_subjects(sub_agent_name, config)
-    if not allowed or datasource not in agent_config.services.datasources:
+    sources, config = subject_datasources(agent_config, sub_agent_name, current_datasource)
+    if datasource not in sources:
         raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
-    return True
+    scope = config.scoped_context if config else None
+    return datasource != current_datasource or (scope is not None and scope.subjects_by_datasource is not None)
 
 
 def _build_sub_agent_filter(
