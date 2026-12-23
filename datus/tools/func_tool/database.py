@@ -644,6 +644,11 @@ class DBFuncTool(BulkQueryTools):
         """Get the primary/default connector (for backward compatibility)."""
         return self._primary_connector
 
+    @property
+    def connector_datasource(self) -> Optional[str]:
+        """Return the primary connector's registered source, if known."""
+        return self._connector_datasources.get(id(self._primary_connector))
+
     def selected_database(self, datasource: str) -> str:
         """Return an explicit database binding only for the source that owns it."""
         if self._db_manager is None and (not self._default_datasource or datasource == self._default_datasource):

@@ -16,6 +16,7 @@ from datus.schemas.action_history import ActionHistoryManager, ActionRole, Actio
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
 from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
 from datus.storage.metric.store import MetricRAG
+from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.tools.func_tool.context_search import ContextSearchTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.utils.exceptions import DatusException
@@ -485,7 +486,25 @@ def test_ask_metrics_turn_source_drives_catalog_and_metrics_without_sql(sales_re
 @pytest.mark.parametrize("pinned", [False, True])
 def test_ask_metrics_turn_source_drives_catalog_metrics_and_sql(sales_reader, pinned):
     config = sales_reader.agent_config
-    config.agentic_nodes["sales_reader"]["tools"] = "db_tools.execute_sql,semantic_tools.query_metrics"
+    for source in ("east", "west"):
+        ReferenceTemplateRAG(config, datasource_id=source).store_batch(
+            [
+                {
+                    "id": f"{source}_orders",
+                    "name": "revenue",
+                    "subject_path": ["Sales"],
+                    "template": f"SELECT '{source}' AS origin, SUM(amount) AS total FROM orders",
+                    "parameters": "[]",
+                    "summary": "Order totals",
+                    "search_text": "Order totals",
+                }
+            ]
+        )
+    # Exercise both an existing SQL tool and the template tool's fallback connector.
+    tools = ["db_tools.execute_sql", "reference_template_tools.execute_reference_template"]
+    if not pinned:
+        tools.reverse()
+    config.agentic_nodes["sales_reader"]["tools"] = [*tools, "semantic_tools.query_metrics"]
     config.agentic_nodes["sales_reader"]["scoped_context"]["tables_by_datasource"]["west"] = "*"
     if pinned:
         config.set_runtime_db_context(datasource="west", database="warehouse_west")
@@ -502,8 +521,19 @@ def test_ask_metrics_turn_source_drives_catalog_metrics_and_sql(sales_reader, pi
     assert sql.success == 1, sql.error
     assert sql.execution_context["datasource"] == "west"
     assert float(next(csv.DictReader(io.StringIO(sql.result["compressed_data"])))["total"]) == 777
+    execute = reader.reference_template_tools.execute_reference_template
+    result = execute(["Sales"], "revenue", "{}")
+    assert result.success == 1, result.error
+    row = next(csv.DictReader(io.StringIO(result.result["query_result"]["compressed_data"])))
+    assert (row["origin"], float(row["total"])) == ("west", 777)
+    mismatch = execute(["Sales"], "revenue", "{}", datasource="east")
+    assert mismatch.success == 0 and "west" in mismatch.error
     assert config.current_datasource == "east"
     _check_return_to_default(reader)
+    result = reader.reference_template_tools.execute_reference_template(["Sales"], "revenue", "{}")
+    assert result.success == 1, result.error
+    row = next(csv.DictReader(io.StringIO(result.result["query_result"]["compressed_data"])))
+    assert (row["origin"], float(row["total"])) == ("east", 111)
 
 
 @pytest.mark.parametrize("revocation", ["subject", "project"])

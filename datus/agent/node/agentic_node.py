@@ -3907,6 +3907,11 @@ class AgenticNode(Node):
         schema = context.schema if pinned else getattr(self.input, "db_schema", "") or ""
         if not (catalog or schema):
             return
+        if pinned:
+            source = getattr(db_func_tool, "connector_datasource", None)
+            if source and source != context.datasource:
+                logger.debug("Skipping namespace for %s on the connector bound to %s", context.datasource, source)
+                return
         try:
             connector.switch_context(catalog_name=catalog, schema_name=schema)
         except Exception as e:

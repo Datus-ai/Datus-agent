@@ -25,6 +25,7 @@ from datus.agent.node import agentic_node as agentic_node_module
 from datus.agent.node.agentic_node import AgenticNode
 from datus.schemas.action_bus import ActionBus
 from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
+from datus.tools.func_tool.database import DBFuncTool
 from tests.unit_tests.agent.node.test_agentic_node_template import FakeAgenticNode, FakeInput, _ok_action, _StreamModel
 
 
@@ -78,12 +79,19 @@ def _node(connector, db_schema: str = "", database: str = "", catalog: str = "")
     )
 
 
-def test_pinned_schema_reaches_connector_instead_of_stale_input():
+@pytest.mark.parametrize("source", [None, "app", "other"])
+def test_pinned_schema_reaches_connector_instead_of_stale_input(source):
     connector = _PooledConnector()
     node = _node(connector, db_schema="previous")
-    node.agent_config = SimpleNamespace(runtime_db_context=lambda: {"datasource": "app", "schema": "selected"})
+    if source is not None:
+        node.db_func_tool = DBFuncTool(connector, default_datasource=source)
+    node.agent_config = SimpleNamespace(
+        runtime_db_context=lambda: {"datasource": "app", "catalog": "sales", "schema": "selected"}
+    )
+    original = connector.catalog_name, connector.schema_name
     AgenticNode._apply_turn_db_context(node)
-    assert connector.schema_name == "selected"
+    expected = original if source == "other" else ("sales", "selected")
+    assert (connector.catalog_name, connector.schema_name) == expected
 
 
 def test_applies_the_turn_schema_but_not_the_database():

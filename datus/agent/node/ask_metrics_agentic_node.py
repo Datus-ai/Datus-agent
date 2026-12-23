@@ -329,6 +329,7 @@ class AskMetricsAgenticNode(AgenticNode):
                     self.agent_config,
                     sub_agent_name=sub_agent_name,
                     db_func_tool=db_tool,
+                    bound_datasource=self._metric_target,
                 )
             return self.reference_template_tools
         if category == "date_parsing_tools":
