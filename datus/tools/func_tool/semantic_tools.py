@@ -257,6 +257,38 @@ def _render_window(window: Mapping[str, Any]) -> str:
     return ", ".join(part for part in parts if part)
 
 
+def _render_ai_context(context: Any) -> str:
+    if isinstance(context, str):
+        return _one_line(context)
+    if not isinstance(context, Mapping):
+        return ""
+    parts = []
+    for key in ("instructions", "synonyms", "examples"):
+        value = context.get(key)
+        if isinstance(value, list):
+            items = (_one_line(item) for item in value if item is not None)
+            text = ", ".join(item for item in items if item)
+        else:
+            text = _one_line(value) if value is not None else ""
+        if text:
+            if key == "examples" and len(text) > 120:
+                text = text[:119].rstrip() + "…"
+            parts.append(f"{key}: {text}")
+    return " | ".join(parts)
+
+
+def _detail_labels(detail: Mapping[str, Any]) -> List[str]:
+    labels = []
+    for key in ("display_name", "desired_direction"):
+        value = _one_line(detail.get(key) or "")
+        if value:
+            labels.append(f"{key}: {value}")
+    context = _render_ai_context(detail.get("ai_context"))
+    if context:
+        labels.append(f"ai_context: {context}")
+    return labels
+
+
 def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[str]] = None) -> str:
     """One metric as get_metric shows it: one ``key: value`` line per fact, a
     fact the metric does not have left out. ``expr`` names other metrics and
@@ -269,6 +301,7 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
             lines.append(f"{key}: {value}")
 
     line("description", _one_line(detail["description"]) if detail.get("description") else None)
+    lines.extend(_detail_labels(detail))
     line("path", " / ".join(subject_path) if subject_path else None)
     if detail.get("kind") and detail.get("kind") != "aggregate":
         line("kind", detail["kind"])
@@ -394,6 +427,7 @@ def render_dataset_detail(detail: Mapping[str, Any]) -> str:
     header = []
     if detail.get("description"):
         header.append(_one_line(detail["description"]))
+    header.extend(_detail_labels(detail))
     if detail.get("source") and detail.get("source") != detail.get("name"):
         header.append(f"source: {detail['source']}")
     if detail.get("primary_time_dimension"):
@@ -428,14 +462,15 @@ def render_dataset_detail(detail: Mapping[str, Any]) -> str:
             text += f" [{'; '.join(marks)}]"
         if field.get("description"):
             text += f" -- {_one_line(field['description'])}"
-        lines.append(text)
+        lines.append(" | ".join([text, *_detail_labels(field)]))
     relationships = detail.get("relationships") or []
     if relationships:
         lines.append("relationships:")
         for rel in relationships:
             on = ", ".join(f"{mine}={theirs}" for mine, theirs in rel.get("columns") or [])
             prefix = f"{rel['name']}: " if rel.get("name") else ""
-            lines.append(f"- {prefix}{rel.get('cardinality')} {rel.get('to')} on {on}")
+            text = f"- {prefix}{rel.get('cardinality')} {rel.get('to')} on {on}"
+            lines.append(" | ".join([text, *_detail_labels(rel)]))
     return "\n".join(lines)
 
 
@@ -886,7 +921,11 @@ class SemanticTools:
         """Identify authorized metric names for repeat tracking when the KB scope changes."""
         try:
             routed = self._for_datasource(datasource) if datasource else self
-            return tuple(sorted(routed._metric_subject_paths(None))) if routed._has_metric_scope() else ()
+            return (
+                tuple(sorted(routed._metric_subject_paths(None, include_hidden=True)))
+                if routed._has_metric_scope()
+                else ()
+            )
         except Exception:
             # The tool call reports scope verification failures through its normal error path.
             return None
@@ -895,7 +934,7 @@ class SemanticTools:
         try:
             if not self._has_metric_scope():
                 return None
-            allowed = set(self._metric_subject_paths(None))
+            allowed = set(self._metric_subject_paths(None, include_hidden=True))
             if all(normalize_metric_name(name) in allowed for name in names):
                 return None
             return FuncToolResult(
@@ -2003,14 +2042,17 @@ class SemanticTools:
                 result=self._catalog_error(e),
             )
 
-    def _metric_subject_paths(self, path: Optional[List[str]]) -> Dict[str, List[str]]:
+    def _metric_subject_paths(self, path: Optional[List[str]], *, include_hidden: bool = False) -> Dict[str, List[str]]:
         """Return datasource-scoped KB subject paths keyed by normalized metric name."""
         datasource = self._query_datasource()
         reader = self.metric_rag
         if reader.datasource_id != datasource:
             reader = MetricRAG(self.agent_config, self.sub_agent_name, datasource_id=datasource)
         verify_owner = getattr(self, "_path_allowed", None) is not None or bool(self._selected_semantic_model_path())
-        rows = reader.search_all_metrics(select_fields=["name", "yaml_path"] if verify_owner else ["name"])
+        # Hidden affects discovery only. Named requests still need their authorized KB paths.
+        rows = reader.search_all_metrics(
+            select_fields=["name", "yaml_path"] if verify_owner else ["name"], include_hidden=include_hidden
+        )
         owners: dict[str, Path] = {}
         if verify_owner and rows:
             runtime = self.runtime
@@ -2119,6 +2161,9 @@ class SemanticTools:
 
         The reply is text, one ``key: value`` per line, and leaves out what the
         metric does not have:
+        - ``display_name`` is the business label. ``desired_direction`` helps interpret
+          whether a change is favorable and never changes the query or sort order.
+          ``ai_context`` gives usage guidance, aliases and examples.
         - ``expr``: how the metric is computed from other metrics or fields —
           an aggregate (``COUNT(DISTINCT t.customer_id)``), a filter
           (``base FILTER (WHERE condition)``: ``base`` counted only on rows
@@ -2196,7 +2241,7 @@ class SemanticTools:
         try:
             # The KB, not the runtime, owns the navigation path — same rule
             # list_metrics follows, so both tools name a metric the same way.
-            subject_path = self._metric_subject_paths(None).get(normalize_metric_name(name))
+            subject_path = self._metric_subject_paths(None, include_hidden=True).get(normalize_metric_name(name))
         except Exception as exc:
             logger.warning("get_metric could not read the KB subject path for %s: %s", name, exc)
             subject_path = None
@@ -2221,7 +2266,7 @@ class SemanticTools:
             return FuncToolResult(success=0, error=f"Failed to get metric detail: {str(e)}")
         record = {key: value for key, value in detail.items() if key not in ("measures", "explicit_measure")}
         try:
-            subject_path = self._metric_subject_paths(None).get(normalize_metric_name(name))
+            subject_path = self._metric_subject_paths(None, include_hidden=True).get(normalize_metric_name(name))
         except Exception as exc:
             logger.warning("metric_record could not read the KB subject path for %s: %s", name, exc)
             subject_path = None
@@ -2248,10 +2293,10 @@ class SemanticTools:
         dataset names. If a dataset name is not yet known, wait for get_metric
         (when available) or search_semantic_objects to return it first. Then
         issue the calls in parallel for the datasets the query needs, reading
-        each once before the first query_metrics. The dataset's
-        description and its fields' descriptions hold conventions every query
-        on it must follow (a snapshot's version day, what a code value means),
-        and nothing else states them.
+        each once before the first query_metrics. Read descriptions and
+        ``ai_context`` on datasets, fields and relationships for query conventions
+        (a snapshot's version day, code values or join direction), aliases and
+        examples. A ``display_name`` is a business label. Use logical names in queries.
 
         The reply is text. The first line, when there is one, has the
         dataset's description, ``source``, ``time`` (the field ``metric_time``

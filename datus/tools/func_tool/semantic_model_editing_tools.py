@@ -4,7 +4,7 @@
 
 import copy
 import re
-from typing import TYPE_CHECKING, Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Literal
 
 import yaml
 from pydantic import ConfigDict
@@ -70,7 +70,28 @@ class _OsiNamedInput(TypedDict):
     nonportable_extensions: NotRequired[list[OsiExtensionInput]]
 
 
+class OsiFieldMetadata(TypedDict, total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    default_aggregation: Literal[
+        "sum", "avg", "min", "max", "count", "count_distinct", "median", "stddev", "variance", "none"
+    ]
+    default_time_granularity: Literal["day", "week", "month", "quarter", "year", "auto"]
+    hidden: bool
+    group_labels: list[str]
+
+
+class OsiMetricMetadata(TypedDict, total=False):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    desired_direction: Literal["higher_is_better", "lower_is_better", "neutral"]
+    hidden: bool
+    group_labels: list[str]
+
+
 class OsiFieldInput(_OsiNamedInput):
+    display_name: NotRequired[str]
+    extended_metadata: NotRequired[OsiFieldMetadata]
     expression: Required[OsiExpressionInput]
     dimension: NotRequired[OsiDimensionInput | None]
     datatype: NotRequired[str | None]
@@ -85,6 +106,8 @@ class OsiDatasetInput(_OsiNamedInput):
 
 
 class OsiMetricInput(_OsiNamedInput):
+    display_name: NotRequired[str]
+    extended_metadata: NotRequired[OsiMetricMetadata]
     expression: NotRequired[OsiExpressionInput | None]
     datatype: NotRequired[str | None]
 

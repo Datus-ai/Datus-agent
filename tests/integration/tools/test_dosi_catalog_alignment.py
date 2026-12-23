@@ -35,6 +35,9 @@ def _engine(model_path: Path):
 
 # Metric keys get_metric renders.
 METRIC_SHOWN = {
+    "display_name",
+    "desired_direction",
+    "ai_context",
     "description",
     "kind",
     "expr",
@@ -75,9 +78,20 @@ METRIC_WITHHELD = {
     "conformed_dimensions",
 }
 # Dataset keys get_dataset renders.
-DATASET_SHOWN = {"description", "source", "primary_time_dimension", "primary_key", "fields", "relationships"}
+DATASET_SHOWN = {
+    "display_name",
+    "ai_context",
+    "description",
+    "source",
+    "primary_time_dimension",
+    "primary_key",
+    "fields",
+    "relationships",
+}
 DATASET_WITHHELD = {"name"}
 FIELD_SHOWN = {
+    "display_name",
+    "ai_context",
     "name",
     "description",
     "expr",

@@ -1728,7 +1728,7 @@ class TestListMetrics:
         # The whole filtered list fits the page: no ``more:`` line.
         assert result.result == "Finance:\n- m1\nFinance / Revenue:\n- m3"
         mock_runtime.list_metrics.assert_called_once_with(path=None, limit=100, offset=0)
-        tool.metric_rag.search_all_metrics.assert_called_once_with(select_fields=["name"])
+        tool.metric_rag.search_all_metrics.assert_called_once_with(select_fields=["name"], include_hidden=False)
 
     def test_path_filtering_happens_before_pagination(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
@@ -1968,6 +1968,30 @@ VISITS_DATASET = {
 
 
 class TestRenderMetricDetail:
+    def test_context_prioritizes_instructions_and_bounds_examples(self):
+        from datus.tools.func_tool.semantic_tools import render_metric_detail
+
+        detail = {
+            "display_name": "Gross\n sales",
+            "desired_direction": "higher_is_better",
+            "ai_context": {
+                "extra": "ignored",
+                "examples": ["Which market? " + "x" * 500],
+                "synonyms": ["Sales", "GMV"],
+                "instructions": "Use\n order date.",
+            },
+        }
+        label, direction, context, time = render_metric_detail(detail).splitlines()
+        assert label == "display_name: Gross sales"
+        assert direction == "desired_direction: higher_is_better"
+        assert context.startswith(
+            "ai_context: instructions: Use order date. | synonyms: Sales, GMV | examples: Which market?"
+        )
+        assert len(context) < 300 and context.endswith("…")
+        assert time == "time: none"
+        assert render_metric_detail({"ai_context": {"extra": "ignored"}}) == time
+        assert render_metric_detail({"ai_context": "One\nline"}) == "ai_context: One line\ntime: none"
+
     def test_one_line_per_fact(self):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
@@ -2093,6 +2117,19 @@ class TestRenderMetricDetail:
 
 
 class TestRenderDatasetDetail:
+    def test_dataset_and_field_context_share_their_lines(self):
+        from datus.tools.func_tool.semantic_tools import render_dataset_detail
+
+        detail = {
+            "display_name": "Orders",
+            "ai_context": "One row\nper order",
+            "fields": [{"name": "code", "display_name": "Region", "ai_context": {"examples": ["001", "002"]}}],
+        }
+        assert render_dataset_detail(detail).splitlines() == [
+            "display_name: Orders | ai_context: One row per order",
+            "- code | display_name: Region | ai_context: examples: 001, 002",
+        ]
+
     def test_fields_markers_and_relationships(self):
         from datus.tools.func_tool.semantic_tools import render_dataset_detail
 

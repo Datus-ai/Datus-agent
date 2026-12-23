@@ -35,6 +35,11 @@ _METRIC_LOOKUP_TOKEN_PATTERN = re.compile(r"[^0-9a-zA-Z]+")
 _METRIC_LOOKUP_COLUMNS = {"name": "name_lookup_key", "id": "id_lookup_key"}
 
 
+def _visible_metrics() -> WhereExpr:
+    # Older writers leave NULL in the new column. SQL NOT alone excludes NULL.
+    return or_(eq("is_hidden", None), not_(eq("is_hidden", True)))
+
+
 def normalize_metric_name(value: Any) -> str:
     """Return the datasource-local business key used for metric names."""
 
@@ -133,6 +138,8 @@ class MetricStorage(BaseSubjectEmbeddingStore):
                     pa.field("description", pa.string()),  # For LLM reading (RAG) and vector search
                     pa.field("vector", pa.list_(pa.float32(), list_size=embedding_model.dim_size)),
                     # -- Metric metadata projected from Dosi for retrieval --
+                    pa.field("ai_context_json", pa.string()),
+                    pa.field("is_hidden", pa.bool_()),
                     pa.field("metric_type", pa.string()),  # "simple" | "derived" | "ratio" | "cumulative"
                     pa.field("measure_expr", pa.string()),  # Underlying aggregation: "COUNT(DISTINCT user_id)"
                     pa.field("base_measures", pa.list_(pa.string())),  # Dependency measures: ["revenue", "orders"]
@@ -157,6 +164,9 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             unique_columns=["storage_key"],
             **kwargs,
         )
+
+        self._default_values.setdefault("ai_context_json", "")
+        self._default_values.setdefault("is_hidden", False)
 
     def create_indices(self, *, metric_exact_index: bool = False):
         """Create scalar and FTS indices for better search performance."""
@@ -268,14 +278,49 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             )
         return result
 
+    def _ensure_persisted_scope_columns(self) -> None:
+        from datus.storage.vector.lance_backend import LanceVectorTable, lance_write_lock
+
+        table = self.table
+        pg_table = postgres_vector_table(table)
+        if pg_table is not None and "is_hidden" not in pg_table.column_names:
+            # The PostgreSQL adapter's ensure_columns adds TEXT only. Use its
+            # validated, qualified table name and reload the cached column list.
+            with pg_table._pool.connection() as connection:
+                connection.execute(
+                    f"ALTER TABLE {pg_table.table_name} ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN DEFAULT FALSE"
+                )
+                connection.commit()
+            self.table = self.db.refresh_table(
+                self.table_name,
+                embedding_function=pg_table.embedding_fn,
+                vector_column=pg_table.vector_column,
+                source_column=pg_table.source_column,
+            )
+        if not isinstance(table, LanceVectorTable):
+            return super()._ensure_persisted_scope_columns()
+
+        # Lance infers NOT NULL for literal defaults. Allow older writers to
+        # omit both columns, including after an interrupted migration.
+        with lance_write_lock(table._lock_dir):
+            super()._ensure_persisted_scope_columns()
+            schema = table._table.schema
+            changes = [
+                {"path": column, "nullable": True}
+                for column in ("ai_context_json", "is_hidden")
+                if not schema.field(column).nullable
+            ]
+            if changes:
+                table._table.alter_columns(*changes)
+
     def _scope_column_migration_exprs(self) -> Dict[str, str]:
-        # Also add uid to pre-existing metric tables (empty default; authored
-        # identities land on the next semantic-modeling reconciliation),
-        # reusing the same best-effort ensure_columns migration as scope columns.
-        exprs = super()._scope_column_migration_exprs()
-        if self._schema is not None and "uid" in set(self._schema.names):
-            exprs = {**exprs, "uid": "''"}
-        return exprs
+        # Existing rows stay visible until their YAML is projected again.
+        return {
+            **super()._scope_column_migration_exprs(),
+            "uid": "''",
+            "ai_context_json": "''",
+            "is_hidden": "false",
+        }
 
     def batch_store_metrics(self, metrics: List[Dict[str, Any]]) -> None:
         """Store multiple metrics in the database efficiently.
@@ -504,7 +549,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             semantic_model_names=semantic_model_names,
             subject_path=subject_path,
             top_n=top_n,
-            extra_conditions=extra_conditions,
+            extra_conditions=[*(extra_conditions or []), _visible_metrics()],
         )
 
     def search_all(
@@ -863,6 +908,9 @@ class MetricRAG:
             conditions.append(condition)
         return conditions
 
+    def _discovery_conditions(self) -> List:
+        return [*self._sub_agent_conditions(), _visible_metrics()]
+
     def _selected_fields_with_provenance_id(
         self, selected_fields: Optional[List[str]]
     ) -> tuple[Optional[List[str]], bool]:
@@ -954,12 +1002,14 @@ class MetricRAG:
         self,
         subject_path: Optional[List[str]] = None,
         select_fields: Optional[List[str]] = None,
+        *,
+        include_hidden: bool = False,
     ) -> List[Dict[str, Any]]:
         fields, strip_internal_id = self._selected_fields_with_provenance_id(select_fields)
         results = self.storage.search_all_metrics(
             subject_path=subject_path,
             select_fields=fields,
-            extra_conditions=self._sub_agent_conditions(),
+            extra_conditions=self._sub_agent_conditions() if include_hidden else self._discovery_conditions(),
         )
         return self._enrich_metric_results(results, strip_internal_id)
 
@@ -967,13 +1017,7 @@ class MetricRAG:
         self.create_indices()
 
     def get_metrics_size(self):
-        from datus_storage_base.conditions import and_
-
-        conditions = self._sub_agent_conditions()
-        if not conditions:
-            return self.storage._count_rows()
-        where = conditions[0] if len(conditions) == 1 else and_(*conditions)
-        return self.storage._count_rows(where=where)
+        return self.storage._count_rows(where=and_(*self._discovery_conditions()))
 
     def search_metrics(
         self, query_text: str, subject_path: Optional[List[str]] = None, top_n: int = 5
@@ -1024,7 +1068,7 @@ class MetricRAG:
             return []
 
         try:
-            conditions = self._sub_agent_conditions()
+            conditions = self._discovery_conditions()
             if self._exact_index_enabled():
                 try:
                     indexed = self.storage.search_indexed_exact_metrics(query_keys, subject_path, conditions)

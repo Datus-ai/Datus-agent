@@ -4,6 +4,8 @@
 """Tests for reconciling the KB and subject tree with semantic YAML on disk."""
 
 import copy
+import hashlib
+import json
 import shutil
 import time
 from pathlib import Path
@@ -267,6 +269,131 @@ def test_a_file_edited_behind_the_save_path_is_re_projected(project):
 
     assert result.synced_files == [str(orders.resolve())]
     assert _metric_names(agent_config) == {"order_count", "refund_count", "user_count"}
+
+
+def test_hidden_metric_round_trip_with_native_catalog(project):
+    import inspect
+
+    import dosi_engine
+    from datus_storage_base.conditions import eq
+
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+    from datus.utils.query_result_text import parse_query_result_text
+
+    if "include_hidden" not in inspect.signature(dosi_engine.Engine.metrics).parameters:
+        pytest.skip("Native extended metadata requires the complete Dosi catalog")
+    config, root = project
+    path = (root / DATASOURCE / "schools.yml").resolve()
+    path.write_text("""version: 0.3.0.dev0
+name: education
+datasets:
+  - name: schools
+    source: schools
+    ai_context: One row per school
+    fields:
+      - name: id
+        display_name: School ID
+        expression: {sql: CDSCode}
+        ai_context: {examples: ["001"]}
+  - name: enrollments
+    source: frpm
+    fields:
+      - name: school_id
+        expression: {sql: CDSCode}
+relationships:
+  - name: enrollment_school
+    from: enrollments
+    to: schools
+    from_columns: [school_id]
+    to_columns: [id]
+    ai_context: Each enrollments row references one schools row
+metrics:
+  - name: school_count
+    expression: {sql: COUNT(schools.id)}
+    display_name: Schools
+    ai_context: Count registered schools
+    extended_metadata: {hidden: true, desired_direction: neutral}
+    nonportable_extensions:
+      - vendor_name: DATUS
+        data: {subject_path: [Education, Schools], uid: tz4a98xxat96iws9zmbrgj}
+""")
+    first = reconcile_semantic_artifacts(config)
+    assert first.synced_files == [str(path)], first.failures
+    rag = MetricRAG(config)
+    assert rag.search_metrics("school_count") == []
+    assert json.loads(rag.list_artifact_rows(str(path))[0]["ai_context_json"]) == "Count registered schools"
+    config.agentic_nodes["reader"] = {"scoped_context": {"metrics": "Education.Schools"}}
+    tool = SemanticTools(config, sub_agent_name="reader", enforce_metric_scope=True)
+    unscoped = SemanticTools(config).list_metrics()
+    assert unscoped.success == 1 and "school_count" not in unscoped.result
+    listing = tool.list_metrics()
+    assert listing.success == 1 and "school_count" not in listing.result
+    assert tool.metric_scope_signature(None) == ("school_count",)
+    detail = tool.get_metric("school_count")
+    assert detail.success == 1, detail.error
+    assert {
+        "display_name: Schools",
+        "desired_direction: neutral",
+        "ai_context: Count registered schools",
+        "path: Education / Schools",
+    } <= set(detail.result.splitlines())
+    assert tool.runtime.artifact_metric_binding("school_count")["datasets"] == ["schools"]
+    schools = tool.get_dataset("schools")
+    enrollments = tool.get_dataset("enrollments")
+    for dataset in (schools, enrollments):
+        assert dataset.success == 1, dataset.error
+        assert "ai_context: Each enrollments row references one schools row" in dataset.result.splitlines()[-1]
+    assert "ai_context: One row per school" in schools.result
+    assert "display_name: School ID | ai_context: examples: 001" in schools.result
+    query = tool.query_metrics(metrics=["school_count"])
+    assert query.success == 1, query.error
+    cached = tool.get_cached_query_metrics_result(parse_query_result_text(query.result).result_id)
+    assert cached["csv"].splitlines() == ["school_count", "17686"]
+    sql = "SELECT COUNT(CDSCode) FROM schools"
+    rag.storage.update(eq("name", "school_count"), {"sql": sql})
+    for hidden in (False, True):
+        doc = yaml.safe_load(path.read_text())
+        metric = doc["metrics"][0]
+        metric["extended_metadata"]["hidden"] = hidden
+        metric.pop("ai_context", None)
+        path.write_text(yaml.safe_dump(doc))
+        synced = reconcile_semantic_artifacts(config)
+        assert synced.synced_files == [str(path)], synced.failures
+        (row,) = rag.list_artifact_rows(str(path))
+        assert (row["is_hidden"], row["uid"], row["sql"], row["ai_context_json"]) == (
+            hidden,
+            "tz4a98xxat96iws9zmbrgj",
+            sql,
+            "",
+        )
+        assert [r["name"] for r in rag.search_all_metrics()] == ([] if hidden else ["school_count"])
+    config.agentic_nodes["reader"] = {"scoped_context": {"metrics": "Education.Restricted"}}
+    assert tool.metric_scope_signature(None) == ()
+    assert tool.get_metric("school_count").result["code"] == "metric_outside_scope"
+    path.unlink()
+    assert reconcile_semantic_artifacts(config).pruned_files == [str(path)]
+    assert _node(config, ["Education", "Schools"]) is None
+
+
+def test_unversioned_digest_reprojects_context_once(project):
+    config, root = project
+    path = (root / DATASOURCE / "orders.yml").resolve()
+    doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
+    metric = doc["metrics"][0]
+    metric["ai_context"] = {"synonyms": ["Purchases"]}
+    metric["expression"] = {"sql": "COUNT(*)"}
+    path.write_text(yaml.safe_dump(doc))
+    _fake_sync(config)(str(path))
+    raw = hashlib.sha256(path.read_bytes()).hexdigest()
+    record_digests(config, DATASOURCE, {str(path): raw})
+
+    result = reconcile_semantic_artifacts(config)
+    assert result.synced_files == [str(path)], result.failures
+    assert load_digests(config, DATASOURCE) == {str(path): f"v2:{raw}"}
+    rag = MetricRAG(config)
+    (row,) = rag.list_artifact_rows(str(path))
+    assert json.loads(row["ai_context_json"]) == metric["ai_context"]
+    assert reconcile_semantic_artifacts(config).synced_files == []
 
 
 def test_an_untouched_file_is_not_re_projected(project):
