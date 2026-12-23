@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 import weakref
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional
 
@@ -148,6 +148,9 @@ def require_unique_model_target(
             document = yaml.safe_load(resolved.read_text(encoding="utf-8"))
         except (OSError, ValueError, yaml.YAMLError):
             continue
+        if isinstance(document, dict) and document.get("version") == LEGACY_VERSION:
+            with suppress(ValueError):
+                upgrade_document(document)
         if document_kind(document) == "model":
             has_flat_model = True
             if resolved != target and isinstance(document, dict) and document.get("name") == model_name:

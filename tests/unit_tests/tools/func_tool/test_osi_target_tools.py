@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,14 +62,8 @@ def test_partition_touched_metrics_uses_final_yaml_presence_and_canonical_names(
     assert absent == ["missing_metric"]
 
 
-@pytest.mark.parametrize(
-    ("mode", "remediation"),
-    [
-        ("planned", "Start a fresh turn, list existing models and plan"),
-        ("bound", "Start a fresh turn, list existing models and bind"),
-    ],
-)
-def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_path, mode, remediation):
+@pytest.mark.parametrize("mode", ["planned", "bound"])
+def test_selected_revision_mismatch_requires_a_fresh_turn(tmp_path, mode):
     target = tmp_path / "orders.yml"
     target.write_text("before", encoding="utf-8")
     state = OsiSemanticModelTargetState()
@@ -85,7 +78,7 @@ def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_pat
     )
     target.write_text("after", encoding="utf-8")
 
-    with pytest.raises(ValueError, match=re.escape(remediation)):
+    with pytest.raises(ValueError, match="Start a fresh turn"):
         state.require_selected_revision(target)
 
 
@@ -239,7 +232,7 @@ def test_bind_rejects_inventory_revision_changed_after_list(tmp_path):
     result = tools.bind_osi_semantic_model_target(semantic_model_name="orders_model")
 
     assert not result.success
-    assert "Call list_existing_osi_semantic_models again" in result.error
+    assert "Retry selection against the current inventory" in result.error
     assert tools.target_state.selected is None
 
 
@@ -451,7 +444,7 @@ def test_failed_rebind_clears_previous_unwritten_target(tmp_path):
 
     assert not result.success
     assert tools.target_state.bound is None
-    with pytest.raises(ValueError, match="Bind an existing OSI semantic model"):
+    with pytest.raises(ValueError, match="An existing OSI semantic model is required"):
         tools.target_state.require_bound_path(target)
 
 

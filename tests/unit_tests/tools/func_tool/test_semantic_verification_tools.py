@@ -105,6 +105,21 @@ def check(metric="good", **kwargs):
     }
 
 
+@pytest.mark.parametrize("semantic_model_file", ["subject/semantic_models/other.yaml", None])
+def test_standalone_verification_rejects_explicit_model_file(setup_verifier, semantic_model_file):
+    state = setup_verifier
+    rejected = state.verifier.verify_semantic_outputs([check()], semantic_model_file=semantic_model_file)
+    assert rejected.success == 0
+    assert rejected.error == "semantic_model_file requires a semantic authoring session"
+    assert state.semantic.query_metrics.call_count == 0
+    assert state.reads == []
+
+    verified = state.verifier.verify_semantic_outputs([check()])
+    assert verified.success == 1, verified.error
+    assert verified.result["checks"][0]["status"] == "passed"
+    assert state.reads == [REFERENCE]
+
+
 def test_outputs_are_queried_independently_and_missing_zero_groups_fail(setup_verifier):
     state = setup_verifier
     good, bad = state.verifier.verify_semantic_outputs([check(), check("bad")]).result["checks"]

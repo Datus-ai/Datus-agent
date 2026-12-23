@@ -60,8 +60,11 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
             return _cancel_cleanup_failure(cancel_error)
 
         args, _, error = parse_tool_args(args_str, tool_name=PLAN_WRITER)
-        if error or set(args) != {"model_name", "plan_json"}:
-            return FuncToolResult(success=0, error=error or "model_name and plan_json are required").model_dump()
+        required = {"model_name", "plan_json"}
+        if error or not required <= args.keys() or args.keys() - required - {"semantic_model_file"}:
+            return FuncToolResult(
+                success=0, error=error or "Expected model_name and plan_json, with optional semantic_model_file"
+            ).model_dump()
 
         prepared = await asyncio.to_thread(writer.prepare, **args)
         if isinstance(prepared, FuncToolResult):

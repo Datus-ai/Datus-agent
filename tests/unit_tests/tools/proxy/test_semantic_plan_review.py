@@ -302,6 +302,8 @@ async def test_publication_waits_for_a_review_accepted_while_draining(tmp_path, 
     [
         "not json",
         "{}",
+        '{"model_name":"sales","plan_json":{},"semantic_model_file":"sales.yml","extra":true}',
+        '{"model_name":"sales","semantic_model_file":"sales.yml"}',
         '{"model_name":"../outside","plan_json":{}}',
         '{"model_name":"sales","plan_json":{"metrics":[{"name":"a","depends_on":["missing"]}]}}',
     ],

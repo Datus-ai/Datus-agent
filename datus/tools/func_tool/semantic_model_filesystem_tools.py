@@ -51,9 +51,14 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
     def _classify(self, path: str) -> ResolvedPath:
         resolved = self._classify_policy(path)
-        if resolved.zone == PathZone.INTERNAL and self.workspace.target_state is None:
-            return super()._classify(path)
-        return resolved
+        # Authoring sessions pin the raw revision before any YAML migration.
+        if (
+            self.workspace.resolve_target is not None
+            or self.workspace.target_state is not None
+            or resolved.zone != PathZone.INTERNAL
+        ):
+            return resolved
+        return super()._classify(path)
 
     def _classify_policy(self, path: str) -> ResolvedPath:
         """Resolve an authoring path without loading or migrating its model."""
@@ -102,7 +107,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
     @tool_contract(access="write", direct_call=False)
     def edit_file(self, path: str, old_string: str, new_string: str) -> FuncToolResult:  # type: ignore[override]
-        """Apply one exact text replacement on the selected target after whole-model validation.
+        """Apply one exact text replacement on an existing model after whole-model validation.
 
         Prefer dataset/metric upserts for those objects; use this for relationships or metadata.
         Standalone edits may upgrade a legacy model during loading.
@@ -110,7 +115,7 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
         On validation failure, written=False means the requested replacement was not applied.
 
         Args:
-            path: Path of the once-selected semantic model.
+            path: Exact project path of the semantic-model YAML file.
             old_string: Exact, nonempty text that occurs once in the current file.
             new_string: Replacement text for that occurrence.
         """
@@ -126,9 +131,11 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
 
         with (
             self.workspace.identity_mutation_lock(target_path) as directory,
-            semantic_artifact_lock(target_path, load_before_lock=target_state is None),
+            semantic_artifact_lock(
+                target_path, load_before_lock=target_state is None and self.workspace.resolve_target is None
+            ),
         ):
-            guard_error = self.workspace.mutation_guard_error(target_path)
+            guard_error = self.workspace.check_write_target(target_path)
             if guard_error is not None:
                 return guard_error
             if not target_path.exists():
@@ -160,17 +167,21 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 return FuncToolResult(success=0, error="OSI semantic model root must be a YAML object")
             try:
                 upgraded = upgrade_document(document)
-                selected = target_state.selected if target_state is not None else None
-                if selected is not None and document.get("name") != selected["semantic_model_name"]:
-                    return FuncToolResult(
-                        success=0,
-                        error=(
-                            f"The selected semantic model name must remain {selected['semantic_model_name']!r}; "
-                            f"the edit would declare {document.get('name')!r}. "
-                            "Keep the exact name returned by the target tool and edit descriptive metadata instead."
-                        ),
-                        result={"written": False, "semantic_model_file": resolved.display},
-                    )
+            except ValueError as exc:
+                return FuncToolResult(success=0, error=f"Invalid OSI semantic model: {exc}")
+
+            selected = target_state.selected if target_state is not None else None
+            if selected and selected["semantic_model_name"] and document.get("name") != selected["semantic_model_name"]:
+                return FuncToolResult(
+                    success=0,
+                    error=(
+                        f"The selected semantic model name must remain {selected['semantic_model_name']!r}; "
+                        f"the edit would declare {document.get('name')!r}. "
+                        "Keep the original model name and edit descriptive metadata instead."
+                    ),
+                    result={"written": False, "semantic_model_file": resolved.display},
+                )
+            try:
                 identities_changed = prepare_metric_uids(document, original_document or {})
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
@@ -193,6 +204,8 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 atomic_write_text(target_path, new_content)
             except OSError as exc:
                 return FuncToolResult(success=0, error=f"Cannot update {resolved.display}: {exc}")
+            if selected is not None and not selected["semantic_model_name"]:
+                selected["semantic_model_name"] = document["name"]
             self.workspace.notify_mutation(target_path)
             if self.workspace.target_state is not None:
                 before_metrics = metric_definitions(original_document)

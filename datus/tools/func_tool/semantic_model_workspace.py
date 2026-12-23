@@ -57,6 +57,7 @@ class SemanticModelWorkspace:
         self.generation_evidence = generation_evidence
         self.agent_config: Any = None
         self.write_precondition: Callable[[], None] | None = None
+        self.resolve_target: Callable[[Path, str], None] | None = None
 
     def require_metric_revision(self, path: str | Path) -> None:
         """Require the current bytes of the selected existing or planned model."""
@@ -65,8 +66,19 @@ class SemanticModelWorkspace:
             raise ValueError(error.error or "Semantic-model mutation is not permitted")
         self.target_state.require_selected_revision(path)
 
-    def reject_write_policy(self, resolved: ResolvedPath) -> FuncToolResult | None:
+    def check_write_target(self, path: Path, create_model_name: str = "") -> FuncToolResult | None:
+        """Select or recheck the exact target under the caller's artifact lock."""
+        if self.resolve_target is not None:
+            try:
+                self.resolve_target(path, create_model_name)
+            except (ValueError, OSError) as exc:
+                return FuncToolResult(success=0, error=str(exc))
+        return self.mutation_guard_error(path)
+
+    def reject_write_policy(self, resolved: ResolvedPath, create_model_name: str = "") -> FuncToolResult | None:
         """Reject hidden, strict external and read-only paths before any write."""
+        if not resolved.raw.strip():
+            return FuncToolResult(success=0, error="An explicit semantic model path is required.")
         if resolved.zone == PathZone.HIDDEN:
             return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
         if self.strict and resolved.zone == PathZone.EXTERNAL:
@@ -78,6 +90,10 @@ class SemanticModelWorkspace:
                 self.write_precondition()
             except ValueError as exc:
                 return FuncToolResult(success=0, error=str(exc))
+        if self.resolve_target is not None:
+            # Resolve before any lock can create sidecars. Editors check the revision
+            # and creation conflicts again after acquiring their locks.
+            return self.check_write_target(resolved.resolved, create_model_name)
         return None
 
     def rollback_failed_authoring(self) -> bool:

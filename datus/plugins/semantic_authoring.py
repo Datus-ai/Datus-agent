@@ -29,8 +29,10 @@ class SemanticAuthoringHost:
         """
         return await self._invoke("state")
 
-    async def snapshot(self) -> dict[str, Any]:
-        """Read the complete selected document and its revision, without preview truncation."""
+    async def snapshot(self, semantic_model_file: str = "") -> dict[str, Any]:
+        """Read the complete document and revision, resolving an exact file when supplied."""
+        if semantic_model_file:
+            return await self._invoke("snapshot", {"semantic_model_file": semantic_model_file})
         return await self._invoke("snapshot")
 
     async def prepare(self) -> dict[str, Any]:

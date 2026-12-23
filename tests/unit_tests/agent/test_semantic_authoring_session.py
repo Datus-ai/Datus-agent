@@ -43,10 +43,9 @@ class Runtime:
         return result["result"]
 
     async def prepare_turn(self, context):
-        await self.call("list_existing_osi_semantic_models", {})
         selected = await self.call("plan_osi_semantic_model_target", {"semantic_model_name": "school_model"})
         path = selected["semantic_model_file"]
-        await self.call("upsert_osi_datasets", {"path": path, "datasets_json": [{
+        await self.call("upsert_osi_datasets", {"path": path, "create_model_name": "school_model", "datasets_json": [{
             "name": "schools", "source": "main.schools", "description": self.config.get("description", "Schools"),
             "fields": [{"name": "CDSCode", "expression": {"sql": "CDSCode"}}]
         }]})
@@ -318,7 +317,10 @@ async def test_pure_config_authoring_receives_host_completion_without_a_private_
                 tool_calls=[
                     MockToolCall("list_existing_osi_semantic_models", {}),
                     MockToolCall("plan_osi_semantic_model_target", {"semantic_model_name": "school_model"}),
-                    MockToolCall("upsert_osi_datasets", {"path": target, "datasets_json": [dataset]}),
+                    MockToolCall(
+                        "upsert_osi_datasets",
+                        {"path": target, "create_model_name": "school_model", "datasets_json": [dataset]},
+                    ),
                 ],
                 content="Created a reusable dataset",
             )
@@ -485,13 +487,12 @@ def create_runtime(config, host):
         node = create_interactive_node("cleanup", real_agent_config)
 
     reply = '{"status":"generated","output":"Removed the stale metric."}' if generated else "The YAML is already clean."
-    calls = [
-        MockToolCall("list_existing_osi_semantic_models", {}),
-        MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}),
-        MockToolCall("delete_osi_metrics", {"path": relative, "metric_names": ["missing_metric"]}),
-    ]
+    calls = []
+    if agent != "builtin":
+        calls.append(MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}))
     if formal and generated:
-        calls.insert(2, MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Before cleanup"}))
+        calls.append(MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Before cleanup"}))
+    calls.append(MockToolCall("delete_osi_metrics", {"path": relative, "metric_names": ["missing_metric"]}))
     responses = [MockLLMResponse(content=reply, tool_calls=calls)]
     if formal:
         confirmation = (
@@ -766,8 +767,7 @@ def _authoring_read_node(config, entrypoint, mode, *, project_files=None, metric
         "node_class": "configurable",
         "tools": [
             "list_existing_osi_semantic_models",
-            "bind_osi_semantic_model_target",
-            "plan_osi_semantic_model_target",
+            "write_semantic_model_plan_file",
             "get_metric",
             "query_metrics",
             "list_metrics",
@@ -780,7 +780,8 @@ def _authoring_read_node(config, entrypoint, mode, *, project_files=None, metric
         ],
         "scoped_context": {
             "datasource": config.current_datasource,
-            "project_files": project_files or [f"subject/semantic_models/{config.current_datasource}/**"],
+            "project_files": project_files
+            or [f"subject/semantic_models/{config.current_datasource}/**", ".datus/semantic-model-plans/**"],
             "metrics": metrics,
         },
     }
@@ -813,7 +814,6 @@ async def test_authoring_reads_before_selection_but_validation_requires_target(
             MockLLMResponse(
                 tool_calls=[
                     MockToolCall("list_existing_osi_semantic_models", {}),
-                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "missing"}),
                     MockToolCall("get_metric", {"name": "school_count"}),
                     MockToolCall("query_metrics", {"metrics": ["school_count"]}),
                     MockToolCall("validate_semantic", {}),
@@ -827,7 +827,6 @@ async def test_authoring_reads_before_selection_but_validation_requires_target(
     try:
         await _run(node)
         results = {call["tool"]: call["output"] for call in mock_llm_create.tool_results}
-        assert results["bind_osi_semantic_model_target"]["success"] == 0
         assert results["get_metric"]["success"] == 1, results["get_metric"]
         assert results["query_metrics"]["success"] == 1, results["query_metrics"]
         for name in ("validate_semantic", "verify_semantic_outputs"):
@@ -841,7 +840,7 @@ async def test_authoring_reads_before_selection_but_validation_requires_target(
             if isinstance(node, ConfigurableAgenticNode)
             else node.authoring_session
         )
-        with pytest.raises(RuntimeError, match="remains unresolved after a failed selection"):
+        with pytest.raises(RuntimeError, match="No semantic model is selected"):
             session.snapshot()
     finally:
         await node.aclose()
@@ -915,8 +914,9 @@ async def test_authoring_bound_query_reads_edits_and_pins_cached_pages(
         before_id = parse_query_result_text(before["result"]).result_id
         assert before_id
 
-        await _call_authoring_tool(node, "list_existing_osi_semantic_models", {})
-        bound = await _call_authoring_tool(node, "bind_osi_semantic_model_target", {"semantic_model_name": "schools"})
+        bound = await _call_authoring_tool(
+            node, "validate_semantic", {"semantic_model_file": str(authoring_read_model)}
+        )
         assert bound["success"] == 1, bound
         expired = await _call_authoring_tool(node, "query_metrics", {"result_id": before_id})
         assert expired["success"] == 0
@@ -935,7 +935,7 @@ async def test_authoring_bound_query_reads_edits_and_pins_cached_pages(
             node,
             "upsert_osi_metrics",
             {
-                "path": bound["result"]["semantic_model_file"],
+                "path": str(authoring_read_model),
                 "metrics_json": [
                     {
                         "name": "school_count",
@@ -973,10 +973,13 @@ async def test_authoring_planned_target_blocks_reads_until_written(
     mock_llm_create.reset(responses=[MockLLMResponse(content="Ready")])
     try:
         await _run(node)
-        await _call_authoring_tool(node, "list_existing_osi_semantic_models", {})
-        planned = await _call_authoring_tool(node, "plan_osi_semantic_model_target", {"semantic_model_name": "draft"})
+        path = authoring_read_model.with_name("draft.yml").relative_to(real_agent_config.project_root).as_posix()
+        planned = await _call_authoring_tool(
+            node,
+            "write_semantic_model_plan_file",
+            {"model_name": "draft", "semantic_model_file": path, "plan_json": {}},
+        )
         assert planned["success"] == 1, planned
-        path = planned["result"]["semantic_model_file"]
         for attempt in (1, 2):
             rejected = await _call_authoring_tool(node, "get_metric", {"name": "school_count"})
             assert rejected["success"] == 0
@@ -986,7 +989,9 @@ async def test_authoring_planned_target_blocks_reads_until_written(
 
         document = yaml.safe_load(authoring_read_model.read_bytes())
         written = await _call_authoring_tool(
-            node, "upsert_osi_datasets", {"path": path, "datasets_json": document["datasets"]}
+            node,
+            "upsert_osi_datasets",
+            {"path": path, "create_model_name": "draft", "datasets_json": document["datasets"]},
         )
         assert written["success"] == 1, written
         metric = document["metrics"][0]
@@ -1101,8 +1106,6 @@ async def test_authoring_read_failure_cap_rolls_back_draft_changes(
         responses=[
             MockLLMResponse(
                 tool_calls=[
-                    MockToolCall("list_existing_osi_semantic_models", {}),
-                    MockToolCall("bind_osi_semantic_model_target", {"semantic_model_name": "schools"}),
                     MockToolCall("upsert_osi_datasets", {"path": relative_path, "datasets_json": [dataset]}),
                     *[MockToolCall("get_metric", {"name": "missing"}) for _ in range(8)],
                 ],
@@ -1113,7 +1116,7 @@ async def test_authoring_read_failure_cap_rolls_back_draft_changes(
     try:
         actions = await _run(node)
         results = mock_llm_create.tool_results
-        assert results[2]["output"]["success"] == 1, results[2]
+        assert results[0]["output"]["success"] == 1, results[0]
         reads = [call["output"] for call in results if call["tool"] == "get_metric"]
         assert [result["result"]["attempt"] for result in reads] == [1, 2, 3, 4]
         final = actions[-1].output
@@ -1253,13 +1256,10 @@ async def test_authoring_mount_describes_target_contract_without_changing_standa
         assert set(mounted) & {"get_metric", "query_metrics", "list_metrics"} == reads
         for name in reads:
             assert "existing authorized models" in mounted[name]
-            assert "selected target draft" in mounted[name]
+            assert "reads only that target draft" in mounted[name]
             assert "In semantic authoring" not in standard[name]
         for name in ("validate_semantic", "verify_semantic_outputs"):
-            assert "Select a target first" in mounted[name]
-            assert "list_existing_osi_semantic_models" in mounted[name]
-            assert "bind_osi_semantic_model_target or plan_osi_semantic_model_target" in mounted[name]
-        assert "Select a target first" not in standard["validate_semantic"]
+            assert "Supply semantic_model_file to resolve an existing model" in mounted[name]
     finally:
         await node.aclose()
 
@@ -1465,3 +1465,201 @@ async def test_authoring_query_in_flight_cannot_cache_exploration_under_new_targ
         assert parse_query_result_text(page["result"]).csv == rendered.csv
     finally:
         await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation", ["upsert_osi_datasets", "delete_osi_datasets", "upsert_osi_metrics", "delete_osi_metrics", "edit_file"]
+)
+async def test_direct_file_edit_pins_only_an_existing_model(
+    real_agent_config, authoring_read_model, mock_llm_create, operation
+):
+    model = authoring_read_model
+    document = yaml.safe_load(model.read_bytes())
+    dataset = document["datasets"][0]
+    document["datasets"].append({**dataset, "name": "obsolete"})
+    model.write_text(yaml.safe_dump(document))
+    baseline = model.read_bytes()
+    metric = document["metrics"][0]
+    arguments = {
+        "upsert_osi_datasets": {"datasets_json": [{**dataset, "description": "Updated dataset"}]},
+        "delete_osi_datasets": {"dataset_names": ["obsolete"]},
+        "upsert_osi_metrics": {"metrics_json": [{**metric, "description": "Updated metric"}]},
+        "delete_osi_metrics": {"metric_names": ["school_count"]},
+        "edit_file": {
+            "old_string": "name: schools\nversion:",
+            "new_string": "name: schools\ndescription: Edited\nversion:",
+        },
+    }[operation]
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    try:
+        typo = model.with_name("typo.yml")
+        missing = await _call_authoring_tool(node, operation, {"path": str(typo), **arguments})
+        assert missing["success"] == 0 and "file not found" in missing["error"]
+        assert not typo.exists()
+        result = await _call_authoring_tool(node, operation, {"path": str(model), **arguments})
+        assert result["success"] == 1, result
+        assert model.read_bytes() != baseline
+        state = node.authoring_session.osi_target_state
+        assert state.selected_path == str(model)
+        assert state.artifact_snapshot_content == baseline
+        assert state.artifact_sha256 == hashlib.sha256(model.read_bytes()).hexdigest()
+        other = model.with_name("other.yml")
+        other.write_bytes(baseline.replace(b"name: schools\nversion:", b"name: other\nversion:"))
+        other_baseline = other.read_bytes()
+        denied = await _call_authoring_tool(node, operation, {"path": str(other), **arguments})
+        assert denied["success"] == 0 and "refusing target" in denied["error"]
+        assert other.read_bytes() == other_baseline
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["builtin", "configurable"])
+async def test_direct_business_verification_selects_and_queries_exact_model(
+    real_agent_config, authoring_read_model, mock_llm_create, entrypoint
+):
+    node = _authoring_read_node(real_agent_config, entrypoint, "interactive")
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Ready")])
+    try:
+        await _run(node)
+        result = await _call_authoring_tool(
+            node,
+            "verify_semantic_outputs",
+            {
+                "semantic_model_file": str(authoring_read_model),
+                "checks": [
+                    {
+                        "name": "School count",
+                        "metric": "school_count",
+                        "reference_sql": "SELECT COUNT(*) AS n FROM schools",
+                        "reference_column": "n",
+                    }
+                ],
+            },
+        )
+        assert result["success"] == 1, result
+        assert result["result"]["checks"][0]["status"] == "passed", result
+    finally:
+        await node.aclose()
+
+
+def test_direct_plan_uses_repairable_baseline_and_rejects_ambiguous_name(
+    real_agent_config, mock_llm_create, authoring_read_model
+):
+    model = authoring_read_model
+    document = yaml.safe_load(model.read_bytes())
+    document["version"] = "unsupported"
+    content = yaml.safe_dump(document).encode()
+    model.write_bytes(content)
+    model.with_name("candidate.yaml").write_bytes(content)
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    writer = node.authoring_session.semantic_plan_file_tool
+    proposal = {"metrics": [{"name": "new_count", "kind": "compose", "depends_on": ["school_count"]}]}
+
+    ambiguous = writer.write_semantic_model_plan_file("schools", proposal)
+    assert ambiguous.success == 0 and "multiple files" in ambiguous.error
+    saved = writer.write_semantic_model_plan_file("schools", proposal, semantic_model_file=str(model))
+    assert saved.success == 1, saved.error
+    revised = writer.write_semantic_model_plan_file("schools", proposal, semantic_model_file=" \t")
+    assert revised.success == 1, revised.error
+    assert (revised.result["path"], revised.result["revision"]) == (saved.result["path"], 2)
+    graph = json.loads((Path(real_agent_config.project_root) / saved.result["path"]).read_text())
+    assert "needs repair" in graph["plan"]["summary"]
+    assert {item["id"] for item in graph["nodes"]} >= {"metric:school_count", "metric:new_count"}
+    assert model.read_bytes() == content
+    assert node.authoring_session.osi_target_state.artifact_sha256 == hashlib.sha256(content).hexdigest()
+
+
+def test_named_plan_and_edit_use_legacy_wrapper_baseline(real_agent_config, mock_llm_create, authoring_read_model):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    document = yaml.safe_load(authoring_read_model.read_bytes())
+    document.pop("version")
+    document["description"] = "Original description"
+    document["metrics"][0]["nonportable_extensions"][0]["data"]["uid"] = "legacyuid123456789abc"
+    model = authoring_read_model.rename(authoring_read_model.with_name("legacy.yaml"))
+    content = yaml.safe_dump({"version": "0.2.0.dev0", "semantic_model": [document]}).encode()
+    model.write_bytes(content)
+    original_mtime = model.stat().st_mtime_ns
+
+    result = node.authoring_session.semantic_plan_file_tool.write_semantic_model_plan_file(
+        "schools", {"metrics": [{"name": "new_count", "kind": "compose", "depends_on": ["school_count"]}]}
+    )
+
+    assert result.success == 1, result.error
+    graph = json.loads((Path(real_agent_config.project_root) / result.result["path"]).read_text())
+    assert graph["plan"]["model_file"] == model.relative_to(real_agent_config.project_root).as_posix()
+    assert {item["id"] for item in graph["nodes"]} >= {"metric:school_count", "metric:new_count"}
+    assert node.osi_target_state.artifact_sha256 == hashlib.sha256(content).hexdigest()
+    assert (model.read_bytes(), model.stat().st_mtime_ns) == (content, original_mtime)
+
+    edited = node.authoring_session.filesystem_func_tool.edit_file(
+        str(model), "Original description", "Updated description"
+    )
+    assert edited.success == 1, edited.error
+    updated = yaml.safe_load(model.read_bytes())
+    assert updated["description"] == "Updated description"
+    assert metric_uid(updated["metrics"][0]) == "legacyuid123456789abc"
+    assert node.authoring_session.rollback()
+    assert model.read_bytes() == content
+
+
+def test_edit_repairs_unparseable_model_and_keeps_original_bytes_for_rollback(
+    real_agent_config, mock_llm_create, authoring_read_model
+):
+    model = authoring_read_model
+    baseline = model.read_bytes()
+    broken = baseline + b"broken: [\r\n"
+    model.write_bytes(broken)
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    repaired = node.authoring_session.filesystem_func_tool.edit_file(str(model), "broken: [\n", "")
+    assert repaired.success == 1, repaired.error
+    assert yaml.safe_load(model.read_bytes())["name"] == "schools"
+    assert node.authoring_session.rollback()
+    assert model.read_bytes() == broken
+
+
+@pytest.mark.parametrize("conflict", ["occupied", "duplicate", "inline", "inline-with-flat-model"])
+def test_explicit_model_creation_refuses_project_identity_conflicts(
+    real_agent_config, mock_llm_create, authoring_read_model, conflict
+):
+    from tests.unit_tests.tools.func_tool.test_osi_target_tools import _write_mapping
+
+    model = authoring_read_model
+    document = yaml.safe_load(model.read_bytes())
+    target = model if conflict == "occupied" else model.with_name("new_model.yaml")
+    if conflict.startswith("inline"):
+        _write_mapping(Path(real_agent_config.project_root) / "subject/ontology/northstar.mapping.yaml")
+        if conflict == "inline":
+            model.unlink()
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    old_content = target.read_bytes() if target.exists() else None
+    result = node.authoring_session.semantic_model_editing_tools.upsert_osi_datasets(
+        str(target), document["datasets"], create_model_name="schools" if conflict == "duplicate" else "new_model"
+    )
+    expected = {"occupied": "already exists", "duplicate": "model name conflicts"}
+    assert result.success == 0 and expected.get(conflict, "inline model") in result.error
+    assert (target.read_bytes() if target.exists() else None) == old_content
+    assert node.authoring_session.osi_target_state.selected is None
+
+
+def test_explicit_model_creation_rejects_legacy_wrapper_duplicate(
+    real_agent_config, mock_llm_create, authoring_read_model
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    model = authoring_read_model
+    document = yaml.safe_load(model.read_bytes())
+    document.pop("version")
+    content = yaml.safe_dump({"version": "0.2.0.dev0", "semantic_model": [document]}).encode()
+    model.write_bytes(content)
+    original_mtime = model.stat().st_mtime_ns
+    target = model.with_name("duplicate.yaml")
+
+    result = node.authoring_session.semantic_model_editing_tools.upsert_osi_datasets(
+        str(target), document["datasets"], create_model_name="schools"
+    )
+
+    assert result.success == 0
+    assert result.error == "The model name conflicts with another artifact in this datasource"
+    assert not target.exists()
+    assert (model.read_bytes(), model.stat().st_mtime_ns) == (content, original_mtime)

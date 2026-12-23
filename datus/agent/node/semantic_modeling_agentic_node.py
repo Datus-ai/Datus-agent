@@ -266,7 +266,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     @tool_contract(access="read", direct_call=True, category="semantic_tools")
     def list_existing_osi_semantic_models(self) -> FuncToolResult:
-        """Inspect existing models before selecting an authoring target."""
+        """Discover authorized OSI model files when the target is unknown."""
         return self.authoring_session.list_existing_osi_semantic_models()
 
     @tool_contract(access="restricted", direct_call=True, category="semantic_tools")
@@ -277,7 +277,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         fact_tables: Optional[List[str]] = None,
         dimension_tables: Optional[List[str]] = None,
     ) -> FuncToolResult:
-        """Select a reused or new target after checking existing models.
+        """Select a reused or new target for a legacy authoring workflow.
 
         Success selects the target for this run; continue authoring without calling bind.
 
@@ -300,7 +300,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         semantic_model_file: str = "",
         semantic_model_name: str = "",
     ) -> FuncToolResult:
-        """Select an existing target after checking existing models; select only once.
+        """Select an existing target for a legacy authoring workflow.
 
         Args:
             semantic_model_file: Exact existing model path. Supply this or semantic_model_name.
@@ -325,7 +325,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
         user_input: SemanticNodeInput,
         extra_enhanced_parts: Optional[List[str]] = None,
     ) -> str:
-        """Keep explicit target values as hints until existing models are checked."""
+        """Pass explicit target hints to the model."""
         parts = list(extra_enhanced_parts or [])
         if self.authoring_scope == "datasets":
             parts.append(
@@ -349,7 +349,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 hints.append(f"- Requested semantic model file: `{semantic_model_file}`")
             if semantic_model_name:
                 hints.append(f"- Requested semantic model name: `{semantic_model_name}`")
-            hints.append("Verify the hint against the active datasource's existing models before selecting the target.")
+            hints.append("Use the exact existing file path, or discover the path if only a model name is known.")
             parts.append("\n".join(hints))
         return AgenticNode._build_enhanced_message(self, user_input, parts)
 

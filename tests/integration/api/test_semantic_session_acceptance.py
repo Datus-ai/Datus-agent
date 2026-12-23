@@ -48,13 +48,11 @@ async def test_http_semantic_generation_finishes_and_releases_session(
     }
     offset = len(model_server.requests)
     model_server.enqueue(
-        tool_call("list_existing_osi_semantic_models", {}, "a09_inventory"),
         tool_call(
-            "plan_osi_semantic_model_target",
-            {"semantic_model_name": "a09_revenue", "business_domain": "sales", "fact_tables": ["main.orders"]},
-            "a09_target",
+            "upsert_osi_datasets",
+            {"path": target, "datasets_json": json.dumps([dataset]), "create_model_name": "a09_revenue"},
+            "a09_dataset",
         ),
-        tool_call("upsert_osi_datasets", {"path": target, "datasets_json": json.dumps([dataset])}, "a09_dataset"),
         tool_call(
             "upsert_osi_metrics", {"path": target, "metrics_json": json.dumps([_revenue_metric()])}, "a09_metric"
         ),
@@ -100,8 +98,10 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         for message in model_server.requests[offset:][-1]["messages"]
         if message["role"] == "tool"
     ]
-    assert len(replies) == 5, replies
-    assert all(reply["success"] == 1 for reply in replies), replies
+    dataset_reply, metric_reply, delivery_reply = replies
+    assert dataset_reply["success"] == metric_reply["success"] == delivery_reply["success"] == 1, replies
+    assert dataset_reply["result"]["semantic_model_file"] == metric_reply["result"]["semantic_model_file"] == target
+    assert delivery_reply["result"]["status"] == "generated"
     semantic_tools = SemanticTools(config)
     catalog = semantic_tools.list_metrics(limit=20, offset=0)
     assert catalog.success == 1, catalog.error

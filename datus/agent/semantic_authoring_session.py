@@ -94,25 +94,10 @@ def missing_semantic_target_guidance(available_tools: set[str], *, for_mutation:
     message = "No semantic model is selected for this turn."
     if for_mutation:
         message = "If this turn requires a mutation, select its target first."
-    discovery = "list_existing_osi_semantic_models"
-    if f"semantic_tools.{discovery}" not in available_tools:
-        return f"{message} Model discovery is unavailable for this agent."
-    targets = [
-        name
-        for name in ("bind_osi_semantic_model_target", "plan_osi_semantic_model_target")
-        if f"semantic_tools.{name}" in available_tools
-    ]
-    if not targets:
-        return f"{message} No target-selection tool is available for this agent."
-    if for_mutation:
-        steps = {
-            "bind_osi_semantic_model_target": "bind a valid existing target with bind_osi_semantic_model_target",
-            "plan_osi_semantic_model_target": (
-                "plan a new or repairable target with plan_osi_semantic_model_target (planning selects the target)"
-            ),
-        }
-        return f"{message} Call {discovery}, then {' or '.join(steps[name] for name in targets)}."
-    return f"{message} Call {discovery}, then select a target with {' or '.join(targets)}."
+    message += " Supply the exact model path to the authoring tool."
+    if "semantic_tools.list_existing_osi_semantic_models" in available_tools:
+        message += " Use list_existing_osi_semantic_models to discover model files when needed."
+    return message
 
 
 class SemanticAuthoringSession:
@@ -153,7 +138,6 @@ class SemanticAuthoringSession:
             generation_evidence=self.generation_evidence,
             path_allowed=path_allowed,
         )
-        self._existing_models_checked = False
         self.semantic_tools = None
         self.db_func_tool = None
         self.generation_tools = None
@@ -167,6 +151,7 @@ class SemanticAuthoringSession:
             target_state=self.osi_target_state if chat_identity is not None else None,
             chat_identity=chat_identity,
             missing_target_guidance=missing_target_guidance,
+            resolve_target=self.resolve_plan_target if chat_identity is not None else None,
         )
         self._runtime_db_context: Callable[[], dict[str, Any]] = lambda: {}
         self._reconciled_sha256 = ""
@@ -243,6 +228,7 @@ class SemanticAuthoringSession:
             self.semantic_model_workspace.agent_config = self.agent_config
             # Reject before locking a discarded draft path. The artifact lock
             # can create missing directories and load a legacy model.
+            self.semantic_model_workspace.resolve_target = self.resolve_edit_target
             self.semantic_model_workspace.write_precondition = self.semantic_plan_file_tool.require_open_turn
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
@@ -253,7 +239,9 @@ class SemanticAuthoringSession:
                 self.semantic_tools,
                 self.generation_evidence,
                 lambda: self.osi_target_state.selected_path,
-                authoring_precondition=lambda: self._target_precondition("verify_semantic_outputs"),
+                authoring_precondition=lambda path: self._target_precondition(
+                    "verify_semantic_outputs", semantic_model_file=path
+                ),
             )
 
     def available_tools(self) -> list[Any]:
@@ -264,14 +252,7 @@ class SemanticAuthoringSession:
                 for t in self.semantic_tools.available_tools()
                 if t.name in {"get_metric", "query_metrics", "validate_semantic"}
             )
-        tools.extend(
-            trans_to_function_tool(getattr(self, name))
-            for name in (
-                "list_existing_osi_semantic_models",
-                "plan_osi_semantic_model_target",
-                "bind_osi_semantic_model_target",
-            )
-        )
+        tools.append(trans_to_function_tool(self.list_existing_osi_semantic_models))
         delivery_tool = trans_to_function_tool(self.submit_semantic_delivery)
         delivery_tool.__datus_tool_local_only__ = True
         tools.append(delivery_tool)
@@ -303,10 +284,9 @@ class SemanticAuthoringSession:
         mounted = copy(tool)
         note = (
             "In semantic authoring, before selecting a target this reads existing authorized models in the active "
-            "datasource. Once a target is bound or planned, it reads only the selected target draft."
+            "datasource. Once a target is selected, it reads only that target draft."
             if name in _READ_TOOLS
-            else "Select a target first. Call list_existing_osi_semantic_models, then "
-            "bind_osi_semantic_model_target or plan_osi_semantic_model_target."
+            else "Supply semantic_model_file to resolve an existing model, or omit it to use the active target."
         )
         mounted.description = f"{tool.description}\n\n{note}"
 
@@ -347,7 +327,14 @@ class SemanticAuthoringSession:
         mounted.on_invoke_tool = invoke
         return mounted
 
-    def _target_precondition(self, name: str, datasource: str | None = None) -> FuncToolResult | None:
+    def _target_precondition(
+        self, name: str, datasource: str | None = None, *, semantic_model_file: str = ""
+    ) -> FuncToolResult | None:
+        if semantic_model_file:
+            try:
+                self.osi_target_tools.resolve_target(semantic_model_file)
+            except (ValueError, OSError) as exc:
+                return FuncToolResult(success=0, error=str(exc), result={"code": "semantic_model_target_invalid"})
         state = self.osi_target_state
         if state.selected is None:
             if name in _READ_TOOLS:
@@ -379,7 +366,7 @@ class SemanticAuthoringSession:
     def _selection_guidance(self) -> str:
         if self._missing_target_guidance is not None:
             return self._missing_target_guidance()
-        return "No semantic model is selected for this turn. Select an exact target before validation or delivery."
+        return "No semantic model is selected for this turn. Supply the exact semantic model file."
 
     def _failure_key(self, identity: str, args: dict[str, Any], datasource: str | None) -> _FailureKey | None:
         canonical = json.dumps(args, sort_keys=True, separators=(",", ":"))
@@ -467,7 +454,6 @@ class SemanticAuthoringSession:
         self.reset_completion()
 
     def reset_completion(self) -> None:
-        self._existing_models_checked = False
         self._reconciled_sha256 = ""
         self._scope_metric_baseline = None
         self.kb_sync_attempted = False
@@ -656,23 +642,17 @@ class SemanticAuthoringSession:
 
     @tool_contract(access="read", direct_call=True, category="semantic_tools")
     def list_existing_osi_semantic_models(self) -> FuncToolResult:
-        """Inspect existing models before selecting an authoring target."""
-        result = self.osi_target_tools.list_existing_osi_semantic_models()
-        if self._tool_succeeded(result):
-            self._existing_models_checked = True
-        return result
+        """Discover authorized OSI model files and diagnostics when the target is unknown."""
+        return self.osi_target_tools.list_existing_osi_semantic_models()
 
-    def _existing_models_check_required(self) -> Optional[FuncToolResult]:
-        if self._existing_models_checked:
-            return None
-        return FuncToolResult(
-            success=0,
-            error=(
-                "Inspect subject/semantic_models for the active datasource with "
-                "list_existing_osi_semantic_models before planning or binding a target."
-            ),
-            result={"code": "existing_semantic_models_check_required"},
-        )
+    def resolve_edit_target(self, path: Path, create_model_name: str = "") -> None:
+        self.semantic_plan_file_tool.require_open_turn()
+        if self._reconciled_sha256:
+            raise ValueError("Semantic authoring has reached KB reconciliation; start a new turn to edit")
+        self.osi_target_tools.resolve_target(str(path), model_name=create_model_name, creating=bool(create_model_name))
+
+    def resolve_plan_target(self, semantic_model_file: str, model_name: str) -> None:
+        self.osi_target_tools.resolve_target(semantic_model_file, model_name=model_name, allow_new=True)
 
     def _target_already_selected(self) -> Optional[FuncToolResult]:
         selected = self.osi_target_state.selected
@@ -696,7 +676,7 @@ class SemanticAuthoringSession:
         fact_tables: Optional[List[str]] = None,
         dimension_tables: Optional[List[str]] = None,
     ) -> FuncToolResult:
-        """Select a reused or new target after checking existing models.
+        """Select a reused or new target for a legacy authoring workflow.
 
         Success selects the target for this run; continue authoring without calling bind.
 
@@ -706,18 +686,16 @@ class SemanticAuthoringSession:
             fact_tables: Physical fact tables needed by the requested outputs.
             dimension_tables: Physical dimension tables needed by the requested outputs.
         """
-        required = self._existing_models_check_required()
-        if required is not None:
-            return required
-        selected = self._target_already_selected()
-        if selected is not None:
-            return selected
-        return self.osi_target_tools.plan_osi_semantic_model_target(
-            semantic_model_name=semantic_model_name,
-            business_domain=business_domain,
-            fact_tables=fact_tables,
-            dimension_tables=dimension_tables,
-        )
+        with self.osi_target_tools.selection_lock:
+            selected = self._target_already_selected()
+            if selected is not None:
+                return selected
+            return self.osi_target_tools.plan_osi_semantic_model_target(
+                semantic_model_name=semantic_model_name,
+                business_domain=business_domain,
+                fact_tables=fact_tables,
+                dimension_tables=dimension_tables,
+            )
 
     @tool_contract(access="write", direct_call=False, category="semantic_tools")
     def bind_osi_semantic_model_target(
@@ -725,22 +703,20 @@ class SemanticAuthoringSession:
         semantic_model_file: str = "",
         semantic_model_name: str = "",
     ) -> FuncToolResult:
-        """Select an existing target after checking existing models; select only once.
+        """Select an existing target for a legacy authoring workflow.
 
         Args:
             semantic_model_file: Exact existing model path. Supply this or semantic_model_name.
             semantic_model_name: Exact existing name; when both selectors are supplied they must agree.
         """
-        required = self._existing_models_check_required()
-        if required is not None:
-            return required
-        selected = self._target_already_selected()
-        if selected is not None:
-            return selected
-        return self.osi_target_tools.bind_osi_semantic_model_target(
-            semantic_model_file=semantic_model_file,
-            semantic_model_name=semantic_model_name,
-        )
+        with self.osi_target_tools.selection_lock:
+            selected = self._target_already_selected()
+            if selected is not None:
+                return selected
+            return self.osi_target_tools.bind_osi_semantic_model_target(
+                semantic_model_file=semantic_model_file,
+                semantic_model_name=semantic_model_name,
+            )
 
     def _target_was_mutated(self) -> bool:
         state = self.osi_target_state
@@ -844,8 +820,10 @@ class SemanticAuthoringSession:
             )
         return semantic_model_file, resolved, model_name
 
-    def snapshot(self) -> dict[str, Any]:
-        """Return the complete selected document for runtime logic, without tool previews."""
+    def snapshot(self, semantic_model_file: str = "") -> dict[str, Any]:
+        """Resolve an optional exact file and return its complete document for runtime logic."""
+        if semantic_model_file:
+            self.osi_target_tools.resolve_target(semantic_model_file)
         public_path, resolved, model_name = self._selected_osi_artifact()
         if self.path_allowed is not None and not self.path_allowed(Path(resolved)):
             raise PermissionError("Semantic model is outside scoped_context.project_files")

@@ -121,8 +121,10 @@ class SemanticModelEditingTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def upsert_osi_datasets(self, path: str, datasets_json: list[OsiDatasetInput]) -> FuncToolResult:
-        """Create or update datasets in a planned OSI semantic-model file.
+    def upsert_osi_datasets(
+        self, path: str, datasets_json: list[OsiDatasetInput], create_model_name: str = ""
+    ) -> FuncToolResult:
+        """Create or update datasets in the specified OSI semantic-model file.
 
         Pass datasets_json as a non-empty array of complete OSI dataset objects,
         with all fields to retain. By default,
@@ -131,19 +133,31 @@ class SemanticModelEditingTools:
         rules for a specific native capability gap or an explicit user request
         for a query-backed source. Such datasets provide a complete SELECT in
         ``source``; the DATUS query-source extension is added automatically.
-        A missing planned file is created with the first non-empty dataset batch.
+        Supply create_model_name to initialize a new file with the first batch.
+        An exact unwritten target already reserved by a plan can use its planned name.
         Existing datasets are replaced by ``name`` and new datasets are appended.
         Relationships, metrics, and model metadata are preserved.
 
         Args:
-            path: Existing, planned OSI semantic-model YAML file.
+            path: Exact project path of the OSI semantic-model YAML file.
             datasets_json: Non-empty array of complete OSI dataset objects.
+            create_model_name: Exact name for a new model. The file must not already exist.
         """
         resolved = self.workspace.resolve_path(path)
-        policy_error = self.workspace.reject_write_policy(resolved)
+        target_path = resolved.resolved
+        create_name = create_model_name.strip()
+        state = self.workspace.target_state
+        if (
+            not create_name
+            and state is not None
+            and state.planned is not None
+            and not state.artifact_sha256
+            and state.selected_path == str(target_path)
+        ):
+            create_name = state.planned["semantic_model_name"]
+        policy_error = self.workspace.reject_write_policy(resolved, create_name)
         if policy_error is not None:
             return policy_error
-        target_path = resolved.resolved
 
         try:
             incoming_datasets = (
@@ -177,28 +191,28 @@ class SemanticModelEditingTools:
             self.workspace.identity_mutation_lock(target_path) as directory,
             semantic_artifact_lock(target_path, load_before_lock=False),
         ):
-            guard_error = self.workspace.mutation_guard_error(target_path)
+            guard_error = self.workspace.check_write_target(target_path, create_name)
             if guard_error is not None:
                 return guard_error
             creating = not target_path.exists()
             original_content = b""
             if creating:
-                planned = self.workspace.target_state.planned if self.workspace.target_state is not None else None
-                planned_name = str((planned or {}).get("semantic_model_name") or "").strip()
-                if not planned_name:
+                if not create_name:
                     return FuncToolResult(
                         success=0,
-                        error="Plan the OSI semantic-model target before creating its first dataset.",
-                        result={"code": "semantic_model_target_required"},
+                        error=f"OSI semantic model file not found: {resolved.display}. "
+                        "Supply create_model_name to initialize a new file.",
                     )
                 document = {
                     "version": CURRENT_VERSION,
-                    "name": planned_name,
+                    "name": create_name,
                     "datasets": [],
                     "relationships": [],
                     "metrics": [],
                 }
             else:
+                if create_name:
+                    return FuncToolResult(success=0, error=f"Target already exists: {resolved.display}")
                 if not target_path.is_file():
                     return FuncToolResult(
                         success=0,
@@ -298,7 +312,7 @@ class SemanticModelEditingTools:
 
     @tool_contract(access="write", direct_call=False)
     def delete_osi_datasets(self, path: str, dataset_names: List[str]) -> FuncToolResult:
-        """Delete explicitly named datasets from a planned OSI semantic model.
+        """Delete explicitly named datasets from the specified OSI semantic model.
 
         Only ``datasets`` is changed. Relationships, metrics,
         and model metadata are preserved. Resolve live references first: the
@@ -307,7 +321,7 @@ class SemanticModelEditingTools:
         YAML and clean stale Knowledge Base rows.
 
         Args:
-            path: Existing, planned OSI semantic-model YAML file.
+            path: Exact project path of the OSI semantic-model YAML file.
             dataset_names: Dataset business names to remove.
         """
         resolved = self.workspace.resolve_path(path)
@@ -330,7 +344,7 @@ class SemanticModelEditingTools:
             return FuncToolResult(success=0, error="dataset_names must contain at least one non-empty name")
 
         with semantic_artifact_lock(target_path, load_before_lock=False):
-            guard_error = self.workspace.mutation_guard_error(target_path)
+            guard_error = self.workspace.check_write_target(target_path)
             if guard_error is not None:
                 return guard_error
             if not target_path.exists() or not target_path.is_file():
@@ -474,7 +488,7 @@ class SemanticModelEditingTools:
         if self.workspace.target_state is None:
             return FuncToolResult(
                 success=0,
-                error="Bind an existing OSI semantic model before authoring metrics.",
+                error="An authoring session is required to upsert OSI metrics.",
                 result={"code": "semantic_model_required"},
             )
         # Native file loading can migrate the bound bytes before the revision
@@ -484,6 +498,8 @@ class SemanticModelEditingTools:
             semantic_artifact_lock(target_path, load_before_lock=False),
         ):
             if self.workspace.target_state is not None:
+                if error := self.workspace.check_write_target(target_path):
+                    return error
                 try:
                     self.workspace.require_metric_revision(target_path)
                 except ValueError as exc:
@@ -621,7 +637,7 @@ class SemanticModelEditingTools:
 
     @tool_contract(access="write", direct_call=False)
     def delete_osi_metrics(self, path: str, metric_names: List[str]) -> FuncToolResult:
-        """Delete named metrics from one bound OSI semantic-model file.
+        """Delete named metrics from the specified OSI semantic-model file.
 
         Missing names are treated as already absent so interrupted or repeated
         cleanup can still be published to the Knowledge Base. This tool does
@@ -629,7 +645,7 @@ class SemanticModelEditingTools:
         candidate must validate before deletion is written.
 
         Args:
-            path: Bound OSI semantic-model YAML file under the project workspace.
+            path: Existing OSI semantic-model YAML file under the project workspace.
             metric_names: Exact metric names to remove from the model.
         """
         resolved = self.workspace.resolve_path(path)
@@ -654,11 +670,13 @@ class SemanticModelEditingTools:
         if self.workspace.target_state is None:
             return FuncToolResult(
                 success=0,
-                error="Bind an existing OSI semantic model before deleting metrics.",
+                error="An authoring session is required to delete OSI metrics.",
                 result={"code": "semantic_model_required"},
             )
 
         with semantic_artifact_lock(target_path, load_before_lock=False):
+            if error := self.workspace.check_write_target(target_path):
+                return error
             try:
                 self.workspace.require_metric_revision(target_path)
             except ValueError as exc:
@@ -672,8 +690,7 @@ class SemanticModelEditingTools:
                     success=0,
                     error=(
                         "The selected semantic model must exist before metrics can be deleted. "
-                        "Select or repair the target with plan_osi_semantic_model_target or "
-                        "bind_osi_semantic_model_target before deleting metrics."
+                        "Supply the exact path of an existing model."
                     ),
                     result={"code": "semantic_model_required", "semantic_model_file": resolved.display},
                 )

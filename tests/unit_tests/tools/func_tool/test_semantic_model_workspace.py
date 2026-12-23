@@ -67,7 +67,10 @@ async def test_file_and_object_sdk_edits_share_revision_and_whole_run_rollback(t
     tools = {tool.name: tool for tool in [*filesystem.available_tools(), *editor.available_tools()]}
     context = SimpleNamespace(context={})
     created = await tools["upsert_osi_datasets"].on_invoke_tool(
-        context, json.dumps({"path": target.name, "datasets_json": [dataset]})
+        context,
+        json.dumps(
+            {"path": target.name, "datasets_json": [dataset], "create_model_name": "sales" if mode == "planned" else ""}
+        ),
     )
     assert created["success"] == 1, created
     state.require_selected_revision(target)

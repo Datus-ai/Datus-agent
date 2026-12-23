@@ -9,11 +9,15 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
+
+import yaml
 
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.registry.contracts import tool_contract
+from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.generation_evidence import GenerationEvidence
@@ -92,9 +96,7 @@ class OsiSemanticModelTargetState:
     def require_bound_path(self, path: str | Path) -> Dict[str, Any]:
         bound = self.bound
         if bound is None:
-            raise ValueError(
-                "Bind an existing OSI semantic model with bind_osi_semantic_model_target before authoring metrics."
-            )
+            raise ValueError("An existing OSI semantic model is required for metric authoring.")
         requested = Path(path).expanduser().resolve(strict=False)
         selected = Path(str(bound["absolute_path"])).expanduser().resolve(strict=False)
         if requested != selected:
@@ -132,12 +134,12 @@ class OsiSemanticModelTargetState:
             if current_sha256 != self.artifact_sha256:
                 raise ValueError(
                     "The planned OSI semantic model changed after planning. "
-                    "Start a fresh turn, list existing models and plan the target again."
+                    "Start a fresh turn and select the target again."
                 )
         elif requested.exists():
             raise ValueError(
                 "The planned OSI semantic-model path was created after planning. "
-                "Start a fresh turn, list existing models and plan the target again."
+                "Start a fresh turn and select the target again."
             )
         return planned
 
@@ -156,10 +158,8 @@ class OsiSemanticModelTargetState:
         except OSError as exc:
             raise ValueError(f"Cannot read the selected OSI semantic model: {exc}") from exc
         if current != self.artifact_sha256:
-            selection = "bind" if self.mode == "bound" else "plan"
             raise ValueError(
-                "The selected OSI semantic model changed after selection. Start a fresh turn, "
-                f"list existing models and {selection} the target again before writing."
+                "The selected OSI semantic model changed after selection. Start a fresh turn before writing."
             )
 
     def record_planned_write(self) -> None:
@@ -278,6 +278,7 @@ class OsiSemanticModelTargetTools:
         self.path_allowed = path_allowed
         self.integrity_config = agent_config
         self.target_state = target_state or OsiSemanticModelTargetState()
+        self.selection_lock = RLock()
         self.generation_evidence = generation_evidence
         self._inventory_cache: Optional[Dict[str, Any]] = None
         self._inventory_revision = ""
@@ -307,13 +308,14 @@ class OsiSemanticModelTargetTools:
             raise ValueError("The active datasource semantic-model directory is unavailable.")
         return model_dir.expanduser().resolve(strict=False)
 
-    def _canonical_selector(self, semantic_model_file: str) -> Path:
+    def canonical_path(self, semantic_model_file: str) -> Path:
         selector = str(semantic_model_file or "").strip()
         if not selector:
             raise ValueError("semantic_model_file is required")
 
         datasource = str(getattr(self.agent_config, "current_datasource", "") or "default").strip() or "default"
         model_dir = self._model_dir()
+        live_dir = self._live_model_dir()
         expanded = Path(selector).expanduser()
         if expanded.is_absolute():
             candidate = expanded
@@ -323,18 +325,140 @@ class OsiSemanticModelTargetTools:
                 if len(parts) < 4 or parts[2] != datasource:
                     raise ValueError(f"semantic_model_file must belong to active datasource {datasource!r}.")
                 parts = parts[3:]
-            candidate = model_dir.joinpath(*parts)
+            candidate = live_dir.joinpath(*parts)
 
         canonical = candidate.resolve(strict=False)
+        if canonical.is_relative_to(live_dir):
+            canonical = (model_dir / canonical.relative_to(live_dir)).resolve()
         try:
-            canonical.relative_to(model_dir)
+            relative = canonical.relative_to(model_dir)
+            canonical.relative_to(Path(self.agent_config.project_root).resolve())
         except ValueError as exc:
             raise ValueError(f"semantic_model_file must resolve inside the active datasource {datasource!r}.") from exc
         if self.path_allowed is not None and not self.path_allowed(canonical):
             raise ValueError("Semantic model is outside scoped_context.project_files")
-        if canonical.suffix.lower() not in {".yml", ".yaml"}:
+        if "metrics" in relative.parts or canonical.suffix.lower() not in {".yml", ".yaml"}:
             raise ValueError("semantic_model_file must be a .yml or .yaml file")
         return canonical
+
+    def _live_model_dir(self) -> Path:
+        from datus.agent.node.semantic_authoring import osi_semantic_model_directory
+
+        directory = osi_semantic_model_directory(self.integrity_config)
+        return directory.resolve() if directory is not None else self._model_dir()
+
+    @staticmethod
+    def _read_model_identity(content: bytes) -> tuple[str, str]:
+        from datus.tools.semantic_tools.dosi.engine import document_kind
+
+        try:
+            document = yaml.safe_load(content)
+        except (UnicodeError, yaml.YAMLError):
+            return "", "other"
+        if isinstance(document, dict) and document.get("version") == LEGACY_VERSION:
+            try:
+                upgrade_document(document)
+            except ValueError:
+                # A broken model can still have a readable identity.
+                pass
+        return str(document.get("name") or "") if isinstance(document, dict) else "", document_kind(document)
+
+    def resolve_target(
+        self,
+        semantic_model_file: str = "",
+        *,
+        model_name: str = "",
+        creating: bool = False,
+        allow_new: bool = False,
+    ) -> Path:
+        """Pin the exact authorized artifact and its raw revision without loading Dosi."""
+        from datus.agent.node.semantic_authoring import inline_mapping_models, require_unique_model_target
+
+        semantic_model_file = semantic_model_file.strip()
+        with self.selection_lock:
+            state = self.target_state
+            if semantic_model_file:
+                project_root = Path(self.agent_config.project_root)
+                selector = Path(semantic_model_file).expanduser()
+                if (project_root / selector).resolve().is_relative_to(project_root / "subject/ontology"):
+                    mappings = self._requested_inline_mapping(semantic_model_file)
+                    if mappings:
+                        raise ValueError(self._inline_mapping_message(mappings))
+                target = self.canonical_path(semantic_model_file)
+            elif state.selected_path:
+                target = self.canonical_path(state.selected_path)
+            elif model_name:
+                directory = self._model_dir()
+                matches = {
+                    path.resolve()
+                    for path in directory.rglob("*")
+                    if path.suffix.lower() in {".yml", ".yaml"}
+                    and path.resolve().is_relative_to(directory)
+                    and "metrics" not in path.relative_to(directory).parts
+                    and (self.path_allowed is None or self.path_allowed(path.resolve()))
+                    and path.is_file()
+                    and self._read_model_identity(path.read_bytes()) == (model_name, "model")
+                }
+                if len(matches) > 1:
+                    raise ValueError(f"Model name {model_name!r} matches multiple files; supply semantic_model_file.")
+                target = self.canonical_path(str(next(iter(matches))) if matches else f"{model_name}.yml")
+            else:
+                raise ValueError("No semantic model is selected. Supply the exact semantic model file.")
+
+            if state.selected is not None:
+                state.require_selected_path(target)
+            live_dir = self._live_model_dir()
+            live_target = live_dir / target.relative_to(self._model_dir())
+            exists = target.exists()
+            if creating and (exists or live_target.exists()):
+                raise ValueError(f"Cannot create semantic model: target already exists: {semantic_model_file}")
+            if not exists:
+                if state.artifact_sha256 or not (creating or allow_new):
+                    raise ValueError(f"OSI semantic model file not found: {semantic_model_file or target.name}")
+                if live_target.exists():
+                    raise ValueError("The semantic-model target already exists in the live project.")
+                if not model_name:
+                    raise ValueError("Provide a semantic-model name for the new file.")
+                if inline_mapping_models(self.integrity_config):
+                    raise ValueError("An inline model already exists in an Ossie mapping; cannot create a flat model.")
+                require_unique_model_target(self.integrity_config, live_target, model_name)
+                name, revision = model_name, ""
+            else:
+                if not target.is_file():
+                    raise ValueError("The OSI semantic-model target must be a file.")
+                if state.selected is not None:
+                    state.require_selected_revision(target)
+                    name = state.selected["semantic_model_name"]
+                    revision = state.artifact_sha256
+                else:
+                    content = target.read_bytes()
+                    name, kind = self._read_model_identity(content)
+                    if kind in {"mapping", "ontology"}:
+                        raise ValueError("The target must be a flat OSI semantic model file.")
+                    revision = hashlib.sha256(content).hexdigest()
+            if model_name and model_name != name:
+                raise ValueError(f"The semantic model file must declare {model_name!r}; found {name!r}.")
+            if state.selected is not None:
+                if name != state.selected["semantic_model_name"]:
+                    raise ValueError("The new model name must match the current plan.")
+                return target
+
+            state.select(
+                {
+                    "absolute_path": str(target),
+                    "semantic_model_file": target.relative_to(
+                        Path(self.agent_config.project_root).resolve()
+                    ).as_posix(),
+                    "semantic_model_name": name,
+                    "artifact_sha256": revision,
+                    "exists": exists,
+                },
+                mode="bound" if exists else "planned",
+            )
+            if self.generation_evidence is not None:
+                self.generation_evidence.invalidate_artifact_evidence()
+            self.invalidate_inventory()
+            return target
 
     def invalidate_inventory(self) -> None:
         """Drop the request-local inventory snapshot."""
@@ -369,14 +493,16 @@ class OsiSemanticModelTargetTools:
         return inline_mapping_message(datasource, mappings)
 
     def _requested_inline_mapping(self, semantic_model_file: str) -> List[Dict[str, Any]]:
-        """Inline-model mapping documents a bind selector names, by project path or absolute path."""
+        """Find an authorized inline mapping by its project or absolute path."""
+        from datus.agent.node.semantic_authoring import inline_mapping_models
+
         selector = str(semantic_model_file or "").strip().replace("\\", "/")
         if not selector:
             return []
         absolute = Path(selector).expanduser().resolve(strict=False) if Path(selector).is_absolute() else None
         return [
             mapping
-            for mapping in self._inventory().get("inline_mapping_models") or []
+            for mapping in inline_mapping_models(self.agent_config, path_allowed=self.path_allowed)
             if selector == mapping["mapping_file"]
             or (absolute is not None and absolute == Path(mapping["absolute_path"]).resolve(strict=False))
         ]
@@ -421,7 +547,7 @@ class OsiSemanticModelTargetTools:
             self.invalidate_inventory()
             raise ValueError(
                 "The OSI semantic-model inventory changed after inspection. "
-                "Call list_existing_osi_semantic_models again before selecting a target."
+                "Retry selection against the current inventory."
             )
 
     def _check_scoped_target_integrity(self, target: Path, model_name: str, *, creating: bool = False) -> None:
@@ -462,7 +588,7 @@ class OsiSemanticModelTargetTools:
                     target,
                 )
 
-            canonical = self._canonical_selector(str(target["semantic_model_file"]))
+            canonical = self.canonical_path(str(target["semantic_model_file"]))
             self._check_scoped_target_integrity(
                 canonical, str(target["semantic_model_name"]), creating=not target.get("exists")
             )
@@ -576,7 +702,7 @@ class OsiSemanticModelTargetTools:
             requested_path: Optional[Path] = None
             if semantic_model_file:
                 try:
-                    requested_path = self._canonical_selector(semantic_model_file)
+                    requested_path = self.canonical_path(semantic_model_file)
                 except ValueError as exc:
                     return self._bind_failure("semantic_model_target_invalid", str(exc))
 

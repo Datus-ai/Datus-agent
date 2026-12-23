@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import inspect
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from agents import FunctionTool
 
+from datus.agent.semantic_authoring_session import AUTHORING_MUTATION_TOOL_IDS
 from datus.cli.execution_state import InteractionCancelled
 from datus.schemas.agent_spec import MCPToolSelection
 from datus.tools.func_tool.base import trans_to_function_tool
@@ -214,9 +216,12 @@ class ConfigurableToolSet:
                                 for key in ("path", "semantic_model_file"):
                                     value = args.get(key)
                                     if isinstance(value, str) and value:
-                                        from pathlib import Path
-
                                         path = Path(value)
+                                        if key == "path" and identity in AUTHORING_MUTATION_TOOL_IDS:
+                                            # Hooks have already checked the original live path.
+                                            path = (draft.live_root / Path(value.strip()).expanduser()).resolve()
+                                        elif key == "semantic_model_file" and path.is_absolute():
+                                            path = path.resolve()
                                         if path.is_absolute() and path.is_relative_to(draft.live_root):
                                             args[key] = str(draft.root / path.relative_to(draft.live_root))
                                 arguments = json.dumps(args)
