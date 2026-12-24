@@ -145,7 +145,16 @@ class CoverageReview(unittest.TestCase):
         test = "def test_name(): assert x"
         for args, skipped in [
             ("True", True),
+            ("1", True),
+            ("-1", True),
+            ('"True"', True),
+            ('"1"', True),
             ("condition=True", True),
+            ("0", False),
+            ('"False"', False),
+            ('"0"', False),
+            ('"is_windows()"', False),
+            ("depends_on_env()", False),
             ("False, True", True),
             ("False", False),
             ("True, condition=False", False),

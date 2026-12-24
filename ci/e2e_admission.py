@@ -43,6 +43,18 @@ def file_at(revision, path):
     return git("show", f"{revision}:{path}").decode()
 
 
+def truthy_skip_literal(condition):
+    """Recognize literal skip conditions without executing test expressions."""
+    try:
+        value = ast.literal_eval(condition)
+        # pytest treats a string as an expression, so "False" must not skip.
+        if isinstance(value, str):
+            value = ast.literal_eval(value)
+    except (ValueError, SyntaxError, RecursionError):
+        return False
+    return bool(value)
+
+
 def pytest_marks(nodes):
     marks = {
         part.attr
@@ -55,7 +67,7 @@ def pytest_marks(nodes):
             continue
         # pytest gives the condition keyword precedence over positional conditions.
         conditions = [kw.value for kw in node.keywords if kw.arg == "condition"] or node.args
-        if any(isinstance(cond, ast.Constant) and cond.value is True for cond in conditions):
+        if any(truthy_skip_literal(cond) for cond in conditions):
             marks.add("skip")
     return marks
 
