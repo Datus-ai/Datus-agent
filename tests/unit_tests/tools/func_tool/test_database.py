@@ -5216,6 +5216,94 @@ def impersonation_payload(status="resolved", **changes):
     return {"version": 1, "datasources": {"protected-id": decision}}
 
 
+@pytest.fixture
+def secondary_catalog(impersonation_project):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    primary, drivers, _ = impersonation_project
+    drivers["alias"].get_databases = Mock(return_value=["public", "restricted"])
+    tool = DBFuncTool(primary._db_manager, agent_config=primary.agent_config, default_datasource="normal")
+    try:
+        with db_impersonation_scope(impersonation_payload(target="alice")):
+            first = tool.list_databases(datasource="alias", page_size=1)
+        assert first.success == 1, first.error
+        yield tool, first.result["extra"]["snapshot_id"]
+        drivers["alias"].get_databases.assert_called_once()
+    finally:
+        tool.close()
+
+
+def test_catalog_continuation_inherits_secondary_datasource(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    with db_impersonation_scope(impersonation_payload(target="alice")):
+        page = tool.list_databases(snapshot_id=snapshot_id, offset=1)
+    assert page.success == 1, page.error
+    assert page.result["items"] == [{"name": "restricted"}]
+
+
+def test_catalog_continuation_rechecks_denied_source_despite_same_default_target(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    payload = impersonation_payload("denied", target="alice")
+    payload["datasources"]["normal"] = {
+        "datasourceId": "normal",
+        "datasourceName": "normal",
+        "dialect": "postgresql",
+        "status": "resolved",
+        "mode": "role",
+        "target": "alice",
+    }
+    with db_impersonation_scope(payload):
+        denied = tool.list_databases(snapshot_id=snapshot_id, datasource=None, offset=1)
+        changed = tool.list_databases(snapshot_id=snapshot_id, datasource="normal", offset=1)
+    assert denied.success == 0 and denied.result is None
+    assert "denied access" in denied.error
+    assert changed.success == 0 and changed.result is None
+    assert "Cannot change datasource" in changed.error
+
+
+def test_catalog_snapshot_rejects_rebound_datasource_with_same_target(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    tool.agent_config.services.datasources["alias"].datasource_id = "replacement"
+    payload = impersonation_payload(datasourceId="replacement", target="alice")
+    payload["datasources"]["replacement"] = payload["datasources"].pop("protected-id")
+    with db_impersonation_scope(payload):
+        page = tool.list_databases(snapshot_id=snapshot_id, datasource="alias", offset=1)
+    assert page.success == 0 and page.result is None
+    assert "unavailable" in page.error
+
+
+def test_workflow_impersonation_and_sql_policy_use_the_same_datasource(impersonation_project):
+    from datus.agent.node import Node
+    from datus.configuration.node_type import NodeType
+    from datus.schemas.node_models import ExecuteSQLInput
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.tools.policy_runtime import PolicyRuntime, SqlReadDecision
+
+    tool, drivers, sent = impersonation_project
+    node = Node.new_instance(
+        "exec_sql",
+        "Execute SQL",
+        NodeType.TYPE_EXECUTE_SQL,
+        input_data=ExecuteSQLInput(sql_query="SELECT 1"),
+        agent_config=tool.agent_config,
+    )
+    with (
+        db_impersonation_scope(impersonation_payload()),
+        patch.object(node, "_sql_connector", return_value=drivers["alias"]),
+        patch.object(PolicyRuntime, "before_sql_read", return_value=SqlReadDecision(True, sql="SELECT 2")) as policy,
+    ):
+        node.execute()
+    assert node.result.success is True, node.result.error
+    assert policy.call_args.kwargs["datasource"] == "alias"
+    assert sent == [("alias", "alice@corp.com", "SELECT 2")]
+
+
 @pytest.mark.parametrize("selection", ["", "alias"])
 @pytest.mark.parametrize(
     "case",

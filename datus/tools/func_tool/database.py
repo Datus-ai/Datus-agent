@@ -2027,8 +2027,8 @@ class DBFuncTool(BulkQueryTools):
         except Exception as e:
             return FuncToolResult(success=0, error=str(e))
 
-    def _catalog_snapshot_scope(self) -> dict:
-        return {
+    def _catalog_snapshot_scope(self, query: dict) -> dict:
+        scope = {
             "datasource": self._default_datasource,
             "database": self._default_database,
             "policy": self.policy_context,
@@ -2036,6 +2036,12 @@ class DBFuncTool(BulkQueryTools):
             "grouped_tables": getattr(self, "_tables_by_datasource", None),
             "context": getattr(self, "_execution_context", {}),
         }
+        source = query.get("datasource") or self._default_datasource
+        identity = self._resolve_impersonation(source)
+        if identity is not None:
+            datasource_id = getattr(self._impersonation_config(source), "datasource_id", None)
+            scope["impersonation"] = (datasource_id or source, identity.mode, identity.target)
+        return scope
 
     def _catalog_snapshot_store(self) -> SnapshotStore:
         if "_catalog_pages" not in self.__dict__:
@@ -2056,19 +2062,15 @@ class DBFuncTool(BulkQueryTools):
         size = 200 if page_size is None else page_size
         validate_page(size, offset)
         store = self._catalog_snapshot_store()
-        scope = self._catalog_snapshot_scope()
-        identity = self._resolve_impersonation(query.get("datasource"))
-        if identity is not None:
-            scope["impersonation"] = identity.target
         if snapshot_id:
-            items = store.read(snapshot_id, name, scope, query)
+            items = store.read(snapshot_id, name, self._catalog_snapshot_scope, query)
         else:
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with snapshot_id")
             items = sorted(
                 items, key=lambda x: (x.get("type", ""), x.get("qualified_name", "")) if isinstance(x, dict) else x
             )
-            snapshot_id = store.save(name, items, scope, query)
+            snapshot_id = store.save(name, items, self._catalog_snapshot_scope(query), query)
         rows = [{"name": item} if isinstance(item, str) else item for item in items]
         page = list_page(rows, snapshot_id, size, offset)
         return FuncToolResult(result=deepcopy(page))

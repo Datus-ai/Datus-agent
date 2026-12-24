@@ -67,7 +67,7 @@ class SnapshotStore:
         return snapshot_id
 
     def read(self, snapshot_id: str, tool: str, scope: Any, query: dict) -> Any:
-        """Internal read-only payload; callers must detach a shaped page before exposing it."""
+        """Resolve a callable scope from the saved query before exposing the internal read-only payload."""
         if not isinstance(snapshot_id, str) or re.fullmatch(r"snapshot:[a-f0-9]{32}", snapshot_id) is None:
             raise ValueError("Invalid snapshot_id")
         path = self._path(snapshot_id)
@@ -77,17 +77,20 @@ class SnapshotStore:
             record = json.loads(path.read_text(encoding="utf-8"))
         else:
             record = None
+        unavailable = "Snapshot is unavailable or expired in this tool/session scope; start a new query"
         if (
             not isinstance(record, dict)
             or record.get("tool") != tool
-            or record.get("scope") != scope_digest(scope)
+            or (not callable(scope) and record.get("scope") != scope_digest(scope))
             or not isinstance(record.get("query"), dict)
             or "payload" not in record
         ):
-            raise ValueError("Snapshot is unavailable or expired in this tool/session scope; start a new query")
+            raise ValueError(unavailable)
         for name, value in query.items():
             if value is not None and value != "" and value != record["query"].get(name):
                 raise ValueError(f"Cannot change {name} while reading a snapshot; start a new query")
+        if callable(scope) and record.get("scope") != scope_digest(scope(record["query"].copy())):
+            raise ValueError(unavailable)
         return record["payload"]
 
 
