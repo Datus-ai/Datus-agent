@@ -114,7 +114,9 @@ def _reconcile(agent_config, paths=()):
 def _reconcile_with(agent_config, make_sync, paths=()):
     """Reconcile with ``make_sync(config)`` standing in for each datasource's ``sync_osi_to_db``."""
 
-    class _Tools:
+    from datus.tools.func_tool.generation_tools import GenerationTools
+
+    class _Tools(GenerationTools):
         def __init__(self, agent_config, **_kwargs):
             self.sync_osi_to_db = make_sync(agent_config)
 
@@ -397,21 +399,35 @@ def test_unversioned_digest_reprojects_context_once(project):
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    "previous,metadata",
     [
-        {"ai_context": {"synonyms": ["Purchases"]}},
-        {"extended_metadata": {"hidden": True}},
+        pytest.param({}, {"ai_context": {"synonyms": ["Purchases"]}}, id="missing-context"),
+        pytest.param({}, {"extended_metadata": {"hidden": True}}, id="missing-hidden"),
+        pytest.param({"extended_metadata": {"hidden": True}}, {}, id="omitted-hidden"),
+        pytest.param({"extended_metadata": {"hidden": True}}, {"extended_metadata": {"hidden": False}}, id="visible"),
+        pytest.param(
+            {"ai_context": {"synonyms": ["Orders"]}},
+            {"ai_context": {"synonyms": ["Purchases"]}},
+            id="changed-context",
+        ),
+        pytest.param({"ai_context": "Count orders"}, {}, id="removed-context"),
     ],
-    ids=["missing-context", "missing-hidden"],
 )
-def test_missing_state_reprojects_stale_metric_metadata(project, metadata):
+def test_missing_state_reprojects_stale_metric_metadata(project, previous, metadata):
     config, root = project
     path = (root / DATASOURCE / "orders.yml").resolve()
     doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
-    doc["metrics"][0].update(metadata, expression={"sql": "COUNT(*)"})
+    metric = dict(doc["metrics"][0], expression={"sql": "COUNT(*)"})
+    doc["metrics"][0] = metric | previous
     path.write_text(yaml.safe_dump(doc))
-    _fake_sync(config)(str(path))
+    if previous:
+        initial = reconcile_semantic_artifacts(config)
+        assert initial.synced_files == [str(path)], initial.failures
+    else:
+        _fake_sync(config)(str(path))
     _state_file(config).unlink()
+    doc["metrics"][0] = metric | metadata
+    path.write_text(yaml.safe_dump(doc))
 
     result = reconcile_semantic_artifacts(config)
     assert result.synced_files == [str(path)], result.failures
@@ -421,7 +437,9 @@ def test_missing_state_reprojects_stale_metric_metadata(project, metadata):
     assert load_digests(config, DATASOURCE) == {str(path): file_digest(path)}
 
     _state_file(config).unlink()
-    assert reconcile_semantic_artifacts(config).synced_files == []
+    repeated = reconcile_semantic_artifacts(config)
+    assert not repeated.failures
+    assert repeated.synced_files == []
 
 
 def test_an_untouched_file_is_not_re_projected(project):
@@ -433,16 +451,20 @@ def test_an_untouched_file_is_not_re_projected(project):
     assert result.synced_files == []
 
 
-def test_the_first_run_records_a_baseline_for_a_matching_projection(project):
+@pytest.mark.parametrize("metadata", [{}, {"ai_context": "   "}, {"ai_context": {}}], ids=["absent", "blank", "empty"])
+def test_the_first_run_records_a_baseline_for_a_matching_projection(project, metadata):
     """Without digests, a projection that still matches its file is trusted, not re-embedded."""
     agent_config, root = project
     orders = root / DATASOURCE / "orders.yml"
-    orders.write_text(_model("orders", {"order_count": ["sales"]}))
+    doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
+    doc["metrics"][0].update(metadata)
+    orders.write_text(yaml.safe_dump(doc))
     _fake_sync(agent_config)(str(orders.resolve()))
     _state_file(agent_config).unlink()
 
     result = _reconcile(agent_config)
 
+    assert not result.failures
     assert result.synced_files == []
     assert load_digests(agent_config, DATASOURCE) == {str(orders.resolve()): file_digest(orders)}
 

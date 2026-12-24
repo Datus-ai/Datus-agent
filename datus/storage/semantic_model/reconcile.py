@@ -148,10 +148,10 @@ class _DatasourceStores:
                 continue
             if name not in metrics:
                 return False
-            hidden, has_context = metrics[name]
-            if hidden and not bool(row.get("is_hidden")):
+            hidden, expected_context_json = metrics[name]
+            if bool(row.get("is_hidden")) != hidden:
                 return False
-            if has_context and not str(row.get("ai_context_json") or "").strip():
+            if str(row.get("ai_context_json") or "") != expected_context_json:
                 return False
             projected.add(name)
         if projected != metrics.keys():
@@ -393,9 +393,11 @@ def _files_to_sync(
     return {datasource: sorted(files) for datasource, files in found.items()}
 
 
-def _declared_objects(yaml_path: str) -> Optional[tuple[Dict[str, tuple[bool, bool]], bool]]:
-    """Return (hidden, has_context) by metric name and dataset presence, or None if unreadable."""
+def _declared_objects(yaml_path: str) -> Optional[tuple[Dict[str, tuple[bool, str]], bool]]:
+    """Return (hidden, expected_context_json) by metric name and dataset presence, or None if unreadable."""
     import yaml
+
+    from datus.tools.func_tool.generation_tools import GenerationTools
 
     try:
         from datus.tools.semantic_tools.dosi.files import file_engine
@@ -416,9 +418,8 @@ def _declared_objects(yaml_path: str) -> Optional[tuple[Dict[str, tuple[bool, bo
         for metric in model.get("metrics") or []:
             if isinstance(metric, dict) and str(metric.get("name") or "").strip():
                 hidden = (metric.get("extended_metadata") or {}).get("hidden") is True
-                context = metric.get("ai_context")
-                has_context = bool(context.strip() if isinstance(context, str) else context)
-                metrics[str(metric["name"]).strip()] = (hidden, has_context)
+                expected_context_json = GenerationTools._json_dumps(metric.get("ai_context"))
+                metrics[str(metric["name"]).strip()] = (hidden, expected_context_json)
     return metrics, datasets
 
 
