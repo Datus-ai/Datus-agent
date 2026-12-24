@@ -4837,8 +4837,11 @@ class TestGlobDatabaseListingScopes:
     def tool(self):
         """Build an enumeration-only tool whose connector access fails visibly."""
         tool = object.__new__(DBFuncTool)
+        config = DbConfig(type="sqlite", path_pattern="/data/*.sqlite", datasource_id="protected-id")
+        tool._db_manager = Mock(spec=DBManager)
         tool.agent_config = SimpleNamespace(
-            current_db_config=lambda _: SimpleNamespace(path_pattern="/data/*.sqlite"),
+            datasource_configs={"files": config},
+            current_db_config=lambda _: config,
             list_databases=Mock(return_value=["sales", "private"]),
         )
         tool._is_multi_connector = True
@@ -4854,6 +4857,19 @@ class TestGlobDatabaseListingScopes:
         assert result.success == 1
         assert result.result == ["sales", "private"]
         tool._get_connector.assert_not_called()
+
+    @pytest.mark.parametrize("required", [True, False], ids=["missing-decision", "denied"])
+    def test_unpaginated_listing_checks_impersonation_before_discovery(self, tool, required):
+        from datus.tools.db_impersonation import db_impersonation_scope
+
+        tool.agent_config.datasource_configs["files"].impersonation_required = required
+        payload = None if required else impersonation_payload("denied", dialect="sqlite")
+        with db_impersonation_scope(payload):
+            result = tool.list_databases(datasource="files")
+
+        assert result.success == 0 and result.result is None
+        assert "Database impersonation refused" in result.error
+        tool.agent_config.list_databases.assert_not_called()
 
     def test_grouped_listing_filters_databases(self, tool):
         """The grouped scope filters glob discoveries through the source's dialect."""
@@ -5302,6 +5318,43 @@ def test_workflow_impersonation_and_sql_policy_use_the_same_datasource(impersona
     assert node.result.success is True, node.result.error
     assert policy.call_args.kwargs["datasource"] == "alias"
     assert sent == [("alias", "alice@corp.com", "SELECT 2")]
+
+
+@pytest.mark.parametrize("decision", ["resolved", "denied", "missing"])
+def test_parallel_sql_children_inherit_impersonation(impersonation_project, mock_llm_create, decision):
+    from datus.agent.node import Node
+    from datus.configuration.node_type import NodeType
+    from datus.schemas.parallel_node_models import ParallelInput
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, drivers, sent = impersonation_project
+    tool.agent_config.current_db_config().impersonation_required = decision != "denied"
+    node = Node.new_instance(
+        "parallel",
+        "Parallel SQL",
+        NodeType.TYPE_PARALLEL,
+        input_data=ParallelInput(child_nodes=[NodeType.TYPE_EXECUTE_SQL] * 2),
+        agent_config=tool.agent_config,
+    )
+    node.workflow = Mock(tools=[])
+    node.workflow.task.database_name = ""
+    node.workflow.get_last_sqlcontext.return_value.sql_query = "SELECT 1"
+    payload = None if decision == "missing" else impersonation_payload(decision)
+    with (
+        db_impersonation_scope(payload),
+        patch.object(Node, "_sql_connector", return_value=drivers["alias"]) as connect,
+    ):
+        result = node.execute()
+
+    assert len(result.child_results) == 2
+    if decision == "resolved":
+        assert all(child["success"] is True for child in result.child_results.values()), result.child_results
+        assert sent == [("alias", "alice@corp.com", "SELECT 1")] * 2
+    else:
+        connect.assert_not_called()
+        reason = "denied access" if decision == "denied" else "request decision is required"
+        for child in result.child_results.values():
+            assert not child["success"] and reason in child["result"].error
 
 
 @pytest.mark.parametrize("selection", ["", "alias"])

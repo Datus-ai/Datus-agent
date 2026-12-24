@@ -653,6 +653,32 @@ def test_read_only_agent_can_export_but_cannot_transfer(routed_environment):
     assert tool.transfer_query_result("SELECT 1 AS id", "warehouse", "orders", "other").success == 0
 
 
+@pytest.mark.parametrize("operation", ["load_file_as_table", "import_database_file"])
+@pytest.mark.parametrize("protected", ["warehouse", "local_files", "read_only"])
+def test_file_writes_check_the_destination(routed_environment, operation, protected):
+    tool, root = routed_environment
+    if protected == "read_only":
+        tool.read_only = True
+    else:
+        tool._db_manager.datasource_config(protected).impersonation_required = True
+
+    if operation == "load_file_as_table":
+        (root / "uploaded.csv").write_text("id\n42\n")
+        result = tool.load_file_as_table("uploaded.csv")
+        table, expected = "uploaded", 42
+    else:
+        result = tool.import_database_file("other/two.duckdb", datasource="local_files")
+        table, expected = "marker", "other/two"
+
+    if protected == "warehouse":
+        assert result.success == 1, result.error
+        with tool._get_connector("local_files").exclusive_connection() as connection:
+            assert connection.execute(f"SELECT id FROM {table}").fetchall() == [(expected,)]
+    else:
+        assert result.success == 0
+        assert ("agent is read-only" if protected == "read_only" else "only read-only operations") in result.error
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("rewrite", [False, True])
 def test_result_policy_masking_and_observation_apply_to_export(environment, monkeypatch, streaming, rewrite):

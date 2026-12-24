@@ -2142,6 +2142,7 @@ class DBFuncTool(BulkQueryTools):
                 except Exception:
                     cfg = None
                 if cfg is not None and getattr(cfg, "path_pattern", ""):
+                    self._resolve_impersonation(source)
                     databases = self.agent_config.list_databases(source)
                     if getattr(self, "_tables_by_datasource", None) is None:
                         return self._catalog_page("list_databases", databases, page_size, offset, None, query)
@@ -2746,7 +2747,7 @@ class DBFuncTool(BulkQueryTools):
             # with the other write entry points under the read-only contract.
             # ``inspect_only`` creates nothing and stays available.
             if not inspect_only:
-                refusal = self._refuse_write_if_read_only("load_file_as_table")
+                refusal = self._refuse_write_if_read_only("load_file_as_table", datasource=LOCAL_FILES_DATASOURCE)
                 if refusal is not None:
                     return refusal
 
@@ -3040,7 +3041,7 @@ class DBFuncTool(BulkQueryTools):
                     applied, with the reason.
         """
         try:
-            refusal = self._refuse_write_if_read_only("import_database_file")
+            refusal = self._refuse_write_if_read_only("import_database_file", datasource=datasource)
             if refusal is not None:
                 return refusal
 
