@@ -3,16 +3,18 @@
 import json
 import sys
 import zipfile
-from types import SimpleNamespace
 
+import duckdb
 import pytest
-from starlette.requests import Request
+import yaml
 
-from datus.api.auth.header_context_provider import HeaderContextProvider
-from datus.api.routes.chat_routes import _policy_context_pre_check
+from datus.api.services.datus_service import DatusService
+from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.plugins import registry, store
 from datus.tools.policy_runtime import PolicyRuntime
 from datus.utils.path_manager import DatusPathManager, reset_path_manager, set_current_path_manager
+from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors
+from tests.integration.api.test_api_chat import chat_http_client, find_event, parse_sse_body
 
 DEMO = """
 from types import SimpleNamespace
@@ -20,7 +22,7 @@ from types import SimpleNamespace
 
 def create_runtime(profile):
     def validate_context(context):
-        return SimpleNamespace(allowed=context.get("project") == profile["project"], reason="Wrong project")
+        return SimpleNamespace(allowed=context == {"project": profile["project"]}, reason="Wrong project")
 
     return SimpleNamespace(validate_context=validate_context)
 """
@@ -57,36 +59,63 @@ def test_managed_wheel_lifecycle(managed_plugin_runtime, wheel):
 
 @pytest.mark.nightly
 @pytest.mark.asyncio
-async def test_managed_plugin_checks_request_context(managed_plugin_runtime, wheel, monkeypatch):
+async def test_managed_plugin_checks_request_context(managed_plugin_runtime, wheel, monkeypatch, tmp_path):
     """Exercise a real plugin hook without any external policy package or service."""
     managed_plugin_runtime.install(wheel)
     token = set_current_path_manager(DatusPathManager(datus_home=managed_plugin_runtime.home / ".datus"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     try:
         store.activate({"wheel-demo"})
-        config = SimpleNamespace(
-            active_plugin_names=lambda: {"wheel-demo"},
-            get_plugin_profile=lambda name: {"project": "blue"},
-        )
-        assert PolicyRuntime(config).runtime_names == ("wheel-demo",)
-        service = SimpleNamespace(agent_config=config)
-        for project in ("blue", "red"):
-            request = Request(
-                {
-                    "type": "http",
-                    "headers": [
-                        (b"x-datus-user-id", b"user-1"),
-                        (b"x-datus-policy-context", json.dumps({"project": project}).encode()),
-                    ],
-                }
-            )
-            ctx = await HeaderContextProvider().authenticate(request)
-            assert ctx.policy_context == {"project": project}
-            outcome = _policy_context_pre_check(service, ctx)
-            if project == "blue":
-                assert outcome is None
-            else:
-                assert not outcome.allow and outcome.error_type == "POLICY_CONTEXT_REJECTED"
+        database = tmp_path / "example.duckdb"
+        with duckdb.connect(str(database)) as db:
+            db.execute("CREATE TABLE example (id INTEGER)")
+        with isolated_connectors(), ModelServer().running() as server:
+            settings = {
+                "home": str(managed_plugin_runtime.home / ".datus"),
+                "project_name": "managed_wheel",
+                "project_root": str(tmp_path / "workspace"),
+                "target": "mock",
+                "models": {
+                    "mock": {
+                        "type": "openai",
+                        "api_key": "unused",
+                        "model": "core-test-model",
+                        "base_url": server.url,
+                        "context_length": 262144,
+                        "max_tokens": 2048,
+                    }
+                },
+                "services": {"datasources": {"warehouse": {"type": "duckdb", "uri": str(database), "default": True}}},
+                "plugins": {"wheel-demo": {"default": {"default": True, "project": "blue"}}},
+            }
+            path = tmp_path / "agent.yml"
+            path.write_text(yaml.safe_dump({"agent": {**settings, "nodes": {"chat": {"model": "mock"}}}}))
+            config = AgentConfig(nodes={"chat": NodeConfig(input=None, model="mock")}, **settings)
+            config.current_datasource = "warehouse"
+            assert PolicyRuntime(config).runtime_names == ("wheel-demo",)
+            service = DatusService(agent_config=config, project_id="managed_wheel")
+            server.enqueue(answer("Welcome to the project."))
+            async with chat_http_client(config, service, config_path=str(path)) as client:
+
+                async def chat(project):
+                    response = await client.post(
+                        "/api/v1/chat/stream",
+                        headers={
+                            "X-Datus-User-Id": "user-1",
+                            "X-Datus-Policy-Context": json.dumps({"project": project}),
+                        },
+                        json={"message": "Welcome me to this project.", "interactive": False},
+                    )
+                    assert response.status_code == 200, response.text
+                    return response.text
+
+                rejected = await chat("red")
+                assert "POLICY_CONTEXT_REJECTED" in rejected, rejected
+                assert not server.requests
+                events = parse_sse_body(await chat("blue"))
+                assert find_event(events, "error") is None, events
+                assert find_event(events, "end") is not None, events
+                assert len(server.requests) == 1
     finally:
         reset_path_manager(token)
         sys.modules.pop("datus_demo_plugin", None)
