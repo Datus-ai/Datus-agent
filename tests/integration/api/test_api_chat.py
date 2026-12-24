@@ -273,7 +273,12 @@ class TestAPIChatN9:
         path = f"/api/v1/chat/sessions/{sid}"
         try:
             params = {"session_id": sid}
-            original = (await chat_client.get("/api/v1/chat/history", params=params)).json()["data"]
+            history_path = "/api/v1/chat/history"
+            original = (await chat_client.get(history_path, params=params)).json()["data"]["messages"]
+            assert {"user", "assistant"} <= {message["role"] for message in original}
+            # Non-windowed history regenerates replay IDs. Identify them before any write.
+            replay = (await chat_client.get(history_path, params=params)).json()["data"]["messages"]
+
             renamed = await chat_client.put(path, json={"display_name": " School counts "})
             assert renamed.json()["data"] == {"display_name": "School counts"}
 
@@ -282,9 +287,14 @@ class TestAPIChatN9:
             assert item["display_name"] == "School counts"
             assert item["user_query"] == question
 
-            history = (await chat_client.get("/api/v1/chat/history", params=params)).json()["data"]
+            history = (await chat_client.get(history_path, params=params)).json()["data"]
             assert history["display_name"] == "School counts"
-            assert history["messages"] == original["messages"]
+            for before, repeated, after in zip(original, replay, history["messages"], strict=True):
+                if before["message_id"] != repeated["message_id"] and all(
+                    uuid.UUID(msg["message_id"]).version == 4 for msg in (before, repeated, after)
+                ):
+                    after = {**after, "message_id": before["message_id"]}
+                assert after == before
         finally:
             await chat_client.delete(path)
 

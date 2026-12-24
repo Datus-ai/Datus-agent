@@ -502,6 +502,7 @@ class TestChatServiceGetHistory:
         result = chat_svc.get_history("nonexistent-session")
         assert result.success is True
         assert result.data.messages == []
+        assert result.data.display_name is None
 
     def test_get_history_empty_session_returns_success(self, chat_svc):
         """get_history for empty session returns success with empty messages."""
@@ -510,6 +511,26 @@ class TestChatServiceGetHistory:
 
         result = chat_svc.get_history("empty-hist")
         assert result.success is True
+        assert result.data.messages == []
+        assert result.data.display_name is None
+
+    def test_get_history_keeps_custom_name_after_messages_are_cleared(self, chat_svc):
+        sid = "chat_session_cleared"
+        manager = SessionManager(session_dir=chat_svc._session_dir, scope="alice")
+        session = manager.get_session(sid)
+        asyncio.run(session.add_items([{"role": "user", "content": "Weekly figures"}]))
+        assert manager.rename_session(sid, "Sales")
+
+        before = chat_svc.get_history(sid, user_id="alice").data
+        assert before.display_name == "Sales"
+        assert before.messages[0].content[0].payload["content"] == "Weekly figures"
+
+        manager.clear_session(sid)
+        after = chat_svc.get_history(sid, user_id="alice").data
+        listed = chat_svc.list_sessions(user_id="alice").data.sessions
+        assert after.messages == []
+        assert after.display_name == next(row.display_name for row in listed if row.session_id == sid) == "Sales"
+        assert chat_svc.get_history(sid, user_id="bob").data.display_name is None
 
     def _assistant_response(self, action_id: str, text: str) -> ActionHistory:
         return ActionHistory(

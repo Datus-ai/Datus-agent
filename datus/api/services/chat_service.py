@@ -592,8 +592,9 @@ class ChatService:
             node_responses = session_manager.get_node_response_contents(session_id, **bounds)
             response_context = _history_response_context(self.agent_config, session_id, session_manager)
 
+            display_name = session_manager.load_session_meta(session_id, SESSION_DISPLAY_NAME_KEY)
             if not raw_messages:
-                return Result[ChatHistoryData](success=True, data=ChatHistoryData())
+                return Result[ChatHistoryData](success=True, data=ChatHistoryData(display_name=display_name))
 
             sse_messages: List[SSEMessagePayload] = []
             event_id = 0
@@ -759,7 +760,7 @@ class ChatService:
                 data=ChatHistoryData(
                     messages=sse_messages,
                     execution_context=context,
-                    display_name=session_manager.load_session_meta(session_id, SESSION_DISPLAY_NAME_KEY),
+                    display_name=display_name,
                 ),
             )
 
