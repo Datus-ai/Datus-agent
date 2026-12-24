@@ -70,6 +70,15 @@ For a rename or move, keep the test body, decorators and parameter IDs intact
 and update the binding in its existing group. The summary shows binding changes.
 Dropping a registered test's nightly marker requires another scheduled case.
 
+Documentation, tooling and unit-test changes outside product and E2E paths
+need no declaration. Admission also recognizes equivalent Python syntax,
+sorting names inside one `from` import, and literal wording edits in standalone
+`logger` calls with the same level, placeholders and arguments. The summary
+marks eligible files `Automatic`. A behavioral edit in the same file still
+requires review. Mapped functions, sensitive changes, E2E registration and
+retirement checks remain protected. Separate import statements can have
+initialization side effects, so their order still matters.
+
 For other edits with no behavior change, give one specific reason in the PR
 description. It applies to eligible files across all commits. Without that
 line the gate checks each non-merge commit touching the file for a trailer.

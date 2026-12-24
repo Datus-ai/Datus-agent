@@ -13,6 +13,7 @@ from itertools import product
 from pathlib import Path
 
 from e2e_coverage import (
+    automatic_reason,
     case_marks,
     case_signature,
     changed_symbols,
@@ -42,10 +43,19 @@ def git(*args):
 
 
 def file_at(revision, path):
-    # A missing path can be expected for additions and deletions; other Git errors must surface.
-    if not git("ls-tree", "-z", revision, "--", path):
+    # One lookup per blob instead of ls-tree followed by show. A path may
+    # legitimately be absent on either side of the diff.
+    ref = f"{revision}:{path}".encode()
+    if b"\n" in ref:
+        raise ValueError("Unsupported newline in Git path")
+    data = subprocess.check_output(["git", "cat-file", "--batch"], input=ref + b"\n")
+    header, _, body = data.partition(b"\n")
+    if header == ref + b" missing":
         return ""
-    return git("show", f"{revision}:{path}").decode()
+    _, kind, size = header.split()
+    if kind != b"blob" or len(body) != int(size) + 1:
+        raise ValueError(f"Invalid source blob for {path}")
+    return body[:-1].decode()
 
 
 def truthy_skip_literal(condition):
@@ -408,14 +418,19 @@ def _plan(base, head, rows):
     if pr["reason"] and not valid_reason(pr["reason"]):
         raise ValueError("Nightly-Exempt needs a specific reason in the PR description")
     diff = git("diff", "--name-only", "--no-renames", "-z", base, head, "--").decode().split("\0")
+
+    @cache
+    def tree(revision, path):
+        return ast.parse(file_at(revision, path), filename=path)
+
     new, retired, surfaces, changed = {}, set(), {}, {}
+    automatic = {}
     for path in sorted(filter(None, diff)):
         test = path.startswith(TEST_DIRS) and Path(path).match("test_*.py")
         source = path.startswith(SOURCE_DIR) and path.endswith(".py")
         if not (source or test):
             continue
-        before = ast.parse(file_at(base, path), filename=path)
-        after = ast.parse(file_at(head, path), filename=path)
+        before, after = tree(base, path), tree(head, path)
         if test:
             new.update(new_cases(path, before, after))
             retired.update(removed_cases(path, before, after))
@@ -423,20 +438,22 @@ def _plan(base, head, rows):
             extra = surface_definitions(after).keys() - surface_definitions(before).keys()
             if extra:
                 surfaces[path] = sorted(extra)
-            if ast.dump(before) != ast.dump(after):
-                changed[path] = changed_symbols(before, after)
+            if ast.dump(before) == ast.dump(after):
+                rows.append((path, "Python AST", "Unchanged syntax", "Automatic"))
+                continue
+            changed[path] = changed_symbols(before, after)
+            if not extra and not protected(path, "") and not any(protected(name, "") for name in changed[path]):
+                if reason := automatic_reason(before, after):
+                    automatic[path] = reason
+    map_changed = any(is_map_path(path) for path in diff)
     if not (
-        pr["claims"]
-        or changed
-        or new
-        or retired
-        or any(is_map_path(path) for path in diff)
-        or any(path.startswith(TEST_DIRS) for path in diff)
+        pr["claims"] or changed or new or retired or map_changed or any(path.startswith(TEST_DIRS) for path in diff)
     ):
         return {"run": [], "nightly": []}
     owners = {}
     current = load_git_map(head, owners=owners)
-    previous = load_git_map(base)
+    # The full no-renames diff includes removed groups and moved bindings.
+    previous = load_git_map(base) if map_changed else current
     old = operation_map(flows(previous), SOURCE_DIR)
     actual = operation_map(flows(current), SOURCE_DIR)
     claims = set(
@@ -463,6 +480,11 @@ def _plan(base, head, rows):
         requests = {path: [("PR body", pr["reason"])] for path in sorted(exempt)}
     else:
         exempt = exempt_paths(trailer_base, trailer_head, details=requests)
+    for path, reason in automatic.items():
+        if path not in bound_paths:
+            exempt.add(path)
+            requests.pop(path, None)
+            rows.append((path, "Python AST", reason, "Automatic"))
     for path, reasons in requests.items():
         if path not in changed and path not in owners.values():
             continue
@@ -478,10 +500,6 @@ def _plan(base, head, rows):
         ):
             exempt.discard(path)
         rows.append((path, "Nightly-Exempt", reason, "Exempt" if path in exempt else "Evidence required"))
-
-    @cache
-    def tree(revision, path):
-        return ast.parse(file_at(revision, path), filename=path)
 
     @cache
     def definitions(revision, path):

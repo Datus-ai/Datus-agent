@@ -15,8 +15,34 @@ from unittest.mock import patch
 import e2e_admission as gate
 import yaml
 
-from ci.e2e_coverage import case_marks, changed_symbols, operation_map, protected, review_sources
+from ci.e2e_coverage import automatic_reason, case_marks, changed_symbols, operation_map, protected, review_sources
 from ci.harness.coverage_map import MAP_PATH
+
+
+class StaticOnlyEdits(unittest.TestCase):
+    def test_whole_file_must_match(self):
+        source = "from tools import a, b\nlogger.info('before %s', value)\nreturn_value = 1\n"
+        edited = source.replace("a, b", "b, a").replace("before", "after")
+        self.assertEqual(automatic_reason(ast.parse(source), ast.parse(edited)), "log wording, named import order")
+        for other in [
+            edited.replace("%s", "%r"),
+            edited.replace("value)", "other)"),
+            edited.replace("info", "error"),
+            edited.replace("= 1", "= 2"),
+            edited.replace("b, a", "b as c, a"),
+            edited.replace("after", "password"),
+            edited.replace("after %s", "after %s %s"),
+            edited + "send()",
+        ]:
+            with self.subTest(other=other):
+                self.assertFalse(automatic_reason(ast.parse(source), ast.parse(other)))
+        for left, right in [
+            ("import a\nimport b", "import b\nimport a"),
+            ("from x import a as v, b as v", "from x import b as v, a as v"),
+            ("return logger.info('old')", "return logger.info('new')"),
+            ("logger.info(f'{a}')", "logger.info(f'{b}')"),
+        ]:
+            self.assertFalse(automatic_reason(ast.parse(left), ast.parse(right)))
 
 
 class CoverageReview(unittest.TestCase):
@@ -174,6 +200,19 @@ class CoverageReview(unittest.TestCase):
     def edit_unmapped_helper(self):
         self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\ndef label(): return 'changed'\n")
 
+    def test_automatic_log_edit_does_not_waive_a_second_file_or_bound_operation(self):
+        helper = self.source.with_name("formatting.py")
+        log = "    logger.info('old label %s', name)\n"
+        helper.write_text("def label(name):\n" + log)
+        self.source.write_text("@router.post('/rename')\ndef rename(name):\n" + log + "    return name\n")
+        self.base = self.commit("log messages")
+        helper.write_text(helper.read_text().replace("old", "new"))
+        self.assertEqual(self.plan("wording only"), {"run": [], "nightly": []})
+        self.assertIn("log wording", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
+        self.source.write_text(self.source.read_text().replace("old", "new"))
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            self.plan("also edit the mapped handler")
+
     def test_specific_exemption_is_visible(self):
         self.edit_unmapped_helper()
         self.assertEqual(
@@ -226,6 +265,8 @@ class CoverageReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown parameter"):
             case_marks(self.case + "[missing]", definitions, gate.variant_ids)
         self.assertTrue(protected("app.py", "-if user.permission:"))
+        self.assertTrue(protected("app.py", "+    return False"))
+        self.assertTrue(protected("app.py", "-redact(customer_record)"))
         self.assertTrue(protected("routes/auth.py", ""))
         self.assertEqual(changed_symbols(tree, ast.parse("")), {"test_name"})
         self.assertEqual(gate.removed_cases(path, tree, ast.parse("")), {self.case})

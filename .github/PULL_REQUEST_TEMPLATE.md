@@ -16,8 +16,8 @@
 For existing E2E coverage, copy one line per case outside this comment and replace the example ID.
 E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
 
-For a behavior-preserving change, explain the reason once outside this comment.
-Nightly-Exempt: Only helper names changed. Tool arguments, results and side effects are unchanged.
+Files marked Automatic need no declaration. For other behavior-preserving changes, give one reason outside this comment.
+Nightly-Exempt: Extract argument normalization. Tool arguments, results and side effects are unchanged.
 
 Mapped operations, new behavior and access changes still need evidence.
 Review the coverage summary after pushing or editing these lines.

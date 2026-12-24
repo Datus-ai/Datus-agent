@@ -28,6 +28,67 @@ def changed_symbols(before, after):
     return {name for name in left.keys() | right.keys() if left.get(name) != right.get(name)}
 
 
+def _import_order(node):
+    # Never reorder separate imports (module initialization may have side effects),
+    # star imports or aliases that overwrite each other.
+    pairs = [(alias.name, alias.asname or alias.name) for alias in node.names]
+    if any(name == "*" for name, _ in pairs) or len({target for _, target in pairs}) != len(pairs):
+        return None
+    return node.module, node.level, sorted(pairs)
+
+
+def _log_shape(node):
+    # Only the literal part of a standalone logger call may differ. Preserve the
+    # level, formatting directives, positional values, keywords and expressions.
+    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+        return None
+    call = node.value
+    method = call.func
+    if not (
+        isinstance(method, ast.Attribute)
+        and isinstance(method.value, ast.Name)
+        and method.value.id == "logger"
+        and method.attr in {"debug", "info", "warning", "error", "exception", "critical"}
+        and call.args
+    ):
+        return None
+    msg = call.args[0]
+    if not isinstance(msg, ast.Constant) or not isinstance(msg.value, str):
+        return None
+    if protected("", "+" + msg.value) or re.search(r"[{}\r\n]|token|mask|audit|tenant", msg.value, re.I):
+        return None
+    directives = re.findall(r"%(?:%|(?:\(\w+\))?[-+#0 ]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa])", msg.value)
+    if sum(item.count("%") for item in directives) != msg.value.count("%"):
+        return None
+    return method.attr, directives, tuple(map(ast.dump, call.args[1:])), tuple(map(ast.dump, call.keywords))
+
+
+def automatic_reason(before, after):
+    """Compare complete trees, so a second behavioral edit in the file wins."""
+    reasons = set()
+
+    def same(left, right):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, list):
+            return len(left) == len(right) and all(same(a, b) for a, b in zip(left, right, strict=True))
+        if not isinstance(left, ast.AST):
+            return repr(left) == repr(right)
+        if isinstance(left, ast.ImportFrom) and ast.dump(left) != ast.dump(right):
+            order = _import_order(left)
+            if order and order == _import_order(right):
+                reasons.add("named import order")
+                return True
+        if isinstance(left, ast.Expr) and isinstance(left.value, ast.Call):
+            shape = _log_shape(left)
+            if shape and shape == _log_shape(right) and left.value.args[0].value != right.value.args[0].value:
+                reasons.add("log wording")
+                return True
+        return all(same(value, getattr(right, field)) for field, value in ast.iter_fields(left))
+
+    return ", ".join(sorted(reasons)) if same(before, after) else ""
+
+
 def valid_reason(reason):
     letters = [c for c in reason if c.isalnum()]
     return (
@@ -50,14 +111,16 @@ def valid_reason(reason):
 
 def protected(path, patch):
     if re.search(
-        r"(?:^|[./_-])(?:auth\w*|rbac|acl|permissions?|tenant|security|gate|guards?|polic\w*|scope\w*)(?:[./_-]|$)",
+        r"(?:^|[./_-])(?:auth\w*|rbac|acl|permissions?|tenant|security|secrets?|credentials?|redaction|encryption|gate|guards?|polic\w*|scope\w*)(?:[./_-]|$)",
         path,
         re.I,
     ):
         return True
     return any(
         re.search(
-            r"permission|authoriz|require_.*token|allow_write|is_admin|tenant_id|user_scope|access_control|read_only|check_access",
+            r"permission|authoriz|require_.*token|allow_write|is_admin|tenant_id|user_scope|access_control|read_only|"
+            r"check_access|redact|encrypt|decrypt|password|credential|secret|has_role|grant_access|revoke_access|"
+            r"\breturn\s+(?:True|False)\b",
             line,
             re.I,
         )
