@@ -361,6 +361,7 @@ def test_nightly_policy_release_tooling_comes_from_the_workflow_revision():
     assert checkout["with"]["sparse-checkout-cone-mode"] is False
     assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
         "ci/sql_policy_release.py",
+        "ci/sql_policy_probe.py",
     }
     prepare = next(step for step in steps if step.get("id") == "policy_release")
     assert ".venv/bin/python .nightly-workflow/ci/sql_policy_release.py" in prepare["run"]

@@ -60,6 +60,17 @@ def release_server(monkeypatch, tmp_path):
     monkeypatch.setattr(policy, "platform_name", lambda: "linux-amd64")
     monkeypatch.setattr(policy, "sys_tags", lambda: iter([Tag("cp312", "abi3", "manylinux_2_34_x86_64")]))
     monkeypatch.setattr(policy.metadata, "version", lambda _: "0.2.1")
+
+    def probe(data):
+        assert data == wheel_data
+        return {
+            "status": "passed",
+            "dosi": policy.metadata.version("dosi-engine"),
+            "policy": manifest["version"],
+            "protocol": {"policyApi": 1, "executionHost": 1, "sqlAst": 1, "nativeAbi": 1},
+        }
+
+    monkeypatch.setattr(policy, "run_probe", probe)
     return state
 
 
@@ -79,8 +90,27 @@ def test_release_is_resolved_once_and_verified_without_source_access(tmp_path, r
     assert json.loads((work / "sql-policy-release.json").read_text()) == receipt
 
 
-def test_different_dosi_fails_before_wheel_or_env(tmp_path, release_server, monkeypatch):
-    monkeypatch.setattr(policy.metadata, "version", lambda _: "0.2.2")
+def test_different_host_passes_only_with_live_acceptance(tmp_path, release_server, monkeypatch):
+    monkeypatch.setattr(policy.metadata, "version", lambda _: "0.3.0rc1")
+    receipt = policy.prepare(tmp_path / "work", agent=ROOT)
+    assert receipt["acceptance"]["dosi"] == "0.3.0rc1"
+    assert receipt["dosi_requirement"] == "dosi-engine==0.2.1"
+
+
+def test_incompatible_declared_protocol_is_rejected(tmp_path, release_server):
+    release_server["manifest"]["hosts"]["policy_protocol"] = {"policyApi": 2}
+    with pytest.raises(ValueError, match="protocol"):
+        policy.prepare(tmp_path / "work", agent=ROOT)
+
+
+@pytest.mark.parametrize("version", ["0.2.1", "0.2.2"])
+def test_failed_acceptance_blocks_wheel_and_env(tmp_path, release_server, monkeypatch, version):
+    monkeypatch.setattr(policy.metadata, "version", lambda _: version)
+
+    def fail(data):
+        raise ValueError("masking failed")
+
+    monkeypatch.setattr(policy, "run_probe", fail)
     work = tmp_path / "work"
     env = tmp_path / "env"
     monkeypatch.setattr("sys.argv", ["prepare", "--work", str(work), "--github-env", str(env)])
@@ -90,9 +120,9 @@ def test_different_dosi_fails_before_wheel_or_env(tmp_path, release_server, monk
     receipt = json.loads((work / "sql-policy-release.json").read_text())
     assert receipt["status"] == "failure"
     assert receipt["dosi_requirement"] == "dosi-engine==0.2.1"
-    assert receipt["dosi_version"] == "0.2.2"
-    assert "requires dosi-engine==0.2.1" in receipt["error"]
-    assert not any(path.endswith("/assets/1") for path, _ in release_server["requests"])
+    assert receipt["dosi_version"] == version
+    assert "masking failed" in receipt["error"]
+    assert receipt["wheel_sha256"] == policy.checksum(release_server["wheel_data"])
     assert not list(work.glob("*.whl")) and not env.exists()
 
 

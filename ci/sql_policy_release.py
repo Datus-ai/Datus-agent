@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import os
 import platform
 import re
 import subprocess
+import sys
+import tempfile
 import time
+import zipfile
 from importlib import metadata
 from pathlib import Path
 
@@ -82,6 +87,44 @@ def release_commit(tag: str) -> str:
     raise ValueError("Policy Release tag does not resolve to a commit")
 
 
+def run_probe(data: bytes) -> dict:
+    """Exercise the verified wheel in isolation before exporting it to Nightly."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+            for entry in wheel.infolist():
+                parts = Path(entry.filename).parts
+                if (
+                    not parts
+                    or ".." in parts
+                    or not (
+                        parts[0] == "datus_sql_policies"
+                        or re.fullmatch(r"datus_sql_policies-[\d.]+\.dist-info", parts[0])
+                    )
+                ):
+                    raise ValueError("Unexpected SQL Policy wheel layout")
+                wheel.extract(entry, root)
+        script = Path(__file__).resolve().with_name("sql_policy_probe.py")
+        # Do not inherit release credentials or import the checkout. Leave the
+        # managed plugin installation to the existing end-to-end tests.
+        code = (
+            "import runpy,sys,importlib.util;"
+            "sys.exit('Unexpected global SQL Policy') if importlib.util.find_spec('datus_sql_policies') else None;"
+            "sys.path.append(sys.argv[1]);runpy.run_path(sys.argv[2],run_name='__main__')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code, directory, str(script)],
+            cwd=root,
+            env={"PATH": os.defpath, "HOME": directory},
+            timeout=120,
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode:
+            raise ValueError("SQL Policy runtime acceptance failed: " + result.stderr[-600:])
+        return json.loads(result.stdout)
+
+
 def prepare(work: Path, *, release: str = "", agent: Path | None = None) -> dict:
     agent = agent or Path.cwd()
     work.mkdir(parents=True, exist_ok=True)
@@ -132,12 +175,25 @@ def prepare(work: Path, *, release: str = "", agent: Path | None = None) -> dict
             raise ValueError("Policy build manifest must pin dosi-engine==X.Y.Z")
         installed_dosi = metadata.version("dosi-engine")
         receipt["dosi_version"] = installed_dosi
-        if host != f"dosi-engine=={installed_dosi}":
-            raise ValueError(f"Policy Release {tag} requires {host}, installed dosi-engine=={installed_dosi}")
         data = asset_bytes(wheel)
         digest = checksum(data)
         if expected.get(wheel["name"]) != digest:
             raise ValueError("Policy wheel checksum mismatch")
+        receipt["wheel_sha256"] = digest
+        evidence = run_probe(data)
+        receipt["acceptance"] = evidence
+        if (
+            evidence.get("status") != "passed"
+            or evidence.get("dosi") != installed_dosi
+            or evidence.get("policy") != manifest["version"]
+        ):
+            raise ValueError("SQL Policy acceptance evidence does not match the installed host and verified wheel")
+        # Legacy checked manifests predate policy_protocol. The live probe is
+        # mandatory for every release, including those with a matching test host.
+        protocol = evidence["protocol"]
+        declared = manifest["hosts"].get("policy_protocol", protocol)
+        if declared != protocol or any(type(v) is not int for v in declared.values()):
+            raise ValueError("SQL Policy release protocol differs from the runtime")
         path = work / wheel["name"]
         path.write_bytes(data)
         receipt.update(

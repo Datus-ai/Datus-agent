@@ -212,6 +212,7 @@ jobs:
           path: .nightly-workflow
           sparse-checkout: |
             ci/sql_policy_release.py
+            ci/sql_policy_probe.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
