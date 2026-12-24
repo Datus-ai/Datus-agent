@@ -175,8 +175,8 @@ def _copy_database(source: Path, target: Path, roots: tuple[Path, ...], destinat
     before = source.stat()
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:  # noqa: TID251
         version = src.execute("PRAGMA data_version").fetchone()
-        # SQLite otherwise creates a group/world-readable file under umask 022.
-        target.touch(mode=before.st_mode & 0o600, exist_ok=False)
+        # The independent copy must be private and writable even for a read-only source.
+        target.touch(mode=0o600, exist_ok=False)
         with _open_sqlite(target) as db:
             src.backup(db)
             db.execute("PRAGMA journal_mode=DELETE")

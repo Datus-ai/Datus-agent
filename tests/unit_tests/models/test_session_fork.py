@@ -417,23 +417,27 @@ async def test_competing_empty_directory_survives_publication(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="POSIX creation mode and umask")
-async def test_private_databases_stay_private_from_first_open(tmp_path, monkeypatch):
+@pytest.mark.parametrize("parent_mode", [0o400, 0o600], ids=["parent-0400", "parent-0600"])
+@pytest.mark.parametrize("child_mode", [0o400, 0o600], ids=["child-0400", "child-0600"])
+async def test_private_databases_stay_private_from_first_open(tmp_path, monkeypatch, parent_mode, child_mode):
     manager = SessionManager(session_dir=str(tmp_path))
     child = SessionManager(session_dir=str(tmp_path / "source"))
     await manager.get_session("source").add_items(turn(1))
     await child.get_session("nested").add_items(turn(2))
     child.close_all_sessions()
     manager.close_all_sessions()
-    sources = [tmp_path / "source.db", tmp_path / "source" / "nested.db"]
-    for source in sources:
-        source.chmod(0o600)
+
+    sources = {tmp_path / "source.db": parent_mode, tmp_path / "source" / "nested.db": child_mode}
+    for source, mode in sources.items():
+        source.chmod(mode)
+    original = {source: source.read_bytes() for source in sources}
 
     opened = {}
 
     @contextmanager
     def observe(path):
+        opened[path.name] = path.stat().st_mode & 0o777
         with _open_sqlite(path) as db:
-            opened[path.name] = path.stat().st_mode & 0o777
             yield db
 
     monkeypatch.setattr("datus.models.session_fork._open_sqlite", observe)
@@ -445,8 +449,12 @@ async def test_private_databases_stay_private_from_first_open(tmp_path, monkeypa
 
     copies = [tmp_path / "copy.db", tmp_path / "copy" / "nested.db"]
     published = {path.name: path.stat().st_mode & 0o777 for path in copies}
-    assert [path.stat().st_mode & 0o777 for path in sources] == [0o600, 0o600]
+    for source, mode in sources.items():
+        assert source.stat().st_mode & 0o777 == mode
+        assert source.read_bytes() == original[source]
+
     assert opened == published == {"copy.db": 0o600, "nested.db": 0o600}
+
     manager.delete_session("source")
     for index, path in enumerate(copies, start=1):
         reopened = SessionManager(session_dir=str(path.parent))
