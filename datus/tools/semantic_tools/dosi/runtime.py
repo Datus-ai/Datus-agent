@@ -22,7 +22,10 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+import sqlglot
 import yaml
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 from datus.tools.semantic_tools.authoring import MetricMutationResult, MetricSource
@@ -77,6 +80,65 @@ def _all_metrics(engine: Any) -> List[Dict[str, Any]]:
         return engine.metrics(include_hidden=True)
     except TypeError:  # Older bindings accept no keyword arguments.
         return engine.metrics()
+
+
+def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
+    """A derived metric can read a window without declaring a window of its own."""
+    pending = list(metrics)
+    seen = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in catalog:
+            continue
+        seen.add(name)
+        row = catalog[name]
+        if row.get("window_family"):
+            return True
+        if row.get("derive_base"):
+            pending.append(row["derive_base"])
+        pending.extend(member["metric"] for member in row.get("derive_members") or [])
+    return False
+
+
+def native_filters(
+    where: str | None,
+    context_filter: str | None,
+    *,
+    metric_names: set[str],
+    result_dimensions: list[str],
+) -> dict[str, str]:
+    """Translate Agent predicates to Dosi's input (where_sql) and result (having) stages."""
+    inputs = [context_filter] if context_filter else []
+    outputs = []
+    if where:
+        # Split only AND at the top level. An OR involving a metric must be
+        # evaluated as a whole, and names inside SQL literals are not columns.
+        try:
+            predicate = sqlglot.parse_one(where).unnest()
+        except SqlglotError:
+            # Leave malformed input intact for Dosi's structured diagnostics.
+            inputs.append(where)
+        else:
+            groups = {name.casefold() for name in result_dimensions}
+            groups.update(name.rsplit(".", 1)[-1].casefold() for name in result_dimensions)
+            terms = list(predicate.flatten(unnest=False)) if isinstance(predicate, exp.And) else [predicate]
+            result_terms = []
+            for term in terms:
+                columns = {".".join(part.name for part in col.parts).casefold() for col in term.find_all(exp.Column)}
+                result = columns & metric_names or (columns and columns <= groups)
+                result_terms.append(bool(result))
+            if all(result_terms):
+                outputs.append(where)
+            elif not any(result_terms):
+                inputs.append(where)
+            else:
+                for term, result in zip(terms, result_terms):
+                    (outputs if result else inputs).append(term.sql())
+    return {
+        key: parts[0] if len(parts) == 1 else " AND ".join(f"({part})" for part in parts)
+        for key, parts in (("where_sql", inputs), ("having", outputs))
+        if parts
+    }
 
 
 def _echo(compiled: Dict[str, Any]) -> Dict[str, Any]:
@@ -1709,7 +1771,6 @@ class DosiRuntime:
         metric_dimensions: Callable[[str], List[Dict[str, Any]]] | None = None,
     ) -> Dict[str, Any]:
         """Assemble the engine query, requesting metric metadata only for grain guidance."""
-        del metric_rows  # Kept for backward-compatible direct-call tests/callers.
         time_dimensions = self._query_time_dimensions(dimension_rows, dimensions)
 
         group_by: List[Dict[str, Any]] = []
@@ -1751,10 +1812,16 @@ class DosiRuntime:
         query: Dict[str, Any] = {"metrics": list(metrics), "group_by": group_by}
         if params:
             query["params"] = dict(params)
-        if where:
-            query["where_sql"] = where
-        if context_filter:
-            query["context_filter"] = context_filter
+        if where or context_filter:
+            catalog = {row["name"]: row for row in metric_rows}
+            query.update(
+                native_filters(
+                    where,
+                    context_filter,
+                    metric_names={name.casefold() for name in catalog},
+                    result_dimensions=dimensions if _uses_window(metrics, catalog) else [],
+                )
+            )
         if time_start or time_end:
             time_range: Dict[str, Any] = {"start": time_start, "end": time_end}
             if not time_dimensions:

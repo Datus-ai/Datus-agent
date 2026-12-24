@@ -320,7 +320,11 @@ async def test_upsert_materializes_same_batch_filter_and_compose(bound_editor, m
     filtered_sql = "SUM(CASE WHEN orders.amount > 0 THEN orders.amount END)"
     for name, expected_sql in {"positive": filtered_sql, "double_positive": f"{filtered_sql} * 2"}.items():
         expression = metrics[name]["expression"]
-        expected = {"sql": expected_sql} if dialect == "ANSI_SQL" else _expression(expected_sql, dialect)
+        expected = (
+            {"sql": expected_sql}
+            if dialect == "ANSI_SQL"
+            else {"nonportable_dialects": [{"dialect": dialect, "expression": expected_sql}]}
+        )
         assert expression == expected
 
     retry = await tool.on_invoke_tool(None, args)
@@ -351,7 +355,7 @@ def test_upsert_requires_expression_for_derive_reading_indirect_stage(bound_edit
                 window={"base": "revenue", "rank": {"function": "rank", "order": {"by": "value", "direction": "desc"}}}
             ),
         }
-        expected = "uses window"
+        expected = "reads window staged"
     else:
         document["datasets"][0]["fields"].append(
             {

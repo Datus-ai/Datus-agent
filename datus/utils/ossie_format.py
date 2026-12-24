@@ -19,8 +19,8 @@ DIALECTS = "nonportable_dialects"
 def dialect_entries(expression: Any) -> list[dict]:
     """An expression's dialect entries under either name.
 
-    Dosi rewrites a file's format on load but keeps an expression's ``dialects``
-    as written, so both names occur; one expression holding both is refused by Dosi.
+    Dosi accepts either name in memory and upgrades legacy entries on path
+    loads. One expression holding both names is refused by Dosi.
     """
     if not isinstance(expression, dict):
         return []

@@ -50,6 +50,7 @@ from datus.tools.semantic_tools.dosi.engine import (
     confirm_no_model_files,
     has_model_files,
 )
+from datus.tools.semantic_tools.dosi.runtime import native_filters
 from datus.tools.semantic_tools.exceptions import AmbiguousSemanticCatalogError, NoSemanticModelFilesError
 from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
@@ -327,6 +328,8 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
         line("requires_time_axis", "true")
     grains = detail.get("time_granularities") or []
     line("time", f"metric_time ({', '.join(grains)})" if grains else "none")
+    for lod in detail.get("lods") or []:
+        line("lod", f"{lod['alias']}: {lod['expr']}")
     line("attribution", _render_attribution_capability(detail.get("attribution")))
 
     hints = []
@@ -2305,8 +2308,8 @@ class SemanticTools:
         - ``- expression AS name``: a computed field. Write ``name`` in
           conditions and group-bys, never the expression.
         - ``- fixed(base, keys) AS name``: a value computed per key over rows
-          of its own (``base`` is a metric, see get_metric). A ``where``
-          condition does not reach it; ``context_filter`` does.
+          of its own (``base`` is a metric, see get_metric). Filter its input
+          rows using the ``_src`` alias shown by get_metric.
         - ``- name [from columns]``: a computed field whose expression is too
           long to show, with the columns it reads.
         Bracketed marks: ``time <format>`` a time field, ``format <format>``
@@ -2429,37 +2432,28 @@ class SemanticTools:
         with time_end exclusive: one day is `2026-06-30` to `2026-07-01`, never
         the same start and end. Inside a condition, write a date in the column's
         stored format (the `time`/`format` mark in get_dataset).
-        1. Read the metrics' `expr` first. A field get_dataset defines as
-           `fixed(...)` — named in `expr`, or read by a field `expr` names — is
-           a per-key value computed over rows of its own. A scope the whole
-           question obeys (one segment or category the question is limited
-           to, a condition on a table only a fixed value reads) goes in
-           context_filter: every part of the query applies it where it can
-           read its columns.
-        2. The period goes in time_start/time_end, never repeated in `where`:
-           every metric and every fixed value lands on its own table's time
-           field. A `params` entry
-           `declared_on` a fixed value's base is that value's own window: bind
-           it, and either let the period cover it or leave the period out and
-           put the main metric's own dates in `where`. A fixed value that must
-           not follow the period (a first-ever date, a lifetime total — read
-           its description) likewise: dates in `where`, on the
-           date field of the metric's own table. Previous-period and running
-           windows take their dates only from time_start/time_end.
-        3. `where` picks the rows the metrics count, like SQL WHERE, and never
-           changes a fixed value. A condition on a fixed value itself or on a
-           selected metric is applied after it is computed. A snapshot or
+        1. Read the metrics' `expr` and `lod` lines first. A fixed value has
+           its own rows. To filter those rows, use its `_src` alias in a
+           separate AND condition, e.g. `orders.buyer_total_src.region = 'EU'`.
+           To narrow both populations, also filter `orders.region`.
+        2. The main period goes in time_start/time_end, never repeated in `where`
+           on the main input. It does not narrow fixed values. To limit a
+           fixed value to a period, use its declared params or filter its
+           own dates using its `_src` alias.
+           Previous-period and running windows take their dates only from
+           time_start/time_end.
+        3. `where` picks the rows the metrics count, like SQL WHERE. A
+           condition on a fixed value itself or on a selected metric is
+           applied after it is computed. A snapshot or
            mapping table's version day (get_metric `time: none`) goes here; for
            each day's state over a range, select every version day and group by
            that field.
         4. On a dimension get_metric lists under `compares_across`: "rank or
            share among all values" → where; "only among these" → context_filter.
         5. Act on every `warning` line of a result as its `hint` says; an
-           `info` line only records where a condition landed. A
-           `where_needs_context` error names a where condition only some parts
-           can read: move it to context_filter. When the engine refuses a
-           combination, follow its `suggested_retry`; if that means two
-           queries, run both and say so.
+           `info` line only records where a condition landed. When the
+           engine refuses a combination, follow its `suggested_retry`. If that
+           means two queries, run both and say so.
 
         Args:
             datasource: Connection name or null for the current source. Repeat the original datasource on each page.
@@ -2475,8 +2469,8 @@ class SemanticTools:
                 source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
                 results after aggregation. In window queries, conditions on grouping fields alone filter results
                 after the window calculation, preserving ranks and partition counts.
-            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
-                query that can read its columns, including fixed values and window populations.
+            context_filter: SQL boolean expression applied to input rows before aggregation, including window
+                populations. Use a fixed value's _src alias to filter its own rows.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
@@ -3247,12 +3241,6 @@ class SemanticTools:
             "baseline": period(baseline_start, baseline_end),
             "current": period(current_start, current_end),
         }
-        where = normalize_null(where)
-        if where:
-            request["where_sql"] = where
-        context_filter = normalize_null(context_filter)
-        if context_filter:
-            request["context_filter"] = context_filter
         params = normalize_null(params)
         if params:
             request["params"] = params
@@ -3262,6 +3250,14 @@ class SemanticTools:
             fields.append({"field": field, "grain": grain} if grain else {"field": field})
         if fields:
             request["group_by"] = fields
+        request.update(
+            native_filters(
+                normalize_null(where),
+                normalize_null(context_filter),
+                metric_names=set(),
+                result_dimensions=[field["field"] for field in fields],
+            )
+        )
         return request
 
     async def _attribute(self, runtime: DosiRuntime, tool_name: str, request: Dict[str, Any]) -> Dict[str, Any]:

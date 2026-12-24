@@ -15,6 +15,7 @@ from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEdit
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.files import _file_config, file_engine
+from datus.tools.semantic_tools.dosi.model import load_document_source
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_author import MetricAuthor, MetricAuthoringError
@@ -64,6 +65,10 @@ def project(tmp_path, request):
 def test_first_entry_loads_and_exposes_the_current_file(project, entry):
     root, path, config = project
     relative = path.relative_to(root).as_posix()
+    expected = yaml.safe_load(MODEL)
+    for node in [expected["datasets"][0]["fields"][0], expected["metrics"][0]]:
+        expression = node["expression"]
+        expression["nonportable_dialects"] = expression.pop("dialects")
     if entry == "api_get":
         service = DatasourceService.__new__(DatasourceService)
         service.agent_config = config
@@ -98,17 +103,14 @@ def test_first_entry_loads_and_exposes_the_current_file(project, entry):
         assert result.result["written"] is False
         assert "window_in_metric" in result.error
         assert "The requested edit was not applied." in result.error
-        assert (
-            yaml.safe_load(path.read_text())["metrics"][0]["expression"]
-            == yaml.safe_load(MODEL)["metrics"][0]["expression"]
-        )
+        assert yaml.safe_load(path.read_text())["metrics"][0]["expression"] == expected["metrics"][0]["expression"]
     else:
         runtime = DosiRuntime(DosiConfig(semantic_models_path=str(path.parent)))
         assert runtime.initialize() == {}
         assert [item.name for item in runtime.list_semantic_models()] == ["orders"]
     document = yaml.safe_load(path.read_text())
     assert document["name"] == "shop"
-    assert document["datasets"] == yaml.safe_load(MODEL)["datasets"]
+    assert document["datasets"] == expected["datasets"]
     assert document["version"] == "0.3.0.dev0"
     assert document["metrics"][0]["nonportable_extensions"][0]["data"] == {"uid": "tz4a98xxat96iws9zmbrgj3a"}
     # Dosi upgrades in place without keeping a backup. The shared lock file is gone too, except
@@ -283,27 +285,31 @@ def test_file_engine_retries_only_transient_failures(tmp_path, fake_binding, mon
     engine = object()
 
     def build(**kwargs):
-        attempts.append(kwargs["model_path"])
+        attempts.append(kwargs["model_text"])
         if len(attempts) == 1 and failure != "read":
             raise fake_binding.ModelError("load failed", code=failure)
         return engine
 
+    reads = []
+
     def read_model(_path):
-        if len(attempts) == 1 and failure == "read":
+        reads.append(_path)
+        if len(reads) == 1 and failure == "read":
             raise OSError("temporary read failure")
-        return {}
+        return load_document_source(_path)
 
     monkeypatch.setattr(fake_binding, "Engine", build)
-    monkeypatch.setattr("datus.tools.semantic_tools.dosi.engine.load_document", read_model)
+    monkeypatch.setattr("datus.tools.semantic_tools.dosi.engine.load_document_source", read_model)
     with pytest.raises(SemanticCoreException, match="failed|temporary read failure"):
         file_engine(path)
     if failure == "invalid_model":
         with pytest.raises(SemanticCoreException, match="load failed"):
             file_engine(path)
-        assert len(attempts) == 1
+        assert len(reads) == len(attempts) == 1
     else:
         assert file_engine(path) is engine
-        assert len(attempts) == 2
+        assert len(reads) == 2
+        assert len(attempts) == (1 if failure == "read" else 2)
 
 
 def test_broken_file_does_not_hide_healthy_catalog_and_remains_repairable(project):

@@ -94,9 +94,13 @@ def build_metric_id(subject_path: List[str], name: str) -> str:
     return f"{METRIC_ID_PREFIX}{metric_name}"
 
 
-def _normalize_definition_value(value: Any) -> Any:
+def _normalize_definition_value(field: str, value: Any) -> Any:
     if value is None:
         return ""
+    # PostgreSQL can return the dependency list as array text. Only
+    # decode unquoted identifiers, never interpret scalar SQL expressions.
+    if field == "base_measures" and isinstance(value, str) and re.fullmatch(r"\{(?:[\w.]+(?:,[\w.]+)*)?\}", value):
+        value = value[1:-1].split(",")
     if isinstance(value, (list, tuple, set)):
         return tuple(sorted(str(item).strip() for item in value if str(item).strip()))
     return str(value).strip()
@@ -110,8 +114,8 @@ def metric_definition_conflict(existing: Dict[str, Any], incoming: Dict[str, Any
     """
 
     for field in _METRIC_DEFINITION_FIELDS:
-        existing_value = _normalize_definition_value(existing.get(field))
-        incoming_value = _normalize_definition_value(incoming.get(field))
+        existing_value = _normalize_definition_value(field, existing.get(field))
+        incoming_value = _normalize_definition_value(field, incoming.get(field))
         if existing_value and incoming_value and existing_value != incoming_value:
             return field
     return None

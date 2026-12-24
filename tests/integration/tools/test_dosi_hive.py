@@ -73,7 +73,9 @@ def _model():
             "custom_extensions": [
                 {
                     "vendor_name": "DATUS",
-                    "data": json.dumps({"v": "1.2", "window": {"type": "cumulative", "function": "sum"}}),
+                    "data": json.dumps(
+                        {"v": "1.2", "window": {"base": "revenue", "type": "cumulative", "function": "sum"}}
+                    ),
                 }
             ],
         }
@@ -86,7 +88,9 @@ def _model():
             {
                 "name": name,
                 "expression": _expression("SUM(orders.amount)"),
-                "custom_extensions": [{"vendor_name": "DATUS", "data": json.dumps({"v": "1.2", "window": window})}],
+                "custom_extensions": [
+                    {"vendor_name": "DATUS", "data": json.dumps({"v": "1.2", "window": {"base": "revenue", **window}})}
+                ],
             }
         )
     return {

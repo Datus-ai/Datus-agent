@@ -17,8 +17,14 @@ import pytest
 import yaml
 
 from datus.storage.embedding_models import get_metric_embedding_model
-from datus.storage.metric.store import MetricStorage
+from datus.storage.metric.store import MetricStorage, metric_definition_conflict
 from datus.storage.vector.metric_lookup import create_postgres_metric_indexes
+
+
+def test_postgres_base_measure_names_match_native_catalog_only_for_the_same_dependencies():
+    stored = {"base_measures": "{orders_count,items_sum}"}
+    assert metric_definition_conflict(stored, {"base_measures": ["items_sum", "orders_count"]}) is None
+    assert metric_definition_conflict(stored, {"base_measures": ["orders_count"]}) == "base_measures"
 
 
 @pytest.fixture

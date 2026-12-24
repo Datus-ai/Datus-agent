@@ -52,7 +52,7 @@ metrics:
           expression: SUM(scores.score)
     custom_extensions:
       - vendor_name: DATUS
-        data: '{"v": "1.3", "window": {"rank": {"function": "rank", "partition": {"mode": "query_dimensions_except", "exclude": ["scores.item"]}}}}'
+        data: '{"v": "1.3", "window": {"base": "score_total", "rank": {"function": "rank", "partition": {"mode": "query_dimensions_except", "exclude": ["scores.item"]}}}}'
 
   - name: items_in_product
     description: Items in the product partition
@@ -62,4 +62,4 @@ metrics:
           expression: SUM(scores.score)
     custom_extensions:
       - vendor_name: DATUS
-        data: '{"v": "1.9", "window": {"frame": {"function": "count", "scope": "partition", "partition": {"mode": "query_dimensions_except", "exclude": ["scores.item"]}}}}'
+        data: '{"v": "1.9", "window": {"base": "score_total", "frame": {"function": "count", "scope": "partition", "partition": {"mode": "query_dimensions_except", "exclude": ["scores.item"]}}}}'
