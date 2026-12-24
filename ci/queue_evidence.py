@@ -1,5 +1,6 @@
 """Reuse executed PR evidence only for an identical single-PR merge tree and test plan."""
 
+import base64
 import hashlib
 import json
 import os
@@ -93,6 +94,17 @@ def pinned_head(repository, base, head):
     return entry["headCommit"]["oid"]
 
 
+def lookup_evidence():
+    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+        pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+        proof = verified_run(lookup, pr["number"], pr["head"]["sha"], pr["base"]["ref"])
+        if proof:
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+                print(f"verified={proof}", file=out)
+        return
+    queue_lookup()
+
+
 def queue_lookup():
     ref = os.environ["QUEUE_REF"].removeprefix("refs/heads/")
     base = os.environ["QUEUE_BASE"]
@@ -106,6 +118,7 @@ def queue_lookup():
       repository(owner:$owner, name:$repo) {
         ref(qualifiedName:$ref) { target { oid } }
         pullRequest(number:$number) {
+          body
           headRefOid
           mergeQueueEntry { baseCommit { oid } headCommit { oid } }
         }
@@ -133,6 +146,9 @@ def queue_lookup():
     if not pinned or not re.fullmatch(r"[a-f0-9]{40}", pinned):
         return
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+        # Transport untrusted Markdown as one opaque output, never shell code.
+        body = data["data"]["repository"]["pullRequest"]["body"] or ""
+        print("body=" + base64.b64encode(body.encode()).decode(), file=out)
         print(f"head={pinned}", file=out, flush=True)
         proof = verified_run(lookup, number, pinned, branch)
         if proof:
@@ -143,10 +159,10 @@ def main(path):
     queue = os.environ["GITHUB_EVENT_NAME"] == "merge_group"
     base = os.environ["QUEUE_BASE"] if queue else git("rev-parse", "HEAD^1")
     proof = proof_name(base, git("rev-parse", "HEAD^{tree}"), Path(path).read_bytes())
-    reused = queue and os.getenv("PR_HEAD") and os.getenv("VERIFIED_PROOF") == proof
+    reused = (not queue or os.getenv("PR_HEAD")) and os.getenv("VERIFIED_PROOF") == proof
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"proof={proof}\nreuse={'true' if reused else 'false'}", file=out)
-    if queue:
+    if queue or reused:
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
             print(
                 "Reused successful PR execution for the identical tree and plan."
@@ -159,7 +175,7 @@ def main(path):
 if __name__ == "__main__":
     if sys.argv[1] == "--lookup":
         try:
-            queue_lookup()
+            lookup_evidence()
         except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             print("No verifiable PR evidence. Checking the queued declarations and running local cases.")
     else:

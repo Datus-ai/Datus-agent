@@ -33,7 +33,18 @@ def valid_reason(reason):
     return (
         len(letters) >= (5 if re.search(r"[\u4e00-\u9fff]", reason) else 10)
         and len(set(letters)) >= 4
-        and reason.lower().strip(" .!") not in {"no behavior change", "refactor only", "not applicable", "skip nightly"}
+        and reason.lower().strip(" .!。")
+        not in {
+            "no behavior change",
+            "refactor only",
+            "not applicable",
+            "skip nightly",
+            "no tests needed",
+            "no test needed",
+            "specific reason",
+            "<specific reason>",
+            "<short reason>",
+        }
     )
 
 

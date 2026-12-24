@@ -46,7 +46,8 @@ adapter-owned Docker or package/build gates.
 
 For changes under `datus/`, add a matching integration or E2E test.
 If an existing case already exercises the changed behavior, cite its exact pytest
-ID in a commit trailer after a blank line. Repeat the trailer for each case.
+ID on its own line in the PR description. Repeat for each case. The gate
+combines IDs from the description and commit trailers.
 
 ```text
 E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
@@ -69,13 +70,20 @@ For a rename or move, keep the test body, decorators and parameter IDs intact
 and update the binding in its existing group. The summary shows binding changes.
 Dropping a registered test's nightly marker requires another scheduled case.
 
-For other edits with no behavior change, explain why on every non-merge commit
-touching the file. Generic reasons, new surfaces and detected authorization
-or tenant changes cannot use this exemption.
+For other edits with no behavior change, give one specific reason in the PR
+description. It applies to eligible files across all commits. Without that
+line the gate checks each non-merge commit touching the file for a trailer.
+Generic reasons, new surfaces and detected authorization or tenant changes
+cannot use this exemption. Keep declarations outside code blocks and HTML
+comments. Editing or removing them reevaluates the current diff.
 
 ```text
 Nightly-Exempt: Reformat log messages without changing response fields
 ```
+
+The queue reads the current description only when the active entry matches
+the PR head and merging that head on the queue base reproduces the queue tree.
+Otherwise it checks the queue commit alone.
 
 Review the E2E coverage table in the Actions summary. PR-local cases must
 execute and pass. Scheduled evidence is checked statically and runs during

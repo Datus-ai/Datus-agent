@@ -6,7 +6,7 @@ permissions:
 
 jobs:
   queue-proof:
-    if: github.event_name == 'merge_group'
+    if: github.event_name == 'merge_group' || github.event.action == 'edited'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 3
@@ -16,15 +16,16 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.lookup.outputs.head }}
+      body: ${{ steps.lookup.outputs.body }}
       verified: ${{ steps.lookup.outputs.verified }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: ci/queue_evidence.py
           sparse-checkout-cone-mode: false
-      - name: Read queue evidence with the verifier from the trusted base
+      - name: Read PR execution evidence with the verifier from the trusted base
         id: lookup
         if: hashFiles('ci/queue_evidence.py') != ''
         env:
@@ -59,6 +60,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NIGHTLY_PR_EVENT: ${{ github.event_path }}
+          QUEUED_PR_BODY: ${{ needs.queue-proof.outputs.body }}
           QUEUED_PR_HEAD: ${{ needs.queue-proof.outputs.head }}
           HEAD_SHA: ${{ github.sha }}
         run: |

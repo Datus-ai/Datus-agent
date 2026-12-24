@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import base64
 import json
 import os
 import shlex
@@ -26,7 +27,7 @@ from e2e_coverage import (
     symbols,
     valid_reason,
 )
-from nightly_exempt import exempt_paths
+from nightly_exempt import declarations, event_body, exempt_paths
 from nightly_manifest import nightly_case_scope
 from queue_evidence import declaration_range
 
@@ -398,6 +399,14 @@ def daily_exclusions():
 def _plan(base, head, rows):
     base = git("merge-base", base, head).decode().strip()
     head = git("rev-parse", "--verify", f"{head}^{{commit}}").decode().strip()
+    trailer_base, trailer_head = declaration_range(base, head)
+    body = event_body()
+    # Only a reproduced single-PR tree can inherit its current description.
+    if os.getenv("GITHUB_EVENT_NAME") == "merge_group" and trailer_head != head:
+        body = base64.b64decode(os.environ.get("QUEUED_PR_BODY", ""), validate=True).decode()
+    pr = declarations(body)
+    if pr["reason"] and not valid_reason(pr["reason"]):
+        raise ValueError("Nightly-Exempt needs a specific reason in the PR description")
     diff = git("diff", "--name-only", "--no-renames", "-z", base, head, "--").decode().split("\0")
     new, retired, surfaces, changed = {}, set(), {}, {}
     for path in sorted(filter(None, diff)):
@@ -417,7 +426,8 @@ def _plan(base, head, rows):
             if ast.dump(before) != ast.dump(after):
                 changed[path] = changed_symbols(before, after)
     if not (
-        changed
+        pr["claims"]
+        or changed
         or new
         or retired
         or any(is_map_path(path) for path in diff)
@@ -429,7 +439,6 @@ def _plan(base, head, rows):
     previous = load_git_map(base)
     old = operation_map(flows(previous), SOURCE_DIR)
     actual = operation_map(flows(current), SOURCE_DIR)
-    trailer_base, trailer_head = declaration_range(base, head)
     claims = set(
         filter(
             None,
@@ -446,9 +455,14 @@ def _plan(base, head, rows):
             ),
         )
     )
+    claims.update(pr["claims"])
     bound_paths = mapped_changes(changed, {**old, **actual})
     requests = {}
-    exempt = exempt_paths(trailer_base, trailer_head, details=requests)
+    if pr["reason"]:
+        exempt = set(changed) | set(owners.values()).intersection(diff)
+        requests = {path: [("PR body", pr["reason"])] for path in sorted(exempt)}
+    else:
+        exempt = exempt_paths(trailer_base, trailer_head, details=requests)
     for path, reasons in requests.items():
         if path not in changed and path not in owners.values():
             continue

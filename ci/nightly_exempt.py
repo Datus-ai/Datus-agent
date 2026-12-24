@@ -1,9 +1,61 @@
-"""Resolve per-commit Nightly coverage exemptions without exempting a whole merge group."""
+"""Parse PR declarations and resolve legacy per-commit exemptions."""
 
 import json
+import os
+import re
 import subprocess
 import sys
 from collections import defaultdict
+from pathlib import Path
+
+
+def declaration_lines(body):
+    """Read standalone lines only. Template comments and fenced examples are inert."""
+    fields = set()
+    fence = ""
+    comment = False
+    for line in (body or "").splitlines():
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+                fence = ""
+            continue
+        if not comment and (match := re.match(r" {0,3}(`{3,}|~{3,})", line)):
+            fence = match[1]
+            continue
+        if comment or "<!--" in line:
+            for tag in re.findall(r"<!--|-->", line):
+                comment = tag == "<!--"
+            continue
+        match = re.fullmatch(r" {0,3}(Nightly-Exempt|E2E-Covers):[ \t]*(.*)", line, re.I)
+        if match:
+            fields.add((match[1].lower(), match[2].strip()))
+    return sorted(fields)
+
+
+def relevant_edit(event):
+    changes = event["changes"]
+    if "base" in changes:
+        return True
+    return "body" in changes and declaration_lines(changes["body"]["from"]) != declaration_lines(
+        event["pull_request"]["body"]
+    )
+
+
+def declarations(body):
+    fields = declaration_lines(body)
+    reasons = [text for key, text in fields if key == "nightly-exempt"]
+    claims = [text for key, text in fields if key == "e2e-covers"]
+    if len(reasons) > 1 or "" in reasons:
+        raise ValueError("Use one Nightly-Exempt line with a specific reason")
+    if "" in claims:
+        raise ValueError("E2E-Covers requires one exact existing case ID per line")
+    return {"reason": next(iter(reasons), None), "claims": claims}
+
+
+def event_body():
+    if os.getenv("GITHUB_EVENT_NAME") == "pull_request" and os.getenv("NIGHTLY_PR_EVENT"):
+        return json.loads(Path(os.environ["NIGHTLY_PR_EVENT"]).read_text())["pull_request"]["body"]
+    return None
 
 
 def git(*args):
@@ -36,5 +88,8 @@ def exempt_paths(base, head, *, details=None):
     return exempt
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1:] == ["--edited"]:
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    print("check=" + str(relevant_edit(event)).lower())
+elif __name__ == "__main__":
     print(json.dumps(sorted(exempt_paths(*sys.argv[1:]))))

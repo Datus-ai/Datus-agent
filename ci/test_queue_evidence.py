@@ -130,6 +130,9 @@ class QueueEvidence(unittest.TestCase):
         self.assertEqual(config["permissions"], {"contents": "read"})
         job = config["jobs"]["queue-proof"]
         self.assertEqual(job["permissions"]["actions"], "read")
-        self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.event.merge_group.base_sha }}")
+        self.assertEqual(
+            job["steps"][0]["with"]["ref"],
+            "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}",
+        )
         self.assertEqual(config["jobs"]["admission"]["permissions"], {"contents": "read"})
         self.assertNotIn("GH_TOKEN", str(config["jobs"]["admission"]))

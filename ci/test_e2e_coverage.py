@@ -1,6 +1,8 @@
 """Exercise the admission CLI against committed product edits without starting services."""
 
 import ast
+import base64
+import json
 import os
 import subprocess
 import sys
@@ -87,6 +89,59 @@ class CoverageReview(unittest.TestCase):
         self.assertIn("Blocked", summary)
         self.assertIn("Operation", summary)
         self.assertIn("PR execution", summary)
+
+    def description(self, body):
+        event = Path(".git/event.json")
+        event.write_text(json.dumps({"pull_request": {"body": body}}))
+        os.environ["NIGHTLY_PR_EVENT"] = str(event)
+
+    def test_pr_reason_covers_followups_and_removal_restores_per_commit_rules(self):
+        self.edit_unmapped_helper()
+        self.commit("first")
+        self.source.write_text(self.source.read_text().replace("changed", "updated"))
+        head = self.commit("second\n\nNightly-Exempt: Normalize existing title spacing")
+        self.description("Nightly-Exempt: 只调整标题空格")
+        self.assertEqual(gate.plan(self.base, head), {"run": [], "nightly": []})
+        self.assertIn("PR body 只调整标题空格", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
+        for body in [None, "<!--\nNightly-Exempt: 只调整标题空格\n-->", "```\nNightly-Exempt: 只调整标题空格\n```"]:
+            self.description(body)
+            with self.assertRaises(ValueError):
+                gate.plan(self.base, head)
+
+    def test_pr_claims_combine_with_trailers_and_cannot_waive_mapped_changes(self):
+        head = self.commit("edit\n\nE2E-Covers: " + self.other)
+        reason = "Nightly-Exempt: 只调整标题空格"
+        self.description(reason)
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            gate.plan(self.base, head)
+        self.description(reason + "\r\nE2E-Covers: " + self.case)
+        self.assertEqual(gate.plan(self.base, head)["run"], sorted([self.case, self.other]))
+        self.description("E2E-Covers: " + self.case + "_fake")
+        with self.assertRaisesRegex(ValueError, "missing exact pytest ID"):
+            gate.plan(self.base, head)
+
+    def test_only_verified_queue_tree_can_use_live_pr_declarations(self):
+        head = self.commit("squashed")
+        body = base64.b64encode(("E2E-Covers: " + self.case).encode()).decode()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="merge_group", QUEUED_PR_BODY=body, QUEUED_PR_HEAD=""):
+            with self.assertRaisesRegex(ValueError, "rename needs"):
+                gate.plan(self.base, head)
+            with patch.object(gate, "declaration_range", return_value=(self.base, self.base)):
+                self.assertEqual(gate.plan(self.base, head)["run"], [self.case])
+
+    def test_invalid_pr_declarations_are_blocked(self):
+        head = self.commit("edit")
+        for body in ["Nightly-Exempt: skip", "Nightly-Exempt:", "Nightly-Exempt: a\nNightly-Exempt: b", "E2E-Covers:"]:
+            self.description(body)
+            with self.assertRaisesRegex(ValueError, "Nightly-Exempt|E2E-Covers"):
+                gate.plan(self.base, head)
+
+    def test_pr_reason_does_not_exempt_tenant_edits(self):
+        self.edit_unmapped_helper()
+        self.source.write_text(self.source.read_text().replace("'changed'", "user.tenant_id"))
+        self.description("Nightly-Exempt: 只调整标题空格")
+        with self.assertRaises(ValueError):
+            self.plan("change tenant")
 
     def test_mapped_operation_cannot_be_exempted(self):
         with self.assertRaisesRegex(ValueError, "rename needs"):

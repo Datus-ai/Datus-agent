@@ -1,6 +1,7 @@
 """An exemption must not spill over to another change in the same candidate."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,31 @@ from pathlib import Path
 
 
 class NightlyExemptTest(unittest.TestCase):
+    def test_only_declaration_or_target_edits_require_admission(self):
+        script = Path(__file__).with_name("nightly_exempt.py").resolve()
+        reason = "Nightly-Exempt: 只调整日志格式"
+        claim = "E2E-Covers: account.login"
+        examples = f"<!--\n{reason}\n-->\n```text\n{claim}\n```\n> {reason}\n    {reason}"
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event"
+            for changes, body, check in [
+                ({"title": {"from": "before"}}, reason, False),
+                ({"body": {"from": None}}, examples, False),
+                ({"body": {"from": examples}}, reason, True),
+                ({"body": {"from": reason}}, None, True),
+                ({"body": {"from": reason}}, reason + " only", True),
+                ({"body": {"from": reason}}, reason + "\r\n" + claim, True),
+                ({"body": {"from": claim}}, "Text\r\n" + claim, False),
+                ({"base": {}}, None, True),
+            ]:
+                event.write_text(json.dumps({"changes": changes, "pull_request": {"body": body}}))
+                result = subprocess.check_output(
+                    [sys.executable, "-I", "-S", script, "--edited"],
+                    env={**os.environ, "GITHUB_EVENT_PATH": str(event)},
+                    text=True,
+                )
+                self.assertEqual(result.strip(), "check=" + str(check).lower())
+
     def test_mixed_commits(self):
         script = Path(__file__).with_name("nightly_exempt.py").resolve()
         with tempfile.TemporaryDirectory() as directory:

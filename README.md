@@ -143,16 +143,16 @@ The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/
 new tool or a change to the agent's observable behavior normally needs coverage.
 Documentation-only edits need no trailer.
 
-Put the trailer at the end of the commit that changes the files, after a blank
-line, and give a nonempty reason. In a PR, every non-merge commit touching
-the file must carry a reason for that file to be exempt. In a merge group, an
-unrelated edit elsewhere in the file can preserve an exemption for an
-unchanged tool or route. See the admission rules below. Added tests still go
-through registration and selection.
+Put one standalone line in the PR description, outside comments and code
+blocks. Give a specific reason that covers the whole PR, including follow-up
+commits. Cite existing cases with one `E2E-Covers` line per exact ID.
+Changing or removing declarations refreshes admission. Mapped operations
+and detected access changes still need evidence. Scheduled runs are unchanged.
+
+Commit trailers still work. Without a PR reason, each non-merge commit
+touching an exempt file must explain the exemption.
 
 ```text
-refactor(agent): extract tool argument normalization
-
 Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
 ```
 
