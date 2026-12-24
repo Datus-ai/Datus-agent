@@ -43,6 +43,7 @@ from datus.api.models.cli_models import (
     CompactSessionData,
     CompactSessionInput,
     FeedbackChatInput,
+    RenameSessionInput,
     SSEErrorData,
     SSEEvent,
     StreamChatInput,
@@ -373,6 +374,19 @@ async def list_sessions(
         return Result[ChatSessionData](
             success=False, errorCode="REQUEST_TIMEOUT", errorMessage="Session list timed out"
         )
+
+
+@router.put("/sessions/{session_id}", summary="Rename Chat Session")
+async def rename_session(
+    session_id: str, body: RenameSessionInput, svc: ServiceDep, ctx: AppContextDep
+) -> Result[RenameSessionInput]:
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(svc.chat.rename_session, session_id, body, user_id=ctx.user_id),
+            timeout=_FUSE_IO_TIMEOUT,
+        )
+    except TimeoutError:
+        return Result(success=False, errorCode="REQUEST_TIMEOUT", errorMessage="Session rename timed out")
 
 
 @router.delete(

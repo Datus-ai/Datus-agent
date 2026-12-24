@@ -282,10 +282,18 @@ class ChatData(BaseModel):
 
 
 # Chat Session Management models
+class RenameSessionInput(BaseModel):
+    """User-defined label, separate from the first question."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    display_name: str = Field(..., min_length=1, max_length=64, pattern=r"^[^\r\n\x00]+$")
+
+
 class ChatSessionItemInfo(BaseModel):
     """Chat session item information."""
 
     user_query: Optional[str] = Field(None, description="First user message in the session")
+    display_name: Optional[str] = Field(None, description="Custom session name")
     session_id: str = Field(..., description="Session ID")
     created_at: str = Field(..., description="Session creation time")
     last_updated: str = Field(..., description="Last update time")
@@ -686,6 +694,7 @@ class SSEEvent(BaseModel):
 class ChatHistoryData(BaseModel):
     """Chat history data."""
 
+    display_name: Optional[str] = Field(None, description="Custom session name")
     messages: List[SSEMessagePayload] = Field(default_factory=list, description="chat history messages")
 
     execution_context: Optional[Dict[str, str]] = Field(None, description="Last effective database context")

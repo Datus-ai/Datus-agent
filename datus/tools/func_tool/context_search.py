@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 # -*- coding: utf-8 -*-
+import json
 from typing import Any, Callable, Dict, List, Literal, Optional
 
 from agents import Tool
@@ -371,19 +372,22 @@ class ContextSearchTools:
                 top_n=top_n,
             )
             logger.debug(f"result of search_metrics: {metrics}")
-            return FuncToolResult(
-                success=1,
-                error=None,
-                result=[
-                    {
-                        **row,
-                        "scope_reference": format_scope_reference(
-                            row.get("subject_path"), row.get("name"), field="metrics"
-                        ),
-                    }
-                    for row in metrics
-                ],
-            )
+            results = []
+            for metric in metrics:
+                row = dict(metric)
+                raw = row.pop("ai_context_json", None)
+                if raw:
+                    try:
+                        context = json.loads(raw)
+                    except (TypeError, ValueError):
+                        context = None
+                    if (isinstance(context, str) and context.strip()) or (isinstance(context, dict) and context):
+                        row["ai_context"] = context
+                row["scope_reference"] = format_scope_reference(
+                    row.get("subject_path"), row.get("name"), field="metrics"
+                )
+                results.append(row)
+            return FuncToolResult(success=1, error=None, result=results)
         except Exception as e:
             logger.error(f"Failed to search metrics for '{query_text}': {e}")
             return FuncToolResult(success=0, error=str(e))

@@ -788,7 +788,7 @@ wheels = [
 
 [[package]]
 name = "datus-storage-postgresql"
-version = "0.1.5"
+version = "0.1.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "datus-storage-base" },
@@ -796,9 +796,9 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e8/3d/53a01fbda6a644dde29b5ff546fca142c43ba161fbbf5e0a96c5f9d1d6fd/datus_storage_postgresql-0.1.5.tar.gz", hash = "sha256:285a78f6070b5c4e5fff790ac9aeec282d0b20586149a3fb008d87977101e699", size = 35458, upload-time = "2026-06-11T10:38:51.11Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/72/4f/622f1808476cca2041cf44f1a4a03b2b910f37b799c74367f8d88623c3a3/datus_storage_postgresql-0.1.8.tar.gz", hash = "sha256:834717238f401cb7292c4634349f4182e293640d2bbb24c8e8f44badf04b9b6b", size = 54552, upload-time = "2026-08-27T03:36:25.969Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/84/16/c972ea441b8e6af7292f32de80cae015fd923370d9e8c9f64ea797f1bfce/datus_storage_postgresql-0.1.5-py3-none-any.whl", hash = "sha256:d481df27b8485c8ccdbe05456c8e4ae938e990188c2a35ced8c0a3f34967e314", size = 26026, upload-time = "2026-06-11T10:38:49.298Z" },
+    { url = "https://files.pythonhosted.org/packages/be/c4/fa00db86eff133999914e7b1394a1f24848bb3546a3dfae0dc5a03f43987/datus_storage_postgresql-0.1.8-py3-none-any.whl", hash = "sha256:2fafd128081ae35967d0007698ad4adb5d9c684de021fc050283e63a69d9c308", size = 35904, upload-time = "2026-08-27T03:36:25.057Z" },
 ]
 
 [[package]]

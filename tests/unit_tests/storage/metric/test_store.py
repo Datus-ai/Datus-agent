@@ -17,8 +17,14 @@ import pytest
 import yaml
 
 from datus.storage.embedding_models import get_metric_embedding_model
-from datus.storage.metric.store import MetricStorage
+from datus.storage.metric.store import MetricStorage, metric_definition_conflict
 from datus.storage.vector.metric_lookup import create_postgres_metric_indexes
+
+
+def test_postgres_base_measure_names_match_native_catalog_only_for_the_same_dependencies():
+    stored = {"base_measures": "{orders_count,items_sum}"}
+    assert metric_definition_conflict(stored, {"base_measures": ["items_sum", "orders_count"]}) is None
+    assert metric_definition_conflict(stored, {"base_measures": ["orders_count"]}) == "base_measures"
 
 
 @pytest.fixture
@@ -67,6 +73,29 @@ class TestMetricStorageSchema:
     def test_vector_column_name_is_vector(self, metric_storage: MetricStorage):
         """Vector column should be named 'vector'."""
         assert metric_storage.vector_column_name == "vector"
+
+    def test_postgres_legacy_metric_columns_preserve_boolean_type(self, metric_storage):
+        import duckdb
+        from datus_storage_postgresql.vector.backend import PgVectorDb
+
+        # Exercise the adapter's schema inspection and DDL on a local SQL engine.
+        with duckdb.connect() as connection:
+
+            def execute(statement, params=None):
+                sql = statement if isinstance(statement, str) else statement.as_string(None)
+                return connection.execute(sql.replace("%s", "?"), params)
+
+            client = SimpleNamespace(execute=execute, commit=connection.commit)
+            db = PgVectorDb(pool=SimpleNamespace(connection=lambda: nullcontext(client)), config={}, namespace="proj")
+            connection.execute("CREATE TABLE proj.metrics (id TEXT, uid TEXT, datasource_id TEXT, storage_key TEXT)")
+            connection.execute("INSERT INTO proj.metrics (id) VALUES ('original')")
+            metric_storage.db = db
+            table = metric_storage._open_existing_table_for_read()
+            assert {"ai_context_json", "is_hidden"} <= set(table.column_names)
+            connection.execute("INSERT INTO proj.metrics (id, is_hidden) VALUES ('legacy', NULL), ('helper', TRUE)")
+            assert connection.execute(
+                "SELECT id, ai_context_json, is_hidden FROM proj.metrics WHERE is_hidden IS NOT TRUE ORDER BY id"
+            ).fetchall() == [("legacy", None, None), ("original", "", False)]
 
     def test_postgres_lookup_index_names_fit_long_table_prefixes(self):
         connection = Mock()
@@ -126,6 +155,8 @@ class TestMetricStorageSchema:
             "name",
             "semantic_model_name",
             "description",
+            "ai_context_json",
+            "is_hidden",
             "vector",
             "metric_type",
             "measure_expr",
@@ -1197,6 +1228,65 @@ class TestMetricRAGArtifactDelete:
 
 
 class TestMetricRAGScopeReads:
+    def test_legacy_lance_metric_projection(self, real_agent_config, _init_storage_backends):
+        from datus.storage.datasource_scope import build_storage_key
+        from datus.storage.metric.store import MetricRAG, metric_definition_conflict
+
+        if _init_storage_backends.vector_type != "lance":
+            pytest.skip("LanceDB schema migration")
+        rag = MetricRAG(real_agent_config)
+        row = {**_make_metric(1, yaml_path="sales.yml"), "uid": "tz4a98xxat96iws9zmbrgj"}
+        rag.store_batch([row])
+        storage = rag.storage
+        storage.table._table.drop_columns(["ai_context_json", "is_hidden"])
+        legacy = storage.table._table.to_arrow().to_pandas()
+        storage.table = None
+        (upgraded,) = rag.search_all_metrics()
+        assert (upgraded["ai_context_json"], upgraded["is_hidden"]) == ("", False)
+        other = MetricRAG(real_agent_config, datasource_id="other")
+        other.store_batch([{**row, "description": "Other sales"}])
+        hidden = {**row, "description": "Internal", "is_hidden": True, "ai_context_json": '"Use monthly"'}
+        assert metric_definition_conflict(upgraded, hidden) is None
+        rag.upsert_batch([hidden])
+        assert rag.search_all_metrics() == []
+        assert [item["description"] for item in other.search_all_metrics()] == ["Other sales"]
+        (stored,) = rag.list_artifact_rows("sales.yml")
+        assert (stored["uid"], stored["sql"], stored["ai_context_json"]) == (row["uid"], row["sql"], '"Use monthly"')
+        rag.upsert_batch([row])
+        (visible,) = rag.search_all_metrics()
+        assert (visible["uid"], visible["sql"], visible["ai_context_json"]) == (row["uid"], row["sql"], "")
+
+        # A pre-upgrade writer supplies neither new column to merge_insert.
+        legacy["id"] = "metric:legacy"
+        legacy["name"] = "legacy"
+        legacy["storage_key"] = build_storage_key(rag.datasource_id, "metric:legacy")
+        storage.table.merge_insert(legacy, "storage_key")
+        hit = rag.search_metrics("legacy", top_n=1)[0]
+        assert (hit["name"], hit["is_hidden"], hit["ai_context_json"]) == ("legacy", None, None)
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_hidden_metrics_excluded_before_ranking_and_tree_assembly(self, real_agent_config, indexed):
+        from datus.storage.metric.store import MetricRAG
+        from datus.tools.func_tool.context_search import ContextSearchTools
+
+        rag = MetricRAG(real_agent_config)
+        rag.store_batch(
+            [
+                {**_make_metric(1, ["Sales"]), "is_hidden": True},
+                {**_make_metric(2, ["Sales"]), "is_hidden": None, "ai_context_json": None},
+            ]
+        )
+        if indexed:
+            rag.storage.prepare_exact_lookup()
+            real_agent_config.kb_search.metric_exact_index = True
+        assert rag.get_metrics_size() == 1
+        assert [r["name"] for r in rag.storage.search_metrics("test_metric_1")] == ["test_metric_2"]
+        assert [r["name"] for r in rag.search_metrics("test_metric_1", top_n=1)] == ["test_metric_2"]
+        assert [r["name"] for r in rag.search_metrics("Test metric number 1 for measuring things")] == ["test_metric_2"]
+        context = ContextSearchTools(real_agent_config)
+        for tree in (context.list_subject_tree(), context._metric_subject_tree()):
+            assert tree.result == {"Sales": {"metrics": ["test_metric_2"]}}
+
     def test_exact_selection_survives_a_new_subject_with_the_same_name(self, real_agent_config, mock_llm_create):
         from datus.storage.metric.store import MetricRAG
         from datus.tools.func_tool.context_search import ContextSearchTools

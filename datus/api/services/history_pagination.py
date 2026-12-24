@@ -382,6 +382,7 @@ def get_history_page(
     return ChatHistoryPageData(
         messages=messages,
         execution_context=result.data.execution_context,
+        display_name=result.data.display_name,
         has_more=has_more,
         next_cursor=next_cursor,
         total_turns=total_turns,

@@ -79,6 +79,7 @@ if TYPE_CHECKING:
 
 
 DEFAULT_CHAT_AGENT = "chat"
+SESSION_DISPLAY_NAME_KEY = "display_name"
 SessionUsageRevision = tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]
 
 
@@ -1137,7 +1138,9 @@ class SessionManager:
                 # metadata dict, and a title is not worth losing a session's
                 # timestamps and message count over.
                 try:
-                    recorded_title = self._read_session_title(conn, session_id)
+                    labels = self._read_session_labels(conn, session_id)
+                    recorded_title = labels.get(SESSION_TITLE_KEY)
+                    session_metadata["display_name"] = labels.get(SESSION_DISPLAY_NAME_KEY)
                 except sqlite3.Error as exc:
                     logger.debug("Could not read the title of session %s: %s", session_id, exc)
                     recorded_title = None
@@ -1168,21 +1171,15 @@ class SessionManager:
             **session_metadata,
         }
 
-    def _read_session_title(self, conn: sqlite3.Connection, session_id: str) -> Optional[str]:
-        """Return the recorded title, or ``None`` when the session has none.
-
-        Reuses the caller's connection: ``get_session_info`` has the database
-        open already, and listing sessions calls it once per row.
-        """
+    def _read_session_labels(self, conn: sqlite3.Connection, session_id: str) -> dict[str, str]:
+        """Read both labels in the same connection and query when listing a page."""
         if not self._table_exists(conn, "session_meta"):
-            return None
-        row = conn.execute(
-            "SELECT value FROM session_meta WHERE session_id = ? AND key = ?",
-            (session_id, SESSION_TITLE_KEY),
-        ).fetchone()
-        if not row:
-            return None
-        return (row[0] or "").strip() or None
+            return {}
+        rows = conn.execute(
+            "SELECT key, value FROM session_meta WHERE session_id = ? AND key IN (?, ?)",
+            (session_id, SESSION_TITLE_KEY, SESSION_DISPLAY_NAME_KEY),
+        )
+        return {key: value.strip() for key, value in rows if value and value.strip()}
 
     @staticmethod
     def _read_session_meta(cursor: sqlite3.Cursor, session_id: str) -> list:
@@ -1214,6 +1211,42 @@ class SessionManager:
             [(session_id, *row) for row in rows],
         )
 
+    def rename_session(self, session_id: str, display_name: str) -> bool:
+        """Write only the custom label. Unlike auxiliary metadata, failures must reach the caller."""
+        self._validate_session_id(session_id)
+        path = Path(self.session_dir, f"{session_id}.db")
+        if not path.is_file():
+            return False
+
+        # Never recreate a session deleted between the existence check and open.
+        uri = path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as conn, conn:  # noqa: TID251
+            if not conn.execute("SELECT 1 FROM agent_sessions WHERE session_id = ?", (session_id,)).fetchone():
+                return False
+
+            version = conn.execute("PRAGMA data_version").fetchone()
+            before = path.stat()
+            self._upsert_meta(conn, session_id, SESSION_DISPLAY_NAME_KEY, display_name)
+            conn.commit()
+            if conn.execute("PRAGMA data_version").fetchone() != version:
+                return True
+
+        # Pagination sorts files by mtime before reading the page. A rename is
+        # not a chat turn. Skip replacement files and concurrent commits.
+        after = path.stat()
+        if before.st_ino == after.st_ino and before.st_mtime_ns != after.st_mtime_ns:
+            os.utime(path, ns=(after.st_atime_ns, before.st_mtime_ns))
+        return True
+
+    @staticmethod
+    def _upsert_meta(conn: sqlite3.Connection, session_id: str, key: str, value: str) -> None:
+        conn.execute(SESSION_META_TABLE)
+        conn.execute(
+            "INSERT INTO session_meta (session_id, key, value) VALUES (?, ?, ?) "
+            "ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
+            (session_id, key, value),
+        )
+
     def save_session_meta(self, session_id: str, key: str, value: str) -> None:
         """Upsert one metadata value beside the session's history.
 
@@ -1230,12 +1263,7 @@ class SessionManager:
             return
         try:
             with _open_sqlite(db_path) as conn:
-                conn.execute(SESSION_META_TABLE)
-                conn.execute(
-                    "INSERT INTO session_meta (session_id, key, value) VALUES (?, ?, ?) "
-                    "ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
-                    (session_id, key, value),
-                )
+                self._upsert_meta(conn, session_id, key, value)
         except sqlite3.Error as exc:
             logger.warning("Failed to save session meta %r for %s: %s", key, session_id, exc)
 

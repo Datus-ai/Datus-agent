@@ -1657,7 +1657,8 @@ async def test_prepare_returns_native_diagnostics_without_writing(tmp_path):
     assert result.success is True
     assert result.data.valid is False
     assert result.data.patches == []
-    assert result.data.validation["issues"]
+    (issue,) = result.data.validation["compile_errors"]
+    assert (issue["code"], issue["location"]) == ("missing_expression", "metric 'bad'")
     assert target.read_bytes() == before
 
 

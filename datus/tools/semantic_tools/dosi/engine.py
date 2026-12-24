@@ -33,9 +33,11 @@ from datus.tools.semantic_tools.dosi.model import (
     legacy_window_error,
     legacy_window_findings,
     load_document,
+    load_document_source,
 )
 from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError, SemanticCoreException
 from datus.utils.loggings import get_logger
+from datus.utils.ossie_format import LEGACY_VERSION
 
 logger = get_logger(__name__)
 
@@ -726,6 +728,22 @@ class EngineHandle:
             # A mapping that carries its model inline is the engine's only
             # input; naming it as the model too would give the model twice.
             model_kwargs = {} if model_file == config.mapping_path else {"model_path": model_file}
+            # Dosi now rewrites even flat 0.3 files with dialect entries when
+            # opened by path. A read must not invalidate a pinned revision or
+            # rollback snapshot. Keep path-based migration for historical
+            # models and path resolution for ontology bundles.
+            parse_error = None
+            try:
+                document, text = load_document_source(model_file)
+            except OSError as exc:
+                raise SemanticCoreException(f"cannot read semantic model {model_file!r}: {exc}") from exc
+            except (TypeError, ValueError, yaml.YAMLError) as exc:
+                # Let Dosi report malformed inputs as native ModelErrors so
+                # reconciliation can remember the failed revision.
+                parse_error = exc
+            else:
+                if document_kind(document) == "model" and document.get("version") != LEGACY_VERSION:
+                    model_kwargs = {"model_text": text}
             # Ontology lowering reports constructs it keeps as text (``note:``)
             # as RuntimeWarnings, which reach a CLI user's terminal on every
             # load. The same notes are on ``Engine.warnings``; log them instead.
@@ -739,10 +757,11 @@ class EngineHandle:
                 )
             for note in lowering_notes:
                 logger.debug("Ontology %s: %s", self.ontology_source, note.message)
-            try:
-                findings = legacy_window_findings(load_document(model_file))
-            except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
-                raise SemanticCoreException(f"cannot read semantic model {model_file!r}: {exc}") from exc
+            if parse_error is not None:
+                raise SemanticCoreException(
+                    f"cannot read semantic model {model_file!r}: {parse_error}"
+                ) from parse_error
+            findings = legacy_window_findings(document)
             if findings:
                 raise SemanticCoreException(legacy_window_error(findings))
             return engine

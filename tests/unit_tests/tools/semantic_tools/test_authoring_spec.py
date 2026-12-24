@@ -71,9 +71,11 @@ def test_native_authoring_errors_explain_complete_object_repairs():
     second_ratio["name"] = "another_ratio"
     second_ratio["expression"]["sql"] = "COUNT(DISTINCT orders.order_id)"
     metrics.append(second_ratio)
-    metrics[3]["expression"]["sql"] = "RANK() OVER (ORDER BY SUM(orders.amount))"
+    # A structured window reads window.base, so its fallback SQL is ignored in Datus mode.
+    metrics.append({"name": "inline_rank", "expression": {"sql": "RANK() OVER (ORDER BY SUM(orders.amount))"}})
     result = dosi_validation_text_payload(yaml.safe_dump(document))
     window = next(e for e in result["compile_errors"] if e["code"] == "window_in_metric")
+    assert window["location"] == "metric 'inline_rank'"
     assert "capability-window.yaml" in window["hint"]
     with pytest.raises(DosiAuthoringError) as rejected:
         validate_dosi_document(document)
@@ -124,13 +126,22 @@ def contract(monkeypatch):
 
 
 def test_vendored_core_spec_is_the_ossie_shape_dosi_reads():
-    """The spec Dosi 0.2.3 tracks: nonportable_dialects and relationship cardinality."""
+    """The spec Dosi tracks: nonportable_dialects and relationship cardinality."""
     documents = [document for document in yaml.safe_load_all(authoring_spec.authoring_spec_text("DUCKDB")) if document]
     shapes = {key: value for document in documents for key, value in document.items()}
     assert shapes["version"] == "0.3.0.dev0"
     assert shapes["cardinalities"] == ["ManyToOne", "OneToOne", "OneToMany"]
     assert "cardinality" in shapes["relationships"][0]
-    for expression in (shapes["fields"][0]["expression"], shapes["metrics"][0]["expression"]):
+    field, metric = shapes["fields"][0], shapes["metrics"][0]
+    assert field["display_name"] == metric["display_name"] == "string"
+    assert set(field["extended_metadata"]) == {
+        "default_aggregation",
+        "default_time_granularity",
+        "hidden",
+        "group_labels",
+    }
+    assert set(metric["extended_metadata"]) == {"desired_direction", "hidden", "group_labels"}
+    for expression in (field["expression"], metric["expression"]):
         assert set(expression) == {"sql", "nonportable_dialects"}
 
 

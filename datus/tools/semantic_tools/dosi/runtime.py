@@ -23,7 +23,10 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+import sqlglot
 import yaml
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 from datus.tools.semantic_tools.authoring import MetricMutationResult, MetricSource
@@ -72,6 +75,73 @@ from datus.tools.semantic_tools.models import (
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+
+def _all_metrics(engine: Any) -> List[Dict[str, Any]]:
+    """Internal routing and projection need even non-discoverable metrics."""
+    try:
+        return engine.metrics(include_hidden=True)
+    except TypeError:  # Older bindings accept no keyword arguments.
+        return engine.metrics()
+
+
+def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
+    """A derived metric can read a window without declaring a window of its own."""
+    pending = list(metrics)
+    seen = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in catalog:
+            continue
+        seen.add(name)
+        row = catalog[name]
+        if row.get("window_family"):
+            return True
+        if row.get("derive_base"):
+            pending.append(row["derive_base"])
+        pending.extend(member["metric"] for member in row.get("derive_members") or [])
+    return False
+
+
+def native_filters(
+    where: str | None,
+    context_filter: str | None,
+    *,
+    metric_names: set[str],
+    result_dimensions: list[str],
+) -> dict[str, str]:
+    """Translate Agent predicates to Dosi's input (where_sql) and result (having) stages."""
+    inputs = [context_filter] if context_filter else []
+    outputs = []
+    if where:
+        # Split only AND at the top level. An OR involving a metric must be
+        # evaluated as a whole, and names inside SQL literals are not columns.
+        try:
+            predicate = sqlglot.parse_one(where).unnest()
+        except SqlglotError:
+            # Leave malformed input intact for Dosi's structured diagnostics.
+            inputs.append(where)
+        else:
+            groups = {name.casefold() for name in result_dimensions}
+            groups.update(name.rsplit(".", 1)[-1].casefold() for name in result_dimensions)
+            terms = list(predicate.flatten(unnest=False)) if isinstance(predicate, exp.And) else [predicate]
+            result_terms = []
+            for term in terms:
+                columns = {".".join(part.name for part in col.parts).casefold() for col in term.find_all(exp.Column)}
+                result = columns & metric_names or (columns and columns <= groups)
+                result_terms.append(bool(result))
+            if all(result_terms):
+                outputs.append(where)
+            elif not any(result_terms):
+                inputs.append(where)
+            else:
+                for term, result in zip(terms, result_terms):
+                    (outputs if result else inputs).append(term.sql())
+    return {
+        key: parts[0] if len(parts) == 1 else " AND ".join(f"({part})" for part in parts)
+        for key, parts in (("where_sql", inputs), ("having", outputs))
+        if parts
+    }
 
 
 def _echo(compiled: Dict[str, Any]) -> Dict[str, Any]:
@@ -204,24 +274,29 @@ class DosiRuntime:
         _, metric_to_path, _ = self._catalog()
         return metric_to_path
 
-    def _metric_snapshot(self, model_path: str, handle: EngineHandle):
+    def _metric_snapshot(self, model_path: str, handle: EngineHandle, include_hidden: bool):
         with semantic_bundle_read_lock(model_path, self.config.ontology_dir):
             engine = handle.get()
-            return engine.metrics(), engine.datasets(), engine.dimensions(), self._metric_payloads(model_path)
+            rows = _all_metrics(engine) if include_hidden else engine.metrics()
+            return rows, engine.datasets(), engine.dimensions(), self._metric_payloads(model_path)
 
     async def list_metrics(
         self,
         path: Optional[List[str]] = None,
         limit: int = 100,
         offset: int = 0,
+        include_hidden: bool = False,
     ) -> List[MetricDefinition]:
-        return await asyncio.to_thread(self.list_metrics_sync, path=path, limit=limit, offset=offset)
+        return await asyncio.to_thread(
+            self.list_metrics_sync, path=path, limit=limit, offset=offset, include_hidden=include_hidden
+        )
 
     def list_metrics_sync(
         self,
         path: Optional[List[str]] = None,
         limit: int = 100,
         offset: int = 0,
+        include_hidden: bool = False,
     ) -> List[MetricDefinition]:
         """List metrics on the calling thread, preserving artifact-lock ownership.
 
@@ -234,7 +309,7 @@ class DosiRuntime:
         handles, _, _ = self._catalog()
         metrics = []
         for model_path, handle in handles:
-            rows, dataset_rows, dimension_rows, payloads = self._metric_snapshot(model_path, handle)
+            rows, dataset_rows, dimension_rows, payloads = self._metric_snapshot(model_path, handle, include_hidden)
             for row in rows:
                 hints = payloads.get(str(row.get("name") or ""), {})
                 metric_path = (
@@ -367,7 +442,7 @@ class DosiRuntime:
                 requested_dimensions=[],
             )
             raise  # unreachable; raise_mapped always raises
-        metric_rows = await asyncio.to_thread(engine.metrics)
+        metric_rows = await asyncio.to_thread(_all_metrics, engine)
         dataset_rows = await asyncio.to_thread(engine.datasets)
         metric_row = next(row for row in metric_rows if row.get("name") == metric_name)
         required_dimensions = list(metric_row.get("required_dimensions") or [])
@@ -521,7 +596,7 @@ class DosiRuntime:
                 )
             )
         handle = dict(handles)[path]
-        metric = next((row for row in handle.get().metrics() if row.get("name") == metric_name), None)
+        metric = next((row for row in _all_metrics(handle.get()) if row.get("name") == metric_name), None)
         if metric is None:
             raise SemanticCoreException("Metric is absent from the compiled model")
         return {
@@ -565,7 +640,7 @@ class DosiRuntime:
         dimensions = list(dimensions or [])
         # Fetch native metadata off the event loop.
         dimension_rows = await asyncio.to_thread(engine.dimensions)
-        metric_rows = await asyncio.to_thread(engine.metrics)
+        metric_rows = await asyncio.to_thread(_all_metrics, engine)
         dataset_names: List[str] = []
         if handle.has_ontology:
             dataset_names = await asyncio.to_thread(lambda: [str(row.get("name")) for row in engine.datasets()])
@@ -1038,7 +1113,7 @@ class DosiRuntime:
             # loading its engine lowers the ontology and compiles every metric.
             try:
                 engine = handle.get()
-                loaded_metrics = {str(row.get("name") or "") for row in engine.metrics()}
+                loaded_metrics = {str(row.get("name") or "") for row in _all_metrics(engine)}
             except Exception as exc:  # noqa: BLE001 - reported as the validation issue
                 return {
                     "valid": False,
@@ -1377,7 +1452,7 @@ class DosiRuntime:
                         )
                     model_to_path[model_name] = model_path
                 available_handles.append((model_path, handle))
-                for row in engine.metrics():
+                for row in _all_metrics(engine):
                     metric_name = str(row.get("name") or "").strip()
                     if not metric_name:
                         continue
@@ -1716,7 +1791,6 @@ class DosiRuntime:
         metric_dimensions: Callable[[str], List[Dict[str, Any]]] | None = None,
     ) -> Dict[str, Any]:
         """Assemble the engine query, requesting metric metadata only for grain guidance."""
-        del metric_rows  # Kept for backward-compatible direct-call tests/callers.
         time_dimensions = self._query_time_dimensions(dimension_rows, dimensions)
 
         group_by: List[Dict[str, Any]] = []
@@ -1758,10 +1832,16 @@ class DosiRuntime:
         query: Dict[str, Any] = {"metrics": list(metrics), "group_by": group_by}
         if params:
             query["params"] = dict(params)
-        if where:
-            query["where_sql"] = where
-        if context_filter:
-            query["context_filter"] = context_filter
+        if where or context_filter:
+            catalog = {row["name"]: row for row in metric_rows}
+            query.update(
+                native_filters(
+                    where,
+                    context_filter,
+                    metric_names={name.casefold() for name in catalog},
+                    result_dimensions=dimensions if _uses_window(metrics, catalog) else [],
+                )
+            )
         if time_start or time_end:
             time_range: Dict[str, Any] = {"start": time_start, "end": time_end}
             if not time_dimensions:

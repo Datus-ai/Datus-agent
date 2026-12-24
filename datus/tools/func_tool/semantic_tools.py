@@ -55,8 +55,9 @@ from datus.tools.semantic_tools.dosi.engine import (
     confirm_no_model_files,
     has_model_files,
 )
+from datus.tools.semantic_tools.dosi.runtime import native_filters
 from datus.tools.semantic_tools.exceptions import AmbiguousSemanticCatalogError, NoSemanticModelFilesError
-from datus.tools.semantic_tools.models import ValidationIssue
+from datus.tools.semantic_tools.models import MetricDefinition, ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -262,6 +263,38 @@ def _render_window(window: Mapping[str, Any]) -> str:
     return ", ".join(part for part in parts if part)
 
 
+def _render_ai_context(context: Any) -> str:
+    if isinstance(context, str):
+        return _one_line(context)
+    if not isinstance(context, Mapping):
+        return ""
+    parts = []
+    for key in ("instructions", "synonyms", "examples"):
+        value = context.get(key)
+        if isinstance(value, list):
+            items = (_one_line(item) for item in value if item is not None)
+            text = ", ".join(item for item in items if item)
+        else:
+            text = _one_line(value) if value is not None else ""
+        if text:
+            if key == "examples" and len(text) > 120:
+                text = text[:119].rstrip() + "…"
+            parts.append(f"{key}: {text}")
+    return " | ".join(parts)
+
+
+def _detail_labels(detail: Mapping[str, Any]) -> List[str]:
+    labels = []
+    for key in ("display_name", "desired_direction"):
+        value = _one_line(detail.get(key) or "")
+        if value:
+            labels.append(f"{key}: {value}")
+    context = _render_ai_context(detail.get("ai_context"))
+    if context:
+        labels.append(f"ai_context: {context}")
+    return labels
+
+
 def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[str]] = None) -> str:
     """One metric as get_metric shows it: one ``key: value`` line per fact, a
     fact the metric does not have left out. ``expr`` names other metrics and
@@ -274,6 +307,7 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
             lines.append(f"{key}: {value}")
 
     line("description", _one_line(detail["description"]) if detail.get("description") else None)
+    lines.extend(_detail_labels(detail))
     line("path", " / ".join(subject_path) if subject_path else None)
     if detail.get("kind") and detail.get("kind") != "aggregate":
         line("kind", detail["kind"])
@@ -299,6 +333,8 @@ def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[
         line("requires_time_axis", "true")
     grains = detail.get("time_granularities") or []
     line("time", f"metric_time ({', '.join(grains)})" if grains else "none")
+    for lod in detail.get("lods") or []:
+        line("lod", f"{lod['alias']}: {lod['expr']}")
     line("attribution", _render_attribution_capability(detail.get("attribution")))
 
     hints = []
@@ -399,6 +435,7 @@ def render_dataset_detail(detail: Mapping[str, Any]) -> str:
     header = []
     if detail.get("description"):
         header.append(_one_line(detail["description"]))
+    header.extend(_detail_labels(detail))
     if detail.get("source") and detail.get("source") != detail.get("name"):
         header.append(f"source: {detail['source']}")
     if detail.get("primary_time_dimension"):
@@ -433,14 +470,15 @@ def render_dataset_detail(detail: Mapping[str, Any]) -> str:
             text += f" [{'; '.join(marks)}]"
         if field.get("description"):
             text += f" -- {_one_line(field['description'])}"
-        lines.append(text)
+        lines.append(" | ".join([text, *_detail_labels(field)]))
     relationships = detail.get("relationships") or []
     if relationships:
         lines.append("relationships:")
         for rel in relationships:
             on = ", ".join(f"{mine}={theirs}" for mine, theirs in rel.get("columns") or [])
             prefix = f"{rel['name']}: " if rel.get("name") else ""
-            lines.append(f"- {prefix}{rel.get('cardinality')} {rel.get('to')} on {on}")
+            text = f"- {prefix}{rel.get('cardinality')} {rel.get('to')} on {on}"
+            lines.append(" | ".join([text, *_detail_labels(rel)]))
     return "\n".join(lines)
 
 
@@ -891,7 +929,11 @@ class SemanticTools:
         """Identify authorized metric names for repeat tracking when the KB scope changes."""
         try:
             routed = self._for_datasource(datasource) if datasource else self
-            return tuple(sorted(routed._metric_subject_paths(None))) if routed._has_metric_scope() else ()
+            return (
+                tuple(sorted(routed._metric_subject_paths(None, include_hidden=True)))
+                if routed._has_metric_scope()
+                else ()
+            )
         except Exception:
             # The tool call reports scope verification failures through its normal error path.
             return None
@@ -900,7 +942,7 @@ class SemanticTools:
         try:
             if not self._has_metric_scope():
                 return None
-            allowed = set(self._metric_subject_paths(None))
+            allowed = set(self._metric_subject_paths(None, include_hidden=True))
             if all(normalize_metric_name(name) in allowed for name in names):
                 return None
             return FuncToolResult(
@@ -1359,10 +1401,20 @@ class SemanticTools:
             return mapping
 
         page_size, max_pages = self._metric_catalog_paging()
+
+        def read_page(offset: int) -> List[MetricDefinition]:
+            try:
+                page = _run_async(runtime.list_metrics(limit=page_size, offset=offset, include_hidden=True))
+            except TypeError as exc:
+                if "unexpected keyword argument 'include_hidden'" not in str(exc):
+                    raise
+                page = _run_async(runtime.list_metrics(limit=page_size, offset=offset))
+            return list(page)
+
         mapping: Dict[str, List[str]] = {}
         offset = 0
         for _ in range(max_pages):
-            page = list(_run_async(runtime.list_metrics(limit=page_size, offset=offset)))
+            page = read_page(offset)
             if not page:
                 return mapping
             for metric in page:
@@ -1374,7 +1426,7 @@ class SemanticTools:
             offset += len(page)
 
         # A catalog that fills the bound exactly is complete; one more request tells them apart.
-        if not list(_run_async(runtime.list_metrics(limit=page_size, offset=offset))):
+        if not read_page(offset):
             return mapping
 
         logger.warning(
@@ -2017,14 +2069,17 @@ class SemanticTools:
                 result=self._catalog_error(e),
             )
 
-    def _metric_subject_paths(self, path: Optional[List[str]]) -> Dict[str, List[str]]:
+    def _metric_subject_paths(self, path: Optional[List[str]], *, include_hidden: bool = False) -> Dict[str, List[str]]:
         """Return datasource-scoped KB subject paths keyed by normalized metric name."""
         datasource = self._query_datasource()
         reader = self.metric_rag
         if reader.datasource_id != datasource:
             reader = MetricRAG(self.agent_config, self.sub_agent_name, datasource_id=datasource)
         verify_owner = getattr(self, "_path_allowed", None) is not None or bool(self._selected_semantic_model_path())
-        rows = reader.search_all_metrics(select_fields=["name", "yaml_path"] if verify_owner else ["name"])
+        # Hidden affects discovery only. Named requests still need their authorized KB paths.
+        rows = reader.search_all_metrics(
+            select_fields=["name", "yaml_path"] if verify_owner else ["name"], include_hidden=include_hidden
+        )
         owners: dict[str, Path] = {}
         if verify_owner and rows:
             runtime = self.runtime
@@ -2133,6 +2188,9 @@ class SemanticTools:
 
         The reply is text, one ``key: value`` per line, and leaves out what the
         metric does not have:
+        - ``display_name`` is the business label. ``desired_direction`` helps interpret
+          whether a change is favorable and never changes the query or sort order.
+          ``ai_context`` gives usage guidance, aliases and examples.
         - ``expr``: how the metric is computed from other metrics or fields —
           an aggregate (``COUNT(DISTINCT t.customer_id)``), a filter
           (``base FILTER (WHERE condition)``: ``base`` counted only on rows
@@ -2210,7 +2268,7 @@ class SemanticTools:
         try:
             # The KB, not the runtime, owns the navigation path — same rule
             # list_metrics follows, so both tools name a metric the same way.
-            subject_path = self._metric_subject_paths(None).get(normalize_metric_name(name))
+            subject_path = self._metric_subject_paths(None, include_hidden=True).get(normalize_metric_name(name))
         except Exception as exc:
             logger.warning("get_metric could not read the KB subject path for %s: %s", name, exc)
             subject_path = None
@@ -2235,7 +2293,7 @@ class SemanticTools:
             return FuncToolResult(success=0, error=f"Failed to get metric detail: {str(e)}")
         record = {key: value for key, value in detail.items() if key not in ("measures", "explicit_measure")}
         try:
-            subject_path = self._metric_subject_paths(None).get(normalize_metric_name(name))
+            subject_path = self._metric_subject_paths(None, include_hidden=True).get(normalize_metric_name(name))
         except Exception as exc:
             logger.warning("metric_record could not read the KB subject path for %s: %s", name, exc)
             subject_path = None
@@ -2262,10 +2320,10 @@ class SemanticTools:
         dataset names. If a dataset name is not yet known, wait for get_metric
         (when available) or search_semantic_objects to return it first. Then
         issue the calls in parallel for the datasets the query needs, reading
-        each once before the first query_metrics. The dataset's
-        description and its fields' descriptions hold conventions every query
-        on it must follow (a snapshot's version day, what a code value means),
-        and nothing else states them.
+        each once before the first query_metrics. Read descriptions and
+        ``ai_context`` on datasets, fields and relationships for query conventions
+        (a snapshot's version day, code values or join direction), aliases and
+        examples. A ``display_name`` is a business label. Use logical names in queries.
 
         The reply is text. The first line, when there is one, has the
         dataset's description, ``source``, ``time`` (the field ``metric_time``
@@ -2274,8 +2332,8 @@ class SemanticTools:
         - ``- expression AS name``: a computed field. Write ``name`` in
           conditions and group-bys, never the expression.
         - ``- fixed(base, keys) AS name``: a value computed per key over rows
-          of its own (``base`` is a metric, see get_metric). A ``where``
-          condition does not reach it; ``context_filter`` does.
+          of its own (``base`` is a metric, see get_metric). Filter its input
+          rows using the ``_src`` alias shown by get_metric.
         - ``- name [from columns]``: a computed field whose expression is too
           long to show, with the columns it reads.
         Bracketed marks: ``time <format>`` a time field, ``format <format>``
@@ -2398,37 +2456,28 @@ class SemanticTools:
         with time_end exclusive: one day is `2026-06-30` to `2026-07-01`, never
         the same start and end. Inside a condition, write a date in the column's
         stored format (the `time`/`format` mark in get_dataset).
-        1. Read the metrics' `expr` first. A field get_dataset defines as
-           `fixed(...)` — named in `expr`, or read by a field `expr` names — is
-           a per-key value computed over rows of its own. A scope the whole
-           question obeys (one segment or category the question is limited
-           to, a condition on a table only a fixed value reads) goes in
-           context_filter: every part of the query applies it where it can
-           read its columns.
-        2. The period goes in time_start/time_end, never repeated in `where`:
-           every metric and every fixed value lands on its own table's time
-           field. A `params` entry
-           `declared_on` a fixed value's base is that value's own window: bind
-           it, and either let the period cover it or leave the period out and
-           put the main metric's own dates in `where`. A fixed value that must
-           not follow the period (a first-ever date, a lifetime total — read
-           its description) likewise: dates in `where`, on the
-           date field of the metric's own table. Previous-period and running
-           windows take their dates only from time_start/time_end.
-        3. `where` picks the rows the metrics count, like SQL WHERE, and never
-           changes a fixed value. A condition on a fixed value itself or on a
-           selected metric is applied after it is computed. A snapshot or
+        1. Read the metrics' `expr` and `lod` lines first. A fixed value has
+           its own rows. To filter those rows, use its `_src` alias in a
+           separate AND condition, e.g. `orders.buyer_total_src.region = 'EU'`.
+           To narrow both populations, also filter `orders.region`.
+        2. The main period goes in time_start/time_end, never repeated in `where`
+           on the main input. It does not narrow fixed values. To limit a
+           fixed value to a period, use its declared params or filter its
+           own dates using its `_src` alias.
+           Previous-period and running windows take their dates only from
+           time_start/time_end.
+        3. `where` picks the rows the metrics count, like SQL WHERE. A
+           condition on a fixed value itself or on a selected metric is
+           applied after it is computed. A snapshot or
            mapping table's version day (get_metric `time: none`) goes here; for
            each day's state over a range, select every version day and group by
            that field.
         4. On a dimension get_metric lists under `compares_across`: "rank or
            share among all values" → where; "only among these" → context_filter.
         5. Act on every `warning` line of a result as its `hint` says; an
-           `info` line only records where a condition landed. A
-           `where_needs_context` error names a where condition only some parts
-           can read: move it to context_filter. When the engine refuses a
-           combination, follow its `suggested_retry`; if that means two
-           queries, run both and say so.
+           `info` line only records where a condition landed. When the
+           engine refuses a combination, follow its `suggested_retry`. If that
+           means two queries, run both and say so.
 
         Args:
             datasource: Connection name or null for the current source. Repeat the original datasource on each page.
@@ -2444,8 +2493,8 @@ class SemanticTools:
                 source-column conditions filter input rows before aggregation. Conditions on selected metrics filter
                 results after aggregation. In window queries, conditions on grouping fields alone filter results
                 after the window calculation, preserving ranks and partition counts.
-            context_filter: SQL boolean expression applied to input rows before aggregation in every part of the
-                query that can read its columns, including fixed values and window populations.
+            context_filter: SQL boolean expression applied to input rows before aggregation, including window
+                populations. Use a fixed value's _src alias to filter its own rows.
             limit: Optional maximum number of rows
             order_by: Optional list of result columns to sort by. Use column name for ascending,
                       prefix with '-' for descending. A Dosi input dimension `metric_time` may
@@ -3216,12 +3265,6 @@ class SemanticTools:
             "baseline": period(baseline_start, baseline_end),
             "current": period(current_start, current_end),
         }
-        where = normalize_null(where)
-        if where:
-            request["where_sql"] = where
-        context_filter = normalize_null(context_filter)
-        if context_filter:
-            request["context_filter"] = context_filter
         params = normalize_null(params)
         if params:
             request["params"] = params
@@ -3231,6 +3274,14 @@ class SemanticTools:
             fields.append({"field": field, "grain": grain} if grain else {"field": field})
         if fields:
             request["group_by"] = fields
+        request.update(
+            native_filters(
+                normalize_null(where),
+                normalize_null(context_filter),
+                metric_names=set(),
+                result_dimensions=[field["field"] for field in fields],
+            )
+        )
         return request
 
     async def _attribute(self, runtime: DosiRuntime, tool_name: str, request: Dict[str, Any]) -> Dict[str, Any]:
