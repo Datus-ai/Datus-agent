@@ -253,16 +253,8 @@ class TestAPIChatN9:
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
         assert sid in [s["session_id"] for s in body["data"].get("sessions", [])]
 
-        renamed = await chat_client.put(f"/api/v1/chat/sessions/{sid}", json={"display_name": "School counts"})
-        assert renamed.json()["success"] is True
-        sessions = (await chat_client.get("/api/v1/chat/sessions")).json()["data"]["sessions"]
-        item = next(row for row in sessions if row["session_id"] == sid)
-        assert item["display_name"] == "School counts"
-        assert item["user_query"] == "How many schools are there in total?"
-
         # history
         body = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
-        assert body["data"]["display_name"] == "School counts"
         assert body["success"] is True
         roles = [m["role"] for m in body["data"].get("messages", [])]
         assert "user" in roles and "assistant" in roles
@@ -271,6 +263,30 @@ class TestAPIChatN9:
         # by the node itself, so we only assert the API call succeeds.
         del_body = (await chat_client.delete(f"/api/v1/chat/sessions/{sid}")).json()
         assert del_body["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_session_rename_keeps_original_question_and_history(self, chat_client):
+        question = "How many schools are there in total?"
+        response = await chat_client.post("/api/v1/chat/stream", json={"message": question})
+        [session] = find_events(parse_sse_body(response.text), "session")
+        sid = session["data"]["session_id"]
+        path = f"/api/v1/chat/sessions/{sid}"
+        try:
+            params = {"session_id": sid}
+            original = (await chat_client.get("/api/v1/chat/history", params=params)).json()["data"]
+            renamed = await chat_client.put(path, json={"display_name": " School counts "})
+            assert renamed.json()["data"] == {"display_name": "School counts"}
+
+            sessions = (await chat_client.get("/api/v1/chat/sessions")).json()["data"]["sessions"]
+            item = next(row for row in sessions if row["session_id"] == sid)
+            assert item["display_name"] == "School counts"
+            assert item["user_query"] == question
+
+            history = (await chat_client.get("/api/v1/chat/history", params=params)).json()["data"]
+            assert history["display_name"] == "School counts"
+            assert history["messages"] == original["messages"]
+        finally:
+            await chat_client.delete(path)
 
     # ------ Resume (reconnect) ------
 
