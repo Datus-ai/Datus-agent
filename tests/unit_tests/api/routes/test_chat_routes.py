@@ -1141,3 +1141,69 @@ async def test_live_permission_updates_only_requested_task():
     )
     assert result.success is True
     assert result.data["permission_mode"] == state.profile == "dangerous"
+
+
+@pytest.mark.asyncio
+async def test_rename_preserves_history_and_pagination_in_the_callers_scope(tmp_path):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from datus.api.deps import get_app_context, get_datus_service
+    from datus.api.routes.chat_routes import router
+    from datus.api.services.chat_service import ChatService
+    from datus.models.session_manager import SessionManager
+
+    sid = "sales_session_first"
+    manager = SessionManager(session_dir=str(tmp_path), scope="alice")
+    for session_id in (sid, "sales_session_next"):
+        session = manager.get_session(session_id)
+        await session.add_items([{"role": "user", "content": "Weekly figures"}])
+        session.close()
+
+    service = ChatService(SimpleNamespace(session_dir=str(tmp_path)))
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_datus_service] = lambda: SimpleNamespace(chat=service)
+    context = SimpleNamespace(user_id="alice")
+    app.dependency_overrides[get_app_context] = lambda: context
+    endpoint = f"/api/v1/chat/sessions/{sid}"
+    name = "📊" * 64
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        before = service.list_sessions(user_id="alice").data
+        first = service.list_sessions(user_id="alice", limit=1).data
+        original = manager.get_session_messages(sid)
+        for invalid in ["   ", name + "!", "line\nbreak", None]:
+            response = await client.put(endpoint, json={"display_name": invalid})
+            assert response.status_code == 422
+
+        context.user_id = "bob"
+        denied = await client.put(endpoint, json={"display_name": "Not mine"})
+        assert denied.json()["errorCode"] == "SESSION_NOT_FOUND"
+        assert service.list_sessions(user_id="bob").data.total_count == 0
+        assert service.list_sessions(user_id="alice").data == before
+
+        context.user_id = "alice"
+        saved = await client.put(endpoint, json={"display_name": f"  {name}  "})
+        assert saved.json()["data"] == {"display_name": name}
+        page = await client.get("/api/v1/chat/history/page", params={"session_id": sid})
+        assert page.json()["data"]["display_name"] == name
+        assert manager.get_session_messages(sid) == original
+        after = service.list_sessions(user_id="alice").data
+        assert next(row for row in after.sessions if row.session_id == sid).display_name == name
+        assert next(row for row in after.sessions if row.session_id == sid).user_query == "Weekly figures"
+        assert [row.session_id for row in service.list_sessions(user_id="alice", limit=1).data.sessions] == [
+            row.session_id for row in first.sessions
+        ]
+        for row in after.sessions:
+            row.display_name = None
+        assert before == after
+
+        with patch.object(SessionManager, "rename_session", side_effect=OSError("unavailable")):
+            failed = await client.put(endpoint, json={"display_name": "Retry"})
+            assert failed.json()["errorCode"] == "SESSION_RENAME_ERROR"
+        with patch("datus.api.routes.chat_routes._FUSE_IO_TIMEOUT", 0):
+            timeout = await client.put(endpoint, json={"display_name": "Timeout"})
+            assert timeout.json()["errorCode"] == "REQUEST_TIMEOUT"
+        assert service.get_history(sid, user_id="alice").data.display_name == name

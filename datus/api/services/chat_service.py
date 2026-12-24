@@ -25,6 +25,7 @@ from datus.api.models.cli_models import (
     CompactSessionData,
     CompactSessionInput,
     IMessageContent,
+    RenameSessionInput,
     SSEErrorData,
     SSEEvent,
     SSEMessagePayload,
@@ -46,7 +47,12 @@ from datus.api.services.chat_task_manager import (
 from datus.api.services.turn_stats import resolve_subagent
 from datus.configuration.agent_config import AgentConfig
 from datus.models.history_archive import TASK_CHILD_UNAVAILABLE, HistoryArchiveReadError, task_child_session_id
-from datus.models.session_manager import SessionManager, extract_agent_from_session_id, session_matches_agent
+from datus.models.session_manager import (
+    SESSION_DISPLAY_NAME_KEY,
+    SessionManager,
+    extract_agent_from_session_id,
+    session_matches_agent,
+)
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.artifact_output import session_user_scope
 from datus.utils.async_utils import drain_cleanup
@@ -457,6 +463,7 @@ class ChatService:
                     sessions.append(
                         ChatSessionItemInfo(
                             user_query=info.get("first_user_message"),
+                            display_name=info.get("display_name"),
                             session_id=sid,
                             created_at=created_at,
                             last_updated=last_updated,
@@ -481,6 +488,20 @@ class ChatService:
         except Exception as e:
             logger.error(f"Failed to list sessions: {e}")
             return Result[ChatSessionData](success=False, errorCode="SESSION_LIST_ERROR", errorMessage=str(e))
+
+    def rename_session(
+        self, session_id: str, body: RenameSessionInput, user_id: Optional[str] = None
+    ) -> Result[RenameSessionInput]:
+        try:
+            manager = SessionManager(
+                session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
+            )
+            if not manager.rename_session(session_id, body.display_name):
+                return Result(success=False, errorCode="SESSION_NOT_FOUND", errorMessage="Session not found")
+            return Result(success=True, data=body)
+        except Exception:
+            logger.exception("Failed to rename session %s", session_id)
+            return Result(success=False, errorCode="SESSION_RENAME_ERROR", errorMessage="Unable to rename session")
 
     def delete_session(self, session_id: str, user_id: Optional[str] = None) -> Result[ChatSessionData]:
         """Delete a session from disk."""
@@ -571,8 +592,9 @@ class ChatService:
             node_responses = session_manager.get_node_response_contents(session_id, **bounds)
             response_context = _history_response_context(self.agent_config, session_id, session_manager)
 
+            display_name = session_manager.load_session_meta(session_id, SESSION_DISPLAY_NAME_KEY)
             if not raw_messages:
-                return Result[ChatHistoryData](success=True, data=ChatHistoryData())
+                return Result[ChatHistoryData](success=True, data=ChatHistoryData(display_name=display_name))
 
             sse_messages: List[SSEMessagePayload] = []
             event_id = 0
@@ -734,7 +756,12 @@ class ChatService:
                 except (ValueError, TypeError, AttributeError):
                     logger.warning("Ignoring malformed execution context for session %s", session_id)
             return Result[ChatHistoryData](
-                success=True, data=ChatHistoryData(messages=sse_messages, execution_context=context)
+                success=True,
+                data=ChatHistoryData(
+                    messages=sse_messages,
+                    execution_context=context,
+                    display_name=display_name,
+                ),
             )
 
         except HistoryArchiveReadError as exc:
