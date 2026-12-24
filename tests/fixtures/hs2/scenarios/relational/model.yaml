@@ -140,7 +140,7 @@ metrics:
       expression: SUM(orders.amount)
   custom_extensions:
   - vendor_name: DATUS
-    data: '{"v": "1.2", "window": {"type": "cumulative", "function": "sum"}}'
+    data: '{"v": "1.2", "window": {"base": "revenue", "type": "cumulative", "function": "sum"}}'
 - name: rolling_revenue
   expression:
     dialects:
@@ -148,7 +148,7 @@ metrics:
       expression: SUM(orders.amount)
   custom_extensions:
   - vendor_name: DATUS
-    data: '{"v": "1.2", "window": {"type": "rolling", "function": "sum", "periods": 2}}'
+    data: '{"v": "1.2", "window": {"base": "revenue", "type": "rolling", "function": "sum", "periods": 2}}'
 - name: previous_revenue
   expression:
     dialects:
@@ -156,7 +156,7 @@ metrics:
       expression: SUM(orders.amount)
   custom_extensions:
   - vendor_name: DATUS
-    data: '{"v": "1.2", "window": {"offset": {"count": 1, "granularity": "month"}, "calculation": "value"}}'
+    data: '{"v": "1.2", "window": {"base": "revenue", "offset": {"count": 1, "granularity": "month"}, "calculation": "value"}}'
 - name: external_revenue
   expression:
     dialects:

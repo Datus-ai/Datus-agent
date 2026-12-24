@@ -35,6 +35,9 @@ def _engine(model_path: Path):
 
 # Metric keys get_metric renders.
 METRIC_SHOWN = {
+    "display_name",
+    "desired_direction",
+    "ai_context",
     "description",
     "kind",
     "expr",
@@ -42,6 +45,7 @@ METRIC_SHOWN = {
     "dimension_datasets",
     "window",
     "compares_across",
+    "lods",
     "params",
     "required_dimensions",
     "requires_time_axis",
@@ -73,11 +77,24 @@ METRIC_WITHHELD = {
     "leaf_measures",
     # `dimension_datasets` applies it.
     "conformed_dimensions",
+    # Time bucket completion is not a query_metrics argument.
+    "complete",
 }
 # Dataset keys get_dataset renders.
-DATASET_SHOWN = {"description", "source", "primary_time_dimension", "primary_key", "fields", "relationships"}
+DATASET_SHOWN = {
+    "display_name",
+    "ai_context",
+    "description",
+    "source",
+    "primary_time_dimension",
+    "primary_key",
+    "fields",
+    "relationships",
+}
 DATASET_WITHHELD = {"name"}
 FIELD_SHOWN = {
+    "display_name",
+    "ai_context",
     "name",
     "description",
     "expr",
@@ -103,6 +120,8 @@ def test_every_metric_key_is_classified_and_rendered(model_path):
         assert [line for line in text.splitlines() if line.startswith("expr: ")] == expected_expr, row["name"]
         for dataset in detail.get("datasets") or []:
             assert dataset in text, row["name"]
+        for lod in detail["lods"]:
+            assert f"lod: {lod['alias']}: {lod['expr']}" in text.splitlines()
         for param in detail.get("params") or []:
             assert f"- {param['name']} " in text, row["name"]
         for dimension in detail.get("required_dimensions") or []:
@@ -188,3 +207,22 @@ async def test_metric_preview_exposes_native_sibling_metric_compile_failure(tmp_
     unknown = await service.get_metric_dimensions(SubjectPathInput(subject_path=["goods_flow", "sales_sum"]))
     assert unknown.success is False
     assert "unknown metric 'sales_sum'" in unknown.errorMessage
+
+
+def test_metric_detail_names_the_rows_of_a_fixed_value():
+    import yaml
+
+    model = yaml.safe_load(MODEL_PATHS[0].read_text())
+    model["datasets"][0]["fields"].append(
+        {
+            "name": "product_score",
+            "expression": {"sql": "SUM(score)"},
+            "custom_extensions": [
+                {"vendor_name": "DATUS", "data": '{"v":"1.10","lod":{"expr":"fixed(score_total, scores.product)"}}'}
+            ],
+        }
+    )
+    model["metrics"].append({"name": "average_score", "expression": {"sql": "AVG(scores.product_score)"}})
+    engine = load_binding().Engine(model_text=yaml.safe_dump(model))
+    detail = render_metric_detail(engine.metric("average_score"))
+    assert "lod: scores.product_score_src: fixed(score_total, product)" in detail.splitlines()

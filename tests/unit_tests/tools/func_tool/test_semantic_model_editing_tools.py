@@ -1,5 +1,6 @@
 """Semantic-domain registration and file boundaries for OSI object mutations."""
 
+import inspect
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -183,6 +184,70 @@ def bound_editor(tmp_path, request):
     return SemanticModelEditingTools(filesystem.workspace), target, bind
 
 
+@pytest.mark.asyncio
+async def test_metadata_is_checked_on_the_declaring_object(bound_editor):
+    editor, target, bind = bound_editor
+    tools = {tool.name: tool for tool in editor.available_tools()}
+    field = {
+        "name": "amount",
+        "expression": {"sql": "amount"},
+        "display_name": "Order amount",
+        "extended_metadata": {
+            "default_aggregation": "sum",
+            "default_time_granularity": "auto",
+            "hidden": False,
+            "group_labels": ["Money"],
+        },
+    }
+    dataset = {"name": "orders", "source": "orders", "fields": [field]}
+    metric = {
+        "name": "revenue",
+        "expression": {"sql": "SUM(orders.amount)"},
+        "display_name": "Revenue",
+        "extended_metadata": {"desired_direction": "higher_is_better", "hidden": True, "group_labels": ["Sales"]},
+    }
+
+    async def invoke(kind, value):
+        args = {"path": str(target), f"{kind}_json": [value]}
+        return await tools[f"upsert_osi_{kind}"].on_invoke_tool(None, json.dumps(args))
+
+    original = target.read_bytes()
+    for kind, obj, location in [
+        ("datasets", {**dataset, "display_name": "Orders"}, "datasets_json.0.display_name"),
+        (
+            "datasets",
+            {**dataset, "fields": [{**field, "extended_metadata": {"desired_direction": "neutral"}}]},
+            "datasets_json.0.fields.0.extended_metadata.desired_direction",
+        ),
+        (
+            "metrics",
+            {**metric, "extended_metadata": {"default_aggregation": "sum"}},
+            "metrics_json.0.extended_metadata.default_aggregation",
+        ),
+    ]:
+        rejected = await invoke(kind, obj)
+        assert rejected["success"] == 0
+        (error,) = rejected["result"]["argument_errors"]
+        assert (error["parameter"], error["type"]) == (location, "extra_forbidden")
+        assert target.read_bytes() == original
+
+    for kind, obj in [("datasets", dataset), ("metrics", metric)]:
+        bind()
+        result = await invoke(kind, obj)
+        # Both bindings must accept the SDK arguments. Only the new native parser can persist these keys.
+        if "include_hidden" in inspect.signature(load_binding().Engine.metrics).parameters:
+            assert result["success"] == 1, result
+            saved = yaml.safe_load(target.read_text())[kind][0]
+            actual, expected = (saved["fields"][0], field) if kind == "datasets" else (saved, metric)
+            assert actual["display_name"] == expected["display_name"]
+            assert actual["extended_metadata"] == expected["extended_metadata"]
+        else:
+            assert result["success"] == 0
+            assert "parse_error" in result["error"] and "display_name" in result["error"]
+            assert result["result"]["written"] is False
+            assert target.read_bytes() == original
+
+
 def _expression(sql, dialect="ANSI_SQL"):
     return {"dialects": [{"dialect": dialect, "expression": sql}]}
 
@@ -255,7 +320,11 @@ async def test_upsert_materializes_same_batch_filter_and_compose(bound_editor, m
     filtered_sql = "SUM(CASE WHEN orders.amount > 0 THEN orders.amount END)"
     for name, expected_sql in {"positive": filtered_sql, "double_positive": f"{filtered_sql} * 2"}.items():
         expression = metrics[name]["expression"]
-        expected = {"sql": expected_sql} if dialect == "ANSI_SQL" else _expression(expected_sql, dialect)
+        expected = (
+            {"sql": expected_sql}
+            if dialect == "ANSI_SQL"
+            else {"nonportable_dialects": [{"dialect": dialect, "expression": expected_sql}]}
+        )
         assert expression == expected
 
     retry = await tool.on_invoke_tool(None, args)
@@ -286,7 +355,7 @@ def test_upsert_requires_expression_for_derive_reading_indirect_stage(bound_edit
                 window={"base": "revenue", "rank": {"function": "rank", "order": {"by": "value", "direction": "desc"}}}
             ),
         }
-        expected = "uses window"
+        expected = "reads window staged"
     else:
         document["datasets"][0]["fields"].append(
             {

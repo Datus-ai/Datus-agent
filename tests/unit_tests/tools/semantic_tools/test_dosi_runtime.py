@@ -1980,16 +1980,18 @@ async def test_query_metrics_passes_context_filter_only_when_set(make_runtime):
     )
     await runtime.query_metrics(metrics=["revenue"], dimensions=["orders.status"])
     scoped, plain = _execute_calls()
-    assert scoped["query"]["context_filter"] == "orders.region = 'east'"
-    assert scoped["query"]["where_sql"] == "orders.status <> 'void'"
+    assert scoped["query"]["where_sql"] == "(orders.region = 'east') AND (orders.status <> 'void')"
+    assert "context_filter" not in scoped["query"]
     assert "context_filter" not in plain["query"]
+    assert "where_sql" not in plain["query"]
+    assert "having" not in plain["query"]
 
 
 @pytest.mark.asyncio
 async def test_result_filter_metric_not_selected_suggests_selecting_it(make_runtime, monkeypatch):
     def execute(self, query, **kwargs):
         raise QueryError(
-            'where_sql names metric "order_count", which the query does not select',
+            'having names metric "order_count", which the query does not select',
             code="result_filter_metric_not_selected",
             metrics=["order_count"],
             candidates=["revenue"],

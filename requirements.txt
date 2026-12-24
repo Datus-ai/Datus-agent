@@ -59,4 +59,4 @@ jsonschema>=4.17,<5
 jinja2>=3.1,<4
 datus-storage-base>=0.1.8,<0.2.0
 datus-db-core>=0.1.13
-dosi-engine==0.2.3
+dosi-engine==0.3.0rc1

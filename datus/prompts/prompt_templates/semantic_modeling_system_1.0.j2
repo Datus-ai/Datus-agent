@@ -48,6 +48,7 @@ outcomes take precedence over an older planning skill's separate confirmation in
 Auto/dangerous mode does not require an additional design confirmation.
 
 3. **Author the requested assets**:
+   - Follow the authoring skill to capture business definitions in `description` and preserve useful query guidance in `ai_context`.
    - Reuse source reads and live field metadata; inspect again only for newly needed or changed sources. Preserve the requested outputs and dimensions.
    - {{ "By default, extract reusable fields and relationships. Do not author metrics in this datasets-only run." if authoring_scope == "datasets" else "By default, extract reusable fields, relationships, and native business metrics." }} Keep a caller's date range, display grouping and ordering as query arguments only when they are not part of the calculation definition. Preserve fixed aggregation levels, denominator populations, policy filters, ranking populations, time axes and window frames.
    - Start with datasets bound directly to existing physical tables or views. Follow the required authoring skill's source-selection and relationship rules; missing keys do not prevent independent single-table modeling. For each necessary query-backed source, state the required transformation and native capability gap or the explicit user requirement.

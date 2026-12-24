@@ -250,3 +250,10 @@ def test_several_values_of_one_parameter_are_refused_in_the_result(attribution_t
         "issue error param_out_of_domain: parameter `t` is bound to several values; an attribution explains one"
         " binding",
     ]
+
+
+def test_attribution_combines_context_and_source_filters(attribution_tool):
+    result = _by_formula(
+        attribution_tool, "x_total", where="ledger.x > 90 OR ledger.y = 10", context_filter="ledger.cat = 'a'"
+    )
+    assert _tree(result) == ["x_total | 100 → 120 | +20 (100.0%)"]

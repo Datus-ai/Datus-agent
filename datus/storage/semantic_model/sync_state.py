@@ -37,13 +37,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# Bump when unchanged YAML must be projected again after a KB schema change.
+PROJECTION_VERSION = "v2"
 _STATE_FILE = "semantic_sync_state.json"
 _lock = threading.Lock()
 
 
 def file_digest(path: Path) -> Optional[str]:
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        return f"{PROJECTION_VERSION}:{hashlib.sha256(path.read_bytes()).hexdigest()}"
     except OSError:
         return None
 

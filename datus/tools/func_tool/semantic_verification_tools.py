@@ -57,8 +57,8 @@ class MetricQueryCheck(BaseModel):
     context_filter: str | None = Field(
         default=None,
         description=(
-            "SQL boolean expression applied to input rows before aggregation in every part of the query that "
-            "can read its columns, including fixed values and window populations."
+            "SQL boolean expression applied to input rows before aggregation, including window populations. "
+            "Use a fixed value's _src alias to filter its own rows."
         ),
     )
     params: dict[str, Any] = Field(default_factory=dict, description="Metric parameter bindings")

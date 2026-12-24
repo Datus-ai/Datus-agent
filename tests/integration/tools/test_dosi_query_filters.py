@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import duckdb
 import pytest
+import yaml
 
 from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.tools.func_tool import DBFuncTool, ReportArtifactTools
@@ -220,7 +221,7 @@ def test_business_verification_binds_the_queried_model_and_invalidates_changes(q
     assert compared["status"] == "passed", compared
     assert evidence.business_verification_summary(other_path)[0]["status"] == "passed"
     assert not evidence.business_verification_summary(selected)
-    model["metrics"][0]["expression"]["dialects"][0]["expression"] = "2 * SUM(scores.score)"
+    model["metrics"][0]["expression"]["nonportable_dialects"][0]["expression"] = "2 * SUM(scores.score)"
     other_path.write_text(yaml.safe_dump(other))
     assert evidence.business_verification_summary(other_path)[0]["status"] == "unverified"
 
@@ -631,3 +632,30 @@ async def test_dashboard_preview_uses_project_model_and_published_query_uses_fro
     assert {row["product"]: row["score_total"] for row in result.data.rows} == expected
     assert model.read_text() == updated
     assert query.model_snapshot == content
+
+
+def test_mixed_conditions_preserve_input_and_result_scopes(query_tool):
+    result = query_tool.query_metrics(
+        metrics=["score_total"],
+        dimensions=PRODUCT_ITEM,
+        where="scores.score > 5 AND (score_total >= 9 OR score_total = 5)",
+        context_filter="scores.product = 'p2'",
+    )
+    assert [(r["product"], r["item"]) for r in _rows(query_tool, result)] == [("p2", "j")]
+
+
+def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
+    model = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
+    document = yaml.safe_load(model.read_text())
+    document["metrics"].append(
+        {
+            "name": "doubled_rank",
+            "expression": {"sql": "2 * SUM(scores.score)"},
+            "nonportable_extensions": [
+                {"vendor_name": "DATUS", "data": {"v": "1.4", "derive": {"type": "compose", "expr": "2 * item_rank"}}}
+            ],
+        }
+    )
+    model.write_text(yaml.safe_dump(document))
+    result = query_tool.query_metrics(metrics=["doubled_rank"], dimensions=PRODUCT_ITEM, where="scores.item = 'b'")
+    assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(query_tool, result)] == [("p1", "b", 6)]

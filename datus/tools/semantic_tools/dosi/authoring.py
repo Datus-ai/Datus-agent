@@ -24,6 +24,7 @@ from datus.tools.semantic_tools.dosi.model import (
 )
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_author import MetricAuthor
+from datus.utils.ossie_format import DIALECTS, LEGACY_DIALECTS
 
 
 class DosiAuthoringError(SemanticCoreException):
@@ -125,8 +126,9 @@ def materialize_derived_metric_expressions(
                         expressions[name] = expression
                         continue
                     # Legacy files store portable SQL in the ANSI_SQL entry.
-                    expression = {"dialects": [{"dialect": "ANSI_SQL", "expression": expression["sql"]}]}
-                expressions.setdefault(name, {}).setdefault("dialects", []).extend(expression["dialects"])
+                    expression = {DIALECTS: [{"dialect": "ANSI_SQL", "expression": expression["sql"]}]}
+                key = LEGACY_DIALECTS if legacy else DIALECTS
+                expressions.setdefault(name, {}).setdefault(key, []).extend(expression[DIALECTS])
 
     mismatches = {
         (issue.get("location"), issue["message"]): {**issue, "hint": _DERIVE_MISMATCH_HINT}
