@@ -116,6 +116,12 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
                 assert find_event(events, "error") is None, events
                 assert find_event(events, "end") is not None, events
                 assert len(server.requests) == 1
+
+                # Reuse the same client and user. A successful request must not
+                # authorize the next request under a different project context.
+                rejected = await chat("red")
+                assert "POLICY_CONTEXT_REJECTED" in rejected, rejected
+                assert len(server.requests) == 1
     finally:
         reset_path_manager(token)
         sys.modules.pop("datus_demo_plugin", None)
