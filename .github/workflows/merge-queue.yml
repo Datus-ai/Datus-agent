@@ -10,7 +10,6 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   deterministic:
@@ -52,6 +51,9 @@ jobs:
             ci/harness/coverage-map-report.md
 
   e2e:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'merge_group'
     uses: ./.github/workflows/e2e-admission.yml
 
