@@ -158,6 +158,9 @@ def review_sources(changed, old, current, evidence, owners, exempt, rows, retire
             and any(ref.split("::")[1] in changed.get(ref.split("::")[0], set()) for ref in replacements)
         ):
             errors.append(f"{source}: lost operation binding {operation}")
+    # All sources of an operation share its cases. A moved source must
+    # satisfy the current binding even when the old test ID was retired.
+    current_cases = {key: cases for (_, key), cases in current.items()}
     for path, names in changed.items():
         if path in exempt:
             continue
@@ -165,10 +168,10 @@ def review_sources(changed, old, current, evidence, owners, exempt, rows, retire
         for (source, key), cases in {**old, **current}.items():
             file, _, symbol = source.partition("::")
             if file == path and symbol in names:
-                required[key] = cases
+                required[key] = current_cases.get(key, cases)
         if required:
             for key, cases in required.items():
-                matches = sorted(cases & evidence)
+                matches = sorted(ref for ref in evidence if ref in cases or ref.partition("[")[0] in cases)
                 rows.append((path, key, ", ".join(matches or sorted(cases)), "Operation" if matches else "Missing"))
                 if not matches:
                     errors.append(f"{path}: {key} needs E2E-Covers or a new case from {sorted(cases)}")

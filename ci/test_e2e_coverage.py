@@ -3,6 +3,7 @@
 import ast
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import chdir
@@ -139,10 +140,67 @@ class CoverageReview(unittest.TestCase):
                 {}, {("old.py::rename", "rename"): {self.case}}, {}, set(), None, set(), [], {}, {"old.py": "new.py"}
             )
 
-    def test_permanently_skipped_case_is_not_evidence(self):
-        tree = ast.parse("@pytest.mark.skipif(True, reason='disabled')\ndef test_name(): assert x")
-        with self.assertRaisesRegex(ValueError, "skipped"):
-            case_marks(self.case, gate.test_definitions(tree, str(self.test_file)), gate.variant_ids)
+    def test_skipif_conditions_and_retirement(self):
+        path = str(self.test_file)
+        test = "def test_name(): assert x"
+        for args, skipped in [
+            ("True", True),
+            ("condition=True", True),
+            ("False, True", True),
+            ("False", False),
+            ("True, condition=False", False),
+        ]:
+            with self.subTest(args=args):
+                tree = ast.parse(f"@pytest.mark.skipif({args}, reason='disabled')\n{test}")
+                self.assertEqual(self.case in gate.removed_cases(path, ast.parse(test), tree), skipped)
+                definitions = gate.test_definitions(tree, path)
+                if skipped:
+                    with self.assertRaisesRegex(ValueError, "skipped"):
+                        case_marks(self.case, definitions, gate.variant_ids)
+                else:
+                    case_marks(self.case, definitions, gate.variant_ids)
+
+    def test_source_and_case_move_together(self):
+        registry = Path(MAP_PATH)
+        mapping = registry.read_text()
+        moved_test = self.test_file.with_name("test_moved.py")
+        for old, new in [(self.source, self.source.with_name("moved.py")), (self.test_file, moved_test)]:
+            old.rename(new)
+            mapping = mapping.replace(str(old), str(new))
+        registry.write_text(mapping)
+        self.assertIn(str(moved_test) + "::test_name", self.plan("move source and test")["run"])
+
+    def test_operation_binding_respects_variant_scope(self):
+        original = self.test_file.read_text().replace(
+            "def test_name():", "@pytest.mark.parametrize('x', [1])\ndef test_name(x):"
+        )
+        self.test_file.write_text(original)
+        self.source.write_text(self.git("show", "HEAD:" + str(self.source)))
+        self.base = self.commit("parameterized baseline")
+        self.source.write_text(self.source.read_text().replace("'old'", "'changed'"))
+        self.test_file.write_text(original.replace("[1]", "[1, 2]"))
+        self.assertEqual(self.plan("new variant")["run"], [self.case + "[2]"])
+        registry = Path(MAP_PATH)
+        registry.write_text(registry.read_text().replace(self.case, self.case + "[1]"))
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            self.plan("narrow binding")
+
+    def test_pr_admission_uses_actual_merge_parent(self):
+        pr = self.commit("change handler\n\nE2E-Covers: " + self.case)
+        self.git("checkout", "-q", "--detach", self.base)
+        self.source.with_name("unrelated.py").write_text("def unrelated(): return 42\n")
+        main = self.commit("advance main after PR event")
+        self.git("merge", "-q", "--no-edit", pr)
+        merged = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "unrelated.py"):
+            gate.plan(self.base, merged)
+        output = Path("plan.json")
+        command = [sys.executable, gate.__file__, "--head", merged, "--out", str(output), "--pr-head"]
+        subprocess.run([*command, pr], check=True, capture_output=True)
+        self.assertIn(self.case, output.read_text())
+        wrong_head = subprocess.run([*command, main], capture_output=True, text=True)
+        self.assertNotEqual(wrong_head.returncode, 0)
+        self.assertIn("PR head", wrong_head.stderr)
 
     def test_scheduled_out_case_is_not_evidence(self):
         mapping = gate.load_git_map(self.base)

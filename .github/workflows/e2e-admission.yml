@@ -25,10 +25,13 @@ jobs:
       - name: Select new and claimed E2E cases
         id: select
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           HEAD_SHA: ${{ github.sha }}
-        run: python ci/e2e_admission.py --base "$BASE_SHA" --head "$HEAD_SHA" --out "$RUNNER_TEMP/e2e-plan.json"
+        run: |
+          python ci/e2e_admission.py --base "$BASE_SHA" --pr-head "$PR_HEAD_SHA" \
+            --head "$HEAD_SHA" --out "$RUNNER_TEMP/e2e-plan.json"
       - name: Check for successful PR execution on the identical tree
         id: evidence
         if: steps.select.outputs.run == 'true'

@@ -51,13 +51,11 @@ def pytest_marks(nodes):
         if isinstance(part, ast.Attribute) and ast.unparse(part.value) == "pytest.mark"
     }
     for node in nodes:
-        if (
-            isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "pytest.mark.skipif"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value is True
-        ):
+        if not isinstance(node, ast.Call) or ast.unparse(node.func) != "pytest.mark.skipif":
+            continue
+        # pytest gives the condition keyword precedence over positional conditions.
+        conditions = [kw.value for kw in node.keywords if kw.arg == "condition"] or node.args
+        if any(isinstance(cond, ast.Constant) and cond.value is True for cond in conditions):
             marks.add("skip")
     return marks
 
@@ -547,13 +545,21 @@ def main():
     parser.add_argument("--execute", type=Path)
     parser.add_argument("--base")
     parser.add_argument("--head")
+    parser.add_argument("--pr-head", help="Expected second parent of a GitHub PR test merge")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.execute:
         execute(args.execute)
         return
-    if not args.base or not args.head or not args.out:
-        parser.error("--base, --head, and --out are required when planning")
+    if not args.head or not args.out or not (args.base or args.pr_head):
+        parser.error("planning requires --head, --out and either --base or --pr-head")
+    if args.pr_head:
+        # The event base can predate the actual test merge. Compare the same
+        # tree and first parent used to generate the queue execution proof.
+        parents = git("show", "-s", "--format=%P", args.head).decode().split()
+        if len(parents) != 2 or parents[1] != args.pr_head:
+            raise ValueError("Expected a test merge with the PR head as its second parent")
+        args.base = parents[0]
     selected = plan(args.base, args.head)
     args.out.write_text(json.dumps(selected, indent=2) + "\n")
     print(json.dumps(selected, indent=2))
