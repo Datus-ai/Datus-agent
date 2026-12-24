@@ -170,6 +170,11 @@ def test_git_discovery_uses_each_revision_and_enforces_new_flow_admission(tmp_pa
     test_file = tmp_path / "tests/integration/test_invoice.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text("import pytest\n@pytest.mark.nightly\ndef test_create(): pass\n")
+    empty = commit("register an empty test")
+    test_file.write_text(
+        "import pytest\n@pytest.mark.nightly\ndef test_create(invoice_client):\n"
+        "    invoice = invoice_client.create(amount=100)\n    assert invoice.amount == 100\n"
+    )
     valid = commit("register the test")
     # Working tree contents must not alter either revision.
     (registry / "new.yml").write_text("invalid")
@@ -187,6 +192,9 @@ def test_git_discovery_uses_each_revision_and_enforces_new_flow_admission(tmp_pa
     failure = plan(missing)
     assert failure.returncode != 0
     assert "New flow billing.create needs a newly added" in failure.stderr
+    placeholder = plan(empty)
+    assert placeholder.returncode != 0
+    assert "empty test" in placeholder.stderr
     success = plan(valid)
     assert success.returncode == 0, success.stderr
     assert json.loads(output.read_text()) == {"run": [], "nightly": ["tests/integration/test_invoice.py::test_create"]}
