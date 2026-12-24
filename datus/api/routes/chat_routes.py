@@ -683,38 +683,15 @@ async def submit_tool_result(
                 return Result(
                     success=False, errorCode="INVALID_REVIEW", errorMessage="Invalid plan review decision or feedback"
                 )
-            if status == "cancelled":
-                # Emit a display result before interruption so cancellation and its
-                # frozen snapshot remain readable even when the SDK run is stopped.
-                from datus.api.services.action_sse_converter import action_to_sse_event
-                from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
-
-                review_context.decisions[request.call_tool_id] = decision
-                event = action_to_sse_event(
-                    ActionHistory(
-                        action_id=f"complete_{request.call_tool_id}",
-                        action_type="tool_result",
-                        role=ActionRole.TOOL,
-                        status=ActionStatus.SUCCESS,
-                        input={"function_name": "write_semantic_model_plan_file", "arguments": {}},
-                        output={"success": 1, "result": {"review_status": "cancelled"}},
-                    ),
-                    len(task.events),
-                    f"complete_{request.call_tool_id}",
-                )
-                if event:
-                    await task_manager._push_event(task, event)
-                await task_manager.stop_task(request.session_id)
-                return Result(success=True, data=ToolResultData(call_tool_id=request.call_tool_id, status="received"))
 
     logger.info(f"Received tool_result: session_id={request.session_id}, call_id={request.call_tool_id}")
-    delivered = await task.node.tool_channel.publish(request.call_tool_id, request.tool_result.model_dump())
-    if (
-        delivered
-        and isinstance(review_context, SemanticPlanReviewContext)
-        and request.call_tool_id in review_context.previews
-    ):
-        review_context.decisions[request.call_tool_id] = request.tool_result.model_dump()
+    pending_review = (
+        isinstance(review_context, SemanticPlanReviewContext) and request.call_tool_id in review_context.previews
+    )
+    channel = review_context.channel if pending_review else task.node.tool_channel
+    delivered = await channel.publish(request.call_tool_id, request.tool_result.model_dump())
+    if delivered and pending_review:
+        review_context.decisions[request.call_tool_id] = decision
     if not delivered:
         # Task is alive but no waiter took the result — it arrived after the
         # proxy-tool wait already timed out, or it is a duplicate report.

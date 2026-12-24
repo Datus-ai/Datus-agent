@@ -47,6 +47,49 @@ def test_messages_take_precedence_and_support_image_only(input_type, image_part)
         input_type(messages=[], **extra)
 
 
+@pytest.fixture
+def text_file_part():
+    return {
+        "type": "text_file",
+        "payload": {
+            "attachmentId": "b" * 32,
+            "mimeType": "text/csv",
+            "fileName": "orders.csv",
+            "size": 512,
+            "createdAt": "2026-10-07T00:00:00Z",
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", [StreamChatInput, InsertMessageInput])
+async def test_text_attachment_requires_host_resolution(input_type, text_file_part, image_part, monkeypatch):
+    http = Request({"type": "http"})
+    request = input_type(session_id="chat_session_test", messages=[text_file_part])
+    monkeypatch.setattr("datus.api.hooks.message_hooks._resolver", None)
+    with pytest.raises(HTTPException) as error:
+        await prepare_chat_messages(http, request)
+    assert error.value.status_code == 400
+
+    async def resolve(http_request, contents):
+        return "read_file /server/data.csv", contents
+
+    set_chat_message_resolver(resolve)
+    await prepare_chat_messages(http, request)
+    assert request.message == "read_file /server/data.csv"
+    assert request.messages[0].model_dump() == text_file_part
+    mixed = [image_part, text_file_part, {"type": "markdown", "payload": {"content": "compare"}}]
+    parsed = input_type(session_id="chat_session_test", messages=mixed)
+    assert [part.model_dump() for part in parsed.messages] == mixed
+
+
+@pytest.mark.parametrize("fields", [{"path": "/local"}, {"fileName": ""}, {"size": 0}, {"base64": "data"}])
+def test_invalid_text_attachment_metadata(text_file_part, fields):
+    text_file_part["payload"].update(fields)
+    with pytest.raises(ValidationError):
+        StreamChatInput(messages=[text_file_part])
+
+
 def test_client_paths_and_base64_are_rejected(image_part):
     for field in ("path", "base64"):
         image_part["payload"][field] = "untrusted"
@@ -80,7 +123,7 @@ async def test_host_resolver_and_standalone_fallback(image_part):
 
 
 @pytest.mark.asyncio
-async def test_insert_echoes_structured_content(image_part):
+async def test_insert_echoes_structured_content(image_part, text_file_part):
     task = ChatTask(session_id="chat_session_test", asyncio_task=None)
     svc = SimpleNamespace(task_manager=SimpleNamespace(get_task=lambda _: task))
 
@@ -90,13 +133,15 @@ async def test_insert_echoes_structured_content(image_part):
     try:
         set_chat_message_resolver(resolve)
         result = await insert_message(
-            InsertMessageInput(session_id=task.session_id, messages=[image_part]), svc, Request({"type": "http"})
+            InsertMessageInput(session_id=task.session_id, messages=[image_part, text_file_part]),
+            svc,
+            Request({"type": "http"}),
         )
         assert result.success is True
         text = task.pending_input_queue.snapshot()[0]
         manager = ChatTaskManager()
         await manager._emit_user_insert_sse(task, text, 1)
-        assert task.events[0].data.payload.content[0].model_dump() == image_part
+        assert [part.model_dump() for part in task.events[0].data.payload.content] == [image_part, text_file_part]
     finally:
         set_chat_message_resolver(None)
 

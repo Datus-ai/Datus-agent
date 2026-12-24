@@ -934,3 +934,20 @@ metrics:
     external.write_text("version: 0.3.0.dev0\nname: Shop\nontology: []\n")
     assert [metric.name for metric in await runtime.list_metrics()] == ["healthy_count", "recovering_count"]
     assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in tracked_files] == original
+
+
+def test_scoped_registry_excludes_mappings_with_unauthorized_references(tmp_path, ontology_binding):
+    from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
+
+    models, ontologies = _layout(tmp_path, models=("aviation", "hidden"))
+    model = models / "aviation.yaml"
+    mapping = ontologies / "aviation-aviation.mapping.yaml"
+    config = DosiConfig(semantic_models_path=str(models), ontology_dir=str(ontologies))
+    path_allowed = {model, mapping}.__contains__
+    signature, handles = EngineRegistry(config, path_allowed=path_allowed).snapshot()
+    assert [path for path, _ in handles] == [str(model)]
+    assert handles[0][1].inputs == (None, None, [])
+    assert {entry[0] for entry in signature} == {str(model)}
+    assert has_model_files(config, path_allowed=path_allowed)
+    assert not has_model_files(config, path_allowed=lambda path: path == mapping)
+    assert confirm_no_model_files(str(models), str(ontologies), path_allowed=lambda path: path == mapping)

@@ -3,7 +3,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -48,17 +48,20 @@ def wrapper(instance, name, dynamic):
     return create_static_tool_wrapper(bound_method=getattr(instance, name), **common)
 
 
+@pytest.fixture
+def template_store():
+    with patch("datus.tools.func_tool.reference_template_tools.ReferenceTemplateRAG", autospec=True) as factory:
+        factory.return_value.get_reference_template_size.return_value = 1
+        yield factory.return_value
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("dynamic", "expected_datasource"), [(False, None), (True, "warehouse")])
-async def test_template_request_spans_and_no_db_on_render_failure(spans, dynamic, expected_datasource):
-    tools = object.__new__(ReferenceTemplateTools)
-    tools.has_reference_templates = True
-    tools.agent_config = None
-    tools.reference_template_store = Mock()
-    tools.reference_template_store.get_reference_template_detail.return_value = [
+async def test_template_request_spans_and_no_db_on_render_failure(spans, template_store, dynamic, expected_datasource):
+    template_store.get_reference_template_detail.return_value = [
         dict(name="orders", template="select {{ required }}", parameters="[]")
     ]
-    tools.db_func_tool = Mock()
+    tools = ReferenceTemplateTools(None, db_func_tool=Mock())
     server = FastMCP("probe")
     server.tool()(wrapper(tools, "execute_reference_template", dynamic))
     async with create_connected_server_and_client_session(server) as client:
@@ -109,17 +112,13 @@ async def test_async_tool_keeps_generation_under_tool_and_isolates_calls(spans):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_query", [False, True])
-async def test_template_to_real_sqlite(spans, tmp_path, monkeypatch, bad_query):
+async def test_template_to_real_sqlite(spans, tmp_path, template_store, bad_query):
     from datus.tools.db_tools.config import SQLiteConfig
     from datus.tools.db_tools.sqlite_connector import SQLiteConnector
-    from datus.tools.func_tool import reference_template_tools
     from datus.tools.func_tool.database import DBFuncTool
 
-    rag = Mock()
-    rag.get_reference_template_size.return_value = 1
     query = "select * from no_such_table" if bad_query else "select '{{ value }}' as v"
-    rag.get_reference_template_detail.return_value = [dict(name="orders", template=query, parameters="[]")]
-    monkeypatch.setattr(reference_template_tools, "ReferenceTemplateRAG", lambda *a: rag)
+    template_store.get_reference_template_detail.return_value = [dict(name="orders", template=query, parameters="[]")]
     connector = SQLiteConnector(SQLiteConfig(db_path=str(tmp_path / "probe.sqlite")))
     db = DBFuncTool(connector, default_datasource="warehouse")
     try:

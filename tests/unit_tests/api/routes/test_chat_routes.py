@@ -1035,32 +1035,20 @@ async def test_resume_stream_is_scoped_to_the_task_owner(user, status):
 class TestSemanticPlanReviewDecisions:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["accepted", "changes_requested", "cancelled"])
-    async def test_review_delivery_is_idempotent_and_cancellation_stops_the_turn(self, status):
-        import asyncio
+    async def test_review_delivery_is_idempotent_and_leaves_the_task_running(self, status):
         from types import SimpleNamespace
 
-        from datus.api.services.chat_task_manager import ChatTaskManager
         from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext
 
         channel = ToolResultChannel()
         context = SemanticPlanReviewContext(channel, set(), previews={"review": {"newText": "frozen"}})
         task = SimpleNamespace(
-            node=SimpleNamespace(scope="owner", tool_channel=channel, semantic_plan_review_context=context),
-            events=[],
-            condition=asyncio.Condition(),
-            tool_result_contents={},
+            node=SimpleNamespace(scope="owner", tool_channel=channel, semantic_plan_review_context=context)
         )
         svc = _mock_svc(task)
         svc.task_manager.stop_task = AsyncMock(return_value=True)
-        svc.task_manager._push_event = AsyncMock(
-            side_effect=lambda task, event: ChatTaskManager._push_event(svc.task_manager, task, event)
-        )
+        svc.task_manager._push_event = AsyncMock()
 
-        # AsyncMock does not await a coroutine returned by its sync side effect.
-        async def push(task, event):
-            await ChatTaskManager._push_event(svc.task_manager, task, event)
-
-        svc.task_manager._push_event.side_effect = push
         decision = {"review_status": status}
         if status == "changes_requested":
             decision["feedback"] = "Remove refund_amount"
@@ -1074,17 +1062,15 @@ class TestSemanticPlanReviewDecisions:
         second = await submit_tool_result(request, svc, auth)
         assert first.success and second.success
         assert first.data.status == second.data.status == "received"
-        if status == "cancelled":
-            svc.task_manager.stop_task.assert_awaited_once_with("session")
-            assert task.events[0].data.payload.content[0].payload["result"]["result"]["review_status"] == "cancelled"
-        else:
-            svc.task_manager.stop_task.assert_not_awaited()
-            assert await channel.wait_for("review", timeout=1) == request.tool_result.model_dump()
+        svc.task_manager.stop_task.assert_not_awaited()
+        svc.task_manager._push_event.assert_not_awaited()
+        assert await channel.wait_for("review", timeout=1) == request.tool_result.model_dump()
         conflicting = ToolResultInput(
             session_id="session",
             call_tool_id="review",
             tool_result=ToolResult(
-                success=0, result={"review_status": "cancelled" if status != "cancelled" else "accepted"}
+                success=int(status == "cancelled"),
+                result={"review_status": "cancelled" if status != "cancelled" else "accepted"},
             ),
         )
         assert (await submit_tool_result(conflicting, svc, auth)).errorCode == "REVIEW_ALREADY_RESOLVED"

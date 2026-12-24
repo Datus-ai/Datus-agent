@@ -11,9 +11,11 @@ skills, and permissions. This node is fully independent from GenSQLAgenticNode.
 """
 
 import json
+from pathlib import Path
 from typing import ClassVar, Dict, List, Literal, Optional, Sequence
 
 from agents import FunctionTool, Tool
+from wcmatch import glob
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
@@ -21,11 +23,13 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.agent.workflow import Workflow
 from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionRole, ActionStatus
+from datus.schemas.agent_models import ScopedContext
 from datus.schemas.chat_agentic_node_models import ChatNodeInput, ChatNodeResult
 from datus.tools.func_tool import ContextSearchTools, DBFuncTool, FilesystemFuncTool, PlatformDocSearchTool
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 from datus.tools.func_tool.lineage_tools import LineageTools
+from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetTools
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
@@ -323,16 +327,39 @@ class ChatAgenticNode(AgenticNode):
             return []
         return self.context_search_tools.available_tools()
 
+    def _allows_semantic_inventory_path(self, path: Path) -> bool:
+        config = self.agent_config.sub_agent_config(self.get_node_name())
+        scope = ScopedContext.model_validate(config.get("scoped_context") or {})
+        root = Path(self.agent_config.project_root).absolute()
+        path = path.absolute()
+        if not path.is_relative_to(root):
+            root = root.resolve()
+            if not path.is_relative_to(root):
+                return False
+        relative = path.relative_to(root).as_posix()
+        return scope.project_files is None or any(
+            glob.globmatch(relative, pattern, flags=glob.GLOBSTAR | glob.DOTGLOB) for pattern in scope.project_files
+        )
+
     def _available_semantic_tools(self) -> list:
-        if self.semantic_tools is None:
-            return []
+        available = []
+        if self.HONOURS_CONFIGURED_TOOLS:
+            inventory = OsiSemanticModelTargetTools(
+                self.agent_config, path_allowed=self._allows_semantic_inventory_path
+            )
+            available.append(trans_to_function_tool(inventory.list_existing_osi_semantic_models))
         raw = self.node_config.get("tools")
         if not raw:
-            return [trans_to_function_tool(getattr(self.semantic_tools, name)) for name in self.DEFAULT_SEMANTIC_TOOLS]
+            if self.semantic_tools is not None:
+                available.extend(
+                    trans_to_function_tool(getattr(self.semantic_tools, name)) for name in self.DEFAULT_SEMANTIC_TOOLS
+                )
+            return available
         patterns = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, (list, tuple)) else [raw]
         patterns = {str(pattern).strip() for pattern in patterns}
-        available = self.semantic_tools.available_tools()
-        available.append(trans_to_function_tool(self.semantic_tools.get_query_metrics_result))
+        if self.semantic_tools is not None:
+            available.extend(self.semantic_tools.available_tools())
+            available.append(trans_to_function_tool(self.semantic_tools.get_query_metrics_result))
         return [
             tool
             for tool in available
@@ -503,7 +530,7 @@ class ChatAgenticNode(AgenticNode):
             context_tools = self._available_context_search_tools()
             self._context_search_tool_names = {tool.name for tool in context_tools}
             self.tools.extend(context_tools)
-        if self.semantic_tools and enabled("semantic_tools"):
+        if enabled("semantic_tools"):
             self.tools.extend(self._available_semantic_tools())
         if self.reference_template_tools and enabled("reference_template_tools"):
             self.tools.extend(self.reference_template_tools.available_tools())

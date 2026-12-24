@@ -674,10 +674,10 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "charset-normalizer", specifier = ">=3.4.2" },
     { name = "cuid2", specifier = ">=2.0.1,<3" },
-    { name = "datus-db-core", specifier = ">=0.1.13" },
+    { name = "datus-db-core", specifier = ">=0.1.14" },
     { name = "datus-storage-base", specifier = ">=0.1.8,<0.2.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
-    { name = "dosi-engine", specifier = "==0.2.3" },
+    { name = "dosi-engine", specifier = "==0.3.0rc1" },
     { name = "duckdb", specifier = "==1.5.2" },
     { name = "duckdb-engine", specifier = ">=0.17.0" },
     { name = "fastapi", specifier = ">=0.104.0,<1.0" },
@@ -729,7 +729,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 ci = [
     { name = "datus-storage-postgresql", specifier = ">=0.1.5" },
-    { name = "dosi-engine", specifier = "==0.2.3" },
+    { name = "dosi-engine", specifier = "==0.3.0rc1" },
 ]
 dev = [
     { name = "build", specifier = ">=1.2.0" },
@@ -758,15 +758,15 @@ dev = [
 
 [[package]]
 name = "datus-db-core"
-version = "0.1.13"
+version = "0.1.14"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "sqlglot" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ca/49/7b8ba7d6b0fb191dcb8179bbd969335ac6a3131560e306ece217cf770c80/datus_db_core-0.1.13.tar.gz", hash = "sha256:7366c4fd663fab3703fa61f0675427f64680757c857eade72406b7e743f04e06", size = 59289, upload-time = "2026-12-04T04:56:59.031Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ac/1f/00e36a2af32d310658cfbcaebdb319162239667da19bf3903826edf418e7/datus_db_core-0.1.14.tar.gz", hash = "sha256:2606b6657d52bed721f34f981368693128f0481fc7c3bd2f5af086bc664b24a8", size = 64420, upload-time = "2026-12-24T02:51:59.284Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/80/35/d5169d5e42ee9b13903165e5046bb65724d3542c2203274fd082d93e7b98/datus_db_core-0.1.13-py3-none-any.whl", hash = "sha256:6e555b482332e23d3cf11b09f45fb4e0da6feb0764f311e958c17be183f2579b", size = 46079, upload-time = "2026-12-04T04:56:58.198Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/c8/18eb1c591d109b5ebf31074936891ff339cf3e12d53628b4872964a8c6ca/datus_db_core-0.1.14-py3-none-any.whl", hash = "sha256:79d5faadcb8cdee61caa5a71cd7c477cdfa742118ebf4bcee171a9ff6cfa8fc4", size = 49278, upload-time = "2026-12-24T02:51:58.323Z" },
 ]
 
 
@@ -866,12 +866,12 @@ wheels = [
 
 [[package]]
 name = "dosi-engine"
-version = "0.2.3"
+version = "0.3.0rc1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/aa/d553cbe77422cf829a68b4814e22d0bfdd9c6833744f92dfc626131c0a00/dosi_engine-0.2.3-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:3999dffbdd0af71d930b9e173fcb89511169c99b2ec9a29681a78e1b4e7e542a", size = 98364307, upload-time = "2026-12-10T19:09:02.067Z" },
-    { url = "https://files.pythonhosted.org/packages/7a/6e/c7e85e4f3e513e97f347bf0bcf59bce23229fec4ca52d51ad7da646ac875/dosi_engine-0.2.3-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9f3166c60594f48d84420c0b94e4b0563768f1de77bcbc0eabf0a18113346464", size = 94570597, upload-time = "2026-12-10T19:09:05.814Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/32/9bd133441405f4870ac56c086ee47d4d88040805ed713c7c87480638e161/dosi_engine-0.2.3-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:58bf0ff9f421536402a46b041fe4f8f1b804c42e0baf963f545086f1f59c01c3", size = 94681702, upload-time = "2026-12-10T19:09:09.235Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/c1/dd4258308ee0359e6609f0a81a39379fde9a112b1e79d987cc562d88c173/dosi_engine-0.3.0rc1-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:b5aafdfedaaded4475ed28212db0073589d3d61c9b85abda7ba2980ec772dad8", size = 93599065, upload-time = "2026-12-23T17:07:59.274Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/df/499c24f2bb255b02e5a1997d93aa89e2cb6f8ecef74d3e5c81cc8de09e03/dosi_engine-0.3.0rc1-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7f5172316e4715dd6c8bfe6859e772f44889361ad359848f3d1bc4688976b2bd", size = 89432637, upload-time = "2026-12-23T17:08:03.436Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/29/b56eee2c6999788bd3e0f71ac3b51d08d812178a9ed9d57b6e5644a297b1/dosi_engine-0.3.0rc1-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:6d56b8210341cca2aee5bc4b63371846353bf95d5b7e963dd8d2ee6a542ae519", size = 89204537, upload-time = "2026-12-23T17:08:08.13Z" },
 ]
 
 [[package]]

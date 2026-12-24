@@ -992,16 +992,19 @@ class TestConvertToFuncResult:
         assert result.success == 1
         assert result.result["response"] == "Some content"
 
-    def test_semantic_modeling_failure_preserves_blocker_contract(self, task_tool):
-        output = {
-            "success": False,
-            "error": "Multiple semantic models remain plausible.",
-            "status": "blocked",
-            "blocker_code": "semantic_model_selection_required",
-            "response": "Choose the intended semantic model.",
-            "semantic_models": [],
-            "tokens_used": 73,
-        }
+    @pytest.mark.parametrize("plan_path", [None, ".datus/semantic-model-plans/sales/semantic-model-plan.json"])
+    def test_semantic_modeling_failure_preserves_blocker_contract(self, task_tool, plan_path):
+        from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult
+
+        output = SemanticModelingNodeResult(
+            success=False,
+            error="Multiple semantic models remain plausible.",
+            status="blocked",
+            blocker_code="semantic_model_selection_required",
+            response="Choose the intended semantic model.",
+            tokens_used=73,
+            plan_path=plan_path,
+        ).model_dump()
 
         result = task_tool._convert_to_func_result(
             output,
@@ -1013,19 +1016,28 @@ class TestConvertToFuncResult:
         assert result.result == {
             "status": "blocked",
             "blocker_code": "semantic_model_selection_required",
+            "skip_reason": None,
             "response": "Choose the intended semantic model.",
             "semantic_models": [],
             "tokens_used": 73,
+            "business_validation": [],
             "session_id": "semantic_modeling_session_blocked01",
+            **({"plan_path": plan_path} if plan_path is not None else {}),
         }
 
     def test_configurable_failure_timestamps_are_serializable_without_changing_the_child_trace(self, task_tool):
         timestamp = datetime(2026, 11, 23, 8, 52, 43)
-        output = {"success": False, "error": "Subagent failed.", "action_history": [{"end_time": timestamp}]}
+        output = {
+            "success": False,
+            "error": "Subagent failed.",
+            "action_history": [{"end_time": timestamp}],
+            "plan_path": None,
+        }
 
         result = task_tool._convert_to_func_result(output, configurable=True)
 
         assert result.result["action_history"] == [{"end_time": "2026-11-23T08:52:43"}]
+        assert "plan_path" not in result.result
         assert output["action_history"] == [{"end_time": timestamp}]
 
     def test_markdown_report_result(self, task_tool):
@@ -3057,6 +3069,31 @@ class TestNestedSessionLayout:
 
 class TestSessionPersistence:
     @pytest.mark.asyncio
+    async def test_table_resume_accepts_unchanged_file_datasource(self, real_agent_config, mock_llm_create):
+        from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY
+        from tests.unit_tests.mock_llm_model import build_simple_response
+
+        # Programmatic DbConfig instances can have a URI without a database.
+        # The YAML loader would otherwise prefill the file stem.
+        real_agent_config.current_db_config().database = ""
+        tool = SubAgentTaskTool(real_agent_config, allowed_subagents=["gen_table"])
+        sid = "gen_table_session_bound02"
+        node = tool._create_node("gen_table", session_id=sid)
+        try:
+            session = node.session_manager.get_session(sid)
+            await session.add_items([{"role": "user", "content": "Create a table."}])
+            # Previous releases persisted no database when the SQLite config contained only a URI.
+            saved = json.dumps({"datasource": real_agent_config.current_datasource})
+            node.session_manager.save_session_meta(sid, EXECUTION_CONTEXT_META_KEY, saved)
+            mock_llm_create.reset(responses=[build_simple_response("The table was created on the original target.")])
+            with patch.object(tool, "_create_node", return_value=node):
+                result = await tool.task(type="gen_table", session_id=sid, prompt="Summarize the previous task.")
+            assert result.success == 1, result.error
+            assert result.result["session_id"] == sid
+        finally:
+            await node.aclose()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("changed_coordinate", ["datasource", "database", "schema", None])
     async def test_table_resume_rejects_changed_or_unknown_target(
         self, real_agent_config, mock_llm_create, changed_coordinate
@@ -3700,6 +3737,58 @@ async def test_task_closes_stream_before_node_on_consumer_failure(task_tool, can
         finally:
             release_close.set()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_chat_task_returns_saved_plan_without_model_changes(real_agent_config, mock_llm_create):
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.tools.permission.profiles import get_profile
+    from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall
+    from tests.unit_tests.tools.func_tool.test_semantic_plan_file_tools import SALES_YAML
+
+    config = real_agent_config
+    config.permissions_config = get_profile("dangerous")
+    config.active_profile_name = "dangerous"
+    model = config.path_manager.semantic_model_path(config.current_datasource) / "sales.yml"
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text(SALES_YAML.replace("0.2.0.dev0", "0.3.0.dev0"))
+    original = model.read_bytes(), model.stat().st_mtime_ns
+    mock_llm_create.reset(
+        responses=[
+            MockLLMResponse(
+                content="",
+                tool_calls=[
+                    MockToolCall(
+                        "write_semantic_model_plan_file",
+                        {
+                            "model_name": "sales",
+                            "plan_json": {"summary": "Review the revenue definition"},
+                            "semantic_model_file": str(model),
+                        },
+                    ),
+                ],
+            ),
+        ]
+    )
+    chat = ChatAgenticNode("chat", "Chat", NodeType.TYPE_CHAT, agent_config=config)
+    try:
+        task = next(tool for tool in chat.tools if tool.name == "task")
+        result = await task.on_invoke_tool(
+            None,
+            json.dumps({"type": "semantic_modeling", "prompt": "Save a plan only.", "description": "Plan sales"}),
+        )
+        written = next(
+            call["output"] for call in mock_llm_create.tool_results if call["tool"] == "write_semantic_model_plan_file"
+        )
+        assert written["success"] == 1, written["error"]
+        assert result["success"] == 1, result["error"]
+        assert result["result"]["plan_path"] == written["result"]["path"]
+        assert result["result"]["semantic_models"] == []
+        saved = Path(config.project_root) / result["result"]["plan_path"]
+        assert json.loads(saved.read_text())["plan"]["execution"] == "not_applied"
+        assert (model.read_bytes(), model.stat().st_mtime_ns) == original
+    finally:
+        await chat.aclose()
 
 
 @pytest.mark.asyncio

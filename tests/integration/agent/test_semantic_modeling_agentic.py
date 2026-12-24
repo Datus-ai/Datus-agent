@@ -184,18 +184,10 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     config = _deterministic_dosi_config(tmp_path, monkeypatch)
     node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
 
-    inventory = node.list_existing_osi_semantic_models()
-    assert inventory.success == 1
-    planned = node.plan_osi_semantic_model_target(
-        semantic_model_name="orders_model",
-        business_domain="sales",
-        fact_tables=["main.orders"],
+    target = "subject/semantic_models/orders/orders_model.yml"
+    dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(
+        target, json.dumps([_orders_dataset()]), create_model_name="orders_model"
     )
-    assert planned.success == 1
-    target = node.osi_target_state.selected_path
-    assert target
-
-    dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(target, json.dumps([_orders_dataset()]))
     metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(target, json.dumps([_revenue_metric()]))
     assert dataset_result.success == 1, dataset_result.error
     assert metric_result.success == 1, metric_result.error
@@ -261,13 +253,11 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
         config.active_profile_name = "dangerous"
         config.permissions_config = get_profile("dangerous")
         server.enqueue(
-            tool_call("list_existing_osi_semantic_models", {}, "inventory"),
             tool_call(
-                "plan_osi_semantic_model_target",
-                {"semantic_model_name": "orders_model", "business_domain": "sales", "fact_tables": ["main.orders"]},
-                "plan",
+                "upsert_osi_datasets",
+                {"path": target, "datasets_json": [_orders_dataset()], "create_model_name": "orders_model"},
+                "dataset",
             ),
-            tool_call("upsert_osi_datasets", {"path": target, "datasets_json": [_orders_dataset()]}, "dataset"),
             tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric"),
             tool_call("validate_semantic", {"scope": "all"}, "validate"),
             tool_call("submit_semantic_delivery", {"status": "generated", "output": summary}, "delivery"),
@@ -296,6 +286,29 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 "region",
             }
             assert [item["name"] for item in MetricRAG(config).search_all_metrics()] == ["revenue"]
+        finally:
+            await node.aclose()
+
+
+@pytest.mark.acceptance
+@pytest.mark.asyncio
+async def test_repeated_missing_target_stops_openai_compatible_model_stream(
+    tmp_path, monkeypatch, restore_storage_defaults
+):
+    """Stop a real SDK run at the tool failure cap and release its model stream."""
+    with isolated_connectors(), ModelServer().running() as server:
+        config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
+        config.workflow_permission_profile = "dangerous"
+        server.enqueue(*(tool_call("validate_semantic", {}, f"validate_{i}") for i in range(4)))
+        node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
+        node.input = SemanticNodeInput(user_message="Validate the selected semantic model.")
+        try:
+            actions = [action async for action in node.execute_stream(ActionHistoryManager())]
+            assert len(server.requests) == 4
+            assert actions[-1].status == ActionStatus.FAILED
+            assert actions[-1].output["status"] == "blocked"
+            assert actions[-1].output["blocker_code"] == "semantic_model_required"
+            assert "list_existing_osi_semantic_models" in actions[-1].output["response"]
         finally:
             await node.aclose()
 

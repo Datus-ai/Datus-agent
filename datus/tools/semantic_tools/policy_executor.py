@@ -3,15 +3,15 @@
 
 """Trusted metric execution through the Agent policy lifecycle.
 
-SQL policies run before reads and metric policies before compilation. Native
-attribution currently has no per-query callback: its row-only compatibility
-adapter scopes every dataset in a private model. Unsupported policies and
-ontology models fail closed instead of bypassing policy hooks. Hosts never
-need engine handles or model reconstruction details.
+SQL policies run at the execution boundary and metric policies before compilation.
+Attribution binds source policies directly to Dosi. The private model adapter
+continues to support legacy row policies without a native provider.
 """
 
 import asyncio
 import warnings
+from contextlib import ExitStack
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,8 @@ import yaml
 from sqlglot import exp, parse_one
 
 from datus.configuration.agent_config import AgentConfig
-from datus.tools.db_tools.connection_scope import adapter_impersonation_scope
+from datus.tools.db_impersonation import impersonation_refusal
+from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector, adapter_impersonation_scope
 from datus.tools.func_tool.database import DBFuncTool
 from datus.tools.policy_runtime import PolicyRuntime
 from datus.tools.semantic_tools.dosi.engine import call_dosi, load_binding, resolve_dosi_impersonation
@@ -58,7 +59,7 @@ class PolicyMetricExecutor:
                 raise _denied("analysis_runtime_unavailable")
 
     async def _scope(
-        self, metric: str, where: str | None, context: dict[str, Any]
+        self, metric: str, where: str | None, context: dict[str, Any], *, attribution_method: str | None = None
     ) -> tuple[str | None, PolicyRuntime | None]:
         """Validate current context and resolve the policy-constrained metric filter."""
         policy = PolicyRuntime(self.config)
@@ -74,12 +75,26 @@ class PolicyMetricExecutor:
             )
         ):
             return where, None
+        native_sql_execution = policy.has_bound_read_provider
+        if attribution_method is not None:
+            self.validate_attribution_support(self.config, policy)
+            if native_sql_execution:
+                try:
+                    parameters = signature(getattr(load_binding().Engine, attribution_method, None)).parameters
+                except (TypeError, ValueError) as exc:
+                    raise _denied("analysis_runtime_unavailable") from exc
+                if not {"policy", "policy_required"}.issubset(parameters):
+                    raise _denied("analysis_runtime_unavailable")
         binding = await asyncio.to_thread(self.runtime.artifact_metric_binding, metric)
         datasets = binding["datasets"]
         if not datasets or any(not isinstance(item, str) for item in datasets):
             raise _denied("Metric datasets are unavailable")
         decision = policy.before_metric_read(
-            datasets=set(datasets), where=where, policy_context=context, datasource=datasource
+            datasets=set(datasets),
+            where=where,
+            policy_context=context,
+            datasource=datasource,
+            native_sql_execution=native_sql_execution,
         )
         if not decision.allowed:
             raise _denied("Metric read denied")
@@ -91,8 +106,13 @@ class PolicyMetricExecutor:
         """Compile under metric policy, then execute through SQL/result policies."""
         if "dry_run" in query:
             raise _denied("Policy execution does not expose dry-run SQL")
-        where, _ = await self._scope(metric, where, policy_context)
-        compiled = await self.runtime.query_metrics([metric], where=where, dry_run=True, **query)
+        where, policy = await self._scope(metric, where, policy_context)
+        compile_query = (
+            self.runtime.compile_for_sql_execution
+            if policy is not None and policy.has_bound_read_provider
+            else self.runtime.query_metrics
+        )
+        compiled = await compile_query(metrics=[metric], where=where, dry_run=True, **query)
         rows = await asyncio.to_thread(self._query_read, compiled.metadata["sql"], policy_context)
         return QueryResult(columns=list(rows[0]) if rows else [], data=rows, metadata={"row_count": len(rows)})
 
@@ -132,8 +152,10 @@ class PolicyMetricExecutor:
         return await self._attribute_native("attribute_dimensions", request, policy_context)
 
     async def _attribute_native(self, method: str, request: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        """Scope the request and the model, then run one Dosi attribution tool."""
-        where, policy = await self._scope(str(request.get("metric") or ""), request.get("where_sql"), context)
+        """Scope the request, then run one Dosi attribution tool."""
+        where, policy = await self._scope(
+            str(request.get("metric") or ""), request.get("where_sql"), context, attribution_method=method
+        )
         handle = await asyncio.to_thread(self.runtime._handle_for_metric, request["metric"])
         scoped = {key: value for key, value in request.items() if key != "where_sql"}
         if where:
@@ -150,7 +172,9 @@ class PolicyMetricExecutor:
             DeprecationWarning,
             stacklevel=2,
         )
-        where, policy = await self._scope(request.metric, request.where_sql, policy_context)
+        where, policy = await self._scope(
+            request.metric, request.where_sql, policy_context, attribution_method="attribute"
+        )
         handle = await asyncio.to_thread(self.runtime._handle_for_metric, request.metric)
         result = await asyncio.to_thread(
             self._scoped_call,
@@ -165,29 +189,44 @@ class PolicyMetricExecutor:
     def _scoped_call(
         self, handle: Any, policy: PolicyRuntime | None, context: dict[str, Any], method: str, request: dict[str, Any]
     ) -> dict[str, Any]:
-        """Use the original engine for passthrough or a private model for scoped attribution."""
+        """Apply the request identity to both native and legacy policy attribution."""
         identity = resolve_dosi_impersonation(self.runtime.config)
-        if policy is None:
-            engine = handle.get()
-        else:
-            self.validate_attribution_support(self.config, policy)
-            engine = self._scoped_engine(handle, policy, context)
-        return call_dosi(
-            getattr(engine, method),
-            request,
-            identity=identity,
-            connection=handle.profile_name,
-            timeout_secs=float(self.runtime.config.timeout_seconds),
-        )
+        with ExitStack() as stack:
+            kwargs = {}
+            if policy is None:
+                engine = handle.get()
+            elif handle.has_ontology:
+                raise _denied("MAPPING_UNSUPPORTED")
+            elif policy.has_bound_read_provider:
+                datasource = self.runtime.datasource or self.config.current_datasource
+                tool = DBFuncTool(agent_config=self.config, read_only=True)
+                stack.callback(tool.close)
+                connector = tool.connector_for_execution_context(
+                    {**(self.runtime.config.db_config or {}), "datasource": datasource}
+                )
+                if tool._resolve_impersonation(datasource, connector) != identity:
+                    raise impersonation_refusal("the policy connector and Dosi identities do not match")
+                if identity is not None:
+                    # Native policy metadata callbacks may run outside the request thread.
+                    connector = ImpersonatedMetadataConnector(connector, identity)
+                bound = policy.bind_read(connector=connector, datasource=datasource, policy_context=context)
+                if bound is None:
+                    raise _denied("Required SQL policy provider returned no bound policy")
+                kwargs = {"policy": bound, "policy_required": True}
+                engine = handle.get()
+            else:
+                engine = self._scoped_engine(handle, policy, context)
+            return call_dosi(
+                getattr(engine, method),
+                request,
+                identity=identity,
+                connection=handle.profile_name,
+                timeout_secs=float(self.runtime.config.timeout_seconds),
+                **kwargs,
+            )
 
     def _scoped_engine(self, handle: Any, policy: PolicyRuntime, context: dict[str, Any]) -> Any:
-        # Native attribution executes multiple queries internally, without a Python
-        # SQL callback. Apply row policies to every dataset source in a private,
-        # in-memory model before native compilation. Never alter the shared model.
-        # Result/column policies and unknown plugins cannot be represented this way.
-        """A private engine over the metric's model, each dataset's source rewritten through the row policies."""
-        if handle.has_ontology:
-            raise _denied("MAPPING_UNSUPPORTED")
+        """Build a private model with every dataset source rewritten by legacy row policies."""
         handle.get()
         document = yaml.safe_load(Path(handle._config.semantic_model_path).read_text())
         upgrade_document(document)

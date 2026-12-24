@@ -706,6 +706,7 @@ class CodexModel(LLMBaseModel):
             early_assistant_yielded = False
             thinking_stream_id: Optional[str] = None
             thinking_accumulated = ""
+            events = None
 
             try:
                 while not result.is_complete:
@@ -714,7 +715,8 @@ class CodexModel(LLMBaseModel):
 
                         raise ExecutionInterrupted("Interrupted by user")
 
-                    async for event in _stream_events_with_trace_baggage(result, agent_kwargs["name"]):
+                    events = _stream_events_with_trace_baggage(result, agent_kwargs["name"])
+                    async for event in events:
                         if interrupt_controller and interrupt_controller.is_interrupted:
                             from datus.cli.execution_state import ExecutionInterrupted
 
@@ -932,6 +934,12 @@ class CodexModel(LLMBaseModel):
                     ErrorCode.MODEL_REQUEST_FAILED,
                     message=f"Codex streaming failed: {e}",
                 ) from e
+            except GeneratorExit:
+                if not result.is_complete:
+                    result.cancel()
+                if events is not None:
+                    await events.aclose()
+                raise
 
             # Store per-turn usage in turn_usage table
             if session and hasattr(session, "store_run_usage"):

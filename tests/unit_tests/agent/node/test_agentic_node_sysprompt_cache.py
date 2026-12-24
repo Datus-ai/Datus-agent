@@ -956,7 +956,7 @@ class TestDatasourceReminder:
         line = node._build_datasource_reminder()
         assert "Current datasource: main (dialect: hive, database: default)" in line
 
-    def test_context_retains_selected_database_for_bound_datasource(self):
+    def test_context_retains_selected_database_for_bound_datasource(self, session_manager):
         requests = []
 
         def get_conn(datasource, database):
@@ -972,6 +972,16 @@ class TestDatasourceReminder:
         tool._connector_cache = OrderedDict()
         tool._connector_cache_size = 4
         assert tool.get_sql_generation_context("bank") == {"server_type": "inceptor", "database": "selected_db"}
+        assert requests == [("bank", "selected_db")]
+
+        config = SimpleNamespace(type="hive", database="configured_db")
+        cfg = _agent_config(current_datasource="bank", services=SimpleNamespace(datasources={"bank": config}))
+        cfg.current_db_config = lambda _: config
+        tool._primary_connector = tool._get_connector()
+        node = _SnapshotNode(session_manager, cfg, db_func_tool=tool)
+        node.input = SimpleNamespace(user_message="Query orders")
+        assert "database: selected_db" in node._build_datasource_reminder(node.input)
+        assert node._semantic_runtime_db_context()["database"] == "selected_db"
         assert requests == [("bank", "selected_db")]
 
     def test_adapter_namespace_hint_reaches_the_live_reminder(self, session_manager):
@@ -990,15 +1000,36 @@ class TestDatasourceReminder:
         assert "SQL object names use schema.table" in line
         assert "do not prefix SQL object names with the tenant" in line
 
-    def test_requires_db_tool(self, session_manager):
-        cfg = _agent_config(current_datasource="main")
-        without = _SnapshotNode(session_manager, cfg, db_func_tool=None)
-        assert without._build_datasource_reminder() == ""
+    def test_target_is_independent_of_sql_tools(self, session_manager):
+        services = SimpleNamespace(datasources={"main": SimpleNamespace(type="snowflake")})
+        cfg = _agent_config(current_datasource="main", services=services)
+        cfg.current_db_config = lambda _: SimpleNamespace(catalog="prod", database="sales", schema="orders")
+        connector = SimpleNamespace(database_name="stale", get_sql_generation_context=lambda **_: {"server_type": "sf"})
+        node = _SnapshotNode(session_manager, cfg)
+        target = "Current datasource: main (dialect: snowflake, catalog: prod, database: sales, schema: orders)"
+        assert node._build_datasource_reminder() == target + "."
+        node.db_func_tool = SimpleNamespace(connector=connector)
+        line = node._build_datasource_reminder()
+        for detail in (
+            "Current datasource: main",
+            "dialect: snowflake",
+            "catalog: prod",
+            "database: sales",
+            "schema: orders",
+        ):
+            assert detail in line
+        assert "server type: sf" in line and "authoritative" in line
+        assert node._semantic_runtime_db_context()["database"] == "sales"
 
-        with_db = _SnapshotNode(session_manager, cfg, db_func_tool=object())
-        line = with_db._build_datasource_reminder()
-        assert "Current datasource: main" in line
-        assert "authoritative" in line
+    def test_cleared_coordinates_stay_empty_with_sql_tools(self, session_manager):
+        cfg = _agent_config(current_datasource="warehouse")
+        cfg.runtime_db_context = lambda: {"datasource": "warehouse", "database": "", "schema": ""}
+        tool = SimpleNamespace(connector=SimpleNamespace(database_name="stale"))
+        node = _SnapshotNode(session_manager, cfg, db_func_tool=tool)
+        node.input = SimpleNamespace(database="previous", db_schema="previous")
+        reminder = node._build_datasource_reminder(node.input)
+        assert "Current datasource: warehouse." in reminder
+        assert node._semantic_runtime_db_context()["database"] == ""
 
     def test_dialect_included_when_available(self, session_manager):
         services = SimpleNamespace(datasources={"main": SimpleNamespace(type="snowflake")})
@@ -1239,8 +1270,8 @@ class TestDatasourceReminder:
         assert "Database Context" not in enhanced
         assert enhanced.lower().count("dialect:") == 1
 
-    def test_legacy_database_context_when_reminder_absent(self, session_manager):
-        """Nodes without a DB tool keep the legacy Database Context block."""
+    def test_enhanced_message_without_db_tool(self, session_manager):
+        """Generic inputs may carry an inherited database even for non-data tasks."""
         from datus.utils.message_utils import extract_enhanced_context
 
         cfg = _agent_config(current_datasource="main")
@@ -1256,7 +1287,11 @@ class TestDatasourceReminder:
         enhanced = extract_enhanced_context(message)
         assert "Database Context" in enhanced
         assert "**Dialect**: sqlite" in enhanced
+        assert "**Database**: db1" in enhanced
         assert "Current datasource:" not in enhanced
+
+        plain = SimpleNamespace(user_message="Summarize this text", plan_mode=False)
+        assert node._build_enhanced_message(plain) == plain.user_message
 
 
 class TestInjectRuntimeContext:
@@ -1465,6 +1500,9 @@ def test_resolved_api_context_is_authoritative_for_metric_tools(session_manager)
     }
     node = _SnapshotNode(session_manager, config)
     node.input = SimpleNamespace(database="stale_db", catalog="stale_catalog", db_schema="stale_schema")
+    assert node._build_datasource_reminder(node.input) == (
+        "Current datasource: warehouse (catalog: selected_catalog, database: selected_db, schema: selected_schema)."
+    )
     assert node._semantic_runtime_db_context() == {
         "datasource": "warehouse",
         "catalog": "selected_catalog",

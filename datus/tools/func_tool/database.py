@@ -659,6 +659,17 @@ class DBFuncTool(BulkQueryTools):
         return self._primary_connector
 
     @property
+    def connector_datasource(self) -> Optional[str]:
+        """Return the primary connector's registered source, if known."""
+        return self._connector_datasources.get(id(self._primary_connector))
+
+    def selected_database(self, datasource: str) -> str:
+        """Return an explicit database binding only for the source that owns it."""
+        if self._db_manager is None and (not self._default_datasource or datasource == self._default_datasource):
+            return self._active_database_of(self._primary_connector)
+        return self._default_database if datasource == self._default_datasource else ""
+
+    @property
     def routable_datasources(self) -> tuple[str, ...]:
         """Named overrides this tool can route within its configured scope."""
         return tuple(self._datasources)
@@ -1540,6 +1551,7 @@ class DBFuncTool(BulkQueryTools):
             "connector_for_execution_context",
             "connector_for_datasource_default",
             "execution_context",
+            "selected_database",
         }
     )
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,14 +62,8 @@ def test_partition_touched_metrics_uses_final_yaml_presence_and_canonical_names(
     assert absent == ["missing_metric"]
 
 
-@pytest.mark.parametrize(
-    ("mode", "remediation"),
-    [
-        ("planned", "Start a fresh turn, list existing models and plan"),
-        ("bound", "Start a fresh turn, list existing models and bind"),
-    ],
-)
-def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_path, mode, remediation):
+@pytest.mark.parametrize("mode", ["planned", "bound"])
+def test_selected_revision_mismatch_requires_a_fresh_turn(tmp_path, mode):
     target = tmp_path / "orders.yml"
     target.write_text("before", encoding="utf-8")
     state = OsiSemanticModelTargetState()
@@ -85,7 +78,7 @@ def test_selected_revision_mismatch_reports_mode_appropriate_remediation(tmp_pat
     )
     target.write_text("after", encoding="utf-8")
 
-    with pytest.raises(ValueError, match=re.escape(remediation)):
+    with pytest.raises(ValueError, match="Start a fresh turn"):
         state.require_selected_revision(target)
 
 
@@ -239,7 +232,7 @@ def test_bind_rejects_inventory_revision_changed_after_list(tmp_path):
     result = tools.bind_osi_semantic_model_target(semantic_model_name="orders_model")
 
     assert not result.success
-    assert "Call list_existing_osi_semantic_models again" in result.error
+    assert "Retry selection against the current inventory" in result.error
     assert tools.target_state.selected is None
 
 
@@ -451,7 +444,7 @@ def test_failed_rebind_clears_previous_unwritten_target(tmp_path):
 
     assert not result.success
     assert tools.target_state.bound is None
-    with pytest.raises(ValueError, match="Bind an existing OSI semantic model"):
+    with pytest.raises(ValueError, match="An existing OSI semantic model is required"):
         tools.target_state.require_bound_path(target)
 
 
@@ -628,6 +621,36 @@ def test_list_reports_a_model_inline_in_a_mapping_instead_of_missing(tmp_path):
     assert mapping_file in result.result["guidance"]
     assert "must not create a separate model file" in result.result["guidance"]
     assert state.selected is None
+
+
+def test_scoped_inventory_distinguishes_yaml_diagnostics_and_refreshes_scope(tmp_path, monkeypatch):
+    config, models, ontology = _config_with_ontology(tmp_path)
+    repairable, broken, hidden = (models / name for name in ("repair.yml", "broken.yml", "hidden.yml"))
+    mapping = ontology / "allowed.mapping.yml"
+    _write_model(repairable, name="repairable_orders")
+    broken.write_text("datasets: [\n")
+    hidden.write_text("hidden_diagnostic: [\n")
+    _write_mapping(mapping, model_name="inline_orders")
+    _write_mapping(ontology / "hidden.mapping.yml", model_name="hidden_model")
+    monkeypatch.setattr(semantic_authoring, "validate_osi_authoring_document", lambda _: "Invalid dataset fields")
+    allowed = {repairable, broken, mapping}
+    tools = OsiSemanticModelTargetTools(config, path_allowed=allowed.__contains__)
+
+    inventory = tools.list_existing_osi_semantic_models().result
+
+    assert inventory["status"] == "repairable"
+    assert inventory["files_scanned"] == 2
+    assert {issue["code"] for issue in inventory["issues"]} == {"invalid_yaml", "invalid_dosi_model"}
+    assert [model["semantic_model_name"] for model in inventory["repairable_semantic_models"]] == ["repairable_orders"]
+    assert inventory["inline_mapping_models"] == [
+        {"semantic_model_name": "inline_orders", "mapping_file": "subject/ontology/allowed.mapping.yml"}
+    ]
+    assert "hidden" not in str(inventory)
+
+    allowed.difference_update({repairable, broken})
+    narrowed = tools.list_existing_osi_semantic_models().result
+    assert narrowed["status"] == "inline_in_mapping"
+    assert narrowed["issues"] == narrowed["repairable_semantic_models"] == []
 
 
 def test_a_mapping_that_names_a_plain_model_leaves_authoring_unchanged(tmp_path):

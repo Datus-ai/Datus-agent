@@ -45,6 +45,61 @@ METRIC_TOOL_NAMES = {
     "attribute_metrics",
     "attribute_dimensions",
 }
+INVENTORY_TOOL = "list_existing_osi_semantic_models"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [None, f"semantic_tools.{INVENTORY_TOOL}"])
+async def test_chat_scopes_semantic_inventory_to_project_files(real_agent_config, mock_llm_create, tools):
+    from datus.agent.node.chat_agentic_node import ChatAgenticNode
+    from datus.tools.registry.contracts import tool_definition
+
+    config = real_agent_config
+    model_dir = config.path_manager.semantic_model_path(config.current_datasource)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    visible = model_dir / "visible.yml"
+    visible.write_text(
+        """version: 0.3.0.dev0
+name: visible_orders
+datasets:
+  - name: orders
+    source: main.orders
+    fields:
+      - name: amount
+        expression:
+          dialects: [{dialect: ANSI_SQL, expression: amount}]
+"""
+    )
+    hidden = model_dir / "hidden.yml"
+    hidden.write_text("hidden_diagnostic: [\n")
+    (model_dir / "alias.yml").symlink_to(visible)
+    allowed_alias = model_dir / "allowed_alias.yml"
+    allowed_alias.symlink_to(hidden)
+    config.agentic_nodes["chat"] = {
+        "scoped_context": {
+            "project_files": [path.relative_to(config.project_root).as_posix() for path in (visible, allowed_alias)]
+        },
+        **({"tools": tools} if tools is not None else {}),
+    }
+    node = ChatAgenticNode("chat", "Chat", NodeType.TYPE_CHAT, agent_config=config)
+    try:
+        (tool,) = [item for item in node.tools if item.name == INVENTORY_TOOL]
+        definition = tool_definition(tool)
+        assert (definition.tool_id, definition.capability.access, definition.capability.direct_call) == (
+            f"semantic_tools.{INVENTORY_TOOL}",
+            "read",
+            True,
+        )
+        result = await tool.on_invoke_tool(None, "{}")
+        assert result["success"] == 1
+        inventory = result["result"]
+        assert inventory["files_scanned"] == 1
+        assert [entry["semantic_model_name"] for entry in inventory["semantic_models"]] == ["visible_orders"]
+        assert inventory["issues"] == []
+        assert "hidden" not in str(inventory) and "alias.yml" not in str(inventory)
+    finally:
+        await node.aclose()
+
 
 # ===========================================================================
 # ChatAgenticNode Inheritance Tests

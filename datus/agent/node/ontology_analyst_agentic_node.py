@@ -30,6 +30,8 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
     """
 
     NODE_NAME = "ontology_analyst"
+    # The ontology prompt passes the original datasource when resuming a metric page.
+    HIDE_SINGLE_DATASOURCE = False
     result_class = OntologyAnalystNodeResult
     RESULT_ACTION_TYPES = ("query_metrics", "select_records")
     FALLBACK_PROMPT_TEMPLATE = "ontology_analyst_system"

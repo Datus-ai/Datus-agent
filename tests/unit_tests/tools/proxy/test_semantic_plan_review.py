@@ -19,7 +19,7 @@ from datus.tools.permission.profiles import get_profile
 from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
 from datus.tools.proxy.tool_result_channel import ToolResultChannel
 from datus.tools.registry.tool_registry import ToolRegistry
-from tests.unit_tests.semantic_plan_support import plan_writer
+from tests.unit_tests.semantic_plan_support import plan_writer, select_plan_model
 
 
 class ReviewChannel(ToolResultChannel):
@@ -150,6 +150,43 @@ async def test_accept_rejects_a_stale_preview(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("switch-target", "target changed during review"),
+        ("failed-bind", "target changed during review"),
+        ("narrow-model-scope", "outside scoped_context.project_files"),
+        ("edit-selected-yaml", "model changed during review"),
+    ],
+)
+async def test_accept_rechecks_selected_model(tmp_path, change, error):
+    node = node_for(tmp_path)
+    writer = node.semantic_plan_file_tool
+    state = writer._target_state
+    selected = tmp_path / "sales.yml"
+    select_plan_model(state, selected, "sales")
+    apply_semantic_plan_review(node)
+    running, preview = await start_review(node)
+    try:
+        if change == "switch-target":
+            select_plan_model(state, tmp_path / "replacement.yml", "sales")
+        elif change == "failed-bind":
+            state.last_error_code = "semantic_model_target_invalid"
+        elif change == "narrow-model-scope":
+            writer.model_path_allowed = lambda path: path != selected
+        else:
+            selected.write_text("name: sales\n")
+        await node.tool_channel.publish("call-1", {"success": 1})
+        result = await asyncio.wait_for(running, 5)
+        assert result["success"] == 0
+        assert error in result["error"]
+        assert not (tmp_path / preview["filePath"]).exists()
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_stop_discards_pending_proposal_without_a_write(tmp_path):
     node = node_for(tmp_path)
     apply_semantic_plan_review(node)
@@ -211,11 +248,62 @@ async def test_stop_waits_for_accepted_commit_before_recording_outcome(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_publication_waits_for_a_review_accepted_while_draining(tmp_path, monkeypatch):
+    node = node_for(tmp_path)
+    apply_semantic_plan_review(node)
+    writer = node.semantic_plan_file_tool
+    commit = writer.commit
+    first_written, second_started = asyncio.Event(), asyncio.Event()
+    release_first, release_second = Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def delayed_commit(prepared):
+        if prepared.revision == 1:
+            result = commit(prepared)
+            loop.call_soon_threadsafe(first_written.set)
+            release = release_first
+        else:
+            result = None
+            loop.call_soon_threadsafe(second_started.set)
+            release = release_second
+        assert release.wait(5)
+        return result if result is not None else commit(prepared)
+
+    monkeypatch.setattr(writer, "commit", delayed_commit)
+    first, _ = await start_review(node)
+    await node.tool_channel.publish("call-1", {"success": 1})
+    tasks = [first]
+    try:
+        await asyncio.wait_for(first_written.wait(), 5)
+        draining = asyncio.create_task(writer.finish_review_commits(close=False))
+        tasks.append(draining)
+        await asyncio.sleep(0)
+        second, preview = await start_review(node, summary="Second revision", call_id="call-2")
+        tasks.append(second)
+        await node.tool_channel.publish("call-2", {"success": 1})
+        await asyncio.wait_for(second_started.wait(), 5)
+        release_first.set()
+        assert (await first)["success"] == 1
+        completed_before_second_write, _ = await asyncio.wait({draining}, timeout=0.1)
+        release_second.set()
+        await asyncio.wait_for(draining, 5)
+        assert (await second)["success"] == 1
+        assert not completed_before_second_write
+        assert (tmp_path / preview["filePath"]).read_text() == preview["newText"]
+    finally:
+        release_first.set()
+        release_second.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "arguments",
     [
         "not json",
         "{}",
+        '{"model_name":"sales","plan_json":{},"semantic_model_file":"sales.yml","extra":true}',
+        '{"model_name":"sales","semantic_model_file":"sales.yml"}',
         '{"model_name":"../outside","plan_json":{}}',
         '{"model_name":"sales","plan_json":{"metrics":[{"name":"a","depends_on":["missing"]}]}}',
     ],
@@ -339,3 +427,64 @@ async def test_invalid_review_decisions_cannot_write(tmp_path, decision):
     await node.tool_channel.publish("call-1", decision)
     assert (await running)["success"] == 0
     assert not (tmp_path / preview["filePath"]).exists()
+
+
+@pytest.mark.asyncio
+async def test_cancel_cleanup_failure_reaches_sse_and_later_calls(tmp_path):
+    node = node_for(tmp_path)
+    writer = node.semantic_plan_file_tool
+    locked_at_cleanup = []
+
+    async def fail_cleanup():
+        locked_at_cleanup.append(writer.turn_cancelled)
+        raise RuntimeError("Could not restore snapshot")
+
+    node.cancel_semantic_authoring = fail_cleanup
+    apply_semantic_plan_review(node)
+    decision = {"success": 0, "result": {"review_status": "cancelled"}}
+    first, preview = await start_review(node)
+    pending, _ = await start_review(node, call_id="pending")
+    try:
+        await node.tool_channel.publish("call-1", decision)
+        failure = await asyncio.wait_for(first, 5)
+        await node.tool_channel.publish("pending", decision)
+        assert await asyncio.wait_for(pending, 5) == failure
+        repeated = await asyncio.wait_for(
+            node.tools[0].on_invoke_tool(
+                SimpleNamespace(tool_call_id="later"), '{"model_name":"sales","plan_json":{}}'
+            ),
+            5,
+        )
+        assert repeated == failure
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    assert locked_at_cleanup == [True]
+    assert writer.turn_cancelled is True
+    assert "Could not restore snapshot" in failure["error"]
+    assert writer.cancel_error == failure["error"]
+    assert failure["success"] == 0
+    assert failure["result"] == {
+        "review_status": "cancelled",
+        "cleanup_failed": True,
+        "next_action": "Cancellation cleanup failed. Inform the user and do not write further edits.",
+    }
+
+    completion = ActionHistory(
+        action_id="complete_call-1",
+        action_type="tool_result",
+        role=ActionRole.TOOL,
+        status=ActionStatus.FAILED,
+        input={"function_name": node.tools[0].name},
+        output={"raw_output": json.dumps(failure)},
+    )
+    event = action_to_sse_event(completion, 1, completion.action_id)
+    card = event.data.payload.content[0].payload
+    assert card["callToolId"] == "call-1"
+    assert card["result"] == {key: failure[key] for key in ("success", "error", "result")}
+    assert not (tmp_path / preview["filePath"]).exists()
+    assert not node.tool_review_previews
+    writer.reset_turn()
+    assert writer.cancel_error is None
+    assert writer.turn_cancelled is False

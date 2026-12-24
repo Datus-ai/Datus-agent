@@ -1575,6 +1575,24 @@ class TestListMetrics:
         assert result.success == 0
         assert "no OSI model file" in result.error
 
+    def test_explicit_datasource_preserves_model_file_authorization(self, model_catalog):
+        original, model = model_catalog
+        config = original.agent_config
+        config.services.datasources["alternate"] = config.services.datasources[config.current_datasource]
+        alternate = config.path_manager.semantic_model_path("alternate")
+        allowed = alternate / "allowed.yaml"
+        denied = alternate / "denied.yaml"
+        allowed.write_bytes(model.read_bytes())
+        denied.write_text(model.read_text().replace("window_filters_model", "denied_model"), encoding="utf-8")
+        tool = SemanticTools(
+            config, sub_agent_name="chat", initialize_runtime=False, path_allowed=lambda path: path == allowed
+        )
+
+        listed = tool.list_metrics(datasource="alternate")
+
+        assert listed.success == 1, listed.error
+        assert "- score_total -- Total score" in listed.result.splitlines()
+
     def test_success_from_runtime(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
         tool.metric_rag.search_all_metrics.return_value = [{"name": "orders", "subject_path": ["Commerce", "Orders"]}]
@@ -2511,7 +2529,7 @@ class TestValidateSemantic:
         tool, _ = semantic_tools_with_runtime
         schema = trans_to_function_tool(tool.validate_semantic).params_json_schema
 
-        assert set(schema["properties"]) == {"scope", "semantic_model_name"}
+        assert set(schema["properties"]) == {"scope", "semantic_model_name", "semantic_model_file"}
 
     def test_records_target_artifact_validation_evidence(self, semantic_tools_with_runtime, tmp_path):
         tool, _ = semantic_tools_with_runtime
@@ -3090,6 +3108,42 @@ def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool
     assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
 
 
+def test_ask_metrics_cached_pages_recheck_the_routed_warehouse_identity(grouped_tool, monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, scope = grouped_tool
+    scope.legacy_subjects_by_datasource["second"] = ""
+    tool.agent_config.datasource_configs = {
+        "second": DbConfig(type="trino", datasource_id="asset", impersonation_required=True)
+    }
+    runtime = Mock(query_metrics=AsyncMock(return_value=QueryResult(columns=["revenue"], data=[{"revenue": 42}])))
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtime, None))
+
+    def decision(user):
+        entry = {
+            "datasourceId": "asset",
+            "datasourceName": "second",
+            "dialect": "trino",
+            "mode": "user",
+            "target": user,
+            "status": "resolved",
+        }
+        return {"version": 1, "datasources": {"asset": entry}}
+
+    with db_impersonation_scope(decision("alice")):
+        result = tool.query_metrics(metrics=["revenue"], datasource="second")
+        assert result.success == 1, result.error
+        key = _text(result).result_id
+        page = tool.query_metrics(result_id=key, datasource="second")
+        assert _text(page).csv.splitlines() == ["revenue", "42"]
+    for payload in (decision("bob"), None):
+        with db_impersonation_scope(payload):
+            assert tool.query_metrics(result_id=key, datasource="second").success == 0
+            assert tool.get_cached_query_metrics_result(key, use_query_datasource=True) is None
+    runtime.query_metrics.assert_awaited_once()
+
+
 def test_chat_routes_dataset_reads_only_to_unrestricted_project_sources(semantic_tools, monkeypatch):
     tool = semantic_tools
     tool.sub_agent_name = "chat"
@@ -3164,10 +3218,11 @@ def test_ungrouped_pages_remain_bound_to_the_executing_datasource(semantic_tools
     assert page.success == 1 and page.result["csv"].splitlines() == ["orders", "13"]
 
 
-def test_empty_group_denies_explicit_current_datasource(grouped_tool):
+@pytest.mark.parametrize("source", ["ns1", None])
+def test_empty_group_denies_current_datasource(grouped_tool, source):
     tool, scope = grouped_tool
     scope.subjects_by_datasource.clear()
-    result = tool.get_dataset("orders", datasource="ns1")
+    result = tool.get_dataset("orders", datasource=source)
     assert not result.success and "outside the subject scope" in result.error
 
 

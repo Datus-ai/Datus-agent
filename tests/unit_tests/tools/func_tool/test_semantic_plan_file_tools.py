@@ -779,7 +779,10 @@ def test_managed_yaml_update_invalidates_fixed_baseline_until_next_turn(tmp_path
 
 
 @pytest.mark.parametrize("completed", [False, True])
-def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(tmp_path, existing_sales, completed):
+@pytest.mark.parametrize("write_outage", [False, True])
+def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
+    tmp_path, existing_sales, completed, write_outage, monkeypatch
+):
     writer = plan_writer(tmp_path, model_path=existing_sales)
     accepted = writer.prepare(
         "sales",
@@ -793,25 +796,65 @@ def test_next_turn_uses_actual_yaml_after_an_accepted_or_partially_applied_plan(
   - name: landed
     expression:
       dialects: [{dialect: ANSI_SQL, expression: MAX(orders.amount)}]
+  - name: average_revenue
+    expression:
+      dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount) / COUNT(orders.amount)}]
+    custom_extensions:
+      - vendor_name: DATUS
+        data: '{"v":"1.9","derive":{"type":"compose","expr":"revenue / order_count"}}'
 """
         )
         select_plan_model(writer._target_state, existing_sales, "sales")
-    writer.record_outcome(completed=completed)
+    if write_outage:
+
+        def fail_write(*args, **kwargs):
+            raise OSError("Temporary storage outage")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("datus.tools.func_tool.semantic_plan_file_tools.atomic_write_text", fail_write)
+            with pytest.raises(OSError, match="Temporary storage outage"):
+                writer.record_outcome(completed=completed)
+            writer.reset_turn()
+        writer._target_state.reset()
+        if completed:
+            existing_sales.write_text(
+                existing_sales.read_text()
+                + """\
+  - name: later_change
+    expression:
+      dialects: [{dialect: ANSI_SQL, expression: MIN(orders.amount)}]
+"""
+            )
+    else:
+        writer.record_outcome(completed=completed)
+    writer.reset_turn()
     recorded = json.loads((tmp_path / accepted.path).read_text())
     assert "metric:unlanded" in _graph_nodes(recorded)
     assert recorded["plan"]["execution"] == ("completed" if completed else "not_applied")
     if completed:
         assert "metric:landed" in _graph_nodes(recorded["applied"])
         assert "metric:unlanded" not in _graph_nodes(recorded["applied"])
+        assert "metric:later_change" not in _graph_nodes(recorded["applied"])
     else:
         assert "applied" not in recorded
-    writer.reset_turn()
+    select_plan_model(writer._target_state, existing_sales, "sales")
     later = writer.prepare("sales", {"metrics": [{"name": "another_metric", "action": "create"}]})
-    actual_baseline = _graph_nodes(json.loads(later.baseline_text))
+    baseline = json.loads(later.baseline_text)
+    actual_baseline = _graph_nodes(baseline)
     assert later.path == accepted.path
     assert later.revision == 2
     assert "metric:unlanded" not in actual_baseline
     assert ("metric:landed" in actual_baseline) is completed
+    assert baseline["edges"] == json.loads(later.new_text)["edges"]
+    assert {edge["target"] for edge in baseline["edges"] if edge["source"] == "dataset:orders"} >= {
+        "metric:revenue",
+        "metric:order_count",
+        *({"metric:landed"} if completed else set()),
+        *({"metric:later_change"} if completed and write_outage else set()),
+    }
+    assert {edge["source"] for edge in baseline["edges"] if edge["target"] == "metric:average_revenue"} == (
+        {"metric:revenue", "metric:order_count"} if completed else set()
+    )
 
 
 def test_unreadable_existing_model_is_not_an_empty_baseline(tmp_path, existing_sales):
@@ -835,6 +878,81 @@ def test_scoped_plan_rechecks_file_access_when_a_review_is_committed(tmp_path):
     assert rejected.success == 0
     assert "project_files" in rejected.error
     assert not (tmp_path / proposal.path).exists()
+
+
+@pytest.mark.parametrize(
+    ("proposal", "error"),
+    [
+        ({"field_decisions": [{"dataset": "missing", "field": "amount"}]}, "unplanned dataset"),
+        ({"metrics": [{"name": "rolling", "depends_on": ["missing"]}]}, "unplanned metric"),
+        (
+            {"relationships": [{"name": "orders_join", "from_dataset": "orders", "to_dataset": "missing"}]},
+            "unplanned dataset",
+        ),
+    ],
+)
+def test_existing_baseline_still_rejects_missing_references(tmp_path, existing_sales, proposal, error):
+    writer = plan_writer(tmp_path, model_path=existing_sales)
+    rejected = writer.write_semantic_model_plan_file("sales", proposal)
+    assert rejected.success == 0
+    assert error in rejected.error
+    assert not list(tmp_path.glob(".datus/semantic-model-plans/*/semantic-model-plan.json"))
+
+
+def test_newly_planned_model_starts_with_an_empty_baseline(tmp_path):
+    writer = plan_writer(tmp_path)
+    rejected = writer.write_semantic_model_plan_file(
+        "sales", {"field_decisions": [{"dataset": "orders", "field": "amount"}]}
+    )
+    assert rejected.success == 0
+    assert "unplanned dataset" in rejected.error
+    prepared = writer.prepare("sales", {"datasets": [{"name": "orders", "action": "create"}]})
+    assert prepared.preview()["oldText"] == ""
+    assert writer.commit(prepared).success == 1
+    assert not prepared.model_path.exists()
+
+
+def test_plan_prepare_and_read_require_selected_model_scope(tmp_path, existing_sales):
+    model_allowed = True
+    writer = plan_writer(tmp_path, model_path=existing_sales)
+    writer.model_path_allowed = lambda path: model_allowed
+    saved = writer.write_semantic_model_plan_file("sales", {"summary": "Review sales"})
+    assert saved.success == 1, saved.error
+    plan_path = tmp_path / saved.result["path"]
+    assert writer.allows_chat_plan_read(plan_path)
+    model_allowed = False
+    # A stale file would fail the revision check if the writer read it before checking scope.
+    existing_sales.write_text("name: sales\n")
+    rejected = writer.write_semantic_model_plan_file("sales", {"summary": "Review again"})
+    assert rejected.success == 0
+    assert "outside scoped_context.project_files" in rejected.error
+    assert not writer.allows_chat_plan_read(plan_path)
+
+
+@pytest.mark.parametrize(
+    ("target_bound", "error"),
+    [
+        (True, "semantic_model_file is only supported when target resolution is configured"),
+        (False, "semantic_model_file is only supported for an authoring plan"),
+    ],
+    ids=["target-bound", "standalone"],
+)
+def test_plan_writer_without_resolver_rejects_explicit_model_file(tmp_path, existing_sales, target_bound, error):
+    writer = plan_writer(tmp_path, model_path=existing_sales) if target_bound else SemanticPlanFileTools(tmp_path)
+    proposal = {"summary": "Review sales"}
+
+    rejected = writer.write_semantic_model_plan_file(
+        "sales", proposal, semantic_model_file="subject/semantic_models/other.yaml"
+    )
+    assert rejected.success == 0
+    assert rejected.error == f"Invalid semantic plan: {error}"
+
+    saved = writer.write_semantic_model_plan_file("sales", proposal)
+    assert saved.success == 1, saved.error
+    assert saved.result["revision"] == 1
+    revised = writer.write_semantic_model_plan_file("sales", proposal, semantic_model_file=" \t")
+    assert revised.success == 1, revised.error
+    assert revised.result["path"] == saved.result["path"]
 
 
 def test_standalone_review_reuses_only_its_own_plan(tmp_path, existing_sales):

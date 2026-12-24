@@ -136,6 +136,7 @@ class GenMetricsNodeResult(SemanticNodeResult):
 class SemanticModelingNodeResult(SemanticNodeResult):
     """Outcome of unified semantic dataset and metric authoring."""
 
+    plan_path: str | None = Field(default=None, description="Project-relative path of the plan saved in this turn.")
     business_validation: List[Dict[str, Any]] = Field(
         default_factory=list,
         description="Baseline comparisons with query and numerical status; empty means no comparisons were recorded.",

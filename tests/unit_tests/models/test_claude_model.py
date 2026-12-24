@@ -1392,55 +1392,75 @@ class TestGenerateWithMcpStream:
         assert actions[1].output["summary"] == "Failed"
 
     @pytest.mark.asyncio
-    async def test_session_persists_user_and_assistant_across_turns(self):
+    @pytest.mark.parametrize("close_after_tool", [False, True])
+    async def test_session_persists_user_and_assistant_across_turns(self, close_after_tool, tmp_path, request):
         """OAuth-subscription native path must persist multi-turn history through ``session``.
 
         Regression: prior to the fix, ``_generate_with_mcp_stream`` ignored the
         ``session`` parameter entirely, so subsequent turns started from an empty
         history and the assistant could not see the user's prior message.
         """
-        from datus.schemas.action_history import ActionHistoryManager
+        from contextlib import aclosing
+
+        from datus.agent.node.token_usage_hook import TokenUsageHook
+        from datus.models.session_manager import SessionManager
+        from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 
         cfg = _make_model_config(use_native_api=True)
         model = _make_claude_model(cfg)
 
         # Two independent invocations on the same session — turn 1 then turn 2.
-        resp1 = _make_response([_make_text_block("answer-1")])
+        first_blocks = [_make_tool_use_block()] if close_after_tool else [_make_text_block("answer-1")]
+        resp1 = _make_response(first_blocks)
         resp2 = _make_response([_make_text_block("answer-2")])
         model.anthropic_client.messages.create.side_effect = [resp1, resp2]
 
-        # Session stub mimicking AdvancedSQLiteSession's get_items / add_items contract.
-        session = MagicMock()
-        session_store: list = []
-        session.get_items = AsyncMock(side_effect=lambda: list(session_store))
-        session.add_items = AsyncMock(side_effect=lambda items: session_store.extend(items))
+        manager = SessionManager(session_dir=str(tmp_path))
+        request.addfinalizer(manager.close_all_sessions)
+        session = manager.get_session("claude-test")
+        first_total = resp1.usage.input_tokens + resp1.usage.output_tokens
 
         ahm = ActionHistoryManager()
+        hooks = TokenUsageHook(
+            SimpleNamespace(
+                model=model, session_id=session.session_id, session_manager=manager, _current_action_history=ahm
+            )
+        )
         with patch("datus.models.claude_model.multiple_mcp_servers") as mock_mcp:
             mock_mcp.return_value.__aenter__ = AsyncMock(return_value={})
             mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
 
             # Turn 1
-            async for _ in model._generate_with_mcp_stream(
+            stream = model._generate_with_mcp_stream(
                 prompt="hello",
                 mcp_servers={},
                 instruction="sys",
                 output_type={},
                 action_history_manager=ahm,
                 session=session,
-            ):
-                pass
+                hooks=hooks,
+            )
+            async with aclosing(stream):
+                async for action in stream:
+                    if close_after_tool and action.role == ActionRole.TOOL and action.status != ActionStatus.PROCESSING:
+                        break
 
-            # After turn 1: session should contain user "hello" and assistant "answer-1".
-            assert session.add_items.await_count == 1
+            # A closed stream still needs a complete, replayable first turn.
+            session_store = await session.get_items()
+            assert len(session_store) == 2
             assert any(
                 isinstance(item, dict) and item.get("role") == "user" and "hello" in str(item.get("content"))
                 for item in session_store
             ), f"user prompt not stored: {session_store}"
-            assert any(
-                isinstance(item, dict) and item.get("role") == "assistant" and "answer-1" in str(item.get("content"))
-                for item in session_store
-            ), f"assistant final not stored: {session_store}"
+            assistant = session_store[-1]
+            assert assistant["role"] == "assistant"
+            assert all(block["type"] == "text" and block["text"] for block in assistant["content"])
+            expected_text = "Turn interrupted" if close_after_tool else "answer-1"
+            assert expected_text in str(assistant["content"])
+            usage = manager.get_detailed_usage(session.session_id)
+            assert usage["running"] is None
+            assert [(turn["turn_number"], turn["total_tokens"]) for turn in usage["turns"]] == [(1, first_total)]
+            assert usage["total"]["total_tokens"] == first_total
 
             # Turn 2
             async for _ in model._generate_with_mcp_stream(
@@ -1458,8 +1478,10 @@ class TestGenerateWithMcpStream:
         turn2_messages = model.anthropic_client.messages.create.call_args_list[1].kwargs["messages"]
         flattened = str(turn2_messages)
         assert "hello" in flattened, f"turn2 messages missing turn1 user: {turn2_messages}"
-        assert "answer-1" in flattened, f"turn2 messages missing turn1 assistant: {turn2_messages}"
+        assert turn2_messages[1] == assistant
         assert "follow up" in flattened
+        usage = manager.get_detailed_usage(session.session_id)
+        assert [turn["turn_number"] for turn in usage["turns"]] == [1, 2]
 
     @pytest.mark.asyncio
     async def test_session_get_items_failure_falls_back_to_fresh_history(self):
@@ -2758,6 +2780,73 @@ class _FakeAsyncStreamManager:
 
 
 class TestGenerateWithMcpStreamTextDeltas:
+    @pytest.mark.asyncio
+    async def test_closing_open_response_persists_only_reported_usage(self, tmp_path, request):
+        from contextlib import aclosing
+
+        from anthropic.lib.streaming import AsyncMessageStream
+        from anthropic.types import (
+            Message,
+            RawContentBlockDeltaEvent,
+            RawContentBlockStartEvent,
+            RawMessageStartEvent,
+            TextBlock,
+            TextDelta,
+        )
+        from anthropic.types import (
+            Usage as AnthropicUsage,
+        )
+
+        from datus.models.session_manager import SessionManager
+        from datus.schemas.action_history import ActionHistoryManager
+
+        class ProviderEvents:
+            async def __aiter__(self):
+                yield RawMessageStartEvent(
+                    type="message_start",
+                    message=Message(
+                        id="msg_test",
+                        role="assistant",
+                        type="message",
+                        model="claude-test",
+                        content=[],
+                        usage=AnthropicUsage(input_tokens=130, output_tokens=0),
+                    ),
+                )
+                yield RawContentBlockStartEvent(
+                    type="content_block_start", index=0, content_block=TextBlock(type="text", text="")
+                )
+                yield RawContentBlockDeltaEvent(
+                    type="content_block_delta", index=0, delta=TextDelta(type="text_delta", text="Partial text")
+                )
+
+            async def close(self):
+                pass
+
+        manager = SessionManager(session_dir=str(tmp_path))
+        request.addfinalizer(manager.close_all_sessions)
+        session = manager.get_session("claude-open-response")
+        model = _make_claude_model(_make_model_config(use_native_api=True))
+        model.async_anthropic_client = MagicMock()
+        with patch.object(model, "_anthropic_messages_stream", return_value=AsyncMessageStream(ProviderEvents())):
+            async with aclosing(
+                model._generate_with_mcp_stream(
+                    prompt="Hello",
+                    mcp_servers={},
+                    instruction="test",
+                    output_type=str,
+                    action_history_manager=ActionHistoryManager(),
+                    session=session,
+                )
+            ) as stream:
+                async for action in stream:
+                    if action.action_type == "thinking_delta":
+                        break
+
+        detailed = manager.get_detailed_usage(session.session_id)
+        assert len(await session.get_items()) == 2
+        assert [(turn["requests"], turn["total_tokens"]) for turn in detailed["turns"]] == [(1, 130)]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens"])
     async def test_streams_text_deltas_as_thinking_delta_actions(self, stop_reason):

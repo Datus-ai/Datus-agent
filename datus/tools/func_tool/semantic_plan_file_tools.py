@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -29,6 +29,7 @@ from datus.storage.semantic_model.artifact_file import (
 from datus.tools.func_tool.base import FuncToolResult, tool_schema
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
+from datus.utils.loggings import get_logger
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
@@ -37,6 +38,8 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows keeps the in-process lock
     fcntl = None
+
+logger = get_logger(__name__)
 
 
 @contextmanager
@@ -598,6 +601,13 @@ class PreparedSemanticPlan:
         return {"filePath": self.path, "oldText": self.baseline_text, "newText": self.new_text}
 
 
+@dataclass(frozen=True)
+class SemanticPlanOutcome:
+    accepted: PreparedSemanticPlan
+    applied_revision: str | None
+    recorded_text: str | None = None
+
+
 def _model_content(path: Path) -> tuple[bytes | None, str | None]:
     try:
         content = path.read_bytes()
@@ -623,6 +633,9 @@ def standalone_plan_model(path: Path) -> str | None:
     return None
 
 
+SEMANTIC_PLAN_CANCELLED = "The user cancelled the semantic plan. Authoring is closed for this turn."
+
+
 class SemanticPlanFileTools:
     """Store a reviewable plan graph without approving its design."""
 
@@ -637,25 +650,52 @@ class SemanticPlanFileTools:
         chat_identity: Callable[[], tuple[str | None, str]] | None = None,
         missing_target_guidance: Callable[[], str] | None = None,
         path_allowed: Callable[[Path], bool] | None = None,
-    ):
+        model_path_allowed: Callable[[Path], bool] | None = None,
+        model_live_path: Callable[[Path], Path] | None = None,
+        pending_outcomes: dict[str, SemanticPlanOutcome] | None = None,
+        resolve_target: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.project_root = Path(project_root).resolve()
+        self._resolve_target = resolve_target
         self._target_state = target_state
         self._chat_identity = chat_identity
         self._missing_target_guidance = missing_target_guidance
         self.path_allowed = path_allowed
+        self.model_path_allowed = model_path_allowed
+        self.model_live_path = model_live_path
         self._plan_ids: dict[str, str] = {}
         self._revisions: dict[str, int] = {}
         self._write_lock = RLock()
         self._review_commits: set[asyncio.Task[FuncToolResult]] = set()
+        self._pending_outcomes = pending_outcomes if pending_outcomes is not None else {}
+        self._cancel_error: str | None = None
         self.reset_turn()
 
     def reset_turn(self) -> None:
         with self._write_lock:
+            self.retry_pending_outcome()
             self._baseline: tuple[str | None, dict] | None = None
             self._accepting_reviews = True
+            self.turn_cancelled = False
+            self._cancel_error = None
             self._plan_id: str | None = None
             self._revision = 0
             self._saved: PreparedSemanticPlan | None = None
+            self.saved_plan_path: str | None = None
+
+    def cancel_turn(self) -> None:
+        self.turn_cancelled = True
+
+    @property
+    def cancel_error(self) -> str | None:
+        return self._cancel_error
+
+    def record_cancel_error(self, error: str) -> None:
+        self._cancel_error = error
+
+    def require_open_turn(self) -> None:
+        if self.turn_cancelled:
+            raise ValueError(SEMANTIC_PLAN_CANCELLED)
 
     def available_tools(self):
         from datus.tools.func_tool import trans_to_function_tool
@@ -664,7 +704,9 @@ class SemanticPlanFileTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def write_semantic_model_plan_file(self, model_name: str, plan_json: dict[str, Any] | str) -> FuncToolResult:
+    def write_semantic_model_plan_file(
+        self, model_name: str, plan_json: dict[str, Any] | str, semantic_model_file: str = ""
+    ) -> FuncToolResult:
         """Convert planning JSON to a graph and write it without changing the model.
 
         Optional human-review artifact, not a prerequisite for authoring or target
@@ -673,6 +715,8 @@ class SemanticPlanFileTools:
         approve a source choice or execute a query.
 
         Args:
+            semantic_model_file: Exact model YAML path for authoring. When omitted, use the active target
+                or resolve an unambiguous model_name. Standalone plans omit this argument.
             model_name: Use the selected name when authoring a model. Standalone plans use this name
                 as their identity.
             plan_json: The complete proposal for this turn, not a copy of the existing model.
@@ -687,14 +731,17 @@ class SemanticPlanFileTools:
                 entirely (no SELECT in a plan). Create/update with physical/query
                 source_kind requires sources.
                 Record query rowset_semantics and native_gap or user_requirement.
-                Field decision: dataset and field are required; dataset must exist
-                in the baseline or proposal. Optional role, group_by and reason are retained.
-                Relationship: name, from_dataset, to_dataset are required; both
-                datasets must be planned. Optional from_fields/to_fields are arrays
-                of field names in matching order; action and reason are retained.
-                Metric: name, optional dataset (a planned dataset), kind
-                (atomic/parameterized/filter/compose/window), depends_on (array of
-                planned metric names, no duplicates), action, role and reason.
+                Field decision: dataset and field are required. Optional role, group_by
+                and reason are retained.
+                Relationship: name, from_dataset and to_dataset are required. Optional
+                from_fields/to_fields are arrays of field names in matching order;
+                action and reason are retained.
+                Metric: name, optional dataset, kind (atomic/parameterized/filter/compose/window),
+                depends_on (array of metric names, no duplicates), action, role and reason.
+                Field decisions, relationship endpoints, and metric dataset and depends_on
+                references can use objects from the selected model baseline or this proposal.
+                Standalone plans without a selected target must declare every referenced
+                dataset and metric explicitly in the proposal.
                 Keep existing objects as reuse unless explicitly changing them. For updates,
                 include the resulting dependencies; use delete only when explicitly requested.
 
@@ -705,7 +752,7 @@ class SemanticPlanFileTools:
         # CLI and non-reviewed API calls still execute directly. The web review
         # adapter calls prepare/commit separately and never writes before Accept.
         with self._write_lock:
-            prepared = self.prepare(model_name, plan_json)
+            prepared = self.prepare(model_name, plan_json, semantic_model_file)
             if isinstance(prepared, FuncToolResult):
                 return prepared
             result = self.commit(prepared)
@@ -727,13 +774,32 @@ class SemanticPlanFileTools:
         if state is None or not state.selected_path or state.last_error_code:
             return False
         try:
-            model_file = Path(state.selected_path).resolve().relative_to(self.project_root).as_posix()
+            model_path = Path(state.selected_path)
+            self._check_model_path(model_path)
+            model_file = self._live_model_file(model_path)
             if path != self._chat_plan_path(model_file) or path.resolve(strict=True) != path:
                 return False
             self._check_plan_path(path)
             return path.is_file()
         except (OSError, RuntimeError, ValueError):
             return False
+
+    def _live_model_file(self, model_path: Path) -> str:
+        live_path = self.model_live_path(model_path) if self.model_live_path is not None else model_path
+        return live_path.resolve().relative_to(self.project_root).as_posix()
+
+    def _check_model_path(self, model_path: Path) -> None:
+        if self.model_path_allowed is not None and not self.model_path_allowed(model_path):
+            raise ValueError(
+                "Selected semantic model is outside scoped_context.project_files. "
+                "Start a fresh turn and select an allowed model."
+            )
+
+    def _check_review_model(self, model_path: Path) -> None:
+        state = self._target_state
+        if state is None or state.last_error_code or state.selected_path != str(model_path):
+            raise ValueError("The semantic-model target changed during review. Submit a fresh proposal.")
+        self._check_model_path(model_path)
 
     def _check_plan_path(self, target: Path) -> None:
         if self.path_allowed is not None and not self.path_allowed(target):
@@ -785,10 +851,15 @@ class SemanticPlanFileTools:
             {key: len(plan.get(key, [])) for key in ("datasets", "relationships", "metrics")},
         )
 
-    def prepare(self, model_name: str, plan_json: dict[str, Any] | str) -> PreparedSemanticPlan | FuncToolResult:
+    def prepare(
+        self, model_name: str, plan_json: dict[str, Any] | str, semantic_model_file: str = ""
+    ) -> PreparedSemanticPlan | FuncToolResult:
         """Validate and freeze a proposal without changing its on-disk baseline."""
         if not isinstance(model_name, str) or not self._MODEL_NAME.fullmatch(model_name):
             return FuncToolResult(success=0, error="model_name must be a simple semantic-model name")
+        if not isinstance(semantic_model_file, str):
+            return FuncToolResult(success=0, error="semantic_model_file must be a path string")
+        semantic_model_file = semantic_model_file.strip()
         try:
             plan = (
                 json.loads(plan_json, parse_constant=_reject_non_finite_number)
@@ -803,17 +874,25 @@ class SemanticPlanFileTools:
 
         with self._write_lock:
             try:
+                self.require_open_turn()
                 state = self._target_state
                 if state is None and self._chat_identity is None:
+                    if semantic_model_file:
+                        raise ValueError("semantic_model_file is only supported for an authoring plan")
                     return self._prepare_standalone(model_name, plan)
+                if self._resolve_target is not None:
+                    self._resolve_target(semantic_model_file, model_name)
+                elif semantic_model_file:
+                    raise ValueError("semantic_model_file is only supported when target resolution is configured")
                 if state is not None and state.selected is None and self._missing_target_guidance is not None:
                     raise ValueError(self._missing_target_guidance())
                 if state is None or not state.selected or not state.selected_path or state.last_error_code:
                     raise ValueError("Select the exact OSI semantic-model target before writing a plan")
                 if state.selected["semantic_model_name"] != model_name:
                     raise ValueError("The plan must use the selected semantic-model name")
-                model_path = Path(state.selected_path).resolve()
-                model_file = model_path.relative_to(self.project_root).as_posix()
+                model_path = Path(state.selected_path)
+                self._check_model_path(model_path)
+                model_file = self._live_model_file(model_path)
                 target = self._chat_plan_path(model_file)
                 plan_id = target.parent.name
                 if self._plan_id is not None and self._plan_id != plan_id:
@@ -838,7 +917,8 @@ class SemanticPlanFileTools:
                             model_content,
                             model_name,
                             model_file,
-                            repairable=state.mode == "planned" and state.selected.get("repair_required") is True,
+                            repairable=self._resolve_target is not None
+                            or state.selected.get("repair_required") is True,
                         ),
                     }
                     if previous:
@@ -885,7 +965,10 @@ class SemanticPlanFileTools:
         target = self.project_root / prepared.path
         with self._write_lock:
             try:
+                self.require_open_turn()
                 self._check_plan_path(target)
+                if prepared.model_path is not None:
+                    self._check_review_model(prepared.model_path)
                 with ExitStack() as locks:
                     if prepared.model_path is None:
                         model_lock = target.parent.parent / f"{self._model_plan_id(prepared.model_name)}.model"
@@ -916,12 +999,15 @@ class SemanticPlanFileTools:
                             success=0, error="Plan changed during review. Submit a fresh proposal for review."
                         )
                     if prepared.model_path is not None:
+                        self._check_plan_path(target)
+                        self._check_review_model(prepared.model_path)
                         _, model_revision = _model_content(prepared.model_path)
                         if model_revision != prepared.model_revision:
                             return FuncToolResult(
                                 success=0,
                                 error="The semantic model changed during review. Start a fresh planning turn.",
                             )
+                    self.require_open_turn()
                     atomic_write_text(target, prepared.new_text)
             except ValueError as exc:
                 return FuncToolResult(success=0, error=str(exc))
@@ -933,6 +1019,8 @@ class SemanticPlanFileTools:
             else:
                 self._revision = max(self._revision, prepared.revision)
                 self._saved = prepared
+                self._pending_outcomes.pop(prepared.path, None)
+            self.saved_plan_path = prepared.path
             return FuncToolResult(
                 result={"path": prepared.path, "revision": prepared.revision, "counts": prepared.counts}
             )
@@ -954,18 +1042,19 @@ class SemanticPlanFileTools:
             # The caller can be gone by the time the write fails.
             task.exception()
 
-    async def finish_review_commits(self) -> None:
-        """Drain accepted writes before recording the final outcome."""
-        self._accepting_reviews = False
-        if not self._review_commits:
-            return
-        pending = asyncio.gather(*self._review_commits, return_exceptions=True)
+    async def finish_review_commits(self, *, close: bool = True) -> None:
+        """Drain accepted writes and optionally close review for the turn."""
+        if close:
+            self._accepting_reviews = False
         cancelled = False
-        while not pending.done():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                cancelled = True
+        while self._review_commits:
+            # Publication leaves review open, so another write can be accepted during this await.
+            pending = asyncio.gather(*self._review_commits, return_exceptions=True)
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    cancelled = True
         if cancelled:
             raise asyncio.CancelledError
 
@@ -975,17 +1064,60 @@ class SemanticPlanFileTools:
             saved, self._saved = self._saved, None
             if saved is None or saved.model_path is None:
                 return
+            applied_revision = None
+            if completed:
+                state = self._target_state
+                model_file = json.loads(saved.new_text)["plan"]["model_file"]
+                if (
+                    state is None
+                    or not state.selected_path
+                    or Path(state.selected_path) != self.project_root / model_file
+                    or not state.artifact_sha256
+                ):
+                    raise ValueError("The semantic model target changed before its plan outcome could be recorded")
+                applied_revision = state.artifact_sha256
+            outcome = SemanticPlanOutcome(saved, applied_revision)
+            self._pending_outcomes[saved.path] = outcome
+            self._write_outcome(outcome)
+
+    def _write_outcome(self, outcome: SemanticPlanOutcome) -> None:
+        saved = outcome.accepted
+        try:
             target = self.project_root / saved.path
             if not target.resolve(strict=False).is_relative_to(self.project_root):
                 raise ValueError("Semantic plan path must stay inside the project workspace")
-            graph = json.loads(saved.new_text)
-            graph["plan"]["execution"] = "completed" if completed else "not_applied"
-            if completed:
-                content, revision = _model_content(saved.model_path)
-                if content is None or self._target_state is None or revision != self._target_state.artifact_sha256:
-                    raise ValueError("The validated semantic model changed before its plan outcome could be recorded")
-                graph["applied"] = _model_graph(content, graph["model"], graph["plan"]["model_file"])
+            text = outcome.recorded_text
+            if text is None:
+                graph = json.loads(saved.new_text)
+                graph["plan"]["execution"] = "not_applied"
+                if outcome.applied_revision is not None:
+                    model_file = graph["plan"]["model_file"]
+                    model_path = self.project_root / model_file
+                    if model_path.resolve() != model_path:
+                        raise ValueError("The semantic model path changed before its plan outcome could be recorded")
+                    content, revision = _model_content(model_path)
+                    if content is None or revision != outcome.applied_revision:
+                        raise ValueError(
+                            "The validated semantic model changed before its plan outcome could be recorded"
+                        )
+                    graph["plan"]["execution"] = "completed"
+                    graph["applied"] = _model_graph(content, graph["model"], model_file)
+                text = _graph_text(graph)
+                self._pending_outcomes[saved.path] = replace(outcome, recorded_text=text)
             with _plan_mutation_lock(target):
-                if target.read_text(encoding="utf-8") != saved.new_text:
-                    raise ValueError("A newer semantic plan replaced this plan before its outcome could be recorded")
-                atomic_write_text(target, _graph_text(graph))
+                if not target.is_file() or target.read_text(encoding="utf-8") != saved.new_text:
+                    raise ValueError("The accepted semantic plan changed before its outcome could be recorded")
+                atomic_write_text(target, text)
+        except ValueError:
+            self._pending_outcomes.pop(saved.path)
+            raise
+        self._pending_outcomes.pop(saved.path)
+
+    def retry_pending_outcome(self) -> None:
+        """Retry ancillary plan writes without blocking a later authoring turn."""
+        with self._write_lock:
+            for outcome in tuple(self._pending_outcomes.values()):
+                try:
+                    self._write_outcome(outcome)
+                except (OSError, ValueError) as exc:
+                    logger.warning("Could not record semantic plan outcome: %s", exc)

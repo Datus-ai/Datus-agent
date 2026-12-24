@@ -17,7 +17,6 @@ import json
 import re
 import secrets
 import weakref
-from asyncio import to_thread
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
@@ -34,6 +33,11 @@ from datus.configuration.agent_config import (
 )
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
 from datus.storage.rag_scope import validate_subject_datasource
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    resolve_datasource_impersonation,
+)
 from datus.tools.func_tool.base import (
     FuncToolResult,
     normalize_null,
@@ -44,8 +48,14 @@ from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi import DosiConfig, DosiRuntime
 from datus.tools.semantic_tools.dosi.attribution_text import render_attribution
-from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
-from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError
+from datus.tools.semantic_tools.dosi.engine import (
+    CatalogSignature,
+    EngineRegistry,
+    PathAllowed,
+    confirm_no_model_files,
+    has_model_files,
+)
+from datus.tools.semantic_tools.exceptions import AmbiguousSemanticCatalogError, NoSemanticModelFilesError
 from datus.tools.semantic_tools.models import ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
@@ -728,6 +738,11 @@ class SemanticTools:
         policy_context_provider: Optional[Callable[[], Mapping[str, Any]]] = None,
         initialize_runtime: bool = True,
         enforce_metric_scope: bool = False,
+        path_allowed: PathAllowed | None = None,
+        artifact_live_path: Callable[[Path], Path] | None = None,
+        live_project_root: str | None = None,
+        target_revision_provider: Callable[[], tuple[str, str] | None] | None = None,
+        authoring_precondition: Callable[..., FuncToolResult | None] | None = None,
     ):
         """
         Initialize semantic function tool.
@@ -762,6 +777,11 @@ class SemanticTools:
         self._enforce_metric_scope = enforce_metric_scope
         self.generation_evidence = generation_evidence
         self._runtime_db_context_provider = runtime_db_context_provider
+        self._path_allowed = path_allowed
+        self._artifact_live_path = artifact_live_path
+        self._live_project_root = live_project_root
+        self._target_revision_provider = target_revision_provider
+        self._authoring_precondition = authoring_precondition
         self._warehouse_dry_run_provider = warehouse_dry_run_provider
         self._semantic_model_path_provider = semantic_model_path_provider
         self._semantic_metric_names_provider = semantic_metric_names_provider
@@ -807,11 +827,27 @@ class SemanticTools:
     def _query_datasource(self):
         return self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
 
+    def _check_authoring_target(
+        self, tool: str, datasource: str | None = None, *, semantic_model_file: str = ""
+    ) -> FuncToolResult | None:
+        check = getattr(self, "_authoring_precondition", None)
+        if check is not None:
+            return check(tool, datasource or self._query_datasource(), semantic_model_file=semantic_model_file)
+        if semantic_model_file:
+            return FuncToolResult(success=0, error="semantic_model_file requires a semantic authoring session")
+        return None
+
     def _for_datasource(self, datasource: str):
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
         from copy import copy
 
         current = self._query_datasource()
+        if (
+            datasource != current
+            and getattr(self, "_authoring_precondition", None)
+            and self._selected_semantic_model_path()
+        ):
+            raise ValueError("Use the selected semantic model's active datasource.")
         validate_subject_datasource(
             self.agent_config, getattr(self, "sub_agent_name", None), datasource=datasource, current_datasource=current
         )
@@ -835,7 +871,7 @@ class SemanticTools:
         metrics = scope.metrics if scope else None
         datasource = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
         if grouped is not None:
-            if datasource not in grouped:
+            if datasource not in grouped or datasource not in self.agent_config.services.datasources:
                 raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
             metrics = (
                 tuple(item.model_dump_json() for item in grouped[datasource]),
@@ -851,6 +887,15 @@ class SemanticTools:
             return False
         return bool(metrics)
 
+    def metric_scope_signature(self, datasource: str | None) -> tuple[str, ...] | None:
+        """Identify authorized metric names for repeat tracking when the KB scope changes."""
+        try:
+            routed = self._for_datasource(datasource) if datasource else self
+            return tuple(sorted(routed._metric_subject_paths(None))) if routed._has_metric_scope() else ()
+        except Exception:
+            # The tool call reports scope verification failures through its normal error path.
+            return None
+
     def _check_metric_scope(self, names: List[str]) -> Optional[FuncToolResult]:
         try:
             if not self._has_metric_scope():
@@ -858,10 +903,19 @@ class SemanticTools:
             allowed = set(self._metric_subject_paths(None))
             if all(normalize_metric_name(name) in allowed for name in names):
                 return None
-            return FuncToolResult(success=0, error="Requested metric is outside this agent's configured metric scope.")
+            return FuncToolResult(
+                success=0,
+                error="Requested metric is outside this agent's configured metric scope.",
+                result={"code": "metric_outside_scope"},
+            )
         except Exception as exc:
             logger.warning("Could not verify configured metric scope: %s", exc)
-            return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
+            runtime = self.runtime if isinstance(exc, NoSemanticModelFilesError) else None
+            return FuncToolResult(
+                success=0,
+                error="Configured metric scope could not be verified.",
+                result=self._catalog_error(exc, runtime),
+            )
 
     @property
     def compressor(self) -> DataCompressor:
@@ -925,20 +979,28 @@ class SemanticTools:
 
     def _query_cache_scope(self, native_scope: Optional[str], *, metric_result: bool = True) -> Optional[str]:
         """Bind chat's cached rows to the current policy, routing and metric scope."""
+        # Paging and workflow selection can return rows without entering Dosi again.
+        datasource = self._query_datasource()
+        config = configured_datasource(self.agent_config, datasource)
+        warehouse = resolve_datasource_impersonation(config, datasource, current_db_impersonation())
         grouped = self._grouped_subjects()
         metric_scope = metric_result and (getattr(self, "_enforce_metric_scope", False) or grouped is not None)
-        if grouped is None and not metric_scope:
+        revision_provider = getattr(self, "_target_revision_provider", None)
+        revision = revision_provider() if revision_provider is not None else None
+        if warehouse is None and grouped is None and not metric_scope and revision_provider is None:
             return native_scope
-        datasource = self._query_datasource() if grouped is not None else None
         if grouped is not None and (
             datasource not in grouped or datasource not in self.agent_config.services.datasources
         ):
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
         identity = [
             native_scope,
-            datasource,
+            datasource if grouped is not None or warehouse is not None else None,
             self._runtime_db_context(),
+            revision,
         ]
+        if warehouse is not None:
+            identity.extend((config.datasource_id, warehouse.mode, warehouse.target))
         if metric_scope:
             from datus_storage_base.conditions import build_where
 
@@ -1452,6 +1514,28 @@ class SemanticTools:
             timeout_seconds=float((db_config or {}).get("timeout_seconds", 30)),
         )
 
+    def _dosi_config(self, runtime_db_context: dict[str, str]) -> DosiConfig:
+        datasource = runtime_db_context.get("datasource") or self.agent_config.current_datasource
+        model_path = self._selected_semantic_model_path()
+        config = self.runtime_connection_config(runtime_db_context).model_copy(
+            update={
+                "semantic_models_path": str(self.agent_config.path_manager.semantic_model_path(datasource)),
+                "semantic_model_path": model_path or None,
+            }
+        )
+        if self.ontology_enabled or (not model_path and not has_model_files(config, path_allowed=self._path_allowed)):
+            config = config.model_copy(update={"ontology_dir": str(self.agent_config.path_manager.ontology_dir)})
+        return config
+
+    def visible_catalog_version(self, datasource: str | None) -> tuple[str, CatalogSignature]:
+        """Return a catalog version without compiling metrics or connecting to the warehouse."""
+        routed = self._for_datasource(datasource) if datasource else self
+        context = routed._runtime_db_context()
+        config = routed._dosi_config(context)
+        return json.dumps(context, sort_keys=True), EngineRegistry(
+            config, path_allowed=routed._path_allowed
+        ).catalog_signature()
+
     @property
     def runtime(self) -> Optional[DosiRuntime]:
         """Load the embedded Dosi runtime for the current datasource/model."""
@@ -1472,21 +1556,11 @@ class SemanticTools:
                 self._runtime = None
                 self._runtime_context_key = None
 
-            runtime_config = self.runtime_connection_config(runtime_db_context).model_copy(
-                update={
-                    "semantic_models_path": str(self.agent_config.path_manager.semantic_model_path(datasource)),
-                    "semantic_model_path": semantic_model_path or None,
-                }
+            self._runtime = DosiRuntime(
+                self._dosi_config(runtime_db_context),
+                read_policy_provider=self._bind_dosi_read,
+                path_allowed=self._path_allowed,
             )
-            # Ontology-aware agents always load the ontology directory. Every
-            # other agent stays on the plain model, unless the datasource has
-            # none: then its only models are inline in mapping documents there,
-            # and skipping the directory would leave it without a model.
-            if self.ontology_enabled or not has_model_files(runtime_config):
-                runtime_config = runtime_config.model_copy(
-                    update={"ontology_dir": str(self.agent_config.path_manager.ontology_dir)}
-                )
-            self._runtime = DosiRuntime(runtime_config, read_policy_provider=self._bind_dosi_read)
             self._runtime.initialize()
             self._runtime_context_key = context_key
             self._runtime_load_error = None
@@ -1499,7 +1573,6 @@ class SemanticTools:
         return self._runtime
 
     def _bind_dosi_read(self):
-        from datus.tools.db_impersonation import current_db_impersonation, resolve_datasource_impersonation
         from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector
         from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
         from datus.tools.policy_runtime import PolicyRuntime
@@ -1633,7 +1706,7 @@ class SemanticTools:
             logger.error(f"Error reloading semantic runtime: {e}", exc_info=True)
             return False
 
-    def available_tools(self) -> List[Tool]:
+    def available_tools(self, *, tool_factory: Callable = trans_to_function_tool) -> List[Tool]:
         """
         Get list of available tools.
 
@@ -1641,16 +1714,16 @@ class SemanticTools:
             List of Tool objects for LLM function calling
         """
         tools = [
-            trans_to_function_tool(self.list_metrics),
-            trans_to_function_tool(self.get_metric),
-            trans_to_function_tool(self.get_dataset),
-            trans_to_function_tool(self.query_metrics),
-            trans_to_function_tool(self.validate_semantic),
-            trans_to_function_tool(self.attribute_metrics),
-            trans_to_function_tool(self.attribute_dimensions),
+            tool_factory(self.list_metrics),
+            tool_factory(self.get_metric),
+            tool_factory(self.get_dataset),
+            tool_factory(self.query_metrics),
+            tool_factory(self.validate_semantic),
+            tool_factory(self.attribute_metrics),
+            tool_factory(self.attribute_dimensions),
         ]
         if self.ontology_enabled:
-            tools.extend(trans_to_function_tool(getattr(self, name)) for name in self.ONTOLOGY_TOOL_NAMES)
+            tools.extend(tool_factory(getattr(self, name)) for name in self.ONTOLOGY_TOOL_NAMES)
         return tools
 
     # ==================== Ontology tools ====================
@@ -1658,6 +1731,20 @@ class SemanticTools:
     #: Exposed only when ``ontology_enabled``; without a loaded ontology they
     #: could only fail.
     ONTOLOGY_TOOL_NAMES = ("describe_concept", "find_concept_paths", "select_records")
+
+    def _confirm_empty_catalog(self, runtime: DosiRuntime) -> bool:
+        return confirm_no_model_files(
+            runtime.config.semantic_models_path,
+            runtime.config.ontology_dir or str(self.agent_config.path_manager.ontology_dir),
+            path_allowed=self._path_allowed,
+        )
+
+    def _catalog_error(self, exc: Exception, runtime: DosiRuntime | None = None) -> dict[str, str] | None:
+        if isinstance(exc, NoSemanticModelFilesError) and runtime is not None and self._confirm_empty_catalog(runtime):
+            return {"code": "no_semantic_model_files"}
+        if isinstance(exc, AmbiguousSemanticCatalogError):
+            return {"code": "ambiguous_semantic_catalog"}
+        return None
 
     @staticmethod
     def _semantic_failure(tool_name: str, exc: Exception) -> FuncToolResult:
@@ -1865,6 +1952,8 @@ class SemanticTools:
             datasource: Selected data source. Omit to use the current data source.
             offset: Number of metrics to skip
         """
+        if error := self._check_authoring_target("list_metrics", datasource):
+            return error
         if datasource:
             try:
                 return self._for_datasource(datasource).list_metrics(path=path, limit=limit, offset=offset)
@@ -1884,7 +1973,7 @@ class SemanticTools:
             try:
                 kb_paths = self._metric_subject_paths(path)
             except Exception as exc:
-                if path or scoped:
+                if path or scoped or isinstance(exc, (NoSemanticModelFilesError, AmbiguousSemanticCatalogError)):
                     raise
                 logger.warning(
                     "Could not load KB metric subject paths; returning the runtime catalog without paths: %s",
@@ -1919,18 +2008,13 @@ class SemanticTools:
             return self._metric_list_result(runtime_metrics, total=None, offset=offset, limit=limit)
 
         except Exception as e:
-            if isinstance(e, NoSemanticModelFilesError) and _run_async(
-                to_thread(
-                    confirm_no_model_files,
-                    runtime.config.semantic_models_path,
-                    runtime.config.ontology_dir or str(self.agent_config.path_manager.ontology_dir),
-                )
-            ):
+            if isinstance(e, NoSemanticModelFilesError) and self._confirm_empty_catalog(runtime):
                 return self._metric_list_result([], total=0, offset=offset, limit=limit)
             logger.error(f"Error listing metrics: {e}")
             return FuncToolResult(
                 success=0,
                 error=f"Failed to list metrics: {str(e)}",
+                result=self._catalog_error(e),
             )
 
     def _metric_subject_paths(self, path: Optional[List[str]]) -> Dict[str, List[str]]:
@@ -1939,13 +2023,34 @@ class SemanticTools:
         reader = self.metric_rag
         if reader.datasource_id != datasource:
             reader = MetricRAG(self.agent_config, self.sub_agent_name, datasource_id=datasource)
-        rows = reader.search_all_metrics(select_fields=["name"])
+        verify_owner = getattr(self, "_path_allowed", None) is not None or bool(self._selected_semantic_model_path())
+        rows = reader.search_all_metrics(select_fields=["name", "yaml_path"] if verify_owner else ["name"])
+        owners: dict[str, Path] = {}
+        if verify_owner and rows:
+            runtime = self.runtime
+            if runtime is None:
+                return {}
+            # The runtime may load a draft copy of a model. KB paths name the live project.
+            for name, file in runtime.metric_artifact_paths().items():
+                owner = Path(file).resolve()
+                if self._artifact_live_path is not None:
+                    owner = self._artifact_live_path(owner).resolve()
+                owners[normalize_metric_name(name)] = owner
         paths: Dict[str, List[str]] = {}
         for row in rows:
             name = normalize_metric_name(row.get("name"))
             raw_path = row.get("subject_path")
             if not name or not isinstance(raw_path, list):
                 continue
+            if verify_owner:
+                yaml_path = row.get("yaml_path")
+                if not yaml_path or name not in owners:
+                    continue
+                artifact = Path(yaml_path)
+                if not artifact.is_absolute():
+                    artifact = Path(self._live_project_root or self.agent_config.project_root) / artifact
+                if artifact.resolve() != owners[name]:
+                    continue
             subject_path = _normalize_name_list(raw_path)
             if subject_path and (not path or subject_path[: len(path)] == path):
                 paths[name] = subject_path
@@ -2064,6 +2169,8 @@ class SemanticTools:
             datasource: Selected data source. Omit to use the current data source.
             path: Optional subject tree path (e.g., ["Finance", "Revenue"])
         """
+        if error := self._check_authoring_target("get_metric", datasource):
+            return error
         if datasource:
             try:
                 return self._for_datasource(datasource).get_metric(name=name, path=path)
@@ -2093,9 +2200,12 @@ class SemanticTools:
                 return FuncToolResult(
                     success=0,
                     error=f"Unknown metric {name!r}. Check the exact names in the selected model or metric catalog.",
+                    result={"code": "unknown_metric"},
                 )
             logger.error(f"Error describing metric {name}: {e}")
-            return FuncToolResult(success=0, error=f"Failed to get metric detail: {str(e)}")
+            return FuncToolResult(
+                success=0, error=f"Failed to get metric detail: {str(e)}", result=self._catalog_error(e, runtime)
+            )
 
         try:
             # The KB, not the runtime, owns the navigation path — same rule
@@ -2183,13 +2293,12 @@ class SemanticTools:
                 the physical table names in list_tables.
             datasource: The selected source, as used for get_metric. Defaults to the current source.
         """
-        if datasource:
-            try:
-                return self._for_datasource(datasource).get_dataset(name)
-            except ValueError as exc:
-                return FuncToolResult(success=0, error=str(exc))
+        try:
+            routed = self._for_datasource(datasource or self._query_datasource())
+        except ValueError as exc:
+            return FuncToolResult(success=0, error=str(exc))
         name = str(normalize_null(name) or "").strip()
-        runtime, error = self._require_runtime("get_dataset")
+        runtime, error = routed._require_runtime("get_dataset")
         if error:
             return error
         if not name:
@@ -2256,9 +2365,6 @@ class SemanticTools:
     ) -> FuncToolResult:
         """
         Query metrics data (requires runtime).
-        Pass datasource to query a selected source; otherwise use the current source.
-        Use the same datasource when continuing a result.
-
 
         Batch compatible metrics in one query_metrics(metrics=[...]) call
         when they share the requested dimensions, periods and filters. Omit
@@ -2325,6 +2431,7 @@ class SemanticTools:
            queries, run both and say so.
 
         Args:
+            datasource: Connection name or null for the current source. Repeat the original datasource on each page.
             metrics: List of metric names to query
             dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
                 from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
@@ -2365,14 +2472,15 @@ class SemanticTools:
 
         Pagination:
             Agent calls default to 200 continuous rows. page_size has no hard cap.
-            Continue with result_id, offset and page_size. Repeat the original datasource
-            if specified. Omit all other query arguments. This reads the cached result
+            Continue with result_id, offset and page_size. Omit all other query arguments. This reads the cached result
             without rerunning the query. limit still means business Top N.
             Direct calls without page_size keep the existing compressed preview.
 
         Returns:
             FuncToolResult with the result text, or the compiled SQL of a dry run
         """
+        if error := self._check_authoring_target("query_metrics", datasource):
+            return error
         if datasource:
             try:
                 return self._for_datasource(datasource).query_metrics(
@@ -2422,7 +2530,11 @@ class SemanticTools:
             return FuncToolResult(success=0, error=str(exc))
         authorized_scope = None
         try:
-            if self._enforce_metric_scope or self._grouped_subjects() is not None:
+            if (
+                self._enforce_metric_scope
+                or self._grouped_subjects() is not None
+                or getattr(self, "_target_revision_provider", None) is not None
+            ):
                 authorized_scope = self._query_cache_scope(self._policy_cache_scope())
         except Exception as exc:
             logger.warning("Could not capture configured metric scope: %s", exc)
@@ -2642,14 +2754,21 @@ class SemanticTools:
             return FuncToolResult(
                 success=0,
                 error=f"Failed to query metrics: {str(e)}",
-                result={"execution_info": e.execution_info} if getattr(e, "execution_info", None) else None,
+                result={"execution_info": e.execution_info}
+                if getattr(e, "execution_info", None)
+                else self._catalog_error(e, runtime),
             )
 
     def _query_scope_error(self, metrics: List[str], authorized_scope: Optional[str]) -> Optional[FuncToolResult]:
         if authorized_scope is not None and self._query_cache_scope(self._policy_cache_scope()) != authorized_scope:
+            scope = (
+                "Semantic model target or metric scope"
+                if getattr(self, "_target_revision_provider", None) is not None
+                else "Configured metric scope"
+            )
             return FuncToolResult(
                 success=0,
-                error="Configured metric scope changed while the query was running; retry in the current scope.",
+                error=f"{scope} changed while the query was running; retry in the current scope.",
             )
         return self._check_metric_scope(metrics)
 
@@ -2771,6 +2890,7 @@ class SemanticTools:
         self,
         scope: Literal["all", "semantic_model"] = "all",
         semantic_model_name: str = "",
+        semantic_model_file: str = "",
     ) -> FuncToolResult:
         """
         Check model structure, references and metric compilation (requires runtime).
@@ -2790,10 +2910,14 @@ class SemanticTools:
                 semantic model errors but ignores the expected no-metrics issue.
             semantic_model_name: Optional OSI model to validate. Required with
                 scope="semantic_model" when a datasource contains multiple models.
+            semantic_model_file: Exact existing YAML path in a semantic authoring session.
+                Omit to use the active target when authoring.
 
         Returns:
             FuncToolResult with validation status and issues
         """
+        if error := self._check_authoring_target("validate_semantic", semantic_model_file=semantic_model_file):
+            return error
         scope = normalize_null(scope) or "all"
         semantic_model_name = str(normalize_null(semantic_model_name) or "").strip()
         if scope not in ("all", "semantic_model"):

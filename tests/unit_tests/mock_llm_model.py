@@ -32,6 +32,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
 from agents import SQLiteSession, Tool
 from agents.mcp import MCPServerStdio
+from agents.tool_context import ToolContext
 
 from datus.configuration.agent_config import ModelConfig
 from datus.models.base import LLMBaseModel
@@ -303,7 +304,7 @@ class MockLLMModel(LLMBaseModel):
             yield start_action
 
             # 1c. ACTUALLY EXECUTE the tool
-            tool_output = await self._execute_real_tool(tool_call, tools)
+            tool_output = await self._execute_real_tool(tool_call, tools, call_id=call_id)
 
             # 1d. TOOL/SUCCESS - tool call complete with REAL output
             complete_action = ActionHistory(
@@ -368,12 +369,15 @@ class MockLLMModel(LLMBaseModel):
         if hooks:
             await hooks.on_llm_end(None, None, response.content)
 
-    async def _execute_real_tool(self, tool_call: MockToolCall, tools: Optional[List[Tool]]) -> Any:
+    async def _execute_real_tool(
+        self, tool_call: MockToolCall, tools: Optional[List[Tool]], *, call_id: str | None = None
+    ) -> Any:
         """Find the matching tool and execute it for real.
 
         Args:
             tool_call: The mock tool call specifying name and arguments
             tools: List of real Tool objects passed to generate_with_tools_stream
+            call_id: The streaming tool action ID, shared with the tool context.
 
         Returns:
             The actual output from the tool execution
@@ -401,9 +405,17 @@ class MockLLMModel(LLMBaseModel):
 
         # Execute the real tool
         try:
-            # FunctionTool.on_invoke_tool expects (ctx, args_str)
-            # Create a minimal context - most tools don't use it
-            result = await matching_tool.on_invoke_tool(None, tool_call.arguments_str)
+            context = (
+                ToolContext(
+                    context=None,
+                    tool_name=tool_call.name,
+                    tool_call_id=call_id,
+                    tool_arguments=tool_call.arguments_str,
+                )
+                if call_id is not None
+                else None
+            )
+            result = await matching_tool.on_invoke_tool(context, tool_call.arguments_str)
             logger.debug(f"Tool '{tool_call.name}' executed successfully: {str(result)[:200]}")
             self._tool_results.append({"tool": tool_call.name, "output": result, "executed": True})
             return result

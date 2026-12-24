@@ -994,7 +994,7 @@ class OpenAICompatibleModel(LLMBaseModel):
             action_history_manager = ActionHistoryManager()
 
         tools = self._maybe_add_builtin_web_search(tools, kwargs)
-        async for action in self._generate_with_tools_stream_internal(
+        stream = self._generate_with_tools_stream_internal(
             prompt,
             mcp_servers,
             tools,
@@ -1010,8 +1010,10 @@ class OpenAICompatibleModel(LLMBaseModel):
             interaction_broker=interaction_broker,
             context_rewriter=context_rewriter,
             **kwargs,
-        ):
-            yield action
+        )
+        async with aclosing(stream):
+            async for action in stream:
+                yield action
 
     def _build_agent(
         self,

@@ -31,8 +31,10 @@ from datus.tools.semantic_tools.dosi.authoring import dosi_validation_text_paylo
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.dialects import resolve_engine_dialect, resolve_profile_dialect
 from datus.tools.semantic_tools.dosi.engine import (
+    CatalogSignature,
     EngineHandle,
     EngineRegistry,
+    PathAllowed,
     binding_supports_ontology,
     call_dosi,
     datus_extension_version,
@@ -53,7 +55,11 @@ from datus.tools.semantic_tools.dosi.model import (
     queryable_grains,
     validation_diagnostics,
 )
-from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError, SemanticCoreException
+from datus.tools.semantic_tools.exceptions import (
+    AmbiguousSemanticCatalogError,
+    NoSemanticModelFilesError,
+    SemanticCoreException,
+)
 from datus.tools.semantic_tools.models import (
     DimensionInfo,
     MetricDefinition,
@@ -88,14 +94,20 @@ def _lod_definition(row: Dict[str, Any]) -> Optional[str]:
 class DosiRuntime:
     """Agent's model catalog, query, validation, and editor boundary for Dosi."""
 
-    def __init__(self, config: DosiConfig, *, read_policy_provider: Optional[Callable[[], Any]] = None):
+    def __init__(
+        self,
+        config: DosiConfig,
+        *,
+        read_policy_provider: Optional[Callable[[], Any]] = None,
+        path_allowed: PathAllowed | None = None,
+    ):
         self._read_policy_provider = read_policy_provider
         self.service_type = "dosi"
         self.datasource = config.datasource
         self.config: DosiConfig = config
-        self._registry = EngineRegistry(config)
+        self._registry = EngineRegistry(config, path_allowed=path_allowed)
         self._catalog_lock = threading.Lock()
-        self._catalog_signature: tuple[tuple[str, int, int, int, int, int], ...] = ()
+        self._catalog_signature: CatalogSignature = ()
         self._catalog_handles: tuple[tuple[str, EngineHandle], ...] = ()
         self._metric_to_path: Dict[str, str] = {}
         self._model_to_path: Dict[str, str] = {}
@@ -186,6 +198,11 @@ class DosiRuntime:
         return None
 
     # ==================== Metrics Interface ====================
+
+    def metric_artifact_paths(self) -> dict[str, str]:
+        """Return the catalog's actual artifact owner for each executable metric."""
+        _, metric_to_path, _ = self._catalog()
+        return metric_to_path
 
     def _metric_snapshot(self, model_path: str, handle: EngineHandle):
         with semantic_bundle_read_lock(model_path, self.config.ontology_dir):
@@ -1355,7 +1372,7 @@ class DosiRuntime:
                 for model_name in model_names:
                     owner = model_to_path.get(model_name)
                     if owner and owner != model_path:
-                        raise SemanticCoreException(
+                        raise AmbiguousSemanticCatalogError(
                             f"semantic model {model_name!r} is declared in {owner!r} and {model_path!r}"
                         )
                     model_to_path[model_name] = model_path
@@ -1366,7 +1383,7 @@ class DosiRuntime:
                         continue
                     owner = metric_to_path.get(metric_name)
                     if owner and owner != model_path:
-                        raise SemanticCoreException(
+                        raise AmbiguousSemanticCatalogError(
                             f"metric {metric_name!r} is declared in {owner!r} "
                             f"and {model_path!r}; metric names must be unique "
                             "within a datasource"
