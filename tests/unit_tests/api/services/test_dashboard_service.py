@@ -1088,8 +1088,6 @@ async def test_cached_dashboard_connector_reports_busy_when_reopening(tmp_path, 
     connector = DuckdbConnector(DuckDBConfig(db_path=path, close_after_use=True))
     connector.connect()
 
-    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector.time.sleep", lambda _: None)
-
     def busy(*args, **kwargs):
         raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}": Conflicting lock is held in PID 42.')
 
