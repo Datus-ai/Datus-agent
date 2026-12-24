@@ -160,7 +160,7 @@ def test_expected_sources_include_storage_packages():
 
 
 def test_managed_p0_plugins_are_not_required_as_global_packages():
-    assert "datus-sql-policies" not in verify_sources.EXPECTED_LOCAL_PACKAGES
+    assert "datus-demo-plugin" not in verify_sources.EXPECTED_LOCAL_PACKAGES
     assert "datus-superset-plugin" not in verify_sources.EXPECTED_LOCAL_PACKAGES
 
 

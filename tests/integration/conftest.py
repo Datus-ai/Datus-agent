@@ -119,9 +119,6 @@ class ManagedPluginRuntime:
     def install(self, source: Path) -> subprocess.CompletedProcess[str]:
         if source.suffix == ".whl":
             return self.run("plugin", "install", f"whl:{source.resolve(strict=True)}")
-        wheel = os.environ.get("DATUS_SQL_POLICY_WHEEL")
-        if source.name == "datus-sql-policies" and wheel:
-            return self.run("plugin", "install", f"whl:{Path(wheel).resolve(strict=True)}")
         return self.run("plugin", "install", f"src:{source}")
 
 
@@ -187,13 +184,6 @@ def _external_source(relative_path: str) -> Path:
         if source.is_dir():
             return source
     pytest.fail(f"Missing {relative_path} under external roots {roots}; set EXTERNAL_REPOS_ROOT", pytrace=False)
-
-
-@pytest.fixture(scope="session")
-def sql_policy_source() -> Path:
-    if wheel := os.environ.get("DATUS_SQL_POLICY_WHEEL"):
-        return Path(wheel).resolve(strict=True)
-    return _external_source("datus-sql-policies")
 
 
 @pytest.fixture(scope="session")

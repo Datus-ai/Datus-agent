@@ -293,9 +293,7 @@ def test_nightly_installs_p0_plugins_only_through_managed_store():
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "repository: Datus-ai/Datus-Plugins" in workflow
     assert "path: external/Datus-Plugins" in workflow
-    assert "external/datus-sql-policies" not in workflow
     install_block = workflow.split("- name: Install dependencies", maxsplit=1)[1].split("- name:", maxsplit=1)[0]
-    assert "datus-sql-policies" not in install_block
     assert "./external/Datus-Plugins/datus-superset-plugin" not in install_block
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     assert "EXTERNAL_REPOS_ROOT" in next(line for line in script.splitlines() if line.startswith("export LOG_FILE"))
@@ -334,36 +332,12 @@ def test_weekly_databricks_selection(tmp_path, schedule_key, group, base, weekly
     ]
 
 
-def test_nightly_consumes_policy_releases_without_native_build_jobs():
+def test_managed_plugins_do_not_require_private_release_assets():
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    assert set(workflow["jobs"]) == {"run-nightly"}
     steps = workflow["jobs"]["run-nightly"]["steps"]
-    release = next(step for step in steps if step.get("id") == "policy_release")
-    assert release["env"]["GH_TOKEN"] == "${{ secrets.RELEASE_BOT_TOKEN }}"
-    assert release["env"]["POLICY_RELEASE"] == "${{ inputs.policy_release }}"
-    assert '--release "$POLICY_RELEASE"' in release["run"]
-    assert 'mktemp -d "$RUNNER_TEMP/datus-policy-release.XXXXXX"' in release["run"]
+    assert [step["name"] for step in steps if "RELEASE_BOT_TOKEN" in str(step)] == ["Checkout Databricks testkit"]
     assert not any("rust-toolchain" in step.get("uses", "") for step in steps)
     assert not any("cargo " in step.get("run", "") or "maturin" in step.get("run", "") for step in steps)
-    upload = next(step for step in steps if step.get("name") == "Upload test results")
-    assert "${{ env.DATUS_SQL_POLICY_RECEIPT }}" in upload["with"]["path"]
-    assert ".whl" not in upload["with"]["path"]
-    cleanup = next(step for step in steps if step.get("name") == "Clean up policy Release workspace")
-    assert cleanup["if"] == "always()"
-    assert steps.index(upload) < steps.index(cleanup)
-    assert "DATUS_SQL_POLICY_WORK" in cleanup["run"]
-
-
-def test_nightly_policy_release_tooling_comes_from_the_workflow_revision():
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["run-nightly"]["steps"]
-    checkout = next(step for step in steps if step.get("name") == "Checkout Nightly policy release tooling")
-    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
-    assert checkout["with"]["sparse-checkout-cone-mode"] is False
-    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
-        "ci/sql_policy_release.py",
-    }
-    prepare = next(step for step in steps if step.get("id") == "policy_release")
-    assert ".venv/bin/python .nightly-workflow/ci/sql_policy_release.py" in prepare["run"]
 
 
 @pytest.mark.parametrize("status", [0, 1])
@@ -434,7 +408,6 @@ def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expe
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
     from ci.harness.test_plan import covers, load_map
-    from ci.sql_policy_gate import NODEIDS as policy_nodeids
 
     required = {
         "Core Acceptance Tests": load_map()["execution"]["core_nodeids"],
@@ -447,7 +420,7 @@ def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
             "tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent",
             "tests/integration/storage/test_postgresql_feedback_store.py::test_postgresql_feedback_storage_write_read_update_and_delete",
         ],
-        "SQL Policy Plugin Tests": policy_nodeids,
+        "Managed Plugin Tests": ["tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle"],
         "Semantic Modeling Product Tests": [
             "tests/integration/agent/test_semantic_modeling_agentic.py::test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm",
         ],

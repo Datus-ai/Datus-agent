@@ -230,14 +230,8 @@ def init_manifest(args: argparse.Namespace) -> None:
             repo_info(external_root / "datus-scheduler-adapters"),
             repo_info(external_root / "datus-storage-adapters"),
             repo_info(external_root / "Datus-Plugins"),
-            repo_info(external_root / "datus-sql-policies"),
         ],
         "packages": [package_info(name) for name in PACKAGE_NAMES],
-        "sql_policy_release": (
-            json.loads(Path(os.environ["DATUS_SQL_POLICY_RECEIPT"]).read_text())
-            if os.environ.get("DATUS_SQL_POLICY_RECEIPT")
-            else None
-        ),
         "case_scope": nightly_case_scope(),
         "compose_projects": [],
         "suites": [],

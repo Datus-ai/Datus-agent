@@ -61,15 +61,15 @@ def test_documentation_changes_have_no_remote_model_requirement():
     assert impact_plan(["docs/index.md"])["live_targets"] == []
 
 
-def test_policy_changes_select_policy_tests_without_requiring_remote_models(tmp_path):
+def test_plugin_changes_select_plugin_tests_without_requiring_remote_models(tmp_path):
     plan = impact_plan(["datus/plugins/store.py"])
     assert plan["live_targets"] == []
-    assert "SQL Policy Plugin Tests" in plan["nightly_groups"]
+    assert "Managed Plugin Tests" in plan["nightly_groups"]
     nodes = plan["required_targets"]
     report = tmp_path / "execution.json"
     report.write_text(json.dumps({"collected": nodes, "outcomes": {node: "passed" for node in nodes}, "exit_code": 0}))
     assert check_product_execution(plan, [report])["status"] == "success"
-    assert re.search(product_group_filter(plan), "SQL Policy Plugin Tests")
+    assert re.search(product_group_filter(plan), "Managed Plugin Tests")
     assert not re.search(product_group_filter(plan), "Product E2E Nightly Tests")
 
 

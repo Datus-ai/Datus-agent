@@ -27,11 +27,6 @@ on:
         required: false
         default: ""
         type: string
-      policy_release:
-        description: "Policy Release tag; empty selects the latest stable release."
-        required: false
-        default: ""
-        type: string
   workflow_call:
     inputs:
       datus_agent_ref:
@@ -49,11 +44,6 @@ on:
         required: false
         default: ""
         type: string
-      policy_release:
-        description: "Policy Release tag; empty selects the latest stable release."
-        required: false
-        default: ""
-        type: string
     secrets:
       BRAINTRUST_API_KEY: {required: false}
       CI_DEEPSEEK_API_KEY:
@@ -65,8 +55,8 @@ on:
       DATABRICKS_AUTH_MODE: {required: false}
       DATABRICKS_TOKEN: {required: false}
       RELEASE_BOT_TOKEN:
-        description: "Read token for private repositories required by Nightly."
-        required: true
+        description: "Read token for the weekly Databricks testkit."
+        required: false
       FEISHU_NOTIFY_CI_URL:
         description: "Feishu notification webhook supplied by the organization."
         required: false
@@ -195,26 +185,6 @@ jobs:
           path: external/Datus-Plugins
           persist-credentials: false
 
-      - name: Require policy Release read token
-        shell: bash
-        env:
-          PRIVATE_REPO_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
-        run: |
-          if [[ -z "${PRIVATE_REPO_TOKEN}" ]]; then
-            echo "::error::RELEASE_BOT_TOKEN is required to download Datus-ai/datus-sql-policies Release assets"
-            exit 1
-          fi
-
-      - name: Checkout Nightly policy release tooling
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .nightly-workflow
-          sparse-checkout: |
-            ci/sql_policy_release.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       # Source checkouts of datus-gaussdb carry no vendored libpq (wheels get
       # it at release-build time); without it the gaussdb driver binds the
       # runner's vanilla PostgreSQL libpq and segfaults the pytest process.
@@ -332,20 +302,6 @@ jobs:
             echo "::warning::Chromium cannot launch; installing Playwright system dependencies via apt"
             uv run --no-sync playwright install-deps chromium
           fi
-
-      - name: Prepare SQL policy Release
-        id: policy_release
-        timeout-minutes: 12
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN }}
-          POLICY_RELEASE: ${{ inputs.policy_release }}
-        run: |
-          policy_work="$(mktemp -d "$RUNNER_TEMP/datus-policy-release.XXXXXX")"
-          echo "DATUS_SQL_POLICY_WORK=$policy_work" >> "$GITHUB_ENV"
-          echo "DATUS_SQL_POLICY_RECEIPT=$policy_work/sql-policy-release.json" >> "$GITHUB_ENV"
-          .venv/bin/python .nightly-workflow/ci/sql_policy_release.py \
-            --release "$POLICY_RELEASE" \
-            --work "$policy_work" --github-env "$GITHUB_ENV"
 
       - name: Ensure Docker runtime
         env:
@@ -778,7 +734,6 @@ jobs:
             nightly-manifest.json
             nightly-manifest.json.execution/
             nightly-cleanup-status.json
-            ${{ env.DATUS_SQL_POLICY_RECEIPT }}
             ci/product-test-plan.json
             ci/product-execution.*/
             ci/product-execution-coverage.json
@@ -797,13 +752,6 @@ jobs:
             test-results/hana/
             test-results/web-e2e/
           retention-days: 7
-
-      - name: Clean up policy Release workspace
-        if: always()
-        run: |
-          if [[ "${DATUS_SQL_POLICY_WORK:-}" == "$RUNNER_TEMP"/datus-policy-release.* ]]; then
-            rm -rf -- "$DATUS_SQL_POLICY_WORK"
-          fi
 
       - name: Check documented coverage gaps
         if: always()
@@ -843,7 +791,6 @@ jobs:
             const { nightlyStatus } = require(root + '/ci/format-nightly-feishu-report');
             const { publishReport } = require(root + '/ci/nightly-case-report');
 
-            const policyResult = '${{ steps.policy_release.outcome }}';
             const testExitCode = '${{ steps.nightly_tests.outputs.test_exit_code }}';
             const testOutcome = '${{ steps.nightly_tests.outcome }}';
             const cleanupOutcome = '${{ steps.nightly_cleanup.outcome }}';
@@ -851,14 +798,14 @@ jobs:
             const warehouseOnly = '${{ steps.weekly.outputs.warehouse_only }}' === 'true';
             const warehouseResult = '${{ steps.databricks_tests.outcome }}';
             const requiredStepsSucceeded = '${{ job.status }}' === 'success'
-              && policyResult === 'success' && cleanupOutcome === 'success'
+              && cleanupOutcome === 'success'
               && (warehouseOnly || (testOutcome === 'success' && testExitCode === '0'))
               && (!warehouseSelected || warehouseResult === 'success');
             const testStatus = requiredStepsSucceeded
-              ? nightlyStatus(warehouseOnly ? '0' : testExitCode, policyResult)
+              ? nightlyStatus(warehouseOnly ? '0' : testExitCode)
               : 'FAILED';
             const { payload, githubSummary } = publishReport({
-              status: testStatus, warehouseOnly, policyResult, cleanupOutcome,
+              status: testStatus, warehouseOnly, cleanupOutcome,
               runUrl: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
               artifactUrl: '${{ steps.test_results.outputs.artifact-url }}',
             });
