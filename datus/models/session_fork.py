@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,12 +40,55 @@ def _check_tail(db: sqlite3.Connection, sid: str) -> None:
         raise SessionNotReady("Conversation has no completed reply")
 
 
-def _relocate(raw: str, old: str, new: str) -> str:
+def _relocate_arguments(raw_args: str, path: Callable[[str], str]) -> str:
+    """Decode only a tool call's arguments, leaving free text and other JSON untouched."""
+    try:
+        args = json.loads(raw_args)
+    except json.JSONDecodeError:
+        return raw_args
+    if not isinstance(args, dict):
+        return raw_args
+
+    def update(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {name: update(item, name) for name, item in value.items()}
+        if isinstance(value, list):
+            return [update(item, key) for item in value]
+        if isinstance(value, str) and key in {"path", "paths", "file_path", "archive_path"}:
+            return path(value)
+        return value
+
+    updated = update(args)
+    return raw_args if updated == args else json.dumps(updated, ensure_ascii=False)
+
+
+def _relocate(raw: str, roots: tuple[Path, ...], destination: Path) -> str:
     """Decode the JSON envelope before matching paths, including escaped Unicode."""
 
     def path(value: str) -> str:
-        if value.startswith(old) and re.match(r"(?:[\w.-]+/)*data/", value[len(old) :]):
-            return new + value[len(old) :]
+        if "data" not in value or "\x00" in value:
+            return value
+
+        candidate = Path(value)
+        for root in roots:
+            if not candidate.is_relative_to(root):
+                continue
+
+            relative = candidate.relative_to(root)
+            if ".." in relative.parts:
+                return value
+
+            # Only data/ trees and actual child databases are copied. Never
+            # resolve a path supplied by a message outside this namespace.
+            if "data" not in relative.parts[:-1]:
+                return value
+            parent = root
+            for part in relative.parts:
+                if part == "data":
+                    return str(destination / relative)
+                if not (parent / f"{part}.db").is_file():
+                    return value
+                parent /= part
         return value
 
     def quoted(match: re.Match[str]) -> str:
@@ -74,6 +118,8 @@ def _relocate(raw: str, old: str, new: str) -> str:
                         for block in content
                     ],
                 }
+            if value.get("type") == "function_call" and isinstance(value.get("arguments"), str):
+                return {**value, "arguments": _relocate_arguments(value["arguments"], path)}
             return {key: visit(item) for key, item in value.items()}
         if not isinstance(value, str):
             return value
@@ -91,7 +137,7 @@ def _relocate(raw: str, old: str, new: str) -> str:
     return raw if updated == item else json.dumps(updated, ensure_ascii=False)
 
 
-def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
+def _copy_data(source: Path, dest: Path, roots: tuple[Path, ...], destination: Path) -> None:
     # Never follow a link out of the user's session tree. Keep content-addressed
     # tool output bytes intact; only compact dumps contain managed references.
     if source.is_symlink():
@@ -104,7 +150,7 @@ def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
         if path.is_symlink():
             raise ValueError("Unsafe session data")
         if path.is_dir():
-            _copy_data(path, target, old, new)
+            _copy_data(path, target, roots, destination)
         elif path.is_file():
             # Apply the source's owner bits at creation, before the first byte
             # is written. Never grant group/other access, even with umask 022.
@@ -116,12 +162,12 @@ def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
                 if path.match("history_*.jsonl"):
                     for line in reader:
                         raw = line.decode("utf-8").rstrip("\r\n")
-                        writer.write((_relocate(raw, old, new) + "\n").encode())
+                        writer.write((_relocate(raw, roots, destination) + "\n").encode())
                 else:
                     shutil.copyfileobj(reader, writer)
 
 
-def _copy_database(source: Path, target: Path, old: str, new: str, title: str | None) -> None:
+def _copy_database(source: Path, target: Path, roots: tuple[Path, ...], destination: Path, title: str | None) -> None:
     sid, tid = source.stem, target.stem
     src_dir, dst_dir = source.with_suffix(""), target.with_suffix("")
     if sid in (".", "..") or source.is_symlink() or src_dir.is_symlink():
@@ -166,7 +212,7 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
             db.execute("UPDATE agent_sessions SET created_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP")
             if title is not None:
                 SessionManager._upsert_meta(db, tid, SESSION_DISPLAY_NAME_KEY, title)
-            db.create_function("relocate", 1, lambda raw: _relocate(raw, old, new))
+            db.create_function("relocate", 1, lambda raw: _relocate(raw, roots, destination))
             for table, column in (
                 ("agent_messages", "message_data"),
                 ("chat_message_contents", "contents_json"),
@@ -185,7 +231,7 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
                 dest = HistoryArchive(db, target, tid)
                 for _, first, last, _, _ in archive._segments(1, archive.hidden_through):
                     rows = [
-                        (idx, _relocate(raw, old, new), stamp, turn)
+                        (idx, _relocate(raw, roots, destination), stamp, turn)
                         for idx, raw, stamp, turn in archive.archived_rows(first, last)
                     ]
                     if not rows or rows[0][0] != first or rows[-1][0] != last:
@@ -204,11 +250,11 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise SessionNotReady("Broken message references")
 
-        _copy_data(src_dir / "data", dst_dir / "data", old, new)
+        _copy_data(src_dir / "data", dst_dir / "data", roots, destination)
         # Child IDs are local to the parent directory, including nested tasks.
         for child in src_dir.glob("*.db"):
             dst_dir.mkdir(exist_ok=True)
-            _copy_database(child, dst_dir / child.name, old, new, None)
+            _copy_database(child, dst_dir / child.name, roots, destination, None)
         if not os.path.samestat(before, source.stat()) or version != src.execute("PRAGMA data_version").fetchone():
             raise SessionNotReady("Conversation changed during copy")
 
@@ -253,7 +299,9 @@ def fork_session(manager: SessionManager, source_id: str, target_id: str, displa
 
     with TemporaryDirectory(dir=root, prefix=".fork-") as tmp:
         staged = Path(tmp) / target.name
-        _copy_database(source, staged, f"{root}/{source_id}/", f"{resources}/", display_name)
+        # Tools can persist the configured spelling while SQLite uses the resolved root.
+        roots = (Path(manager.session_dir) / source_id, root / source_id)
+        _copy_database(source, staged, roots, resources, display_name)
         assets = staged.with_suffix("")
         owned = {}
         if assets.exists():

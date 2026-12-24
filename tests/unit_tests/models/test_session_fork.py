@@ -238,3 +238,109 @@ async def test_publication_conflict_removes_only_our_files(tmp_path, monkeypatch
     else:
         assert winner.read_bytes() == b"competing file"
     assert not list(tmp_path.glob(".fork-*"))
+
+
+@pytest.mark.asyncio
+async def test_relative_and_resolved_references_in_saved_history(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = Path("sessions") / "\u4ed3\u5e93"
+    manager = SessionManager(session_dir=str(root), scope="alice")
+    source = root / "alice" / "source"
+    data = source / "data"
+    marker = ToolArchive("test", "source", base_dir=data).archive("private", 1, "output")
+    result = next(data.glob("*.txt"))
+    dump = data / "history_relative.jsonl"
+    user = {"role": "user", "content": f"Do not change {marker}"}
+    reply = {"role": "assistant", "content": marker}
+    dump.write_text(json.dumps(user) + "\n" + json.dumps(reply) + "\n")
+
+    session = manager.get_session("source")
+    await session.add_items([user, reply])
+    summary = f"Full session history (JSONL): {json.dumps(str(dump))}"
+    await session.replace_items([{"role": "assistant", "content": summary}])
+    await session.add_items(
+        [user, {"role": "assistant", "content": marker.replace(str(result), str(result.resolve()))}]
+    )
+    manager.close_all_sessions()
+
+    fork_session(manager, "source", "copy", "copy")
+    manager.delete_session("source")
+    manager = SessionManager(session_dir=str(root), scope="alice")
+    dest = root / "alice" / "copy"
+    copied = await manager.get_session("copy").get_items()
+    restored = Path(json.loads(copied[0]["content"].split(": ", 1)[1]))
+    saved = dest / "data" / result.name
+    assert restored.resolve() == (dest / "data" / dump.name).resolve()
+    assert copied[1] == user
+    assert copied[2]["content"] == marker.replace(str(result), str(saved.resolve()))
+    assert saved.read_text() == "private"
+    with _open_sqlite(dest.with_suffix(".db")) as db:
+        archive = HistoryArchive(db, dest.with_suffix(".db"), "copy")
+        archived = [json.loads(raw) for _, raw, _, _ in archive.archived_rows(1, archive.hidden_through)]
+    assert archived == [json.loads(line) for line in restored.read_text().splitlines()]
+    assert archived[0] == user
+    assert Path(archived[1]["content"].split("path=")[1].split(" preview=")[0]).resolve() == saved.resolve()
+    manager.close_all_sessions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relative", [False, True])
+async def test_serialized_tool_paths_are_scoped_and_preserve_call_pairs(tmp_path, monkeypatch, relative):
+    monkeypatch.chdir(tmp_path)
+    root = (Path("sessions") if relative else tmp_path) / "\u4ed3\u5e93"
+    manager = SessionManager(session_dir=str(root))
+    data = root / "source" / "data"
+    data.mkdir(parents=True)
+    result = data / "\u5f52\u6863.txt"
+    result.write_text("stored bytes")
+    args = {"path": str(result), "offset": 2, "text": str(result)}
+    arguments = json.dumps(args)
+    assert "\\u" in arguments
+
+    def turn_with_call(call_id, raw):
+        return [
+            {"role": "user", "content": arguments},
+            {"type": "function_call", "call_id": call_id, "name": "read_file", "arguments": raw},
+            {"type": "function_call_output", "call_id": call_id, "output": "stored bytes"},
+            {"role": "assistant", "content": arguments},
+        ]
+
+    original = turn_with_call("archived", arguments)
+    dump = data / "history_call.jsonl"
+    dump.write_text("".join(json.dumps(item) + "\n" for item in original))
+    session = manager.get_session("source")
+    await session.add_items(original)
+    await session.replace_items([{"role": "assistant", "content": "summary"}])
+    await session.add_items(turn_with_call("current", arguments))
+    unrelated = [
+        json.dumps({"path": str(root / "source2" / "data" / result.name)}),
+        json.dumps({"path": str(data / ".." / "outside")}),
+        json.dumps({"path": str(root / "source" / ".." / "other" / "data" / result.name)}),
+        json.dumps({"path": str(root / "source" / "unmanaged" / "data" / result.name)}),
+        json.dumps({"text": str(result), "query": f"read {result}"}),
+        '{"archive_path": "' + str(result) + '"',
+        "plain text",
+        json.dumps([str(result)]),
+    ]
+    for index, raw in enumerate(unrelated):
+        await session.add_items(turn_with_call(str(index), raw))
+    manager.close_all_sessions()
+    fork_session(manager, "source", "copy", "copy")
+    manager.delete_session("source")
+
+    manager = SessionManager(session_dir=str(root))
+    dest = root / "copy"
+    live = await manager.get_session("copy").get_items()
+    with _open_sqlite(dest.with_suffix(".db")) as db:
+        archive = HistoryArchive(db, dest.with_suffix(".db"), "copy")
+        archived = [json.loads(raw) for _, raw, _, _ in archive.archived_rows(1, archive.hidden_through)]
+    assert archived == [json.loads(line) for line in (dest / "data" / dump.name).read_text().splitlines()]
+    for call_id, items in (("archived", archived), ("current", live[1:5])):
+        prompt, call, output, answer = items
+        assert call["call_id"] == output["call_id"] == call_id
+        assert prompt["content"] == answer["content"] == arguments
+        updated = json.loads(call["arguments"])
+        assert updated == {**args, "path": str(dest.resolve() / "data" / result.name)}
+        assert Path(updated["path"]).read_text() == "stored bytes"
+    assert [item["arguments"] for item in live[5:] if item.get("type") == "function_call"] == unrelated
+    manager.close_all_sessions()
