@@ -8,12 +8,10 @@ import json
 import platform
 import re
 import subprocess
-import sys
 import time
 from importlib import metadata
 from pathlib import Path
 
-from packaging.requirements import Requirement
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
@@ -47,7 +45,11 @@ def asset_bytes(asset: dict) -> bytes:
 
 
 def platform_name() -> str:
-    supported = {("Linux", "x86_64"): "linux-amd64", ("Darwin", "arm64"): "macos-arm64"}
+    supported = {
+        ("Linux", "x86_64"): "linux-amd64",
+        ("Linux", "aarch64"): "linux-arm64",
+        ("Darwin", "arm64"): "macos-arm64",
+    }
     try:
         return supported[platform.system(), platform.machine()]
     except KeyError:
@@ -124,15 +126,14 @@ def prepare(work: Path, *, release: str = "", agent: Path | None = None) -> dict
             raise ValueError("Policy build manifest has inconsistent version/platform/source identity")
         if manifest["source_commit"] != release_commit(tag):
             raise ValueError("Policy build manifest does not match the Release tag's source commit")
-        host = Requirement(manifest["hosts"]["dosi_requirement"])
-        if host.name != "dosi-engine":
-            raise ValueError("Policy build manifest must declare a dosi-engine host requirement")
+        host = manifest.get("hosts", {}).get("dosi_requirement")
+        receipt.update(tag=tag, platform=target, source_commit=manifest["source_commit"], dosi_requirement=host)
+        if not isinstance(host, str) or not re.fullmatch(r"dosi-engine==[0-9]+\.[0-9]+\.[0-9]+", host):
+            raise ValueError("Policy build manifest must pin dosi-engine==X.Y.Z")
         installed_dosi = metadata.version("dosi-engine")
-        if installed_dosi not in host.specifier:
-            print(
-                f"Warning: Policy Release {tag} records {host}. Installed dosi-engine is {installed_dosi}.",
-                file=sys.stderr,
-            )
+        receipt["dosi_version"] = installed_dosi
+        if host != f"dosi-engine=={installed_dosi}":
+            raise ValueError(f"Policy Release {tag} requires {host}, installed dosi-engine=={installed_dosi}")
         data = asset_bytes(wheel)
         digest = checksum(data)
         if expected.get(wheel["name"]) != digest:
@@ -141,14 +142,9 @@ def prepare(work: Path, *, release: str = "", agent: Path | None = None) -> dict
         path.write_bytes(data)
         receipt.update(
             status="success",
-            tag=tag,
             release_id=resolved["id"],
             release_url=resolved["html_url"],
-            source_commit=manifest["source_commit"],
             public_api_revision=manifest["public_api_revision"],
-            platform=target,
-            dosi_requirement=str(host),
-            dosi_version=installed_dosi,
             agent_sha=subprocess.check_output(["git", "-C", str(agent), "rev-parse", "HEAD"], text=True).strip(),
             wheel={"file": wheel["name"], "asset_id": wheel["id"], "sha256": digest, "path": str(path.resolve())},
         )

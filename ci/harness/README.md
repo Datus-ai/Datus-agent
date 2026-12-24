@@ -355,7 +355,7 @@ tag for reproduction. One Release response selects the asset IDs for the entire
 run; the wheel, platform build manifest and checksums all come from that response.
 The helper verifies the runner's Python/platform tags, asset digests, SHA256SUMS,
 release/source identity and that the manifest declares a valid Dosi host requirement.
-A version mismatch emits a warning and allows preparation to continue.
+A version mismatch stops preparation and records the declared and installed versions.
 `SQL Policy Plugin Tests` checks compatibility by executing protected queries with
 the installed Dosi version.
 Drafts, prereleases, incompatible/missing assets and failed checks stop preparation;
@@ -370,7 +370,11 @@ the variable `CI_DEEPSEEK_MODEL_NAME`. The model must submit unfiltered SQL, rec
 only the scoped row, and report its freshly seeded amount in the final chat reply.
 The fixture accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
 Agent uses its normal test environment,
-and Dosi stays on its published dependency. Nightly performs no Policy/Dosi Rust
+and Dosi stays on its published dependency. The checked build manifest must pin
+the exact installed Python host as `hosts.dosi_requirement = "dosi-engine==X.Y.Z"`.
+A missing, ambiguous or different requirement fails preparation before wheel
+download or environment export, including on Linux ARM64. Match the published
+host and rerun. Never broaden the pin or patch the downloaded manifest. Nightly performs no Policy/Dosi Rust
 builds; Policy's own build/release workflows own those checks.
 
 `sql-policy-release.json` evidence records the resolved tag, release/asset IDs,

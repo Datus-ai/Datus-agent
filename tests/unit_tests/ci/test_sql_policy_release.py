@@ -79,20 +79,45 @@ def test_release_is_resolved_once_and_verified_without_source_access(tmp_path, r
     assert json.loads((work / "sql-policy-release.json").read_text()) == receipt
 
 
-def test_different_dosi_version_warns_and_prepares_verified_wheel(tmp_path, release_server, monkeypatch, capsys):
+def test_different_dosi_fails_before_wheel_or_env(tmp_path, release_server, monkeypatch):
     monkeypatch.setattr(policy.metadata, "version", lambda _: "0.2.2")
     work = tmp_path / "work"
-
-    policy.prepare(work, agent=ROOT)
-
+    env = tmp_path / "env"
+    monkeypatch.setattr("sys.argv", ["prepare", "--work", str(work), "--github-env", str(env)])
+    with pytest.raises(SystemExit) as failure:
+        policy.main()
+    assert failure.value.code == 1
     receipt = json.loads((work / "sql-policy-release.json").read_text())
-    assert receipt["status"] == "success"
+    assert receipt["status"] == "failure"
     assert receipt["dosi_requirement"] == "dosi-engine==0.2.1"
     assert receipt["dosi_version"] == "0.2.2"
-    assert (work / receipt["wheel"]["file"]).read_bytes() == release_server["wheel_data"]
-    warning = capsys.readouterr().err
-    assert "dosi-engine==0.2.1" in warning
-    assert "0.2.2" in warning
+    assert "requires dosi-engine==0.2.1" in receipt["error"]
+    assert not any(path.endswith("/assets/1") for path, _ in release_server["requests"])
+    assert not list(work.glob("*.whl")) and not env.exists()
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        None,
+        "",
+        "dosi-engine",
+        "dosi-engine>=0.2.1",
+        "dosi-engine==0.2.*",
+        "dosi-engine==0.2.1; os_name=='posix'",
+        "dosi-engine @ file:///wheel",
+    ],
+)
+def test_ambiguous_host_is_rejected(tmp_path, release_server, host):
+    release_server["manifest"]["hosts"]["dosi_requirement"] = host
+    with pytest.raises(ValueError, match="pin dosi-engine"):
+        policy.prepare(tmp_path / "work")
+
+
+def test_linux_arm64_runner(monkeypatch):
+    monkeypatch.setattr(policy.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(policy.platform, "machine", lambda: "aarch64")
+    assert policy.platform_name() == "linux-arm64"
 
 
 @pytest.mark.parametrize("field", ["draft", "prerelease"])
