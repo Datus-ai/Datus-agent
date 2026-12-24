@@ -66,6 +66,7 @@ from datus.observability.compaction import compact_metrics, compact_started, obs
 from datus.prompts.prompt_manager import get_prompt_manager
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.base import BaseInput, BaseResult
+from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.db_tools.data_file_loader import LOCAL_FILES_DATASOURCE
 from datus.utils.artifact_output import session_user_scope
@@ -76,7 +77,6 @@ from datus.utils.language_utils import resolve_language_name as _resolve_languag
 from datus.utils.language_utils import resolve_native_directive as _resolve_native_directive
 from datus.utils.loggings import get_logger
 from datus.utils.message_utils import build_structured_content
-from datus.utils.node_utils import build_database_context
 
 if TYPE_CHECKING:
     from datus.agent.node.stream_run_context import StreamRunContext
@@ -925,65 +925,58 @@ class AgenticNode(Node):
         if self.is_in_plan_mode():
             self.deactivate_plan_mode()
 
+    def _resolve_turn_context(self, user_input: Any) -> tuple[DatabaseExecutionContext, bool]:
+        """Resolve the turn independently of any per-call SQL datasource override."""
+        config = getattr(self, "agent_config", None)
+        active_database = getattr(self, "active_database", "")
+        selected = getattr(getattr(self, "db_func_tool", None), "selected_database", None)
+        if not active_database and callable(selected):
+            active_database = selected(getattr(config, "current_datasource", ""))
+        return resolve_execution_context(
+            config, user_input, active_database=active_database if isinstance(active_database, str) else ""
+        )
+
     def _build_datasource_reminder(self, user_input: Any = None) -> str:
-        """Live per-turn datasource line for the user-message envelope.
+        """Render the live execution target once, with optional SQL guidance."""
+        from datus.utils.node_utils import build_datasource_prompt_context
 
-        The current datasource belongs in the ``<system_reminder>`` envelope
-        of each user message; the system-prompt snapshot tracks only the bound
-        database skill in its identity. This reminder merges what
-        used to be a separate "Database Context" block — dialect, catalog,
-        database (resolved via the connector default), adapter-provided SQL
-        semantics, and schema — into one line so the dialect is stated exactly
-        once per turn. Gated on ``db_func_tool`` so non-DB nodes add no noise;
-        returns an empty string when no datasource is selected.
-        """
         agent_config = getattr(self, "agent_config", None)
-        if not agent_config or getattr(self, "db_func_tool", None) is None:
+        context, pinned = self._resolve_turn_context(user_input)
+        if not context.datasource:
             return ""
-        from datus.utils.node_utils import build_datasource_prompt_context, resolve_database_name_for_prompt
 
-        ds_ctx = build_datasource_prompt_context(agent_config)
-        available = ds_ctx.get("available_datasources") or {}
+        available = build_datasource_prompt_context(agent_config).get("available_datasources", {})
+        db_tool = getattr(self, "db_func_tool", None)
+        current = context.datasource
         requested = getattr(user_input, "datasource", None)
-        datasource = ds_ctx.get("datasource")
-        targets = getattr(self.db_func_tool, "routable_datasources", ())
-        if isinstance(requested, str) and requested in available and requested in targets:
-            datasource = requested
-        if not datasource:
-            return ""
-
-        details: List[str] = []
-        namespace_hint = ""
-        dialect = available.get(datasource) or ds_ctx.get("current_datasource_dialect")
+        # A legacy SQL override affects SQL guidance only. Table grants never
+        # make another source the default for metrics or session metadata.
+        if (
+            not pinned
+            and isinstance(requested, str)
+            and requested != current
+            and requested in available
+            and requested in getattr(db_tool, "routable_datasources", ())
+        ):
+            context = DatabaseExecutionContext(
+                datasource=requested,
+                catalog=getattr(user_input, "catalog", "") or "",
+                database=getattr(user_input, "database", "") or "",
+            )
+        datasource = context.datasource
+        dialect = available.get(datasource) or getattr(agent_config, "db_type", "")
+        details = []
         if dialect:
             details.append(f"dialect: {dialect}")
-        catalog = getattr(user_input, "catalog", "") or ""
-        if catalog:
-            details.append(f"catalog: {catalog}")
-        connector = getattr(self.db_func_tool, "connector", None)
-        requested_database = getattr(user_input, "database", "") or ""
-        sql_context = {}
-        context_getter = getattr(self.db_func_tool, "get_sql_generation_context", None)
-        try:
-            if callable(context_getter):
-                sql_context = context_getter(datasource=datasource, database=requested_database) or {}
-            else:
-                # Compatibility for hosts providing a single connector directly.
-                context_getter = getattr(connector, "get_sql_generation_context", None)
-                if callable(context_getter):
-                    sql_context = (
-                        context_getter(database_name=resolve_database_name_for_prompt(connector, requested_database))
-                        or {}
-                    )
-        except Exception as e:
-            logger.debug("Unable to read connector SQL-generation context: %s", e)
-        if not isinstance(sql_context, dict):
-            sql_context = {}
-        database = requested_database or sql_context.get("database")
-        if not database and datasource == ds_ctx.get("datasource"):
-            database = resolve_database_name_for_prompt(connector, "")
+        if context.catalog:
+            details.append(f"catalog: {context.catalog}")
+        sql_context = self._sql_prompt_hints(db_tool, context) if db_tool is not None else {}
+        database = context.database
+        if not database and not pinned:
+            database = sql_context.get("database")
         if database:
             details.append(f"database: {database}")
+        namespace_hint = ""
         server_type = sql_context.get("server_type")
         if isinstance(server_type, str) and server_type.strip():
             details.append(f"server type: {server_type.strip()}")
@@ -994,16 +987,53 @@ class AgenticNode(Node):
                 details.append(f"compatibility mode: {compatibility_mode}")
         if isinstance(sql_context.get("namespace_hint"), str):
             namespace_hint = sql_context["namespace_hint"].strip()
-        schema = getattr(user_input, "db_schema", "") or ""
-        if schema and datasource == ds_ctx.get("datasource"):
-            details.append(f"schema: {schema}")
+        if context.schema:
+            details.append(f"schema: {context.schema}")
         suffix = f" ({', '.join(details)})" if details else ""
-        line = (
-            f"Current datasource: {datasource}{suffix}. This is the authoritative "
-            "target for this turn; generate SQL for THIS dialect."
-        )
-        if datasource != ds_ctx.get("datasource"):
-            line += f" Pass datasource={datasource!r} to database tools for this turn."
+        line = f"Current datasource: {datasource}{suffix}."
+        if db_tool is not None:
+            line += self._sql_reminder_guidance(datasource, current, dialect, namespace_hint, available)
+        previous = getattr(self, "_previous_execution_context", None)
+        if previous:
+            line += (
+                f" Execution target changed from {previous}. Historical tool results, metric catalogs and "
+                "semantic-model paths describe their original targets. Re-discover and bind targets for this turn. "
+                "Preserve existing report/dashboard queries and their datasource bindings when adding new sections."
+            )
+        return line
+
+    @staticmethod
+    def _sql_prompt_hints(db_tool: DBFuncTool, context: DatabaseExecutionContext) -> dict:
+        """Read product-specific hints without mutating the execution target."""
+        from datus.utils.node_utils import resolve_database_name_for_prompt
+
+        datasource, requested_database = context.datasource, context.database
+        hints = {}
+        try:
+            getter = getattr(db_tool, "get_sql_generation_context", None)
+            if callable(getter):
+                result = getter(datasource=datasource, database=requested_database)
+            else:
+                # Hosts providing a single connector directly have no routing layer.
+                connector = getattr(db_tool, "connector", None)
+                hints["database"] = resolve_database_name_for_prompt(connector, requested_database)
+                getter = getattr(connector, "get_sql_generation_context", None)
+                result = getter(database_name=hints["database"]) if callable(getter) else None
+            if isinstance(result, dict):
+                hints.update(result)
+        except Exception as e:
+            logger.debug("Unable to read connector SQL-generation context: %s", e)
+        return hints
+
+    def _sql_reminder_guidance(
+        self, datasource: str, current: str, dialect: str, namespace_hint: str, available: dict
+    ) -> str:
+        if datasource == current:
+            line = " This is the authoritative target for this turn; generate SQL for THIS dialect."
+        else:
+            line = f" Pass datasource={datasource!r} to database tools for this turn. Generate SQL for this dialect."
+            if getattr(self, "semantic_tools", None) is not None:
+                line += f" Metric tools still default to {current!r}."
         if namespace_hint:
             line += f" {namespace_hint}"
 
@@ -1035,93 +1065,15 @@ class AgenticNode(Node):
                 f"datasource '{LOCAL_FILES_DATASOURCE}' (dialect: duckdb) after "
                 f"load_file_as_table registers them."
             )
-        previous = getattr(self, "_previous_execution_context", None)
-        if previous:
-            line += (
-                f" Execution target changed from {previous}. Historical tool results, metric catalogs and "
-                "semantic-model paths describe their original targets. Re-discover and bind targets for this turn. "
-                "Preserve existing report/dashboard queries and their datasource bindings when adding new sections."
-            )
         return line
 
     def _semantic_runtime_db_context(self) -> Dict[str, str]:
-        """Return the current datasource/catalog/database/schema for Dosi initialization."""
-        agent_config = getattr(self, "agent_config", None)
-        if not agent_config:
-            return {}
-
-        from datus.utils.node_utils import resolve_database_name_for_prompt
-
-        datasource = getattr(agent_config, "current_datasource", "") or ""
-        runtime_context: Dict[str, str] = {}
-        runtime_context_getter = getattr(agent_config, "runtime_db_context", None)
-        if callable(runtime_context_getter):
-            try:
-                runtime_context = runtime_context_getter() or {}
-            except Exception as e:
-                logger.debug("Unable to read runtime DB context for Dosi: %s", e)
-                runtime_context = {}
-        if isinstance(runtime_context, dict) and runtime_context.get("datasource"):
-            from datus.schemas.database_context import DatabaseExecutionContext
-
-            context = DatabaseExecutionContext.from_mapping(runtime_context).to_dict(include_empty=True)
-            if "schema" in context:
-                context["db_schema"] = context["schema"]
-            return context
-        datasource = runtime_context.get("datasource") or datasource
-        context: Dict[str, str] = {}
-        if datasource:
-            context["datasource"] = datasource
-
-        db_config = None
-        try:
-            db_config = agent_config.current_db_config(datasource)
-        except Exception as e:
-            logger.debug("Unable to read current DB config for Dosi context: %s", e)
-
-        user_input = getattr(self, "input", None)
-        connector = getattr(getattr(self, "db_func_tool", None), "connector", None)
-
-        catalog = (
-            getattr(user_input, "catalog", "")
-            or runtime_context.get("catalog")
-            or runtime_context.get("catalog_name")
-            or getattr(db_config, "catalog", "")
-            or ""
-        )
-        if catalog:
-            context["catalog"] = str(catalog).strip()
-
-        requested_database = (
-            getattr(user_input, "database", "")
-            or runtime_context.get("database")
-            or runtime_context.get("database_name")
-            or ""
-        )
-        database = resolve_database_name_for_prompt(connector, requested_database)
-        database = (
-            database
-            or runtime_context.get("database")
-            or runtime_context.get("database_name")
-            or getattr(db_config, "database", "")
-            or ""
-        )
-        if database:
-            context["database"] = str(database).strip()
-
-        schema = (
-            getattr(user_input, "db_schema", "")
-            or runtime_context.get("schema")
-            or runtime_context.get("db_schema")
-            or runtime_context.get("schema_name")
-            or getattr(db_config, "schema", "")
-            or ""
-        )
-        if schema:
-            context["schema"] = str(schema).strip()
-            context["db_schema"] = str(schema).strip()
-
-        return {key: value for key, value in context.items() if value}
+        """Dosi needs explicit clears and the historical db_schema alias."""
+        context, pinned = self._resolve_turn_context(getattr(self, "input", None))
+        coordinates = context.to_dict(include_empty=pinned)
+        if "schema" in coordinates:
+            coordinates["db_schema"] = coordinates["schema"]
+        return coordinates
 
     def _render_at_context_parts(self, user_input: Any) -> List[str]:
         """Render resolved @-referenced context as ordered prompt parts.
@@ -1215,6 +1167,33 @@ class AgenticNode(Node):
                 lines.append(f'- {label} "{name}" (subject path: {full})')
         return "\n".join(lines)
 
+    def _turn_context_parts(self, user_input: Any) -> List[str]:
+        """Non-data tasks retain only the namespace supplied in the input."""
+        from datus.utils.node_utils import build_database_context
+
+        needs_target = (
+            getattr(self, "db_func_tool", None) is not None
+            or getattr(self, "semantic_tools", None) is not None
+            or getattr(user_input, "datasource", None)
+        )
+        reminder = self._build_datasource_reminder(user_input) if needs_target else ""
+        if not reminder:
+            namespace = DatabaseExecutionContext(
+                catalog=getattr(user_input, "catalog", "") or "",
+                database=getattr(user_input, "database", "") or "",
+                schema=getattr(user_input, "db_schema", "") or "",
+            ).to_dict()
+            if namespace:
+                dialect = getattr(self.agent_config, "db_type", "")
+                reminder = (
+                    build_database_context(dialect, **namespace)
+                    if dialect
+                    else "Context: " + ", ".join(f"{key}: {value}" for key, value in namespace.items())
+                )
+        parts = [reminder] if reminder else []
+        parts.extend(self._render_at_context_parts(user_input))
+        return parts
+
     def _build_enhanced_message(
         self,
         user_input: Any,
@@ -1227,8 +1206,8 @@ class AgenticNode(Node):
            ``user_input.plan_mode``.
         2. Shared context parts read from *user_input* via ``getattr``
            (so subclasses with sparser inputs still work):
+           - Live datasource and namespace, plus optional SQL guidance
            - ``external_knowledge`` → "MUST use these business logic" block
-           - DB-context block (dialect + catalog/database/db_schema)
            - ``schemas`` (list of :class:`TableSchema`) → "Available tables"
            - ``metrics`` → "Metrics:" block
            - ``reference_sql`` → "Reference SQL:" block
@@ -1251,42 +1230,7 @@ class AgenticNode(Node):
         """
         self._sync_plan_mode_state(user_input)
 
-        enhanced_parts: List[str] = []
-
-        # Live per-turn datasource line (dialect + catalog/database/schema in
-        # one place). Deliberately NOT in the frozen system-prompt snapshot —
-        # injecting it here keeps the system-prompt prefix byte-stable across
-        # a mid-session datasource switch while the model still targets the
-        # right dialect THIS turn. It supersedes the legacy "Database Context"
-        # block, which only renders below when this line is absent.
-        datasource_reminder = self._build_datasource_reminder(user_input)
-        if datasource_reminder:
-            enhanced_parts.append(datasource_reminder)
-
-        db_type = getattr(self.agent_config, "db_type", "") if self.agent_config else ""
-        if db_type and not datasource_reminder:
-            # Always resolve empty database via the connector default — the
-            # helper is a no-op when no connector is wired or value is set.
-            from datus.utils.node_utils import resolve_database_name_for_prompt
-
-            connector = None
-            db_func_tool = getattr(self, "db_func_tool", None)
-            if db_func_tool is not None:
-                connector = getattr(db_func_tool, "connector", None)
-            effective_database = resolve_database_name_for_prompt(
-                connector,
-                getattr(user_input, "database", "") or "",
-            )
-            ctx = build_database_context(
-                db_type,
-                catalog=getattr(user_input, "catalog", "") or "",
-                database=effective_database or "",
-                schema=getattr(user_input, "db_schema", "") or "",
-            )
-            if ctx:
-                enhanced_parts.append(ctx)
-
-        enhanced_parts.extend(self._render_at_context_parts(user_input))
+        enhanced_parts = self._turn_context_parts(user_input)
 
         if extra_enhanced_parts:
             enhanced_parts.extend(p for p in extra_enhanced_parts if p)
@@ -1436,7 +1380,6 @@ class AgenticNode(Node):
                 model_id = ""
         language = getattr(agent_config, "language", None) if agent_config is not None else None
         from datus.prompts.collaboration_contract import COLLABORATION_CONTRACT
-        from datus.schemas.database_context import execution_context_for_node
         from datus.utils.memory_loader import MEMORY_BYTE_LIMIT, MEMORY_CONTEXT_BYTE_LIMIT
         from datus.utils.node_utils import build_datasource_prompt_context
 
@@ -1477,7 +1420,7 @@ class AgenticNode(Node):
             "prompt_template_sha256": template_digest,
             "memory_template_sha256": memory_template_digest,
             "memory_byte_limits": f"{MEMORY_BYTE_LIMIT}:{MEMORY_CONTEXT_BYTE_LIMIT}",
-            "execution_context": execution_context_for_node(agent_config, getattr(self, "input", None)).identity,
+            "execution_context": self._resolve_turn_context(getattr(self, "input", None))[0].identity,
             "node_name": self.get_node_name(),
             # NOT implied by ``node_name``. The node name used to decide the
             # template outright, so listing it here covered both; now
@@ -3925,9 +3868,9 @@ class AgenticNode(Node):
 
     def _record_execution_context(self) -> None:
         """Persist effective coordinates and mark a target boundary in this turn."""
-        from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY, execution_context_for_node
+        from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY
 
-        context = execution_context_for_node(getattr(self, "agent_config", None), self.input)
+        context, _ = self._resolve_turn_context(self.input)
         self._previous_execution_context = None
         if not context.datasource:
             return
@@ -3944,10 +3887,8 @@ class AgenticNode(Node):
     def _apply_turn_db_context(self) -> None:
         """Point the connector at this turn's catalog and schema.
 
-        The prompt already names ``user_input.db_schema`` as the authoritative
-        target, but unqualified SQL ran against the datasource's configured
-        schema — so a schema picked in the composer only reached the model. The
-        connector keeps this state in ContextVars, and each chat turn runs in its
+        Use the pinned request coordinates or the workflow's explicit input.
+        The connector keeps this state in ContextVars, and each chat turn runs in its
         own task (tools inherit it via ``asyncio.to_thread``), so it cannot leak
         into another session or the next turn.
         """
@@ -3961,10 +3902,16 @@ class AgenticNode(Node):
             return
         # Not ``database``: some callers put the datasource key there, and on a
         # PG-family connector that opens an engine to a database that does not exist.
-        catalog = getattr(self.input, "catalog", "") or ""
-        schema = getattr(self.input, "db_schema", "") or ""
+        context, pinned = resolve_execution_context(getattr(self, "agent_config", None), self.input)
+        catalog = context.catalog if pinned else getattr(self.input, "catalog", "") or ""
+        schema = context.schema if pinned else getattr(self.input, "db_schema", "") or ""
         if not (catalog or schema):
             return
+        if pinned:
+            source = getattr(db_func_tool, "connector_datasource", None)
+            if source and source != context.datasource:
+                logger.debug("Skipping namespace for %s on the connector bound to %s", context.datasource, source)
+                return
         try:
             connector.switch_context(catalog_name=catalog, schema_name=schema)
         except Exception as e:
@@ -4032,11 +3979,11 @@ class AgenticNode(Node):
         ahm.add_action(initial_action)
         yield initial_action
 
-        self._apply_turn_db_context()
-
         try:
             await self._before_stream(ctx)
             self._prepare_turn_tools(ctx)
+            # Explore and AskMetrics can replace the connector during turn setup.
+            self._apply_turn_db_context()
 
             # Session injection is independent of ``execution_mode``: workflow
             # callers (print mode ``--resume``, API chat with ``interactive=False``,

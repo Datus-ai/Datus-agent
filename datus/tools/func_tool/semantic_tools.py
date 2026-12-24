@@ -866,7 +866,7 @@ class SemanticTools:
         metrics = scope.metrics if scope else None
         datasource = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
         if grouped is not None:
-            if datasource not in grouped:
+            if datasource not in grouped or datasource not in self.agent_config.services.datasources:
                 raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
             metrics = (
                 tuple(item.model_dump_json() for item in grouped[datasource]),
@@ -1692,7 +1692,7 @@ class SemanticTools:
             logger.error(f"Error reloading semantic runtime: {e}", exc_info=True)
             return False
 
-    def available_tools(self) -> List[Tool]:
+    def available_tools(self, *, tool_factory: Callable = trans_to_function_tool) -> List[Tool]:
         """
         Get list of available tools.
 
@@ -1700,16 +1700,16 @@ class SemanticTools:
             List of Tool objects for LLM function calling
         """
         tools = [
-            trans_to_function_tool(self.list_metrics),
-            trans_to_function_tool(self.get_metric),
-            trans_to_function_tool(self.get_dataset),
-            trans_to_function_tool(self.query_metrics),
-            trans_to_function_tool(self.validate_semantic),
-            trans_to_function_tool(self.attribute_metrics),
-            trans_to_function_tool(self.attribute_dimensions),
+            tool_factory(self.list_metrics),
+            tool_factory(self.get_metric),
+            tool_factory(self.get_dataset),
+            tool_factory(self.query_metrics),
+            tool_factory(self.validate_semantic),
+            tool_factory(self.attribute_metrics),
+            tool_factory(self.attribute_dimensions),
         ]
         if self.ontology_enabled:
-            tools.extend(trans_to_function_tool(getattr(self, name)) for name in self.ONTOLOGY_TOOL_NAMES)
+            tools.extend(tool_factory(getattr(self, name)) for name in self.ONTOLOGY_TOOL_NAMES)
         return tools
 
     # ==================== Ontology tools ====================
@@ -2279,13 +2279,12 @@ class SemanticTools:
                 the physical table names in list_tables.
             datasource: The selected source, as used for get_metric. Defaults to the current source.
         """
-        if datasource:
-            try:
-                return self._for_datasource(datasource).get_dataset(name)
-            except ValueError as exc:
-                return FuncToolResult(success=0, error=str(exc))
+        try:
+            routed = self._for_datasource(datasource or self._query_datasource())
+        except ValueError as exc:
+            return FuncToolResult(success=0, error=str(exc))
         name = str(normalize_null(name) or "").strip()
-        runtime, error = self._require_runtime("get_dataset")
+        runtime, error = routed._require_runtime("get_dataset")
         if error:
             return error
         if not name:
@@ -2352,9 +2351,6 @@ class SemanticTools:
     ) -> FuncToolResult:
         """
         Query metrics data (requires runtime).
-        Pass datasource to query a selected source; otherwise use the current source.
-        Use the same datasource when continuing a result.
-
 
         Batch compatible metrics in one query_metrics(metrics=[...]) call
         when they share the requested dimensions, periods and filters. Omit
@@ -2421,6 +2417,7 @@ class SemanticTools:
            queries, run both and say so.
 
         Args:
+            datasource: Connection name or null for the current source. Repeat the original datasource on each page.
             metrics: List of metric names to query
             dimensions: Dimensions to group by. Use metric_time for the metric's own time axis, or dataset.field
                 from a dataset listed under dimension_datasets by get_metric. Use get_dataset to see its fields.
@@ -2461,8 +2458,7 @@ class SemanticTools:
 
         Pagination:
             Agent calls default to 200 continuous rows. page_size has no hard cap.
-            Continue with result_id, offset and page_size. Repeat the original datasource
-            if specified. Omit all other query arguments. This reads the cached result
+            Continue with result_id, offset and page_size. Omit all other query arguments. This reads the cached result
             without rerunning the query. limit still means business Top N.
             Direct calls without page_size keep the existing compressed preview.
 

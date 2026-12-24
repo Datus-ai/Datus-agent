@@ -416,37 +416,8 @@ class DeliverableAgenticNode(AgenticNode):
         for subclasses with narrower input schemas.
         """
         from datus.utils.message_utils import build_structured_content
-        from datus.utils.node_utils import resolve_database_name_for_prompt
 
-        enhanced_parts = []
-        # Per-turn datasource/dialect line — the frozen system prompt never
-        # carries the current selection. The reminder already merges
-        # catalog/database/schema, superseding the legacy Context line. Nodes
-        # without a DB tool get an empty reminder
-        # and keep the legacy fallback below.
-        datasource_reminder = self._build_datasource_reminder(user_input)
-        if datasource_reminder:
-            enhanced_parts.append(datasource_reminder)
-        else:
-            catalog = getattr(user_input, "catalog", None)
-            db_schema = getattr(user_input, "db_schema", None)
-            database_raw = getattr(user_input, "database", None) or ""
-            effective_db = resolve_database_name_for_prompt(
-                self.db_func_tool.connector if self.db_func_tool else None,
-                database_raw,
-            )
-            if catalog or effective_db or db_schema:
-                context_parts = []
-                if catalog:
-                    context_parts.append(f"catalog: {catalog}")
-                if effective_db:
-                    context_parts.append(f"database: {effective_db}")
-                if db_schema:
-                    context_parts.append(f"schema: {db_schema}")
-                enhanced_parts.append(f"Context: {', '.join(context_parts)}")
-
-        enhanced_parts.extend(self._render_at_context_parts(user_input))
-
+        enhanced_parts = self._turn_context_parts(user_input)
         if enhanced_parts:
             enhanced_context = "\n\n".join(enhanced_parts)
             return build_structured_content(enhanced_context, user_input.user_message)

@@ -201,6 +201,19 @@ class TestDeliverableDatasourceContext:
         assert "Context:" not in message
         assert "create table t" in message
 
+    def test_unbound_workflow_preserves_explicit_namespace(self):
+        from types import SimpleNamespace
+
+        from datus.utils.message_utils import extract_enhanced_context
+
+        node = self._make_node()
+        turn = SimpleNamespace(user_message="create table t", catalog="c1", database="db1", db_schema="s1")
+        assert (
+            extract_enhanced_context(node._build_enhanced_message(turn))
+            == "Context: catalog: c1, database: db1, schema: s1"
+        )
+        assert node._build_enhanced_message(SimpleNamespace(user_message="hello")) == "hello"
+
     def test_enhanced_message_falls_back_to_legacy_context_without_db_tool(self):
         from types import SimpleNamespace
 

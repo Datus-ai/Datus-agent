@@ -21,6 +21,7 @@ Design principle: NO mock except LLM.
 """
 
 import json
+from copy import copy
 
 import pytest
 
@@ -48,6 +49,7 @@ class TestGenTableAgenticNodeInit:
         from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
         from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY, execution_context_for_node
 
+        real_agent_config.services.datasources["other"] = copy(real_agent_config.current_db_config())
         node = GenTableAgenticNode(agent_config=real_agent_config, execution_mode="workflow")
         node.input = SemanticNodeInput(user_message="Continue the delivered table")
         session = node.session_manager.get_session(node.session_id)
@@ -56,6 +58,9 @@ class TestGenTableAgenticNodeInit:
         node.session_manager.save_session_meta(node.session_id, EXECUTION_CONTEXT_META_KEY, target.identity)
 
         assert node.continuation_target_error() is None
+        node.input.datasource = "other"
+        error = node.continuation_target_error()
+        assert error and '"datasource":"other"' in error and "No continuation was executed" in error
 
     def test_inherits_agentic_node(self, real_agent_config, mock_llm_create):
         from datus.agent.node.agentic_node import AgenticNode

@@ -73,10 +73,20 @@ class ReferenceTemplateTools:
         """
         return cls(agent_config, sub_agent_name=sub_agent_name)
 
-    def __init__(self, agent_config: AgentConfig, sub_agent_name: Optional[str] = None, db_func_tool=None):
+    def __init__(
+        self,
+        agent_config: AgentConfig,
+        sub_agent_name: Optional[str] = None,
+        db_func_tool=None,
+        *,
+        bound_datasource: Optional[str] = None,
+    ):
         self.agent_config = agent_config
         self.sub_agent_name = sub_agent_name
-        self.reference_template_store = ReferenceTemplateRAG(agent_config, sub_agent_name)
+        self._bound_datasource = bound_datasource
+        self.reference_template_store = ReferenceTemplateRAG(
+            agent_config, sub_agent_name, datasource_id=bound_datasource
+        )
         self.has_reference_templates = self.reference_template_store.get_reference_template_size() > 0
         self.db_func_tool = db_func_tool
 
@@ -318,7 +328,7 @@ class ReferenceTemplateTools:
             params: JSON string of parameter key-value pairs to render the template.
                     Keys must match the template's parameter names.
                     Example: '{"start_date": "2024-01-01", "end_date": "2024-12-31", "region": "US"}'
-            datasource: Optional datasource name for multi-datasource scenarios.
+            datasource: Optional execution source. A source-bound template must run on its own datasource.
 
         Returns:
             FuncToolResult with:
@@ -329,6 +339,9 @@ class ReferenceTemplateTools:
             Returns success=0 with descriptive error if template not found, rendering fails,
             or query execution fails.
         """
+        if self._bound_datasource and datasource and datasource != self._bound_datasource:
+            return FuncToolResult(success=0, error=f"Template is bound to datasource '{self._bound_datasource}'.")
+
         # Step 1: Render the template
         render_result = self.render_reference_template(subject_path, name, params)
         if render_result.success == 0:
@@ -347,7 +360,7 @@ class ReferenceTemplateTools:
             )
 
         try:
-            exec_result = self.db_func_tool.read_query(rendered_sql, datasource=datasource)
+            exec_result = self.db_func_tool.read_query(rendered_sql, datasource=self._bound_datasource or datasource)
             if exec_result.success == 0:
                 return FuncToolResult(
                     success=0,
