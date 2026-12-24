@@ -3,6 +3,7 @@
 import json
 import sys
 import zipfile
+from unittest.mock import Mock
 
 import duckdb
 import pytest
@@ -94,6 +95,10 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
             config.current_datasource = "warehouse"
             assert PolicyRuntime(config).runtime_names == ("wheel-demo",)
             service = DatusService(agent_config=config, project_id="managed_wheel")
+            # Keep the real stream. A denied request must stop before chat task dispatch,
+            # even if a task would fail before making a model request.
+            stream_chat = Mock(wraps=service.chat.stream_chat)
+            monkeypatch.setattr(service.chat, "stream_chat", stream_chat)
             server.enqueue(answer("Welcome to the project."))
             async with chat_http_client(config, service, config_path=str(path)) as client:
 
@@ -111,16 +116,19 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
 
                 rejected = await chat("red")
                 assert "POLICY_CONTEXT_REJECTED" in rejected, rejected
+                stream_chat.assert_not_called()
                 assert not server.requests
                 events = parse_sse_body(await chat("blue"))
                 assert find_event(events, "error") is None, events
                 assert find_event(events, "end") is not None, events
+                stream_chat.assert_called_once()
                 assert len(server.requests) == 1
 
                 # Reuse the same client and user. A successful request must not
                 # authorize the next request under a different project context.
                 rejected = await chat("red")
                 assert "POLICY_CONTEXT_REJECTED" in rejected, rejected
+                stream_chat.assert_called_once()
                 assert len(server.requests) == 1
     finally:
         reset_path_manager(token)

@@ -106,3 +106,10 @@ def test_trace_from_another_suite_cannot_satisfy_gate():
 def test_every_automated_flow_has_a_required_nightly_case():
     failures = verify(load_map(), {}, [])
     assert not [failure for failure in failures if "no required E2E declared" in failure]
+
+
+def test_request_context_enforcement_requires_the_managed_chat_route():
+    flows = load_map()["flow_groups"]["data_access"]["flows"]
+    flow = next(flow for flow in flows if flow["id"] == "data_access.sql_policy_enforcement")
+    case = "tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context"
+    assert case in flow["coverage"]["nightly"]["required_e2e"]
