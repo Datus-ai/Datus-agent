@@ -1188,11 +1188,8 @@ class TestQueryMetricsCompression:
                 return []
             return [SimpleNamespace(name=f"m{offset}", metadata={"datasets": ["orders"]})]
 
-        semantic_tools._runtime = SimpleNamespace(list_metrics=list_metrics)
-        with (
-            patch("datus.tools.func_tool.semantic_tools._run_async", side_effect=lambda coro: coro),
-            patch.object(SemanticTools, "_metric_catalog_paging", return_value=(1, max_pages)),
-        ):
+        semantic_tools._runtime = SimpleNamespace(list_metrics=AsyncMock(side_effect=list_metrics))
+        with patch.object(SemanticTools, "_metric_catalog_paging", return_value=(1, max_pages)):
             mapping = semantic_tools.metric_datasets()
 
         assert sorted(mapping) == ["m0", "m1", "m2"]
@@ -1511,6 +1508,33 @@ class TestListMetrics:
         model_file.write_bytes(model.read_bytes())
         with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
             yield SemanticTools(agent_config=config), model_file
+
+    @pytest.mark.parametrize("max_pages", [1, 2])
+    def test_metric_datasets_includes_hidden_metrics_without_listing_them(self, model_catalog, max_pages):
+        tool, model_file = model_catalog
+        model_file.write_text("""version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        expression: {sql: amount}
+metrics:
+  - name: revenue
+    expression: {sql: SUM(orders.amount)}
+  - name: internal_count
+    expression: {sql: COUNT(orders.amount)}
+    extended_metadata: {hidden: true}
+""")
+        listing = tool.list_metrics()
+        assert listing.success == 1, listing.error
+        assert "revenue" in listing.result and "internal_count" not in listing.result
+
+        # The last probe must also see hidden metrics when the catalog exceeds the bound.
+        with patch.object(tool, "_metric_catalog_paging", return_value=(1, max_pages)):
+            expected = {"revenue": ["orders"], "internal_count": ["orders"]} if max_pages == 2 else None
+            assert tool.metric_datasets() == expected
 
     @pytest.mark.parametrize("directory_exists", [True, False], ids=["empty", "missing"])
     def test_refreshes_after_models_become_available(self, model_catalog, directory_exists):

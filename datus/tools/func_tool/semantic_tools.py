@@ -52,7 +52,7 @@ from datus.tools.semantic_tools.dosi.engine import (
 )
 from datus.tools.semantic_tools.dosi.runtime import native_filters
 from datus.tools.semantic_tools.exceptions import AmbiguousSemanticCatalogError, NoSemanticModelFilesError
-from datus.tools.semantic_tools.models import ValidationIssue
+from datus.tools.semantic_tools.models import MetricDefinition, ValidationIssue
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -1391,10 +1391,20 @@ class SemanticTools:
             return mapping
 
         page_size, max_pages = self._metric_catalog_paging()
+
+        def read_page(offset: int) -> List[MetricDefinition]:
+            try:
+                page = _run_async(runtime.list_metrics(limit=page_size, offset=offset, include_hidden=True))
+            except TypeError as exc:
+                if "unexpected keyword argument 'include_hidden'" not in str(exc):
+                    raise
+                page = _run_async(runtime.list_metrics(limit=page_size, offset=offset))
+            return list(page)
+
         mapping: Dict[str, List[str]] = {}
         offset = 0
         for _ in range(max_pages):
-            page = list(_run_async(runtime.list_metrics(limit=page_size, offset=offset)))
+            page = read_page(offset)
             if not page:
                 return mapping
             for metric in page:
@@ -1406,7 +1416,7 @@ class SemanticTools:
             offset += len(page)
 
         # A catalog that fills the bound exactly is complete; one more request tells them apart.
-        if not list(_run_async(runtime.list_metrics(limit=page_size, offset=offset))):
+        if not read_page(offset):
             return mapping
 
         logger.warning(

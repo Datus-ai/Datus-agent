@@ -132,7 +132,7 @@ class _DatasourceStores:
         return sorted(pruned), node_ids
 
     def projection_matches(self, yaml_path: str) -> bool:
-        """Whether the KB holds what ``yaml_path`` declares, by metric names and dataset presence.
+        """Check metric names, declared metadata and dataset presence before recording a baseline.
 
         Cheap enough to run on every file of a first reconcile; catches metrics
         added or removed behind the save path, not an expression edited in place.
@@ -140,9 +140,21 @@ class _DatasourceStores:
         declared = _declared_objects(yaml_path)
         if declared is None:
             return True  # Unreadable: a sync would only fail the same way.
-        metric_names, declares_datasets = declared
-        projected = {str(row.get("name") or "").strip() for row in self.metric_rag.list_artifact_rows(yaml_path)}
-        if projected - {""} != metric_names:
+        metrics, declares_datasets = declared
+        projected = set()
+        for row in self.metric_rag.list_artifact_rows(yaml_path):
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            if name not in metrics:
+                return False
+            hidden, has_context = metrics[name]
+            if hidden and not bool(row.get("is_hidden")):
+                return False
+            if has_context and not str(row.get("ai_context_json") or "").strip():
+                return False
+            projected.add(name)
+        if projected != metrics.keys():
             return False
         return not declares_datasets or bool(self.dataset_rag.list_artifact_rows(yaml_path))
 
@@ -381,8 +393,8 @@ def _files_to_sync(
     return {datasource: sorted(files) for datasource, files in found.items()}
 
 
-def _declared_objects(yaml_path: str) -> Optional[tuple[Set[str], bool]]:
-    """``(metric names, declares any dataset)`` of an OSI file, or ``None`` if unreadable."""
+def _declared_objects(yaml_path: str) -> Optional[tuple[Dict[str, tuple[bool, bool]], bool]]:
+    """Return (hidden, has_context) by metric name and dataset presence, or None if unreadable."""
     import yaml
 
     try:
@@ -395,7 +407,7 @@ def _declared_objects(yaml_path: str) -> Optional[tuple[Set[str], bool]]:
     models = [doc] if isinstance(doc, dict) and "datasets" in doc else None
     if not isinstance(models, list):
         return None
-    metrics: Set[str] = set()
+    metrics = {}
     datasets = False
     for model in models:
         if not isinstance(model, dict):
@@ -403,7 +415,10 @@ def _declared_objects(yaml_path: str) -> Optional[tuple[Set[str], bool]]:
         datasets = datasets or bool(model.get("datasets"))
         for metric in model.get("metrics") or []:
             if isinstance(metric, dict) and str(metric.get("name") or "").strip():
-                metrics.add(str(metric["name"]).strip())
+                hidden = (metric.get("extended_metadata") or {}).get("hidden") is True
+                context = metric.get("ai_context")
+                has_context = bool(context.strip() if isinstance(context, str) else context)
+                metrics[str(metric["name"]).strip()] = (hidden, has_context)
     return metrics, datasets
 
 

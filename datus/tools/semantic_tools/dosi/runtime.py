@@ -282,8 +282,11 @@ class DosiRuntime:
         path: Optional[List[str]] = None,
         limit: int = 100,
         offset: int = 0,
+        include_hidden: bool = False,
     ) -> List[MetricDefinition]:
-        return await asyncio.to_thread(self.list_metrics_sync, path=path, limit=limit, offset=offset)
+        return await asyncio.to_thread(
+            self.list_metrics_sync, path=path, limit=limit, offset=offset, include_hidden=include_hidden
+        )
 
     def list_metrics_sync(
         self,

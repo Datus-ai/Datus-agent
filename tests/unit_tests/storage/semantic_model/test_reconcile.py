@@ -396,6 +396,34 @@ def test_unversioned_digest_reprojects_context_once(project):
     assert reconcile_semantic_artifacts(config).synced_files == []
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"ai_context": {"synonyms": ["Purchases"]}},
+        {"extended_metadata": {"hidden": True}},
+    ],
+    ids=["missing-context", "missing-hidden"],
+)
+def test_missing_state_reprojects_stale_metric_metadata(project, metadata):
+    config, root = project
+    path = (root / DATASOURCE / "orders.yml").resolve()
+    doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
+    doc["metrics"][0].update(metadata, expression={"sql": "COUNT(*)"})
+    path.write_text(yaml.safe_dump(doc))
+    _fake_sync(config)(str(path))
+    _state_file(config).unlink()
+
+    result = reconcile_semantic_artifacts(config)
+    assert result.synced_files == [str(path)], result.failures
+    (row,) = MetricRAG(config).list_artifact_rows(str(path))
+    assert json.loads(row["ai_context_json"] or "null") == metadata.get("ai_context")
+    assert row["is_hidden"] is metadata.get("extended_metadata", {}).get("hidden", False)
+    assert load_digests(config, DATASOURCE) == {str(path): file_digest(path)}
+
+    _state_file(config).unlink()
+    assert reconcile_semantic_artifacts(config).synced_files == []
+
+
 def test_an_untouched_file_is_not_re_projected(project):
     agent_config, root = project
     _seed(agent_config, root)
