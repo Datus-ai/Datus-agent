@@ -253,8 +253,16 @@ class TestAPIChatN9:
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
         assert sid in [s["session_id"] for s in body["data"].get("sessions", [])]
 
+        renamed = await chat_client.put(f"/api/v1/chat/sessions/{sid}", json={"display_name": "School counts"})
+        assert renamed.json()["success"] is True
+        sessions = (await chat_client.get("/api/v1/chat/sessions")).json()["data"]["sessions"]
+        item = next(row for row in sessions if row["session_id"] == sid)
+        assert item["display_name"] == "School counts"
+        assert item["user_query"] == "How many schools are there in total?"
+
         # history
         body = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
+        assert body["data"]["display_name"] == "School counts"
         assert body["success"] is True
         roles = [m["role"] for m in body["data"].get("messages", [])]
         assert "user" in roles and "assistant" in roles

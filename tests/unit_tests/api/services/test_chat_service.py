@@ -523,6 +523,7 @@ class TestChatServiceGetHistory:
     def _patch_messages(self, raw_messages: list[dict]) -> AbstractContextManager[MagicMock]:
         fake_sm = MagicMock()
         fake_sm.get_session_messages.return_value = raw_messages
+        fake_sm.load_session_meta.return_value = None
         return patch("datus.api.services.chat_service.SessionManager", return_value=fake_sm)
 
     @pytest.mark.parametrize("dialect", ["databricks", "sqlite"])
