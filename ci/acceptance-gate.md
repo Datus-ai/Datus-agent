@@ -63,7 +63,13 @@ Admission checks each changed operation against its own cases and looks for an
 assertion in the test body. For files without a matching operation, admission
 checks the integration or impact rule and reviewers verify the behavior.
 
-For edits with no behavior change, explain why on every non-merge commit
+Changes to a mapped operation always require evidence from its base revision.
+Adding a case to the mapping does not replace that evidence in the same PR.
+For a rename or move, keep the test body, decorators and parameter IDs intact
+and update the binding in its existing group. The summary shows binding changes.
+Dropping a registered test's nightly marker requires another scheduled case.
+
+For other edits with no behavior change, explain why on every non-merge commit
 touching the file. Generic reasons, new surfaces and detected authorization
 or tenant changes cannot use this exemption.
 

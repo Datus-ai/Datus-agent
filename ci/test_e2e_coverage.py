@@ -44,7 +44,7 @@ class CoverageReview(unittest.TestCase):
         self.test_file = Path("tests/integration/test_api.py")
         self.test_file.parent.mkdir(parents=True)
         self.test_file.write_text(
-            "import pytest\npytestmark = pytest.mark.acceptance\n\ndef test_name(): assert 2 + 2 == 4\ndef test_other(): assert True\n"
+            "import pytest\npytestmark = pytest.mark.acceptance\n\ndef test_name(): assert 2 + 2 == 4\ndef test_other(): assert 3 + 3 == 6\n"
         )
         self.case = str(self.test_file) + "::test_name"
         self.other = str(self.test_file) + "::test_other"
@@ -68,6 +68,7 @@ class CoverageReview(unittest.TestCase):
                 "core_nodeids": [],
             },
         }
+        self.registry = registry
         registry.parent.mkdir(parents=True)
         registry.write_text(yaml.safe_dump(data))
         self.base = self.commit("existing endpoint")
@@ -87,7 +88,39 @@ class CoverageReview(unittest.TestCase):
         self.assertIn("Operation", summary)
         self.assertIn("PR execution", summary)
 
+    def test_mapped_operation_cannot_be_exempted(self):
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            self.plan("edit\n\nNightly-Exempt: Normalize existing title spacing")
+
+    def test_swapping_cases_in_the_same_owner_fails(self):
+        self.registry.write_text(self.registry.read_text().replace(self.case, self.other))
+        with self.assertRaisesRegex(ValueError, "lost baseline case"):
+            self.plan("swap\n\nE2E-Covers: " + self.other)
+        self.assertIn(self.case, Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
+
+    def test_expanding_a_binding_does_not_replace_the_baseline(self):
+        mapping = yaml.safe_load(self.registry.read_text())
+        group = gate.flows(mapping)["account"]
+        group["pr_operations"]["rename"]["cases"].append(self.other)
+        self.registry.write_text(yaml.safe_dump(mapping))
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            self.plan("extend\n\nE2E-Covers: " + self.other)
+        self.assertIn(self.case, self.plan("cite baseline\n\nE2E-Covers: " + self.case)["run"])
+
+    def test_equivalent_test_rename_preserves_coverage(self):
+        renamed = self.case.replace("test_name", "test_renamed")
+        self.registry.write_text(self.registry.read_text().replace(self.case, renamed))
+        self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_renamed"))
+        self.assertEqual(self.plan("rename test")["run"], [renamed])
+        self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "1 + 1 == 2"))
+        with self.assertRaisesRegex(ValueError, "lost baseline case"):
+            self.plan("replace assertion during rename")
+
+    def edit_unmapped_helper(self):
+        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\ndef label(): return 'changed'\n")
+
     def test_specific_exemption_is_visible(self):
+        self.edit_unmapped_helper()
         self.assertEqual(
             self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing | only"), {"run": [], "nightly": []}
         )
@@ -109,9 +142,17 @@ class CoverageReview(unittest.TestCase):
 
     def test_retired_unmapped_case_needs_replacement(self):
         self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\n")
-        self.test_file.write_text(self.test_file.read_text().replace("def test_other(): assert True", ""))
+        self.test_file.write_text(self.test_file.read_text().replace("def test_other(): assert 3 + 3 == 6", ""))
         with self.assertRaisesRegex(ValueError, "removed case"):
             self.plan("drop sibling")
+
+    def test_placeholder_cannot_satisfy_a_new_route(self):
+        self.source.write_text(
+            self.git("show", "HEAD:" + str(self.source)) + "\n@router.get('/new')\ndef preview(): return 1\n"
+        )
+        self.test_file.write_text(self.test_file.read_text() + "\ndef test_preview(): pass\n")
+        with self.assertRaisesRegex(ValueError, "empty test"):
+            self.plan("empty new test")
 
     def test_empty_mapped_test_is_not_evidence(self):
         self.test_file.write_text(self.test_file.read_text().replace("assert 2 + 2 == 4", "pass"))
@@ -191,7 +232,7 @@ class CoverageReview(unittest.TestCase):
         self.assertEqual(self.plan("new variant")["run"], [self.case + "[2]"])
         registry = Path(MAP_PATH)
         registry.write_text(registry.read_text().replace(self.case, self.case + "[1]"))
-        with self.assertRaisesRegex(ValueError, "rename needs"):
+        with self.assertRaisesRegex(ValueError, "lost baseline case"):
             self.plan("narrow binding")
 
     def test_pr_admission_uses_actual_merge_parent(self):
@@ -205,7 +246,8 @@ class CoverageReview(unittest.TestCase):
             gate.plan(self.base, merged)
         output = Path("plan.json")
         command = [sys.executable, gate.__file__, "--head", merged, "--out", str(output), "--pr-head"]
-        subprocess.run([*command, pr], check=True, capture_output=True)
+        env = {**os.environ, "GITHUB_OUTPUT": str(Path(".git") / "outputs")}
+        subprocess.run([*command, pr], check=True, capture_output=True, env=env)
         self.assertIn(self.case, output.read_text())
         wrong_head = subprocess.run([*command, main], capture_output=True, text=True)
         self.assertNotEqual(wrong_head.returncode, 0)
@@ -228,10 +270,27 @@ class CoverageReview(unittest.TestCase):
             gate.validate_case(mapping, path + "::test_unselected", {"nightly"})
 
     def test_queue_fallback_keeps_only_valid_commit_exemptions(self):
+        self.edit_unmapped_helper()
         with patch.dict(
             os.environ, GITHUB_EVENT_NAME="merge_group", QUEUE_REF="gh-readonly-queue/main/pr-42-abc", QUEUED_PR_HEAD=""
         ):
             self.assertEqual(self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing")["run"], [])
             self.source.write_text(self.source.read_text().replace("'changed'", "'new'"))
-            with self.assertRaisesRegex(ValueError, "rename needs"):
+            with self.assertRaisesRegex(ValueError, "owner-matched"):
                 self.plan("unexempt change")
+
+    def test_losing_nightly_mark_requires_scheduled_replacement(self):
+        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\n")
+        mapping = yaml.safe_load(self.registry.read_text())
+        gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [str(self.test_file)]}
+        self.registry.write_text(yaml.safe_dump(mapping))
+        original = self.test_file.read_text()
+        self.test_file.write_text(original.replace("def test_other", "@pytest.mark.nightly\ndef test_other"))
+        self.base = self.commit("daily coverage")
+        self.test_file.write_text(original)
+        with self.assertRaisesRegex(ValueError, "removed case"):
+            self.plan("drop marker")
+        with self.assertRaisesRegex(ValueError, "removed case"):
+            self.plan("local citation\n\nE2E-Covers: " + self.other)
+        self.test_file.write_text(original + "\n@pytest.mark.nightly\ndef test_new(): assert 1 + 1 == 2\n")
+        self.assertEqual(self.plan("new scheduled case")["nightly"], [str(self.test_file) + "::test_new"])

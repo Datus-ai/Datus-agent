@@ -13,10 +13,14 @@ from pathlib import Path
 
 from e2e_coverage import (
     case_marks,
+    case_signature,
     changed_symbols,
+    mapped_changes,
     operation_map,
+    pin_operations,
     protected,
     publish,
+    reject_placeholder,
     require_assertion,
     review_sources,
     symbols,
@@ -214,7 +218,8 @@ def flows(mapping):
 
 
 def flow_refs(flow, layer):
-    return flow.get("coverage", {}).get(layer, {}).get("nodeids", [])
+    coverage = flow.get("coverage", {}).get(layer, {})
+    return coverage.get("nodeids", []) + coverage.get("required_e2e", [])
 
 
 def bind(current, previous, new, surfaces):
@@ -441,6 +446,7 @@ def _plan(base, head, rows):
             ),
         )
     )
+    bound_paths = mapped_changes(changed, {**old, **actual})
     requests = {}
     exempt = exempt_paths(trailer_base, trailer_head, details=requests)
     for path, reasons in requests.items():
@@ -451,6 +457,7 @@ def _plan(base, head, rows):
             raise ValueError(f"{path}: Nightly-Exempt needs a specific reason, got {reason}")
         if (
             path in surfaces
+            or path in bound_paths
             or path in owners.values()
             or any(protected(name, "") for name in changed.get(path, ()))
             or protected(path, git("--literal-pathspecs", "diff", "-U0", base, head, "--", path).decode())
@@ -472,6 +479,17 @@ def _plan(base, head, rows):
             raise ValueError(f"{ref}: expected a registered E2E test path and exact pytest ID")
         return case_marks(ref, definitions(revision, path), variant_ids)
 
+    def equivalent(old_ref: str, new_ref: str) -> bool:
+        old_name = old_ref.partition("[")[0]
+        new_name = new_ref.partition("[")[0]
+        old_path = old_name.partition("::")[0]
+        new_path = new_name.partition("::")[0]
+        if old_name in definitions(head, old_path) or new_name in definitions(base, new_path):
+            return False
+        return case_signature(old_ref, tree(base, old_path), definitions(base, old_path)[old_name]) == case_signature(
+            new_ref, tree(head, new_path), definitions(head, new_path)[new_name]
+        )
+
     # A trailer cannot make a newly introduced case look like existing coverage.
     for ref in sorted(claims):
         marks(base, ref)
@@ -484,13 +502,19 @@ def _plan(base, head, rows):
             validate_operation(current, key, path, ref)
             require_assertion(ref, tree(head, ref.partition("::")[0]))
             validate_case(current, ref, marks(head, ref))
-            if old.get((source, key)) != refs:
-                rows.append((source, key, ref, "Mapped"))
+        if (source, key) not in old:
+            rows.append((source, key, ", ".join(sorted(refs)), "Mapped"))
+    for source, key in old.keys() - actual.keys():
+        path, _, symbol = source.partition("::")
+        if symbol in symbols(tree(head, path)):
+            raise ValueError(f"{source}: lost operation binding {key}")
+    required = pin_operations(old, actual, equivalent, rows)
     selected = bind(current, previous, new, surfaces)
     reused = bind(current, current, claimed, {})
     for tier in selected:
         selected[tier] = sorted(set(selected[tier]) | set(reused[tier]))
         for ref in selected[tier]:
+            reject_placeholder(ref, tree(head, ref.partition("::")[0]))
             validate_case(current, ref, marks(head, ref))
             rows.append(
                 (
@@ -502,15 +526,19 @@ def _plan(base, head, rows):
             )
     evidence = set(new) | claims
     moved = git("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, head, "--").decode().split("\0")
-    replacements = {
-        ref: {case for case in evidence if same_owner(previous, current, ref, case)}
-        for ref in retired
-        if registered_test(previous, ref)
-    }
+    replacements = {}
+    for ref in sorted(retired):
+        if not registered_test(previous, ref):
+            continue
+        path = ref.partition("::")[0]
+        old_marks, _ = definitions(base, path)[ref.partition("[")[0]]
+        # A local-only citation cannot replace a retired daily test.
+        candidates = selected["nightly"] if "nightly" in old_marks else evidence
+        replacements[ref] = {case for case in candidates if case != ref and same_owner(previous, current, ref, case)}
     review_sources(
         changed,
         old,
-        actual,
+        required,
         evidence,
         lambda path, case: (
             matches_source(current, path, case) or (not file_at(head, path) and matches_source(previous, path, case))
@@ -530,7 +558,7 @@ def removed_cases(path, before, after):
     for ref in prior.keys() & current.keys():
         old_marks, old = prior[ref]
         marks, params = current[ref]
-        if (marks - old_marks) & {"skip", "quarantine", "xfail"}:
+        if ("nightly" in old_marks and "nightly" not in marks) or (marks - old_marks) & {"skip", "quarantine", "xfail"}:
             removed.add(ref)
         if old and [ast.dump(p) for p in old] != [ast.dump(p) for p in params]:
             try:

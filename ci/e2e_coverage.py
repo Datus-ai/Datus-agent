@@ -1,8 +1,10 @@
 """Review the PR's operation evidence without importing product or test modules."""
 
 import ast
+import copy
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -121,8 +123,7 @@ def case_marks(case, definitions, variants):
     return marks
 
 
-def require_assertion(case, tree):
-    """Require a concrete witness in a mapped test, including pytest.raises."""
+def case_node(case: str, tree: ast.Module) -> ast.FunctionDef | ast.AsyncFunctionDef:
     parts = case.partition("[")[0].split("::")[1:]
     node = tree
     for name in parts:
@@ -134,12 +135,69 @@ def require_assertion(case, tree):
         if len(matches) != 1:
             raise ValueError(f"{case}: ambiguous or missing test declaration")
         node = matches[0]
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise ValueError(f"{case}: expected a test function")
+    return node
+
+
+def case_signature(case: str, tree: ast.Module, definition: tuple) -> tuple:
+    """Ignore only the name and location when checking a moved test."""
+    node = copy.copy(case_node(case, tree))
+    node.name = "test"
+    marks, params = definition
+    return ast.dump(node), marks, tuple(map(ast.dump, params)), case.partition("[")[1:]
+
+
+def reject_placeholder(case: str, tree: ast.Module) -> None:
+    body = case_node(case, tree).body
+    if all(
+        isinstance(stmt, ast.Pass) or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+        for stmt in body
+    ):
+        raise ValueError(f"{case}: empty test cannot supply coverage evidence")
+
+
+def require_assertion(case, tree):
+    """Require a concrete witness in a mapped test, including pytest.raises."""
+    node = case_node(case, tree)
     for child in ast.walk(node):
         if isinstance(child, ast.Assert) and not isinstance(child.test, ast.Constant):
             return
         if isinstance(child, ast.Call) and ast.unparse(child.func).startswith(("pytest.raises", "self.assert")):
             return
     raise ValueError(f"{case}: mapped operation needs an assertion in the test body")
+
+
+def mapped_changes(changed: dict, bindings: dict) -> set[str]:
+    paths = set()
+    for source, _ in bindings:
+        path, _, symbol = source.partition("::")
+        if symbol in changed.get(path, ()):
+            paths.add(path)
+    return paths
+
+
+def pin_operations(old: dict, current: dict, equivalent: Callable[[str, str], bool], rows: list) -> dict:
+    """Keep the base contract for this PR, even if the PR also expands it."""
+    before = {key: refs for (_, key), refs in old.items()}
+    after = {key: refs for (_, key), refs in current.items()}
+    required = {}
+    for key, refs in after.items():
+        prior = before.get(key, set())
+        added = refs - prior
+        required[key] = prior & refs if prior else refs
+        for ref in sorted(prior - refs):
+            moves = [new for new in added if equivalent(ref, new)]
+            if len(moves) != 1:
+                rows.append((ref, key, ", ".join(sorted(refs)), "Removed"))
+                raise ValueError(f"{key}: lost baseline case {ref}. Keep it or move the same test.")
+            replacement = moves[0]
+            required[key].add(replacement)
+            added.remove(replacement)
+            rows.append((ref, key, replacement, "Moved"))
+        for ref in sorted(added):
+            rows.append((ref.partition("::")[0], key, ref, "Added"))
+    return {(source, key): required[key] for source, key in current}
 
 
 def review_sources(changed, old, current, evidence, owners, exempt, rows, retired, moved):
