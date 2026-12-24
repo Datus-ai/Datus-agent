@@ -54,6 +54,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     if: github.event_name == 'merge_group'
     uses: ./.github/workflows/e2e-admission.yml
 

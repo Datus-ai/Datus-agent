@@ -334,8 +334,16 @@ Merge Queue checks the generated tool catalog and the assembled coverage map
 on the merged tree. The consistency job needs only PyYAML and records both
 results in `ci/merge-queue-results.json`. A separate E2E admission job validates
 operation bindings and recomputes the plan on the merged tree. For squash
-merges, admission recovers the original PR trailers only if merging that PR
-onto the queue base reproduces the queued tree. Local cases may reuse a
+merges, an isolated job reads the verifier from the queue base. It checks
+the live queue ref against the event commit and verifies the entry's base
+and PR revision before returning a pinned SHA. Only that job has Actions
+read access within E2E admission. The selector fetches the exact SHA and
+recovers its trailers only if the merge reproduces the queue tree. If the
+base lacks the verifier or recovery fails, the selector validates the queue
+commits' own trailers using the usual per-file rules. A squash that drops
+the only valid declaration may still require a new case or a corrected trailer.
+
+Local cases may reuse a
 successful PR execution with the same PR head, base commit, merged tree and
 plan digest. Admission checks the latest matching workflow run, execution
 step and unexpired plan artifact for that attempt. If evidence is missing,

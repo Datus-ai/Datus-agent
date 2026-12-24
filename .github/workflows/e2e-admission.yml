@@ -3,10 +3,42 @@ on:
   workflow_call:
 permissions:
   contents: read
-  actions: read
 
 jobs:
+  queue-proof:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.lookup.outputs.head }}
+      verified: ${{ steps.lookup.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+          sparse-checkout: ci/queue_evidence.py
+          sparse-checkout-cone-mode: false
+      - name: Read queue evidence with the verifier from the trusted base
+        id: lookup
+        if: hashFiles('ci/queue_evidence.py') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_BRANCH: ${{ github.event.merge_group.base_ref }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: python3 -I -S ci/queue_evidence.py --lookup
+
   admission:
+    needs: queue-proof
+    permissions:
+      contents: read
+    if: ${{ !cancelled() }}
     name: E2E admission
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -27,7 +59,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUED_PR_HEAD: ${{ needs.queue-proof.outputs.head }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           python ci/e2e_admission.py --base "$BASE_SHA" --pr-head "$PR_HEAD_SHA" \
@@ -36,11 +68,9 @@ jobs:
         id: evidence
         if: steps.select.outputs.run == 'true'
         env:
-          GH_TOKEN: ${{ github.event_name == 'merge_group' && github.token || '' }}
+          VERIFIED_PROOF: ${{ needs.queue-proof.outputs.verified }}
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
-          QUEUE_BRANCH: ${{ github.event.merge_group.base_ref }}
           PR_HEAD: ${{ steps.select.outputs.pr_head }}
-          PR_NUMBER: ${{ steps.select.outputs.pr_number }}
         run: python ci/queue_evidence.py "$RUNNER_TEMP/e2e-plan.json"
       - uses: astral-sh/setup-uv@v5
         if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'

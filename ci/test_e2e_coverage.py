@@ -217,3 +217,21 @@ class CoverageReview(unittest.TestCase):
         with patch.object(gate, "daily_exclusions", return_value={self.case}):
             with self.assertRaisesRegex(ValueError, "scheduled out"):
                 gate.validate_case(mapping, self.case, {"nightly"})
+
+    def test_dedicated_suite_requires_a_selected_case(self):
+        mapping = gate.load_git_map(self.base)
+        path = "tests/integration/plugins/test_sql_policy_plugin.py"
+        gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [path]}
+        selected = path + "::test_managed_sql_policy_enforces_sql_semantic_and_api_reads"
+        gate.validate_case(mapping, selected, {"nightly"})
+        with self.assertRaisesRegex(ValueError, "dedicated daily"):
+            gate.validate_case(mapping, path + "::test_unselected", {"nightly"})
+
+    def test_queue_fallback_keeps_only_valid_commit_exemptions(self):
+        with patch.dict(
+            os.environ, GITHUB_EVENT_NAME="merge_group", QUEUE_REF="gh-readonly-queue/main/pr-42-abc", QUEUED_PR_HEAD=""
+        ):
+            self.assertEqual(self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing")["run"], [])
+            self.source.write_text(self.source.read_text().replace("'changed'", "'new'"))
+            with self.assertRaisesRegex(ValueError, "rename needs"):
+                self.plan("unexempt change")

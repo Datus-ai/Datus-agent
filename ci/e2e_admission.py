@@ -347,6 +347,35 @@ def validate_case(mapping, case, marks):
         raise ValueError(f"{case}: no scheduled Nightly marker or root")
     if registered(case, daily_exclusions()):
         raise ValueError(f"{case}: scheduled out of daily Nightly")
+    dedicated, commands = dedicated_selection()
+    if "provider_health" not in marks and registered(case, dedicated):
+        if not any(registered(case, selected) and not registered(case, omitted) for selected, omitted in commands):
+            raise ValueError(f"{case}: not selected by a dedicated daily Nightly command")
+
+
+@cache
+def dedicated_selection():
+    """Inspect the same dedicated pytest targets that replace broad collection."""
+    script = Path(__file__).with_name("run-nightly-tests.sh").read_text()
+    block = script.split("NIGHTLY_DEDICATED_SUITE_DESELECTS=(", 1)[1].split("\n)", 1)[0]
+    options = shlex.split(block, comments=True)
+    dedicated = {path for flag, path in zip(options, options[1:], strict=False) if flag == "--deselect"}
+    commands = []
+    for line in script.replace("\\\n", " ").splitlines():
+        if not line.lstrip().startswith(("run_logged ", "run_compose_suite ")) or " pytest " not in line:
+            continue
+        # The filtered Superset command runs only in targeted product validation.
+        if "$DASHBOARD_MARK_EXPR" in line:
+            continue
+        tokens = shlex.split(line, comments=True)
+        args = tokens[tokens.index("pytest") + 1 :]
+        selected, omitted = set(), set()
+        for previous, arg in zip(["pytest", *args], args, strict=False):
+            if arg.startswith(("tests/integration/", "tests/regression/")):
+                (omitted if previous in {"--deselect", "--ignore"} else selected).add(arg)
+        if selected:
+            commands.append((selected, omitted))
+    return dedicated, commands
 
 
 @cache
@@ -414,8 +443,6 @@ def _plan(base, head, rows):
     )
     requests = {}
     exempt = exempt_paths(trailer_base, trailer_head, details=requests)
-    if os.getenv("GITHUB_EVENT_NAME") == "merge_group" and os.getenv("QUEUE_REF") and trailer_head == head:
-        exempt.clear()
     for path, reasons in requests.items():
         if path not in changed and path not in owners.values():
             continue

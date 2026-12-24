@@ -73,5 +73,7 @@ Nightly-Exempt: Reformat log messages without changing response fields
 
 Review the E2E coverage table in the Actions summary. PR-local cases must
 execute and pass. Scheduled evidence is checked statically and runs during
-Nightly. Reproduce the plan with
+Nightly. For suites excluded from broad daily collection, check that the
+dedicated pytest command in `ci/run-nightly-tests.sh` selects the cited case.
+Reproduce the plan with
 `python ci/e2e_admission.py --base origin/main --head HEAD --out /tmp/e2e-plan.json`.

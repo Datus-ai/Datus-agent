@@ -18,13 +18,11 @@ def declaration_range(base, head):
     # declarations when merging that PR on the queue base reproduces this tree.
     if os.getenv("GITHUB_EVENT_NAME") != "merge_group":
         return base, head
-    match = re.fullmatch(r"(?:refs/heads/)?gh-readonly-queue/.+/pr-([1-9]\d*)-[a-f0-9]+", os.getenv("QUEUE_REF", ""))
-    if not match:
+    pr_head = os.getenv("QUEUED_PR_HEAD", "")
+    if not re.fullmatch(r"[a-f0-9]{40}", pr_head):
         return base, head
-    number = match[1]
     try:
-        git("fetch", "--no-tags", "origin", f"refs/pull/{number}/head")
-        pr_head = git("rev-parse", "FETCH_HEAD")
+        git("fetch", "--no-tags", "origin", pr_head)
         if git("merge-tree", "--write-tree", base, pr_head) != git("rev-parse", head + "^{tree}"):
             return base, head
         ancestor = git("merge-base", base, pr_head)
@@ -33,7 +31,7 @@ def declaration_range(base, head):
         return base, head
     if output := os.getenv("GITHUB_OUTPUT"):
         with Path(output).open("a") as stream:
-            print(f"pr_number={number}\npr_head={pr_head}", file=stream)
+            print(f"pr_head={pr_head}", file=stream)
     return ancestor, pr_head
 
 
@@ -42,7 +40,7 @@ def proof_name(base, tree, plan):
     return f"e2e-{base}-{tree}-{digest}"
 
 
-def verified_run(api, number, head, branch, proof):
+def verified_run(api, number, head, branch):
     runs = api(f"workflows/code-quality.yml/runs?event=pull_request&head_sha={head}&per_page=50")["workflow_runs"]
     for run in runs:
         if (
@@ -65,8 +63,12 @@ def verified_run(api, number, head, branch, proof):
         if not executed:
             return None
         artifacts = api(source + "/artifacts?per_page=100")["artifacts"]
-        if any(a["name"] == f"{proof}-{run['run_attempt']}" and not a["expired"] for a in artifacts):
-            return run["id"]
+        for artifact in artifacts:
+            name = artifact["name"]
+            if not artifact["expired"] and re.fullmatch(
+                r"e2e-[a-f0-9]{40}-[a-f0-9]{40}-[a-f0-9]{64}-" + str(int(run["run_attempt"])), name
+            ):
+                return name.rsplit("-", 1)[0]
         return None
     return None
 
@@ -79,28 +81,75 @@ def lookup(path):
     )
 
 
+def pinned_head(repository, base, head):
+    # The queue ref suffix is the base SHA. Only trust the active entry for
+    # this exact queue commit, never a later revision of the same PR.
+    pr = repository["pullRequest"]
+    entry = pr["mergeQueueEntry"]
+    if not entry or repository["ref"]["target"]["oid"] != head:
+        return None
+    if entry["baseCommit"]["oid"] != base or entry["headCommit"]["oid"] != pr["headRefOid"]:
+        return None
+    return entry["headCommit"]["oid"]
+
+
+def queue_lookup():
+    ref = os.environ["QUEUE_REF"].removeprefix("refs/heads/")
+    base = os.environ["QUEUE_BASE"]
+    branch = os.environ["QUEUE_BRANCH"].removeprefix("refs/heads/")
+    match = re.fullmatch(r"gh-readonly-queue/" + re.escape(branch) + r"/pr-([1-9]\d*)-" + base, ref)
+    if not match:
+        return
+    number = match[1]
+    query = """
+    query($owner:String!, $repo:String!, $ref:String!, $number:Int!) {
+      repository(owner:$owner, name:$repo) {
+        ref(qualifiedName:$ref) { target { oid } }
+        pullRequest(number:$number) {
+          headRefOid
+          mergeQueueEntry { baseCommit { oid } headCommit { oid } }
+        }
+      }
+    }
+    """
+    owner, repo = os.environ["GITHUB_REPOSITORY"].split("/")
+    command = [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        "query=" + query,
+        "-f",
+        "owner=" + owner,
+        "-f",
+        "repo=" + repo,
+        "-f",
+        "ref=refs/heads/" + ref,
+        "-F",
+        "number=" + number,
+    ]
+    data = json.loads(subprocess.check_output(command, timeout=12))
+    pinned = pinned_head(data["data"]["repository"], base, os.environ["GITHUB_SHA"])
+    if not pinned or not re.fullmatch(r"[a-f0-9]{40}", pinned):
+        return
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+        print(f"head={pinned}", file=out, flush=True)
+        proof = verified_run(lookup, number, pinned, branch)
+        if proof:
+            print(f"verified={proof}", file=out)
+
+
 def main(path):
     queue = os.environ["GITHUB_EVENT_NAME"] == "merge_group"
     base = os.environ["QUEUE_BASE"] if queue else git("rev-parse", "HEAD^1")
     proof = proof_name(base, git("rev-parse", "HEAD^{tree}"), Path(path).read_bytes())
-    reused = None
-    if queue and os.getenv("PR_NUMBER") and os.getenv("PR_HEAD"):
-        try:
-            reused = verified_run(
-                lookup,
-                os.environ["PR_NUMBER"],
-                os.environ["PR_HEAD"],
-                os.environ["QUEUE_BRANCH"].removeprefix("refs/heads/"),
-                proof,
-            )
-        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
-            print("No verifiable PR evidence. Running the selected cases.")
+    reused = queue and os.getenv("PR_HEAD") and os.getenv("VERIFIED_PROOF") == proof
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"proof={proof}\nreuse={'true' if reused else 'false'}", file=out)
     if queue:
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
             print(
-                f"Reused successful PR execution from run {reused} for the identical tree and plan."
+                "Reused successful PR execution for the identical tree and plan."
                 if reused
                 else "Running the selected local cases on the queue tree.",
                 file=summary,
@@ -108,4 +157,10 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--lookup":
+        try:
+            queue_lookup()
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            print("No verifiable PR evidence. Checking the queued declarations and running local cases.")
+    else:
+        main(sys.argv[1])
