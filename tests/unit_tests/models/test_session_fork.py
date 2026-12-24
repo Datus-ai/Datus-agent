@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,9 +8,9 @@ import pytest
 from datus.api.services.chat_service import ChatService
 from datus.api.services.chat_task_manager import ChatTaskManager
 from datus.api.services.history_pagination import get_history_content, get_history_page
-from datus.models.history_archive import HistoryArchiveReadError
+from datus.models.history_archive import HistoryArchive, HistoryArchiveReadError
 from datus.models.session_fork import SessionNotReady, fork_session
-from datus.models.session_manager import SessionManager
+from datus.models.session_manager import SessionManager, _open_sqlite
 from datus.utils.tool_archive import ToolArchive
 
 
@@ -147,3 +148,93 @@ async def test_late_writes_and_unsafe_paths_never_publish(tmp_path, monkeypatch)
         fork_session(manager, "chat", "other", "label")
     assert manager.list_sessions() == ["chat"]
     manager.close_all_sessions()
+
+
+@pytest.mark.asyncio
+async def test_escaped_private_resources_survive_source_removal(tmp_path):
+    root = tmp_path / "\u4ed3\u5e93"
+    manager = SessionManager(session_dir=str(root))
+    chat = manager.get_session("source")
+    data = root / "source" / "data"
+    marker = ToolArchive("test", "source", base_dir=data).archive("secret", 1, "output")
+    dump = data / "history_1.jsonl"
+    binary = data / "payload.raw"
+    binary.write_bytes(b"\xff" + str(data).encode())
+    payload = binary.read_bytes()
+    user = {"role": "user", "content": f"Literal {marker}"}
+    reply = {"role": "assistant", "content": marker}
+    dump.write_text(json.dumps(user) + "\n" + json.dumps(reply) + "\n")
+    dump.chmod(0o600)
+    binary.chmod(0o400)
+
+    await chat.add_items([user, reply])
+    summary = f"Full session history (JSONL): {json.dumps(str(dump))}"
+    await chat.replace_items([{"role": "assistant", "content": summary}])
+    await chat.add_items([user, reply])
+    manager.close_all_sessions()
+    # Exercise escaped SQLite encoding as well as the nested JSON literal.
+    with _open_sqlite(root / "source.db") as db:
+        db.execute(
+            "UPDATE agent_messages SET message_data=? WHERE id=(SELECT max(id) FROM agent_messages)",
+            (json.dumps(reply),),
+        )
+
+    previous = os.umask(0o022)
+    try:
+        fork_session(manager, "source", "destination", "copy")
+    finally:
+        os.umask(previous)
+    manager.delete_session("source")
+
+    dest = root / "destination" / "data"
+    copied = await manager.get_session("destination").get_items()
+    restored = Path(json.loads(copied[0]["content"].split(": ", 1)[1]))
+    assert restored == dest / dump.name
+    assert copied[1] == user
+    expected = marker.replace(str(data), str(dest))
+    assert copied[2]["content"] == expected
+    assert [json.loads(line) for line in restored.read_text().splitlines()] == [user, {**reply, "content": expected}]
+    saved = next(dest.glob("*.txt"))
+    assert saved.read_text() == "secret"
+    assert (dest / binary.name).read_bytes() == payload
+    assert (dest / binary.name).stat().st_mode & 0o777 == 0o400
+    assert restored.stat().st_mode & 0o777 == 0o600
+    assert saved.stat().st_mode & 0o777 == 0o600
+    with _open_sqlite(root / "destination.db") as db:
+        archive = HistoryArchive(db, root / "destination.db", "destination")
+        messages = [json.loads(raw) for _, raw, _, _ in archive.archived_rows(1, archive.hidden_through)]
+        assert messages == [user, {**reply, "content": expected}]
+    manager.close_all_sessions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("competitor", ["database", "extra", "replacement"])
+async def test_publication_conflict_removes_only_our_files(tmp_path, monkeypatch, competitor):
+    manager = SessionManager(session_dir=str(tmp_path))
+    await manager.get_session("source").add_items(turn(1))
+    manager.close_all_sessions()
+    data = tmp_path / "source" / "data"
+    data.mkdir(parents=True)
+    (data / "result").write_bytes(b"ours")
+    resources = tmp_path / "destination"
+    winner = resources / "data" / "winner"
+
+    def publish(*args):
+        (tmp_path / "destination.db").write_bytes(b"competing database")
+        if competitor == "replacement":
+            resources.rename(tmp_path / "moved")
+            winner.parent.mkdir(parents=True)
+        if competitor != "database":
+            winner.write_bytes(b"competing file")
+        raise FileExistsError("another writer won")
+
+    monkeypatch.setattr("datus.models.session_fork.os.link", publish)
+    with pytest.raises(FileExistsError, match="another writer won"):
+        fork_session(manager, "source", "destination", "copy")
+    assert (tmp_path / "destination.db").read_bytes() == b"competing database"
+    assert not (resources / "data" / "result").exists()
+    if competitor == "database":
+        assert not resources.exists()
+    else:
+        assert winner.read_bytes() == b"competing file"
+    assert not list(tmp_path.glob(".fork-*"))

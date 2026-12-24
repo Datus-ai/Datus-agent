@@ -6,11 +6,14 @@
 
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from datus.models.history_archive import HISTORY_REWRITE_KEY, HISTORY_VERSION_KEY, HistoryArchive, _tool_events
 from datus.models.session_manager import SESSION_DISPLAY_NAME_KEY, SessionManager, _open_sqlite
@@ -36,6 +39,58 @@ def _check_tail(db: sqlite3.Connection, sid: str) -> None:
         raise SessionNotReady("Conversation has no completed reply")
 
 
+def _relocate(raw: str, old: str, new: str) -> str:
+    """Decode the JSON envelope before matching paths, including escaped Unicode."""
+
+    def path(value: str) -> str:
+        if value.startswith(old) and re.match(r"(?:[\w.-]+/)*data/", value[len(old) :]):
+            return new + value[len(old) :]
+        return value
+
+    def quoted(match: re.Match[str]) -> str:
+        try:
+            value = json.loads(match[2])
+        except json.JSONDecodeError:
+            return match[0]
+        updated = path(value)
+        return match[1] + json.dumps(updated, ensure_ascii=False) if updated != value else match[0]
+
+    def visit(value: Any) -> Any:
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, dict):
+            # A user's question can quote a path, even a whole recovery marker.
+            if value.get("type") in ("input_text", "markdown"):
+                return value
+            if value.get("role") == "user":
+                content = value.get("content")
+                if not isinstance(content, list):
+                    return value
+                # Anthropic represents tool outputs as user-role blocks.
+                return {
+                    **value,
+                    "content": [
+                        visit(block) if isinstance(block, dict) and block.get("type") == "tool_result" else block
+                        for block in content
+                    ],
+                }
+            return {key: visit(item) for key, item in value.items()}
+        if not isinstance(value, str):
+            return value
+
+        # Compact summaries contain JSON string literals inside the outer message.
+        text = re.sub(r'(Full session history \(JSONL\): |"archive_path"\s*:\s*)("(?:[^"\\]|\\.)*")', quoted, value)
+        text = re.sub(r"(\[DATUS_ARCHIVED\] path=)([^\r\n]*?)(?= preview=)", lambda m: m[1] + path(m[2]), text)
+        return path(text)
+
+    if not raw.strip():
+        return raw
+
+    item = json.loads(raw)
+    updated = visit(item)
+    return raw if updated == item else json.dumps(updated, ensure_ascii=False)
+
+
 def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
     # Never follow a link out of the user's session tree. Keep content-addressed
     # tool output bytes intact; only compact dumps contain managed references.
@@ -43,7 +98,7 @@ def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
         raise ValueError("Unsafe session data")
     if not source.exists():
         return
-    dest.mkdir(parents=True)
+    dest.mkdir(mode=0o700, parents=True)
     for path in source.iterdir():
         target = dest / path.name
         if path.is_symlink():
@@ -51,12 +106,19 @@ def _copy_data(source: Path, dest: Path, old: str, new: str) -> None:
         if path.is_dir():
             _copy_data(path, target, old, new)
         elif path.is_file():
-            if path.suffix == ".jsonl":
-                with path.open("rb") as reader, target.open("xb") as writer:
+            # Apply the source's owner bits at creation, before the first byte
+            # is written. Never grant group/other access, even with umask 022.
+            mode = path.stat().st_mode & 0o600
+            with (
+                path.open("rb") as reader,
+                open(target, "xb", opener=lambda name, flags, mode=mode: os.open(name, flags, mode)) as writer,
+            ):
+                if path.match("history_*.jsonl"):
                     for line in reader:
-                        writer.write(line.replace(old.encode(), new.encode()))
-            else:
-                shutil.copyfile(path, target)
+                        raw = line.decode("utf-8").rstrip("\r\n")
+                        writer.write((_relocate(raw, old, new) + "\n").encode())
+                else:
+                    shutil.copyfileobj(reader, writer)
 
 
 def _copy_database(source: Path, target: Path, old: str, new: str, title: str | None) -> None:
@@ -104,15 +166,14 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
             db.execute("UPDATE agent_sessions SET created_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP")
             if title is not None:
                 SessionManager._upsert_meta(db, tid, SESSION_DISPLAY_NAME_KEY, title)
+            db.create_function("relocate", 1, lambda raw: _relocate(raw, old, new))
             for table, column in (
                 ("agent_messages", "message_data"),
                 ("chat_message_contents", "contents_json"),
                 ("user_message_context", "context_json"),
             ):
                 if table in tables:
-                    db.execute(
-                        f"UPDATE {table} SET {column}=replace({column},?,?) WHERE instr({column},?)", (old, new, old)
-                    )
+                    db.execute(f"UPDATE {table} SET {column}=relocate({column}) WHERE {column} IS NOT NULL")
 
             # Rebuild offsets, hashes and prompt anchors when absolute archive
             # paths change length. Read each segment through its checksum guard.
@@ -124,7 +185,7 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
                 dest = HistoryArchive(db, target, tid)
                 for _, first, last, _, _ in archive._segments(1, archive.hidden_through):
                     rows = [
-                        (idx, raw.replace(old, new), stamp, turn)
+                        (idx, _relocate(raw, old, new), stamp, turn)
                         for idx, raw, stamp, turn in archive.archived_rows(first, last)
                     ]
                     if not rows or rows[0][0] != first or rows[-1][0] != last:
@@ -152,6 +213,31 @@ def _copy_database(source: Path, target: Path, old: str, new: str, title: str | 
             raise SessionNotReady("Conversation changed during copy")
 
 
+def _rollback_assets(root: Path, owned: dict[Path, os.stat_result]) -> None:
+    """Remove only the entries we staged, leaving competing files and directories intact."""
+
+    def remove(relative: Path) -> None:
+        original = owned.get(relative)
+        if original is None:
+            return
+        entry = root / relative
+        try:
+            current = entry.lstat()
+            if not os.path.samestat(original, current):
+                return
+            if stat.S_ISDIR(current.st_mode):
+                for child in entry.iterdir():
+                    remove(relative / child.name)
+                if not any(entry.iterdir()):
+                    entry.rmdir()
+            elif (original.st_size, original.st_mtime_ns) == (current.st_size, current.st_mtime_ns):
+                entry.unlink()
+        except FileNotFoundError:
+            return
+
+    remove(Path("."))
+
+
 def fork_session(manager: SessionManager, source_id: str, target_id: str, display_name: str) -> None:
     """Publish a snapshot under a host-allocated ID, never overwrite an existing session."""
     for sid in (source_id, target_id):
@@ -169,8 +255,10 @@ def fork_session(manager: SessionManager, source_id: str, target_id: str, displa
         staged = Path(tmp) / target.name
         _copy_database(source, staged, f"{root}/{source_id}/", f"{resources}/", display_name)
         assets = staged.with_suffix("")
-        has_assets = assets.exists()
-        if has_assets:
+        owned = {}
+        if assets.exists():
+            owned = {path.relative_to(assets): path.lstat() for path in assets.rglob("*")}
+            owned[Path(".")] = assets.lstat()
             try:
                 assets.rename(resources)
             except OSError as exc:
@@ -182,6 +270,6 @@ def fork_session(manager: SessionManager, source_id: str, target_id: str, displa
             # self-contained SQLite file last, with exclusive create semantics.
             os.link(staged, target)
         except BaseException:
-            if has_assets and not target.exists():
-                shutil.rmtree(resources)
+            if owned and (not target.exists() or not target.samefile(staged)):
+                _rollback_assets(resources, owned)
             raise
