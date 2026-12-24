@@ -79,6 +79,14 @@ flow_groups:
         gaps: []
 
       - id: data_access.sql_policy_enforcement
+        pr_operations:
+          scoped-reads:
+            sources:
+              - datus/tools/policy_runtime.py::PolicyRuntime.before_sql_read
+              - datus/tools/policy_runtime.py::PolicyRuntime.before_metric_read
+              - datus/tools/policy_runtime.py::PolicyRuntime.validate_context
+            cases:
+              - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
         title: Request-scoped SQL policy enforcement
         priority: p0
         quality_sensitive: true

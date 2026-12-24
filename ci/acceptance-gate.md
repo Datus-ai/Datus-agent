@@ -42,25 +42,36 @@ Cross-repository harness ownership is tracked separately in
 `ci/cross-repo-harness.md`. Datus-agent merge queue acceptance should not replace
 adapter-owned Docker or package/build gates.
 
-### When a change needs no new Nightly scenario
+### How to show coverage in a PR
 
-Add a commit trailer after a blank line with a short reason, for example:
+For changes under `datus/`, add a matching integration or E2E test.
+If an existing case already exercises the changed behavior, cite its exact pytest
+ID in a commit trailer after a blank line. Repeat the trailer for each case.
 
 ```text
-Nightly-Exempt: Internal refactor with unchanged product behavior
+E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
 ```
 
-This waives the incremental admission requirement to supply a new scenario for
-files changed by that commit. In a PR, another non-merge commit that changes
-the same file without a reason cancels the file exemption. This rule also
-applies to coverage maps in merge groups.
+The ID must exist in both revisions. Use a literal `[variant]` when the
+registration covers only that parameter. A new route, tool or flow needs
+a new case. Removing registered cases requires replacement evidence.
 
-For tools and routes in a merge group, other commits may edit unrelated code
-in the same file. The gate compares Python definitions across non-merge
-commits. Every new tool or route in the file must have a single definition
-introduced by an exempt commit that matches the final definition. If a
-non-exempt commit adds or changes one of these handlers, or an intermediate
-definition cannot be parsed, the gate requires case coverage.
+For critical operations, edit `pr_operations` inside the owning flow
+in `ci/harness/coverage-groups/`. Each operation lists `sources` using
+`path.py::Class.method` or `path.py::function` and `cases` using exact pytest IDs.
+Admission checks each changed operation against its own cases and looks for an
+assertion in the test body. For files without a matching operation, admission
+checks the integration or impact rule and reviewers verify the behavior.
 
-The gate still validates and selects any E2E cases you added. Existing CI
-checks and scheduled suites run as usual.
+For edits with no behavior change, explain why on every non-merge commit
+touching the file. Generic reasons, new surfaces and detected authorization
+or tenant changes cannot use this exemption.
+
+```text
+Nightly-Exempt: Reformat log messages without changing response fields
+```
+
+Review the E2E coverage table in the Actions summary. PR-local cases must
+execute and pass. Scheduled evidence is checked statically and runs during
+Nightly. Reproduce the plan with
+`python ci/e2e_admission.py --base origin/main --head HEAD --out /tmp/e2e-plan.json`.

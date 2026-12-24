@@ -93,9 +93,8 @@ within their rule type. An unknown owner, repeated YAML key, duplicate ID or
 invalid file fails validation.
 
 New flows still need a matching new integration or E2E case. PR admission reads
-each revision from Git, including older single-file bases. Any `Nightly-Exempt`
-trailer applies to the particular file declaring the flow, with the existing
-per-commit checks. Run the following check from the repository root before pushing.
+each revision from Git, including older single-file bases. See the [PR evidence guide](../acceptance-gate.md#how-to-show-coverage-in-a-pr)
+for operation bindings, case IDs and exemption scope. Run the following check from the repository root before pushing.
 
 ```sh
 uv run --no-project --with pyyaml python ci/harness/validate_coverage_map.py --strict
@@ -334,10 +333,15 @@ job names so skipped jobs cannot compete with the real PR check contexts.
 Merge Queue checks the generated tool catalog and the assembled coverage map
 on the merged tree. The consistency job needs only PyYAML and records both
 results in `ci/merge-queue-results.json`. A separate E2E admission job validates
-new flows and runs any selected local cases. Both jobs must pass for the
+operation bindings and recomputes the plan on the merged tree. For squash
+merges, admission recovers the original PR trailers only if merging that PR
+onto the queue base reproduces the queued tree. Local cases may reuse a
+successful PR execution with the same PR head, base commit, merged tree and
+plan digest. Admission checks the latest matching workflow run, execution
+step and unexpired plan artifact for that attempt. If evidence is missing,
+the queue runs the selected local cases. Both jobs must pass for the
 required `Merge Queue Gate` check to succeed. Native packages, real services and model quality remain owned by
-Nightly, dedicated acceptance and release validation. No test-result cache is
-introduced. Queue failures remain visible through GitHub checks and run artifacts;
+Nightly, dedicated acceptance and release validation. PR plan artifacts expire after three days. Queue failures remain visible through GitHub checks and run artifacts;
 automatic PR failure comments and Feishu notifications are no longer sent.
 
 ## SQL policy host acceptance

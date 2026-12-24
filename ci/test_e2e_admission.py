@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import e2e_admission as gate
 
+from ci.harness.coverage_map import MAP_PATH
+
 
 class AdmissionTests(unittest.TestCase):
     def test_only_added_method_and_added_parameter_are_selected(self):
@@ -84,7 +86,7 @@ class TestOuter:
             },
         )
 
-    def test_merge_group_keeps_only_unchanged_exempt_surfaces(self):
+    def test_merge_group_never_waives_new_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
 
             def git(*args):
@@ -101,7 +103,7 @@ class TestOuter:
             path = Path("datus/api/chat.py")
             path.parent.mkdir(parents=True)
             path.write_text("DEFAULT = 1\n\n\ndef helper(): return 0\n")
-            registry = Path(gate.MAP_PATH)
+            registry = Path(MAP_PATH)
             registry.parent.mkdir(parents=True)
             registry.write_text(
                 "flow_groups: {}\nexecution: {integration_rules: [], impact_rules: [], core_nodeids: []}\n"
@@ -118,7 +120,8 @@ class TestOuter:
                 with self.assertRaisesRegex(ValueError, "new product surface"):
                     gate.plan(base, "HEAD")
             with patch.dict("os.environ", GITHUB_EVENT_NAME="merge_group"):
-                self.assertEqual(gate.plan(base, "HEAD"), {"run": [], "nightly": []})
+                with self.assertRaisesRegex(ValueError, "new product surface"):
+                    gate.plan(base, "HEAD")
                 merged = git("rev-parse", "HEAD")
                 clean = path.read_text()
                 path.write_text(clean.replace("chat(): return 1", "chat(): return 2"))

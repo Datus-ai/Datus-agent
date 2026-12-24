@@ -3,6 +3,7 @@ on:
   workflow_call:
 permissions:
   contents: read
+  actions: read
 
 jobs:
   admission:
@@ -17,37 +18,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify commit exemption scope
-        run: python3 ci/test_nightly_exempt.py
       - name: Read the capability registry
         run: python -m pip install PyYAML==6.0.3
       - name: Verify the selector
-        run: python -m unittest discover -s ci -p test_e2e_admission.py
-      - name: Select added E2E cases
+        run: env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT python -m unittest discover -s ci -p "test_*.py"
+      - name: Select new and claimed E2E cases
         id: select
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           HEAD_SHA: ${{ github.sha }}
         run: python ci/e2e_admission.py --base "$BASE_SHA" --head "$HEAD_SHA" --out "$RUNNER_TEMP/e2e-plan.json"
-      - name: Report admission scope
-        if: steps.select.outcome == 'success'
-        run: |
-          {
-            echo '### Incremental E2E selection'
-            echo 'run = execute here; nightly = registered for the dependency-backed suite (not executed here).'
-            echo 'See the Select added E2E cases log for exact pytest IDs.'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check for successful PR execution on the identical tree
+        id: evidence
+        if: steps.select.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.event_name == 'merge_group' && github.token || '' }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_BRANCH: ${{ github.event.merge_group.base_ref }}
+          PR_HEAD: ${{ steps.select.outputs.pr_head }}
+          PR_NUMBER: ${{ steps.select.outputs.pr_number }}
+        run: python ci/queue_evidence.py "$RUNNER_TEMP/e2e-plan.json"
       - uses: astral-sh/setup-uv@v5
-        if: steps.select.outputs.run == 'true'
+        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
       - name: Prepare the local Agent test environment
-        if: steps.select.outputs.run == 'true'
+        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
         run: |
           uv sync --locked --group ci
           cp conf/agent.yml.example conf/agent.yml
           .venv/bin/python ci/prepare_ci_bird.py "$RUNNER_TEMP/datus-e2e/dev_databases"
           echo "DATUS_TEST_BIRD_ROOT=$RUNNER_TEMP/datus-e2e/dev_databases" >> "$GITHUB_ENV"
       - name: Execute the selected cases
-        if: steps.select.outputs.run == 'true'
+        id: execute
+        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
         env:
           PYTHONPATH: .
         run: .venv/bin/python ci/e2e_admission.py --execute "$RUNNER_TEMP/e2e-plan.json"
+      - name: Publish the executed PR plan for the queue
+        if: github.event_name == 'pull_request' && steps.execute.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.evidence.outputs.proof }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-plan.json
+          retention-days: 3
+          if-no-files-found: error

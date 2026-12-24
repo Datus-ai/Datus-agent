@@ -42,6 +42,29 @@ flow_groups:
         gaps: []
 
       - id: chat_surface.rest_chat_lifecycle
+        pr_operations:
+          rename-session:
+            sources:
+              - datus/api/routes/chat_routes.py::rename_session
+              - datus/api/services/chat_service.py::ChatService.rename_session
+            cases:
+              - tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
+          delete-session:
+            sources:
+              - datus/api/routes/chat_routes.py::delete_session
+              - datus/api/services/chat_service.py::ChatService.delete_session
+            cases:
+              - tests/integration/api/test_chat_acceptance.py::test_chat_http_sql_multiturn_history_and_delete
+          history-isolation:
+            sources:
+              - datus/api/routes/chat_routes.py::get_chat_history
+            cases:
+              - tests/integration/api/test_chat_acceptance.py::test_chat_history_is_isolated_by_user
+          stop-chat:
+            sources:
+              - datus/api/routes/chat_routes.py::stop_chat
+            cases:
+              - tests/integration/api/test_chat_acceptance.py::test_stop_releases_session_for_the_next_request
         title: REST chat streaming and session lifecycle
         priority: p0
         quality_sensitive: false
