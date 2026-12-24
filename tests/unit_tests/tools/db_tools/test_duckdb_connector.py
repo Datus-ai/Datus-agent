@@ -823,7 +823,9 @@ def test_file_lock_retries_only_open_and_executes_write_once(db_path, monkeypatc
         return original(path, **kwargs)
 
     monkeypatch.setattr(duckdb, "connect", flaky_connect)
-    monkeypatch.setattr(time, "sleep", waits.append)
+    global_sleep = time.sleep
+    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector._sleep", waits.append)
+    assert time.sleep is global_sleep
     assert connector.execute_insert("INSERT INTO events VALUES (1)").success is True
     assert len(waits) == 2
     assert 0 < waits[0] <= 0.1 and 0 < waits[1] <= 0.2
@@ -988,7 +990,9 @@ def test_read_routing_retries_without_promoting_readers(db_path, monkeypatch):
     busy = duckdb.IOException(f'IO Error: Could not set lock on file "{db_path}": Conflicting lock is held in PID 1.')
     open_db = Mock(side_effect=busy)
     monkeypatch.setattr(duckdb, "connect", open_db)
-    monkeypatch.setattr(time, "sleep", lambda _: None)
+    global_sleep = time.sleep
+    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector._sleep", lambda _: None)
+    assert time.sleep is global_sleep
     result = connector.execute_query("SELECT 1", "list")
     assert result.error_code == ErrorCode.DB_FILE_LOCKED.code
     assert [call.kwargs["read_only"] for call in open_db.call_args_list] == [True] * 5

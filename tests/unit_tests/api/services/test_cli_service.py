@@ -929,7 +929,7 @@ def test_duckdb_services_recover_after_initial_lock_conflict(tmp_path, monkeypat
         datasource_configs={"warehouse": DbConfig(type="duckdb", uri=path, extra={"close_after_use": True})},
     )
 
-    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector.time.sleep", lambda _: None)
+    monkeypatch.setattr("datus.tools.db_tools.duckdb_connector._sleep", lambda _: None)
 
     original = duckdb.connect
 

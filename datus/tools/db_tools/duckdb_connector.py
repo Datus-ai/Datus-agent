@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.util import find_spec
+from time import sleep as _sleep
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Set, TypeVar, override
 from uuid import uuid4
 
@@ -266,7 +267,7 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
                         ErrorCode.DB_EXECUTION_TIMEOUT, message="DuckDB file lock wait exceeds query deadline."
                     ) from exc
                 if cancelled is None:
-                    time.sleep(wait)
+                    _sleep(wait)
                 else:
                     cancelled.wait(wait)
 
