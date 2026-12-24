@@ -38,15 +38,17 @@ LEGACY_WINDOW_KEYS = frozenset(
 def load_document(path: str | Path) -> dict[str, Any]:
     """Load one OSI YAML/JSON document."""
 
+    return load_document_source(path)[0]
+
+
+def load_document_source(path: str | Path) -> tuple[dict[str, Any], str]:
+    """Read the exact source and its parsed model from a single file snapshot."""
     model_path = Path(path)
-    with model_path.open(encoding="utf-8") as handle:
-        if model_path.suffix.lower() == ".json":
-            document = json.load(handle)
-        else:
-            document = yaml.safe_load(handle)
+    text = model_path.read_text(encoding="utf-8")
+    document = json.loads(text) if model_path.suffix.lower() == ".json" else yaml.safe_load(text)
     if not isinstance(document, dict):
         raise TypeError(f"OSI model {str(model_path)!r} must contain one object")
-    return document
+    return document, text
 
 
 def iter_semantic_models(document: dict[str, Any]) -> Iterator[dict[str, Any]]:

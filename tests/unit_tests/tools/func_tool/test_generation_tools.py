@@ -108,6 +108,38 @@ def generation_tools(mock_agent_config):
         return tool
 
 
+def test_project_yaml_context_scalars_and_clear_on_deletion(generation_tools, tmp_path):
+    path = tmp_path / "shop.yml"
+    model = """version: 0.3.0.dev0
+name: shop
+datasets:
+  - name: orders
+    source: orders
+metrics:
+  - name: order_count
+    expression: {sql: COUNT(*)}
+"""
+    generation_tools.metric_rag.list_artifact_rows.return_value = []
+    for extra, hidden in [
+        (
+            "    extended_metadata: {hidden: true}\n    ai_context: {examples: [2026-03-01, 2026-03-01T11:22:33]}\n",
+            True,
+        ),
+        ("", False),
+    ]:
+        path.write_text(model + extra)
+        result = generation_tools.sync_osi_to_db(
+            str(path), include_semantic_objects=False, compiled_metric_catalog=None
+        )
+        assert result["success"], result
+        (row,) = generation_tools.metric_rag.upsert_batch.call_args.args[0]
+        assert row["is_hidden"] is hidden
+        if hidden:
+            assert json.loads(row["ai_context_json"]) == {"examples": ["2026-03-01", "2026-03-01T11:22:33"]}
+        else:
+            assert row["ai_context_json"] == ""
+
+
 class TestAvailableTools:
     def test_returns_four_tools(self, generation_tools):
         with patch("datus.tools.func_tool.generation_tools.trans_to_function_tool") as mock_trans:
@@ -254,23 +286,27 @@ class TestCompiledMetricCatalog:
         ):
             assert generation_tools._compiled_metric_catalog(str(target)) == {}
 
-    def test_dosi_catalog_paging(self, generation_tools, tmp_path):
+    @pytest.mark.parametrize(
+        "page_size, max_pages, expected_calls",
+        [(5000, 2, [(5000, 0, True)]), (1, 1, [(1, 0, True), (1, 1, True)])],
+    )
+    def test_dosi_catalog_paging(self, generation_tools, tmp_path, page_size, max_pages, expected_calls):
         calls = []
 
-        def list_metrics_sync(*, limit, offset):
-            calls.append((limit, offset))
+        def list_metrics_sync(*, limit, offset, include_hidden=False):
+            calls.append((limit, offset, include_hidden))
             return [SimpleNamespace(name="revenue")] if offset == 0 else []
 
         runtime = SimpleNamespace(list_metrics_sync=list_metrics_sync)
 
         with (
             patch("datus.tools.semantic_tools.dosi.DosiRuntime", return_value=runtime),
-            patch("datus.tools.semantic_tools.paging.metric_catalog_paging", return_value=(5000, 2)),
+            patch("datus.tools.semantic_tools.paging.metric_catalog_paging", return_value=(page_size, max_pages)),
         ):
             catalog = generation_tools._compiled_metric_catalog(str(tmp_path / "model.yml"))
 
         assert list(catalog) == ["revenue"]
-        assert calls == [(5000, 0)]
+        assert calls == expected_calls
 
 
 class TestCheckSemanticObjectExists:

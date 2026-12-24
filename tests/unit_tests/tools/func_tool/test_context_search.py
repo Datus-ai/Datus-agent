@@ -691,12 +691,26 @@ def test_collect_sql_entries_handles_exception(build_context_search_tools):
     sql_rag.search_all_reference_sql.assert_called_once()
 
 
-def test_search_metrics_passes_filters(build_context_search_tools):
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, {}),
+        ("", {}),
+        ("{", {}),
+        ("null", {}),
+        ("{}", {}),
+        ("[]", {}),
+        ('"  "', {}),
+        ('"Monthly"', {"ai_context": "Monthly"}),
+        ('{"synonyms":["Sales"]}', {"ai_context": {"synonyms": ["Sales"]}}),
+    ],
+)
+def test_search_metrics_passes_filters(build_context_search_tools, raw, expected):
     metric = {"subject_path": ["Revenue", "Sales", "Total Revenue"], "name": "total_revenue"}
     tools, metric_rag, _, _ = build_context_search_tools(
         metric_cfg={
             "entries": METRIC_ENTRIES,
-            "search_return": [metric],
+            "search_return": [{**metric, "ai_context_json": raw}],
         }
     )
 
@@ -707,7 +721,9 @@ def test_search_metrics_passes_filters(build_context_search_tools):
     )
 
     assert result.success == 1
-    assert result.result == [{**metric, "scope_reference": '@Metrics Revenue.Sales."Total Revenue".total_revenue'}]
+    assert result.result == [
+        {**metric, **expected, "scope_reference": '@Metrics Revenue.Sales."Total Revenue".total_revenue'}
+    ]
     metric_rag.search_metrics.assert_called_once_with(
         query_text="revenue",
         subject_path=["Revenue", "Sales"],

@@ -33,7 +33,7 @@ EXTRA_METRICS = """
           expression: SUM(scores.score)
     custom_extensions:
       - vendor_name: DATUS
-        data: '{"v": "1.2", "window": {"type": "pop", "offset": "1 day"}}'
+        data: '{"v": "1.2", "window": {"base": "score_total", "type": "pop", "offset": "1 day"}}'
 
   - name: score_change
     description: Day-over-day change of the total score

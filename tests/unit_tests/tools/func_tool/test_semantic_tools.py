@@ -1188,11 +1188,8 @@ class TestQueryMetricsCompression:
                 return []
             return [SimpleNamespace(name=f"m{offset}", metadata={"datasets": ["orders"]})]
 
-        semantic_tools._runtime = SimpleNamespace(list_metrics=list_metrics)
-        with (
-            patch("datus.tools.func_tool.semantic_tools._run_async", side_effect=lambda coro: coro),
-            patch.object(SemanticTools, "_metric_catalog_paging", return_value=(1, max_pages)),
-        ):
+        semantic_tools._runtime = SimpleNamespace(list_metrics=AsyncMock(side_effect=list_metrics))
+        with patch.object(SemanticTools, "_metric_catalog_paging", return_value=(1, max_pages)):
             mapping = semantic_tools.metric_datasets()
 
         assert sorted(mapping) == ["m0", "m1", "m2"]
@@ -1512,6 +1509,33 @@ class TestListMetrics:
         with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
             yield SemanticTools(agent_config=config), model_file
 
+    @pytest.mark.parametrize("max_pages", [1, 2])
+    def test_metric_datasets_includes_hidden_metrics_without_listing_them(self, model_catalog, max_pages):
+        tool, model_file = model_catalog
+        model_file.write_text("""version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        expression: {sql: amount}
+metrics:
+  - name: revenue
+    expression: {sql: SUM(orders.amount)}
+  - name: internal_count
+    expression: {sql: COUNT(orders.amount)}
+    extended_metadata: {hidden: true}
+""")
+        listing = tool.list_metrics()
+        assert listing.success == 1, listing.error
+        assert "revenue" in listing.result and "internal_count" not in listing.result
+
+        # The last probe must also see hidden metrics when the catalog exceeds the bound.
+        with patch.object(tool, "_metric_catalog_paging", return_value=(1, max_pages)):
+            expected = {"revenue": ["orders"], "internal_count": ["orders"]} if max_pages == 2 else None
+            assert tool.metric_datasets() == expected
+
     @pytest.mark.parametrize("directory_exists", [True, False], ids=["empty", "missing"])
     def test_refreshes_after_models_become_available(self, model_catalog, directory_exists):
         tool, model_file = model_catalog
@@ -1728,7 +1752,7 @@ class TestListMetrics:
         # The whole filtered list fits the page: no ``more:`` line.
         assert result.result == "Finance:\n- m1\nFinance / Revenue:\n- m3"
         mock_runtime.list_metrics.assert_called_once_with(path=None, limit=100, offset=0)
-        tool.metric_rag.search_all_metrics.assert_called_once_with(select_fields=["name"])
+        tool.metric_rag.search_all_metrics.assert_called_once_with(select_fields=["name"], include_hidden=False)
 
     def test_path_filtering_happens_before_pagination(self, semantic_tools_with_runtime):
         tool, mock_runtime = semantic_tools_with_runtime
@@ -1968,6 +1992,30 @@ VISITS_DATASET = {
 
 
 class TestRenderMetricDetail:
+    def test_context_prioritizes_instructions_and_bounds_examples(self):
+        from datus.tools.func_tool.semantic_tools import render_metric_detail
+
+        detail = {
+            "display_name": "Gross\n sales",
+            "desired_direction": "higher_is_better",
+            "ai_context": {
+                "extra": "ignored",
+                "examples": ["Which market? " + "x" * 500],
+                "synonyms": ["Sales", "GMV"],
+                "instructions": "Use\n order date.",
+            },
+        }
+        label, direction, context, time = render_metric_detail(detail).splitlines()
+        assert label == "display_name: Gross sales"
+        assert direction == "desired_direction: higher_is_better"
+        assert context.startswith(
+            "ai_context: instructions: Use order date. | synonyms: Sales, GMV | examples: Which market?"
+        )
+        assert len(context) < 300 and context.endswith("…")
+        assert time == "time: none"
+        assert render_metric_detail({"ai_context": {"extra": "ignored"}}) == time
+        assert render_metric_detail({"ai_context": "One\nline"}) == "ai_context: One line\ntime: none"
+
     def test_one_line_per_fact(self):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
@@ -2093,6 +2141,19 @@ class TestRenderMetricDetail:
 
 
 class TestRenderDatasetDetail:
+    def test_dataset_and_field_context_share_their_lines(self):
+        from datus.tools.func_tool.semantic_tools import render_dataset_detail
+
+        detail = {
+            "display_name": "Orders",
+            "ai_context": "One row\nper order",
+            "fields": [{"name": "code", "display_name": "Region", "ai_context": {"examples": ["001", "002"]}}],
+        }
+        assert render_dataset_detail(detail).splitlines() == [
+            "display_name: Orders | ai_context: One row per order",
+            "- code | display_name: Region | ai_context: examples: 001, 002",
+        ]
+
     def test_fields_markers_and_relationships(self):
         from datus.tools.func_tool.semantic_tools import render_dataset_detail
 
@@ -2686,8 +2747,7 @@ class TestAttributionTools:
             "metric": "revenue",
             "baseline": {"start": "2024-01-01", "end": "2024-01-08", "dimension": "orders.order_date"},
             "current": {"start": "2024-01-08", "end": "2024-01-15", "dimension": "orders.order_date"},
-            "where_sql": "orders.region = 'US'",
-            "context_filter": "orders.channel = 'web'",
+            "where_sql": "(orders.channel = 'web') AND (orders.region = 'US')",
             "params": {"currency": "USD"},
             "group_by": [{"field": "orders.store"}, {"field": "orders.order_date", "grain": "month"}],
             "dimensions": ["orders.status", "orders.order_date:month"],

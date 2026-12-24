@@ -36,15 +36,23 @@ Put Dosi metadata in at most one `nonportable_extensions` entry per object, with
 
 - Distinguish original calculation grain, dataset row grain and query grouping. A queryable field does not prove a stored result can be reaggregated across it. Preserve business time and stored encoding; `metric_time` must resolve to that intended axis.
 - Review live fields against requested analysis and SQL lineage, including group keys and projected attributes. GROUP BY is not the complete dimension inventory; field names or types alone do not decide roles, and not every field is a dimension. Mark business time with `dimension: {is_time: true}` and use the directory's `is_dimension` policy for grouping availability. Report meaningful omissions or uncertainty.
-- `dimension.is_time` is independent of datatype; temporal datatypes default to a time role unless explicitly opted out. Omit unknown `datatype`; use `Opaque` with extensions for known nonportable types. `ai_context` accepts text or an object with instructions, synonyms and examples. Add field labels/synonyms or dataset instructions when they clarify names, grain or use; avoid restating descriptions.
+- `dimension.is_time` is independent of datatype; temporal datatypes default to a time role unless explicitly opted out. Omit unknown `datatype`; use `Opaque` with extensions for known nonportable types.
+
+## Business meaning and query guidance
+
+- Use `description` to say what an object represents and summarize its grain or calculation. Use `ai_context` for guidance a caller needs beyond that summary. Preserve existing context, including unfamiliar keys, when replacing an object unless the requested change affects it.
+- Write short text or a structured object. Use `synonyms` for business aliases, `instructions` for query conventions, pitfalls and which time axis to use, and `examples` for typical filter values or questions. Quote strings that look like codes, dates or booleans in YAML (e.g. `"001"`, `"2026-01-01"`, `"yes"`). Qualify logical fields as `dataset.field`. Name both datasets in directional relationship guidance so it reads correctly from either end.
+- Encode every fixed calculation condition in an executable expression or governed filter. A note in `ai_context` alone cannot enforce a condition.
+- Use `display_name` on fields and metrics for business labels while keeping logical names stable. Metric `extended_metadata.desired_direction` (`higher_is_better`, `lower_is_better` or `neutral`) guides interpretation only. It changes neither the query nor its sort order.
+- Follow Dosi's catalog rules for helper metrics. Metric `extended_metadata.hidden: true` omits a metric from default discovery while authorized callers can still query it by name. It provides no access control. Do not rely on field `hidden` to suppress fields.
 
 ## Metric definitions
 
-- When a logical field name occurs in multiple datasets, qualify each such reference in a metric expression as `dataset.field` using the dataset that declares the intended field. Dataset-local field SQL and physical SQL aliases follow their own SQL scope. In `derive.expr`, reference metrics by name.
+- Qualify every logical field in a model-scoped metric expression as `dataset.field`. Dataset-local field SQL and physical SQL aliases follow their own SQL scope. In `derive.expr`, reference metrics by name.
 - Use a plain aggregate, ratio or arithmetic expression for a base metric, with durable conditions in `CASE WHEN`. Use a derived filter for a governed subset; compose two or more reusable metrics rather than copying their calculations or making one-input passthroughs. Define dependencies first. Use explicit measure metadata only when engine-facing identity/behavior requires it.
-- Use structured windows for comparisons, rolling, cumulative, rank, distribution or framed calculations. A window without a referenced base uses one plain aggregate as its OSI expression; follow the active rules for a referenced base and nested stages. Preserve time axis, fixed levels, denominator/ranking population, partition, ordering, frame, ties and semantic NULLs. Reuse a window only when all these agree.
+- Use structured windows for comparisons, rolling, cumulative, rank, distribution or framed calculations. Define the input metric separately and reference it by name in the required `window.base`. Follow the active rules for nested stages. Preserve time axis, fixed levels, denominator/ranking population, partition, ordering, frame, ties and semantic NULLs. Reuse a window only when all these agree.
 - Parameterize only bounded business inputs that callers need to vary; keep stable policy in the definition. Read `params` and the capability using it together. Use declared defaults/domains and the node's checks for meaningful bindings. Combine capabilities only as their rules permit.
-- Use a level of detail (`lod`) when a value must be computed at a grain other than the query's: a per-entity aggregate to group or filter by, or a total to divide by. A fixed value reads the query's period on its own source's time field and the query's `context_filter`, but not `where`. Describe what the value means (a customer's first order over all history), not how to query it; when callers need it over a window other than the query's period, give its base window parameters rather than fixed dates.
+- Use a level of detail (`lod`) when a value must be computed at a grain other than the query's: a per-entity aggregate to group or filter by, or a total to divide by. A fixed value has its own rows. To narrow them, use its `_src` alias from `get_metric`, including for date conditions. The main query's period and ordinary filters do not narrow those rows. Describe what the value means (a customer's first order over all history), not how to query it; when callers need it over a window other than the query's period, give its base window parameters rather than fixed dates.
 - Resolve ambiguous business time with `time_dimension`; use `time_granularity` for stored grain and metric `dataset` for otherwise unbound aggregates such as `COUNT(*)`. Give business metrics descriptions, useful `ai_context.instructions` and a three-level `subject_path`.
 
 ## Author advanced metrics without trial models
@@ -53,7 +61,7 @@ Every persisted metric has an `expression`. With `upsert_osi_metrics`, omit it (
 
 - **Base:** `expression` uses declared `dataset.field` columns and aggregates. Metric names are not dataset columns; `MAX(other_metric)` is not a reference to another metric.
 - **Flattenable filter or compose:** reference existing metrics by name in the derive declaration. If you supply an explicit `expression`, it must match the expansion, including filters, DISTINCT, arithmetic, zero-denominator and NULL behavior. Put any `NULLIF` or `COALESCE` logic in the derive definition. Omit the whole `expression` to generate it.
-- **Window:** put the ranking/frame in `window`, never `OVER(...)` in `expression`. With `window.base`, use that base's basic-mode expression as required by the active contract. `partition.exclude` lists dimensions that each query must include; it does not remove them from the result grouping.
+- **Window:** put the ranking/frame in `window`, never `OVER(...)` in `expression`. Reference the input metric in `window.base` and use its expression for basic-mode readers. `partition.exclude` lists dimensions that each query must include; it does not remove them from the result grouping.
 - **Compose after windows:** `derive.expr` references the window metric names, so ranking/scoring executes after aggregation. Its mandatory SQL is a basic-mode approximation, not a replacement for the window calculation; follow stage-tier rules. Preserve the full business formula in `derive.expr` and query the final derived metric itself.
 
 The following complete model shows the base → composition → ranking → scoring path. Read the active `derive`, `window` and `time` references before adapting it. The example's ratio deliberately uses unguarded division in both representations; choose any required zero/NULL policy consistently, rather than adding a guard to only the SQL. The score's SQL replaces the rank with its basic base value; Dosi executes the referenced rank through `derive`. Query its ranks/scores with `orders.market` and the intended time grain so the ranking population is retained.
@@ -64,6 +72,8 @@ name: sales_patterns
 datasets:
   - name: orders
     source: analytics.orders
+    description: One row per order.
+    ai_context: Use orders.month for booking periods. The finest available grain is month.
     fields:
       - name: month
         expression: {sql: month}
@@ -73,12 +83,18 @@ datasets:
             data: {"v":"<datus_extension_version>","requires":["time"],"time":{"format":"%Y-%m","storage":"string","granularity":"month"}}
       - name: market
         expression: {sql: market}
+        ai_context: {synonyms: [Territory], examples: ["market1", "market2"]}
       - name: order_id
         expression: {sql: order_id}
       - name: amount
         expression: {sql: amount}
 metrics:
   - name: revenue
+    description: Sum of booked order amounts.
+    ai_context:
+      synonyms: [Sales, Bookings]
+      instructions: Group by orders.market for territory comparisons.
+      examples: ["Which market had the most sales in January 2024?"]
     expression: {sql: SUM(orders.amount)}
   - name: order_count
     expression: {sql: COUNT(DISTINCT orders.order_id)}
@@ -104,7 +120,7 @@ metrics:
         data: {"v":"<datus_extension_version>","derive":{"type":"compose","expr":"CASE WHEN revenue_rank <= 3 THEN 90 WHEN revenue_rank >= market_count - 2 THEN 0 ELSE 40 END"}}
 ```
 
-The score's basic SQL is the mechanical expansion required by validation: `SUM(orders.amount) >= SUM(orders.amount) - 2` does not encode ranking. Runtime ranking and scoring come from `derive.expr` and its referenced windows.
+The score's basic SQL is a mechanical expansion for basic-mode readers: `SUM(orders.amount) >= SUM(orders.amount) - 2` does not encode ranking. Runtime ranking and scoring come from `derive.expr` and its referenced windows.
 
 ## Identity and source semantics
 
@@ -122,12 +138,16 @@ datasets:
     source: analytics.orders
     fields:
       - name: amount
+        display_name: Order amount
+        extended_metadata: {default_aggregation: sum}
         expression:
           sql: amount
 metrics:
   - name: revenue
-    description: Total order revenue
-    ai_context: {instructions: Sum order amounts at the requested grouping.}
+    display_name: Order revenue
+    description: Sum of order amounts in USD.
+    extended_metadata: {desired_direction: higher_is_better}
+    ai_context: {synonyms: [Sales], instructions: Report values in USD without currency conversion.}
     expression:
       sql: SUM(orders.amount)
     nonportable_extensions:

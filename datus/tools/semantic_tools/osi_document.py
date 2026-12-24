@@ -98,6 +98,7 @@ class OsiMetric:
     format: str | None = None
     ai_context: Any = None
     uid: str = ""
+    is_hidden: bool = False
 
 
 @dataclass
@@ -319,6 +320,7 @@ def _metric(node: dict[str, Any], dataset_names: list[str]) -> OsiMetric:
         unit=str(payload.get("unit") or "") or None,
         format=str(payload.get("format") or "") or None,
         ai_context=node.get("ai_context"),
+        is_hidden=bool((node.get("extended_metadata") or {}).get("hidden")),
         uid=validate_metric_uid(payload.get("uid"), str(node.get("name") or "")),
     )
 

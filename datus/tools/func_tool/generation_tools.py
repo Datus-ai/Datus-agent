@@ -5,7 +5,7 @@
 import json
 from collections.abc import Iterable
 from copy import copy
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -741,6 +741,8 @@ class GenerationTools:
 
     @staticmethod
     def _jsonable(value: Any) -> Any:
+        if isinstance(value, date):
+            return value.isoformat()
         if hasattr(value, "model_dump"):
             return value.model_dump(mode="json", exclude_none=True)
         if isinstance(value, list):
@@ -754,7 +756,7 @@ class GenerationTools:
     @classmethod
     def _json_dumps(cls, value: Any) -> str:
         cleaned = cls._jsonable(value)
-        if cleaned in (None, "", [], {}):
+        if cleaned in (None, [], {}) or (isinstance(cleaned, str) and not cleaned.strip()):
             return ""
         return json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
 
@@ -1381,6 +1383,8 @@ class GenerationTools:
                     "id": build_metric_id(subject_path, metric_name),
                     "uid": getattr(metric, "uid", "") or "",
                     "description": getattr(metric, "description", "") or "",
+                    "ai_context_json": self._json_dumps(getattr(metric, "ai_context", None)),
+                    "is_hidden": getattr(metric, "is_hidden", False),
                     "metric_type": (
                         metric_type
                         or ("window" if isinstance(window_payload, dict) else getattr(metric, "kind", None))
@@ -1429,7 +1433,7 @@ class GenerationTools:
         page_size, max_pages = metric_catalog_paging()
         offset = 0
         for _ in range(max_pages):
-            page = list(adapter.list_metrics_sync(limit=page_size, offset=offset))
+            page = list(adapter.list_metrics_sync(limit=page_size, offset=offset, include_hidden=True))
             for metric in page:
                 name = str(getattr(metric, "name", "") or "").strip()
                 if name:
@@ -1437,7 +1441,7 @@ class GenerationTools:
             if len(page) < page_size:
                 return catalog
             offset += len(page)
-        if not list(adapter.list_metrics_sync(limit=page_size, offset=offset)):
+        if not list(adapter.list_metrics_sync(limit=page_size, offset=offset, include_hidden=True)):
             return catalog
         raise ValueError(f"Dosi metric catalog exceeds the {page_size * max_pages} metric publication limit")
 
