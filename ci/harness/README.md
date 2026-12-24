@@ -343,7 +343,8 @@ automatic PR failure comments and Feishu notifications are no longer sent.
 ## Managed plugins
 
 Nightly installs a local sample wheel into an isolated store and checks discovery
-and removal in fresh CLI processes. Plugin repositories own their release assets,
+and removal in fresh CLI processes. Its sample hook accepts or rejects a request
+using the authenticated project context. Plugin repositories own their release assets,
 credentials and provider-specific test suites.
 
 ## Nightly product contracts

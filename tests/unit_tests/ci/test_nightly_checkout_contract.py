@@ -332,6 +332,16 @@ def test_weekly_databricks_selection(tmp_path, schedule_key, group, base, weekly
     ]
 
 
+def test_report_formatters_match_the_workflow_even_for_older_agent_checkouts():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["run-nightly"]["steps"]
+    checkout = next(step for step in steps if step["name"] == "Check out report formatters from the workflow revision")
+    assert checkout["if"] == "always()"
+    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    for name in ("Prepare detailed case report", "Send Feishu notification"):
+        step = next(step for step in steps if step["name"] == name)
+        assert "const root = './.nightly-report-tools';" in step["with"]["script"]
+
+
 def test_managed_plugins_do_not_require_private_release_assets():
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["run-nightly"]["steps"]
@@ -420,7 +430,10 @@ def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
             "tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent",
             "tests/integration/storage/test_postgresql_feedback_store.py::test_postgresql_feedback_storage_write_read_update_and_delete",
         ],
-        "Managed Plugin Tests": ["tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle"],
+        "Managed Plugin Tests": [
+            "tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle",
+            "tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context",
+        ],
         "Semantic Modeling Product Tests": [
             "tests/integration/agent/test_semantic_modeling_agentic.py::test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm",
         ],

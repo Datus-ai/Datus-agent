@@ -104,11 +104,14 @@ flow_groups:
             status: not_applicable
           nightly:
             status: covered
+            required_e2e:
+              - tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context
             nodeids:
+              - tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context
               - tests/integration/api/test_api_chat.py
               - tests/integration/adapters/test_starrocks.py
             notes: >
-              Agent tests the API and adapter boundaries. Individual providers own their
+              An isolated managed wheel validates allowed and rejected request contexts at the API boundary. Individual providers own their
               provider-specific enforcement and live-model acceptance suites.
           weekly_benchmark:
             status: covered

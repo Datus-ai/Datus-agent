@@ -30,4 +30,5 @@ execution:
         - .github/workflows/run-nightly.yml
       required_targets:
         - tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle
+        - tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context
       nightly_groups: [Managed Plugin Tests]

@@ -695,9 +695,9 @@ jobs:
             -p ci.pytest_fail_on_skip_plugin --fail-on-skip \
             -p ci.pytest_gate_plugin --gate-report=test-results/databricks/agent.json
 
-      # A manually selected test revision can predate the reporting tools.
+      # The notification API belongs to this workflow, even when testing an older Agent.
       - name: Check out report formatters from the workflow revision
-        if: ${{ always() && hashFiles('ci/nightly-case-report.js') == '' }}
+        if: always()
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -713,7 +713,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const root = require('fs').existsSync('ci/nightly-case-report.js') ? '.' : './.nightly-report-tools';
+            const root = './.nightly-report-tools';
             const { prepareReport } = require(root + '/ci/nightly-case-report');
             prepareReport({
               warehouseOnly: '${{ steps.weekly.outputs.warehouse_only }}' === 'true',
@@ -787,7 +787,7 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const root = require('fs').existsSync('ci/nightly-case-report.js') ? '.' : './.nightly-report-tools';
+            const root = './.nightly-report-tools';
             const { nightlyStatus } = require(root + '/ci/format-nightly-feishu-report');
             const { publishReport } = require(root + '/ci/nightly-case-report');
 
