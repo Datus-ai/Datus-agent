@@ -964,6 +964,11 @@ class ChatTaskManager:
             for t in self._tasks.values()
         )
 
+    def is_session_busy(self, session_id: str, user_id: Optional[str]) -> bool:
+        """Include terminal tasks until their final writes have drained."""
+        task = self._tasks.get(session_id)
+        return task is not None and task.user_id == user_id
+
     def get_task(self, session_id: str) -> Optional[ChatTask]:
         self._purge_expired_completed()
         return self._tasks.get(session_id) or self._completed_tasks.get(session_id)

@@ -470,7 +470,7 @@ class ChatService:
                             total_turns=info.get("message_count", 0),
                             token_count=info.get("total_tokens", 0),
                             last_sql_queries=[],
-                            is_active=False,
+                            is_active=bool(self._task_manager and self._task_manager.is_session_busy(sid, user_id)),
                         )
                     )
                 except Exception as e:
