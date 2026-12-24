@@ -43,7 +43,13 @@ from datus.storage.semantic_model.artifact_file import (
     atomic_write_bytes,
     semantic_artifact_lock,
 )
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    resolve_datasource_impersonation,
+)
 from datus.tools.db_tools.capabilities import supports_namespace
+from datus.tools.db_tools.connection_scope import adapter_impersonation_scope
 from datus.tools.db_tools.db_manager import DBManager
 from datus.tools.db_tools.duckdb_connector import DUCKDB_OPEN_DEADLINE
 from datus.tools.semantic_tools.dosi.model import iter_semantic_models
@@ -185,6 +191,11 @@ class DatasourceService:
     def resolve_datasource(self, datasource: Optional[str] = None) -> str:
         """Normalize a requested datasource name, falling back to the current one."""
         return (datasource or "").strip() or (self.current_datasource or "")
+
+    def _resolve_impersonation(self, datasource: str):
+        return resolve_datasource_impersonation(
+            configured_datasource(self.agent_config, datasource), datasource, current_db_impersonation()
+        )
 
     def _schema_lock_for(self, datasource: str) -> threading.Lock:
         """The lock guarding one datasource's connector and cache entries.
@@ -569,18 +580,14 @@ class DatasourceService:
                     errorMessage=f"Unknown datasource '{datasource}'",
                 )
 
+            identity = self._resolve_impersonation(datasource)
             connections = self.db_manager.get_connections(datasource)
-
+            if not isinstance(connections, dict):
+                connections = {datasource: connections}
             databases = []
-            # Handle both single connector and dictionary of connectors
-            if isinstance(connections, dict):
-                for _db_name, connector in connections.items():
-                    db_info = self._get_connection_info(connector, _db_name, request)
-                    databases.extend(db_info)
-            else:
-                # Single connector case
-                db_info = self._get_connection_info(connections, datasource, request)
-                databases.extend(db_info)
+            for db_name, connector in connections.items():
+                with adapter_impersonation_scope(connector, identity):
+                    databases.extend(self._get_connection_info(connector, db_name, request))
 
             # Stamped here rather than at each of the six DatabaseInfo call
             # sites: every row in this response came from the one datasource
@@ -635,6 +642,8 @@ class DatasourceService:
         """Columns already in the cache for this reference, without touching the source."""
         try:
             key = self.resolve_datasource(datasource)
+            if self._resolve_impersonation(key) is not None:
+                return None
             if key == self.current_datasource:
                 connector, default_database = self.current_db_connector, self.current_db_name or ""
             else:
@@ -662,6 +671,8 @@ class DatasourceService:
         """
         try:
             try:
+                datasource_key = self.resolve_datasource(datasource)
+                impersonation = self._resolve_impersonation(datasource_key)
                 connector, default_database = self._connector_for(datasource)
             except DatusException as e:
                 return Result(
@@ -673,7 +684,6 @@ class DatasourceService:
             try:
                 identity = self._resolve_table_identity(full_path, connector, default_database)
                 table_name = identity[3]
-                datasource_key = self.resolve_datasource(datasource)
                 cache_key = self._cache_key(datasource_key, identity)
 
                 def _detail(cols: list[ColumnInfo]) -> Result[GetTableDetailData]:
@@ -682,7 +692,7 @@ class DatasourceService:
                         data=GetTableDetailData(table=TableDetailData(name=table_name, columns=cols, indexes=[])),
                     )
 
-                cached = self._columns_cache.get(cache_key)
+                cached = self._columns_cache.get(cache_key) if impersonation is None else None
                 if cached is not None:
                     return _detail(cached)
 
@@ -692,17 +702,18 @@ class DatasourceService:
                 # Per datasource, so a slow warehouse does not hold up metadata
                 # reads on an unrelated one.
                 with self._schema_lock_for(datasource_key):
-                    cached = self._columns_cache.get(cache_key)
+                    cached = self._columns_cache.get(cache_key) if impersonation is None else None
                     if cached is not None:
                         return _detail(cached)
 
-                    schema_info = connector.get_schema(
-                        catalog_name=identity[0],
-                        database_name=identity[1],
-                        schema_name=identity[2],
-                        # Databricks parses the identifier again, including quoted literal dots.
-                        table_name=full_path if getattr(connector, "dialect", "") == "databricks" else table_name,
-                    )
+                    with adapter_impersonation_scope(connector, impersonation):
+                        schema_info = connector.get_schema(
+                            catalog_name=identity[0],
+                            database_name=identity[1],
+                            schema_name=identity[2],
+                            # Databricks parses the identifier again, including quoted literal dots.
+                            table_name=full_path if getattr(connector, "dialect", "") == "databricks" else table_name,
+                        )
                     if not schema_info:
                         return Result(
                             success=False,
@@ -737,7 +748,8 @@ class DatasourceService:
                                 )
                             columns.append(column_info)
 
-                    self._columns_cache[cache_key] = columns
+                    if impersonation is None:
+                        self._columns_cache[cache_key] = columns
                     return _detail(columns)
 
             except Exception as e:
@@ -777,6 +789,11 @@ class DatasourceService:
         contract a table failing to resolve already has, so a client re-asks for
         what it still needs — one table at a time, via /table/detail.
         """
+        try:
+            self._resolve_impersonation(self.resolve_datasource(datasource))
+        except DatusException as exc:
+            return Result(success=False, errorCode=ErrorCode.PROVIDER_CONFIG_ERROR, errorMessage=str(exc))
+
         api_config = getattr(self.agent_config, "api_config", {}) or {}
         max_tables = coerce_positive_int(api_config.get("max_prefetch_tables"), _DEFAULT_MAX_PREFETCH_TABLES)
         if len(tables) > max_tables:

@@ -11,6 +11,13 @@ from datus.schemas.action_history import ActionHistory, ActionHistoryManager, Ac
 from datus.schemas.base import BaseInput
 from datus.schemas.node_models import TableSchema, TableValue
 from datus.schemas.schema_linking_node_models import SchemaLinkingInput, SchemaLinkingResult
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    datasource_uses_impersonation,
+    resolve_datasource_impersonation,
+)
+from datus.tools.db_tools.connection_scope import adapter_impersonation_scope
 from datus.tools.lineage_graph_tools.schema_lineage import SchemaLineageTool
 from datus.utils.loggings import get_logger
 
@@ -46,10 +53,19 @@ class SchemaLinkingNode(Node):
         async for action in self._schema_linking_stream(action_history_manager):
             yield action
 
+    def _protected_samples(self) -> bool:
+        agent_config = getattr(self, "agent_config", None)
+        datasource = getattr(agent_config, "current_datasource", "") or ""
+        return datasource_uses_impersonation(
+            configured_datasource(agent_config, datasource), datasource, current_db_impersonation()
+        )
+
     def update_context(self, workflow: Workflow) -> Dict:
         """Update schema linking results to workflow context."""
         result = self.result
         try:
+            if self._protected_samples():
+                workflow.context.table_values = []
             if len(workflow.context.table_schemas) == 0:
                 workflow.context.table_schemas = result.table_schemas
                 workflow.context.table_values = result.table_values
@@ -96,12 +112,13 @@ class SchemaLinkingNode(Node):
             A validated SchemaLinkingResult containing table schemas and values.
         """
         if self._table_schemas:
+            values = [] if self._protected_samples() else self._table_values
             return SchemaLinkingResult(
                 success=True,
                 table_schemas=self._table_schemas,
-                table_values=self._table_values,
-                schema_count=0 if not self._table_schemas else len(self._table_schemas),
-                value_count=0 if not self._table_values else len(self._table_values),
+                table_values=values,
+                schema_count=len(self._table_schemas),
+                value_count=len(values or []),
             )
         import os
 
@@ -121,6 +138,8 @@ class SchemaLinkingNode(Node):
                         return self._execute_schema_linking_fallback(tool)
                     logger.info(f"Schema linking result: found {len(result.table_schemas)} tables")
                     if len(result.table_schemas) > 0:
+                        if self._protected_samples():
+                            return result.model_copy(update={"table_values": [], "value_count": 0})
                         return result
                     logger.info("No tables found, using fallback method")
                     return self._execute_schema_linking_fallback(tool)
@@ -145,9 +164,15 @@ class SchemaLinkingNode(Node):
             database_name = getattr(self.input, "database_name", "") or ""
 
             # Get database connector bound to the task's database (per-database schema scope).
+            identity = resolve_datasource_impersonation(
+                configured_datasource(self.agent_config, current_datasource),
+                current_datasource,
+                current_db_impersonation(),
+            )
             connector = db_manager.get_conn(current_datasource, database_name)
 
-            return tool.get_schems_by_db(connector=connector, input_param=self.input)
+            with adapter_impersonation_scope(connector, identity):
+                return tool.get_schems_by_db(connector=connector, input_param=self.input)
 
         except Exception as e:
             logger.warning(f"Schema linking failed: {e}")

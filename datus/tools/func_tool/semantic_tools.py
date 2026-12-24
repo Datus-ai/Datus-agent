@@ -33,6 +33,11 @@ from datus.configuration.agent_config import (
 )
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
 from datus.storage.rag_scope import validate_subject_datasource
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    resolve_datasource_impersonation,
+)
 from datus.tools.func_tool.base import (
     FuncToolResult,
     normalize_null,
@@ -1016,23 +1021,28 @@ class SemanticTools:
 
     def _query_cache_scope(self, native_scope: Optional[str], *, metric_result: bool = True) -> Optional[str]:
         """Bind chat's cached rows to the current policy, routing and metric scope."""
+        # Paging and workflow selection can return rows without entering Dosi again.
+        datasource = self._query_datasource()
+        config = configured_datasource(self.agent_config, datasource)
+        warehouse = resolve_datasource_impersonation(config, datasource, current_db_impersonation())
         grouped = self._grouped_subjects()
         metric_scope = metric_result and (getattr(self, "_enforce_metric_scope", False) or grouped is not None)
         revision_provider = getattr(self, "_target_revision_provider", None)
         revision = revision_provider() if revision_provider is not None else None
-        if grouped is None and not metric_scope and revision_provider is None:
+        if warehouse is None and grouped is None and not metric_scope and revision_provider is None:
             return native_scope
-        datasource = self._query_datasource() if grouped is not None else None
         if grouped is not None and (
             datasource not in grouped or datasource not in self.agent_config.services.datasources
         ):
             raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
         identity = [
             native_scope,
-            datasource,
+            datasource if grouped is not None or warehouse is not None else None,
             self._runtime_db_context(),
             revision,
         ]
+        if warehouse is not None:
+            identity.extend((config.datasource_id, warehouse.mode, warehouse.target))
         if metric_scope:
             from datus_storage_base.conditions import build_where
 
@@ -1615,6 +1625,7 @@ class SemanticTools:
         return self._runtime
 
     def _bind_dosi_read(self):
+        from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector
         from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
         from datus.tools.policy_runtime import PolicyRuntime
 
@@ -1634,6 +1645,7 @@ class SemanticTools:
         if not runtime.requires_bound_read(context, datasource=datasource):
             return None
         config = self.agent_config.datasource_configs.get(datasource)
+        identity = resolve_datasource_impersonation(config, datasource, current_db_impersonation())
         if getattr(config, "type", "") == "databricks" and any(k in current for k in ("catalog", "schema")):
             scope = config.schema_execution_context(datasource, current.get("catalog"), current.get("schema"))
             if scope not in self._policy_metadata_managers:
@@ -1663,6 +1675,8 @@ class SemanticTools:
                     self._policy_metadata_managers[key] = (scoped_manager, scoped)
                     weakref.finalize(self, scoped_manager.close)
                 connector = self._policy_metadata_managers[key][1]
+        if identity is not None:
+            connector = ImpersonatedMetadataConnector(connector, identity)
         bound = runtime.bind_read(connector=connector, datasource=datasource, policy_context=context)
         if bound is None:
             raise DatusException(ErrorCode.POLICY_DENIED, message="Required metric policy could not be bound for Dosi")

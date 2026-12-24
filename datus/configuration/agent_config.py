@@ -310,7 +310,7 @@ def _is_databricks_warehouse(dialect: str, options: Mapping[str, Any]) -> bool:
 @dataclass
 class DbConfig:
     # Stable datasource identity supplied by the host; never a runtime/KB namespace.
-    datasource_id: str = ""
+    datasource_id: Optional[str] = None
     path_pattern: str = field(default="", init=True)
     type: str = field(default="", init=True)
     uri: str = field(default="", init=True)
@@ -328,6 +328,7 @@ class DbConfig:
     catalog: str = field(default="", init=True)
     default: bool = field(default=False, init=True)  # Whether this is the default database
     extra: Optional[Dict] = field(default=None, init=True)  # Adapter-specific fields stored here
+    impersonation_required: bool = False
 
     @property
     def is_databricks_warehouse(self) -> bool:
@@ -346,7 +347,9 @@ class DbConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         # Artifact routing metadata is not a database adapter option.
-        return {key: value for key, value in asdict(self).items() if key != "datasource_id"}
+        return {
+            key: value for key, value in asdict(self).items() if key not in {"datasource_id", "impersonation_required"}
+        }
 
     @staticmethod
     def filter_kwargs(cls, kwargs) -> "DbConfig":
@@ -362,7 +365,9 @@ class DbConfig:
                 if v is not None and v != "" and k not in internal_fields:
                     extra_params[k] = _resolve_nested_value(v)
                 continue
-            if k == "extra" and isinstance(v, dict):
+            if k == "impersonation_required":
+                params[k] = _coerce_bool(_resolve_nested_value(v), False)
+            elif k == "extra" and isinstance(v, dict):
                 params[k] = _resolve_nested_value(v)
             elif not v:
                 params[k] = v
@@ -647,7 +652,7 @@ logger = get_logger(__name__)
 
 def _parse_single_file_db(db_config: Dict[str, Any], dialect: str) -> DbConfig:
     uri = resolve_env(str(db_config["uri"]))
-    known_fields = {"uri", "name", "type", "schema", "default", "datasource_id"}
+    known_fields = {"uri", "name", "type", "schema", "default", "datasource_id", "impersonation_required"}
     extra = {
         key: _resolve_nested_value(value)
         for key, value in db_config.items()
@@ -662,7 +667,8 @@ def _parse_single_file_db(db_config: Dict[str, Any], dialect: str) -> DbConfig:
     if not uri.startswith(dialect):
         uri = f"{dialect}:///{os.path.expanduser(uri)}"
     return DbConfig(
-        datasource_id=resolve_env(str(db_config.get("datasource_id") or "")),
+        datasource_id=resolve_env(str(db_config.get("datasource_id") or "")) or None,
+        impersonation_required=_coerce_bool(_resolve_nested_value(db_config.get("impersonation_required")), False),
         type=dialect,
         uri=uri,
         database=db_name,
@@ -1406,8 +1412,11 @@ class AgentConfig:
                     db_config.default = is_default
                     self.services.datasources[db_name] = db_config
                 if db_name in self.services.datasources:
-                    self.services.datasources[db_name].datasource_id = resolve_env(
-                        str(db_config_dict.get("datasource_id") or "")
+                    self.services.datasources[db_name].datasource_id = (
+                        resolve_env(str(db_config_dict.get("datasource_id") or "")) or None
+                    )
+                    self.services.datasources[db_name].impersonation_required = _coerce_bool(
+                        _resolve_nested_value(db_config_dict.get("impersonation_required")), False
                     )
             else:
                 db_config = DbConfig.filter_kwargs(DbConfig, db_config_dict)
@@ -2630,10 +2639,13 @@ class AgentConfig:
             self.plugin_services[plugin_name] = resolved_profiles
 
 
-def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[str, Any]]:
+def _db_config_to_dosi_profile(db_config: Optional[DbConfig], *, datasource: str = "") -> Optional[Dict[str, Any]]:
     if not db_config:
         return None
 
+    from datus.tools.db_impersonation import check_impersonation_dialect, current_db_impersonation
+
+    check_impersonation_dialect(db_config, datasource, current_db_impersonation())
     raw = db_config.to_dict()
     extra = raw.get("extra")
     dosi_db_config = {
@@ -2647,10 +2659,17 @@ def _db_config_to_dosi_profile(db_config: Optional[DbConfig]) -> Optional[Dict[s
             if value is None or value == "":
                 continue
             dosi_db_config.setdefault(key, value)
-    if dosi_db_config.get("type") in {"greenplum", "spark"}:
+    # Keep Greenplum's source type until the native connection boundary so
+    # request-scoped impersonation can check it before it becomes "postgres".
+    if dosi_db_config.get("type") == "spark":
         from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 
         dosi_db_config["type"] = normalize_dialect(dosi_db_config["type"])
+    datasource_id = getattr(db_config, "datasource_id", None)
+    if isinstance(datasource_id, str) and datasource_id:
+        dosi_db_config["datasource_id"] = datasource_id
+    if getattr(db_config, "impersonation_required", False) is True:
+        dosi_db_config["impersonation_required"] = True
     schema_name = dosi_db_config.pop("schema_name", None)
     if "schema" not in dosi_db_config and schema_name:
         dosi_db_config["schema"] = schema_name

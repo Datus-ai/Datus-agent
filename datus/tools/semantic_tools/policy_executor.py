@@ -10,6 +10,7 @@ continues to support legacy row policies without a native provider.
 
 import asyncio
 import warnings
+from contextlib import ExitStack
 from inspect import signature
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,11 @@ import yaml
 from sqlglot import exp, parse_one
 
 from datus.configuration.agent_config import AgentConfig
+from datus.tools.db_impersonation import impersonation_refusal
+from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector, adapter_impersonation_scope
 from datus.tools.func_tool.database import DBFuncTool
 from datus.tools.policy_runtime import PolicyRuntime
-from datus.tools.semantic_tools.dosi.engine import load_binding
+from datus.tools.semantic_tools.dosi.engine import call_dosi, load_binding, resolve_dosi_impersonation
 from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 from datus.tools.semantic_tools.models import AttributionRequest, AttributionResult, QueryResult
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -120,11 +123,16 @@ class PolicyMetricExecutor:
         database = (self.runtime.config.db_config or {}).get("database") or self.config.default_database_name(
             datasource
         )
-        connector = tool._get_connector(datasource, database=database or "")
-        result = tool.execute_read_enforced(sql, connector, datasource=datasource, policy_context=context)
-        if not result.success or not isinstance(result.sql_return, list):
-            raise _denied("Query unavailable")
-        return result.sql_return
+        try:
+            connector = tool._get_connector(datasource, database=database or "")
+            result = tool.execute_read_enforced(sql, connector, datasource=datasource, policy_context=context)
+            if not result.success and result.error_code == ErrorCode.DB_PERMISSION_DENIED.code:
+                raise DatusException(ErrorCode.DB_PERMISSION_DENIED, message=result.error)
+            if not result.success or not isinstance(result.sql_return, list):
+                raise _denied("Query unavailable")
+            return result.sql_return
+        finally:
+            tool.close()
 
     async def attribute_metrics(self, request: dict[str, Any], *, policy_context: dict[str, Any]) -> dict[str, Any]:
         """Dosi ``attribute_metrics`` under the metric's read policy.
@@ -181,31 +189,41 @@ class PolicyMetricExecutor:
     def _scoped_call(
         self, handle: Any, policy: PolicyRuntime | None, context: dict[str, Any], method: str, request: dict[str, Any]
     ) -> dict[str, Any]:
-        """Run attribution with native source protection or legacy row scoping."""
-        kwargs = {}
-        if policy is None:
-            engine = handle.get()
-        elif handle.has_ontology:
-            raise _denied("MAPPING_UNSUPPORTED")
-        elif policy.has_bound_read_provider:
-            datasource = self.runtime.datasource or self.config.current_datasource
-            tool = DBFuncTool(agent_config=self.config, read_only=True)
-            connector = tool.connector_for_execution_context(
-                {**(self.runtime.config.db_config or {}), "datasource": datasource}
+        """Apply the request identity to both native and legacy policy attribution."""
+        identity = resolve_dosi_impersonation(self.runtime.config)
+        with ExitStack() as stack:
+            kwargs = {}
+            if policy is None:
+                engine = handle.get()
+            elif handle.has_ontology:
+                raise _denied("MAPPING_UNSUPPORTED")
+            elif policy.has_bound_read_provider:
+                datasource = self.runtime.datasource or self.config.current_datasource
+                tool = DBFuncTool(agent_config=self.config, read_only=True)
+                stack.callback(tool.close)
+                connector = tool.connector_for_execution_context(
+                    {**(self.runtime.config.db_config or {}), "datasource": datasource}
+                )
+                if tool._resolve_impersonation(datasource, connector) != identity:
+                    raise impersonation_refusal("the policy connector and Dosi identities do not match")
+                if identity is not None:
+                    # Native policy metadata callbacks may run outside the request thread.
+                    connector = ImpersonatedMetadataConnector(connector, identity)
+                bound = policy.bind_read(connector=connector, datasource=datasource, policy_context=context)
+                if bound is None:
+                    raise _denied("Required SQL policy provider returned no bound policy")
+                kwargs = {"policy": bound, "policy_required": True}
+                engine = handle.get()
+            else:
+                engine = self._scoped_engine(handle, policy, context)
+            return call_dosi(
+                getattr(engine, method),
+                request,
+                identity=identity,
+                connection=handle.profile_name,
+                timeout_secs=float(self.runtime.config.timeout_seconds),
+                **kwargs,
             )
-            bound = policy.bind_read(connector=connector, datasource=datasource, policy_context=context)
-            if bound is None:
-                raise _denied("Required SQL policy provider returned no bound policy")
-            kwargs = {"policy": bound, "policy_required": True}
-            engine = handle.get()
-        else:
-            engine = self._scoped_engine(handle, policy, context)
-        return getattr(engine, method)(
-            request,
-            connection=handle.profile_name,
-            timeout_secs=float(self.runtime.config.timeout_seconds),
-            **kwargs,
-        )
 
     def _scoped_engine(self, handle: Any, policy: PolicyRuntime, context: dict[str, Any]) -> Any:
         """Build a private model with every dataset source rewritten by legacy row policies."""
@@ -217,32 +235,42 @@ class PolicyMetricExecutor:
         database = (self.runtime.config.db_config or {}).get("database") or self.config.default_database_name(
             datasource
         )
-        connector = tool._get_connector(datasource, database=database or "")
-        for model in [document]:
-            for dataset in model["datasets"]:
-                source = dataset["source"]
-                parsed = parse_one(source, read=connector.dialect)
-                sql = (
-                    source
-                    if isinstance(parsed, exp.Query)
-                    else exp.select("*").from_(exp.to_table(source)).sql(dialect=connector.dialect)
-                )
-                decision = policy.before_sql_read(
-                    sql, datasource=datasource, dialect=connector.dialect, policy_context=context, connector=connector
-                )
-                if not decision.allowed:
-                    raise _denied("ACCESS_DENIED")
-                enforced = decision.sql if decision.sql is not None else sql
-                error, _ = tool._validate_read_sql(enforced, connector)
-                if error:
-                    raise _denied("QUERY_UNAVAILABLE")
-                dataset["source"] = enforced
-                extensions = dataset.setdefault(EXTENSIONS, [])
-                extension = next((item for item in extensions if item.get("vendor_name") == "DATUS"), None)
-                if extension is None:
-                    extension = {"vendor_name": "DATUS", "data": {}}
-                    extensions.append(extension)
-                extension["data"] = {**extension["data"], "source_type": "query"}
+        try:
+            connector = tool._get_connector(datasource, database=database or "")
+            with adapter_impersonation_scope(
+                connector, tool._resolve_impersonation(datasource, connector), sql_policy=True
+            ):
+                for model in [document]:
+                    for dataset in model["datasets"]:
+                        source = dataset["source"]
+                        parsed = parse_one(source, read=connector.dialect)
+                        sql = (
+                            source
+                            if isinstance(parsed, exp.Query)
+                            else exp.select("*").from_(exp.to_table(source)).sql(dialect=connector.dialect)
+                        )
+                        decision = policy.before_sql_read(
+                            sql,
+                            datasource=datasource,
+                            dialect=connector.dialect,
+                            policy_context=context,
+                            connector=connector,
+                        )
+                        if not decision.allowed:
+                            raise _denied("ACCESS_DENIED")
+                        enforced = decision.sql if decision.sql is not None else sql
+                        error, _ = tool._validate_read_sql(enforced, connector)
+                        if error:
+                            raise _denied("QUERY_UNAVAILABLE")
+                        dataset["source"] = enforced
+                        extensions = dataset.setdefault(EXTENSIONS, [])
+                        extension = next((item for item in extensions if item.get("vendor_name") == "DATUS"), None)
+                        if extension is None:
+                            extension = {"vendor_name": "DATUS", "data": {}}
+                            extensions.append(extension)
+                        extension["data"] = {**extension["data"], "source_type": "query"}
+        finally:
+            tool.close()
         return load_binding().Engine(
             model_text=yaml.safe_dump(document), connections=handle._runtime_connections(handle._config), pool_size=1
         )

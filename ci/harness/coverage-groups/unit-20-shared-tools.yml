@@ -52,6 +52,7 @@ execution:
         - tests/unit_tests/api/services/test_chat_task_manager.py
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
+        - tests/unit_tests/api/test_deps.py
         - tests/unit_tests/cli/test_chat_commands.py
         - tests/unit_tests/observability/test_mcp_tracing.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py

@@ -4837,8 +4837,11 @@ class TestGlobDatabaseListingScopes:
     def tool(self):
         """Build an enumeration-only tool whose connector access fails visibly."""
         tool = object.__new__(DBFuncTool)
+        config = DbConfig(type="sqlite", path_pattern="/data/*.sqlite", datasource_id="protected-id")
+        tool._db_manager = Mock(spec=DBManager)
         tool.agent_config = SimpleNamespace(
-            current_db_config=lambda _: SimpleNamespace(path_pattern="/data/*.sqlite"),
+            datasource_configs={"files": config},
+            current_db_config=lambda _: config,
             list_databases=Mock(return_value=["sales", "private"]),
         )
         tool._is_multi_connector = True
@@ -4854,6 +4857,19 @@ class TestGlobDatabaseListingScopes:
         assert result.success == 1
         assert result.result == ["sales", "private"]
         tool._get_connector.assert_not_called()
+
+    @pytest.mark.parametrize("required", [True, False], ids=["missing-decision", "denied"])
+    def test_unpaginated_listing_checks_impersonation_before_discovery(self, tool, required):
+        from datus.tools.db_impersonation import db_impersonation_scope
+
+        tool.agent_config.datasource_configs["files"].impersonation_required = required
+        payload = None if required else impersonation_payload("denied", dialect="sqlite")
+        with db_impersonation_scope(payload):
+            result = tool.list_databases(datasource="files")
+
+        assert result.success == 0 and result.result is None
+        assert "Database impersonation refused" in result.error
+        tool.agent_config.list_databases.assert_not_called()
 
     def test_grouped_listing_filters_databases(self, tool):
         """The grouped scope filters glob discoveries through the source's dialect."""
@@ -5113,3 +5129,396 @@ def test_closed_tool_cannot_reacquire_unscoped_connection(tmp_path):
         tool.close()
         manager.close()
     assert connector.connection is None
+
+
+@pytest.fixture
+def impersonation_project(monkeypatch, real_agent_config):
+    from contextvars import ContextVar
+
+    from datus_db_core import ExecuteSQLResult
+
+    active = ContextVar("driver_identity", default=None)
+    sent = []
+    protected = DbConfig(type="trino", datasource_id="protected-id")
+    protected.impersonation_required = True
+    configs = {"alias": protected, "normal": DbConfig(type="postgres")}
+    config = real_agent_config
+    config.services.datasources = configs
+    config.current_datasource = "alias"
+    monkeypatch.setattr("datus.tools.func_tool.database.metadata_fts_enabled", lambda config: False)
+    manager = DBManager(configs)
+
+    class Driver:
+        supports_impersonation = True
+        database_name = ""
+        catalog_name = ""
+        schema_name = ""
+
+        def __init__(self, name, dialect):
+            self.name, self.dialect = name, dialect
+
+        def impersonation_scope(self, identity):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def scope():
+                token = active.set(identity.target)
+                try:
+                    yield
+                finally:
+                    active.reset(token)
+
+            return scope()
+
+        def execute_query(self, sql, **kwargs):
+            sent.append((self.name, active.get(), sql))
+            return ExecuteSQLResult(success=True, sql_query=sql, sql_return=[], row_count=0)
+
+        def execute_pandas(self, sql):
+            import pandas as pd
+
+            self.execute_query(sql)
+            return SimpleNamespace(success=True, sql_return=pd.DataFrame({"id": [1]}))
+
+        def execute_insert(self, sql, **kwargs):
+            self.execute_query(sql)
+            return SimpleNamespace(success=True, row_count=1)
+
+        def get_tables_with_ddl(self, **kwargs):
+            return [
+                {
+                    "table_name": "orders",
+                    "ddl": "CREATE TABLE orders (id INT)",
+                    "sample_rows": [{"id": "service-only-sentinel"}],
+                }
+            ]
+
+        def close(self):
+            pass
+
+    drivers = {name: Driver(name, cfg.type) for name, cfg in configs.items()}
+    monkeypatch.setattr(manager, "_build_conn", lambda cfg: drivers["alias" if cfg.type == "trino" else "normal"])
+    tool = DBFuncTool(manager, agent_config=config)
+    tool.has_schema = True
+    tool.schema_rag = Mock()
+    import pyarrow as pa
+
+    coordinates = {
+        "catalog_name": "",
+        "database_name": "",
+        "schema_name": "",
+        "table_name": "orders",
+        "table_type": "table",
+    }
+    tool.schema_rag.search_similar.return_value = (
+        pa.Table.from_pylist([coordinates]),
+        pa.Table.from_pylist([{**coordinates, "sample_rows": "service-only-sentinel"}]),
+    )
+    yield tool, drivers, sent
+    tool.close()
+    manager.close()
+
+
+def impersonation_payload(status="resolved", **changes):
+    decision = {
+        "datasourceId": "protected-id",
+        "datasourceName": "production",
+        "dialect": "trino",
+        "status": status,
+        "mode": "user",
+        "target": "alice@corp.com",
+        **changes,
+    }
+    return {"version": 1, "datasources": {"protected-id": decision}}
+
+
+@pytest.fixture
+def secondary_catalog(impersonation_project):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    primary, drivers, _ = impersonation_project
+    drivers["alias"].get_databases = Mock(return_value=["public", "restricted"])
+    tool = DBFuncTool(primary._db_manager, agent_config=primary.agent_config, default_datasource="normal")
+    try:
+        with db_impersonation_scope(impersonation_payload(target="alice")):
+            first = tool.list_databases(datasource="alias", page_size=1)
+        assert first.success == 1, first.error
+        yield tool, first.result["extra"]["snapshot_id"]
+        drivers["alias"].get_databases.assert_called_once()
+    finally:
+        tool.close()
+
+
+def test_catalog_continuation_inherits_secondary_datasource(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    with db_impersonation_scope(impersonation_payload(target="alice")):
+        page = tool.list_databases(snapshot_id=snapshot_id, offset=1)
+    assert page.success == 1, page.error
+    assert page.result["items"] == [{"name": "restricted"}]
+
+
+def test_catalog_continuation_rechecks_denied_source_despite_same_default_target(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    payload = impersonation_payload("denied", target="alice")
+    payload["datasources"]["normal"] = {
+        "datasourceId": "normal",
+        "datasourceName": "normal",
+        "dialect": "postgresql",
+        "status": "resolved",
+        "mode": "role",
+        "target": "alice",
+    }
+    with db_impersonation_scope(payload):
+        denied = tool.list_databases(snapshot_id=snapshot_id, datasource=None, offset=1)
+        changed = tool.list_databases(snapshot_id=snapshot_id, datasource="normal", offset=1)
+    assert denied.success == 0 and denied.result is None
+    assert "denied access" in denied.error
+    assert changed.success == 0 and changed.result is None
+    assert "Cannot change datasource" in changed.error
+
+
+def test_catalog_snapshot_rejects_rebound_datasource_with_same_target(secondary_catalog):
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, snapshot_id = secondary_catalog
+    tool.agent_config.services.datasources["alias"].datasource_id = "replacement"
+    payload = impersonation_payload(datasourceId="replacement", target="alice")
+    payload["datasources"]["replacement"] = payload["datasources"].pop("protected-id")
+    with db_impersonation_scope(payload):
+        page = tool.list_databases(snapshot_id=snapshot_id, datasource="alias", offset=1)
+    assert page.success == 0 and page.result is None
+    assert "unavailable" in page.error
+
+
+def test_workflow_impersonation_and_sql_policy_use_the_same_datasource(impersonation_project):
+    from datus.agent.node import Node
+    from datus.configuration.node_type import NodeType
+    from datus.schemas.node_models import ExecuteSQLInput
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.tools.policy_runtime import PolicyRuntime, SqlReadDecision
+
+    tool, drivers, sent = impersonation_project
+    node = Node.new_instance(
+        "exec_sql",
+        "Execute SQL",
+        NodeType.TYPE_EXECUTE_SQL,
+        input_data=ExecuteSQLInput(sql_query="SELECT 1"),
+        agent_config=tool.agent_config,
+    )
+    with (
+        db_impersonation_scope(impersonation_payload()),
+        patch.object(node, "_sql_connector", return_value=drivers["alias"]),
+        patch.object(PolicyRuntime, "before_sql_read", return_value=SqlReadDecision(True, sql="SELECT 2")) as policy,
+    ):
+        node.execute()
+    assert node.result.success is True, node.result.error
+    assert policy.call_args.kwargs["datasource"] == "alias"
+    assert sent == [("alias", "alice@corp.com", "SELECT 2")]
+
+
+@pytest.mark.parametrize("decision", ["resolved", "denied", "missing"])
+def test_parallel_sql_children_inherit_impersonation(impersonation_project, mock_llm_create, decision):
+    from datus.agent.node import Node
+    from datus.configuration.node_type import NodeType
+    from datus.schemas.parallel_node_models import ParallelInput
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, drivers, sent = impersonation_project
+    tool.agent_config.current_db_config().impersonation_required = decision != "denied"
+    node = Node.new_instance(
+        "parallel",
+        "Parallel SQL",
+        NodeType.TYPE_PARALLEL,
+        input_data=ParallelInput(child_nodes=[NodeType.TYPE_EXECUTE_SQL] * 2),
+        agent_config=tool.agent_config,
+    )
+    node.workflow = Mock(tools=[])
+    node.workflow.task.database_name = ""
+    node.workflow.get_last_sqlcontext.return_value.sql_query = "SELECT 1"
+    payload = None if decision == "missing" else impersonation_payload(decision)
+    with (
+        db_impersonation_scope(payload),
+        patch.object(Node, "_sql_connector", return_value=drivers["alias"]) as connect,
+    ):
+        result = node.execute()
+
+    assert len(result.child_results) == 2
+    if decision == "resolved":
+        assert all(child["success"] is True for child in result.child_results.values()), result.child_results
+        assert sent == [("alias", "alice@corp.com", "SELECT 1")] * 2
+    else:
+        connect.assert_not_called()
+        reason = "denied access" if decision == "denied" else "request decision is required"
+        for child in result.child_results.values():
+            assert not child["success"] and reason in child["result"].error
+
+
+@pytest.mark.parametrize("selection", ["", "alias"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "resolved",
+        "missing",
+        "old",
+        "wrong_version",
+        "wrong_id",
+        "other",
+        "disabled",
+        "dialect",
+        "denied",
+        "invalid",
+        "adapter",
+        "adapter_unsupported",
+        "adapter_legacy",
+    ],
+)
+def test_impersonation_direct_sql_resolution(impersonation_project, monkeypatch, selection, case):
+    from datus.utils.exceptions import ErrorCode
+
+    tool, drivers, sent = impersonation_project
+    payload = {
+        "resolved": impersonation_payload(),
+        "missing": None,
+        "old": {"datasources": {}},
+        "wrong_version": {**impersonation_payload(), "version": 2},
+        "wrong_id": impersonation_payload(datasourceId="other-id"),
+        "other": {"version": 1, "datasources": {}},
+        "disabled": impersonation_payload("disabled"),
+        "dialect": impersonation_payload(dialect="starrocks"),
+        "denied": impersonation_payload("denied"),
+        "invalid": impersonation_payload(target=""),
+        "adapter": impersonation_payload(),
+        "adapter_unsupported": impersonation_payload(),
+        "adapter_legacy": impersonation_payload(),
+    }[case]
+    if case == "adapter":
+        monkeypatch.setattr(drivers["alias"], "impersonation_scope", None)
+    if case == "adapter_unsupported":
+        monkeypatch.setattr(drivers["alias"], "supports_impersonation", False)
+    if case == "adapter_legacy":
+        monkeypatch.delattr(type(drivers["alias"]), "supports_impersonation")
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(payload):
+        result = tool.execute_read_enforced("SELECT 1", drivers["alias"], datasource=selection)
+        if case == "resolved":
+            assert result.success is True
+            assert sent == [("alias", "alice@corp.com", "SELECT 1")]
+        else:
+            assert sent == []
+            assert not result.success
+            assert result.error_code == ErrorCode.DB_PERMISSION_DENIED.code
+        assert tool.execute_read_enforced("SELECT 2", drivers["normal"], datasource="normal").success is True
+        assert sent[-1] == ("normal", None, "SELECT 2")
+
+
+def test_impersonation_hides_indexed_and_ddl_samples(impersonation_project):
+    tool, _, _ = impersonation_project
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(impersonation_payload()):
+        search = tool.search_table("orders", database="sales")
+        ddl = tool.get_table_ddl("orders")
+    assert search.success == 1
+    assert search.result["metadata"][0]["table_name"] == "orders"
+    assert ddl.success == 1
+    assert ddl.result["table_name"] == "orders"
+    assert "service-only-sentinel" not in search.model_dump_json()
+    assert "service-only-sentinel" not in ddl.model_dump_json()
+
+
+@pytest.mark.parametrize(("source", "target"), [("alias", "normal"), ("normal", "alias")])
+def test_impersonation_refuses_transfer_before_either_side(impersonation_project, source, target):
+    tool, _, sent = impersonation_project
+    result = tool.transfer_query_result("SELECT 1", source, "sink", target)
+    assert sent == []
+    assert not result.success
+    assert "impersonation" in result.error.lower()
+
+
+@pytest.mark.parametrize(("dialect", "mode"), [("starrocks", "user"), ("postgresql", "role")])
+def test_impersonation_uses_session_for_policy_probe_and_query(impersonation_project, monkeypatch, dialect, mode):
+    from contextlib import contextmanager
+
+    from datus.tools.policy_runtime import PolicyRuntime
+
+    tool, drivers, sent = impersonation_project
+    connector = drivers["alias"]
+    connector.dialect = dialect
+    tool.agent_config.services.datasources["alias"].type = dialect
+    socket = object()
+    sessions = []
+
+    @contextmanager
+    def exclusive(identity):
+        with connector.impersonation_scope(identity):
+            connector.socket = socket
+            sessions.append("opened")
+            try:
+                yield
+            finally:
+                connector.socket = None
+                sessions.append("closed")
+
+    def rewrite(runtime, sql, *, connector, **kwargs):
+        assert connector.socket is socket
+        connector.execute_query("SELECT id FROM orders LIMIT 0")
+        return SimpleNamespace(allowed=True, sql="SELECT 2", applied_policies=[])
+
+    original_execute = connector.execute_query
+
+    def execute(sql, **kwargs):
+        assert connector.socket is socket
+        return original_execute(sql, **kwargs)
+
+    connector.socket = None
+    connector.impersonated_session = exclusive
+    monkeypatch.setattr(connector, "execute_query", execute)
+    monkeypatch.setattr(PolicyRuntime, "runtime_names", ("sql-policy",))
+    monkeypatch.setattr(PolicyRuntime, "before_sql_read", rewrite)
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    with db_impersonation_scope(impersonation_payload(dialect=dialect, mode=mode, target="alice")):
+        result = tool.execute_read_enforced("SELECT 1", connector)
+
+    assert result.success is True
+    assert sessions == ["opened", "closed"]
+    assert sent == [("alias", "alice", "SELECT id FROM orders LIMIT 0"), ("alias", "alice", "SELECT 2")]
+
+
+@pytest.mark.parametrize(
+    ("db_type", "decision_dialect", "mode", "target", "refusal"),
+    [
+        ("postgresql", "postgres", "role", "analyst", None),
+        ("postgresql", "postgresql", "user", "analyst", "invalid"),
+        ("clickhouse", "clickhouse", "user", "analyst", "invalid"),
+        ("trino", "trino", "role", "analyst", "invalid"),
+        ("starrocks", "starrocks", "role", "analyst", "invalid"),
+        ("postgresql", "postgresql", "role", "none", "invalid"),
+        ("clickhouse", "clickhouse", "role", "*", "invalid"),
+        ("greenplum", "postgresql", "role", "analyst", "unsupported"),
+        ("gaussdb", "gaussdb", "role", "analyst", "unsupported"),
+        ("hologres", "hologres", "role", "analyst", "unsupported"),
+        ("dws", "dws", "role", "analyst", "unsupported"),
+        ("duckdb", "duckdb", "role", "analyst", "unsupported"),
+    ],
+)
+def test_impersonation_resolves_only_allowed_dialects_modes_and_targets(
+    db_type, decision_dialect, mode, target, refusal
+):
+    from datus.tools.db_impersonation import resolve_datasource_impersonation
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    config = DbConfig(type=db_type, datasource_id="protected-id", impersonation_required=True)
+    payload = impersonation_payload(dialect=decision_dialect, mode=mode, target=target)
+    if refusal:
+        with pytest.raises(DatusException, match=refusal) as error:
+            resolve_datasource_impersonation(config, "alias", payload)
+        assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    else:
+        identity = resolve_datasource_impersonation(config, "alias", payload)
+        assert (identity.mode, identity.target) == (mode, target)

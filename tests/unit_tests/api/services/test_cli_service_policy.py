@@ -280,3 +280,19 @@ def test_write_reads_use_the_routed_datasource(monkeypatch, datasource_policy, s
     result = svc._execute_sql_sync(ExecuteSQLInput(sql_query=sql), "task", context)
     assert result.success is allowed
     assert connector.executed == ([sql] if allowed else [])
+
+
+def test_ide_write_is_refused_for_impersonation_required_datasource(monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+
+    connector = _Connector()
+    connector.dialect = "trino"
+    svc = _service(monkeypatch, connector, None)
+    protected = DbConfig(type="trino", datasource_id="ds-1")
+    protected.impersonation_required = True
+    svc.agent_config.datasource_configs = {"warehouse": protected}
+    result = svc._execute_sql_sync(ExecuteSQLInput(sql_query="CREATE VIEW v AS SELECT 1"), "task-write", {})
+
+    assert connector.executed == []
+    assert result.success is False
+    assert "impersonation" in result.errorMessage.lower()

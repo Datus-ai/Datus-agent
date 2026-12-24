@@ -448,3 +448,20 @@ class TestExecuteStreamSchemaLinking:
                 pass
 
         assert node.result == good_result
+
+
+def test_impersonation_drops_service_account_samples_from_workflow_context():
+    cfg = _make_agent_config()
+    cfg.datasource_configs = {"test_ns": {"type": "trino", "impersonation_required": True}}
+    node = _make_node(cfg)
+    table = TableSchema(table_name="orders", database_name="sales", definition="CREATE TABLE orders (id INT)")
+    sample = TableValue(table_name="orders", database_name="sales", table_values="service-only-sentinel")
+    workflow = _make_workflow([table], [sample])
+    node.setup_input(workflow)
+
+    result = node._execute_schema_linking()
+
+    assert result.table_schemas == [table]
+    assert result.table_values == []
+    assert result.value_count == 0
+    assert "service-only-sentinel" not in result.model_dump_json()

@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from typing import AsyncGenerator, Dict, List, Optional
 
 from datus.agent.node import Node
@@ -82,7 +83,9 @@ class ParallelNode(Node):
             # Execute child nodes in parallel using ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=len(child_nodes)) as executor:
                 # Submit all child node executions
-                future_to_node = {executor.submit(self._execute_child_node, node): node.id for node in child_nodes}
+                future_to_node = {
+                    executor.submit(copy_context().run, self._execute_child_node, node): node.id for node in child_nodes
+                }
 
                 # Collect results as they complete
                 for future in as_completed(future_to_node):

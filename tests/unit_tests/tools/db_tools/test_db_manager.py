@@ -1486,3 +1486,27 @@ def test_cached_duckdb_connector_releases_file_between_operations(tmp_path):
         assert connector.connection is None
         with duckdb.connect(str(path), read_only=True) as external:
             assert external.execute("SELECT * FROM analytics.t").fetchone() == (42,)
+
+
+def test_impersonation_manager_uses_selected_config_and_authoritative_id():
+    protected = DbConfig(type="trino", datasource_id="ds-1", database="sales")
+    protected.impersonation_required = True
+    manager = DBManager({"alias": protected, "plain": DbConfig(type="sqlite", uri=":memory:")})
+    payload = {
+        "version": 1,
+        "datasources": {
+            "ds-1": {
+                "datasourceId": "ds-1",
+                "datasourceName": "canonical",
+                "dialect": "trino",
+                "status": "resolved",
+                "mode": "user",
+                "target": "alice@corp.com",
+            }
+        },
+    }
+
+    assert manager.resolve_impersonation("alias", payload).target == "alice@corp.com"
+    assert manager.resolve_impersonation("plain", payload) is None
+    with pytest.raises(DatusException, match="impersonation"):
+        manager.resolve_impersonation("alias", {"version": 1, "datasources": {"alias": payload["datasources"]["ds-1"]}})

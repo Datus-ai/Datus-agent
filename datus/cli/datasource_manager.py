@@ -75,6 +75,8 @@ def serialize_datasources(services_config: ServicesConfig) -> dict:
 
         if db_config.datasource_id:
             entry["datasource_id"] = db_config.datasource_id
+        if db_config.impersonation_required:
+            entry["impersonation_required"] = True
 
         if db_config.default:
             entry["default"] = True

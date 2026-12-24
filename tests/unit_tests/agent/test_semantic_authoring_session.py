@@ -1403,14 +1403,14 @@ async def test_authoring_query_passes_bound_table_policy_despite_authorized_mode
     )
     native_execute = DosiRuntime._execute_query
 
-    async def execute(runtime, binding, engine, query, connection, policy_kwargs=None):
+    async def execute(runtime, binding, engine, query, connection, policy_kwargs=None, *, identity=None):
         # Stand in for the native policy provider while using the real catalog and planner.
         if policy_kwargs:
             table = engine.datasets()[0]["source"]
             allowed = json.loads(policy_kwargs["policy"].snapshot_json)["tables"]
             if policy_kwargs["policy_required"] and table not in allowed:
                 raise DatusException(ErrorCode.POLICY_DENIED, message=f"Source {table} is outside table scope")
-        return await native_execute(runtime, binding, engine, query, connection, {})
+        return await native_execute(runtime, binding, engine, query, connection, {}, identity=identity)
 
     monkeypatch.setattr(DosiRuntime, "_execute_query", execute)
     visible = authoring_read_model.relative_to(real_agent_config.project_root).as_posix()

@@ -16,6 +16,7 @@ from sqlalchemy.engine.url import URL, make_url
 
 from datus.configuration.agent_config import DbConfig, file_stem_from_uri
 from datus.schemas.database_context import DatabaseExecutionContext
+from datus.tools.db_impersonation import current_db_impersonation, resolve_datasource_impersonation
 from datus.tools.db_tools.config import DuckDBConfig, SQLiteConfig
 from datus.utils.constants import DBType
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -385,6 +386,15 @@ class DBManager:
         # file path, which ``cfg.database`` doesn't carry); fall back to the config-resolved
         # name. Both are real database names — never the datasource name.
         return (connector.database_name or resolved), connector
+
+    def datasource_config(self, datasource: str) -> Optional[DbConfig]:
+        return self._db_configs.get(datasource)
+
+    def resolve_impersonation(self, datasource: str, payload=None):
+        """Resolve against the selected manager profile without borrowing a connector."""
+        return resolve_datasource_impersonation(
+            self.datasource_config(datasource), datasource, current_db_impersonation() if payload is None else payload
+        )
 
     def datasource_dialect(self, datasource: str) -> str:
         """Look up the configured dialect without opening a connection."""
@@ -787,7 +797,7 @@ def db_manager_instance(
 
     - With a factory set (SaaS mode): delegates to the factory every call,
       which typically returns a pooled/ref-counted instance.
-    - Without a factory (CLI mode): caches by datasource keys. The per-database
+    - Without a factory (CLI mode): caches by datasource keys and impersonation settings. The per-database
       dimension lives inside DBManager (get_conn(datasource, database)), so the
       manager is shared across databases of the same datasource set.
     """
@@ -795,7 +805,10 @@ def db_manager_instance(
         factory = _factory
         if factory is None:
             configs = db_configs or {}
-            cache_key = frozenset(configs.keys())
+            cache_key = frozenset(
+                (name, getattr(cfg, "datasource_id", None), getattr(cfg, "impersonation_required", False))
+                for name, cfg in configs.items()
+            )
             cached = _cli_cache.get(cache_key)
             if cached is None:
                 cached = _cli_cache[cache_key] = DBManager(configs)

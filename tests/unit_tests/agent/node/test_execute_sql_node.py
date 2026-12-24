@@ -219,3 +219,23 @@ class TestExecuteSQLNodeReadOnlyDeployment:
 
         assert result.success is True
         connector.execute.assert_called_once()
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1", "CREATE VIEW v AS SELECT 1"])
+def test_impersonation_refuses_workflow_sql_before_driver_without_decision(sql):
+    from datus.configuration.agent_config import DbConfig
+    from datus.utils.exceptions import ErrorCode
+
+    node = make_node(ExecuteSQLInput(sql_query=sql, database_name="testdb"))
+    node.agent_config.datasource_configs = {
+        "test": DbConfig(type="trino", datasource_id="protected-id", impersonation_required=True)
+    }
+    connector = MagicMock(dialect="trino")
+    connector.execute.return_value = ExecuteSQLResult(success=True, sql_query=sql)
+    with patch.object(node, "_sql_connector", return_value=connector):
+        node.execute()
+
+    connector.execute.assert_not_called()
+    connector.execute_query.assert_not_called()
+    assert node.result.success is False
+    assert node.result.error_code == ErrorCode.DB_PERMISSION_DENIED.code

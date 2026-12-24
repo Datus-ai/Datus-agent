@@ -225,11 +225,15 @@ class TestDatasourceManagerDelete:
 def test_services_serialization_preserves_datasource_identity(db_type):
     """Configuration persistence retains routing identity without passing it to adapters."""
 
-    entry = DbConfig(type=db_type, uri=":memory:", host="localhost", datasource_id="stable-source")
+    entry = DbConfig(
+        type=db_type, uri=":memory:", host="localhost", datasource_id="stable-source", impersonation_required=True
+    )
     services = ServicesConfig(datasources={"warehouse": entry})
     saved = serialize_datasources(services)["warehouse"]
     assert saved["datasource_id"] == entry.datasource_id
+    assert saved["impersonation_required"] is True
     assert "datasource_id" not in entry.to_dict()
+    assert "impersonation_required" not in entry.to_dict()
 
 
 @pytest.mark.parametrize("manager_type", [DatasourceManager, ServiceManager])

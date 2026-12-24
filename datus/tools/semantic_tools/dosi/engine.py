@@ -15,11 +15,18 @@ import re
 import threading
 import warnings
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import yaml
 
+from datus.tools.db_impersonation import (
+    check_impersonation_dialect,
+    current_db_impersonation,
+    impersonation_refusal,
+    resolve_datasource_impersonation,
+)
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 from datus.tools.semantic_tools.dosi.model import (
@@ -481,6 +488,68 @@ def datus_authoring_contract_digest() -> str:
     return digest
 
 
+def resolve_dosi_impersonation(config: DosiConfig):
+    """Use the configured datasource, even when the engine profile has an alias."""
+    return resolve_datasource_impersonation(
+        config.db_config, config.datasource or config.connection or "", current_db_impersonation()
+    )
+
+
+def call_dosi(method, *args, identity, **kwargs):
+    """Check the binding before calling any identity-sensitive native method."""
+    if identity is not None:
+        from inspect import signature
+
+        try:
+            supports_impersonation = "impersonation" in signature(method).parameters
+        except (TypeError, ValueError):
+            supports_impersonation = False
+        if not supports_impersonation:
+            raise impersonation_refusal("the installed Dosi runtime lacks impersonation support")
+        kwargs["impersonation"] = {"mode": identity.mode, "target": identity.target}
+    return method(*args, **kwargs)
+
+
+class _ImpersonationEngine:
+    """Enforce the request identity on native calls made through an engine handle."""
+
+    _QUERY_METHODS = frozenset(
+        {
+            "compile",
+            "compile_ossie",
+            "compile_select",
+            "execute",
+            "execute_ossie",
+            "select",
+            "detail",
+            "attribute",
+            "attribute_metrics",
+            "attribute_dimensions",
+            "attribution",
+            "decide",
+            "check_decisions",
+        }
+    )
+
+    def __init__(self, engine: Any, config: DosiConfig):
+        self._engine = engine
+        self._config = config
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._engine, name)
+        if name not in self._QUERY_METHODS:
+            return method
+
+        @wraps(method)
+        def query(*args, **kwargs):
+            identity = resolve_dosi_impersonation(self._config)
+            if identity is None:
+                raise impersonation_refusal("the current request has no authorized identity")
+            return call_dosi(method, *args, identity=identity, **kwargs)
+
+        return query
+
+
 class EngineHandle:
     """One engine per model file, rebuilt when its file inputs change.
 
@@ -586,14 +655,21 @@ class EngineHandle:
     def get(self) -> Any:
         from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock, semantic_model_load_lock
 
-        source = self._config.semantic_model_path or self._config.semantic_models_path
-        directory = self._config.ontology_dir
-        if not directory and self._config.mapping_path:
-            directory = str(Path(self._config.mapping_path).parent)
+        config = self._config
+        required = check_impersonation_dialect(
+            config.db_config, config.datasource or config.connection or "", current_db_impersonation()
+        )
+        source = config.semantic_model_path or config.semantic_models_path
+        directory = config.ontology_dir
+        if not directory and config.mapping_path:
+            directory = str(Path(config.mapping_path).parent)
         with semantic_bundle_read_lock(source, directory):
-            model_file = resolve_model_file(self._config)
+            model_file = resolve_model_file(config)
             with semantic_model_load_lock(model_file):
-                return self._get_locked(model_file)
+                engine = self._get_locked(model_file)
+        if required:
+            return _ImpersonationEngine(engine, config)
+        return engine
 
     def _get_locked(self, model_file: str) -> Any:
         config = self._config
@@ -717,6 +793,9 @@ class EngineHandle:
         if not config.db_config:
             return None
         entry = dict(config.db_config or {})
+        entry.pop("datasource_id", None)
+        if not entry.get("impersonation_required"):
+            entry.pop("impersonation_required", None)
         db_type = str(entry.get("type") or "").strip().lower()
         if db_type == "oracle":
             # datus-oracle calls the PDB/service target `service_name` and

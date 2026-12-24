@@ -13,6 +13,7 @@ from datus.cli.datasource_commands import DatasourceCommands
 @dataclass
 class _FakeDbConfig:
     datasource_id: str = ""
+    impersonation_required: bool = False
     type: str = "duckdb"
     uri: str = ""
     host: str = ""
@@ -745,18 +746,23 @@ class TestDatasourceAppCursor:
         assert app._list_cursor == 0
 
 
-@pytest.mark.parametrize("identity", ["", "stable-source"])
-def test_edit_submit_preserves_datasource_identity(identity):
+@pytest.mark.parametrize("identity,required", [("", False), ("stable-source", True)])
+def test_edit_submit_preserves_datasource_identity(identity, required):
     """Editing connection fields must not replace a host-assigned identity."""
     from datus.configuration.agent_config import DbConfig
 
-    old = DbConfig(type="postgresql", host="old", default=True, datasource_id=identity)
+    old = DbConfig(type="postgresql", host="old", default=True, datasource_id=identity, impersonation_required=required)
     cli = _make_cli(datasources={"warehouse": old}, current="warehouse")
     cmds = DatasourceCommands(cli)
     selection = DatasourceSelection(
         kind="edit_submit",
         name="warehouse",
-        payload={"type": "postgresql", "host": "new", "datasource_id": "replacement"},
+        payload={
+            "type": "postgresql",
+            "host": "new",
+            "datasource_id": "replacement",
+            "impersonation_required": not required,
+        },
     )
     with (
         patch.object(cmds, "_test_connectivity", return_value=True),
@@ -766,5 +772,6 @@ def test_edit_submit_preserves_datasource_identity(identity):
         cmds._handle_edit_submit(selection)
     saved = cli.agent_config.services.datasources["warehouse"]
     assert saved.datasource_id == identity
+    assert saved.impersonation_required is required
     assert saved.default is True
     assert saved.host == "new"

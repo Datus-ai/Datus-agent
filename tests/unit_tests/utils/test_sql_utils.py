@@ -2297,3 +2297,26 @@ class TestValidateReadOnlySqlDataModifyingCte:
 
         assert violation == READ_ONLY_NON_READ
         assert sql_type not in (SQLType.SELECT, SQLType.METADATA_SHOW, SQLType.EXPLAIN)
+
+
+@pytest.mark.parametrize("dialect", ["trino", "starrocks"])
+@pytest.mark.parametrize(
+    ("sql", "allowed"),
+    [
+        ("SELECT ';' AS marker; -- ; comment", True),
+        ("SELECT /* ; comment */ 1", True),
+        ("SELECT 1; SELECT 2", False),
+        ("INSERT INTO orders VALUES (1)", False),
+        ("EXECUTE AS 'someone'", False),
+        ("SET ROLE admin", False),
+    ],
+)
+def test_impersonated_sql_accepts_only_one_read(dialect, sql, allowed):
+    from datus.utils import sql_utils
+    from datus.utils.exceptions import DatusException
+
+    if allowed:
+        sql_utils.validate_impersonation_sql(sql, dialect)
+    else:
+        with pytest.raises(DatusException, match="read-only"):
+            sql_utils.validate_impersonation_sql(sql, dialect)

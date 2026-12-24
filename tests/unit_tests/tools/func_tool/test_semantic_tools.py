@@ -3168,6 +3168,42 @@ def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool
     assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
 
 
+def test_ask_metrics_cached_pages_recheck_the_routed_warehouse_identity(grouped_tool, monkeypatch):
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.db_impersonation import db_impersonation_scope
+
+    tool, scope = grouped_tool
+    scope.legacy_subjects_by_datasource["second"] = ""
+    tool.agent_config.datasource_configs = {
+        "second": DbConfig(type="trino", datasource_id="asset", impersonation_required=True)
+    }
+    runtime = Mock(query_metrics=AsyncMock(return_value=QueryResult(columns=["revenue"], data=[{"revenue": 42}])))
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtime, None))
+
+    def decision(user):
+        entry = {
+            "datasourceId": "asset",
+            "datasourceName": "second",
+            "dialect": "trino",
+            "mode": "user",
+            "target": user,
+            "status": "resolved",
+        }
+        return {"version": 1, "datasources": {"asset": entry}}
+
+    with db_impersonation_scope(decision("alice")):
+        result = tool.query_metrics(metrics=["revenue"], datasource="second")
+        assert result.success == 1, result.error
+        key = _text(result).result_id
+        page = tool.query_metrics(result_id=key, datasource="second")
+        assert _text(page).csv.splitlines() == ["revenue", "42"]
+    for payload in (decision("bob"), None):
+        with db_impersonation_scope(payload):
+            assert tool.query_metrics(result_id=key, datasource="second").success == 0
+            assert tool.get_cached_query_metrics_result(key, use_query_datasource=True) is None
+    runtime.query_metrics.assert_awaited_once()
+
+
 def test_chat_routes_dataset_reads_only_to_unrestricted_project_sources(semantic_tools, monkeypatch):
     tool = semantic_tools
     tool.sub_agent_name = "chat"

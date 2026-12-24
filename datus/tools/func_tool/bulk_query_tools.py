@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 
-from datus.tools.db_tools.connection_scope import connection_scope
+from datus.tools.db_tools.connection_scope import adapter_impersonation_scope, connection_scope
 from datus.tools.db_tools.query_spool import (
     ACTIVE_EXPORT_SQL_APPROVAL,
     QueryLimits,
@@ -86,15 +86,19 @@ class BulkQueryTools:
         )
 
     def _prepare_bulk_read(
-        self, sql: str, connector, datasource: Optional[str]
+        self, sql: str, connector, datasource: Optional[str], *, runtime=None, impersonating: bool = False
     ) -> tuple[str, SQLType, PolicyRuntime, SqlReadDecision, dict]:
+        from datus.utils.sql_utils import validate_impersonation_sql
+
+        if impersonating:
+            validate_impersonation_sql(sql, connector.dialect)
         guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
         if guard_error is not None:
             raise PermissionError(guard_error.error)
         invalid, sql_type = self._validate_read_sql(sql, connector)
         if invalid:
             raise ValueError(invalid.error)
-        runtime = PolicyRuntime(self.agent_config)
+        runtime = runtime if runtime is not None else PolicyRuntime(self.agent_config)
         observation = dict(
             agent_config=self.agent_config,
             policy_context=self.policy_context,
@@ -115,6 +119,8 @@ class BulkQueryTools:
         original_sql = sql
         sql = decision.sql if decision.sql is not None else sql
         if sql != original_sql:
+            if impersonating:
+                validate_impersonation_sql(sql, connector.dialect)
             guard_error = self._reject_unsafe_uploads_sql(sql, datasource, connector=connector)
             if guard_error is not None:
                 raise PermissionError(guard_error.error)
@@ -140,8 +146,25 @@ class BulkQueryTools:
         return sql, sql_type, runtime, decision, observation
 
     def _stage_bulk_query(self, sql: str, connector, datasource: Optional[str], spool: QuerySpool) -> dict:
+        from datus.utils.sql_utils import validate_impersonation_sql
+
+        identity = self._resolve_impersonation(datasource, connector)
+        runtime = None
+        sql_policy = False
+        if identity is not None:
+            validate_impersonation_sql(sql, connector.dialect)
+            runtime = PolicyRuntime(self.agent_config)
+            sql_policy = "sql-policy" in runtime.runtime_names
+        with adapter_impersonation_scope(connector, identity, sql_policy=sql_policy):
+            return self._stage_bulk_in_scope(
+                sql, connector, datasource, spool, runtime, impersonating=identity is not None
+            )
+
+    def _stage_bulk_in_scope(self, sql, connector, datasource, spool, runtime, *, impersonating: bool) -> dict:
         original_sql = sql
-        sql, _, runtime, decision, observation = self._prepare_bulk_read(sql, connector, datasource)
+        sql, _, runtime, decision, observation = self._prepare_bulk_read(
+            sql, connector, datasource, runtime=runtime, impersonating=impersonating
+        )
         streaming = getattr(connector, "supports_streaming_read", False) is True and runtime.supports_streaming_results
         if decision.verify_context is not None:
             decision.verify_context()

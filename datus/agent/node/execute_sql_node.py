@@ -10,6 +10,12 @@ from datus.agent.node import Node
 from datus.agent.workflow import Workflow
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.node_models import ExecuteSQLInput, ExecuteSQLResult
+from datus.tools.db_impersonation import (
+    configured_datasource,
+    current_db_impersonation,
+    resolve_datasource_impersonation,
+)
+from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 from datus.utils.sql_utils import deployment_read_only_refusal
 
@@ -85,6 +91,10 @@ class ExecuteSQLNode(Node):
     def _execute_sql(self) -> ExecuteSQLResult:
         """Execute SQL query action to run the generated query."""
         try:
+            datasource = self.agent_config.current_datasource
+            identity = resolve_datasource_impersonation(
+                configured_datasource(self.agent_config, datasource), datasource, current_db_impersonation()
+            )
             db_connector = self._sql_connector(self.input.database_name)
             if not db_connector:
                 logger.error("Database connection not initialized in workflow")
@@ -102,10 +112,33 @@ class ExecuteSQLNode(Node):
             if refusal:
                 return ExecuteSQLResult(success=False, error=refusal)
 
+            if identity is not None:
+                from datus.tools.func_tool.database import DBFuncTool
+
+                tool = DBFuncTool(
+                    db_connector,
+                    agent_config=self.agent_config,
+                    default_datasource=datasource,
+                    filesystem_root=self.agent_config.project_root,
+                )
+                try:
+                    return tool.execute_read_enforced(
+                        self.input.sql_query,
+                        db_connector,
+                        datasource=datasource,
+                        result_format=self.input.result_format,
+                    )
+                finally:
+                    tool.close()
+
             logger.debug(f"SQL execution input: {self.input}")
             result = db_connector.execute(self.input)
             logger.debug(f"SQL execution result: {result}")
             return result
+        except DatusException as exc:
+            return ExecuteSQLResult(
+                success=False, error=str(exc), error_code=exc.code.code, sql_query=self.input.sql_query
+            )
         except ValidationError as e:
             logger.error(f"SQL execution failed: {str(e)}")
             return ExecuteSQLResult(
