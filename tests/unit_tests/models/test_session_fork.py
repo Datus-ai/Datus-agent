@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,8 +219,13 @@ async def test_publication_conflict_removes_only_our_files(tmp_path, monkeypatch
     (data / "result").write_bytes(b"ours")
     resources = tmp_path / "destination"
     winner = resources / "data" / "winner"
+    link = os.link
 
-    def publish(*args):
+    def publish(source, target):
+        if target != tmp_path / "destination.db":
+            return link(source, target)
+
+        assert (resources / "data" / "result").read_bytes() == b"ours"
         (tmp_path / "destination.db").write_bytes(b"competing database")
         if competitor == "replacement":
             resources.rename(tmp_path / "moved")
@@ -293,7 +299,21 @@ async def test_serialized_tool_paths_are_scoped_and_preserve_call_pairs(tmp_path
     data.mkdir(parents=True)
     result = data / "\u5f52\u6863.txt"
     result.write_text("stored bytes")
-    args = {"path": str(result), "offset": 2, "text": str(result)}
+    child = SessionManager(session_dir=str(data.parent))
+    nested = data.parent / "nested" / "data"
+    nested.mkdir(parents=True)
+    (nested / "child.txt").write_text("child bytes")
+    await child.get_session("nested").add_items(
+        [{"role": "user", "content": str(nested)}, {"role": "assistant", "content": str(nested)}]
+    )
+    child.close_all_sessions()
+    args = {
+        "path": str(result),
+        "paths": [str(data), str(data) + "/", str(nested), str(nested.resolve()) + "/"],
+        "offset": 2,
+        "text": str(result),
+        "query": str(data),
+    }
     arguments = json.dumps(args)
     assert "\\u" in arguments
 
@@ -313,6 +333,9 @@ async def test_serialized_tool_paths_are_scoped_and_preserve_call_pairs(tmp_path
     await session.replace_items([{"role": "assistant", "content": "summary"}])
     await session.add_items(turn_with_call("current", arguments))
     unrelated = [
+        json.dumps({"path": str(root / "source2" / "data")}),
+        json.dumps({"path": str(data.parent / "unmanaged" / "data")}),
+        json.dumps({"path": str(data.parent / "database")}),
         json.dumps({"path": str(root / "source2" / "data" / result.name)}),
         json.dumps({"path": str(data / ".." / "outside")}),
         json.dumps({"path": str(root / "source" / ".." / "other" / "data" / result.name)}),
@@ -340,7 +363,126 @@ async def test_serialized_tool_paths_are_scoped_and_preserve_call_pairs(tmp_path
         assert call["call_id"] == output["call_id"] == call_id
         assert prompt["content"] == answer["content"] == arguments
         updated = json.loads(call["arguments"])
-        assert updated == {**args, "path": str(dest.resolve() / "data" / result.name)}
+        parent_dir = dest.resolve() / "data"
+        child_dir = dest.resolve() / "nested" / "data"
+        assert updated == {
+            **args,
+            "path": str(parent_dir / result.name),
+            "paths": [str(parent_dir), str(parent_dir) + "/", str(child_dir), str(child_dir) + "/"],
+        }
+        for directory in updated["paths"]:
+            assert Path(directory).is_dir()
+        assert (Path(updated["paths"][-1]) / "child.txt").read_text() == "child bytes"
         assert Path(updated["path"]).read_text() == "stored bytes"
     assert [item["arguments"] for item in live[5:] if item.get("type") == "function_call"] == unrelated
+    child = SessionManager(session_dir=str(dest))
+    prompt, reply = await child.get_session("nested").get_items()
+    assert prompt["content"] == str(nested)
+    assert reply["content"] == str(dest.resolve() / "nested" / "data")
+    child.close_all_sessions()
     manager.close_all_sessions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_assets", [True, False])
+async def test_competing_empty_directory_survives_publication(tmp_path, monkeypatch, with_assets):
+    import datus.models.session_fork as module
+
+    manager = SessionManager(session_dir=str(tmp_path))
+    await manager.get_session("source").add_items(turn(1))
+    manager.close_all_sessions()
+    if with_assets:
+        data = tmp_path / "source" / "data"
+        data.mkdir(parents=True)
+        (data / "item").write_text("private")
+
+    resources = tmp_path / "copy"
+    stage = module._copy_database
+    winner = None
+
+    def race(*args):
+        nonlocal winner
+        stage(*args)
+        resources.mkdir()
+        winner = resources.stat()
+
+    monkeypatch.setattr(module, "_copy_database", race)
+    with pytest.raises(FileExistsError):
+        fork_session(manager, "source", "copy", "copy")
+    assert os.path.samestat(winner, resources.stat())
+    assert not list(resources.iterdir())
+    assert not (tmp_path / "copy.db").exists()
+    assert not list(tmp_path.glob(".fork-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX creation mode and umask")
+async def test_private_databases_stay_private_from_first_open(tmp_path, monkeypatch):
+    manager = SessionManager(session_dir=str(tmp_path))
+    child = SessionManager(session_dir=str(tmp_path / "source"))
+    await manager.get_session("source").add_items(turn(1))
+    await child.get_session("nested").add_items(turn(2))
+    child.close_all_sessions()
+    manager.close_all_sessions()
+    sources = [tmp_path / "source.db", tmp_path / "source" / "nested.db"]
+    for source in sources:
+        source.chmod(0o600)
+
+    opened = {}
+
+    @contextmanager
+    def observe(path):
+        with _open_sqlite(path) as db:
+            opened[path.name] = path.stat().st_mode & 0o777
+            yield db
+
+    monkeypatch.setattr("datus.models.session_fork._open_sqlite", observe)
+    previous = os.umask(0o022)
+    try:
+        fork_session(manager, "source", "copy", "copy")
+    finally:
+        os.umask(previous)
+
+    copies = [tmp_path / "copy.db", tmp_path / "copy" / "nested.db"]
+    published = {path.name: path.stat().st_mode & 0o777 for path in copies}
+    assert [path.stat().st_mode & 0o777 for path in sources] == [0o600, 0o600]
+    assert opened == published == {"copy.db": 0o600, "nested.db": 0o600}
+    manager.delete_session("source")
+    for index, path in enumerate(copies, start=1):
+        reopened = SessionManager(session_dir=str(path.parent))
+        session = reopened.get_session(path.stem)
+        assert await session.get_items() == turn(index)
+        await session.add_items(turn(3))
+        reopened.close_all_sessions()
+        assert await reopened.get_session(path.stem).get_items() == turn(index) + turn(3)
+        reopened.close_all_sessions()
+
+
+@pytest.mark.asyncio
+async def test_mid_publication_collision_preserves_competing_file(tmp_path, monkeypatch):
+    manager = SessionManager(session_dir=str(tmp_path))
+    await manager.get_session("source").add_items(turn(1))
+    manager.close_all_sessions()
+    data = tmp_path / "source" / "data"
+    data.mkdir(parents=True)
+    for name in ("a", "b"):
+        (data / name).write_text("ours")
+
+    link = os.link
+    attempts = []
+
+    def race(source, target):
+        assert not (tmp_path / "copy.db").exists()
+        attempts.append(target)
+        if len(attempts) == 2:
+            target.write_text("winner")
+        link(source, target)
+
+    monkeypatch.setattr("datus.models.session_fork.os.link", race)
+    with pytest.raises(FileExistsError):
+        fork_session(manager, "source", "copy", "copy")
+    first, winner = attempts
+    assert not first.exists()
+    assert winner.read_text() == "winner"
+    assert manager.list_sessions() == ["source"]
+    assert not list(tmp_path.glob(".fork-*"))

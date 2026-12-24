@@ -80,12 +80,12 @@ def _relocate(raw: str, roots: tuple[Path, ...], destination: Path) -> str:
 
             # Only data/ trees and actual child databases are copied. Never
             # resolve a path supplied by a message outside this namespace.
-            if "data" not in relative.parts[:-1]:
+            if "data" not in relative.parts:
                 return value
             parent = root
             for part in relative.parts:
                 if part == "data":
-                    return str(destination / relative)
+                    return str(destination / relative) + ("/" if value.endswith("/") else "")
                 if not (parent / f"{part}.db").is_file():
                     return value
                 parent /= part
@@ -175,6 +175,8 @@ def _copy_database(source: Path, target: Path, roots: tuple[Path, ...], destinat
     before = source.stat()
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:  # noqa: TID251
         version = src.execute("PRAGMA data_version").fetchone()
+        # SQLite otherwise creates a group/world-readable file under umask 022.
+        target.touch(mode=before.st_mode & 0o600, exist_ok=False)
         with _open_sqlite(target) as db:
             src.backup(db)
             db.execute("PRAGMA journal_mode=DELETE")
@@ -259,6 +261,26 @@ def _copy_database(source: Path, target: Path, roots: tuple[Path, ...], destinat
             raise SessionNotReady("Conversation changed during copy")
 
 
+def _publish_assets(assets: Path, resources: Path, owned: dict[Path, os.stat_result]) -> None:
+    """Claim every directory and file exclusively, including the resource root."""
+
+    def publish(relative: Path) -> None:
+        source = assets / relative
+        target = resources / relative
+        info = source.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            # POSIX rename can replace an existing empty directory.
+            target.mkdir(mode=0o700)
+            owned[relative] = target.lstat()
+            for child in source.iterdir():
+                publish(relative / child.name)
+        else:
+            os.link(source, target)
+            owned[relative] = info
+
+    publish(Path("."))
+
+
 def _rollback_assets(root: Path, owned: dict[Path, os.stat_result]) -> None:
     """Remove only the entries we staged, leaving competing files and directories intact."""
 
@@ -302,18 +324,13 @@ def fork_session(manager: SessionManager, source_id: str, target_id: str, displa
         # Tools can persist the configured spelling while SQLite uses the resolved root.
         roots = (Path(manager.session_dir) / source_id, root / source_id)
         _copy_database(source, staged, roots, resources, display_name)
+        # Even a text-only fork must not adopt another writer's resource tree.
         assets = staged.with_suffix("")
+        assets.mkdir(mode=0o700, exist_ok=True)
         owned = {}
-        if assets.exists():
-            owned = {path.relative_to(assets): path.lstat() for path in assets.rglob("*")}
-            owned[Path(".")] = assets.lstat()
-            try:
-                assets.rename(resources)
-            except OSError as exc:
-                if resources.exists():
-                    raise FileExistsError("Session already exists") from exc
-                raise
         try:
+            _publish_assets(assets, resources, owned)
+
             # The directory listing discovers *.db only. Publish the closed,
             # self-contained SQLite file last, with exclusive create semantics.
             os.link(staged, target)
