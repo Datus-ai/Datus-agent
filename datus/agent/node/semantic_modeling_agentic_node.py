@@ -23,7 +23,7 @@ from datus.configuration.agent_config import AgentConfig
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticModelingNodeResult, SemanticNodeInput
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
+from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED_OUTCOME
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.registry.contracts import tool_contract, tool_definition
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -418,7 +418,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 error = "Could not restore the semantic model snapshot after cancelling the plan."
             return SemanticModelingNodeResult(
                 success=error is None,
-                response=error or SEMANTIC_PLAN_CANCELLED,
+                response=SEMANTIC_PLAN_CANCELLED_OUTCOME if error is None else error,
                 error=error,
                 tokens_used=self._extract_total_tokens(ctx.get_run_actions()),
             )

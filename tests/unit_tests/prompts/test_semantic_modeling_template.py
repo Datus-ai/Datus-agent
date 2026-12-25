@@ -44,6 +44,23 @@ def test_semantic_modeling_template_maps_dialect_to_engine_enum(datasource_diale
     assert "<required_skill>" in text
 
 
+def test_semantic_modeling_stops_after_covered_metric_queries_or_cancelled_reviews():
+    text = get_prompt_manager().render_template(
+        template_name="semantic_modeling_system", authoring_scope="full", has_semantic_delivery_tool=True
+    )
+    prompt = " ".join(text.split())
+    assert (
+        "For a request that only asks for existing metric values, use `query_metrics` and answer directly "
+        "when its results cover the request. Do not recompute covered metrics with `execute_sql` unless "
+        "the user explicitly requests an independent comparison."
+    ) in prompt
+    assert (
+        "On `cancelled`, authoring is closed for this turn. Do not call any more tools, including "
+        "`submit_semantic_delivery`. Acknowledge the cancellation in plain text and finish."
+    ) in prompt
+    assert "On `expired` or write conflict, do not author or automatically resubmit the unchanged plan." in prompt
+
+
 @pytest.mark.parametrize(
     ("mounted", "interactive", "instruction"),
     [
