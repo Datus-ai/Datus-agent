@@ -72,6 +72,18 @@ class NightlyExemptTest(unittest.TestCase):
             self.assertIn("Nightly-Exempt: ", guidance)
             self.assertNotIn("preserve the response", guidance)
 
+            # A directory cannot be opened as a summary file, even when tests run as root.
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", script, "--edited"],
+                env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_STEP_SUMMARY": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.stdout, "check=false\n")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("ASCII colon", result.stderr)
+            self.assertNotIn("preserve the response", result.stderr)
+
     def test_mixed_commits(self):
         script = Path(__file__).with_name("nightly_exempt.py").resolve()
         with tempfile.TemporaryDirectory() as directory:

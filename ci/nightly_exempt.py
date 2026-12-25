@@ -152,14 +152,19 @@ def exempt_paths(base, head, *, details=None):
 if __name__ == "__main__" and sys.argv[1:] == ["--edited"]:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     check, hint = edit_decision(event)
-    if hint and os.getenv("GITHUB_STEP_SUMMARY"):
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-            print("### Nightly-Exempt format", file=summary)
-            print(f"\n{hint} The coverage gate was not rerun.", file=summary)
-            print("\nIf eligible, adapt this example in the PR description:", file=summary)
-            print(
-                "\n```text\nNightly-Exempt: Rename local variables without changing session lookup.\n```", file=summary
-            )
-    print("check=" + str(check).lower())
+    print("check=" + str(check).lower(), flush=True)
+    if hint:
+        guidance = (
+            "### Nightly-Exempt format\n\n"
+            f"{hint} The coverage gate was not rerun.\n\n"
+            "If eligible, adapt this example in the PR description:\n\n"
+            "```text\nNightly-Exempt: Rename local variables without changing session lookup.\n```"
+        )
+        try:
+            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+                print(guidance, file=summary)
+        except (KeyError, OSError):
+            # A missing or unwritable summary must not fail the routing step.
+            print(guidance, file=sys.stderr)
 elif __name__ == "__main__":
     print(json.dumps(sorted(exempt_paths(*sys.argv[1:]))))
