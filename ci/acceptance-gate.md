@@ -143,18 +143,19 @@ checks the integration or impact rule and reviewers verify the behavior.
 
 Changes to a mapped operation always require evidence from its base revision.
 Adding a case to the mapping does not replace that evidence in the same PR.
-For a rename or move, keep the test body, decorators and parameter IDs intact
-and update the binding in its existing group. The summary shows binding changes.
+For a rename or move, preserve the test body, decorators, parameter IDs
+and inherited module and class markers, including their arguments. Update
+the binding in its existing group. The summary shows binding changes.
 Dropping a registered test's nightly marker requires another scheduled case.
 
 Documentation, tooling and unit-test changes outside product and E2E paths
-need no declaration. Admission also recognizes equivalent Python syntax,
-sorting names inside one `from` import, and literal wording edits in standalone
-`logger` calls with the same level, placeholders and arguments. The summary
-marks eligible files `Automatic`. A behavioral edit in the same file still
-requires review. Mapped functions, sensitive changes, E2E registration and
-retirement checks remain protected. Separate import statements can have
-initialization side effects, so their order still matters.
+need no declaration. Admission also recognizes equivalent Python syntax
+and literal wording edits in standalone `logger` calls with the same level,
+placeholders and arguments. The summary marks eligible files `Automatic`.
+A behavioral edit in the same file still requires review. Mapped functions,
+sensitive changes, E2E registration and retirement checks remain protected.
+Reordering imports requires evidence, even within one `from` statement.
+Each name can trigger submodule initialization.
 
 One PR reason can cover Python docstring edits together with the automatic
 changes above. The gate compares the full syntax trees again on every push.

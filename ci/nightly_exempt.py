@@ -15,7 +15,7 @@ def declaration_lines(body):
     fence = ""
     # A multi-line HTML example must not turn into a live waiver or citation.
     html = []
-    tags = re.compile(r"<!--|-->|</?(?:pre|code)(?=[\s/>])[^>]*>")
+    tags = re.compile(r"<!--|--!?>|</?(?:pre|code)(?=[\s/>])[^>]*>")
     for line in (body or "").splitlines():
         if fence:
             if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
@@ -27,11 +27,11 @@ def declaration_lines(body):
         tokens = tags.findall(line.lower())
         for tag in tokens:
             if html and html[-1] == "<!--":
-                if tag == "-->":
+                if tag in {"-->", "--!>"}:
                     html.pop()
             elif tag == "<!--":
                 html.append(tag)
-            elif tag != "-->":
+            elif tag not in {"-->", "--!>"}:
                 name = tag.strip("</>").split()[0]
                 if tag.startswith("</"):
                     if html and html[-1] == name:

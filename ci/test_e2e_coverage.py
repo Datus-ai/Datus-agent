@@ -22,14 +22,14 @@ from ci.harness.coverage_map import MAP_PATH
 class StaticOnlyEdits(unittest.TestCase):
     def test_whole_file_must_match(self):
         source = "from tools import a, b\nlogger.info('before %s', value)\nreturn_value = 1\n"
-        edited = source.replace("a, b", "b, a").replace("before", "after")
-        self.assertEqual(automatic_reason(ast.parse(source), ast.parse(edited)), "log wording, named import order")
+        edited = source.replace("before", "after")
+        self.assertEqual(automatic_reason(ast.parse(source), ast.parse(edited)), "log wording")
         for other in [
             edited.replace("%s", "%r"),
             edited.replace("value)", "other)"),
             edited.replace("info", "error"),
             edited.replace("= 1", "= 2"),
-            edited.replace("b, a", "b as c, a"),
+            edited.replace("a, b", "b as c, a"),
             edited.replace("after", "password"),
             edited.replace("after %s", "after %s %s"),
             edited + "send()",
@@ -43,6 +43,39 @@ class StaticOnlyEdits(unittest.TestCase):
             ("logger.info(f'{a}')", "logger.info(f'{b}')"),
         ]:
             self.assertFalse(automatic_reason(ast.parse(left), ast.parse(right)))
+
+    def test_named_import_order_requires_evidence_even_with_a_reason(self):
+        baseline = ast.parse("from package import a, b\nlogger.info('before')")
+        for updated in (
+            "from package import b, a\nlogger.info('before')",
+            "from package import b, a\nlogger.info('after')",
+        ):
+            for manual in (False, True):
+                with self.subTest(updated=updated, manual=manual):
+                    self.assertFalse(automatic_reason(baseline, ast.parse(updated), allow_docstrings=manual))
+
+    def test_renamed_operation_preserves_inherited_marker_arguments(self):
+        path = "tests/integration/test_api.py"
+        prefix = path + "::TestOuter::TestInner::"
+        original = """pytestmark = [pytest.mark.usefixtures("real_backend")]
+@pytest.mark.usefixtures("account")
+class TestOuter:
+    class TestInner:
+        pytestmark = pytest.mark.filterwarnings("error")
+        def test_lookup(self): assert lookup()
+"""
+        renamed = original.replace("test_lookup", "test_fetch")
+
+        def signature(source: str, name: str) -> tuple:
+            tree = ast.parse(source)
+            case = prefix + name
+            return gate.case_signature(case, tree, gate.test_definitions(tree, path)[case])
+
+        baseline = signature(original, "test_lookup")
+        self.assertEqual(baseline, signature(renamed, "test_fetch"))
+        for marker in ("real_backend", "account", "error"):
+            with self.subTest(marker=marker):
+                self.assertNotEqual(baseline, signature(renamed.replace(marker, "stub"), "test_fetch"))
 
     def test_only_reachable_assertions_supply_evidence(self):
         for body in (

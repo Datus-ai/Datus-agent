@@ -28,15 +28,6 @@ def changed_symbols(before, after):
     return {name for name in left.keys() | right.keys() if left.get(name) != right.get(name)}
 
 
-def _import_order(node):
-    # Never reorder separate imports (module initialization may have side effects),
-    # star imports or aliases that overwrite each other.
-    pairs = [(alias.name, alias.asname or alias.name) for alias in node.names]
-    if any(name == "*" for name, _ in pairs) or len({target for _, target in pairs}) != len(pairs):
-        return None
-    return node.module, node.level, sorted(pairs)
-
-
 def _log_shape(node):
     # Only the literal part of a standalone logger call may differ. Preserve the
     # level, formatting directives, positional values, keywords and expressions.
@@ -86,16 +77,12 @@ def automatic_reason(before, after, *, allow_docstrings=False):
                     return False
             reasons.add("documentation")
             return True
-        if isinstance(left, ast.ImportFrom) and ast.dump(left) != ast.dump(right):
-            order = _import_order(left)
-            if order and order == _import_order(right):
-                reasons.add("named import order")
-                return True
         if isinstance(left, ast.Expr) and isinstance(left.value, ast.Call):
             shape = _log_shape(left)
             if shape and shape == _log_shape(right) and left.value.args[0].value != right.value.args[0].value:
                 reasons.add("log wording")
                 return True
+        # Preserve order even in a single from-import. Names can initialize submodules.
         return all(same(value, getattr(right, field)) for field, value in ast.iter_fields(left))
 
     return ", ".join(sorted(reasons)) if same(before, after) else ""
@@ -210,10 +197,31 @@ def case_marks(case, definitions, variants):
     return marks
 
 
-def case_node(case: str, tree: ast.Module) -> ast.FunctionDef | ast.AsyncFunctionDef:
+def _inherited_markers(scope: ast.Module | ast.ClassDef) -> tuple[str, ...]:
+    """Keep decorator order and the complete pytestmark declarations in each scope."""
+    markers: list[ast.AST] = list(scope.decorator_list) if isinstance(scope, ast.ClassDef) else []
+    for stmt in scope.body:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets):
+            markers.append(stmt)
+    return tuple(map(ast.dump, markers))
+
+
+def case_node(
+    case: str, tree: ast.Module, *, inherited: list[tuple[str, ...]] | None = None
+) -> ast.FunctionDef | ast.AsyncFunctionDef:
     parts = case.partition("[")[0].split("::")[1:]
-    node = tree
+    node: ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef = tree
     for name in parts:
+        if not isinstance(node, (ast.Module, ast.ClassDef)):
+            raise ValueError(f"{case}: expected a module or test class")
+        if inherited is not None and (markers := _inherited_markers(node)):
+            inherited.append((type(node).__name__, *markers))
         matches = [
             n
             for n in node.body
@@ -229,10 +237,11 @@ def case_node(case: str, tree: ast.Module) -> ast.FunctionDef | ast.AsyncFunctio
 
 def case_signature(case: str, tree: ast.Module, definition: tuple) -> tuple:
     """Ignore only the name and location when checking a moved test."""
-    node = copy.copy(case_node(case, tree))
+    inherited: list[tuple[str, ...]] = []
+    node = copy.copy(case_node(case, tree, inherited=inherited))
     node.name = "test"
     marks, params = definition
-    return ast.dump(node), marks, tuple(map(ast.dump, params)), case.partition("[")[1:]
+    return ast.dump(node), tuple(inherited), marks, tuple(map(ast.dump, params)), case.partition("[")[1:]
 
 
 def executable_body(body: list[ast.stmt]) -> list[ast.stmt]:

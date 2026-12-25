@@ -16,6 +16,7 @@ class NightlyExemptTest(unittest.TestCase):
         claim = "E2E-Covers: account.login"
         examples = f"<!--\n{reason}\n-->\n```text\n{claim}\n```\n> {reason}\n    {reason}"
         examples += f'\n<PRE class="example"><code>\n{reason}\n</code></PRE>\n<code>\n{claim}\n</code>'
+        examples += f"\n<!--\n{reason}\n--!>"
         with tempfile.TemporaryDirectory() as tmp:
             event = Path(tmp) / "event"
             for changes, body, check in [
