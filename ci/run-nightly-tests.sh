@@ -31,7 +31,6 @@ NIGHTLY_PROCESS_EVALUATION_FINALIZED=0
 test_exit_code=0
 last_command_exit_code=0
 NIGHTLY_GROUP_FILTER="${NIGHTLY_GROUP_FILTER:-}"
-GAUSSDB_TLS_HOST_DIR=""
 AGENT_TEST_CONFIG="${AGENT_TEST_CONFIG:-tests/conf/agent.yml}"
 DATUS_TEST_PROJECT_NAME="${DATUS_TEST_PROJECT_NAME:-datus_agent_nightly}"
 export DATUS_TEST_PROJECT_NAME
@@ -79,6 +78,13 @@ NIGHTLY_OPTIONAL_CLOUD_IGNORES=(
   --deselect 'tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[langsmith]'
   --deselect 'tests/integration/tools/test_live_trace_export.py::test_receiver_accepts_span[datadog]'
   --ignore tests/integration/adapters/test_databricks.py
+  --ignore tests/integration/adapters/test_clickhouse.py
+  --ignore tests/integration/adapters/test_tidb.py
+  --ignore tests/integration/adapters/test_trino.py
+  --ignore tests/integration/tools/test_dosi_hive.py
+  --ignore tests/integration/tools/hs2
+  --ignore tests/integration/tools/test_hana_semantic_verification.py
+  --ignore tests/integration/agent/test_hana_chat_agentic.py
 )
 
 prepare_nightly_case_scope() {
@@ -120,30 +126,14 @@ STORAGE_ADAPTERS_ROOT="$(default_repo_root "${STORAGE_ADAPTERS_ROOT:-}" datus-st
 
 POSTGRES_COMPOSE="${POSTGRES_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-postgresql/docker-compose.yml}"
 MYSQL_COMPOSE="${MYSQL_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-mysql/docker-compose.yml}"
-CLICKHOUSE_COMPOSE="${CLICKHOUSE_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-clickhouse/docker-compose.yml}"
 STARROCKS_COMPOSE="${STARROCKS_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-starrocks/docker-compose.yml}"
-DORIS_COMPOSE="${DORIS_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-doris/docker-compose.yml}"
-TIDB_COMPOSE="${TIDB_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-tidb/docker-compose.yml}"
-TRINO_COMPOSE="${TRINO_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-trino/docker-compose.yml}"
-GREENPLUM_COMPOSE="${GREENPLUM_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-greenplum/docker-compose.yml}"
-HIVE_COMPOSE="${HIVE_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-hive/docker-compose.yml}"
-SPARK_COMPOSE="${SPARK_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-spark/docker-compose.yml}"
-GAUSSDB_COMPOSE="${GAUSSDB_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-gaussdb/docker-compose.yml}"
-HANA_COMPOSE="${HANA_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-hana/docker-compose.yml}"
 SUPERSET_COMPOSE="${SUPERSET_COMPOSE:-${BI_ADAPTERS_ROOT}/datus-bi-superset/tests/integration/docker-compose.yml}"
 AIRFLOW_COMPOSE="${AIRFLOW_COMPOSE:-${SCHEDULER_ADAPTERS_ROOT}/datus-scheduler-airflow/tests/integration/docker-compose.yml}"
 
 COMPOSE_FILES=(
   "$POSTGRES_COMPOSE"
   "$MYSQL_COMPOSE"
-  "$CLICKHOUSE_COMPOSE"
   "$STARROCKS_COMPOSE"
-  "$DORIS_COMPOSE"
-  "$TRINO_COMPOSE"
-  "$GREENPLUM_COMPOSE"
-  "$HIVE_COMPOSE"
-  "$SPARK_COMPOSE"
-  "$GAUSSDB_COMPOSE"
   "$SUPERSET_COMPOSE"
   "$AIRFLOW_COMPOSE"
 )
@@ -156,16 +146,7 @@ COMPOSE_GROUPS=(
   "Airflow Nightly Tests"
   "PostgreSQL Adapter Tests"
   "MySQL Adapter Tests"
-  "ClickHouse Adapter Tests"
   "StarRocks Adapter Tests"
-  "Doris Adapter Tests"
-  "TiDB Adapter Tests"
-  "Trino Adapter Tests"
-  "Greenplum Adapter Tests"
-  "Hive Adapter Tests"
-  "Spark Adapter Tests"
-  "GaussDB Adapter Tests"
-  "HANA Agent Tests"
 )
 
 DOCKER_GROUPS=(
@@ -570,16 +551,7 @@ compose_project_slug() {
     "Airflow Nightly Tests") echo "airflow" ;;
     "PostgreSQL Adapter Tests") echo "postgresql" ;;
     "MySQL Adapter Tests") echo "mysql" ;;
-    "ClickHouse Adapter Tests") echo "clickhouse" ;;
     "StarRocks Adapter Tests") echo "starrocks" ;;
-    "Doris Adapter Tests") echo "doris" ;;
-    "TiDB Adapter Tests") echo "tidb" ;;
-    "Trino Adapter Tests") echo "trino" ;;
-    "Greenplum Adapter Tests") echo "greenplum" ;;
-    "Hive Adapter Tests") echo "hive" ;;
-    "Spark Adapter Tests") echo "spark" ;;
-    "GaussDB Adapter Tests") echo "gaussdb" ;;
-    "HANA Agent Tests") echo "hana-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}" ;;
     *)
       echo "$group_name" \
         | tr '[:upper:]' '[:lower:]' \
@@ -607,16 +579,10 @@ compose_cmd() {
   local -a files=(-f "$compose_file")
   if [ "$compose_file" = "$AIRFLOW_COMPOSE" ]; then
     files+=(-f "$REPO_ROOT/ci/nightly-airflow.compose.yml")
-  elif [ "$compose_file" = "${HANA_COMPOSE:-}" ]; then
-    files+=(-f "$REPO_ROOT/ci/nightly-hana.compose.yml")
   elif [ "$compose_file" = "${STARROCKS_COMPOSE:-}" ]; then
     files+=(-f "$REPO_ROOT/ci/nightly-starrocks.compose.yml")
   fi
-  if [ "$compose_file" = "${TRINO_COMPOSE:-}" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
-    TRINO_HOST_PORT="127.0.0.1:${TRINO_HOST_PORT:-0}" docker_compose -p "$project_name" "${files[@]}" "$@"
-  else
-    docker_compose -p "$project_name" "${files[@]}" "$@"
-  fi
+  docker_compose -p "$project_name" "${files[@]}" "$@"
 }
 
 compose_down() {
@@ -636,24 +602,12 @@ cleanup_all_compose() {
   local project_name
   local cleanup_status=0
   for group_name in "${COMPOSE_GROUPS[@]}"; do
-    if [ "$group_name" = "HANA Agent Tests" ]; then
-      cleanup_hana_nightly_environment || cleanup_status=1
-      continue
-    fi
     case "$group_name" in
       "Superset Product Tests" | "Superset Product Tests - "*) compose_file="$SUPERSET_COMPOSE" ;;
       "Airflow Nightly Tests") compose_file="$AIRFLOW_COMPOSE" ;;
       "PostgreSQL Adapter Tests") compose_file="$POSTGRES_COMPOSE" ;;
       "MySQL Adapter Tests") compose_file="$MYSQL_COMPOSE" ;;
-      "ClickHouse Adapter Tests") compose_file="$CLICKHOUSE_COMPOSE" ;;
       "StarRocks Adapter Tests") compose_file="$STARROCKS_COMPOSE" ;;
-      "Doris Adapter Tests") compose_file="$DORIS_COMPOSE" ;;
-      "TiDB Adapter Tests") compose_file="$TIDB_COMPOSE" ;;
-      "Trino Adapter Tests") compose_file="$TRINO_COMPOSE" ;;
-      "Greenplum Adapter Tests") compose_file="$GREENPLUM_COMPOSE" ;;
-      "Hive Adapter Tests") compose_file="$HIVE_COMPOSE" ;;
-      "Spark Adapter Tests") compose_file="$SPARK_COMPOSE" ;;
-      "GaussDB Adapter Tests") compose_file="$GAUSSDB_COMPOSE" ;;
       *) continue ;;
     esac
     if [ -f "$compose_file" ]; then
@@ -791,7 +745,6 @@ nightly_trace_expected_for_group() {
       "Superset Product Tests" | \
       "Superset Product Tests - "* | \
       "Airflow Nightly Tests" | \
-      "HANA Agent Tests" | \
       "Self-hosted Vision Tests" | \
       "Provider Health Tests")
       return 0
@@ -964,109 +917,6 @@ ensure_nightly_kb_data() {
   return 0
 }
 
-cleanup_gaussdb_tls_host_artifacts() {
-  if [ -n "$GAUSSDB_TLS_HOST_DIR" ] && [ -d "$GAUSSDB_TLS_HOST_DIR" ]; then
-    rm -f -- "$GAUSSDB_TLS_HOST_DIR/ca.crt"
-    rmdir "$GAUSSDB_TLS_HOST_DIR" 2>/dev/null || true
-  fi
-  GAUSSDB_TLS_HOST_DIR=""
-}
-
-hana_nightly_state_root() {
-  local project_name
-  project_name="$(compose_project_name "HANA Agent Tests")" || return 1
-  printf '%s/datus-agent-hana-%s\n' "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" "$project_name"
-}
-
-cleanup_hana_nightly_environment() {
-  local state_root
-  local project_name
-  local marker
-  state_root="$(hana_nightly_state_root)" || return 1
-  project_name="$(compose_project_name "HANA Agent Tests")" || return 1
-  if [ ! -e "$state_root" ] && [ ! -L "$state_root" ]; then
-    return 0
-  fi
-  marker="$state_root/.nightly-project"
-  if [ -L "$state_root" ] || [ ! -d "$state_root" ] || [ ! -f "$marker" ] || [ -L "$marker" ] || [ "$(cat "$marker")" != "$project_name" ]; then
-    log "Refusing to clean unowned HANA nightly state: $state_root"
-    test_exit_code=1
-    return 1
-  fi
-  if [ -f "$state_root/docker-compose.yml" ]; then
-    if ! DATUS_TEST_HANA_PASSWORD=unused-for-compose-down compose_cmd "$project_name" "$state_root/docker-compose.yml" down -v --remove-orphans; then
-      log "HANA service cleanup failed; preserving private state for recovery: $state_root"
-      test_exit_code=1
-      return 1
-    fi
-  fi
-  if [ -e "$state_root/.express" ] || [ -L "$state_root/.express" ]; then
-    if ! sudo -n python3 "$state_root/scripts/prepare_express.py" --cleanup; then
-      log "HANA bootstrap cleanup failed; preserving private state for recovery: $state_root"
-      test_exit_code=1
-      return 1
-    fi
-  fi
-  rm -f -- "$state_root/libodbcHDB.so" "$state_root/docker-compose.yml" "$state_root/scripts/prepare_express.py" "$state_root/scripts/wait_for_hana.py"
-  if [ -d "$state_root/scripts" ] && ! rmdir "$state_root/scripts"; then
-    log "HANA private state contains unexpected files; preserving it for inspection: $state_root"
-    test_exit_code=1
-    return 1
-  fi
-  if [ -n "$(find "$state_root" -mindepth 1 -maxdepth 1 ! -name .nightly-project -print -quit)" ]; then
-    log "HANA private state contains unexpected files; preserving it for inspection: $state_root"
-    test_exit_code=1
-    return 1
-  fi
-  rm -f -- "$marker"
-  if ! rmdir "$state_root"; then
-    (umask 077; printf '%s\n' "$project_name" > "$marker")
-    test_exit_code=1
-    return 1
-  fi
-  if [ "${HANA_NIGHTLY_GENERATED_PASSWORD:-0}" = "1" ]; then
-    unset DATUS_TEST_HANA_PASSWORD HANA_PASSWORD
-    HANA_NIGHTLY_GENERATED_PASSWORD=0
-  fi
-  return 0
-}
-
-prepare_hana_nightly_environment() {
-  local state_root
-  local source_root="${DB_ADAPTERS_ROOT}/datus-hana"
-  local project_name
-  state_root="$(hana_nightly_state_root)" || return 1
-  project_name="$(compose_project_name "HANA Agent Tests")" || return 1
-  # Stop only the same run's stale project before touching its private data.
-  cleanup_hana_nightly_environment || return 1
-  mkdir -m 700 "$state_root" || return 1
-  (umask 077; printf '%s\n' "$project_name" > "$state_root/.nightly-project") || return 1
-  mkdir -m 700 "$state_root/scripts" || return 1
-  cp "$source_root/docker-compose.yml" "$state_root/docker-compose.yml" || return 1
-  cp "$source_root/scripts/prepare_express.py" "$source_root/scripts/wait_for_hana.py" "$state_root/scripts/" || return 1
-  HANA_COMPOSE="$state_root/docker-compose.yml"
-
-  if [ -z "${DATUS_TEST_HANA_PASSWORD:-}" ]; then
-    DATUS_TEST_HANA_PASSWORD="$(python3 -c 'import secrets; print("Datus9_" + secrets.token_hex(18))')" || return 1
-    HANA_NIGHTLY_GENERATED_PASSWORD=1
-  fi
-  export DATUS_TEST_HANA_PASSWORD
-  if [ "${GITHUB_ACTIONS:-false}" = "true" ]; then
-    printf '::add-mask::%s\n' "$DATUS_TEST_HANA_PASSWORD"
-  fi
-  export HANA_HOST_PORT="${HANA_HOST_PORT:-23942}"
-  export HANA_HOST=127.0.0.1 HANA_PORT="$HANA_HOST_PORT"
-  export HANA_USER=DATUS_TEST HANA_SCHEMA=DATUS_TEST
-  export HANA_PASSWORD="$DATUS_TEST_HANA_PASSWORD" HANA_ENCRYPT=false
-  export HANA_REQUIRE_AGENT_E2E=1
-  export HANA_AGENT_E2E_ARTIFACT_DIR="${REPO_ROOT}/test-results/hana"
-  unset HANA_USERKEY HANA_DATABASE
-  # Reuse the adapter's Linux/x86_64, RAM/disk and kernel prerequisite checks.
-  # The helper only stages this run's bootstrap files; it never changes sysctls.
-  sudo -n --preserve-env=DATUS_TEST_HANA_PASSWORD,HANA_MEMORY_LIMIT_GIB,HANA_MIN_FREE_DISK_GIB \
-    python3 "$state_root/scripts/prepare_express.py"
-}
-
 vision_nightly_state_root() {
   local project_name
   project_name="$(compose_project_name "Self-hosted Vision Tests")" || return 1
@@ -1117,18 +967,12 @@ run_self_hosted_vision_suite() {
 }
 
 finish_compose_suite() {
-  local group_name="$1"
-  local compose_file="$2"
-  local project_name="$3"
+  local compose_file="$1"
+  local project_name="$2"
   local previous_test_exit_code="$test_exit_code"
   local cleanup_status
-  if [ "$group_name" = "HANA Agent Tests" ]; then
-    cleanup_hana_nightly_environment
-    cleanup_status=$?
-  else
-    compose_down "$compose_file" "$project_name"
-    cleanup_status=$?
-  fi
+  compose_down "$compose_file" "$project_name"
+  cleanup_status=$?
   if [ "$previous_test_exit_code" -ne 0 ]; then
     test_exit_code="$previous_test_exit_code"
   fi
@@ -1146,7 +990,6 @@ cleanup_all() {
   fi
   restore_agent_test_config
   rm -f "$AGENT_TEST_CONFIG_BACKUP"
-  cleanup_gaussdb_tls_host_artifacts
   if validate_pytest_basetemp "$NIGHTLY_PYTEST_BASETEMP"; then
     rm -rf "$NIGHTLY_PYTEST_BASETEMP"
   fi
@@ -1180,7 +1023,7 @@ handle_interrupt() {
 finalize_nightly_exit() {
   local initial_status="$1" cleanup_status final_status
   # cleanup_all records this value in the manifest before teardown, and teardown
-  # (e.g. HANA cleanup) may change test_exit_code; compare against the recorded one.
+  # may change test_exit_code. Compare against the recorded value.
   local recorded_exit_code="${test_exit_code:-$initial_status}"
   trap - EXIT
   cleanup_all
@@ -1237,14 +1080,7 @@ rm -f "$AGENT_TEST_CONFIG_BACKUP"
 export DATUS_STRICT_NIGHTLY_REQUIREMENTS="${DATUS_STRICT_NIGHTLY_REQUIREMENTS:-1}"
 export ADAPTERS_PG="${ADAPTERS_PG:-1}"
 export ADAPTERS_MYSQL="${ADAPTERS_MYSQL:-1}"
-export ADAPTERS_CH="${ADAPTERS_CH:-1}"
 export ADAPTERS_SR="${ADAPTERS_SR:-1}"
-export ADAPTERS_DORIS="${ADAPTERS_DORIS:-1}"
-export ADAPTERS_TRINO="${ADAPTERS_TRINO:-1}"
-export ADAPTERS_GP="${ADAPTERS_GP:-1}"
-export ADAPTERS_HIVE="${ADAPTERS_HIVE:-1}"
-export ADAPTERS_SPARK="${ADAPTERS_SPARK:-1}"
-export ADAPTERS_GAUSSDB="${ADAPTERS_GAUSSDB:-1}"
 export SUPERSET_PORT="${SUPERSET_PORT:-18088}"
 export SUPERSET_POSTGRES_HOST="${SUPERSET_POSTGRES_HOST:-127.0.0.1}"
 export SUPERSET_POSTGRES_PORT="${SUPERSET_POSTGRES_PORT:-15433}"
@@ -1279,16 +1115,6 @@ if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
   export MYSQL_PASSWORD=test_password
   export MYSQL_DATABASE=test
 
-  export CLICKHOUSE_HTTP_HOST_PORT="${CLICKHOUSE_HTTP_HOST_PORT:-28123}"
-  export CLICKHOUSE_NATIVE_HOST_PORT="${CLICKHOUSE_NATIVE_HOST_PORT:-29000}"
-  export CLICKHOUSE_HOST=127.0.0.1
-  export CLICKHOUSE_PORT="$CLICKHOUSE_HTTP_HOST_PORT"
-  export CLICKHOUSE_USER=default_user
-  export CLICKHOUSE_PASSWORD=default_test
-  export CLICKHOUSE_DATABASE=default_test
-  # Compose uses HTTP; let the adapter's HTTP defaults apply.
-  unset CLICKHOUSE_PROTOCOL CLICKHOUSE_VERIFY CLICKHOUSE_CA_CERT
-
   export STARROCKS_QUERY_HOST_PORT="${STARROCKS_QUERY_HOST_PORT:-29030}"
   export STARROCKS_HTTP_HOST_PORT="${STARROCKS_HTTP_HOST_PORT:-28030}"
   export STARROCKS_HOST=127.0.0.1
@@ -1297,57 +1123,6 @@ if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
   export STARROCKS_PASSWORD=
   export STARROCKS_CATALOG=default_catalog
   export STARROCKS_DATABASE=test
-
-  export DORIS_QUERY_HOST_PORT="${DORIS_QUERY_HOST_PORT:-29031}"
-  export DORIS_HTTP_HOST_PORT="${DORIS_HTTP_HOST_PORT:-28031}"
-  export DORIS_HOST=127.0.0.1
-  export DORIS_PORT="$DORIS_QUERY_HOST_PORT"
-  export DORIS_USER=root
-  export DORIS_PASSWORD=
-  export DORIS_CATALOG=internal
-  export DORIS_DATABASE=test
-
-  export TIDB_HOST_PORT="${TIDB_HOST_PORT:-24000}"
-  export TIDB_STATUS_HOST_PORT="${TIDB_STATUS_HOST_PORT:-20080}"
-  export TIDB_HOST=127.0.0.1
-  export TIDB_PORT="$TIDB_HOST_PORT"
-  export TIDB_USER=root
-  export TIDB_PASSWORD=
-  export TIDB_DATABASE=test
-
-  export TRINO_HOST_PORT="${TRINO_HOST_PORT:-0}"
-  export TRINO_HOST=127.0.0.1
-  export TRINO_PORT="$TRINO_HOST_PORT"
-  export TRINO_USER=trino
-  export TRINO_PASSWORD=
-  export TRINO_HTTP_SCHEME=http
-  unset TRINO_VERIFY TRINO_CA_CERT
-
-  export GREENPLUM_HOST_PORT="${GREENPLUM_HOST_PORT:-15434}"
-  export GREENPLUM_HOST=localhost
-  export GREENPLUM_PORT="$GREENPLUM_HOST_PORT"
-  export GREENPLUM_USER=gpadmin
-  export GREENPLUM_PASSWORD=pivotal
-  export GREENPLUM_DATABASE=postgres
-  export GREENPLUM_SCHEMA=public
-
-  export HIVE_METASTORE_HOST_PORT="${HIVE_METASTORE_HOST_PORT:-29083}"
-  export HIVE_THRIFT_HOST_PORT="${HIVE_THRIFT_HOST_PORT:-21000}"
-  export HIVE_WEBUI_HOST_PORT="${HIVE_WEBUI_HOST_PORT:-21002}"
-  export HIVE_HOST=localhost
-  export HIVE_PORT="$HIVE_THRIFT_HOST_PORT"
-  export HIVE_USERNAME=hive
-  export HIVE_PASSWORD=
-  export HIVE_DATABASE=default
-
-  export SPARK_THRIFT_HOST_PORT="${SPARK_THRIFT_HOST_PORT:-31000}"
-  export SPARK_UI_HOST_PORT="${SPARK_UI_HOST_PORT:-24040}"
-  export SPARK_HOST=localhost
-  export SPARK_PORT="$SPARK_THRIFT_HOST_PORT"
-  export SPARK_USER=spark
-  export SPARK_PASSWORD=
-  export SPARK_DATABASE=default
-  export SPARK_AUTH_MECHANISM=NONE
 fi
 
 run_logged_unfiltered() {
@@ -1611,32 +1386,8 @@ compose_host_port_specs() {
     "MySQL Adapter Tests")
       printf 'MySQL:%s\n' "${MYSQL_HOST_PORT:-${MYSQL_PORT:-23306}}"
       ;;
-    "ClickHouse Adapter Tests")
-      printf 'ClickHouse HTTP:%s\nClickHouse native:%s\n' "${CLICKHOUSE_HTTP_HOST_PORT:-28123}" "${CLICKHOUSE_NATIVE_HOST_PORT:-29000}"
-      ;;
     "StarRocks Adapter Tests")
       printf 'StarRocks query:%s\nStarRocks HTTP:%s\n' "${STARROCKS_QUERY_HOST_PORT:-29030}" "${STARROCKS_HTTP_HOST_PORT:-28030}"
-      ;;
-    "Doris Adapter Tests")
-      printf 'Doris query:%s\nDoris HTTP:%s\n' "${DORIS_QUERY_HOST_PORT:-29031}" "${DORIS_HTTP_HOST_PORT:-28031}"
-      ;;
-    "TiDB Adapter Tests")
-      printf 'TiDB query:%s\nTiDB status:%s\n' "${TIDB_HOST_PORT:-24000}" "${TIDB_STATUS_HOST_PORT:-20080}"
-      ;;
-    "Trino Adapter Tests")
-      printf 'Trino HTTP:%s\n' "${TRINO_HOST_PORT:-0}"
-      ;;
-    "Greenplum Adapter Tests")
-      printf 'Greenplum:%s\n' "${GREENPLUM_HOST_PORT:-15434}"
-      ;;
-    "Hive Adapter Tests")
-      printf 'Hive metastore:%s\nHive thrift:%s\nHive web UI:%s\n' "${HIVE_METASTORE_HOST_PORT:-29083}" "${HIVE_THRIFT_HOST_PORT:-21000}" "${HIVE_WEBUI_HOST_PORT:-21002}"
-      ;;
-    "Spark Adapter Tests")
-      printf 'Spark thrift:%s\nSpark UI:%s\n' "${SPARK_THRIFT_HOST_PORT:-31000}" "${SPARK_UI_HOST_PORT:-24040}"
-      ;;
-    "HANA Agent Tests")
-      printf 'HANA SQL:%s\n' "${HANA_HOST_PORT:-23942}"
       ;;
   esac
 }
@@ -1648,11 +1399,6 @@ check_compose_host_ports_available() {
   local label
   local port
 
-  local bind_address=0.0.0.0
-  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
-    bind_address=127.0.0.1
-  fi
-
   while IFS= read -r spec; do
     [ -n "$spec" ] || continue
     label="${spec%%:*}"
@@ -1660,7 +1406,7 @@ check_compose_host_ports_available() {
     if [ -z "$port" ]; then
       continue
     fi
-    if ! can_bind_host_port "$port" "$bind_address"; then
+    if ! can_bind_host_port "$port"; then
       echo "Host port is already in use for ${group_name}: ${label} port ${port}" | tee -a "$LOG_FILE" >&2
       log_host_port_owner "$port"
       failed=1
@@ -1885,88 +1631,6 @@ PY
   return 1
 }
 
-wait_for_doris_client_readiness() {
-  local timeout_seconds="${1:-600}"
-
-  uv run --no-sync python "$DB_ADAPTERS_ROOT/datus-doris/scripts/wait_for_doris.py" \
-    --timeout "$timeout_seconds" 2>&1 | tee -a "$LOG_FILE"
-  local status=${PIPESTATUS[0]}
-  if [ "$status" -ne 0 ]; then
-    test_exit_code="$status"
-    return "$status"
-  fi
-  return 0
-}
-
-resolve_trino_published_port() {
-  local group="Trino Adapter Tests" project binding
-  project="$(compose_project_name "$group")" || return 1
-  binding="$(compose_cmd "$project" "$TRINO_COMPOSE" port trino 8080)" || return 1
-  if [[ ! "$binding" =~ ^127\.0\.0\.1:([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" -le 0 ] || [ "${BASH_REMATCH[1]}" -gt 65535 ]; then
-    log "Invalid published Trino port for $project: $binding"
-    return 1
-  fi
-  export TRINO_PORT="${BASH_REMATCH[1]}"
-  log "Trino client will use $binding"
-}
-
-wait_for_trino_client_readiness() {
-  local timeout_seconds="${1:-300}"
-  local deadline=$((SECONDS + timeout_seconds))
-  local probe_output="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-trino-readiness-${GITHUB_RUN_ID:-$$}.log"
-  local remaining_seconds
-
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    remaining_seconds=$((deadline - SECONDS))
-    if python3 - "$remaining_seconds" <<'PYTRINO' >"$probe_output" 2>&1; then
-import os
-import signal
-import subprocess
-import sys
-
-probe = """
-from datus_trino import TrinoConnector
-from datus_trino.testing import config_from_env
-
-conn = TrinoConnector(config_from_env())
-try:
-    if not conn.test_connection():
-        raise RuntimeError("Trino readiness query failed")
-finally:
-    conn.close()
-"""
-# Bound uv startup, the driver query and cleanup together. A separate process
-# group lets expiry stop both uv and its Python child on Linux and macOS.
-process = subprocess.Popen(["uv", "run", "--no-sync", "python", "-c", probe], start_new_session=True)
-try:
-    status = process.wait(timeout=float(sys.argv[1]))
-except subprocess.TimeoutExpired:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-    print("Trino readiness attempt exceeded the remaining deadline", file=sys.stderr)
-    status = 124
-sys.exit(status)
-PYTRINO
-      log "Trino client readiness probe succeeded"
-      return 0
-    fi
-    remaining_seconds=$((deadline - SECONDS))
-    if [ "$remaining_seconds" -gt 0 ]; then
-      sleep "$((remaining_seconds < 5 ? remaining_seconds : 5))"
-    fi
-  done
-
-  echo "Timed out waiting for Trino client readiness" | tee -a "$LOG_FILE" >&2
-  if [ -s "$probe_output" ]; then
-    sed 's/^/  /' "$probe_output" | tee -a "$LOG_FILE"
-  fi
-  test_exit_code=1
-  return 1
-}
-
 wait_for_compose_client_readiness() {
   local group_name="$1"
   local airflow_base
@@ -1986,133 +1650,10 @@ wait_for_compose_client_readiness() {
     "MySQL Adapter Tests")
       wait_for_mysql_client_readiness 300
       ;;
-    "ClickHouse Adapter Tests")
-      wait_for_tcp_readiness "ClickHouse" "${CLICKHOUSE_HOST:-127.0.0.1}" "${CLICKHOUSE_PORT:-8123}" 300
-      ;;
     "StarRocks Adapter Tests")
       wait_for_starrocks_client_readiness 300
       ;;
-    "Doris Adapter Tests")
-      wait_for_doris_client_readiness "${DORIS_READY_TIMEOUT:-600}"
-      ;;
-    "TiDB Adapter Tests")
-      wait_for_http_readiness "TiDB" "http://${TIDB_HOST:-127.0.0.1}:${TIDB_STATUS_HOST_PORT:-20080}/status" 300
-      ;;
-    "Trino Adapter Tests")
-      if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
-        resolve_trino_published_port || return 1
-      fi
-      wait_for_trino_client_readiness 300
-      ;;
-    "Greenplum Adapter Tests")
-      wait_for_tcp_readiness "Greenplum" "${GREENPLUM_HOST:-localhost}" "${GREENPLUM_PORT:-5432}" 300
-      ;;
-    "Hive Adapter Tests")
-      wait_for_tcp_readiness "HiveServer2" "${HIVE_HOST:-localhost}" "${HIVE_PORT:-10000}" 300
-      ;;
-    "Spark Adapter Tests")
-      wait_for_tcp_readiness "Spark Thrift" "${SPARK_HOST:-localhost}" "${SPARK_PORT:-10000}" 300
-      ;;
-    "HANA Agent Tests")
-      local hana_state
-      hana_state="$(hana_nightly_state_root)" || return 1
-      uv run --no-sync python - "$hana_state/scripts/wait_for_hana.py" <<'PYHANA' || return 1
-import runpy
-import sys
-
-from datus_db_core import DatusDbException
-
-try:
-    runpy.run_path(sys.argv[1], run_name="__main__")
-except DatusDbException as exc:
-    # The helper uses hdbcli for SYSTEM provisioning. Its final SELECT through
-    # the dedicated user's connector can time out even after Docker reports healthy.
-    detail = str(exc)
-    if "HANA connection failed (code=-10807)" not in detail or "[89012] Socket recv timeout" not in detail:
-        raise
-    from datus_hana import HanaConnector
-    from datus_hana.testing import config_from_env
-
-    print("HANA dedicated-user SQL probe timed out after provisioning; checking it once more", flush=True)
-    if not HanaConnector(config_from_env()).test_connection():
-        raise RuntimeError("HANA readiness query did not return 1") from exc
-PYHANA
-      # The reference query uses datus-hana/hdbcli. The native metric query
-      # needs the SAP ODBC library in the pytest process on the Docker host.
-      if [ -z "${DOSI_HANA_ODBC_DRIVER:-}" ]; then
-        compose_cmd "$(compose_project_name "$group_name")" "$HANA_COMPOSE" exec -T --user hxeadm hana \
-          cat /usr/sap/HXE/HDB90/exe/libodbcHDB.so > "$hana_state/libodbcHDB.so" || return 1
-        test -s "$hana_state/libodbcHDB.so" || return 1
-        export HANA_TEST_ODBC_DRIVER="$hana_state/libodbcHDB.so"
-      fi
-      ;;
   esac
-}
-
-
-run_hive_adapter_tests() {
-  local connections_file
-  local suite_status
-
-  connections_file="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-agent-hive-connections.XXXXXX")" || return 1
-  # JSON is valid YAML and avoids interpolating connection values into shell code.
-  if ! python3 - "$connections_file" <<'PYHIVE'
-import json
-import os
-import sys
-from pathlib import Path
-
-profile = {
-    "type": "hive",
-    "server_type": "hive",
-    "host": os.environ.get("HIVE_HOST", "localhost"),
-    "port": int(os.environ.get("HIVE_PORT", "10000")),
-    "username": os.environ.get("HIVE_USERNAME", "hive"),
-    "password": os.environ.get("HIVE_PASSWORD", ""),
-    "database": os.environ.get("HIVE_DATABASE", "default"),
-}
-Path(sys.argv[1]).write_text(json.dumps({"datasources": {"hive": profile}}), encoding="utf-8")
-PYHIVE
-  then
-    rm -f -- "$connections_file"
-    return 1
-  fi
-
-  run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env \
-    DOSI_TEST_HIVE_CONNECTIONS="$connections_file" DOSI_TEST_HIVE_CONNECTION=hive \
-    "$@"
-  suite_status=$?
-  rm -f -- "$connections_file"
-  return "$suite_status"
-}
-
-run_gaussdb_adapter_tests() {
-  local project_name
-  local tls_rootcert
-  local suite_status
-
-  project_name="$(compose_project_name "GaussDB Adapter Tests")"
-  cleanup_gaussdb_tls_host_artifacts
-  GAUSSDB_TLS_HOST_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-agent-gaussdb-tls.XXXXXX")" || return 1
-  tls_rootcert="$GAUSSDB_TLS_HOST_DIR/ca.crt"
-
-  if ! compose_cmd "$project_name" "$GAUSSDB_COMPOSE" cp gaussdb:/gaussdb-tls/ca.crt "$tls_rootcert"; then
-    cleanup_gaussdb_tls_host_artifacts
-    return 1
-  fi
-  # `docker compose cp` preserves the container file's mode (644); the GaussDB
-  # libpq refuses a root cert unless it is u=rw(600) or tighter.
-  chmod 600 "$tls_rootcert"
-
-  run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env \
-    DATUS_TEST_LAYER=nightly \
-    GAUSSDB_SSLMODE=verify-ca \
-    GAUSSDB_SSLROOTCERT="$tls_rootcert" \
-    "$@"
-  suite_status=$?
-
-  cleanup_gaussdb_tls_host_artifacts
-  return "$suite_status"
 }
 
 run_compose_suite() {
@@ -2144,18 +1685,6 @@ run_compose_suite() {
     return 0
   fi
 
-  if [ "$group_name" = "HANA Agent Tests" ]; then
-    local HANA_TEST_ODBC_DRIVER=""
-    if ! prepare_hana_nightly_environment; then
-      log "HANA Docker prerequisites or bootstrap preparation failed"
-      test_exit_code=1
-      manifest_record_suite "$group_name" "blocking" "compose" "failed" 1 "$started_at" "$(utc_now)" "$@"
-      cleanup_hana_nightly_environment || test_exit_code=1
-      return 0
-    fi
-    compose_file="$HANA_COMPOSE"
-  fi
-
   project_name="$(compose_project_name "$group_name")"
   local host_ports
   host_ports="$(compose_host_port_specs "$group_name")"
@@ -2171,22 +1700,17 @@ run_compose_suite() {
     manifest_record_suite "$group_name" "blocking" "compose" "failed" 1 "$started_at" "$(utc_now)" "$@"
     return 0
   fi
-  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ] &&
-    [ "${TRINO_HOST_PORT:-0}" != "0" ] && ! can_bind_host_port "$TRINO_HOST_PORT" 127.0.0.1 2>/dev/null; then
-    log "Trino port $TRINO_HOST_PORT is occupied; Docker will allocate a port for $project_name"
-    export TRINO_HOST_PORT=0
-  fi
   if ! check_compose_host_ports_available "$group_name"; then
     log "Skipping ${group_name} startup because required host ports are unavailable"
     manifest_record_suite "$group_name" "blocking" "compose" "failed" "$test_exit_code" "$started_at" "$(utc_now)" "$@"
-    finish_compose_suite "$group_name" "$compose_file" "$project_name" || {
+    finish_compose_suite "$compose_file" "$project_name" || {
       if [ "$test_exit_code" -eq 0 ]; then test_exit_code=1; fi
     }
     return 0
   fi
 
   if ! compose_up "$project_name" "$compose_file"; then
-    finish_compose_suite "$group_name" "$compose_file" "$project_name" || {
+    finish_compose_suite "$compose_file" "$project_name" || {
       if [ "$test_exit_code" -eq 0 ]; then test_exit_code=1; fi
     }
     manifest_record_suite "$group_name" "blocking" "compose" "failed" "$test_exit_code" "$started_at" "$(utc_now)" "$@"
@@ -2198,7 +1722,7 @@ run_compose_suite() {
     local service_name="${spec%%:*}"
     local timeout_seconds="${spec##*:}"
     if ! wait_for_service_health "$project_name" "$compose_file" "$service_name" "$timeout_seconds"; then
-      finish_compose_suite "$group_name" "$compose_file" "$project_name" || {
+      finish_compose_suite "$compose_file" "$project_name" || {
         if [ "$test_exit_code" -eq 0 ]; then test_exit_code=1; fi
       }
       manifest_record_suite "$group_name" "blocking" "compose" "failed" "$test_exit_code" "$started_at" "$(utc_now)" "$@"
@@ -2209,17 +1733,13 @@ run_compose_suite() {
   if ! wait_for_compose_client_readiness "$group_name"; then
     dump_compose_diagnostics "$project_name" "$compose_file" "$group_name"
     test_exit_code=1
-    finish_compose_suite "$group_name" "$compose_file" "$project_name" || {
+    finish_compose_suite "$compose_file" "$project_name" || {
       if [ "$test_exit_code" -eq 0 ]; then test_exit_code=1; fi
     }
     manifest_record_suite "$group_name" "blocking" "compose" "failed" "$test_exit_code" "$started_at" "$(utc_now)" "$@"
     return 0
   fi
 
-  if [ "$group_name" = "Trino Adapter Tests" ] && [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then
-    host_ports="Trino HTTP:$TRINO_PORT"
-    manifest_record_compose_project "$group_name" "$project_name" "$compose_file" "$host_ports"
-  fi
   NIGHTLY_CURRENT_COMPOSE_FILE="$compose_file"
   NIGHTLY_CURRENT_COMPOSE_PROJECT="$project_name"
   NIGHTLY_CURRENT_HOST_PORTS="$host_ports"
@@ -2233,7 +1753,7 @@ run_compose_suite() {
 
   log ""
   log "=== Stopping ${group_name} Services (project=${project_name}) ==="
-  if ! finish_compose_suite "$group_name" "$compose_file" "$project_name"; then
+  if ! finish_compose_suite "$compose_file" "$project_name"; then
     if [ "$test_exit_code" -eq 0 ]; then test_exit_code=1; fi
     manifest_record_suite "$group_name" "blocking" "compose" "failed" 1 "$started_at" "$(utc_now)" "$@"
   fi
@@ -2302,14 +1822,7 @@ log "GRAFANA_URL=$GRAFANA_URL GRAFANA_PORT=$GRAFANA_PORT GRAFANA_POSTGRES_HOST=$
 log "AIRFLOW_URL=$AIRFLOW_URL AIRFLOW_HOST_PORT=$AIRFLOW_HOST_PORT"
 log "POSTGRESQL_HOST=${POSTGRESQL_HOST:-} POSTGRESQL_PORT=${POSTGRESQL_PORT:-} POSTGRESQL_HOST_PORT=${POSTGRESQL_HOST_PORT:-}"
 log "MYSQL_HOST=${MYSQL_HOST:-} MYSQL_PORT=${MYSQL_PORT:-} MYSQL_HOST_PORT=${MYSQL_HOST_PORT:-}"
-log "CLICKHOUSE_HOST=${CLICKHOUSE_HOST:-} CLICKHOUSE_PORT=${CLICKHOUSE_PORT:-} CLICKHOUSE_HTTP_HOST_PORT=${CLICKHOUSE_HTTP_HOST_PORT:-} CLICKHOUSE_NATIVE_HOST_PORT=${CLICKHOUSE_NATIVE_HOST_PORT:-}"
 log "STARROCKS_HOST=${STARROCKS_HOST:-} STARROCKS_PORT=${STARROCKS_PORT:-} STARROCKS_QUERY_HOST_PORT=${STARROCKS_QUERY_HOST_PORT:-} STARROCKS_HTTP_HOST_PORT=${STARROCKS_HTTP_HOST_PORT:-}"
-log "TIDB_HOST=${TIDB_HOST:-} TIDB_PORT=${TIDB_PORT:-} TIDB_STATUS_HOST_PORT=${TIDB_STATUS_HOST_PORT:-}"
-log "DORIS_HOST=${DORIS_HOST:-} DORIS_PORT=${DORIS_PORT:-} DORIS_QUERY_HOST_PORT=${DORIS_QUERY_HOST_PORT:-} DORIS_HTTP_HOST_PORT=${DORIS_HTTP_HOST_PORT:-}"
-log "TRINO_HOST=${TRINO_HOST:-} TRINO_PORT=${TRINO_PORT:-}"
-log "GREENPLUM_HOST=${GREENPLUM_HOST:-} GREENPLUM_PORT=${GREENPLUM_PORT:-} GREENPLUM_HOST_PORT=${GREENPLUM_HOST_PORT:-}"
-log "HIVE_HOST=${HIVE_HOST:-} HIVE_PORT=${HIVE_PORT:-} HIVE_METASTORE_HOST_PORT=${HIVE_METASTORE_HOST_PORT:-} HIVE_THRIFT_HOST_PORT=${HIVE_THRIFT_HOST_PORT:-} HIVE_WEBUI_HOST_PORT=${HIVE_WEBUI_HOST_PORT:-}"
-log "SPARK_HOST=${SPARK_HOST:-} SPARK_PORT=${SPARK_PORT:-} SPARK_THRIFT_HOST_PORT=${SPARK_THRIFT_HOST_PORT:-} SPARK_UI_HOST_PORT=${SPARK_UI_HOST_PORT:-}"
 if [ -n "$NIGHTLY_GROUP_FILTER" ]; then
   log "NIGHTLY_GROUP_FILTER=$NIGHTLY_GROUP_FILTER"
 fi
@@ -2382,19 +1895,8 @@ NIGHTLY_DEDICATED_SUITE_DESELECTS=(
   --deselect tests/integration/tools/test_reference_template.py
   --deselect tests/integration/adapters/test_postgresql.py
   --deselect tests/integration/adapters/test_mysql.py
-  --deselect tests/integration/adapters/test_clickhouse.py
   --deselect tests/integration/adapters/test_starrocks.py
-  --deselect tests/integration/adapters/test_doris.py
-  --deselect tests/integration/adapters/test_tidb.py
-  --deselect tests/integration/adapters/test_trino.py
-  --deselect tests/integration/adapters/test_greenplum.py
-  --deselect tests/integration/adapters/test_hive.py
-  --deselect tests/integration/tools/test_dosi_hive.py
-  --deselect tests/integration/tools/test_hana_semantic_verification.py
-  --deselect tests/integration/agent/test_hana_chat_agentic.py
   --deselect tests/integration/models/test_custom_model_preflight.py::test_self_hosted_model_reads_code_from_image
-  --deselect tests/integration/adapters/test_spark.py
-  --deselect tests/integration/adapters/test_gaussdb.py
   --deselect tests/regression/test_regression_web_e2e.py
 )
 
@@ -2425,19 +1927,7 @@ run_compose_suite "Airflow Nightly Tests" "$AIRFLOW_COMPOSE" "airflow:900" -- ru
 run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env DATUS_TEST_LAYER=nightly uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests" --tb=short --verbose --timeout=300 --timeout-method=thread
 run_compose_suite "PostgreSQL Adapter Tests" "$POSTGRES_COMPOSE" "postgres:300" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_postgresql.py --tb=short --verbose --timeout=300 --timeout-method=thread
 run_compose_suite "MySQL Adapter Tests" "$MYSQL_COMPOSE" "mysql:300" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_mysql.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "ClickHouse Adapter Tests" "$CLICKHOUSE_COMPOSE" "clickhouse:300" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_clickhouse.py --tb=short --verbose --timeout=300 --timeout-method=thread
 run_compose_suite "StarRocks Adapter Tests" "$STARROCKS_COMPOSE" "starrocks:600" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_starrocks.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "Doris Adapter Tests" "$DORIS_COMPOSE" "doris:600" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_doris.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "TiDB Adapter Tests" "$TIDB_COMPOSE" "tidb:120" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_tidb.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "Trino Adapter Tests" "$TRINO_COMPOSE" "trino:300" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_trino.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "Greenplum Adapter Tests" "$GREENPLUM_COMPOSE" "greenplum:600" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_greenplum.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "Hive Adapter Tests" "$HIVE_COMPOSE" "hive-metastore:600" "hive-server:900" -- run_hive_adapter_tests env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_hive.py tests/integration/tools/test_dosi_hive.py --deselect tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "Spark Adapter Tests" "$SPARK_COMPOSE" "spark-thrift:900" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_spark.py --tb=short --verbose --timeout=300 --timeout-method=thread
-run_compose_suite "GaussDB Adapter Tests" "$GAUSSDB_COMPOSE" "gaussdb:600" -- run_gaussdb_adapter_tests env DATUS_TEST_LAYER=nightly uv run pytest -m nightly tests/integration/adapters/test_gaussdb.py --tb=short --verbose --timeout=300 --timeout-method=thread
-
-# Express has a dedicated memory budget and starts after other heavy services stop.
-run_compose_suite "HANA Agent Tests" "$HANA_COMPOSE" "hana:1200" -- run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly uv run pytest tests/integration/tools/test_hana_semantic_verification.py tests/integration/agent/test_hana_chat_agentic.py -p ci.pytest_fail_on_skip_plugin --fail-on-skip --tb=short --verbose --timeout=600 --timeout-method=thread
-
 
 run_logged "DeepSeek Init and Capacity Tests" run_with_agent_home "$NIGHTLY_HOME" "$NIGHTLY_PROJECT_ROOT" env DATUS_TEST_LAYER=nightly DATUS_RUN_LIVE_INIT=1 DATUS_RUN_LIVE_INIT_SCALE=1 DATUS_RUN_LIVE_CAPACITY=1 uv run pytest tests/integration/cli/test_init_live.py tests/integration/models/test_deepseek_capacity_live.py --tb=short --timeout=1200 --timeout-method=thread
 

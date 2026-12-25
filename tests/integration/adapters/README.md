@@ -3,9 +3,9 @@
 End-to-end contract tests that exercise `DBFuncTool` / `BIFuncTool` (main repo)
 against real database / BI services started from each adapter's own docker-compose.
 
-Each adapter's contract tests are **opt-in** via an env var, because they
-require a docker container to be running. Tests skip cleanly when the opt-in
-flag is unset.
+Local adapter tests use **opt-in** environment variables and require a running
+service. Daily Agent Nightly provisions PostgreSQL, MySQL and StarRocks.
+Databricks SQL Warehouse runs separately on Sundays or by manual dispatch.
 
 ## Why separate `integration/adapters/`?
 
@@ -15,6 +15,31 @@ This directory specifically exercises the *adapter packages* (`datus-postgresql`
 own `docker-compose.yml` as the canonical fixture.
 
 ## Running
+
+### Manual database suites
+
+The ClickHouse, TiDB and Trino adapter tests run manually outside Agent Nightly.
+Install the adapter, start its service and set the [connection variables](#env-vars).
+Run the matching command from the Agent checkout.
+
+```bash
+ADAPTERS_CH=1 uv run --no-sync pytest tests/integration/adapters/test_clickhouse.py
+ADAPTERS_TIDB=1 uv run --no-sync pytest tests/integration/adapters/test_tidb.py
+ADAPTERS_TRINO=1 uv run --no-sync pytest tests/integration/adapters/test_trino.py
+```
+
+Hive and HANA have separate manual tests for Dosi, HS2, semantic verification
+and chat. Choose the command for the environment you have prepared.
+
+```bash
+# Set DOSI_TEST_HIVE_CONNECTIONS to the profile file and DOSI_TEST_HIVE_CONNECTION to its entry.
+uv run --no-sync pytest tests/integration/tools/test_dosi_hive.py
+# Select the HS2 environment with HS2_TEST_PROFILE.
+uv run --no-sync pytest tests/integration/tools/hs2/
+# Configure HANA_HOST, HANA_PORT, HANA_USER, HANA_PASSWORD, the ODBC driver and chat model credentials.
+uv run --no-sync pytest tests/integration/tools/test_hana_semantic_verification.py \
+  tests/integration/agent/test_hana_chat_agentic.py
+```
 
 ### PostgreSQL
 
@@ -110,8 +135,6 @@ Keep `--no-sync` after source installation: the Agent lockfile currently pins an
 older core. The suite exercises YAML → `DbConfig.extra` → `DBManager` → registry →
 `DBFuncTool`, including query, metadata and read-only checks. Once opted in, connection
 failures fail the suite. Omit `TRINO_CA_CERT` for a normally trusted endpoint.
-Nightly's default forced Docker profile clears `TRINO_VERIFY` and `TRINO_CA_CERT`
-when selecting HTTP; `NIGHTLY_FORCE_ADAPTER_ENV=0` preserves an external TLS profile.
 
 ### Snowflake with AWS Secrets Manager
 
@@ -153,23 +176,6 @@ The standard Main/Product E2E/Provider Health nightly collections explicitly ign
 this module until a dedicated credentialed cloud suite is configured; run it directly
 with the opt-in command above. Explicit strict runs still reject missing opt-in or dependencies.
 
-### Apache Doris
-
-```bash
-# Install the adapter and start its canonical FE/BE compose stack.
-uv pip install datus-doris
-cd /path/to/datus-db-adapters/datus-doris
-docker compose up -d
-
-# Run the Agent-facing DBFuncTool contract.
-cd /path/to/Datus-agent
-ADAPTERS_DORIS=1 uv run pytest tests/integration/adapters/test_doris.py -v
-
-# Tear down.
-cd /path/to/datus-db-adapters/datus-doris
-docker compose down -v
-```
-
 ## Env vars
 
 | Adapter | Opt-in flag | Connection env | Default (matches adapter's docker-compose.yml) |
@@ -178,13 +184,8 @@ docker compose down -v
 | mysql | `ADAPTERS_MYSQL=1` | `MYSQL_HOST/PORT/USER/PASSWORD/DATABASE` | `localhost:3306 test_user/test_password/test` |
 | clickhouse | `ADAPTERS_CH=1` | `CLICKHOUSE_HOST/PORT/USER/PASSWORD/DATABASE`, optional `CLICKHOUSE_PROTOCOL/VERIFY/CA_CERT` | `localhost:8123 default_user/default_test/default_test` |
 | starrocks | `ADAPTERS_SR=1` | `STARROCKS_HOST/PORT/USER/PASSWORD/CATALOG/DATABASE` | `127.0.0.1:9030 root//default_catalog/test` |
-| doris | `ADAPTERS_DORIS=1` | `DORIS_HOST/PORT/USER/PASSWORD/CATALOG/DATABASE` | `127.0.0.1:9030 root//internal/test` |
 | tidb | `ADAPTERS_TIDB=1` | `TIDB_HOST/PORT/USER/PASSWORD/DATABASE` | `127.0.0.1:4000 root//test` |
 | trino | `ADAPTERS_TRINO=1` | `TRINO_HOST/PORT/USER/PASSWORD`, optional `TRINO_HTTP_SCHEME/VERIFY/CA_CERT` | `localhost:8080 trino` (uses built-in `tpch.tiny`, no seeding) |
-| greenplum | `ADAPTERS_GP=1` | `GREENPLUM_HOST/PORT/USER/PASSWORD/DATABASE/SCHEMA` | `localhost:15432 gpadmin/pivotal/postgres/public` |
-| gaussdb | `ADAPTERS_GAUSSDB=1` | `GAUSSDB_HOST/PORT/USER/PASSWORD/DATABASE/SCHEMA/DRIVER/SSLMODE/SSLROOTCERT` | `127.0.0.1:25434 datus/Datus@123/postgres/public`; `gaussdb` on Linux, `pg8000` on macOS |
-| hive | `ADAPTERS_HIVE=1` | `HIVE_HOST/PORT/USERNAME/PASSWORD/DATABASE` | `localhost:10000 hive//default` |
-| spark | `ADAPTERS_SPARK=1` | `SPARK_HOST/PORT/USER/PASSWORD/DATABASE/AUTH_MECHANISM` | `localhost:10000 spark//default/NONE` |
 
 ### Port conflicts
 
@@ -192,8 +193,6 @@ Several adapters use default ports that are commonly occupied:
 - postgresql (5432) — conflicts with any local Postgres / superset-db
 - trino (8080) — conflicts with Airflow / many web dev servers
 - starrocks (9030) — conflicts with existing StarRocks instances
-- doris (9030) — conflicts with StarRocks and existing Doris instances
-- hive / spark (10000) — both default to the HiveServer2/Spark Thrift port; run one suite at a time or remap one service
 
 For the Trino adapter, the compose file already supports a `TRINO_HOST_PORT`
 override (see its `docker-compose.yml`). For the others, either stop the

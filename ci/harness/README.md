@@ -255,10 +255,16 @@ Supply runtime credentials through the runner's protected nightly environment. U
 | Agent, dashboard, init and capacity | Set GitHub Actions secret `CI_DEEPSEEK_API_KEY` and repository variable `CI_DEEPSEEK_MODEL_NAME`. The configured model must support tool calls and long input. The runner also needs the existing embedding models and benchmark fixtures. Core SQL and CLI benchmark tests use isolated local data. |
 | Nightly report | The workflow sends its final result to Feishu using the organization secret `FEISHU_NOTIFY_CI_URL`. |
 | Manual IM conversations | With dedicated bot and user credentials, run `DATUS_RUN_LIVE_IM=1 pytest tests/integration/gateway/test_live_channels.py` for Slack and Feishu direct and group conversations. |
-| Managed BI, scheduler, storage and HANA | Existing sibling source checkouts, Docker Compose and capacity for the databases, HANA Express, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
+| Managed BI, scheduler, storage and database adapters | Existing sibling source checkouts, Docker Compose and capacity for PostgreSQL, MySQL, StarRocks, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
 | Image tool | Local filesystem and SQLite session storage. The nightly image test covers real image decoding and session resume. Visual inference and non-DeepSeek hosted search are outside nightly scope. |
 | Tracing | Langfuse public/secret keys with observation readback. GitHub secret `BRAINTRUST_API_KEY` with access to the CI project (`BRAINTRUST_PROJECT_NAME` repository variable, default `datus-nightly-ci`), and Docker for the pinned generic OTLP collector. A runner-owned collector may be selected with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and optional `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. |
 | Platform documentation | GitHub read token and network access to the documented GitHub and website fixtures. |
+
+SQLite and DuckDB run embedded. Databricks SQL Warehouse has a separate Sunday
+or manual step. Main Nightly, Product E2E and Provider Health exclude the
+ClickHouse, TiDB, Trino, Hive Dosi, HS2 and HANA tests before pytest imports
+their modules. These suites remain available
+for [manual pytest runs](../../tests/integration/adapters/README.md#manual-database-suites).
 
 ## PR routing and merge queue
 

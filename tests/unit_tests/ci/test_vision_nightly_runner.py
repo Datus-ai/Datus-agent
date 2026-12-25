@@ -155,7 +155,6 @@ def test_cleanup_only_entrypoint_invokes_run_scoped_vision_cleanup(tmp_path, cle
         [
             "set -uo pipefail",
             "restore_agent_test_config() { :; }",
-            "cleanup_gaussdb_tls_host_artifacts() { :; }",
             "validate_pytest_basetemp() { return 1; }",
             "cleanup_all_compose() { return 0; }",
             f'cleanup_vision_nightly_environment() {{ echo vision >> "$EVENTS"; return {int(cleanup_failure)}; }}',

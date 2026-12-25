@@ -3,10 +3,8 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -78,10 +76,6 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
         "REPO_ROOT": str(REPO_ROOT),
         "PRODUCT_EXECUTION_DIR": str(reports) if targeted else "",
         "NIGHTLY_MANIFEST_FILE": str(tmp_path / "manifest.json"),
-        "NIGHTLY_HOME": str(tmp_path / "home"),
-        "NIGHTLY_PROJECT_ROOT": str(tmp_path / "workspace"),
-        "GAUSSDB_COMPOSE": "gaussdb-compose.yml",
-        "RUNNER_TEMP": str(tmp_path),
         "NIGHTLY_PYTEST_BASETEMP": str(tmp_path / "collection"),
         "LOG_FILE": str(tmp_path / "nightly.log"),
         "NIGHTLY_TRACE_REFERENCES_FILE": str(tmp_path / "traces.jsonl"),
@@ -98,16 +92,12 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
             "manifest_record_collection() { :; }",
             "manifest_record_suite() { :; }",
             "manifest_update() { :; }",
-            "compose_project_name() { echo nightly-gaussdb; }",
-            'compose_cmd() { printf "test CA" > "$5"; }',
-            'cleanup_gaussdb_tls_host_artifacts() { if [ -n "${GAUSSDB_TLS_HOST_DIR:-}" ]; then rm -rf "$GAUSSDB_TLS_HOST_DIR"; fi; }',
-            'run_with_agent_home() { shift 2; "$@"; }',
-            _bash_function_source("run_gaussdb_adapter_tests"),
+            _bash_function_source("run_postgresql_storage_tests"),
             _bash_function_source("command_contains_pytest"),
             _bash_function_source("collect_pytest_suite"),
             _bash_function_source("run_logged_unfiltered"),
             'run_logged_unfiltered "Semantic Modeling Product Tests" '
-            + ("run_gaussdb_adapter_tests " if wrapped else "")
+            + ("run_postgresql_storage_tests " if wrapped else "")
             + '"$1" -m pytest "$2" -q',
             'exit "$test_exit_code"',
         ]
@@ -145,106 +135,6 @@ def test_nightly_preserves_checkout_packages_after_locked_sync():
     # dpkg state on the self-hosted runner does not fail every nightly.
     fallback = workflow.index("if ! uv run --no-sync python -c")
     assert workflow.index("uv run --no-sync playwright install-deps chromium") > fallback
-
-
-@pytest.mark.parametrize("force", [None, "1", "0"])
-@pytest.mark.parametrize("verify,ca_cert", [("true", "/runner/private-ca.pem"), ("false", None)])
-def test_nightly_clickhouse_profile_matches_selected_endpoint(force, verify, ca_cert):
-    """Forced compose runs use HTTP; explicit external profiles retain TLS settings."""
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-    start = script.index('if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then')
-    end = script.index("\nfi\n", start) + len("\nfi\n")
-    profile = {
-        "CLICKHOUSE_HOST": "clickhouse.example.com",
-        "CLICKHOUSE_PORT": "18443",
-        "CLICKHOUSE_USER": "tls_user",
-        "CLICKHOUSE_PASSWORD": "test_password",
-        "CLICKHOUSE_DATABASE": "analytics",
-        "CLICKHOUSE_PROTOCOL": "https",
-        "CLICKHOUSE_VERIFY": verify,
-        "CLICKHOUSE_CA_CERT": ca_cert,
-    }
-    environment = {"PATH": os.defpath, **{key: value for key, value in profile.items() if value is not None}}
-    if force is not None:
-        environment["NIGHTLY_FORCE_ADAPTER_ENV"] = force
-    environment["CLICKHOUSE_HTTP_HOST_PORT"] = "38123"
-    harness = f"""set -eu
-{script[start:end]}
-"$1" - <<'PY'
-import json
-import os
-print(json.dumps({{key: os.environ.get(key) for key in {tuple(profile)!r}}}))
-PY
-"""
-    result = subprocess.run(
-        ["bash", "-c", harness, "nightly-profile-test", sys.executable],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-    expected = profile
-    if force != "0":
-        expected = {
-            "CLICKHOUSE_HOST": "127.0.0.1",
-            "CLICKHOUSE_PORT": "38123",
-            "CLICKHOUSE_USER": "default_user",
-            "CLICKHOUSE_PASSWORD": "default_test",
-            "CLICKHOUSE_DATABASE": "default_test",
-            "CLICKHOUSE_PROTOCOL": None,
-            "CLICKHOUSE_VERIFY": None,
-            "CLICKHOUSE_CA_CERT": None,
-        }
-    assert json.loads(result.stdout) == expected
-
-
-@pytest.mark.parametrize("force", [None, "1", "0"])
-@pytest.mark.parametrize("verify,ca_cert", [("true", "/runner/private-ca.pem"), ("false", None)])
-def test_nightly_trino_profile_matches_selected_endpoint(force, verify, ca_cert):
-    """Forced compose runs use HTTP; explicit external profiles retain TLS settings."""
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-    start = script.index('if [ "${NIGHTLY_FORCE_ADAPTER_ENV:-1}" = "1" ]; then')
-    end = script.index("\nfi\n", start) + len("\nfi\n")
-    profile = {
-        "TRINO_HOST": "trino.example.com",
-        "TRINO_PORT": "18443",
-        "TRINO_USER": "tls_user",
-        "TRINO_PASSWORD": "test_password",
-        "TRINO_HTTP_SCHEME": "https",
-        "TRINO_VERIFY": verify,
-        "TRINO_CA_CERT": ca_cert,
-    }
-    environment = {"PATH": os.defpath, **{key: value for key, value in profile.items() if value is not None}}
-    if force is not None:
-        environment["NIGHTLY_FORCE_ADAPTER_ENV"] = force
-    environment["TRINO_HOST_PORT"] = "38123"
-    harness = f"""set -eu
-{script[start:end]}
-"$1" - <<'PY'
-import json
-import os
-print(json.dumps({{key: os.environ.get(key) for key in {tuple(profile)!r}}}))
-PY
-"""
-    result = subprocess.run(
-        ["bash", "-c", harness, "nightly-profile-test", sys.executable],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=environment,
-    )
-    expected = profile
-    if force != "0":
-        expected = {
-            "TRINO_HOST": "127.0.0.1",
-            "TRINO_PORT": "38123",
-            "TRINO_USER": "trino",
-            "TRINO_PASSWORD": "",
-            "TRINO_HTTP_SCHEME": "http",
-            "TRINO_VERIFY": None,
-            "TRINO_CA_CERT": None,
-        }
-    assert json.loads(result.stdout) == expected
 
 
 def test_nightly_feishu_notification_drains_response_and_has_timeout():
@@ -306,7 +196,7 @@ def test_nightly_installs_p0_plugins_only_through_managed_store():
         ("nightly-2026-11-30", "", "", False, False),
         ("", "", "", False, False),
         ("", "Databricks SQL Warehouse", "", True, True),
-        ("nightly-2026-11-29", "Trino Adapter Tests", "", False, False),
+        ("nightly-2026-11-29", "MySQL Adapter Tests", "", False, False),
         ("nightly-2026-11-29", "Databricks SQL Warehouse", "main", False, False),
     ],
 )
@@ -571,7 +461,7 @@ def test_every_adapter_suite_is_excluded_from_the_main_nightly_run():
 
 
 @pytest.mark.parametrize("group", ["Main Nightly Tests", "Product E2E Nightly Tests", "Provider Health Tests"])
-def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_path, group):
+def test_strict_broad_collection_excludes_unprovisioned_services(tmp_path, group):
     """Use the runner's actual exclusion arguments before pytest imports opt-in modules."""
     script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
     command = next(line for line in script.splitlines() if line.startswith("run_") and f'"{group}"' in line)
@@ -581,6 +471,19 @@ def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_pat
     cloud_dir.mkdir(parents=True)
     for module in ("test_snowflake_secrets.py", "test_databricks.py"):
         shutil.copyfile(REPO_ROOT / "tests/integration/adapters" / module, cloud_dir / module)
+    # A deselection happens after import, too late for modules that require a live service.
+    for relative_path in (
+        "adapters/test_clickhouse.py",
+        "adapters/test_tidb.py",
+        "adapters/test_trino.py",
+        "tools/test_dosi_hive.py",
+        "tools/hs2/test_dosi_contract.py",
+        "tools/test_hana_semantic_verification.py",
+        "agent/test_hana_chat_agentic.py",
+    ):
+        module_path = tmp_path / "tests/integration" / relative_path
+        module_path.parent.mkdir(parents=True, exist_ok=True)
+        module_path.write_text("raise AssertionError('unprovisioned service module imported')\n")
     (tmp_path / "tests/integration/test_ready.py").write_text("def test_ready():\n    assert True\n")
     result = subprocess.run(
         [
@@ -607,216 +510,6 @@ def test_strict_broad_collection_excludes_unprovisioned_cloud_acceptance(tmp_pat
     assert "1 test collected" in result.stdout
 
 
-def test_nightly_runs_doris_agent_contract_from_checkout():
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-
-    assert 'echo "ADAPTERS_DORIS=1" >> $GITHUB_ENV' in workflow
-    assert 'echo "DORIS_QUERY_HOST_PORT=29031" >> $GITHUB_ENV' in workflow
-    assert 'echo "DORIS_HTTP_HOST_PORT=28031" >> $GITHUB_ENV' in workflow
-    assert 'DORIS_COMPOSE="${DORIS_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-doris/docker-compose.yml}"' in script
-    # The db-adapters compose file runs the all-in-one image as a single
-    # `doris` service; waiting on the retired `doris-fe`/`doris-be` names
-    # aborts the suite before pytest starts.
-    assert 'run_compose_suite "Doris Adapter Tests" "$DORIS_COMPOSE" "doris:600" --' in script
-    assert 'uv run --no-sync python "$DB_ADAPTERS_ROOT/datus-doris/scripts/wait_for_doris.py"' in script
-    assert 'wait_for_doris_client_readiness "${DORIS_READY_TIMEOUT:-600}"' in script
-    assert 'wait_for_tcp_readiness "Doris"' not in script
-    assert "tests/integration/adapters/test_doris.py" in script
-
-
-def test_nightly_runs_tidb_agent_contract_from_checkout():
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-
-    assert 'echo "ADAPTERS_TIDB=1" >> $GITHUB_ENV' in workflow
-    assert 'echo "TIDB_HOST_PORT=24000" >> $GITHUB_ENV' in workflow
-    assert 'TIDB_COMPOSE="${TIDB_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-tidb/docker-compose.yml}"' in script
-    # One container: the adapter's compose runs TiDB's built-in unistore engine.
-    assert 'run_compose_suite "TiDB Adapter Tests" "$TIDB_COMPOSE" "tidb:120" --' in script
-    # Assert the whole readiness call, not just the function name: a wrong port
-    # or path would still satisfy a fragment search.
-    assert (
-        'wait_for_http_readiness "TiDB" "http://${TIDB_HOST:-127.0.0.1}:${TIDB_STATUS_HOST_PORT:-20080}/status" 300'
-    ) in script
-    assert "tests/integration/adapters/test_tidb.py" in script
-    assert '"TiDB Adapter Tests"' in script.split("COMPOSE_GROUPS=(", maxsplit=1)[1]
-
-
-def test_nightly_runs_gaussdb_agent_contract_from_checkout():
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-
-    assert 'echo "ADAPTERS_GAUSSDB=1" >> $GITHUB_ENV' in workflow
-    assert 'GAUSSDB_COMPOSE="${GAUSSDB_COMPOSE:-${DB_ADAPTERS_ROOT}/datus-gaussdb/docker-compose.yml}"' in script
-    assert 'run_compose_suite "GaussDB Adapter Tests" "$GAUSSDB_COMPOSE" "gaussdb:600"' in script
-    assert "tests/integration/adapters/test_gaussdb.py" in script
-    assert '"GaussDB Adapter Tests"' in script.split("COMPOSE_GROUPS=(", maxsplit=1)[1]
-
-
-def test_doris_readiness_failure_is_logged_and_propagated(tmp_path):
-    log_file = tmp_path / "nightly.log"
-    function_source = _bash_function_source("wait_for_doris_client_readiness")
-    harness = f"""
-set -u
-set -o pipefail
-test_exit_code=0
-uv() {{
-  printf 'uv_args=%s\n' "$*"
-  echo "simulated Doris readiness failure"
-  return 23
-}}
-{function_source}
-wait_for_doris_client_readiness 17
-readiness_status=$?
-printf 'readiness_status=%s test_exit_code=%s\n' "$readiness_status" "$test_exit_code"
-"""
-
-    result = subprocess.run(
-        ["bash", "-c", harness],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={
-            **os.environ,
-            "DB_ADAPTERS_ROOT": str(tmp_path / "db-adapters"),
-            "LOG_FILE": str(log_file),
-        },
-    )
-
-    assert "readiness_status=23 test_exit_code=23" in result.stdout
-    assert "--timeout 17" in result.stdout
-    assert "simulated Doris readiness failure" in log_file.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize("failure", [False, True])
-def test_trino_readiness_uses_adapter_and_propagates_failure(tmp_path, failure):
-    source = _bash_function_source("wait_for_trino_client_readiness")
-    uv = tmp_path / "uv"
-    uv.write_text(f"#!/bin/sh\nprintf 'uv_args=%s\\n' \"$*\"\nexit {23 if failure else 0}\n")
-    uv.chmod(0o755)
-    harness = f"""
-set -u
-set -o pipefail
-test_exit_code=0
-log() {{ :; }}
-sleep() {{ SECONDS=1000; }}
-{source}
-wait_for_trino_client_readiness 2
-status=$?
-printf 'status=%s test_exit_code=%s\n' "$status" "$test_exit_code"
-"""
-    log_file = tmp_path / "nightly.log"
-    result = subprocess.run(
-        ["bash", "-c", harness],
-        check=True,
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), os.defpath]),
-            "LOG_FILE": str(log_file),
-            "RUNNER_TEMP": str(tmp_path),
-        },
-    )
-    expected = 1 if failure else 0
-    assert f"status={expected} test_exit_code={expected}" in result.stdout
-    probe = next(tmp_path.glob("datus-trino-readiness-*.log")).read_text()
-    assert "uv_args=run --no-sync python -" in probe
-    assert "TrinoConnector(config_from_env())" in probe
-    source = _bash_function_source("wait_for_compose_client_readiness")
-    trino_case = source.split('"Trino Adapter Tests")', 1)[1].split(";;", 1)[0]
-    assert "wait_for_trino_client_readiness 300" in trino_case
-
-
-def test_trino_readiness_deadline_stops_stalled_probe_and_child(tmp_path):
-    """A stalled driver cannot outlive the deadline or leave its child running."""
-    uv = tmp_path / "uv"
-    pids = tmp_path / "probe-pids.json"
-    # Keep probe setup cheap so the one-second budget measures cancellation,
-    # rather than a second interpreter's cold startup under parallel coverage.
-    uv.write_text('#!/bin/sh\nset -eu\nsleep 30 &\nprintf "[%s,%s]" "$$" "$!" > "$TRINO_PROBE_PIDS"\nwait\n')
-    uv.chmod(0o755)
-    source = _bash_function_source("wait_for_trino_client_readiness")
-    harness = f"""
-set -u
-set -o pipefail
-test_exit_code=0
-log() {{ :; }}
-{source}
-wait_for_trino_client_readiness 1
-status=$?
-printf 'status=%s test_exit_code=%s\n' "$status" "$test_exit_code"
-"""
-    started = time.monotonic()
-    process = subprocess.Popen(
-        ["bash", "-c", harness],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-        env={
-            "PATH": os.pathsep.join([str(tmp_path), str(Path(sys.executable).parent), os.defpath]),
-            "LOG_FILE": str(tmp_path / "nightly.log"),
-            "RUNNER_TEMP": str(tmp_path),
-            "TRINO_PROBE_PIDS": str(pids),
-        },
-    )
-    owned_pids = []
-    try:
-        stdout, stderr = process.communicate(timeout=8)
-        assert process.returncode == 0, stderr
-        assert "status=1 test_exit_code=1" in stdout
-        assert "exceeded the remaining deadline" in stdout
-        assert time.monotonic() - started < 5
-        owned_pids = json.loads(pids.read_text())
-        assert len(owned_pids) == 2
-        for pid in owned_pids:
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-            assert not state.stdout.strip() or state.stdout.strip().startswith("Z"), (
-                f"probe process still running: {pid}"
-            )
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
-        # Also clean up when a regression leaves the separately grouped probe alive.
-        if pids.exists():
-            for pid in json.loads(pids.read_text()):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
-
-@pytest.mark.parametrize(
-    "binding,expected,port",
-    [("127.0.0.1:38301", 0, "38301"), ("127.0.0.1:0", 1, ""), ("0.0.0.0:38301", 1, ""), ("", 1, "")],
-)
-def test_trino_uses_only_its_compose_published_port(binding, expected, port):
-    harness = """
-set -eu
-TRINO_COMPOSE=trino.yml
-AIRFLOW_COMPOSE=airflow.yml
-TRINO_HOST_PORT=0
-log() { :; }
-compose_project_name() { echo current-project; }
-manifest_record_compose_project() { :; }
-docker_compose() {
-  [ "$*" = "-p current-project -f trino.yml port trino 8080" ]
-  [ "$TRINO_HOST_PORT" = "127.0.0.1:0" ]
-  printf '%s' "$BINDING"
-}
-""" + "\n".join(_bash_function_source(name) for name in ("compose_cmd", "resolve_trino_published_port"))
-    result = subprocess.run(
-        ["bash", "-c", harness + '\nresolve_trino_published_port\nprintf "%s" "$TRINO_PORT"'],
-        env={"PATH": os.defpath, "BINDING": binding},
-        text=True,
-        capture_output=True,
-    )
-    assert result.returncode == expected, result.stderr
-    assert result.stdout == port
-
-
 def test_nightly_isolates_starrocks_storage_only_for_its_own_compose():
     override = REPO_ROOT / "ci/nightly-starrocks.compose.yml"
     harness = """
@@ -841,37 +534,3 @@ docker_compose() { printf '%s\\n' "$*"; }
     assert service["volumes"] == [
         {"type": "tmpfs", "target": "/data/deploy/starrocks/be/storage", "tmpfs": {"size": 2 * 1024**3}}
     ]
-
-
-def test_trino_uses_auto_allocation_when_preferred_loopback_port_is_occupied():
-    import socket
-
-    harness = """
-set -eu
-test_exit_code=0
-NIGHTLY_FORCE_ADAPTER_ENV=1
-should_run_group() { return 0; }
-utc_now() { echo now; }
-log() { :; }
-compose_project_name() { echo current; }
-compose_host_port_specs() { :; }
-manifest_record_compose_project() { :; }
-manifest_record_suite() { :; }
-compose_down() { :; }
-check_compose_host_ports_available() { :; }
-compose_up() { printf 'selected:%s' "$TRINO_HOST_PORT"; return 1; }
-finish_compose_suite() { :; }
-LOG_FILE=/dev/null
-"""
-    harness += _bash_function_source("can_bind_host_port") + _bash_function_source("run_compose_suite")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        result = subprocess.run(
-            ["bash", "-c", harness + '\nrun_compose_suite "Trino Adapter Tests" trino.yml trino:300 -- true'],
-            env={"PATH": os.defpath, "TRINO_HOST_PORT": str(listener.getsockname()[1])},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    assert "selected:0" in result.stdout

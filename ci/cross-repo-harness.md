@@ -34,6 +34,18 @@ update the owning adapter repository's required-check document and GitHub rulese
 in the same change sequence. Datus-agent should only need updates when the
 cross-repository integration contract changes.
 
+## Database coverage
+
+Nightly installs and verifies all adapter packages from source. Daily runs use
+SQLite and DuckDB in the existing unit, integration and E2E suites. Compose
+provides PostgreSQL, MySQL and StarRocks for adapter tests. PostgreSQL also
+has separate Agent storage and storage adapter suites. Databricks SQL Warehouse
+runs on Sundays or by manual dispatch.
+
+The ClickHouse, TiDB and Trino adapter tests, Hive Dosi and HS2 contracts,
+and HANA semantic verification and chat tests run manually outside Nightly.
+See the [pytest instructions](../tests/integration/adapters/README.md#manual-database-suites).
+
 ## Dashboard Bootstrap Nightly Scope
 
 The Superset product suite verifies managed plugin installation and SQL export,
@@ -79,24 +91,7 @@ The 20,000-table init and long-input capacity scenarios are collected only with
 their explicit `DATUS_RUN_LIVE_INIT_SCALE=1` / `DATUS_RUN_LIVE_CAPACITY=1` opt-ins;
 otherwise they are recorded as `scheduled_out` with weekly frequency and a
 reason. This declares their intended frequency; it does not claim an automated
-weekly run exists. The Apache Hive service group runs the Dosi Hive contracts
-after service startup and records the Inceptor-only system-view case as
-`not_applicable` for that target. Missing credentials never decide applicability.
-
-HANA runs in the dedicated `HANA Agent Tests` Docker group after the other
-database groups have stopped. It uses the adapter checkout's official Express
-Compose and preparation/readiness helpers, a private per-run bootstrap directory,
-an ephemeral password, and loopback port 23942. The runner must be prepared Linux
-x86_64 with the adapter's RAM, disk and kernel prerequisites. The harness checks
-those prerequisites without changing host kernel settings. Startup, readiness,
-test or cleanup failures fail the required group. HANA query/action evidence is
-uploaded from `test-results/hana/`.
-
-Prepare the Docker host according to the [SAP HANA Express Docker guide](https://developers.sap.com/tutorials/hxe-ua-install-using-docker).
-In particular, SAP requires `vm.max_map_count >= 135217728`; the adapter helper
-also checks asynchronous I/O, disk space and available memory before bootstrap.
-A failure at an earlier check does not certify the remaining prerequisites.
-Host administrators must apply these settings before running the group.
+weekly run exists. Missing credentials never decide applicability.
 
 The nightly image tool test reads a real PNG and reopens its SQLite session. Self-hosted vision inference is outside the DeepSeek-only nightly scope.
 

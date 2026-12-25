@@ -30,15 +30,15 @@ def test_cleanup_only_returns_failure_and_continues_other_owned_projects(tmp_pat
     assert events == ["owned-postgresql|down -v --remove-orphans", "owned-mysql|down -v --remove-orphans"]
 
 
-def test_finish_preserves_test_failure_when_special_cleanup_sets_exit_code():
+def test_finish_preserves_test_failure_when_compose_down_sets_exit_code():
     result = subprocess.run(
         [
             "bash",
             "-c",
             "test_exit_code=7\n"
-            "cleanup_hana_nightly_environment() { test_exit_code=1; return 1; }\n"
+            "compose_down() { test_exit_code=1; return 1; }\n"
             + source("finish_compose_suite")
-            + '\nfinish_compose_suite "HANA Agent Tests" unused owned\nstatus=$?\nprintf "%s:%s" "$status" "$test_exit_code"',
+            + '\nfinish_compose_suite postgresql.yml owned-postgresql\nstatus=$?\nprintf "%s:%s" "$status" "$test_exit_code"',
         ],
         text=True,
         capture_output=True,
@@ -65,7 +65,7 @@ def run_cleanup(tmp_path, *, initial=0, cleanup_only=False):
         "COMPOSE_GROUPS=('PostgreSQL Adapter Tests' 'MySQL Adapter Tests')",
         "has_docker_compose() { return 0; }",
         'compose_cmd() { printf "%s|%s %s %s\\n" "$1" "$3" "$4" "$5" >> "$EVENTS"; [ "$1" != owned-postgresql ]; }',
-        "restore_agent_test_config() { :; }; cleanup_gaussdb_tls_host_artifacts() { :; }",
+        "restore_agent_test_config() { :; }",
         "validate_pytest_basetemp() { return 1; }; cleanup_vision_nightly_environment() { return 0; }",
         source("compose_project_slug"),
         source("compose_project_name"),
@@ -128,9 +128,9 @@ def test_manifest_and_reports_carry_the_post_cleanup_exit_code(
         'provider_coverage_update() { printf "provider\\n" >> "$EVENTS"; echo x > "$PROVIDER_COVERAGE_MANIFEST_FILE"; }',
         'failure_classification_update() { printf "classify %s\\n" "$*" >> "$EVENTS"; echo x > "$NIGHTLY_FAILURE_CLASSIFICATION_FILE"; }',
         "collect_nightly_trace_diagnostics() { :; }",
-        "restore_agent_test_config() { :; }; cleanup_gaussdb_tls_host_artifacts() { :; }",
+        "restore_agent_test_config() { :; }",
         "validate_pytest_basetemp() { return 1; }; cleanup_vision_nightly_environment() { return 0; }",
-        # HANA teardown also flips test_exit_code while reporting its failure.
+        # Exercise a teardown that changes the recorded status before returning failure.
         "cleanup_all_compose() { test_exit_code=1; return 1; }"
         if cleanup_fails == "sets-exit-code"
         else f"cleanup_all_compose() {{ return {1 if cleanup_fails else 0}; }}",

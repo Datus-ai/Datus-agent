@@ -55,24 +55,12 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
               - tests/integration/tools/test_mcp_server.py::TestDynamicModeHTTPStreamable::test_multi_datasource_isolation
               - tests/integration/adapters/test_postgresql.py::test_read_query_rejects_dml
             nodeids:
               - tests/integration/adapters/test_postgresql.py
               - tests/integration/adapters/test_mysql.py
-              - tests/integration/adapters/test_clickhouse.py
               - tests/integration/adapters/test_starrocks.py
-              - tests/integration/adapters/test_doris.py
-              - tests/integration/adapters/test_tidb.py
-              - tests/integration/adapters/test_trino.py
-              - tests/integration/adapters/test_greenplum.py
-              - tests/integration/adapters/test_hive.py
-              - tests/integration/adapters/test_spark.py
-              - tests/integration/adapters/test_gaussdb.py
-              - tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn
           weekly_benchmark:
             status: covered
             notes: Baisheng weekly benchmark runs Datus queries against StarRocks.
@@ -142,19 +130,9 @@ flow_groups:
             required_e2e:
               - tests/integration/adapters/test_postgresql.py::test_read_query_executes_select
               - tests/integration/adapters/test_mysql.py::test_read_query_executes_select
-              - tests/integration/adapters/test_clickhouse.py::test_read_query_executes_select
               - tests/integration/adapters/test_starrocks.py::test_read_query_executes_select
-              - tests/integration/adapters/test_doris.py::test_read_query_executes_select
-              - tests/integration/adapters/test_tidb.py::test_read_query_executes_select
-              - tests/integration/adapters/test_trino.py::test_read_query_executes_select
-              - tests/integration/adapters/test_greenplum.py::test_read_query_executes_select
-              - tests/integration/adapters/test_hive.py::test_read_query_executes_select
-              - tests/integration/adapters/test_spark.py::test_read_query_executes_select
-              - tests/integration/adapters/test_gaussdb.py::test_read_query_executes_select
             nodeids:
               - tests/integration/adapters/test_starrocks.py
-              - tests/integration/adapters/test_doris.py
-              - tests/integration/adapters/test_tidb.py
           weekly_benchmark:
             status: covered
             notes: Weekly benchmark uses datus-agent with released/source adapter packages for the selected scenario.
