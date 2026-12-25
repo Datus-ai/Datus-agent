@@ -31,6 +31,7 @@ from datus.schemas.action_history import (
     ActionRole,
     ActionStatus,
 )
+from datus.schemas.agent_models import SubAgentConfig
 from datus.tools.db_impersonation import (
     configured_datasource,
     current_db_impersonation,
@@ -137,8 +138,7 @@ class CLIService:
         self._connector_locks: Dict[str, threading.Lock] = {}
         self._db_tool_cache: Optional[func_tool_mod.DBFuncTool] = None
         # `_execute_sql_sync` runs under `asyncio.to_thread`, so two clicks on
-        # Run can reach the lazy build below at the same time and each pay for
-        # a DBManager and three RAG indexes.
+        # Run can reach the lazy DBManager initialization at the same time.
         self._db_tool_lock = threading.Lock()
         if self.agent_config:
             self._initialize_connection()
@@ -278,6 +278,15 @@ class CLIService:
         token = DUCKDB_CANCEL.set(cancelled)
         try:
             datasource = (request.datasource or "").strip() or (self.current_datasource or "")
+            if sub_agent_name is not None:
+                sub_agent = SubAgentConfig.model_validate(self.agent_config.sub_agent_config(sub_agent_name))
+                if sub_agent.has_scoped_context() and not sub_agent.is_in_datasource(datasource):
+                    return Result(
+                        success=False,
+                        errorCode=ErrorCode.SQL_EXECUTION_ERROR,
+                        errorMessage=f"Datasource '{datasource}' is outside the scoped context.",
+                    )
+
             try:
                 identity = self._resolve_impersonation(datasource)
             except DatusException as exc:
@@ -520,6 +529,7 @@ class CLIService:
                         agent_config=self.agent_config,
                         default_datasource=datasource,
                         sub_agent_name=sub_agent_name,
+                        initialize_metadata=False,
                     )
                     if sub_agent_name is not None
                     else self._db_tool()
@@ -629,16 +639,16 @@ class CLIService:
     def _db_tool(self) -> "func_tool_mod.DBFuncTool":
         """The tool that owns the enforced-read path, built once.
 
-        Its constructor stands up a DBManager and three RAG indexes and sizes
-        two of them — far too much to pay per click on Run. ``CLIService`` is
-        already cached per project, so this rides along with it; the caller's
-        policy context is the only per-request part and travels as an argument.
+        Unscoped console reads share the project DBManager. Policy context
+        travels as an argument and metadata search is never used here.
         """
         if self._db_tool_cache is None:
             with self._db_tool_lock:
                 # Re-check: the other thread may have finished while we waited.
                 if self._db_tool_cache is None:
-                    self._db_tool_cache = func_tool_mod.DBFuncTool(agent_config=self.agent_config)
+                    self._db_tool_cache = func_tool_mod.DBFuncTool(
+                        agent_config=self.agent_config, initialize_metadata=False
+                    )
         return self._db_tool_cache
 
     async def execute_sql(

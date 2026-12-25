@@ -250,6 +250,7 @@ class DBFuncTool(BulkQueryTools):
         connector_cache_size: int = DEFAULT_CONNECTOR_CACHE_SIZE,
         read_only: bool = False,
         filesystem_root: Optional[str] = None,
+        initialize_metadata: bool = True,
     ):
         """
         Initialize DBFuncTool.
@@ -269,6 +270,8 @@ class DBFuncTool(BulkQueryTools):
             additional_scoped_tables: Optional further restriction on table access.
                                       Tables must also match the original scope.
             connector_cache_size: Max lookup entries (LRU), default 8; DBManager owns connection limits
+            initialize_metadata: Open schema and semantic search indexes. Direct SQL
+                                 callers only need connector scope and policy enforcement.
             filesystem_root: Root that ``load_file_as_table`` resolves relative paths
                        against. Pass the node's own workspace root: a node configured
                        with ``node_config["workspace_root"]`` anchors its filesystem
@@ -365,10 +368,6 @@ class DBFuncTool(BulkQueryTools):
         # posture, before the deployment-wide switch is ORed in.
         self._read_only = read_only
         self._filesystem_root = filesystem_root
-        if storage_config and metadata_fts_enabled(storage_config):
-            self.schema_rag = create_metadata_rag(storage_config, sub_agent_name)
-        else:
-            self.schema_rag = SchemaWithValueRAG(storage_config, sub_agent_name) if storage_config else None
         self._field_order = self._determine_field_order()
         self._scoped_patterns = self._load_scoped_patterns(scoped_tables)
         self._tables_by_datasource = None
@@ -392,6 +391,16 @@ class DBFuncTool(BulkQueryTools):
             )
 
         self._semantic_datasets = None
+        if not initialize_metadata:
+            self.schema_rag = None
+            self.has_schema = False
+            self.has_semantic_datasets = False
+            return
+
+        if storage_config and metadata_fts_enabled(storage_config):
+            self.schema_rag = create_metadata_rag(storage_config, sub_agent_name)
+        else:
+            self.schema_rag = SchemaWithValueRAG(storage_config, sub_agent_name) if storage_config else None
         if agent_config and isinstance(getattr(agent_config, "project_name", ""), str):
             try:
                 self._semantic_datasets = SemanticDatasetRAG(storage_config, sub_agent_name)

@@ -890,7 +890,9 @@ class TestCLIServiceReadOnlyDeployment:
     async def test_scoped_write_cannot_copy_rows_on_a_writable_deployment(
         self, writable_cli_svc, mutable_real_agent_config
     ):
-        mutable_real_agent_config.agentic_nodes["reader"] = {"scoped_context": {"tables": "copies"}}
+        mutable_real_agent_config.agentic_nodes["reader"] = {
+            "scoped_context": {"datasource": mutable_real_agent_config.current_datasource, "tables": "copies"}
+        }
         execute = writable_cli_svc.execute_sql
         created = await execute(ExecuteSQLInput(sql_query="CREATE TABLE copies (total INTEGER)"))
         assert created.success is True

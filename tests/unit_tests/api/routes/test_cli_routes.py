@@ -21,6 +21,9 @@ def sql_client(real_agent_config):
         name: {"scoped_context": {"datasource": source, "tables_by_datasource": {source: table}}}
         for name, table in (("schools_reader", "schools"), ("scores_reader", "satscores"))
     }
+    config.services.datasources["other"] = config.services.datasources[source]
+    config.agentic_nodes["legacy"] = {"scoped_context": {"datasource": source, "tables": "schools"}}
+    config.agentic_nodes["unrestricted"] = {"tools": "db_tools.execute_sql"}
     service = SimpleNamespace(cli=CLIService(config), has_sub_agent=config.agentic_nodes.__contains__)
 
     def authenticate(request: Request):
@@ -37,20 +40,23 @@ def sql_client(real_agent_config):
         service.cli.close()
 
 
-def test_sql_reads_use_the_current_requests_scope(sql_client):
-    def run(name):
-        headers = {"x-test-subagent": name} if name else {}
-        return sql_client.post(
-            "/api/v1/sql/execute", headers=headers, json={"sql_query": "SELECT COUNT(*) FROM schools"}
-        )
+def _read(client, name, datasource=None):
+    headers = {"x-test-subagent": name} if name else {}
+    return client.post(
+        "/api/v1/sql/execute",
+        headers=headers,
+        json={"sql_query": "SELECT COUNT(*) FROM schools", "datasource": datasource},
+    )
 
-    assert run(None).json()["success"]
-    assert run("schools_reader").json()["success"]
-    denied = run("scores_reader").json()
+
+def test_sql_reads_use_the_current_requests_scope(sql_client):
+    assert _read(sql_client, None).json()["success"]
+    assert _read(sql_client, "schools_reader").json()["success"]
+    denied = _read(sql_client, "scores_reader").json()
     assert not denied["success"]
     assert "outside scoped context" in denied["errorMessage"]
-    assert run("unknown").status_code == 400
-    assert run("schools_reader").json()["success"]
+    assert _read(sql_client, "unknown").status_code == 400
+    assert _read(sql_client, "schools_reader").json()["success"]
 
 
 @pytest.mark.parametrize(
@@ -69,3 +75,33 @@ def test_sql_reads_check_every_referenced_table(sql_client, query):
     assert not result["success"]
     assert "outside scoped context" in result["errorMessage"]
     assert "satscores" in result["errorMessage"]
+
+
+@pytest.mark.parametrize("name", ["legacy", "schools_reader"])
+def test_direct_sql_honors_datasource_membership(sql_client, name):
+    assert _read(sql_client, name).json()["success"]
+    assert _read(sql_client, "unrestricted", "other").json()["success"]
+    denied = _read(sql_client, name, "other").json()
+    assert not denied["success"]
+    assert "outside the scoped context" in denied["errorMessage"]
+    assert denied.get("data") is None
+
+
+def test_direct_sql_does_not_open_metadata_readers(sql_client, monkeypatch):
+    from datus.tools.func_tool import database
+
+    opened = []
+
+    def unavailable(*args, **kwargs):
+        opened.append(True)
+        raise RuntimeError("metadata storage offline")
+
+    for factory in ("create_metadata_rag", "SchemaWithValueRAG", "SemanticDatasetRAG"):
+        monkeypatch.setattr(database, factory, unavailable)
+
+    assert _read(sql_client, "schools_reader").json()["success"]
+    denied = _read(sql_client, "scores_reader").json()
+    assert not denied["success"]
+    assert "outside scoped context" in denied["errorMessage"]
+    assert _read(sql_client, None).json()["success"]
+    assert not opened
