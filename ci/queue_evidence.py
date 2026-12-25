@@ -7,14 +7,15 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 
-def git(*args):
+def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], text=True, timeout=45).strip()
 
 
-def declaration_range(base, head):
+def declaration_range(base: str, head: str) -> tuple[str, str]:
     # Squash queue commits can lose per-commit trailers. Only read original
     # declarations when merging that PR on the queue base reproduces this tree.
     if os.getenv("GITHUB_EVENT_NAME") != "merge_group":
@@ -36,12 +37,12 @@ def declaration_range(base, head):
     return ancestor, pr_head
 
 
-def proof_name(base, tree, plan):
+def proof_name(base: str, tree: str, plan: bytes) -> str:
     digest = hashlib.sha256(plan).hexdigest()
     return f"e2e-{base}-{tree}-{digest}"
 
 
-def verified_run(api, number, head, branch):
+def verified_run(api: Callable[[str], dict], number: str | int, head: str, branch: str) -> str | None:
     runs = api(f"workflows/code-quality.yml/runs?event=pull_request&head_sha={head}&per_page=50")["workflow_runs"]
     for run in runs:
         if (
@@ -74,7 +75,7 @@ def verified_run(api, number, head, branch):
     return None
 
 
-def lookup(path):
+def lookup(path: str) -> dict:
     return json.loads(
         subprocess.check_output(
             ["gh", "api", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/" + path], timeout=12
@@ -82,7 +83,7 @@ def lookup(path):
     )
 
 
-def pinned_head(repository, base, head):
+def pinned_head(repository: dict, base: str, head: str) -> str | None:
     # The queue ref suffix is the base SHA. Only trust the active entry for
     # this exact queue commit, never a later revision of the same PR.
     pr = repository["pullRequest"]
@@ -94,7 +95,7 @@ def pinned_head(repository, base, head):
     return entry["headCommit"]["oid"]
 
 
-def lookup_evidence():
+def lookup_evidence() -> None:
     if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
         pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
         proof = verified_run(lookup, pr["number"], pr["head"]["sha"], pr["base"]["ref"])
@@ -105,7 +106,7 @@ def lookup_evidence():
     queue_lookup()
 
 
-def queue_lookup():
+def queue_lookup() -> None:
     ref = os.environ["QUEUE_REF"].removeprefix("refs/heads/")
     base = os.environ["QUEUE_BASE"]
     branch = os.environ["QUEUE_BRANCH"].removeprefix("refs/heads/")
@@ -155,7 +156,7 @@ def queue_lookup():
             print(f"verified={proof}", file=out)
 
 
-def main(path):
+def main(path: str | Path) -> None:
     queue = os.environ["GITHUB_EVENT_NAME"] == "merge_group"
     base = os.environ["QUEUE_BASE"] if queue else git("rev-parse", "HEAD^1")
     proof = proof_name(base, git("rev-parse", "HEAD^{tree}"), Path(path).read_bytes())

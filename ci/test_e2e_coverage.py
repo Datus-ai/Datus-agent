@@ -44,6 +44,24 @@ class StaticOnlyEdits(unittest.TestCase):
         ]:
             self.assertFalse(automatic_reason(ast.parse(left), ast.parse(right)))
 
+    def test_only_reachable_assertions_supply_evidence(self):
+        for body in (
+            'pytest.skip("no service")\nassert ok',
+            'pytest.xfail("broken")\nassert ok',
+            "return\nassert ok",
+            "if True: return\nassert ok",
+            "if False: assert ok",
+            "def helper(): assert ok",
+            "raise RuntimeError\nassert ok",
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                gate.require_assertion(
+                    "test_sample.py::test_name", ast.parse("def test_name():\n    " + body.replace("\n", "\n    "))
+                )
+        gate.require_assertion(
+            "test_sample.py::test_name", ast.parse("def test_name():\n    if offline: pytest.skip()\n    assert ok")
+        )
+
 
 class CoverageReview(unittest.TestCase):
     def git(self, *args):
@@ -51,7 +69,7 @@ class CoverageReview(unittest.TestCase):
 
     def commit(self, message):
         self.git("add", ".")
-        self.git("commit", "--allow-empty", "-qm", message)
+        self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
     def setUp(self):
@@ -59,13 +77,16 @@ class CoverageReview(unittest.TestCase):
         self.enterContext(chdir(root))
         self.enterContext(
             patch.dict(
-                os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_STEP_SUMMARY=str(Path(root) / ".git" / "summary")
+                os.environ,
+                GITHUB_EVENT_NAME="pull_request",
+                GITHUB_STEP_SUMMARY=str(Path(root) / ".git" / "summary"),
+                GIT_AUTHOR_NAME="Test",
+                GIT_COMMITTER_NAME="Test",
+                GIT_AUTHOR_EMAIL="test@example.invalid",
+                GIT_COMMITTER_EMAIL="test@example.invalid",
             )
         )
         self.git("init", "-q")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "commit.gpgsign", "false")
         self.source = Path(gate.SOURCE_DIR + "api/entry.py")
         self.source.parent.mkdir(parents=True)
         self.source.write_text("@router.post('/rename')\ndef rename(): return 'old'\n")
@@ -122,7 +143,7 @@ class CoverageReview(unittest.TestCase):
         os.environ["NIGHTLY_PR_EVENT"] = str(event)
 
     def test_pr_reason_covers_followups_and_removal_restores_per_commit_rules(self):
-        self.edit_unmapped_helper()
+        self.edit_module_docstring()
         self.commit("first")
         self.source.write_text(self.source.read_text().replace("changed", "updated"))
         head = self.commit("second\n\nNightly-Exempt: Normalize existing title spacing")
@@ -162,8 +183,27 @@ class CoverageReview(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Nightly-Exempt|E2E-Covers"):
                 gate.plan(self.base, head)
 
+    def test_exemption_cannot_follow_an_executable_change(self):
+        self.description("Nightly-Exempt: Clarify the helper documentation")
+        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\nDEFAULT_LIMIT = 20\n")
+        with self.assertRaisesRegex(ValueError, "owner-matched"):
+            self.plan("change pagination")
+        for new_code in ("DEFAULT_LIMIT = 20", "def label(): return 'changed'", "list_agents(project_id=other)"):
+            self.assertFalse(automatic_reason(ast.parse(""), ast.parse(new_code), allow_docstrings=True))
+        for change in ("+project_id=ctx.project_id", "-user_id", '+@tool_contract(access="restricted")'):
+            self.assertTrue(protected("api.py", change))
+
+    def test_disabled_old_case_is_retired_even_without_a_claim(self):
+        self.source.write_text(self.git("show", "HEAD:" + str(self.source)))
+        self.test_file.write_text(self.test_file.read_text().replace("assert 3", "return; assert 3"))
+        with self.assertRaisesRegex(ValueError, "removed case"):
+            self.plan("disable an existing sibling")
+        self.description("E2E-Covers: " + self.other)
+        with self.assertRaisesRegex(ValueError, "disabled|unreachable"):
+            gate.plan(self.base, "HEAD")
+
     def test_pr_reason_does_not_exempt_tenant_edits(self):
-        self.edit_unmapped_helper()
+        self.edit_module_docstring()
         self.source.write_text(self.source.read_text().replace("'changed'", "user.tenant_id"))
         self.description("Nightly-Exempt: 只调整标题空格")
         with self.assertRaises(ValueError):
@@ -197,8 +237,8 @@ class CoverageReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lost baseline case"):
             self.plan("replace assertion during rename")
 
-    def edit_unmapped_helper(self):
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\ndef label(): return 'changed'\n")
+    def edit_module_docstring(self):
+        self.source.write_text("'changed'\n" + self.git("show", "HEAD:" + str(self.source)))
 
     def test_automatic_log_edit_does_not_waive_a_second_file_or_bound_operation(self):
         helper = self.source.with_name("formatting.py")
@@ -214,7 +254,7 @@ class CoverageReview(unittest.TestCase):
             self.plan("also edit the mapped handler")
 
     def test_specific_exemption_is_visible(self):
-        self.edit_unmapped_helper()
+        self.edit_module_docstring()
         self.assertEqual(
             self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing | only"), {"run": [], "nightly": []}
         )
@@ -366,7 +406,7 @@ class CoverageReview(unittest.TestCase):
             gate.validate_case(mapping, path + "::test_unselected", {"nightly"})
 
     def test_queue_fallback_keeps_only_valid_commit_exemptions(self):
-        self.edit_unmapped_helper()
+        self.edit_module_docstring()
         with patch.dict(
             os.environ, GITHUB_EVENT_NAME="merge_group", QUEUE_REF="gh-readonly-queue/main/pr-42-abc", QUEUED_PR_HEAD=""
         ):

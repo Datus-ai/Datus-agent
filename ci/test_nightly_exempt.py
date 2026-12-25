@@ -15,12 +15,14 @@ class NightlyExemptTest(unittest.TestCase):
         reason = "Nightly-Exempt: 只调整日志格式"
         claim = "E2E-Covers: account.login"
         examples = f"<!--\n{reason}\n-->\n```text\n{claim}\n```\n> {reason}\n    {reason}"
+        examples += f'\n<PRE class="example"><code>\n{reason}\n</code></PRE>\n<code>\n{claim}\n</code>'
         with tempfile.TemporaryDirectory() as tmp:
             event = Path(tmp) / "event"
             for changes, body, check in [
                 ({"title": {"from": "before"}}, reason, False),
                 ({"body": {"from": None}}, examples, False),
-                ({"body": {"from": examples}}, reason, True),
+                ({"body": {"from": examples}}, examples + "\n" + reason, True),
+                ({"body": {"from": reason}}, "<pre>\n" + reason + "\n</pre>", True),
                 ({"body": {"from": reason}}, None, True),
                 ({"body": {"from": reason}}, reason + " only", True),
                 ({"body": {"from": reason}}, reason + "\r\n" + claim, True),

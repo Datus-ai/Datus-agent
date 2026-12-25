@@ -90,8 +90,8 @@ summary before approving.
 - Confirm that changed and cited tests still run and reach the relevant
   assertions. Check for unconditional skips and early returns. A registered
   ID or a listed test alone does not establish execution.
-- Put examples in fenced Markdown blocks or HTML comments. Avoid HTML
-  `<pre>` blocks, whose contents can be read as active declarations.
+- Declarations must stand alone. The parser ignores fenced examples,
+  HTML comments and examples inside `<pre>` or `<code>`.
 
 #### Replay a PR description locally
 
@@ -156,15 +156,21 @@ requires review. Mapped functions, sensitive changes, E2E registration and
 retirement checks remain protected. Separate import statements can have
 initialization side effects, so their order still matters.
 
-For other edits with no behavior change, give one specific reason in the PR
-description. It applies to eligible files across all commits. Without that
-line the gate checks each non-merge commit touching the file for a trailer.
-Generic reasons, new surfaces and detected authorization or tenant changes
-cannot use this exemption. Keep declarations outside code blocks and HTML
-comments. Editing or removing them reevaluates the current diff.
+One PR reason can cover Python docstring edits together with the automatic
+changes above. The gate compares the full syntax trees again on every push.
+A different default, changed project or user filter, or executable refactor
+needs a matching case even if a reason remains in the description. Mapped
+operations and detected access changes stay protected. Without a PR reason,
+each non-merge commit touching an eligible file must supply a trailer.
+Editing or removing a declaration triggers another review.
+
+The gate rejects obvious early exits and unconditional skips in evidence.
+Mapped assertions must be reachable in the test's own scope. Disabling an
+existing registered test requires replacement coverage even if the PR never
+cites its ID. Runtime conditions still require execution in the assigned suite.
 
 ```text
-Nightly-Exempt: Reformat log messages without changing response fields
+Nightly-Exempt: Clarify the pagination helper docstring. The default page size is unchanged.
 ```
 
 The queue reads the current description only when the active entry matches

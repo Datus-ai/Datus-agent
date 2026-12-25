@@ -63,7 +63,7 @@ def _log_shape(node):
     return method.attr, directives, tuple(map(ast.dump, call.args[1:])), tuple(map(ast.dump, call.keywords))
 
 
-def automatic_reason(before, after):
+def automatic_reason(before, after, *, allow_docstrings=False):
     """Compare complete trees, so a second behavioral edit in the file wins."""
     reasons = set()
 
@@ -74,6 +74,18 @@ def automatic_reason(before, after):
             return len(left) == len(right) and all(same(a, b) for a, b in zip(left, right, strict=True))
         if not isinstance(left, ast.AST):
             return repr(left) == repr(right)
+        if allow_docstrings and isinstance(left, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Compare the remaining AST exactly. A docstring is only the first
+            # literal statement, never a default, a return value or an argument.
+            for field, value in ast.iter_fields(left):
+                other = getattr(right, field)
+                if field == "body":
+                    value = value[int(ast.get_docstring(left, clean=False) is not None) :]
+                    other = other[int(ast.get_docstring(right, clean=False) is not None) :]
+                if not same(value, other):
+                    return False
+            reasons.add("documentation")
+            return True
         if isinstance(left, ast.ImportFrom) and ast.dump(left) != ast.dump(right):
             order = _import_order(left)
             if order and order == _import_order(right):
@@ -118,6 +130,7 @@ def protected(path, patch):
         return True
     return any(
         re.search(
+            r"(?:project|user|workspace|org|organization|account)[_-]?id\b|tool_contract|\baccess\s*=|role_key|"
             r"permission|authoriz|require_.*token|allow_write|is_admin|tenant_id|user_scope|access_control|read_only|"
             r"check_access|redact|encrypt|decrypt|password|credential|secret|has_role|grant_access|revoke_access|"
             r"\breturn\s+(?:True|False)\b",
@@ -222,23 +235,63 @@ def case_signature(case: str, tree: ast.Module, definition: tuple) -> tuple:
     return ast.dump(node), marks, tuple(map(ast.dump, params)), case.partition("[")[1:]
 
 
+def executable_body(body: list[ast.stmt]) -> list[ast.stmt]:
+    """Discard declarations and dead statements, keeping runtime guards conditional."""
+    live = []
+    pending = list(reversed(body))
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Constant):
+            pending.extend(reversed(stmt.body if stmt.test.value else stmt.orelse))
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Pass)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.Raise):
+            return []
+        if isinstance(stmt, ast.Return):
+            # A bare terminal return after a real test is harmless.
+            if pending or stmt.value is not None:
+                return []
+            break
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if (func.value.id, func.attr) in {("pytest", "skip"), ("pytest", "xfail"), ("self", "skipTest")}:
+                    return []
+        live.append(stmt)
+    return live
+
+
 def reject_placeholder(case: str, tree: ast.Module) -> None:
-    body = case_node(case, tree).body
-    if all(
-        isinstance(stmt, ast.Pass) or (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
-        for stmt in body
-    ):
-        raise ValueError(f"{case}: empty test cannot supply coverage evidence")
+    if not executable_body(case_node(case, tree).body):
+        raise ValueError(f"{case}: empty test or disabled body cannot supply coverage evidence")
 
 
-def require_assertion(case, tree):
-    """Require a concrete witness in a mapped test, including pytest.raises."""
-    node = case_node(case, tree)
-    for child in ast.walk(node):
+def require_assertion(case: str, tree: ast.Module) -> None:
+    """Look for a reachable witness in the mapped test's own scope."""
+    pending = list(executable_body(case_node(case, tree).body))
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
         if isinstance(child, ast.Assert) and not isinstance(child.test, ast.Constant):
             return
-        if isinstance(child, ast.Call) and ast.unparse(child.func).startswith(("pytest.raises", "self.assert")):
-            return
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+            owner = child.func.value
+            if isinstance(owner, ast.Name) and (
+                (owner.id == "pytest" and child.func.attr == "raises")
+                or (owner.id == "self" and child.func.attr.startswith("assert"))
+            ):
+                return
+        for _, field in ast.iter_fields(child):
+            if isinstance(field, list) and field and isinstance(field[0], ast.stmt):
+                pending.extend(executable_body(field))
+            elif isinstance(field, ast.AST):
+                pending.append(field)
+            elif isinstance(field, list):
+                pending.extend(item for item in field if isinstance(item, ast.AST))
     raise ValueError(f"{case}: mapped operation needs an assertion in the test body")
 
 

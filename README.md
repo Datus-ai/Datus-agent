@@ -139,23 +139,20 @@ The gate runs selected local cases by ID and checks registration for cases that
 need a live provider. An empty selection starts no E2E suite.
 The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
 
-**When to use `Nightly-Exempt`.** Use it for an internal refactor that preserves tool inputs, outputs and side effects. A
-new tool or a change to the agent's observable behavior normally needs coverage.
-Documentation-only edits need no trailer.
+**When to use `Nightly-Exempt`.** Give a reason for Python docstring edits outside protected operations.
+Documentation files and changes marked `Automatic` need no declaration.
 
-Put one standalone line in the PR description, outside comments and code
-blocks. Give a specific reason that covers the whole PR, including follow-up
-commits. Cite existing cases with one `E2E-Covers` line per exact ID.
-Editing declarations refreshes admission. Check every file
-after a push. Remove the PR exemption if a later commit changes behavior.
-Mapped operations and access changes still need evidence. Scheduled runs
-are unchanged.
+Put one standalone line in the PR description outside examples or comments.
+The gate checks every file again after each push. A reason applies only
+to eligible changes. For executable refactors, changed defaults or access
+rules, cite each matching case with `E2E-Covers` or add a test.
+Editing or removing a declaration refreshes admission.
 
 Commit trailers still work. Without a PR reason, each non-merge commit
 touching an exempt file must explain the exemption.
 
 ```text
-Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
+Nightly-Exempt: Clarify the pagination helper docstring. The default page size is unchanged.
 ```
 
 [Admission flow, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)

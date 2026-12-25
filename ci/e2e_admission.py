@@ -17,6 +17,7 @@ from e2e_coverage import (
     case_marks,
     case_signature,
     changed_symbols,
+    executable_body,
     mapped_changes,
     operation_map,
     pin_operations,
@@ -142,7 +143,7 @@ def variant_ids(params):
     return set(variants)
 
 
-def test_definitions(tree, path):
+def test_definitions(tree, path, *, disabled=None):
     result = {}
     module_marks = [
         n.value
@@ -156,7 +157,10 @@ def test_definitions(tree, path):
                 visit(node.body, prefix + node.name + "::", node.decorator_list[::-1] + inherited)
             if isinstance(node, FUNCTIONS) and node.name.startswith("test_"):
                 marks = node.decorator_list[::-1] + inherited
-                result[path + "::" + prefix + node.name] = (
+                ref = path + "::" + prefix + node.name
+                if disabled is not None and not executable_body(node.body):
+                    disabled.add(ref)
+                result[ref] = (
                     pytest_marks(marks),
                     parametrizations(marks),
                 )
@@ -496,6 +500,8 @@ def _plan(base, head, rows):
             or path in bound_paths
             or path in owners.values()
             or any(protected(name, "") for name in changed.get(path, ()))
+            or path not in changed
+            or not automatic_reason(tree(base, path), tree(head, path), allow_docstrings=True)
             or protected(path, git("--literal-pathspecs", "diff", "-U0", base, head, "--", path).decode())
         ):
             exempt.discard(path)
@@ -536,7 +542,8 @@ def _plan(base, head, rows):
             validate_case(current, ref, marks(head, ref))
         if (source, key) not in old:
             rows.append((source, key, ", ".join(sorted(refs)), "Mapped"))
-    for source, key in old.keys() - actual.keys():
+    lost_bindings = old.keys() - actual.keys()
+    for source, key in lost_bindings:
         path, _, symbol = source.partition("::")
         if symbol in symbols(tree(head, path)):
             raise ValueError(f"{source}: lost operation binding {key}")
@@ -557,7 +564,11 @@ def _plan(base, head, rows):
                 )
             )
     evidence = set(new) | claims
-    moved = git("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, head, "--").decode().split("\0")
+    # Only a missing baseline binding needs Git's rename detection.
+    moved = {}
+    if lost_bindings:
+        records = git("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, head, "--").decode().split("\0")
+        moved = dict(zip(records[1::3], records[2::3], strict=False))
     replacements = {}
     for ref in sorted(retired):
         if not registered_test(previous, ref):
@@ -578,15 +589,16 @@ def _plan(base, head, rows):
         exempt,
         rows,
         replacements,
-        dict(zip(moved[1::3], moved[2::3], strict=False)),
+        moved,
     )
     return selected
 
 
 def removed_cases(path, before, after):
-    prior = test_definitions(before, path)
-    current = test_definitions(after, path)
-    removed = prior.keys() - current.keys()
+    was_disabled, disabled = set(), set()
+    prior = test_definitions(before, path, disabled=was_disabled)
+    current = test_definitions(after, path, disabled=disabled)
+    removed = (prior.keys() - current.keys()) | ((disabled - was_disabled) & prior.keys())
     for ref in prior.keys() & current.keys():
         old_marks, old = prior[ref]
         marks, params = current[ref]

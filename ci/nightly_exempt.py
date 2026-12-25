@@ -13,18 +13,32 @@ def declaration_lines(body):
     """Read standalone lines only. Template comments and fenced examples are inert."""
     fields = set()
     fence = ""
-    comment = False
+    # A multi-line HTML example must not turn into a live waiver or citation.
+    html = []
+    tags = re.compile(r"<!--|-->|</?(?:pre|code)(?=[\s/>])[^>]*>")
     for line in (body or "").splitlines():
         if fence:
             if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
                 fence = ""
             continue
-        if not comment and (match := re.match(r" {0,3}(`{3,}|~{3,})", line)):
+        if not html and (match := re.match(r" {0,3}(`{3,}|~{3,})", line)):
             fence = match[1]
             continue
-        if comment or "<!--" in line:
-            for tag in re.findall(r"<!--|-->", line):
-                comment = tag == "<!--"
+        tokens = tags.findall(line.lower())
+        for tag in tokens:
+            if html and html[-1] == "<!--":
+                if tag == "-->":
+                    html.pop()
+            elif tag == "<!--":
+                html.append(tag)
+            elif tag != "-->":
+                name = tag.strip("</>").split()[0]
+                if tag.startswith("</"):
+                    if html and html[-1] == name:
+                        html.pop()
+                elif not tag.endswith("/>"):
+                    html.append(name)
+        if html or tokens:
             continue
         match = re.fullmatch(r" {0,3}(Nightly-Exempt|E2E-Covers):[ \t]*(.*)", line, re.I)
         if match:
