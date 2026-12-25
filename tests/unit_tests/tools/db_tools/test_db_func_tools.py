@@ -678,6 +678,7 @@ class TestDBFuncTool:
             "SHOW CREATE TABLE hr.salary",
             "SHOW COLUMNS FROM hr.salary",
             "SHOW COLUMNS FROM hr.salary LIKE 'phone'",
+            "SHOW COLUMNS IN sales.orders WHERE x IN (SELECT y FROM hr.salary)",
             "SHOW INDEXES FROM salary FROM hr WHERE x IN (SELECT y FROM sales.orders)",
             "SHOW KEYS IN sales.orders WHERE x IN (SELECT y FROM hr.salary)",
             "SHOW COLUMNS FROM salary FROM hr",
@@ -1137,6 +1138,29 @@ class TestCheckSqlTableScopeDialects:
         tool = self._make_tool(monkeypatch, dialect, capabilities, {"sales.*"})
         assert tool._check_sql_table_scope(f"{prefix} sales.orders") == []
         assert tool._check_sql_table_scope(f"{prefix} hr.`sales.orders`") == ["hr.sales.orders"]
+
+    @pytest.mark.parametrize(
+        "dialect, prefix",
+        [
+            ("mysql", "SHOW COLUMNS IN"),
+            ("mysql", "SHOW FULL COLUMNS IN"),
+            ("snowflake", "SHOW COLUMNS IN TABLE"),
+            ("snowflake", "SHOW FULL COLUMNS IN TABLE"),
+        ],
+    )
+    def test_show_columns_in_checks_the_named_table(self, monkeypatch, dialect, prefix):
+        capabilities = {"database", "schema"} if dialect == "snowflake" else {"database"}
+        tool = self._make_tool(monkeypatch, dialect, capabilities, {"sales.*"})
+        assert tool._check_sql_table_scope(f"{prefix} sales.orders") == []
+        assert tool._check_sql_table_scope(f"{prefix} hr.salary") == ["hr.salary"]
+
+    def test_describe_query_respects_table_scope(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "duckdb", {"database", "schema"}, {"sales.*"})
+        assert tool._check_sql_table_scope("DESCRIBE SELECT 1") == []
+        assert tool._check_sql_table_scope("DESCRIBE SELECT * FROM sales.orders") == []
+        assert tool._check_sql_table_scope("DESCRIBE SELECT * FROM hr.salary") == ["hr.salary"]
+        sql = "DESCRIBE WITH cte AS (SELECT * FROM hr.salary) SELECT * FROM cte"
+        assert tool._check_sql_table_scope(sql) == ["hr.salary"]
 
     def test_information_schema_uses_the_physical_view_scope(self, monkeypatch):
         sql = "SELECT column_name FROM information_schema.columns"

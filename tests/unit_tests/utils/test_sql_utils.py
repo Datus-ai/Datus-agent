@@ -642,6 +642,17 @@ def test_parse_sqlite_select():
         ("mysql", "SHOW INDEXES FROM sales.orders LIKE 'phone'"),
         ("mysql", "SHOW CREATE TABLE db1.t FROM db2"),
         ("mysql", "SHOW COLUMNS FROM db1.t FROM db2"),
+        ("mysql", "SHOW FULL FIELDS IN db1.t IN db2"),
+        ("snowflake", "SHOW COLUMNS IN TABLE db1.t FROM db2"),
+        ("snowflake", "SHOW COLUMNS IN TABLE"),
+        ("snowflake", "SHOW COLUMNS IN SCHEMA sales"),
+        ("snowflake", "SHOW COLUMNS IN DATABASE sales"),
+        ("snowflake", "SHOW COLUMNS IN ACCOUNT"),
+        ("duckdb", "DESCRIBE"),
+        ("duckdb", "DESCRIBE SELECT"),
+        ("duckdb", "DESC (SELECT)"),
+        ("duckdb", "DESCRIBE SELECT * FROM"),
+        ("duckdb", "DESCRIBE WITH c AS (SELECT 1) DELETE FROM hr.salary"),
         ("mysql", "SHOW COLUMNS FROM sales.orders LIKE 1"),
         ("mysql", "SHOW COLUMNS FROM sales.orders LIKE 'phone' LIMIT 1"),
         ("mysql", "SHOW CREATE TABLE sales.orders LIKE 'phone'"),
@@ -666,6 +677,9 @@ def test_sql_scope_preserves_show_fields_target_with_like_pattern():
     "dialect, sql",
     [
         ("mysql", "SHOW CREATE VIEW `sales`.`orders.daily`"),
+        ("mysql", "SHOW FIELDS IN `orders.daily` FROM sales LIKE 'phone%'"),
+        ("mysql", "SHOW FULL FIELDS IN sales.`orders.daily`"),
+        ("snowflake", 'SHOW FULL COLUMNS IN TABLE sales."orders.daily"'),
         ("starrocks", "SHOW CREATE MATERIALIZED VIEW sales.`orders.daily`"),
         ("mysql", "SHOW INDEX IN `orders.daily` FROM sales"),
         ("mysql", "SHOW INDEXES FROM `orders.daily` IN sales"),
@@ -681,10 +695,26 @@ def test_sql_scope_preserves_quoted_metadata_targets(dialect, sql):
     assert extract_table_names_for_scope(sql, dialect) == [("sales", "orders.daily")]
 
 
-@pytest.mark.parametrize("namespace", ["history", "extended", "formatted"])
+@pytest.mark.parametrize("namespace", ["history", "extended", "formatted", "select"])
 def test_describe_does_not_consume_a_namespace_as_a_modifier(namespace):
     assert extract_table_names_for_scope(f"DESCRIBE {namespace}.orders", "hive") == [(namespace, "orders")]
     assert extract_table_names_for_scope(f"DESC TABLE {namespace}.orders", "hive") == [(namespace, "orders")]
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("DESCRIBE SELECT * FROM sales.orders", ["sales.orders"]),
+        ("DESCRIBE SELECT * FROM hr.salary", ["hr.salary"]),
+        ("DESCRIBE WITH cte AS (SELECT * FROM hr.salary) SELECT * FROM cte", ["hr.salary"]),
+        ("DESC FROM sales.orders", ["sales.orders"]),
+        ("DESCRIBE (SELECT * FROM hr.salary)", ["hr.salary"]),
+        ("DESCRIBE VALUES (1)", []),
+        ("DESCRIBE SELECT 1", []),
+    ],
+)
+def test_describe_query_scope_checks_physical_tables(sql, expected):
+    assert extract_table_names_for_scope(sql, "duckdb") == expected
 
 
 @pytest.mark.parametrize(

@@ -193,6 +193,14 @@ def _metadata_scope_targets(root: str, body: str, read_dialect: str) -> list[str
             # A word followed by a dot belongs to the qualified name.
             case [_, ".", *_]:
                 start = 0
+            case ["SELECT" | "WITH" | "VALUES" | "FROM" | "(", *_]:
+                parsed = sqlglot.parse_one(body, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE)
+                if not isinstance(parsed, (expressions.Query, expressions.Values)):
+                    raise ValueError(_SCOPE_ERROR)
+                # SQLGlot accepts an empty SELECT, including inside parentheses.
+                if any(not select.expressions for select in parsed.find_all(expressions.Select)):
+                    raise ValueError(_SCOPE_ERROR)
+                return _physical_scope_tables(parsed, read_dialect)
             case ["TABLE" | "EXTENDED" | "FORMATTED", _, ".", *_]:
                 start = 1
             case ["HISTORY", *_]:
@@ -216,9 +224,14 @@ def _metadata_scope_targets(root: str, body: str, read_dialect: str) -> list[str
             case ["INDEX" | "INDEXES" | "KEYS", "FROM" | "IN", *_]:
                 indexes = True
                 start = 2
-            case ["COLUMNS" | "FIELDS", "FROM", *_] | ["FULL", "COLUMNS" | "FIELDS", "FROM", *_]:
+            case ["COLUMNS" | "FIELDS", "FROM" | "IN", *_] | ["FULL", "COLUMNS" | "FIELDS", "FROM" | "IN", *_]:
                 columns = True
                 start = 3 if words[0] == "FULL" else 2
+                if words[start - 1] == "IN" and start < len(words):
+                    if words[start] in ("DATABASE", "SCHEMA", "ACCOUNT"):
+                        raise ValueError(_SCOPE_ERROR)
+                    if words[start] == "TABLE":
+                        start += 1
             case _:
                 raise ValueError(_SCOPE_ERROR)
 
