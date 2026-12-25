@@ -430,15 +430,15 @@ class SessionManager:
         self._validate_session_id(session_id)
         return os.path.join(self.session_dir, f"{session_id}.sysprompt.json")
 
-    def save_system_prompt_snapshot(self, session_id: str, prompt: str, meta: Dict[str, Any]) -> None:
-        """Persist the finalized system prompt plus its invalidation metadata.
+    def save_system_prompt_snapshot(self, session_id: str, prompt: str, meta: Dict[str, Any]) -> bool:
+        """Return whether the prompt and its metadata were committed.
 
         ``meta`` carries the identity keys (node_name, prompt_version,
         model_name) the consumer compares before replaying; a mismatch on any
         key triggers a rebuild that overwrites this file. Written atomically
         (``.tmp`` then ``os.replace``) so a crash mid-write never leaves a
-        truncated snapshot. A disk failure only logs a warning — the caller
-        already holds the freshly built prompt for this turn.
+        truncated snapshot. A caller can still use its rendered base prompt
+        on failure, but must not adopt a new session binding.
         """
         path = self._snapshot_path(session_id)
         payload: Dict[str, Any] = {"schema_version": self._SNAPSHOT_SCHEMA_VERSION, "prompt": prompt, **meta}
@@ -448,6 +448,7 @@ class SessionManager:
                 json.dump(payload, f, ensure_ascii=False)
             os.replace(tmp_path, path)
             logger.debug(f"Saved system-prompt snapshot: {path}")
+            return True
         except OSError as exc:
             logger.warning("Failed to save system-prompt snapshot %s: %s", path, exc)
             try:
@@ -455,14 +456,18 @@ class SessionManager:
                     os.remove(tmp_path)
             except OSError:
                 pass
+            return False
 
-    def load_system_prompt_snapshot(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def load_system_prompt_snapshot(
+        self, session_id: str, *, raise_on_io_error: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """Return the stored snapshot payload, or ``None`` when unusable.
 
         Missing file, corrupt JSON, a non-dict payload, a schema-version
         mismatch, or a non-string prompt all yield ``None`` so the caller
         transparently rebuilds and overwrites. Meta comparison is the
-        caller's job — the full payload is returned for that purpose.
+        caller's job. Writers can distinguish an I/O failure from a cache
+        miss to avoid overwriting or deleting an unreadable binding.
         """
         path = self._snapshot_path(session_id)
         try:
@@ -472,6 +477,8 @@ class SessionManager:
             return None
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("Failed to load system-prompt snapshot %s: %s", path, exc)
+            if raise_on_io_error and isinstance(exc, OSError):
+                raise
             return None
         if not isinstance(payload, dict) or payload.get("schema_version") != self._SNAPSHOT_SCHEMA_VERSION:
             return None
@@ -479,16 +486,37 @@ class SessionManager:
             return None
         return payload
 
-    def invalidate_system_prompt_snapshot(self, session_id: str) -> None:
+    def invalidate_system_prompt_snapshot(self, session_id: str) -> bool:
         """Major compaction discards the base prompt but continues the same session."""
-        snapshot = self.load_system_prompt_snapshot(session_id)
-        if snapshot and snapshot.get("host_instructions"):
-            # Omit all identity keys so even a resumed node must render again.
-            self.save_system_prompt_snapshot(session_id, "", {"host_instructions": snapshot["host_instructions"]})
-        else:
-            self.delete_system_prompt_snapshot(session_id)
+        try:
+            snapshot = self.load_system_prompt_snapshot(session_id, raise_on_io_error=True)
+        except OSError:
+            return False
+        if not snapshot or not snapshot.get("host_instructions"):
+            return self.delete_system_prompt_snapshot(session_id)
 
-    def delete_system_prompt_snapshot(self, session_id: str) -> None:
+        # Omit all identity keys so even a resumed node must render again.
+        meta = {"host_instructions": snapshot["host_instructions"]}
+        if self.save_system_prompt_snapshot(session_id, "", meta):
+            return True
+
+        # History has already changed. If staging or replacing failed, evict
+        # the stale prompt first. Only recreate the binding at a vacant path:
+        # even an interrupted write cannot leave a replayable old prompt.
+        if not self.delete_system_prompt_snapshot(session_id):
+            return False
+        path = self._snapshot_path(session_id)
+        try:
+            with open(path, "x", encoding="utf-8") as f:
+                json.dump(
+                    {"schema_version": self._SNAPSHOT_SCHEMA_VERSION, "prompt": "", **meta}, f, ensure_ascii=False
+                )
+            return True
+        except OSError as exc:
+            logger.warning("Failed to retain system-prompt binding %s: %s", path, exc)
+            return False
+
+    def delete_system_prompt_snapshot(self, session_id: str) -> bool:
         """Delete the snapshot file (best-effort, idempotent)."""
         path = self._snapshot_path(session_id)
         try:
@@ -498,6 +526,8 @@ class SessionManager:
             pass
         except OSError as exc:
             logger.warning("Failed to delete system-prompt snapshot %s: %s", path, exc)
+            return False
+        return True
 
     def delete_session(self, session_id: str) -> None:
         """

@@ -1501,9 +1501,9 @@ class AgenticNode(Node):
         including new node instances, API per-request nodes, ``/resume``, and
         subagent sessions — replay the exact bytes, keeping the provider
         prefix cache warm and skipping the per-turn template render and
-        AGENTS.md/MEMORY.md file reads. A major compact or ``/clear`` drops
-        the snapshot so it rebuilds (session-rebuild semantics); a model
-        switch invalidates it via the meta comparison.
+        AGENTS.md/MEMORY.md file reads. A major compact refreshes the base
+        prompt but keeps the host binding. ``/clear`` drops both. A model
+        switch invalidates the prompt via the meta comparison.
         """
         session_id = getattr(self, "session_id", "") or ""
         # A resumed node still needs to load the required skills and make their references
@@ -1522,19 +1522,23 @@ class AgenticNode(Node):
         # Store the binding beside the base prompt, outside the invalidation
         # keys. A CLI resume must see exactly the original base prompt.
         binding = None
+        snapshot = None
         if sm is not None:
-            snapshot = sm.load_system_prompt_snapshot(session_id)
-            if snapshot is not None:
-                binding = snapshot.get("host_instructions")
-                if all(snapshot.get(k) == v for k, v in meta.items()):
-                    return self._with_host_instructions(snapshot["prompt"], binding)
-            elif self._host_instructions:
-                try:
-                    if not sm.get_max_message_id(session_id):
-                        host, text = self._host_instructions
-                        binding = {"host": host, "text": text}
-                except Exception:
-                    logger.warning("Cannot verify a new session for host instructions", exc_info=True)
+            try:
+                snapshot = sm.load_system_prompt_snapshot(session_id, raise_on_io_error=True)
+            except OSError:
+                sm = None  # Render without overwriting an unreadable snapshot.
+        if snapshot is not None:
+            binding = snapshot.get("host_instructions")
+            if all(snapshot.get(k) == v for k, v in meta.items()):
+                return self._with_host_instructions(snapshot["prompt"], binding)
+        elif sm is not None and self._host_instructions:
+            try:
+                if not sm.get_max_message_id(session_id):
+                    host, text = self._host_instructions
+                    binding = {"host": host, "text": text}
+            except Exception:
+                logger.warning("Cannot verify a new session for host instructions", exc_info=True)
 
         # Cache miss / stale meta: rebuild. Preserve the call shape — several
         # subclass overrides accept only ``prompt_version``.
@@ -1546,7 +1550,10 @@ class AgenticNode(Node):
         if sm is not None:
             if binding:
                 meta["host_instructions"] = binding
-            sm.save_system_prompt_snapshot(session_id, prompt, meta)
+            saved = sm.save_system_prompt_snapshot(session_id, prompt, meta)
+            if not saved and snapshot is None and binding:
+                logger.warning("Skipping uncommitted host instructions for session %s", session_id)
+                return prompt
         return self._with_host_instructions(prompt, binding)
 
     def _get_system_prompt(
@@ -2639,9 +2646,10 @@ class AgenticNode(Node):
                 self._compacted_until = 0
                 if self.session_id:
                     try:
-                        self.session_manager.invalidate_system_prompt_snapshot(self.session_id)
+                        if not self.session_manager.invalidate_system_prompt_snapshot(self.session_id):
+                            logger.warning("Incomplete system-prompt invalidation after rewrite of %s", self.session_id)
                     except Exception:
-                        logger.debug("Failed to invalidate system prompt after rewrite", exc_info=True)
+                        logger.warning("Failed to invalidate system prompt after rewrite", exc_info=True)
 
         task = asyncio.create_task(replace())
         try:

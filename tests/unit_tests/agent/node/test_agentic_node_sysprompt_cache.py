@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import re
 from collections import OrderedDict
 from pathlib import Path
@@ -165,6 +166,73 @@ async def test_host_instructions_follow_the_session_at_the_model_boundary(real_a
 
 
 class TestGetSessionSystemPrompt:
+    @pytest.mark.asyncio
+    async def test_failed_first_snapshot_keeps_both_turns_plain(self, session_manager, tmp_path):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node.set_host_instructions("app", "uncommitted")
+        blocked = tmp_path / f"{node.session_id}.sysprompt.json.tmp"
+        blocked.mkdir()
+        first = node._get_session_system_prompt()
+        blocked.rmdir()
+
+        session = session_manager.create_session(node.session_id)
+        await session.add_items([{"role": "user", "content": "first turn"}])
+        resumed = _SnapshotNode(session_manager, _agent_config())
+        resumed.set_host_instructions("app", "replacement")
+        assert first == resumed._get_session_system_prompt() == "SYS#1"
+        assert "host_instructions" not in session_manager.load_system_prompt_snapshot(node.session_id)
+
+    @pytest.mark.parametrize("failure", ["temporary", "replace"])
+    def test_compaction_write_failure_discards_stale_prompt_and_preserves_binding(
+        self, session_manager, tmp_path, monkeypatch, failure
+    ):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node.set_host_instructions("app", "original")
+        assert node._get_session_system_prompt() == "SYS#1\n\noriginal"
+        node.set_host_instructions("app", "replacement")
+        blocked = tmp_path / f"{node.session_id}.sysprompt.json.tmp"
+
+        def deny_replace(src, dst):
+            raise PermissionError(dst)
+
+        with monkeypatch.context() as patch:
+            if failure == "temporary":
+                blocked.mkdir()
+            else:
+                patch.setattr(os, "replace", deny_replace)
+            session_manager.invalidate_system_prompt_snapshot(node.session_id)
+
+        if failure == "temporary":
+            blocked.rmdir()
+        assert node._get_session_system_prompt() == "SYS#2\n\noriginal"
+        cli = _SnapshotNode(session_manager, _agent_config())
+        assert cli._get_session_system_prompt() == "SYS#2"
+
+    def test_failed_prompt_refresh_keeps_existing_binding(self, session_manager, tmp_path):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node.set_host_instructions("app", "original")
+        node._get_session_system_prompt()
+        node.set_host_instructions("app", "replacement")
+        (tmp_path / f"{node.session_id}.sysprompt.json.tmp").mkdir()
+        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2\n\noriginal"
+        assert session_manager.load_system_prompt_snapshot(node.session_id)["host_instructions"]["text"] == "original"
+
+    def test_transient_read_failure_does_not_replace_a_binding(self, session_manager, monkeypatch):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node.set_host_instructions("app", "original")
+        original = node._get_session_system_prompt()
+        node.set_host_instructions("app", "replacement")
+
+        def deny_read(path, mode, **kwargs):
+            if mode == "r":
+                raise PermissionError(path)
+            return open(path, mode, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("datus.models.session_manager.open", deny_read, raising=False)
+            assert node._get_session_system_prompt() == "SYS#2"
+        assert node._get_session_system_prompt() == original
+
     def test_existing_snapshot_does_not_adopt_new_instructions(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())
         original = node._get_session_system_prompt()
