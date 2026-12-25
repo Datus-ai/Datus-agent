@@ -1,6 +1,6 @@
 execution:
   impact_rules:
-    - id: sql-policy-host
+    - id: managed-plugin-host
       paths:
         - datus/plugins/
         - datus/tools/policy_runtime.py
@@ -13,7 +13,7 @@ execution:
         - datus/cli/plugin_cli.py
         - datus/configuration/agent_config.py
         - tests/integration/conftest.py
-        - tests/integration/plugins/test_sql_policy_plugin.py
+        - tests/integration/plugins/test_managed_wheel.py
         - tests/conftest.py
         - pyproject.toml
         - uv.lock
@@ -22,9 +22,6 @@ execution:
         - ci/harness/coverage_map.py
         - ci/harness/test_plan.py
         - ci/plan-product-tests.py
-        - ci/harness/sql-policy-host.json
-        - ci/sql_policy_gate.py
-        - ci/sql_policy_release.py
         - ci/release_artifact.py
         - ci/pytest_gate_plugin.py
         - ci/stage_harness.py
@@ -32,5 +29,6 @@ execution:
         - .github/workflows/merge-queue.yml
         - .github/workflows/run-nightly.yml
       required_targets:
-        - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
-      nightly_groups: [SQL Policy Plugin Tests]
+        - tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle
+        - tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context
+      nightly_groups: [Managed Plugin Tests]

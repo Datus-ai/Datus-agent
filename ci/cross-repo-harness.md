@@ -52,7 +52,7 @@ uv run pytest -m nightly tests/integration/plugins/test_dashboard_bootstrap_plug
 ```
 
 Evaluation failures retain pytest's nonzero exit status. Core acceptance, live SQL,
-PostgreSQL storage, SQL policy, semantic modeling and Superset product suites run
+PostgreSQL storage, managed plugins, semantic modeling and Superset product suites run
 in daily Nightly, which tests repository-main source compatibility. Release
 workflows run package and docs smoke checks; product validation remains in Nightly
 and weekly/manual benchmarks. See `ci/harness/README.md` for execution evidence and
@@ -101,7 +101,7 @@ Host administrators must apply these settings before running the group.
 The nightly image tool test reads a real PNG and reopens its SQLite session. Self-hosted vision inference is outside the DeepSeek-only nightly scope.
 
 Final cleanup writes `nightly-cleanup-status.json` and updates the step's final
-exit code. Notifications require successful policy preparation, tests and cleanup,
+exit code. Notifications require successful tests and cleanup,
 so a late cleanup failure cannot retain a successful pre-cleanup report.
 
 Skill model tests copy the versioned database and skill into an isolated test

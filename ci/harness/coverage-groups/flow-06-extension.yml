@@ -119,12 +119,10 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
               - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
             nodeids:
-              - tests/integration/plugins/test_sql_policy_plugin.py::test_deepseek_http_chat_returns_only_policy_scoped_rows
-              - tests/integration/plugins/test_sql_policy_plugin.py::test_managed_sql_policy_enforces_sql_semantic_and_api_reads
+              - tests/integration/plugins/test_managed_wheel.py::test_managed_wheel_lifecycle
               - tests/integration/plugins/test_dashboard_bootstrap_plugin.py::test_dashboard_bootstrap_installs_plugin_and_exports_verified_superset_queries
               - tests/integration/plugins/test_airflow_plugin.py::test_chat_reads_live_airflow_version_through_plugin
             notes: >

@@ -1,5 +1,6 @@
 import pytest
 
+from ci.harness.coverage_map import load_map
 from ci.harness.verify_nightly_e2e import verify
 
 CASE = "tests/integration/sample.py::test_market[slack]"
@@ -100,3 +101,15 @@ def test_trace_from_another_suite_cannot_satisfy_gate():
     report["suites"].append({**report["suites"][0], "name": "repeat", "status": "failed"})
     failures = verify(COVERAGE, report, [{**TRACE[0], "suite": "repeat"}])
     assert failures == ["quality_and_ops.observability: no required passing E2E has a retrievable Langfuse trace"]
+
+
+def test_every_automated_flow_has_a_required_nightly_case():
+    failures = verify(load_map(), {}, [])
+    assert not [failure for failure in failures if "no required E2E declared" in failure]
+
+
+def test_request_context_enforcement_requires_the_managed_chat_route():
+    flows = load_map()["flow_groups"]["data_access"]["flows"]
+    flow = next(flow for flow in flows if flow["id"] == "data_access.sql_policy_enforcement")
+    case = "tests/integration/plugins/test_managed_wheel.py::test_managed_plugin_checks_request_context"
+    assert case in flow["coverage"]["nightly"]["required_e2e"]

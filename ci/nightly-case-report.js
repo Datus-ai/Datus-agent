@@ -280,7 +280,7 @@ function prepareReport({ workspace = '.', warehouseOnly, warehouseSelected, ware
   );
 }
 
-function publishReport({ workspace = '.', status, warehouseOnly, runUrl, artifactUrl, policyResult, cleanupOutcome }) {
+function publishReport({ workspace = '.', status, warehouseOnly, runUrl, artifactUrl, cleanupOutcome }) {
   const preview = readJson(path.join(workspace, PREVIEW_FILE));
   const success = status === 'PASSED';
   const title = `Datus-agent ${warehouseOnly ? 'Weekly' : 'Nightly'}: ${success ? 'SUCCESS' : 'FAILED'}`;
@@ -299,7 +299,7 @@ function publishReport({ workspace = '.', status, warehouseOnly, runUrl, artifac
   if (lines.length < groups.length) lines.push(`See details for ${groups.length - lines.length} additional groups.`);
   if (!lines.length) lines.push('Group results unavailable.');
   if (traceHeadline) lines.unshift(traceHeadline);
-  const workflowSteps = `SQL policy release: ${displayStatus(policyResult)} · Cleanup: ${displayStatus(cleanupOutcome)}`;
+  const workflowSteps = `Cleanup: ${displayStatus(cleanupOutcome)}`;
   const githubSummary = [
     `# ${title}`,
     '',

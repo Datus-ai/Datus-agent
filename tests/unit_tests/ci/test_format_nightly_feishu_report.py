@@ -31,22 +31,13 @@ def _find_node_executable() -> str:
 
 @pytest.mark.component
 @pytest.mark.parametrize(
-    "exit_code,policy_result,expected",
-    [
-        ("0", "success", "PASSED"),
-        ("0", "failure", "FAILED"),
-        ("0", "skipped", "FAILED"),
-        ("1", "success", "FAILED"),
-        ("", "success", "FAILED"),
-        ("0", "cancelled", "FAILED"),
-        ("0", "", "FAILED"),
-    ],
+    "exit_code,expected",
+    [("0", "PASSED"), ("1", "FAILED"), ("", "FAILED")],
 )
-def test_nightly_notification_requires_verified_policy_release(exit_code, policy_result, expected):
+def test_nightly_notification_requires_successful_exit(exit_code, expected):
     module = str(REPO_ROOT / "ci/format-nightly-feishu-report.js")
     script = (
-        f"const {{nightlyStatus}} = require({json.dumps(module)}); "
-        f"console.log(nightlyStatus({json.dumps(exit_code)}, {json.dumps(policy_result)}));"
+        f"const {{nightlyStatus}} = require({json.dumps(module)}); console.log(nightlyStatus({json.dumps(exit_code)}));"
     )
     result = subprocess.run([_find_node_executable(), "-e", script], check=True, capture_output=True, text=True)
     assert result.stdout.strip() == expected
@@ -54,29 +45,19 @@ def test_nightly_notification_requires_verified_policy_release(exit_code, policy
 
 @pytest.mark.component
 @pytest.mark.parametrize(
-    "exit_code,policy_result,test_outcome,cleanup_outcome,warehouse_only,job_status,expected",
+    "exit_code,test_outcome,cleanup_outcome,warehouse_only,job_status,expected",
     [
-        ("0", "success", "success", "success", False, "success", "PASSED"),
-        ("1", "success", "success", "success", False, "success", "FAILED"),
-        ("", "success", "success", "success", False, "success", "FAILED"),
-        *[
-            ("0", "success", outcome, "success", False, "success", "FAILED")
-            for outcome in ("failure", "cancelled", "skipped", "")
-        ],
-        *[
-            ("0", "success", "success", outcome, False, "success", "FAILED")
-            for outcome in ("failure", "cancelled", "skipped", "")
-        ],
-        *[
-            ("0", outcome, "success", "success", False, "success", "FAILED")
-            for outcome in ("failure", "cancelled", "skipped", "")
-        ],
-        ("", "success", "skipped", "success", True, "success", "PASSED"),
-        ("", "success", "skipped", "success", True, "failure", "FAILED"),
+        ("0", "success", "success", False, "success", "PASSED"),
+        ("1", "success", "success", False, "success", "FAILED"),
+        ("", "success", "success", False, "success", "FAILED"),
+        *[("0", outcome, "success", False, "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
+        *[("0", "success", outcome, False, "success", "FAILED") for outcome in ("failure", "cancelled", "skipped", "")],
+        ("", "skipped", "success", True, "success", "PASSED"),
+        ("", "skipped", "success", True, "failure", "FAILED"),
     ],
 )
 def test_workflow_notification_requires_test_and_cleanup_step_success(
-    exit_code, policy_result, test_outcome, cleanup_outcome, warehouse_only, job_status, expected
+    exit_code, test_outcome, cleanup_outcome, warehouse_only, job_status, expected
 ):
     """Execute the deployed caller's status decision without sending a webhook."""
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/run-nightly.yml").read_text())
@@ -84,7 +65,7 @@ def test_workflow_notification_requires_test_and_cleanup_step_success(
     cleanup = next(step for step in steps if step["name"] == "Stop nightly services")
     notification = next(step for step in steps if step["name"] == "Send Feishu notification")
     deployed_script = notification["with"]["script"]
-    start = deployed_script.index("const policyResult =")
+    start = deployed_script.index("const testExitCode =")
     end = deployed_script.index("const { payload,", start)
     status_script = textwrap.dedent(deployed_script[start:end])
     values = {
@@ -92,7 +73,6 @@ def test_workflow_notification_requires_test_and_cleanup_step_success(
         "steps.weekly.outputs.databricks": str(warehouse_only).lower(),
         "steps.weekly.outputs.warehouse_only": str(warehouse_only).lower(),
         "steps.databricks_tests.outcome": "success" if warehouse_only else "skipped",
-        "steps.policy_release.outcome": policy_result,
         "steps.nightly_tests.outputs.test_exit_code": exit_code,
         "steps.nightly_tests.outcome": test_outcome,
         f"steps.{cleanup.get('id', 'unidentified_cleanup')}.outcome": cleanup_outcome,
@@ -258,7 +238,6 @@ def _render_case_report(workspace, **overrides):
         "status": "PASSED",
         "runUrl": "https://example.test/actions/runs/1",
         "artifactUrl": "https://example.test/artifacts/2",
-        "policyResult": "success",
         "cleanupOutcome": "success",
         **overrides,
     }
