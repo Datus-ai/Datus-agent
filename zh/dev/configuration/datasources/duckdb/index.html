@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/datasources/duckdb/">
       
       
         <link rel="prev" href="../sqlite/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5174,7 +5168,7 @@
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">        </span><span class="nt">default</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 <p>进程内存数据库使用 <code>duckdb:///:memory:</code>。多文件发现使用 <code>path_pattern</code>，规则与 <a href="../sqlite/">SQLite</a> 相同。</p>
-<p>Adapter 为兼容性仍默认开启外部访问，但上面的基础示例会将其关闭。只有可信工作负载确实需要访问外部文件或加载扩展时才设置为 <code>true</code>。下方 Iceberg 配置因为需要加载扩展并访问外部存储，所以显式开启。</p>
+<p>外部访问默认关闭（<code>false</code>），仍可查询已配置数据库中的表。如需读取外部文件、使用 <code>ATTACH</code> 挂载文件、导入本地文件或使用 Iceberg，请在可信的 DuckDB 数据源上显式设置 <code>enable_external_access: true</code>。通过 <code>path_pattern</code> 配置的数据源也适用此规则。关闭外部访问时，Iceberg 连接会失败。</p>
 <h2 id="_2">参数<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -5219,7 +5213,7 @@
 <td><code>enable_external_access</code></td>
 <td>boolean</td>
 <td style="text-align: right;">否</td>
-<td><code>true</code></td>
+<td><code>false</code></td>
 <td>控制 DuckDB 是否可以访问外部文件和扩展。</td>
 </tr>
 <tr>
