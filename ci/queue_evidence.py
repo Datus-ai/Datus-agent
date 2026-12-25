@@ -21,21 +21,34 @@ def queued_body(base: str, head: str) -> str:
             git("fetch", "--no-tags", "origin", pr_head)
         if git("merge-tree", "--write-tree", base, pr_head) == git("rev-parse", head + "^{tree}"):
             return base64.b64decode(os.environ["QUEUED_PR_BODY"], validate=True).decode()
+        print("PR merge tree differs from the queue tree. Ignoring its exemption.")
     except (OSError, ValueError, subprocess.SubprocessError):
         print("Could not reproduce the queued PR. Ignoring its exemption.")
     return ""
 
 
 def pinned_head(repository: dict, base: str, head: str) -> str | None:
-    # The queue ref suffix is the base SHA. Only trust the active entry for
-    # this exact queue commit, never a later revision of the same PR.
-    pr = repository["pullRequest"]
-    entry = pr["mergeQueueEntry"]
-    if not entry or repository["ref"]["target"]["oid"] != head:
+    # The entry and live ref identify the synthetic queue commit. Rebuild its
+    # tree from the original PR head in queued_body before using the exemption.
+    pr = repository.get("pullRequest") or {}
+    entry = pr.get("mergeQueueEntry")
+    if not entry:
+        print("No active merge queue entry for this PR.")
         return None
-    if entry["baseCommit"]["oid"] != base or entry["headCommit"]["oid"] != pr["headRefOid"]:
+    ref = repository.get("ref") or {}
+    if (ref.get("target") or {}).get("oid") != head:
+        print("Live queue ref is missing or no longer matches the event.")
         return None
-    return entry["headCommit"]["oid"]
+    if (entry.get("baseCommit") or {}).get("oid") != base:
+        print("Queue entry base is missing or differs from the event base.")
+        return None
+    if (entry.get("headCommit") or {}).get("oid") != head:
+        print("Queue entry head is missing or differs from the event queue commit.")
+        return None
+    if not pr.get("headRefOid"):
+        print("PR head is missing from the queue lookup.")
+        return None
+    return pr["headRefOid"]
 
 
 def queue_lookup() -> None:
@@ -44,6 +57,7 @@ def queue_lookup() -> None:
     branch = os.environ["QUEUE_BRANCH"].removeprefix("refs/heads/")
     match = re.fullmatch(r"gh-readonly-queue/" + re.escape(branch) + r"/pr-([1-9]\d*)-" + base, ref)
     if not match:
+        print("Queue ref does not identify a single PR on the event base.")
         return
     number = match[1]
     query = """
@@ -75,12 +89,16 @@ def queue_lookup() -> None:
         "number=" + number,
     ]
     data = json.loads(subprocess.check_output(command, timeout=12))
-    pinned = pinned_head(data["data"]["repository"], base, os.environ["GITHUB_SHA"])
-    if not pinned or not re.fullmatch(r"[a-f0-9]{40}", pinned):
+    repository = data["data"]["repository"] or {}
+    pinned = pinned_head(repository, base, os.environ["GITHUB_SHA"])
+    if pinned is None:
+        return
+    if not re.fullmatch(r"[a-f0-9]{40}", pinned):
+        print("PR head is not a valid commit ID.")
         return
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         # Transport untrusted Markdown as one opaque output, never shell code.
-        body = data["data"]["repository"]["pullRequest"]["body"] or ""
+        body = repository["pullRequest"]["body"] or ""
         print("body=" + base64.b64encode(body.encode()).decode(), file=out)
         print(f"head={pinned}", file=out, flush=True)
 
