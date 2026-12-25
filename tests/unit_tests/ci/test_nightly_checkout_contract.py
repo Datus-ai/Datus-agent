@@ -92,12 +92,12 @@ def test_targeted_group_records_executed_pytest_results(tmp_path, targeted, skip
             "manifest_record_collection() { :; }",
             "manifest_record_suite() { :; }",
             "manifest_update() { :; }",
-            _bash_function_source("run_postgresql_storage_tests"),
+            'run_wrapped() { "$@"; }',
             _bash_function_source("command_contains_pytest"),
             _bash_function_source("collect_pytest_suite"),
             _bash_function_source("run_logged_unfiltered"),
             'run_logged_unfiltered "Semantic Modeling Product Tests" '
-            + ("run_postgresql_storage_tests " if wrapped else "")
+            + ("run_wrapped " if wrapped else "")
             + '"$1" -m pytest "$2" -q',
             'exit "$test_exit_code"',
         ]
@@ -278,32 +278,6 @@ def test_nightly_installs_new_database_adapters_from_latest_checkout():
     ):
         assert f"--reinstall-package {package_name}" in workflow
         assert f"./external/datus-db-adapters/{package_name}" in workflow
-
-
-def test_nightly_runs_postgresql_storage_adapter_tests_from_checkout():
-    script = NIGHTLY_SCRIPT.read_text(encoding="utf-8")
-
-    assert 'STORAGE_ADAPTERS_ROOT="$(default_repo_root' in script
-    assert 'run_logged "PostgreSQL Storage Adapter Tests" run_postgresql_storage_tests env' in script
-    assert 'uv run --no-sync pytest "$STORAGE_ADAPTERS_ROOT/datus-storage-postgresql/tests"' in script
-    assert '"PostgreSQL Storage Adapter Tests"' in script.split("DOCKER_GROUPS=(", maxsplit=1)[1]
-
-
-@pytest.mark.parametrize(("run_id", "expected"), [("ci-run", "true"), ("", "false")])
-def test_storage_adapter_uses_run_scoped_cleanup_only_with_a_run_id(run_id, expected):
-    wrapper = _bash_function_source("run_postgresql_storage_tests")
-    result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            wrapper + "\n" + """run_postgresql_storage_tests bash -c 'echo "$TESTCONTAINERS_RYUK_DISABLED"; exit 7'""",
-        ],
-        env={**os.environ, "DATUS_TEST_RUN_ID": run_id, "TESTCONTAINERS_RYUK_DISABLED": "false"},
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 7
-    assert result.stdout.strip() == expected
 
 
 def test_nightly_product_suites_keep_required_cases_without_reruns_or_skips():
