@@ -887,6 +887,26 @@ class TestCLIServiceReadOnlyDeployment:
         assert result.errorCode == ErrorCode.SQL_READ_ONLY
 
     @pytest.mark.asyncio
+    async def test_scoped_write_cannot_copy_rows_on_a_writable_deployment(
+        self, writable_cli_svc, mutable_real_agent_config
+    ):
+        mutable_real_agent_config.agentic_nodes["reader"] = {
+            "scoped_context": {"datasource": mutable_real_agent_config.current_datasource, "tables": "copies"}
+        }
+        execute = writable_cli_svc.execute_sql
+        created = await execute(ExecuteSQLInput(sql_query="CREATE TABLE copies (total INTEGER)"))
+        assert created.success is True
+
+        copy = ExecuteSQLInput(sql_query="INSERT INTO copies SELECT COUNT(*) FROM schools")
+        denied = await execute(copy, sub_agent_name="reader")
+        assert not denied.success
+        assert denied.errorCode == ApiErrorCode.SQL_READ_ONLY
+
+        rows = await execute(ExecuteSQLInput(sql_query="SELECT total FROM copies"))
+        assert rows.data.row_count == 0
+        assert (await execute(copy)).success is True
+
+    @pytest.mark.asyncio
     async def test_writes_succeed_when_the_flag_is_off(self, writable_cli_svc):
         """Default posture is unchanged — the gate is opt-in."""
         result = await writable_cli_svc.execute_sql(

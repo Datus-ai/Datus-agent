@@ -49,6 +49,7 @@ execution:
         - datus/tools/func_tool/database.py
       targets:
         - tests/unit_tests/agent/node/
+        - tests/unit_tests/api/routes/test_cli_routes.py
         - tests/unit_tests/api/services/test_chat_task_manager.py
         - tests/unit_tests/api/services/test_dashboard_service.py
         - tests/unit_tests/api/services/test_database_service.py
