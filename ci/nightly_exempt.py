@@ -45,7 +45,7 @@ def declaration_lines(body):
         if not html and (match := re.match(r" {0,3}(`{3,}|~{3,})", line)):
             fence = match[1]
             continue
-        inside_block = bool(html)
+        enclosing_tag = html[-1] if html else None
         tokens = tags.findall(line.lower())
         for tag in tokens:
             if html and html[-1] == "<!--":
@@ -63,11 +63,16 @@ def declaration_lines(body):
         match = re.fullmatch(r" {0,3}Nightly-Exempt:[ \t]*(.*)", line, re.I)
         if html or tokens:
             if (
-                not inside_block
+                not enclosing_tag
                 and match
                 and any(tag.startswith(("<code", "</code", "<pre", "</pre")) for tag in tokens)
             ):
-                hint = "Remove HTML tags (code or pre) from the reason. Use plain text or Markdown backticks."
+                hint = "Remove HTML tags (code or pre). They invalidate the line even inside backticks."
+            elif match and enclosing_tag in {"code", "pre"}:
+                hidden = (
+                    "Move the declaration outside the HTML code block. "
+                    "Check earlier text for an unclosed code or pre tag."
+                )
             elif "nightly-exempt:" in line.lower() and not hidden:
                 hidden = "Move the declaration outside HTML comments and HTML code blocks."
             continue
@@ -81,16 +86,19 @@ def declaration_lines(body):
     return sorted(fields), hint, hidden
 
 
-def relevant_edit(event):
+def edit_decision(event):
+    """Return whether to run admission and any standalone format guidance."""
     changes = event["changes"]
     if "base" in changes:
-        return True
+        return True, ""
     if "body" not in changes:
-        return False
+        return False, ""
     before, old_hint, _ = declaration_lines(changes["body"]["from"])
     after, new_hint, _ = declaration_lines(event["pull_request"]["body"])
-    # Refresh guidance on visible syntax changes. Edits to examples alone stay inert.
-    return before != after or (not after and old_hint != new_hint)
+    if before != after:
+        return True, ""
+    # A hint-only edit must not replace a gate result if the Nightly index is unavailable.
+    return False, new_hint if not after and old_hint != new_hint else ""
 
 
 def exemption(body):
@@ -143,6 +151,15 @@ def exempt_paths(base, head, *, details=None):
 
 if __name__ == "__main__" and sys.argv[1:] == ["--edited"]:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    print("check=" + str(relevant_edit(event)).lower())
+    check, hint = edit_decision(event)
+    if hint and os.getenv("GITHUB_STEP_SUMMARY"):
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print("### Nightly-Exempt format", file=summary)
+            print(f"\n{hint} The coverage gate was not rerun.", file=summary)
+            print("\nIf eligible, adapt this example in the PR description:", file=summary)
+            print(
+                "\n```text\nNightly-Exempt: Rename local variables without changing session lookup.\n```", file=summary
+            )
+    print("check=" + str(check).lower())
 elif __name__ == "__main__":
     print(json.dumps(sorted(exempt_paths(*sys.argv[1:]))))

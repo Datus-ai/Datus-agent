@@ -296,6 +296,10 @@ class CoverageReview(unittest.TestCase):
             ("- Nightly-Exempt: " + private, "standalone"),
             ("```text\nNightly-Exempt: " + private + "\n```", "code block"),
             ("<!--\nNightly-Exempt: " + private + "\n-->", "HTML comment"),
+            ("Nightly-Exempt: Remove `<code>` from " + private, "even inside backticks"),
+            ("Nightly-Exempt: Remove `<pre>` from " + private, "even inside backticks"),
+            ("Changed the <code> formatter.\n\nNightly-Exempt: " + private, "unclosed"),
+            ("<pre>\n\nNightly-Exempt: " + private + "\n</pre>", "HTML code block"),
         ):
             with self.subTest(detail=detail):
                 Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("")

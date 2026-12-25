@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from nightly_exempt import relevant_edit
+from nightly_exempt import edit_decision
 
 
 class NightlyExemptTest(unittest.TestCase):
@@ -40,19 +40,37 @@ class NightlyExemptTest(unittest.TestCase):
                 )
                 self.assertEqual(result.strip(), "check=" + str(check).lower())
 
-    def test_syntax_corrections_refresh_diagnostics_without_rerunning_for_prose(self):
-        def changed(before, after):
-            return relevant_edit({"changes": {"body": {"from": before}}, "pull_request": {"body": after}})
+    def test_hint_only_edits_refresh_the_summary_without_replacing_the_gate(self):
+        def decision(before, after):
+            return edit_decision({"changes": {"body": {"from": before}}, "pull_request": {"body": after}})
 
         typo = "Nightly-Excempt: preserve the response"
         colon = "Nightly-Exempt： preserve the response"
         valid = "Nightly-Exempt: preserve the response"
-        self.assertTrue(changed("", typo))
-        self.assertTrue(changed(typo, colon))
-        self.assertTrue(changed(colon, valid))
-        self.assertFalse(changed(typo, typo + "\nMore details"))
-        self.assertFalse(changed(valid, valid + "\n" + typo))
-        self.assertFalse(changed("", "-" * 60000))
+        check, hint = decision("", typo)
+        self.assertFalse(check)
+        self.assertIn("spelling", hint)
+        self.assertEqual(decision(colon, valid), (True, ""))
+        self.assertEqual(decision(valid, typo), (True, ""))
+        self.assertEqual(decision(typo, typo + "\nMore details"), (False, ""))
+        self.assertEqual(decision(valid, valid + "\n" + typo), (False, ""))
+        self.assertEqual(decision("", "-" * 60000), (False, ""))
+
+        script = Path(__file__).with_name("nightly_exempt.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event"
+            summary = Path(tmp) / "summary"
+            event.write_text(json.dumps({"changes": {"body": {"from": typo}}, "pull_request": {"body": colon}}))
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-S", script, "--edited"],
+                env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_STEP_SUMMARY": str(summary)},
+                text=True,
+            )
+            self.assertEqual(output, "check=false\n")
+            guidance = summary.read_text()
+            self.assertIn("ASCII colon", guidance)
+            self.assertIn("Nightly-Exempt: ", guidance)
+            self.assertNotIn("preserve the response", guidance)
 
     def test_mixed_commits(self):
         script = Path(__file__).with_name("nightly_exempt.py").resolve()
