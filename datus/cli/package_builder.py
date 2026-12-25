@@ -133,7 +133,7 @@ _DIST_JS_NAME = "index.umd.js"
 
 # ``${VAR}`` / ``${VAR:-default}`` — the whole-value placeholder shape that
 # ``resolve_env`` (agent_config.py) expands at load time.
-_PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$")
+_PLACEHOLDER_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}$")
 # Empty credential defaults are safe and preserve optional/anonymous access.
 _SAFE_SECRET_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
 # Non-anchored variant for harvesting placeholders embedded inside larger
@@ -1089,6 +1089,7 @@ class _PlaceholderAllocator:
         self._used: Dict[str, str] = {}
         self._reserved: Set[str] = set()
         self._default_fingerprints: Dict[str, str] = {}
+        self._credential_sites: Set[Tuple[int, str]] = set()
         self._seen: Set[Tuple[str, str]] = set()
 
     def reserve(self, tree: Any) -> None:
@@ -1108,21 +1109,24 @@ class _PlaceholderAllocator:
             self._seen.add(key)
             self.bindings.append(EnvVarBinding(var=var, config_path=config_path, preexisting=preexisting))
 
-    def keep_preexisting(self, value: str, config_path: str) -> None:
-        match = _PLACEHOLDER_RE.match(value)
-        if match and match.group(1) not in self._used:
-            # Removed nonempty defaults must not collapse distinct credentials.
-            if not _SAFE_SECRET_PLACEHOLDER_RE.match(value):
-                fingerprint = hashlib.sha256(value.encode("utf-8")).hexdigest()
-                previous = self._default_fingerprints.setdefault(match.group(1), fingerprint)
-                if previous != fingerprint:
-                    raise PackageError(
-                        "Conflicting credential defaults share an environment variable; "
-                        "use distinct environment variable names."
-                    )
-            # Placeholders we allocated ourselves this run re-surface when a
-            # later (recursive) pass revisits the same field — skip those.
-            self._record(match.group(1), config_path, preexisting=True)
+    def reserve_default(self, var: str, default: str) -> None:
+        self._reserved.add(var)
+        fingerprint = hashlib.sha256(default.encode("utf-8")).hexdigest()
+        if self._default_fingerprints.setdefault(var, fingerprint) != fingerprint:
+            raise PackageError(
+                "Conflicting credential defaults share an environment variable; use distinct environment variable names."
+            )
+
+    def keep_preexisting(self, match: re.Match[str], config_path: str, site: Tuple[int, str]) -> None:
+        var, default = match.groups()
+        if var in self._used:
+            return
+        # A recursive pass sees a stripped default as a bare reference. Compare each field
+        # once by mapping and key, since dotted keys can share a display path with nested keys.
+        if site not in self._credential_sites:
+            self.reserve_default(var, default or "")
+            self._credential_sites.add(site)
+        self._record(var, config_path, preexisting=True)
 
     def allocate(self, value: str, preferred_var: str, config_path: str) -> str:
         existing = self._by_value.get(value)
@@ -1169,7 +1173,7 @@ def _rewrite_secret_value(
         return
     match = _PLACEHOLDER_RE.match(value)
     if match:
-        alloc.keep_preexisting(value, config_path)
+        alloc.keep_preexisting(match, config_path, (id(container), key))
         container[key] = value if _SAFE_SECRET_PLACEHOLDER_RE.match(value) else f"${{{match.group(1)}}}"
         return
     container[key] = alloc.allocate(value, preferred_var, config_path)
@@ -1190,7 +1194,7 @@ def _rewrite_uri_password(
         pwd = match.group("pwd")
         placeholder_match = _PLACEHOLDER_RE.match(pwd)
         if placeholder_match:
-            alloc.keep_preexisting(pwd, config_path)
+            alloc.keep_preexisting(placeholder_match, config_path, (id(container), key))
             placeholder = pwd if _SAFE_SECRET_PLACEHOLDER_RE.match(pwd) else f"${{{placeholder_match.group(1)}}}"
         else:
             placeholder = alloc.allocate(pwd, preferred_var, config_path)
@@ -1246,6 +1250,11 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
     overwritten. New config sections carrying credentials must be added
     here; the final content scan is the safety net for omissions.
     """
+    document = data.get("document")
+    if not isinstance(document, dict) or "tavily_api_key" not in document:
+        # AgentConfig reads this variable implicitly only when the YAML key is absent.
+        alloc.reserve_default("TAVILY_API_KEY", "")
+
     providers = data.get("providers")
     if isinstance(providers, dict):
         for name, entry in providers.items():
@@ -1368,7 +1377,6 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                                 alloc,
                             )
 
-    document = data.get("document")
     if isinstance(document, dict):
         _rewrite_secret_value(document, "tavily_api_key", "TAVILY_API_KEY", "document.tavily_api_key", alloc)
         _rewrite_secret_value(

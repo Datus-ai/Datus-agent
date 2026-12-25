@@ -640,19 +640,21 @@ def test_native_project_export_rejects_unsupported_secret_values(search_service,
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
-def test_native_export_preserves_disabled_values_and_numeric_ports(search_service, tmp_path, value):
+def test_native_export_preserves_disabled_values_and_numeric_ports(search_service, tmp_path, monkeypatch, value):
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
     document = {"context_dev_api_key": value, "tavily_api_key": None}
+    models = {"primary": {"type": "openai", "model": "synthetic-model", "api_key": "${TAVILY_API_KEY:-" + _KEY + "}"}}
     services = {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": value}}}
-    before, _ = _load_web_config(tmp_path / "before", document, services=services)
+    before, _ = _load_web_config(tmp_path / "before", document, models=models, services=services)
     original = yaml.safe_dump(
         {
             "agent": {
                 "home": str(tmp_path / "home"),
                 "project_name": "disabled_secret",
                 "document": document,
+                "models": models,
                 "services": services,
             }
         }
@@ -669,7 +671,14 @@ def test_native_export_preserves_disabled_values_and_numeric_ports(search_servic
     assert process.returncode == 0, process.stdout + process.stderr
     with zipfile.ZipFile(project / "disabled_secret.zip") as archive:
         exported = yaml.safe_load(archive.read("conf/agent.yml"))["agent"]
-    after, _ = _load_web_config(tmp_path / "received", exported["document"], services=exported["services"])
+        bindings = json.loads(archive.read("package_manifest.json"))["env_vars"]
+    assert [row["config_paths"] for row in bindings if row["var"] == "TAVILY_API_KEY"] == [["models.primary.api_key"]]
+    monkeypatch.setenv("TAVILY_API_KEY", _KEY)
+    after, _ = _load_web_config(
+        tmp_path / "received", exported["document"], models=exported["models"], services=exported["services"]
+    )
+    assert before.model_config("primary").api_key == after.model_config("primary").api_key == _KEY
+    assert before.tavily_api_key is after.tavily_api_key is None
     assert before.context_dev_api_key is after.context_dev_api_key is None
     assert before.services.datasources["pg"].password == after.services.datasources["pg"].password == value
     assert exported["services"]["datasources"]["pg"]["port"] == 5432
@@ -813,64 +822,50 @@ def test_native_export_preserves_noncredential_token_and_secret_settings(
     assert search_service.calls == []
 
 
+@pytest.mark.parametrize("location", ["password", "uri", "extra", "context_dev_api_key", "tavily_api_key", "mcp"])
 @pytest.mark.parametrize(
-    "sections,mcp",
+    "first,second",
     [
-        (
-            {
-                "services": {
-                    "datasources": {
-                        "alpha": {"type": "postgres", "password": "${SHARED_DEFAULT:-" + _KEY + "-first}"},
-                        "beta": {"type": "postgres", "password": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
-                    }
-                }
-            },
-            None,
-        ),
-        (
-            {
-                "services": {
-                    "datasources": {
-                        "alpha": {
-                            "type": "postgres",
-                            "uri": "postgresql://user:${SHARED_DEFAULT:-" + _KEY + "-first}@db.example/a",
-                        },
-                        "beta": {
-                            "type": "postgres",
-                            "uri": "postgresql://user:${SHARED_DEFAULT:-" + _KEY + "-second}@db.example/b",
-                        },
-                    }
-                }
-            },
-            None,
-        ),
-        (
-            {
-                "models": {
-                    "primary": {
-                        "type": "openai",
-                        "model": "synthetic-model",
-                        "api_key": "${SHARED_DEFAULT:-" + _KEY + "-first}",
-                    }
-                },
-                "document": {"context_dev_api_key": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
-            },
-            None,
-        ),
-        (
-            {"document": {"context_dev_api_key": "${SHARED_DEFAULT:-" + _KEY + "-first}"}},
-            {
-                "mcpServers": {
-                    "lookup": {
-                        "url": "https://mcp.example",
-                        "headers": {"Authorization": "${SHARED_DEFAULT:-" + _KEY + "-second}"},
-                    }
-                }
-            },
-        ),
+        (_KEY + "-first", _KEY + "-second"),
+        (_KEY + "-first", ""),
+        ("", _KEY + "-second"),
+        (_KEY + "-first", None),
+        (None, _KEY + "-second"),
     ],
+    ids=["distinct", "disabled-second", "disabled-first", "bare-second", "bare-first"],
 )
-def test_native_export_rejects_conflicting_credential_defaults(search_service, tmp_path, sections, mcp):
+def test_native_export_rejects_conflicting_credential_defaults(search_service, tmp_path, location, first, second):
+    left = "${SHARED_DEFAULT}" if first is None else "${SHARED_DEFAULT:-" + first + "}"
+    right = "${SHARED_DEFAULT}" if second is None else "${SHARED_DEFAULT:-" + second + "}"
+    mcp = None
+    if location in ("password", "uri"):
+        datasources = {}
+        for name, value in (("alpha", left), ("beta", right)):
+            credential = value if location == "password" else f"postgresql://user:{value}@db.example/{name}"
+            datasources[name] = {"type": "postgres", location: credential}
+        sections = {"services": {"datasources": datasources}}
+    elif location == "extra":
+        extra = {"tls.password": left, "tls": {"password": right}}
+        sections = {"services": {"datasources": {"pg": {"type": "postgres", "extra": extra}}}}
+    elif location == "mcp":
+        sections = {"document": {"context_dev_api_key": left}}
+        mcp = {"mcpServers": {"lookup": {"url": "https://mcp.example", "headers": {"Authorization": right}}}}
+    else:
+        sections = {
+            "models": {"primary": {"type": "openai", "model": "synthetic-model", "api_key": left}},
+            "document": {location: right},
+        }
+    _assert_export_rejects_credential_conflict(tmp_path, sections, mcp)
+    assert search_service.calls == []
+
+
+def test_native_export_rejects_implicit_tavily_collision(search_service, tmp_path):
+    model = {"type": "openai", "model": "synthetic-model", "api_key": "${TAVILY_API_KEY:-" + _KEY + "-first}"}
+    _assert_export_rejects_credential_conflict(tmp_path, {"models": {"primary": model}}, None)
+    assert search_service.calls == []
+
+
+def _assert_export_rejects_credential_conflict(tmp_path, sections, mcp):
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
@@ -904,7 +899,6 @@ def test_native_export_rejects_conflicting_credential_defaults(search_service, t
     )
     assert not (project / "conflicting_defaults.zip").exists()
     assert all(path.read_bytes() == value for path, value in sources.items())
-    assert search_service.calls == []
 
 
 @pytest.mark.parametrize(
