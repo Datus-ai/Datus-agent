@@ -49,6 +49,10 @@ def search_service(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
         def log_message(self, *args: Any) -> None:
             pass
 
+        def do_CONNECT(self) -> None:
+            state.calls.append({"tunnel": self.path})
+            self.send_error(403)
+
         def do_GET(self) -> None:
             state.calls.append({"path": self.path})
             self.send_response(200)
@@ -86,6 +90,9 @@ def search_service(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]
                 assert state.mode == "timeout", "Unexpected fixture disconnection"
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # The CLI runs in a child process and does not inherit the patched Requests session.
+    monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     send = requests.Session.send
@@ -600,6 +607,8 @@ def test_native_project_export_keeps_empty_model_secret_default_disabled(search_
         ({"context_dev_api_key": True}, {}),
         ({"context_dev_api_key": [_KEY]}, {}),
         ({"tavily_api_key": 728193950671}, {}),
+        ({}, {"mcp_servers": {"lookup": {"headers": {"Authorization": 728193950671}}}}),
+        ({}, {"mcp_servers": {"lookup": {"headers": {"authorization": False}}}}),
         (
             {},
             {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": 728193950671}}},
@@ -856,6 +865,14 @@ def test_native_export_rejects_conflicting_credential_defaults(search_service, t
             "document": {location: right},
         }
     _assert_export_rejects_credential_conflict(tmp_path, sections, mcp)
+    assert search_service.calls == []
+
+
+def test_native_export_rejects_shared_model_key_and_uri_port(search_service, tmp_path):
+    model = {"type": "openai", "model": "synthetic-model", "api_key": "${SHARED_DEFAULT:-" + _KEY + "-first}"}
+    source = {"type": "postgres", "uri": "postgresql://db.example:${SHARED_DEFAULT:-5432}/warehouse"}
+    sections = {"models": {"primary": model}, "services": {"datasources": {"pg": source}}}
+    _assert_export_rejects_credential_conflict(tmp_path, sections, None)
     assert search_service.calls == []
 
 

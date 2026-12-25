@@ -1156,7 +1156,12 @@ class _PlaceholderAllocator:
             for idx, item in enumerate(tree):
                 self.harvest(item, f"{config_path}[{idx}]")
         elif isinstance(tree, str):
-            for var in _PLACEHOLDER_ANY_RE.findall(tree):
+            for match in _PLACEHOLDER_ANY_RE.finditer(tree):
+                var = match.group(1)
+                # A preserved setting (including a URI port) must still work with the variable
+                # unset. It cannot share a binding that a stripped credential makes mandatory.
+                if ":-" in match.group(0):
+                    self.reserve_default(var, "")
                 if var not in self._used:
                     self._record(var, config_path, preexisting=True)
 
@@ -1906,9 +1911,10 @@ def _scan_generated_config(arcname: str, text: str) -> List[SecretFinding]:
         if isinstance(node, dict):
             for key, value in node.items():
                 child = f"{path}.{key}" if path else str(key)
-                if isinstance(value, dict):
+                auth_header = path.endswith((".headers", ".default_headers")) and str(key).lower() == "authorization"
+                if isinstance(value, dict) and not auth_header:
                     _walk(value, child)
-                elif _is_secret_key(str(key)) and value is not None:
+                elif (auth_header or _is_secret_key(str(key))) and value is not None:
                     if isinstance(value, str) and not value.strip():
                         continue
                     if not isinstance(value, str) or not _SAFE_SECRET_PLACEHOLDER_RE.match(value.strip()):
