@@ -31,7 +31,7 @@ jobs:
       reuse_validation: ${{ github.event.action == 'edited' && !github.event.changes.base }}
 
   e2e:
-    # Only the base revision reads execution proof and Nightly artifacts.
+    # The base revision reads the Nightly index and queue metadata.
     permissions:
       contents: read
       actions: read
@@ -44,7 +44,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require incremental E2E admission
+      - name: Require existing E2E coverage review
         env:
           E2E_RESULT: ${{ needs.e2e.result }}
         run: test "$E2E_RESULT" = success

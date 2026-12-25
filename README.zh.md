@@ -129,24 +129,17 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # 格
 
 开发规范、架构模式与测试规则见 [CLAUDE.md](CLAUDE.md)。
 
-### 增量 E2E 准入
+### 存量 E2E 覆盖检查
 
-每个 PR 和合并队列候选都会运行 `E2E admission`，与合并基点比较。新增流程、工具或路由被识别后，应补充 pytest 用例，并在 [coverage-groups](ci/harness/coverage-groups/) 绑定所属流程或规则。直接新增 [YAML 分组文件](ci/harness/README.md#adding-coverage-groups) 即可，CI 自动发现，无需修改总表。准入按 ID 执行选中的本地用例；需要真实服务的用例核对 Nightly 登记。没有选中用例时不启动 E2E 套件。
-准入扫描 `tests/integration/`、`tests/integration_tests/` 和 `tests/regression/` 下的 `test_*.py` 文件。
+PR 和合并队列根据主干 Nightly 的实际调用记录进行静态检查。修改已有覆盖的函数时，每个函数至少要同步调整一个对应测试。Actions 摘要会列出匹配的用例。新增函数、没有覆盖记录的函数无需为此新增测试。该检查不执行 E2E。
 
-主干完整 Nightly 成功后，会把通过的测试实际调用过的函数记录在有效期为 7 天的 Actions 产物中，无需手工维护函数清单。对于有记录的变更函数，请从 Actions 摘要选择匹配的用例，用 `E2E-Covers` 声明。没有可用记录时仍需提供证据，详见[函数映射和静态检查规则](ci/acceptance-gate.md#how-function-evidence-works)。
-
-**何时可以豁免**  只改文档文件或标为 `Automatic` 的内容，无需声明。如果只修改非受保护的 Python 文档字符串，可以在 PR 描述中单独写一行具体理由。每次推送都会重新检查完整差异。修改默认值、权限、项目或用户范围，以及重构可执行逻辑，都需要提供对应的 `E2E-Covers` 或新增用例。
+行为不变的重构可在 PR 描述中单独写一行具体理由，Reviewer 需核对每个豁免函数。权限、租户隔离等被识别为敏感的改动仍需修改对应测试。
 
 ```text
-Nightly-Exempt: 只补充分页函数的文档字符串，默认页大小不变。
+Nightly-Exempt: 将标题格式化提取成独立函数，保留空标题和首尾空格的处理逻辑。
 ```
 
-修改或删除声明会重新检查。围栏代码块、HTML 注释、`<pre>` 和 `<code>` 中的示例会被忽略。没有 PR 声明时仍支持逐提交的 trailer。停用已登记的用例需要提供替代覆盖。
-
-**提交后如何复核**  打开 Actions 的 `E2E coverage review`，逐项检查 `Automatic` 和 `Exempt`。如果追加提交改变了业务行为，删除整份 PR 的豁免，并补上对应的用例。确认用例能执行到相关断言。标为 `Nightly` 的用例留到定时任务运行，PR 阶段只核对登记和调度。
-
-[准入流程、复核清单与本地重放](ci/acceptance-gate.md#pr-admission-flow)
+[准入规则、复核清单与本地重放](ci/acceptance-gate.md#pr-admission-flow)
 
 ### 开发 Plugin
 

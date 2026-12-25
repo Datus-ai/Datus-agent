@@ -37,7 +37,7 @@ jobs:
     if: always() && needs.declarations.outputs.check != 'false'
     runs-on: ubuntu-latest
     steps:
-      - name: Require incremental E2E admission
+      - name: Require existing E2E coverage review
         env:
           E2E_RESULT: ${{ needs.e2e.result }}
         run: test "$E2E_RESULT" = success

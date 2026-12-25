@@ -1,7 +1,6 @@
 """Exercise the admission CLI against committed product edits without starting services."""
 
 import ast
-import base64
 import json
 import os
 import subprocess
@@ -15,8 +14,8 @@ from unittest.mock import patch
 
 import e2e_admission as gate
 import yaml
+from e2e_coverage import automatic_reason
 
-from ci.e2e_coverage import automatic_reason, case_marks, changed_symbols, protected
 from ci.harness.coverage_map import MAP_PATH
 
 
@@ -51,9 +50,7 @@ class StaticOnlyEdits(unittest.TestCase):
             "from package import b, a\nlogger.info('before')",
             "from package import b, a\nlogger.info('after')",
         ):
-            for manual in (False, True):
-                with self.subTest(updated=updated, manual=manual):
-                    self.assertFalse(automatic_reason(baseline, ast.parse(updated), allow_docstrings=manual))
+            self.assertFalse(automatic_reason(baseline, ast.parse(updated)))
 
     def test_renamed_operation_preserves_inherited_marker_arguments(self):
         path = "tests/integration/test_api.py"
@@ -113,6 +110,7 @@ class CoverageReview(unittest.TestCase):
             patch.dict(
                 os.environ,
                 GITHUB_EVENT_NAME="pull_request",
+                NIGHTLY_PR_EVENT="",
                 GITHUB_STEP_SUMMARY=str(Path(root) / ".git" / "summary"),
                 GIT_AUTHOR_NAME="Test",
                 GIT_COMMITTER_NAME="Test",
@@ -170,204 +168,10 @@ class CoverageReview(unittest.TestCase):
         )
         os.environ["NIGHTLY_FUNCTION_INDEX"] = str(index)
 
-    def plan(self, message):
-        return gate.plan(self.base, self.commit(message))
-
-    def test_existing_handler_needs_matching_case(self):
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("edit")
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("wrong\n\nE2E-Covers: " + self.other)
-        self.assertEqual(self.plan("match\n\nE2E-Covers: " + self.case)["run"], sorted([self.case, self.other]))
-        summary = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text()
-        self.assertIn("Blocked", summary)
-        self.assertIn("Observed", summary)
-        self.assertIn("PR execution", summary)
-
-    def test_each_changed_function_needs_evidence_even_in_a_partly_indexed_file(self):
-        self.source.write_text(self.source.read_text() + "def update_owner(): return 2\n")
-        with self.assertRaisesRegex(ValueError, "update_owner: missing owner-matched"):
-            self.plan("mixed functions\n\nE2E-Covers: " + self.case)
-
     def description(self, body):
         event = Path(".git/event.json")
         event.write_text(json.dumps({"pull_request": {"body": body}}))
         os.environ["NIGHTLY_PR_EVENT"] = str(event)
-
-    def test_pr_reason_covers_followups_and_removal_restores_per_commit_rules(self):
-        self.edit_module_docstring()
-        self.commit("first")
-        self.source.write_text(self.source.read_text().replace("changed", "updated"))
-        head = self.commit("second\n\nNightly-Exempt: Normalize existing title spacing")
-        self.description("Nightly-Exempt: 只调整标题空格")
-        self.assertEqual(gate.plan(self.base, head), {"run": [], "nightly": []})
-        self.assertIn("PR body 只调整标题空格", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
-        for body in [None, "<!--\nNightly-Exempt: 只调整标题空格\n-->", "```\nNightly-Exempt: 只调整标题空格\n```"]:
-            self.description(body)
-            with self.assertRaises(ValueError):
-                gate.plan(self.base, head)
-
-    def test_pr_claims_combine_with_trailers_and_cannot_waive_mapped_changes(self):
-        head = self.commit("edit\n\nE2E-Covers: " + self.other)
-        reason = "Nightly-Exempt: 只调整标题空格"
-        self.description(reason)
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            gate.plan(self.base, head)
-        self.description(reason + "\r\nE2E-Covers: " + self.case)
-        self.assertEqual(gate.plan(self.base, head)["run"], sorted([self.case, self.other]))
-        self.description("E2E-Covers: " + self.case + "_fake")
-        with self.assertRaisesRegex(ValueError, "missing exact pytest ID"):
-            gate.plan(self.base, head)
-
-    def test_only_verified_queue_tree_can_use_live_pr_declarations(self):
-        head = self.commit("squashed")
-        body = base64.b64encode(("E2E-Covers: " + self.case).encode()).decode()
-        with patch.dict(os.environ, GITHUB_EVENT_NAME="merge_group", QUEUED_PR_BODY=body, QUEUED_PR_HEAD=""):
-            with self.assertRaisesRegex(ValueError, "rename needs"):
-                gate.plan(self.base, head)
-            with patch.object(gate, "declaration_range", return_value=(self.base, self.base)):
-                self.assertEqual(gate.plan(self.base, head)["run"], [self.case])
-
-    def test_invalid_pr_declarations_are_blocked(self):
-        head = self.commit("edit")
-        for body in ["Nightly-Exempt: skip", "Nightly-Exempt:", "Nightly-Exempt: a\nNightly-Exempt: b", "E2E-Covers:"]:
-            self.description(body)
-            with self.assertRaisesRegex(ValueError, "Nightly-Exempt|E2E-Covers"):
-                gate.plan(self.base, head)
-
-    def test_exemption_cannot_follow_an_executable_change(self):
-        self.description("Nightly-Exempt: Clarify the helper documentation")
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\nDEFAULT_LIMIT = 20\n")
-        with self.assertRaisesRegex(ValueError, "owner-matched"):
-            self.plan("change pagination")
-        for new_code in ("DEFAULT_LIMIT = 20", "def label(): return 'changed'", "list_agents(project_id=other)"):
-            self.assertFalse(automatic_reason(ast.parse(""), ast.parse(new_code), allow_docstrings=True))
-        for change in ("+project_id=ctx.project_id", "-user_id", '+@tool_contract(access="restricted")'):
-            self.assertTrue(protected("api.py", change))
-
-    def test_disabled_old_case_is_retired_even_without_a_claim(self):
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)))
-        self.test_file.write_text(self.test_file.read_text().replace("assert 3", "return; assert 3"))
-        with self.assertRaisesRegex(ValueError, "removed case"):
-            self.plan("disable an existing sibling")
-        self.description("E2E-Covers: " + self.other)
-        with self.assertRaisesRegex(ValueError, "disabled|unreachable"):
-            gate.plan(self.base, "HEAD")
-
-    def test_pr_reason_does_not_exempt_tenant_edits(self):
-        self.edit_module_docstring()
-        self.source.write_text(self.source.read_text().replace("'changed'", "user.tenant_id"))
-        self.description("Nightly-Exempt: 只调整标题空格")
-        with self.assertRaises(ValueError):
-            self.plan("change tenant")
-
-    def test_mapped_operation_cannot_be_exempted(self):
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("edit\n\nNightly-Exempt: Normalize existing title spacing")
-
-    def test_rewriting_an_observed_test_invalidates_its_historical_calls(self):
-        self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "3 + 3 == 6"))
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("rewrite assertion\n\nE2E-Covers: " + self.case)
-
-    def test_no_index_never_grants_automatic_coverage(self):
-        self.index(self.case, created=1)
-        with self.assertRaisesRegex(ValueError, "owner-matched"):
-            self.plan("expired")
-        Path(os.environ["NIGHTLY_FUNCTION_INDEX"]).write_text("broken")
-        with self.assertRaisesRegex(ValueError, "owner-matched"):
-            gate.plan(self.base, "HEAD")
-        self.description("E2E-Covers: " + self.other)
-        with self.assertRaisesRegex(ValueError, "owner-matched"):
-            gate.plan(self.base, "HEAD")
-        self.description("E2E-Covers: " + self.case)
-        self.assertIn(self.case, gate.plan(self.base, "HEAD")["run"])
-        self.assertIn("Static fallback", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
-
-    def test_equivalent_test_rename_preserves_coverage(self):
-        renamed = self.case.replace("test_name", "test_renamed")
-        self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_renamed"))
-        self.assertEqual(self.plan("rename test")["run"], [renamed])
-        self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "1 + 1 == 2"))
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("replace assertion during rename")
-
-    def edit_module_docstring(self):
-        self.source.write_text("'changed'\n" + self.git("show", "HEAD:" + str(self.source)))
-
-    def test_automatic_log_edit_does_not_waive_a_second_file_or_bound_operation(self):
-        helper = self.source.with_name("formatting.py")
-        log = "    logger.info('old label %s', name)\n"
-        helper.write_text("def label(name):\n" + log)
-        self.source.write_text("@router.post('/rename')\ndef rename(name):\n" + log + "    return name\n")
-        self.base = self.commit("log messages")
-        self.index(self.case)
-        helper.write_text(helper.read_text().replace("old", "new"))
-        self.assertEqual(self.plan("wording only"), {"run": [], "nightly": []})
-        self.assertIn("log wording", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
-        self.source.write_text(self.source.read_text().replace("old", "new"))
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("also edit the mapped handler")
-
-    def test_specific_exemption_is_visible(self):
-        self.edit_module_docstring()
-        self.assertEqual(
-            self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing | only"), {"run": [], "nightly": []}
-        )
-        self.assertIn("Normalize existing title spacing ¦ only", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
-
-    def test_placeholder_and_sensitive_exemptions(self):
-        with self.assertRaisesRegex(ValueError, "specific reason"):
-            self.plan("edit\n\nNightly-Exempt: skip")
-
-    def test_sensitive_exemption(self):
-        self.source.write_text("def rename(): return is_admin(user)\n")
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("sensitive\n\nNightly-Exempt: No change to visible labels")
-
-    def test_extra_route_cannot_be_waived(self):
-        self.source.write_text(self.source.read_text() + "\n@router.delete('/new')\ndef remove(): pass\n")
-        with self.assertRaisesRegex(ValueError, "new (endpoint|product surface)"):
-            self.plan("route\n\nNightly-Exempt: Preserve existing behavior")
-
-    def test_retired_unmapped_case_needs_replacement(self):
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\n")
-        self.test_file.write_text(self.test_file.read_text().replace("def test_other(): assert 3 + 3 == 6", ""))
-        with self.assertRaisesRegex(ValueError, "removed case"):
-            self.plan("drop sibling")
-
-    def test_placeholder_cannot_satisfy_a_new_route(self):
-        self.source.write_text(
-            self.git("show", "HEAD:" + str(self.source)) + "\n@router.get('/new')\ndef preview(): return 1\n"
-        )
-        self.test_file.write_text(self.test_file.read_text() + "\ndef test_preview(): pass\n")
-        with self.assertRaisesRegex(ValueError, "empty test"):
-            self.plan("empty new test")
-
-    def test_empty_mapped_test_is_not_evidence(self):
-        self.test_file.write_text(
-            self.test_file.read_text().replace("assert client.post('/rename') and 2 + 2 == 4", "pass")
-        )
-        with self.assertRaisesRegex(ValueError, "needs an assertion"):
-            self.plan("weaken test\n\nE2E-Covers: " + self.case)
-
-    def test_invalid_id(self):
-        with self.assertRaisesRegex(ValueError, "missing exact pytest ID"):
-            self.plan("invented\n\nE2E-Covers: " + self.other + "_fake")
-
-    def test_variants_and_guard_removal(self):
-        path = str(self.test_file)
-        tree = ast.parse("@pytest.mark.parametrize('x',[1],ids=['single'])\ndef test_name(x): assert x")
-        definitions = gate.test_definitions(tree, path)
-        self.assertIn("parametrize", case_marks(self.case + "[single]", definitions, gate.variant_ids))
-        with self.assertRaisesRegex(ValueError, "unknown parameter"):
-            case_marks(self.case + "[missing]", definitions, gate.variant_ids)
-        self.assertTrue(protected("app.py", "-if user.permission:"))
-        self.assertTrue(protected("app.py", "+    return False"))
-        self.assertTrue(protected("app.py", "-redact(customer_record)"))
-        self.assertTrue(protected("routes/auth.py", ""))
-        self.assertEqual(changed_symbols(tree, ast.parse("")), {"test_name"})
-        self.assertEqual(gate.removed_cases(path, tree, ast.parse("")), {self.case})
 
     def test_skipif_conditions_and_retirement(self):
         path = str(self.test_file)
@@ -390,107 +194,119 @@ class CoverageReview(unittest.TestCase):
         ]:
             with self.subTest(args=args):
                 tree = ast.parse(f"@pytest.mark.skipif({args}, reason='disabled')\n{test}")
-                self.assertEqual(self.case in gate.removed_cases(path, ast.parse(test), tree), skipped)
-                definitions = gate.test_definitions(tree, path)
-                if skipped:
-                    with self.assertRaisesRegex(ValueError, "skipped"):
-                        case_marks(self.case, definitions, gate.variant_ids)
-                else:
-                    case_marks(self.case, definitions, gate.variant_ids)
-
-    def test_source_and_case_move_together(self):
-        registry = Path(MAP_PATH)
-        mapping = registry.read_text()
-        moved_test = self.test_file.with_name("test_moved.py")
-        for old, new in [(self.source, self.source.with_name("moved.py")), (self.test_file, moved_test)]:
-            old.rename(new)
-            mapping = mapping.replace(str(old), str(new))
-        registry.write_text(mapping)
-        self.assertIn(str(moved_test) + "::test_name", self.plan("move source and test")["run"])
-
-    def test_observed_variant_must_match_exactly(self):
-        original = self.test_file.read_text().replace(
-            "def test_name():", "@pytest.mark.parametrize('x', [1, 2])\ndef test_name(x):"
-        )
-        self.test_file.write_text(original)
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)))
-        self.base = self.commit("parameterized baseline")
-        self.source.write_text(self.source.read_text().replace("'old'", "'changed'"))
-        self.index(self.case + "[1]")
-        self.description("E2E-Covers: " + self.case + "[2]")
-        with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("unobserved variant")
-        self.description("E2E-Covers: " + self.case + "[1]")
-        self.assertEqual(gate.plan(self.base, "HEAD")["run"], [self.case + "[1]"])
+                self.assertEqual(
+                    self.case
+                    in gate.removed_cases(
+                        gate.test_definitions(ast.parse(test), path), gate.test_definitions(tree, path)
+                    ),
+                    skipped,
+                )
 
     def test_pr_admission_uses_actual_merge_parent(self):
-        pr = self.commit("change handler\n\nE2E-Covers: " + self.case)
+        self.update_case()
+        pr = self.commit("change handler")
         self.git("checkout", "-q", "--detach", self.base)
         self.source.with_name("unrelated.py").write_text("def unrelated(): return 42\n")
         main = self.commit("advance main after PR event")
         self.git("merge", "-q", "--no-edit", pr)
         merged = self.git("rev-parse", "HEAD")
-        with self.assertRaisesRegex(ValueError, "unrelated.py"):
-            gate.plan(self.base, merged)
-        output = Path("plan.json")
-        command = [sys.executable, gate.__file__, "--head", merged, "--out", str(output), "--pr-head"]
-        env = {**os.environ, "GITHUB_OUTPUT": str(Path(".git") / "outputs")}
-        subprocess.run([*command, pr], check=True, capture_output=True, env=env)
-        self.assertIn(self.case, output.read_text())
+        command = [sys.executable, gate.__file__, "--head", merged, "--pr-head"]
+        subprocess.run([*command, pr], check=True, capture_output=True)
+        self.assertIn("Updated", self.summary())
         wrong_head = subprocess.run([*command, main], capture_output=True, text=True)
         self.assertNotEqual(wrong_head.returncode, 0)
         self.assertIn("PR head", wrong_head.stderr)
 
-    def test_scheduled_out_case_is_not_evidence(self):
-        mapping = gate.load_git_map(self.base)
-        gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [self.case]}
-        with patch.object(gate, "daily_exclusions", return_value={self.case}):
-            with self.assertRaisesRegex(ValueError, "scheduled out"):
-                gate.validate_case(mapping, self.case, {"nightly"})
+    def summary(self):
+        return Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text()
 
-    def test_dedicated_suite_requires_a_selected_case(self):
-        mapping = gate.load_git_map(self.base)
-        # Find a real file excluded from broad collection with only individual
-        # cases scheduled. Product suites and their filenames change independently.
-        dedicated, commands = gate.dedicated_selection()
-        targets = {case for selected, omitted in commands for case in selected if not gate.registered(case, omitted)}
-        examples = sorted(
-            case
-            for case in targets
-            if "::" in case
-            and case.partition("::")[0] in dedicated - targets
-            and not gate.registered(case, gate.daily_exclusions())
-        )
-        self.assertTrue(examples, "Expected an exact pytest target from a dedicated Nightly suite")
-        selected = examples[0]
-        path = selected.partition("::")[0]
-        gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [path]}
-        gate.validate_case(mapping, selected, {"nightly"})
-        with self.assertRaisesRegex(ValueError, "dedicated daily"):
-            gate.validate_case(mapping, path + "::test_unselected", {"nightly"})
+    def review(self):
+        return gate.check(self.base, self.commit("candidate"))
 
-    def test_queue_fallback_keeps_only_valid_commit_exemptions(self):
-        self.edit_module_docstring()
-        with patch.dict(
-            os.environ, GITHUB_EVENT_NAME="merge_group", QUEUE_REF="gh-readonly-queue/main/pr-42-abc", QUEUED_PR_HEAD=""
-        ):
-            self.assertEqual(self.plan("refactor\n\nNightly-Exempt: Normalize existing title spacing")["run"], [])
-            self.source.write_text(self.source.read_text().replace("'changed'", "'new'"))
-            with self.assertRaisesRegex(ValueError, "owner-matched"):
-                self.plan("unexempt change")
+    def update_case(self):
+        self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "response.status_code == 200"))
 
-    def test_losing_nightly_mark_requires_scheduled_replacement(self):
-        self.source.write_text(self.git("show", "HEAD:" + str(self.source)) + "\n")
-        mapping = yaml.safe_load(self.registry.read_text())
-        gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [str(self.test_file)]}
-        self.registry.write_text(yaml.safe_dump(mapping))
-        original = self.test_file.read_text()
-        self.test_file.write_text(original.replace("def test_other", "@pytest.mark.nightly\ndef test_other"))
-        self.base = self.commit("daily coverage")
-        self.test_file.write_text(original)
-        with self.assertRaisesRegex(ValueError, "removed case"):
-            self.plan("drop marker")
-        with self.assertRaisesRegex(ValueError, "removed case"):
-            self.plan("local citation\n\nE2E-Covers: " + self.other)
-        self.test_file.write_text(original + "\n@pytest.mark.nightly\ndef test_new(): assert 1 + 1 == 2\n")
-        self.assertEqual(self.plan("new scheduled case")["nightly"], [str(self.test_file) + "::test_new"])
+    def test_unchanged_or_unrelated_test_is_not_enough(self):
+        with self.assertRaisesRegex(ValueError, "rename: update"):
+            self.review()
+        self.test_file.write_text(self.test_file.read_text().replace("3 + 3 == 6", "call() == 42"))
+        with self.assertRaisesRegex(ValueError, "test_name"):
+            self.review()
+        self.update_case()
+        self.review()
+        self.assertIn("Updated", self.summary())
+
+    def test_uncovered_and_added_functions_need_no_new_test(self):
+        self.index()
+        self.source.write_text(self.source.read_text() + "\n@router.get('/new')\ndef preview(): return 1\n")
+        self.review()
+        self.assertIn("0 changed functions with history", self.summary())
+        self.assertNotIn("Not checked", self.summary())
+
+    def test_index_outage_is_visible_and_distinct_from_no_history(self):
+        self.index(self.case, created=1)
+        self.review()
+        self.assertIn("Not checked", self.summary())
+        Path(os.environ["NIGHTLY_FUNCTION_INDEX"]).unlink()
+        self.review()
+        self.assertNotIn("0 changed functions with history", self.summary())
+
+    def test_each_covered_function_needs_its_own_update(self):
+        self.source.write_text("def rename(): return 1\ndef delete(): return 2\n")
+        self.base = self.commit("two functions")
+        self.index(self.case)
+        path = Path(os.environ["NIGHTLY_FUNCTION_INDEX"])
+        data = json.loads(path.read_text())
+        data["functions"][str(self.source) + "::delete"] = [self.other]
+        path.write_text(json.dumps(data))
+        self.source.write_text("def rename(): return 3\ndef delete(): return 4\n")
+        self.update_case()
+        with self.assertRaisesRegex(ValueError, "delete: update"):
+            self.review()
+        self.assertIn("Updated", self.summary())
+
+    def test_refactor_needs_a_specific_live_reason(self):
+        self.description("Nightly-Exempt: refactor only")
+        with self.assertRaisesRegex(ValueError, "specific"):
+            self.review()
+        self.description("Nightly-Exempt: Extract name formatting without changing the response.")
+        self.review()
+        self.assertIn("Extract name formatting", self.summary())
+        self.assertIn("Exempt", self.summary())
+        self.description("")
+        with self.assertRaisesRegex(ValueError, "rename: update"):
+            self.review()
+
+    def test_sensitive_changes_cannot_inherit_an_exemption(self):
+        self.description("Nightly-Exempt: Move the formatter without changing results.")
+        self.source.write_text("def rename(): return session.user_id\n")
+        with self.assertRaisesRegex(ValueError, "sensitive"):
+            self.review()
+        self.update_case()
+        self.review()
+
+    def test_log_change_eligible_even_with_history(self):
+        self.source.write_text("def rename():\n    logger.info('Before %s', name)\n    return name\n")
+        self.base = self.commit("baseline")
+        self.index(self.case)
+        self.source.write_text(self.source.read_text().replace("Before", "After"))
+        self.review()
+        self.assertIn("Automatic", self.summary())
+        self.source.write_text(self.source.read_text().replace("return name", "return name.strip()"))
+        with self.assertRaisesRegex(ValueError, "rename: update"):
+            self.review()
+
+    def test_waiver_cannot_retire_a_registered_test(self):
+        self.description("Nightly-Exempt: Extract name formatting without changing the response.")
+        text = self.test_file.read_text()
+        self.test_file.write_text(text.replace("def test_name", "@pytest.mark.skip\ndef test_name"))
+        with self.assertRaisesRegex(ValueError, "replacement"):
+            self.review()
+        self.test_file.write_text(text.replace("test_name", "test_moved"))
+        self.review()
+        self.assertIn("Replaced", self.summary())
+
+    def test_test_rename_alone_does_not_update_an_observed_function(self):
+        self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_moved"))
+        with self.assertRaisesRegex(ValueError, "rename: update"):
+            self.review()

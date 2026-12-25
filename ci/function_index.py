@@ -115,21 +115,27 @@ def lookup(base: str, changed: dict, rows: list) -> dict[str, set[str]]:
                 ).split("\0")
             )
         result = {}
+        skipped = set()
         for file, names in changed.items():
-            if file in stale:
-                continue
             for name in names:
                 key = f"{file}::{name}"
                 cases = index["functions"].get(key, [])
                 if not isinstance(cases, list) or not all(isinstance(c, str) and "::" in c for c in cases):
                     raise ValueError("Invalid cases")
-                current = {c for c in cases if c.partition("::")[0] not in stale}
+                current = {c for c in cases if file not in stale and c.partition("::")[0] not in stale}
+                if cases and not current:
+                    skipped.add(key)
                 if current:
                     result[key] = current
+        if skipped:
+            for key in sorted(skipped):
+                rows.append((*key.split("::", 1), "Source or test changed on the base", "Not checked"))
         rows.append(("Nightly", revision[:12], f"{len(result)} changed functions with history", "Index"))
         return result
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, RecursionError):
-        rows.append(("Nightly", "Missing, stale or invalid index", "Require explicit coverage", "Fallback"))
+        rows.append(
+            ("Nightly", "Missing, expired or invalid index", "Review affected functions manually", "Not checked")
+        )
         return {}
 
 

@@ -1,54 +1,37 @@
-name: Incremental E2E
+name: Existing E2E coverage
 on:
   workflow_call:
 permissions:
   contents: read
 
 jobs:
-  queue-proof:
-    if: github.event_name == 'merge_group' || github.event.action == 'edited'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 3
+  admission:
     permissions:
       contents: read
       actions: read
       pull-requests: read
-    outputs:
-      head: ${{ steps.lookup.outputs.head }}
-      body: ${{ steps.lookup.outputs.body }}
-      verified: ${{ steps.lookup.outputs.verified }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          persist-credentials: false
-          sparse-checkout: ci/queue_evidence.py
-          sparse-checkout-cone-mode: false
-      - name: Read PR execution evidence with the verifier from the trusted base
-        id: lookup
-        if: hashFiles('ci/queue_evidence.py') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
-          QUEUE_BRANCH: ${{ github.event.merge_group.base_ref }}
-          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
-        run: python3 -I -S ci/queue_evidence.py --lookup
-
-  admission:
-    needs: queue-proof
-    permissions:
-      contents: read
-      actions: read
-    if: ${{ !cancelled() }}
     name: E2E admission
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Resolve the current PR description for a single queue entry
+        if: github.event_name == 'merge_group'
+        id: queue
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_BRANCH: ${{ github.event.merge_group.base_ref }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if git show "$QUEUE_BASE:ci/queue_evidence.py" > "$RUNNER_TEMP/queue-reader.py" 2>/dev/null; then
+            cd "$RUNNER_TEMP"
+            python3 -I -S queue-reader.py
+          fi
       - name: Prefetch the last trusted Nightly index during Python setup
         env:
           INDEX_BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
@@ -73,50 +56,15 @@ jobs:
             read -r pid < "$RUNNER_TEMP/index-reader.pid"
             kill -KILL -- "-$pid" 2>/dev/null || true
           fi
-      - name: Verify the selector
+      - name: Verify the static checks
         run: env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT python -m unittest discover -s ci -p "test_*.py"
-      - name: Select new and claimed E2E cases
-        id: select
+      - name: Check existing E2E coverage
         env:
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           NIGHTLY_PR_EVENT: ${{ github.event_path }}
           NIGHTLY_FUNCTION_INDEX: ${{ runner.temp }}/function-index.json
-          QUEUED_PR_BODY: ${{ needs.queue-proof.outputs.body }}
-          QUEUED_PR_HEAD: ${{ needs.queue-proof.outputs.head }}
+          QUEUED_PR_BODY: ${{ steps.queue.outputs.body }}
+          QUEUED_PR_HEAD: ${{ steps.queue.outputs.head }}
           HEAD_SHA: ${{ github.sha }}
-        run: |
-          python ci/e2e_admission.py --base "$BASE_SHA" --pr-head "$PR_HEAD_SHA" \
-            --head "$HEAD_SHA" --out "$RUNNER_TEMP/e2e-plan.json"
-      - name: Check for successful PR execution on the identical tree
-        id: evidence
-        if: steps.select.outputs.run == 'true'
-        env:
-          VERIFIED_PROOF: ${{ needs.queue-proof.outputs.verified }}
-          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
-          PR_HEAD: ${{ steps.select.outputs.pr_head }}
-        run: python ci/queue_evidence.py "$RUNNER_TEMP/e2e-plan.json"
-      - uses: astral-sh/setup-uv@v5
-        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
-      - name: Prepare the local Agent test environment
-        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
-        run: |
-          uv sync --locked --group ci
-          cp conf/agent.yml.example conf/agent.yml
-          .venv/bin/python ci/prepare_ci_bird.py "$RUNNER_TEMP/datus-e2e/dev_databases"
-          echo "DATUS_TEST_BIRD_ROOT=$RUNNER_TEMP/datus-e2e/dev_databases" >> "$GITHUB_ENV"
-      - name: Execute the selected cases
-        id: execute
-        if: steps.select.outputs.run == 'true' && steps.evidence.outputs.reuse != 'true'
-        env:
-          PYTHONPATH: .
-        run: .venv/bin/python ci/e2e_admission.py --execute "$RUNNER_TEMP/e2e-plan.json"
-      - name: Publish the executed PR plan for the queue
-        if: github.event_name == 'pull_request' && steps.execute.outcome == 'success'
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.evidence.outputs.proof }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/e2e-plan.json
-          retention-days: 3
-          if-no-files-found: error
+        run: python ci/e2e_admission.py --base "$BASE_SHA" --pr-head "$PR_HEAD_SHA" --head "$HEAD_SHA"

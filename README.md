@@ -129,38 +129,22 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # Lin
 
 See [CLAUDE.md](CLAUDE.md) for development conventions, architecture patterns, and testing rules.
 
-### Incremental E2E admission
+### Existing E2E coverage
 
-The `E2E admission` check compares each pull request or merge group with its
-merge base. For a new flow, tool or route detected by the gate, add a pytest
-case and map it to the owning flow or rule in [coverage-groups](ci/harness/coverage-groups/).
-CI discovers [new group files](ci/harness/README.md#adding-coverage-groups) automatically.
-The gate runs selected local cases by ID and checks registration for cases that
-need a live provider. An empty selection starts no E2E suite.
-The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
+PRs and merge groups use the last usable main Nightly index to check existing
+coverage. When you change a covered function, update one of the tests listed
+for it in the Actions summary. New functions and functions with no observed
+calls have no requirement from this check. This job runs no product tests.
 
-A successful full Nightly on `main` records which passing tests called each product function.
-For observed functions, cite a matching ID from the Actions summary with `E2E-Covers`.
-The [function evidence guide](ci/acceptance-gate.md#how-function-evidence-works) explains
-the seven-day artifact and static fallback. No function list needs maintenance.
-
-**When to use `Nightly-Exempt`.** Give a reason for Python docstring edits outside protected operations.
-Documentation files and changes marked `Automatic` need no declaration.
-
-Put one standalone line in the PR description outside examples or comments.
-The gate checks every file again after each push. A reason applies only
-to eligible changes. For executable refactors, changed defaults or access
-rules, cite each matching case with `E2E-Covers` or add a test.
-Editing or removing a declaration refreshes admission.
-
-Commit trailers still work. Without a PR reason, each non-merge commit
-touching an exempt file must explain the exemption.
+For a behavior-preserving refactor, explain the unchanged behavior on one
+standalone line in the PR description. Reviewers should check the scope of
+every waiver. Sensitive changes still require a test update.
 
 ```text
-Nightly-Exempt: Clarify the pagination helper docstring. The default page size is unchanged.
+Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
 ```
 
-[Admission flow, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)
+[Admission rules, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)
 
 ### Developing a plugin
 

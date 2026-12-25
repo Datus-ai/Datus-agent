@@ -13,7 +13,7 @@ def declaration_lines(body):
     """Read standalone lines only. Template comments and fenced examples are inert."""
     fields = set()
     fence = ""
-    # A multi-line HTML example must not turn into a live waiver or citation.
+    # A multi-line HTML example must not turn into a live waiver.
     html = []
     tags = re.compile(r"<!--|--!?>|</?(?:pre|code)(?=[\s/>])[^>]*>")
     for line in (body or "").splitlines():
@@ -40,9 +40,9 @@ def declaration_lines(body):
                     html.append(name)
         if html or tokens:
             continue
-        match = re.fullmatch(r" {0,3}(Nightly-Exempt|E2E-Covers):[ \t]*(.*)", line, re.I)
+        match = re.fullmatch(r" {0,3}Nightly-Exempt:[ \t]*(.*)", line, re.I)
         if match:
-            fields.add((match[1].lower(), match[2].strip()))
+            fields.add(match[1].strip())
     return sorted(fields)
 
 
@@ -55,15 +55,11 @@ def relevant_edit(event):
     )
 
 
-def declarations(body):
-    fields = declaration_lines(body)
-    reasons = [text for key, text in fields if key == "nightly-exempt"]
-    claims = [text for key, text in fields if key == "e2e-covers"]
+def exemption(body):
+    reasons = declaration_lines(body)
     if len(reasons) > 1 or "" in reasons:
         raise ValueError("Use one Nightly-Exempt line with a specific reason")
-    if "" in claims:
-        raise ValueError("E2E-Covers requires one exact existing case ID per line")
-    return {"reason": next(iter(reasons), None), "claims": claims}
+    return reasons[0] if reasons else None
 
 
 def event_body():

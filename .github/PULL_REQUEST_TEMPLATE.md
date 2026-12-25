@@ -13,15 +13,11 @@
 <!-- What integration/nightly test cases were added or modified? If none, explain why. -->
 
 <!--
-For existing E2E coverage, copy one line per case outside this comment and replace the example ID.
-E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
-
-Files marked Automatic need no declaration. For Python docstring edits outside protected operations, give one reason outside this comment.
-Nightly-Exempt: Clarify the pagination helper docstring. The default page size is unchanged.
-
-For each function with Nightly history, cite a matching ID from the job summary, including its variant.
-Executable refactors, changed defaults and access rules still need evidence even without an index.
-Review the coverage summary after pushing or editing these lines.
+Check the Actions summary for existing E2E tests affected by this change.
+Update one matching test per covered function. For behavior-preserving refactors,
+explain the invariant on one standalone line outside this comment, for example
+Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
+Review the affected functions again after each push.
 -->
 
 ## Backport

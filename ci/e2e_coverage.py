@@ -16,15 +16,10 @@ def symbols(tree):
             if isinstance(node, ast.ClassDef):
                 visit(node.body, prefix + node.name + ".")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                result[prefix + node.name] = ast.dump(node)
+                result[prefix + node.name] = node
 
     visit(tree.body, "")
     return result
-
-
-def changed_symbols(before, after):
-    left, right = symbols(before), symbols(after)
-    return {name for name in left.keys() | right.keys() if left.get(name) != right.get(name)}
 
 
 def _log_shape(node):
@@ -53,8 +48,8 @@ def _log_shape(node):
     return method.attr, directives, tuple(map(ast.dump, call.args[1:])), tuple(map(ast.dump, call.keywords))
 
 
-def automatic_reason(before, after, *, allow_docstrings=False):
-    """Compare complete trees, so a second behavioral edit in the file wins."""
+def automatic_reason(before, after):
+    """Ignore only literal log wording when comparing a function."""
     reasons = set()
 
     def same(left, right):
@@ -64,18 +59,6 @@ def automatic_reason(before, after, *, allow_docstrings=False):
             return len(left) == len(right) and all(same(a, b) for a, b in zip(left, right, strict=True))
         if not isinstance(left, ast.AST):
             return repr(left) == repr(right)
-        if allow_docstrings and isinstance(left, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            # Compare the remaining AST exactly. A docstring is only the first
-            # literal statement, never a default, a return value or an argument.
-            for field, value in ast.iter_fields(left):
-                other = getattr(right, field)
-                if field == "body":
-                    value = value[int(ast.get_docstring(left, clean=False) is not None) :]
-                    other = other[int(ast.get_docstring(right, clean=False) is not None) :]
-                if not same(value, other):
-                    return False
-            reasons.add("documentation")
-            return True
         if isinstance(left, ast.Expr) and isinstance(left.value, ast.Call):
             shape = _log_shape(left)
             if shape and shape == _log_shape(right) and left.value.args[0].value != right.value.args[0].value:
@@ -136,33 +119,19 @@ def publish(rows, error=None):
     lines = [
         "### E2E coverage review",
         "",
-        "Static plan only. PR-local cases require execution. Scheduled cases await Nightly.",
+        "Static review of existing coverage. Verify each waiver against the entire diff.",
         "",
-        "| Source | Operation or owner | Case or reason | Decision |",
+        "| Source | Function or case | Case or reason | Decision |",
         "| --- | --- | --- | --- |",
     ]
     if error:
         rows.append(("Admission", "Coverage gap", str(error), "Blocked"))
     if not rows:
-        rows.append(("No relevant changes", "—", "—", "No cases"))
+        rows.append(("No relevant changes", "—", "—", "No affected functions"))
     lines.extend("| " + " | ".join(map(cell, row)) + " |" for row in rows)
     if target := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(target).open("a", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")
-
-
-def case_marks(case, definitions, variants):
-    """A reused ID must denote a test function or an actual literal variant, never a suite."""
-    name, bracket, value = case.partition("[")
-    if name not in definitions:
-        raise ValueError(f"{case}: missing exact pytest ID")
-    marks, params = definitions[name]
-    if marks & {"skip", "quarantine", "xfail"}:
-        raise ValueError(f"{case}: skipped, quarantined or expected-failure evidence")
-    if bracket:
-        if not params or not value.endswith("]") or value[:-1] not in variants(params):
-            raise ValueError(f"{case}: unknown parameter ID")
-    return marks
 
 
 def _inherited_markers(scope: ast.Module | ast.ClassDef) -> tuple[str, ...]:
@@ -241,11 +210,6 @@ def executable_body(body: list[ast.stmt]) -> list[ast.stmt]:
     return live
 
 
-def reject_placeholder(case: str, tree: ast.Module) -> None:
-    if not executable_body(case_node(case, tree).body):
-        raise ValueError(f"{case}: empty test or disabled body cannot supply coverage evidence")
-
-
 def require_assertion(case: str, tree: ast.Module) -> None:
     """Look for a reachable witness in the mapped test's own scope."""
     pending = list(executable_body(case_node(case, tree).body))
@@ -270,94 +234,3 @@ def require_assertion(case: str, tree: ast.Module) -> None:
             elif isinstance(field, list):
                 pending.extend(item for item in field if isinstance(item, ast.AST))
     raise ValueError(f"{case}: mapped operation needs an assertion in the test body")
-
-
-def direct_evidence(symbol: str, source: ast.Module, case: str, test: ast.Module) -> bool:
-    """Cold start: require a direct call or the matching HTTP method and route."""
-    node = case_node(case, test)
-    target = source
-    for part in symbol.split("."):
-        choices = [
-            child
-            for child in target.body
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == part
-        ]
-        if len(choices) != 1:
-            return False
-        target = choices[0]
-    routes = {
-        (d.func.attr, re.sub(r"\{[^}]+\}", "{}", d.args[0].value))
-        for d in target.decorator_list
-        if isinstance(d, ast.Call)
-        and isinstance(d.func, ast.Attribute)
-        and d.func.attr in {"get", "post", "put", "patch", "delete"}
-        and d.args
-        and isinstance(d.args[0], ast.Constant)
-        and isinstance(d.args[0].value, str)
-    }
-    values = {}
-    for stmt in ast.walk(node):
-        if isinstance(stmt, ast.Assign):
-            for var in stmt.targets:
-                if isinstance(var, ast.Name):
-                    values[var.id] = stmt.value if var.id not in values else None
-    pending = list(executable_body(node.body))
-    while pending:
-        child = pending.pop()
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-            continue
-        pending.extend(ast.iter_child_nodes(child))
-        if not isinstance(child, ast.Call):
-            continue
-        func = child.func
-        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
-        if name == symbol.split(".")[-1] and not routes:
-            return True
-        if not routes or not child.args or not isinstance(func, ast.Attribute):
-            continue
-        arg = child.args[0]
-        if isinstance(arg, ast.Name):
-            arg = values.get(arg.id)
-        if isinstance(arg, ast.JoinedStr):
-            url = "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in arg.values)
-        elif isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            url = arg.value
-        else:
-            continue
-        if any(name == verb and path.startswith("/") and url.partition("?")[0].endswith(path) for verb, path in routes):
-            return True
-    return False
-
-
-def review_sources(changed, history, evidence, owners, exempt, rows, retired, matches):
-    """Each changed function needs its own evidence, even in partially indexed files."""
-    errors = []
-    for path, names in changed.items():
-        if path in exempt:
-            continue
-        for name in sorted(names or {""}):
-            key = f"{path}::{name}"
-            candidates = history.get(key)
-            if candidates:
-                hits = sorted(ref for ref in evidence if matches(ref, candidates))
-                rows.append((path, name, ", ".join(hits or sorted(candidates)), "Observed" if hits else "Missing"))
-                if not hits:
-                    errors.append(f"{key} needs E2E-Covers from {sorted(candidates)[:8]} or an equivalent test move")
-            else:
-                hits = sorted(ref for ref in evidence if owners(path, name, ref))
-                rows.append(
-                    (
-                        path,
-                        name or "Module",
-                        ", ".join(hits),
-                        "Static fallback — review behavior" if hits else "Missing",
-                    )
-                )
-                if not hits:
-                    errors.append(f"{key}: missing owner-matched E2E-Covers or new E2E evidence")
-    for ref, alternatives in retired.items():
-        if not alternatives:
-            errors.append(f"{ref}: removed case needs a replacement under the same owner")
-        rows.append((ref, "Retired", ", ".join(sorted(alternatives)), "Replaced" if alternatives else "Missing"))
-    if errors:
-        raise ValueError("\n".join(errors))

@@ -92,9 +92,10 @@ Define each group name, flow ID and core node ID once. Rule IDs must be unique
 within their rule type. An unknown owner, repeated YAML key, duplicate ID or
 invalid file fails validation.
 
-New flows still need a matching new integration or E2E case. PR admission reads
-each revision from Git, including older single-file bases. See the [PR evidence guide](../acceptance-gate.md#how-to-show-coverage-in-a-pr)
-for function evidence, case IDs and exemption scope. Run the following check from the repository root before pushing.
+Groups define ownership and suite selection. The [static E2E review](../acceptance-gate.md#pr-admission-flow)
+uses Nightly calls for existing functions and checks the registry when existing
+tests are removed or disabled. Adding a flow does not require a new test in this
+check. Validate the registry from the repository root before pushing.
 
 ```sh
 uv run --no-project --with pyyaml python ci/harness/validate_coverage_map.py --strict
@@ -325,27 +326,13 @@ job names so skipped jobs cannot compete with the real PR check contexts.
 
 Merge Queue checks the generated tool catalog and the assembled coverage map
 on the merged tree. The consistency job needs only PyYAML and records both
-results in `ci/merge-queue-results.json`. A separate E2E admission job validates
-function evidence and recomputes the plan on the merged tree. For squash
-merges, an isolated job reads the verifier from the queue base. It checks
-the live queue ref against the event commit and verifies the entry's base
-and PR revision before returning a pinned SHA. The admission job also has Actions
-read access to prefetch the Nightly index. Only the trusted base reader
-receives the token in that job. The selector fetches the exact SHA and
-uses the PR description and original commit trailers only if the merge
-reproduces the queue tree. If the
-base lacks the verifier or recovery fails, the selector validates the queue
-commits' own trailers using the usual per-file rules. A squash that drops
-the only valid declaration may still require a new case or a corrected trailer.
-
-Local cases may reuse a
-successful PR execution with the same PR head, base commit, merged tree and
-plan digest. Admission checks the latest matching workflow run, execution
-step and unexpired plan artifact for that attempt. If evidence is missing,
-the queue runs the selected local cases. Both jobs must pass for the
-required `Merge Queue Gate` check to succeed. Native packages, real services and model quality remain owned by
-Nightly, dedicated acceptance and release validation. PR plan artifacts expire after three days. Queue failures remain visible through GitHub checks and run artifacts;
-automatic PR failure comments and Feishu notifications are no longer sent.
+results in `ci/merge-queue-results.json`. E2E admission separately compares the
+queue tree with its base. It accepts the current PR exemption only when the
+active queue entry matches the PR and reproduces the same tree. Both checks
+must pass for the queue gate. Admission runs no pytest cases and needs no PR
+execution artifacts. Only readers from the base revision receive credentials
+for queue metadata and Nightly artifacts. The separate PR coverage harness,
+Nightly and release validation retain their own suites.
 
 ## SQL policy host acceptance
 

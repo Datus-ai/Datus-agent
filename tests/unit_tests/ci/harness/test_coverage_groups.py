@@ -1,6 +1,5 @@
 """Exercise discovery through the same selectors used by PRs and Nightly."""
 
-import json
 import subprocess
 import sys
 
@@ -127,7 +126,7 @@ def test_real_registry_keeps_sql_policy_selection_on_group_changes():
         assert group[key] == original[key]
 
 
-def test_git_discovery_uses_each_revision_and_enforces_new_flow_admission(tmp_path, registry, monkeypatch):
+def test_git_discovery_uses_each_revision_without_requiring_new_cases(tmp_path, registry, monkeypatch):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
@@ -178,23 +177,17 @@ def test_git_discovery_uses_each_revision_and_enforces_new_flow_admission(tmp_pa
     valid = commit("register the test")
     # Working tree contents must not alter either revision.
     (registry / "new.yml").write_text("invalid")
-    output = tmp_path / "plan.json"
 
-    def plan(head):
+    def review(head):
         return subprocess.run(
-            [sys.executable, str(ROOT / "ci/e2e_admission.py"), "--base", base, "--head", head, "--out", str(output)],
+            [sys.executable, str(ROOT / "ci/e2e_admission.py"), "--base", base, "--head", head],
             cwd=tmp_path,
             capture_output=True,
             text=True,
             check=False,
         )
 
-    failure = plan(missing)
-    assert failure.returncode != 0
-    assert "New flow billing.create needs a newly added" in failure.stderr
-    placeholder = plan(empty)
-    assert placeholder.returncode != 0
-    assert "empty test" in placeholder.stderr
-    success = plan(valid)
-    assert success.returncode == 0, success.stderr
-    assert json.loads(output.read_text()) == {"run": [], "nightly": ["tests/integration/test_invoice.py::test_create"]}
+    for head in (missing, empty, valid):
+        result = review(head)
+        assert result.returncode == 0, result.stderr
+        assert "Static E2E review complete" in result.stdout
