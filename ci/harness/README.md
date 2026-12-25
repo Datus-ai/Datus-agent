@@ -309,22 +309,15 @@ Ordinary CI leaves select their exact CI tests; unknown CI leaves retain the CI
 package. Selector/runner/shared-fixture changes retain CI regression and the
 runtime core. The selection artifact records owners, targets, integration groups
 and broadening reasons. Classification uses paths and contents regardless of
-the PR title. PR validation always publishes the stable
-`format-check / format-check` and `run-coverage / coverage` contexts, including on
-title/body edits and base-branch changes. Metadata-only edits first run a
-read-only evidence check. Successful reuse skips dependency installation and
-Ruff/pytest. The verifier requires the same head SHA, PR number, base
-branch and base commit SHA. It selects the latest real Code Quality validation
-run and accepts only the matching job's successful outcome. Pending results
-are awaited; failed, cancelled or skipped validation cannot become green. The evidence wait
-is bounded to the existing one-hour test-command budget. Code pushes and
-base-branch changes always run real validation. Test selection, diff coverage
-and the product-test plan all use the base commit SHA recorded in that run,
-rather than a moving branch tip. If no real validation exists for that head and
-base, such as after the base advances, the metadata run performs fresh
-validation. Later edits can reuse that actual validation, but evidence-only
-copies never become sources. Missing or invalid base SHAs and API errors fail closed.
-Metadata-only events never cancel that validation.
+the PR title.
+
+[Code Quality](../../.github/workflows/code-quality.yml) publishes the
+`format-check / format-check` and `run-coverage / coverage` contexts on open,
+reopen and synchronize. [PR coverage declarations](../../.github/workflows/pr-declarations.yml)
+handles edits separately. It refreshes E2E admission and the PR queue gate
+when declarations or the base branch change. Editing the PR does not start
+the format and coverage jobs. See the [admission flow and reviewer checklist](../acceptance-gate.md#pr-admission-flow).
+
 Test Audit runs on PR events only; merge groups do not launch an audit job.
 Merge-queue quality contexts live in `merge-queue.yml`, which does not handle PR
 events. They run only on `merge_group`; manual dispatches use distinct, non-required
@@ -338,7 +331,8 @@ merges, an isolated job reads the verifier from the queue base. It checks
 the live queue ref against the event commit and verifies the entry's base
 and PR revision before returning a pinned SHA. Only that job has Actions
 read access within E2E admission. The selector fetches the exact SHA and
-recovers its trailers only if the merge reproduces the queue tree. If the
+uses the PR description and original commit trailers only if the merge
+reproduces the queue tree. If the
 base lacks the verifier or recovery fails, the selector validates the queue
 commits' own trailers using the usual per-file rules. A squash that drops
 the only valid declaration may still require a new case or a corrected trailer.

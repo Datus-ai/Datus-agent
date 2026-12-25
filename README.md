@@ -146,8 +146,10 @@ Documentation-only edits need no trailer.
 Put one standalone line in the PR description, outside comments and code
 blocks. Give a specific reason that covers the whole PR, including follow-up
 commits. Cite existing cases with one `E2E-Covers` line per exact ID.
-Changing or removing declarations refreshes admission. Mapped operations
-and detected access changes still need evidence. Scheduled runs are unchanged.
+Editing declarations refreshes admission. Check every file
+after a push. Remove the PR exemption if a later commit changes behavior.
+Mapped operations and access changes still need evidence. Scheduled runs
+are unchanged.
 
 Commit trailers still work. Without a PR reason, each non-merge commit
 touching an exempt file must explain the exemption.
@@ -156,7 +158,7 @@ touching an exempt file must explain the exemption.
 Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
 ```
 
-[Detailed admission rules](ci/acceptance-gate.md)
+[Admission flow, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)
 
 ### Developing a plugin
 

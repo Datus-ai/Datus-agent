@@ -136,13 +136,15 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # 格
 
 **何时可以豁免。** 例如，拆分内部函数且工具的输入、输出和副作用都保持一致。新增工具或改变 Agent 的对外行为通常需要覆盖。纯文档改动无需填写豁免。
 
-在 PR 描述正文中单独写一行具体理由，即可覆盖整个 PR 和后续提交。引用已有用例时，每个精确的 pytest ID 单写一行 `E2E-Covers`。修改或删除声明会重新检查。注释和代码块中的示例不会生效。未写 PR 级豁免时，仍按每个非合并提交的 trailer 判断。已绑定的操作、权限变更和新增工具仍需用例，定时任务照常运行。
+在 PR 描述正文中单独写一行具体理由，即可覆盖整个 PR 和后续提交。引用已有用例时，每个精确的 pytest ID 单写一行 `E2E-Covers`。修改或删除声明会重新检查。示例请放在 Markdown 围栏代码块或 HTML 注释中，避免使用 `<pre>`。未写 PR 级豁免时，仍按每个非合并提交的 trailer 判断。已绑定的操作、权限变更和新增工具仍需用例，定时任务照常运行。
 
 ```text
 Nightly-Exempt: 接受的参数、默认值和工具返回结果均保持一致。
 ```
 
-[详细准入规则](ci/acceptance-gate.md)
+**提交后如何复核**  打开 Actions 的 `E2E coverage review`，逐项检查 `Automatic` 和 `Exempt`。如果追加提交改变了业务行为，删除整份 PR 的豁免，并补上对应的用例。确认用例能执行到相关断言。标为 `Nightly` 的用例留到定时任务运行，PR 阶段只核对登记和调度。
+
+[准入流程、复核清单与本地重放](ci/acceptance-gate.md#pr-admission-flow)
 
 ### 开发 Plugin
 

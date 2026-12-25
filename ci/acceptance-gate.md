@@ -42,6 +42,83 @@ Cross-repository harness ownership is tracked separately in
 `ci/cross-repo-harness.md`. Datus-agent merge queue acceptance should not replace
 adapter-owned Docker or package/build gates.
 
+### PR admission flow
+
+[Code Quality](../.github/workflows/code-quality.yml) checks a PR when it opens,
+reopens or receives a push. It verifies the PR head against the test merge's
+second parent and uses the first parent as the comparison base.
+[PR coverage declarations](../.github/workflows/pr-declarations.yml) handles
+edits. Retargeting the PR or adding, changing or removing a declaration reruns
+E2E admission. An unrelated title or description edit leaves the earlier
+required results in place.
+
+```mermaid
+flowchart TD
+    A[Compare the merged tree with its base] --> B[Check flows, operation bindings and retired tests]
+    B --> C[Review each changed Python file and declared case]
+    C --> D{Any missing evidence?}
+    D -->|Yes| E[Block the Merge Queue Gate]
+    D -->|No| F[Build the E2E plan]
+    F --> G[Local IDs must pass or match verified execution]
+    F --> H[Check live case registration and schedule]
+    H -.-> I[Scheduled Nightly runs live cases]
+```
+
+Read **E2E coverage review** in the job summary. An empty plan starts no
+incremental E2E tests. Format, unit coverage and queue consistency have
+separate checks. [Queue verification](harness/README.md#pr-routing-and-merge-queue)
+rebuilds the plan on the merged tree and reruns local cases if proof is missing.
+
+**Example.** A change to `rename_session` needs the rename case below.
+The delete case alone cannot satisfy that operation. If the same PR changes
+history pagination, review the pagination behavior separately. An integration rule identifies
+the owner. Read the test to verify which assertions cover the change.
+
+#### Before approving
+
+Start with the coverage summary for the latest push and description.
+If a change is missing or incorrectly exempted, remove the exemption and
+cite a matching case with `E2E-Covers` or add a test. Check the updated
+summary before approving.
+
+- Check the full diff after each push. A single PR reason applies to every
+  eligible file, including later commits. Remove it when the PR grows to
+  include behavior changes. Check each `Automatic` and `Exempt` decision.
+- Review project and user boundaries, role defaults and access changes
+  even when the gate accepts an exemption. The detector relies on syntax
+  and names, so it can miss a change in meaning.
+- Confirm that changed and cited tests still run and reach the relevant
+  assertions. Check for unconditional skips and early returns. A registered
+  ID or a listed test alone does not establish execution.
+- Put examples in fenced Markdown blocks or HTML comments. Avoid HTML
+  `<pre>` blocks, whose contents can be read as active declarations.
+
+#### Replay a PR description locally
+
+From the repository root on the PR branch, fetch the target and read the
+current description using GitHub CLI. This example targets `main`. Substitute
+the actual target for a release PR. The local comparison uses committed
+`HEAD`, so it can differ from GitHub's test merge. Without the event file
+the selector sees only Git trailers.
+
+```bash
+(
+  set -eu
+  git fetch origin main
+  event=$(mktemp)
+  summary=$(mktemp)
+  trap 'rm -f "$event" "$summary"' EXIT
+  gh pr view --json body --jq '{pull_request: {body: .body}}' > "$event"
+  export GITHUB_EVENT_NAME=pull_request NIGHTLY_PR_EVENT="$event"
+  export GITHUB_STEP_SUMMARY="$summary"
+  python ci/e2e_admission.py --base origin/main --head HEAD --out /tmp/e2e-plan.json
+  cat "$GITHUB_STEP_SUMMARY"
+)
+```
+
+On success, the command prints the plan and the review table without
+executing tests. Inspect `run` for local cases and `nightly` for deferred cases.
+
 ### How to show coverage in a PR
 
 For changes under `datus/`, add a matching integration or E2E test.
@@ -98,5 +175,4 @@ Review the E2E coverage table in the Actions summary. PR-local cases must
 execute and pass. Scheduled evidence is checked statically and runs during
 Nightly. For suites excluded from broad daily collection, check that the
 dedicated pytest command in `ci/run-nightly-tests.sh` selects the cited case.
-Reproduce the plan with
-`python ci/e2e_admission.py --base origin/main --head HEAD --out /tmp/e2e-plan.json`.
+See [local replay](#replay-a-pr-description-locally) to include PR declarations.
