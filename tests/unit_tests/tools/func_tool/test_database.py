@@ -4749,6 +4749,12 @@ class TestDatasourceTableScopes:
         assert denied_tables
         assert all(name.endswith("orders") for name in denied_tables)
 
+    def test_show_columns_uses_the_routed_scope(self, scoped_tool):
+        tool, _ = scoped_tool
+        connector = tool._get_connector("mysql")
+        assert tool._check_sql_table_scope("SHOW FULL FIELDS FROM orders IN sales", connector) == []
+        assert tool._check_sql_table_scope("SHOW COLUMNS FROM orders FROM analytics", connector) == ["analytics.orders"]
+
     def test_secondary_metadata_uses_its_own_scope(self, scoped_tool):
         """Restrict secondary-source schema metadata using that source's grouped scope."""
         tool, connectors = scoped_tool
@@ -4768,6 +4774,21 @@ class TestDatasourceTableScopes:
         tool, _ = scoped_tool
         with pytest.raises(DatusException, match="scoped context"):
             tool.connector_for_execution_context({"datasource": "unrelated", "database": "private"})
+
+
+@pytest.mark.parametrize("sql", ["SHOW TABLES", "SHOW CREATE TABLE hr.salary", "PRAGMA table_list", "EXPLAIN ???"])
+def test_no_table_scope_skips_sql_scope_analysis(sql):
+    tool = DBFuncTool(Mock(dialect="sqlite"))
+    assert tool._check_sql_table_scope(sql) == []
+
+
+def test_additional_scope_restricts_metadata_even_with_a_wildcard_primary_scope():
+    connector = Mock(dialect="sqlite", database_name="main")
+    tool = DBFuncTool(connector, scoped_tables={"*"}, additional_scoped_tables={"main.orders"})
+    assert tool._check_sql_table_scope("PRAGMA table_info(orders)") == []
+    assert tool._check_sql_table_scope("PRAGMA table_info(salary)") == ["salary"]
+    with pytest.raises(ValueError, match="list_tables.*describe_table"):
+        tool._check_sql_table_scope("PRAGMA table_list")
 
 
 @pytest.mark.ci

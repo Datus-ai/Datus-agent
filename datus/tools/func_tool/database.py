@@ -1489,36 +1489,43 @@ class DBFuncTool(BulkQueryTools):
         scope_groups = self._table_scope_groups(routed_connector)
         if not any(scope_groups):
             return []
-        from datus.utils.sql_utils import extract_table_names_for_scope
+        from datus.utils.sql_utils import extract_table_names_for_scope, table_name_field_order
 
         dialect = getattr(routed_connector, "dialect", "") or ""
-        table_names = extract_table_names_for_scope(sql, dialect=dialect)
-        if not table_names:
-            return []  # Table-free statements such as SHOW have no table scope to check.
         out_of_scope: List[str] = []
-        analyzer_getter = getattr(connector_registry, "get_sql_analyzer", None)
-        native_analysis = callable(analyzer_getter) and analyzer_getter(dialect) is not None
-        for name in table_names:
-            coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
-            if native_analysis:
-                unresolved = [
-                    field
-                    for field in self._determine_field_order(routed_connector)
-                    if field != "table" and not getattr(coordinate, field)
-                ]
-                for patterns in scope_groups:
-                    candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
-                    if candidates and not any(
-                        all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
-                    ):
-                        field = next(
-                            field
-                            for field in unresolved
-                            if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
-                        )
-                        raise ValueError(
-                            f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
-                        )
+        for target in extract_table_names_for_scope(sql, dialect=dialect):
+            if isinstance(target, tuple):
+                # Metadata tokens are already decoded. A dot inside one token is literal.
+                fields = table_name_field_order(dialect)
+                if len(target) > len(fields):
+                    raise ValueError("Too many SQL qualifiers for this dialect. Use list_tables or describe_table.")
+                parts = dict(zip(fields[-len(target) :], target))
+                coordinate = TableCoordinate(
+                    **{
+                        field: parts.get(f"{field}_name") or self._default_field_value(field, "", routed_connector)
+                        for field in ("catalog", "database", "schema")
+                    },
+                    table=parts["table_name"],
+                )
+                name = ".".join(target)
+            else:
+                name = target
+                coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
+
+            unresolved = [field for field in ("catalog", "database", "schema") if not getattr(coordinate, field)]
+            for patterns in scope_groups:
+                candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
+                if candidates and not any(
+                    all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
+                ):
+                    field = next(
+                        field
+                        for field in unresolved
+                        if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
+                    )
+                    raise ValueError(
+                        f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
+                    )
             if not self._table_matches_scope(coordinate, routed_connector):
                 out_of_scope.append(name)
         return out_of_scope

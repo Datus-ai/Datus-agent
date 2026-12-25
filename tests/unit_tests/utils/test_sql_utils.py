@@ -17,6 +17,7 @@ from datus.utils.sql_utils import (
     _metadata_pattern,
     deployment_read_only_refusal,
     extract_table_names,
+    extract_table_names_for_scope,
     format_sql_to_pretty,
     is_single_statement,
     looks_like_sql_file_ref,
@@ -617,6 +618,130 @@ def test_parse_sqlite_select():
     THEN NULL ELSE COUNT(atom_id) END) AS ratio, label FROM SubQuery GROUP BY label"""
     tables = extract_table_names(sql, dialect=DBType.SQLITE)
     assert set(tables) == {"atom", "molecule"}
+
+
+@pytest.mark.parametrize(
+    "dialect, sql",
+    [
+        ("mysql", "SHOW TABLES"),
+        ("mysql", "SHOW VIEWS"),
+        ("starrocks", "SHOW DATABASES"),
+        ("trino", "SHOW MATERIALIZED VIEWS"),
+        ("mysql", "SHOW TABLE STATUS"),
+        ("hive", "SHOW PARTITIONS FROM"),
+        ("hive", "SHOW TBLPROPERTIES"),
+        ("hive", "DESCRIBE HISTORY"),
+        ("hive", "DESCRIBE HISTORY sales.orders"),
+        ("hive", "DESCRIBE sales.orders foo"),
+        ("hive", "DESC EXTENDED FORMATTED sales.orders"),
+        ("hive", "DESC TABLE EXTENDED"),
+        ("mysql", "SHOW CREATE VIEW db1.v FROM db2"),
+        ("starrocks", "SHOW CREATE MATERIALIZED VIEW db1.mv IN db2"),
+        ("mysql", "SHOW INDEX FROM db1.t FROM db2"),
+        ("mysql", "SHOW KEYS IN `db1`.`a.b` IN db2"),
+        ("mysql", "SHOW INDEXES FROM sales.orders LIKE 'phone'"),
+        ("mysql", "SHOW CREATE TABLE db1.t FROM db2"),
+        ("mysql", "SHOW COLUMNS FROM db1.t FROM db2"),
+        ("mysql", "SHOW FULL FIELDS IN db1.t IN db2"),
+        ("snowflake", "SHOW COLUMNS IN TABLE db1.t FROM db2"),
+        ("snowflake", "SHOW COLUMNS IN TABLE"),
+        ("snowflake", "SHOW COLUMNS IN SCHEMA sales"),
+        ("snowflake", "SHOW COLUMNS IN DATABASE sales"),
+        ("snowflake", "SHOW COLUMNS IN ACCOUNT"),
+        ("duckdb", "DESCRIBE"),
+        ("duckdb", "DESCRIBE SELECT"),
+        ("duckdb", "DESC (SELECT)"),
+        ("duckdb", "DESCRIBE SELECT * FROM"),
+        ("duckdb", "DESCRIBE WITH c AS (SELECT 1) DELETE FROM hr.salary"),
+        ("mysql", "SHOW COLUMNS FROM sales.orders LIKE 1"),
+        ("mysql", "SHOW COLUMNS FROM sales.orders LIKE 'phone' LIMIT 1"),
+        ("mysql", "SHOW CREATE TABLE sales.orders LIKE 'phone'"),
+        ("sqlite", "PRAGMA table_list"),
+        ("sqlite", "PRAGMA database_list"),
+        ("sqlite", "PRAGMA table_info=t"),
+        ("sqlite", "PRAGMA aux.table_xinfo='orders'"),
+        ("postgres", "VACUUM sales.orders"),
+    ],
+)
+def test_sql_scope_rejects_ambiguous_metadata_and_commands(dialect, sql):
+    with pytest.raises(ValueError, match="list_tables.*describe_table"):
+        extract_table_names_for_scope(sql, dialect)
+
+
+def test_sql_scope_preserves_show_fields_target_with_like_pattern():
+    sql = "SHOW FULL FIELDS FROM `orders.daily` IN sales LIKE 'phone%'"
+    assert extract_table_names_for_scope(sql, "starrocks") == [("sales", "orders.daily")]
+
+
+@pytest.mark.parametrize(
+    "dialect, sql",
+    [
+        ("mysql", "SHOW CREATE VIEW `sales`.`orders.daily`"),
+        ("mysql", "SHOW FIELDS IN `orders.daily` FROM sales LIKE 'phone%'"),
+        ("mysql", "SHOW FULL FIELDS IN sales.`orders.daily`"),
+        ("snowflake", 'SHOW FULL COLUMNS IN TABLE sales."orders.daily"'),
+        ("starrocks", "SHOW CREATE MATERIALIZED VIEW sales.`orders.daily`"),
+        ("mysql", "SHOW INDEX IN `orders.daily` FROM sales"),
+        ("mysql", "SHOW INDEXES FROM `orders.daily` IN sales"),
+        ("mysql", "SHOW KEYS IN sales.`orders.daily`"),
+        ("starrocks", "SHOW PARTITIONS FROM sales.`orders.daily`"),
+        ("hive", "SHOW PARTITIONS sales.`orders.daily`"),
+        ("hive", "SHOW TBLPROPERTIES sales.`orders.daily`"),
+        ("hive", "DESCRIBE TABLE EXTENDED sales.`orders.daily`"),
+        ("hive", "DESC FORMATTED TABLE sales.`orders.daily`"),
+    ],
+)
+def test_sql_scope_preserves_quoted_metadata_targets(dialect, sql):
+    assert extract_table_names_for_scope(sql, dialect) == [("sales", "orders.daily")]
+
+
+@pytest.mark.parametrize("namespace", ["history", "extended", "formatted", "select"])
+def test_describe_does_not_consume_a_namespace_as_a_modifier(namespace):
+    assert extract_table_names_for_scope(f"DESCRIBE {namespace}.orders", "hive") == [(namespace, "orders")]
+    assert extract_table_names_for_scope(f"DESC TABLE {namespace}.orders", "hive") == [(namespace, "orders")]
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("DESCRIBE SELECT * FROM sales.orders", ["sales.orders"]),
+        ("DESCRIBE SELECT * FROM hr.salary", ["hr.salary"]),
+        ("DESCRIBE WITH cte AS (SELECT * FROM hr.salary) SELECT * FROM cte", ["hr.salary"]),
+        ("DESC FROM sales.orders", ["sales.orders"]),
+        ("DESCRIBE (SELECT * FROM hr.salary)", ["hr.salary"]),
+        ("DESCRIBE VALUES (1)", []),
+        ("DESCRIBE SELECT 1", []),
+    ],
+)
+def test_describe_query_scope_checks_physical_tables(sql, expected):
+    assert extract_table_names_for_scope(sql, "duckdb") == expected
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT 1", "SELECT CURRENT_DATABASE()", "WITH q AS (SELECT 1) SELECT * FROM q", "VALUES (1)"],
+)
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_sql_scope_allows_table_free_queries(sql, dialect):
+    assert extract_table_names_for_scope(sql, dialect) == []
+
+
+@pytest.mark.parametrize(
+    "dialect, sql",
+    [
+        ("postgres", "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM hr.salary"),
+        ("mysql", "EXPLAIN SELECT * FROM hr.salary; -- plan"),
+        ("sqlite", "EXPLAIN QUERY PLAN WITH q AS (SELECT * FROM hr.salary) SELECT * FROM q"),
+    ],
+)
+def test_sql_scope_checks_explained_physical_tables(dialect, sql):
+    assert extract_table_names_for_scope(sql, dialect) == ["hr.salary"]
+
+
+@pytest.mark.parametrize("sql", ["EXPLAIN SELECT * FROM", "EXPLAIN SELECT", "EXPLAIN nonsense", "EXPLAIN SHOW TABLES"])
+def test_sql_scope_rejects_unresolved_explain(sql):
+    with pytest.raises(ValueError):
+        extract_table_names_for_scope(sql, "postgres")
 
 
 def test_extract_table_names():

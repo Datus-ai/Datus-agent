@@ -632,11 +632,67 @@ class TestDBFuncTool:
         assert result.success == 1
         mock_connector.execute_query.assert_called_once()
 
-    def test_read_query_allows_show_statements_with_scope(self, scoped_db_func_tool, mock_connector):
-        """SHOW/DESCRIBE statements should pass even with scope (no table refs to parse)."""
-        mock_connector.execute_query.return_value = Mock(success=True, sql_return=[{"table": "orders"}])
-        result = scoped_db_func_tool.read_query("SHOW TABLES")
-        assert result.success == 1
+    @pytest.mark.parametrize("sql", ["SHOW TABLES", "SHOW MATERIALIZED VIEWS", "SHOW TABLE STATUS"])
+    def test_read_query_rejects_listings_with_scope(self, scoped_db_func_tool, mock_connector, sql):
+        result = scoped_db_func_tool.read_query(sql)
+        assert result.success == 0
+        assert "list_tables" in result.error and "describe_table" in result.error
+        mock_connector.execute_query.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SHOW TABLES",
+            "SHOW CREATE TABLE hr.salary",
+            "SHOW DATABASES",
+            "SHOW MATERIALIZED VIEWS",
+            "SHOW TABLE STATUS",
+        ],
+    )
+    def test_read_query_allows_show_without_scope(self, db_func_tool, mock_connector, sql):
+        result = db_func_tool.read_query(sql)
+        assert result.success == 1, result.error
+        mock_connector.execute_query.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SHOW CREATE TABLE sales.orders",
+            "SHOW COLUMNS FROM sales.orders LIKE 'phone'",
+            "SHOW FULL COLUMNS FROM orders FROM sales LIKE 'phone'",
+            "SHOW FIELDS FROM sales.orders LIKE 'phone%'",
+            "SHOW INDEX FROM orders IN sales WHERE x IN (SELECT y FROM sales.items)",
+            "SHOW COLUMNS FROM sales.orders WHERE x IN (SELECT y FROM sales.items); -- filter",
+        ],
+    )
+    def test_read_query_executes_in_scope_metadata(self, monkeypatch, mock_connector, sql):
+        monkeypatch.setitem(connector_registry._capabilities, "mysql", {"database"})
+        mock_connector.dialect = "mysql"
+        result = DBFuncTool(mock_connector, scoped_tables={"sales.*"}).read_query(sql)
+        assert result.success == 1, result.error
+        mock_connector.execute_query.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SHOW CREATE TABLE hr.salary",
+            "SHOW COLUMNS FROM hr.salary",
+            "SHOW COLUMNS FROM hr.salary LIKE 'phone'",
+            "SHOW COLUMNS IN sales.orders WHERE x IN (SELECT y FROM hr.salary)",
+            "SHOW INDEXES FROM salary FROM hr WHERE x IN (SELECT y FROM sales.orders)",
+            "SHOW KEYS IN sales.orders WHERE x IN (SELECT y FROM hr.salary)",
+            "SHOW COLUMNS FROM salary FROM hr",
+            "SHOW COLUMNS FROM hr.salary WHERE x IN (SELECT y FROM sales.orders)",
+            "SHOW COLUMNS FROM sales.orders WHERE x IN (SELECT y FROM hr.salary)",
+        ],
+    )
+    def test_read_query_blocks_out_of_scope_metadata(self, monkeypatch, mock_connector, sql):
+        monkeypatch.setitem(connector_registry._capabilities, "mysql", {"database"})
+        mock_connector.dialect = "mysql"
+        result = DBFuncTool(mock_connector, scoped_tables={"sales.*"}).read_query(sql)
+        assert result.success == 0
+        assert "hr.salary" in result.error
+        mock_connector.execute_query.assert_not_called()
 
     def test_read_query_no_scope_allows_any_query(self, db_func_tool, mock_connector):
         """Unscoped tool should allow queries on any table."""
@@ -1021,11 +1077,11 @@ class TestScopedContextFromSubAgentConfig:
         assert "outside scoped context" in result.error
         mock_connector.execute_query.assert_not_called()
 
-    def test_read_query_show_allowed(self, scoped_tool, mock_connector):
-        """SHOW statements should be allowed even with scoped context."""
-        mock_connector.execute_query.return_value = Mock(success=True, sql_return=[{"table": "orders"}])
+    def test_read_query_sub_agent_scope_rejects_show_tables(self, scoped_tool, mock_connector):
         result = scoped_tool.read_query("SHOW TABLES")
-        assert result.success == 1
+        assert result.success == 0
+        assert "list_tables" in result.error
+        mock_connector.execute_query.assert_not_called()
 
 
 class TestCheckSqlTableScopeDialects:
@@ -1035,13 +1091,117 @@ class TestCheckSqlTableScopeDialects:
     def _make_tool(monkeypatch, dialect, capabilities, scoped_tables, **kw):
         from datus_db_core import connector_registry
 
-        monkeypatch.setitem(connector_registry._capabilities, dialect, capabilities)
+        monkeypatch.setitem(connector_registry._capabilities, connector_registry._resolve_key(dialect), capabilities)
         connector = Mock()
         connector.dialect = dialect
         connector.catalog_name = kw.get("catalog_name", "")
         connector.database_name = kw.get("database_name", "")
         connector.schema_name = kw.get("schema_name", "")
         return DBFuncTool(connector, scoped_tables=scoped_tables)
+
+    @pytest.mark.parametrize(
+        "dialect, capabilities",
+        [
+            ("starrocks", {"catalog", "database"}),
+            ("mysql", {"database"}),
+            ("trino", {"catalog", "schema"}),
+            ("clickhouse", {"database"}),
+            ("hive", {"database"}),
+        ],
+    )
+    def test_structure_reads_check_the_named_object(self, monkeypatch, dialect, capabilities):
+        tool = self._make_tool(monkeypatch, dialect, capabilities, {"sales.*"})
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE sales.orders") == []
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE hr.salary") == ["hr.salary"]
+        assert tool._check_sql_table_scope("DESCRIBE TABLE sales.orders") == []
+        assert tool._check_sql_table_scope("DESC hr.salary") == ["hr.salary"]
+
+    @pytest.mark.parametrize(
+        "dialect, prefix",
+        [
+            ("mysql", "SHOW CREATE VIEW"),
+            ("starrocks", "SHOW CREATE MATERIALIZED VIEW"),
+            ("mysql", "SHOW INDEX FROM"),
+            ("mysql", "SHOW INDEXES IN"),
+            ("mysql", "SHOW KEYS FROM"),
+            ("hive", "SHOW PARTITIONS"),
+            ("starrocks", "SHOW PARTITIONS FROM"),
+            ("hive", "SHOW TBLPROPERTIES"),
+            ("hive", "DESCRIBE EXTENDED"),
+            ("hive", "DESC FORMATTED"),
+            ("hive", "DESCRIBE TABLE FORMATTED"),
+            ("hive", "DESC EXTENDED TABLE"),
+        ],
+    )
+    def test_metadata_scope_checks_each_object_before_execution(self, monkeypatch, dialect, prefix):
+        capabilities = {"catalog", "database"} if dialect == "starrocks" else {"database"}
+        tool = self._make_tool(monkeypatch, dialect, capabilities, {"sales.*"})
+        assert tool._check_sql_table_scope(f"{prefix} sales.orders") == []
+        assert tool._check_sql_table_scope(f"{prefix} hr.`sales.orders`") == ["hr.sales.orders"]
+
+    @pytest.mark.parametrize(
+        "dialect, prefix",
+        [
+            ("mysql", "SHOW COLUMNS IN"),
+            ("mysql", "SHOW FULL COLUMNS IN"),
+            ("snowflake", "SHOW COLUMNS IN TABLE"),
+            ("snowflake", "SHOW FULL COLUMNS IN TABLE"),
+        ],
+    )
+    def test_show_columns_in_checks_the_named_table(self, monkeypatch, dialect, prefix):
+        capabilities = {"database", "schema"} if dialect == "snowflake" else {"database"}
+        tool = self._make_tool(monkeypatch, dialect, capabilities, {"sales.*"})
+        assert tool._check_sql_table_scope(f"{prefix} sales.orders") == []
+        assert tool._check_sql_table_scope(f"{prefix} hr.salary") == ["hr.salary"]
+
+    def test_describe_query_respects_table_scope(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "duckdb", {"database", "schema"}, {"sales.*"})
+        assert tool._check_sql_table_scope("DESCRIBE SELECT 1") == []
+        assert tool._check_sql_table_scope("DESCRIBE SELECT * FROM sales.orders") == []
+        assert tool._check_sql_table_scope("DESCRIBE SELECT * FROM hr.salary") == ["hr.salary"]
+        sql = "DESCRIBE WITH cte AS (SELECT * FROM hr.salary) SELECT * FROM cte"
+        assert tool._check_sql_table_scope(sql) == ["hr.salary"]
+
+    def test_information_schema_uses_the_physical_view_scope(self, monkeypatch):
+        sql = "SELECT column_name FROM information_schema.columns"
+        tool = self._make_tool(monkeypatch, "mysql", {"database"}, {"sales.*"})
+        assert tool._check_sql_table_scope(sql) == ["information_schema.columns"]
+        for scope in ({"information_schema.columns"}, set()):
+            tool = self._make_tool(monkeypatch, "mysql", {"database"}, scope)
+            assert tool._check_sql_table_scope(sql) == []
+
+    @pytest.mark.parametrize("sql", ["SHOW CREATE TABLE orders", "SELECT * FROM orders", "DESC orders"])
+    def test_sql_requires_a_constrained_database(self, monkeypatch, sql):
+        tool = self._make_tool(monkeypatch, "mysql", {"database"}, {"sales.orders"})
+        with pytest.raises(ValueError, match="Unresolved database.*qualify.*configure context"):
+            tool._check_sql_table_scope(sql)
+        tool._primary_connector.database_name = "sales"
+        assert tool._check_sql_table_scope(sql) == []
+
+    def test_unqualified_sql_needs_a_resolved_schema_unless_a_matching_pattern_allows_any(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "postgresql", {"database", "schema"}, {"sales.orders", "items"})
+        with pytest.raises(ValueError, match="Unresolved schema"):
+            tool._check_sql_table_scope("SELECT * FROM orders")
+        assert tool._check_sql_table_scope("SELECT * FROM items") == []
+
+    def test_quoted_dots_cannot_move_a_table_into_another_database(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "mysql", {"database"}, {"sales.*"})
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE `sales`.`a.b`") == []
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE `hr`.`sales.orders`") == ["hr.sales.orders"]
+
+    def test_structure_reads_preserve_catalog_and_quoted_dots(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "starrocks", {"catalog", "database"}, {"cat.sales.*"})
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE cat.sales.orders") == []
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE cat.`sales`.`a.b`") == []
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE cat.hr.`sales.orders`") == ["cat.hr.sales.orders"]
+        assert tool._check_sql_table_scope("SHOW CREATE TABLE other.sales.orders") == ["other.sales.orders"]
+
+    def test_sqlite_pragma_checks_the_attached_database_and_literal_table(self, monkeypatch):
+        tool = self._make_tool(monkeypatch, "sqlite", {"database"}, {'aux."a.b"'}, database_name="main")
+        assert tool._check_sql_table_scope("PRAGMA aux.table_info('a.b')") == []
+        assert tool._check_sql_table_scope('PRAGMA aux.table_xinfo("a.b")') == []
+        assert tool._check_sql_table_scope("PRAGMA table_info('a.b')") == ["a.b"]
+        assert tool._check_sql_table_scope("PRAGMA aux.table_info(b)") == ["aux.b"]
 
     def test_mysql(self, monkeypatch):
         """MySQL: [database, table]."""
@@ -1072,7 +1232,7 @@ class TestCheckSqlTableScopeDialects:
         assert tool._check_sql_table_scope("SELECT * FROM db1.tb3") != []
 
     def test_starrocks_empty_catalog(self, monkeypatch):
-        """StarRocks: empty catalog_name + partial SQL should still match."""
+        """StarRocks: empty catalog_name + a constrained catalog must be resolved."""
         tool = self._make_tool(
             monkeypatch,
             "starrocks",
@@ -1081,8 +1241,11 @@ class TestCheckSqlTableScopeDialects:
             catalog_name="",
             database_name="db1",
         )
-        assert tool._check_sql_table_scope("SELECT * FROM db1.tb1") == []
-        assert tool._check_sql_table_scope("SELECT * FROM tb1") == []
+        with pytest.raises(ValueError, match="Unresolved catalog"):
+            tool._check_sql_table_scope("SELECT * FROM db1.tb1")
+        with pytest.raises(ValueError, match="Unresolved catalog"):
+            tool._check_sql_table_scope("SELECT * FROM tb1")
+        assert tool._check_sql_table_scope("SELECT * FROM ctl1.db1.tb1") == []
 
     def test_postgresql(self, monkeypatch):
         """PostgreSQL: [database, schema, table]."""
@@ -1170,7 +1333,7 @@ class TestCheckSqlTableScopeDialects:
         assert tool._check_sql_table_scope("SELECT * FROM `default`.secret") != []
 
     def test_spark_empty_catalog(self, monkeypatch):
-        """Spark: empty catalog_name + partial SQL should still match."""
+        """Spark: empty catalog_name + a constrained catalog must be resolved."""
         tool = self._make_tool(
             monkeypatch,
             "spark",
@@ -1179,8 +1342,11 @@ class TestCheckSqlTableScopeDialects:
             catalog_name="",
             database_name="default",
         )
-        assert tool._check_sql_table_scope("SELECT * FROM events") == []
-        assert tool._check_sql_table_scope("SELECT * FROM `default`.events") == []
+        with pytest.raises(ValueError, match="Unresolved catalog"):
+            tool._check_sql_table_scope("SELECT * FROM events")
+        with pytest.raises(ValueError, match="Unresolved catalog"):
+            tool._check_sql_table_scope("SELECT * FROM `default`.events")
+        assert tool._check_sql_table_scope("SELECT * FROM spark_catalog.`default`.events") == []
 
 
 class TestDBFuncToolEdgeCases:
