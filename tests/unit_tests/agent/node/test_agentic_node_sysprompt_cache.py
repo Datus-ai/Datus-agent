@@ -135,7 +135,62 @@ class _FinalizedSnapshotNode(_SnapshotNode):
         return self._finalize_system_prompt(base)
 
 
+@pytest.mark.asyncio
+async def test_host_instructions_follow_the_session_at_the_model_boundary(real_agent_config, mock_llm_create):
+    from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+    async def send(session_id, message, host="", instructions=""):
+        node = create_interactive_node(None, real_agent_config, session_id=session_id)
+        try:
+            if host:
+                node.set_host_instructions(host, instructions)
+            node.input = create_node_input(message, node)
+            async for _ in node.execute_stream():
+                pass
+            call = mock_llm_create.call_history[-1]
+            assert message in call["prompt"]
+            assert "host-only" not in call["prompt"]
+            return call["instruction"]
+        finally:
+            await node.aclose()
+
+    first = await send("host_session_1", "Explain the workflow", "app", "host-only v1")
+    base = await send("host_session_1", "Resume without a host")
+    assert first == base + "\n\nhost-only v1"
+    assert await send("host_session_1", "Short question", "app", "host-only v2") == first
+    assert await send("host_session_1", "Other host", "second", "host-only v2") == base
+    second = await send("host_session_2", "New conversation", "app", "host-only v2")
+    second_base = await send("host_session_2", "Resume without a host")
+    assert second == second_base + "\n\nhost-only v2"
+
+
 class TestGetSessionSystemPrompt:
+    def test_existing_snapshot_does_not_adopt_new_instructions(self, session_manager):
+        node = _SnapshotNode(session_manager, _agent_config())
+        original = node._get_session_system_prompt()
+        node.set_host_instructions("app", "new")
+        assert node._get_session_system_prompt() == original
+        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2"
+
+    @pytest.mark.asyncio
+    async def test_history_without_a_snapshot_keeps_plain_prompt(self, session_manager):
+        node = _SnapshotNode(session_manager, _agent_config())
+        session = session_manager.create_session(node.session_id)
+        await session.add_items([{"role": "user", "content": "existing message"}])
+        node.set_host_instructions("app", "new")
+        assert node._get_session_system_prompt() == "SYS#1"
+
+    def test_host_binding_survives_rebuild_and_major_compaction_but_not_clear(self, session_manager):
+        node = _SnapshotNode(session_manager, _agent_config())
+        node.set_host_instructions("app", "pinned")
+        assert node._get_session_system_prompt() == "SYS#1\n\npinned"
+        node.set_host_instructions("app", "replacement")
+        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2\n\npinned"
+        session_manager.invalidate_system_prompt_snapshot(node.session_id)
+        assert node._get_session_system_prompt() == "SYS#3\n\npinned"
+        session_manager.delete_system_prompt_snapshot(node.session_id)
+        assert node._get_session_system_prompt() == "SYS#4\n\nreplacement"
+
     def test_filesystem_context_rebuilds_after_root_grant_and_client_changes(
         self, session_manager, tmp_path, monkeypatch
     ):

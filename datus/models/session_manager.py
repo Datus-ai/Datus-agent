@@ -479,6 +479,15 @@ class SessionManager:
             return None
         return payload
 
+    def invalidate_system_prompt_snapshot(self, session_id: str) -> None:
+        """Major compaction discards the base prompt but continues the same session."""
+        snapshot = self.load_system_prompt_snapshot(session_id)
+        if snapshot and snapshot.get("host_instructions"):
+            # Omit all identity keys so even a resumed node must render again.
+            self.save_system_prompt_snapshot(session_id, "", {"host_instructions": snapshot["host_instructions"]})
+        else:
+            self.delete_system_prompt_snapshot(session_id)
+
     def delete_system_prompt_snapshot(self, session_id: str) -> None:
         """Delete the snapshot file (best-effort, idempotent)."""
         path = self._snapshot_path(session_id)

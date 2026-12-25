@@ -111,6 +111,9 @@ class AgenticNode(Node):
 
     DEFAULT_SUBAGENTS = "explore"
 
+    # Bound to an individual node by its embedding host, never a client input.
+    _host_instructions: tuple[str, str] | None = None
+
     # Default skill patterns injected into ``<available_skills>`` when the user's
     # ``agent.yml`` does not override ``skills:`` for this node. Subclasses declare
     # the skills their workflow expects so every built-in subagent works out of
@@ -1469,6 +1472,22 @@ class AgenticNode(Node):
         node_config = getattr(self, "node_config", None) or {}
         return f"{node_config.get('system_prompt') or self.get_node_name()}_system"
 
+    def set_host_instructions(self, host: str, instructions: str) -> None:
+        """Opt this node into a trusted host's session-stable system suffix.
+
+        Call before streaming, including on reconstructed nodes. Only a new
+        session adopts the supplied text. Existing sessions keep their original
+        choice, including no suffix. A different host never receives that text.
+        """
+        self._host_instructions = (host, instructions) if host and instructions else None
+
+    def _with_host_instructions(self, prompt: str, binding: Any) -> str:
+        if self._host_instructions and isinstance(binding, dict) and binding.get("host") == self._host_instructions[0]:
+            text = binding.get("text")
+            if isinstance(text, str) and text:
+                return f"{prompt}\n\n{text}"
+        return prompt
+
     def _get_session_system_prompt(
         self,
         prompt_version: Optional[str] = None,
@@ -1490,7 +1509,7 @@ class AgenticNode(Node):
         # A resumed node still needs to load the required skills and make their references
         # available, even when the prompt itself is served from the snapshot.
         required_skills = self._required_skill_context()
-        meta = self._system_prompt_snapshot_meta(prompt_version)
+        meta: Dict[str, Any] = self._system_prompt_snapshot_meta(prompt_version)
         meta["injected_skills_sha256"] = hashlib.sha256(required_skills.encode()).hexdigest()
         sm = None
         if session_id:
@@ -1500,10 +1519,22 @@ class AgenticNode(Node):
                 logger.debug("System-prompt snapshot disabled (no session manager): %s", exc)
                 sm = None
 
+        # Store the binding beside the base prompt, outside the invalidation
+        # keys. A CLI resume must see exactly the original base prompt.
+        binding = None
         if sm is not None:
             snapshot = sm.load_system_prompt_snapshot(session_id)
-            if snapshot is not None and all(snapshot.get(k) == v for k, v in meta.items()):
-                return snapshot["prompt"]
+            if snapshot is not None:
+                binding = snapshot.get("host_instructions")
+                if all(snapshot.get(k) == v for k, v in meta.items()):
+                    return self._with_host_instructions(snapshot["prompt"], binding)
+            elif self._host_instructions:
+                try:
+                    if not sm.get_max_message_id(session_id):
+                        host, text = self._host_instructions
+                        binding = {"host": host, "text": text}
+                except Exception:
+                    logger.warning("Cannot verify a new session for host instructions", exc_info=True)
 
         # Cache miss / stale meta: rebuild. Preserve the call shape — several
         # subclass overrides accept only ``prompt_version``.
@@ -1513,8 +1544,10 @@ class AgenticNode(Node):
             prompt = self._get_system_prompt(prompt_version=prompt_version)
 
         if sm is not None:
+            if binding:
+                meta["host_instructions"] = binding
             sm.save_system_prompt_snapshot(session_id, prompt, meta)
-        return prompt
+        return self._with_host_instructions(prompt, binding)
 
     def _get_system_prompt(
         self,
@@ -2606,7 +2639,7 @@ class AgenticNode(Node):
                 self._compacted_until = 0
                 if self.session_id:
                     try:
-                        self.session_manager.delete_system_prompt_snapshot(self.session_id)
+                        self.session_manager.invalidate_system_prompt_snapshot(self.session_id)
                     except Exception:
                         logger.debug("Failed to invalidate system prompt after rewrite", exc_info=True)
 
