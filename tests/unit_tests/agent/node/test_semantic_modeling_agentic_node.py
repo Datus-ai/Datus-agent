@@ -1561,10 +1561,14 @@ async def test_truncated_provider_only_suppresses_provider_text(
 
 
 @pytest.mark.asyncio
-async def test_parent_chat_completes_after_delegated_plan_review_cancellation(real_agent_config, mock_llm_create):
+@pytest.mark.parametrize("prior_review", [None, "accepted", "changes_requested"])
+async def test_parent_chat_completes_after_delegated_plan_review_cancellation(
+    real_agent_config, mock_llm_create, prior_review
+):
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
     from datus.api.services.action_sse_converter import action_to_sse_event
     from datus.schemas.action_history import TOOL_PREVIEW_ACTION_TYPE
+    from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED, SEMANTIC_PLAN_CANCELLED_OUTCOME
     from datus.tools.permission.profiles import get_profile
     from datus.tools.proxy.semantic_plan_review import apply_semantic_plan_review
     from datus.tools.proxy.tool_result_channel import ToolResultChannel
@@ -1592,6 +1596,9 @@ datasets:
     planned = MockToolCall(
         "write_semantic_model_plan_file", {"model_name": "orders", "plan_json": {"summary": "Orders"}}
     )
+    earlier = MockToolCall(
+        "write_semantic_model_plan_file", {"model_name": "orders", "plan_json": {"summary": "Initial orders"}}
+    )
     delivery = MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Changed orders"})
     mock_llm_create.reset(
         responses=[
@@ -1604,6 +1611,7 @@ datasets:
                 tool_calls=[
                     edit,
                     delivery,
+                    *([earlier] if prior_review else []),
                     planned,
                     edit,
                     MockToolCall("delete_osi_datasets", {"path": str(model), "dataset_names": ["orders"]}),
@@ -1624,22 +1632,26 @@ datasets:
         async for action in parent.execute_stream_with_interactions():
             actions.append(action)
             if action.action_type == TOOL_PREVIEW_ACTION_TYPE:
+                status = prior_review if prior_review and not review_ids else "cancelled"
+                review = {"review_status": status}
+                if status == "changes_requested":
+                    review["feedback"] = "Include closed orders"
                 review_ids.append(action.action_id)
                 reported.append(
                     await parent.tool_channel.publish(
-                        action.action_id, {"success": 0, "result": {"review_status": "cancelled"}}
+                        action.action_id, {"success": int(status == "accepted"), "result": review}
                     )
                 )
     finally:
         await parent.aclose()
 
-    assert len(review_ids) == 1, mock_llm_create.tool_results
-    assert reported == [True]
-    completions = [action for action in actions if action.action_id == f"complete_{review_ids[0]}"]
+    assert len(review_ids) == (2 if prior_review else 1), mock_llm_create.tool_results
+    assert reported == [True] * len(review_ids)
+    completions = [action for action in actions if action.action_id == f"complete_{review_ids[-1]}"]
     assert len(completions) == 1
     event = action_to_sse_event(completions[0], 1, completions[0].action_id)
     card = event.data.payload.content[0].payload
-    assert card["callToolId"] == review_ids[0]
+    assert card["callToolId"] == review_ids[-1]
     assert card["result"]["success"] == 1
     assert card["result"]["result"]["review_status"] == "cancelled"
 
@@ -1655,10 +1667,28 @@ datasets:
     }
     for name in ("edit_file", "submit_semantic_delivery"):
         assert [result["success"] for result in outcomes[name]] == [1, 0]
-        assert "cancelled" in outcomes[name][1]["error"]
-    assert "cancelled" in outcomes["delete_osi_datasets"][0]["error"]
-    assert "cancelled" in outcomes["write_semantic_model_plan_file"][1]["error"]
+        assert SEMANTIC_PLAN_CANCELLED in outcomes[name][1]["error"]
+    assert SEMANTIC_PLAN_CANCELLED in outcomes["delete_osi_datasets"][0]["error"]
+    plans = outcomes["write_semantic_model_plan_file"]
+    assert SEMANTIC_PLAN_CANCELLED in plans[-1]["error"]
+    if prior_review is None:
+        assert len(plans) == 2
+    else:
+        prior = plans[0]["result"]
+        assert prior["review_status"] == prior_review
+        if prior_review == "accepted":
+            saved = Path(config.project_root) / prior["path"]
+            assert json.loads(saved.read_text())["plan"]["summary"] == "Initial orders"
+        else:
+            assert prior["feedback"] == "Include closed orders"
     assert outcomes["task"][0]["success"] == 1, outcomes["task"]
+    response = outcomes["task"][0]["result"]["response"]
+    assert response == SEMANTIC_PLAN_CANCELLED_OUTCOME
+    assert response == (
+        "The user cancelled this proposed revision. It was not saved or approved for implementation. "
+        "Authoring is closed for this turn. No further verification, feedback lookup, or re-delegation "
+        "is needed for this proposal."
+    )
     assert parent.result.success is True
     assert "I can still help with orders." in parent.result.response
     assert model.read_text() == original

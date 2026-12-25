@@ -12,6 +12,7 @@ from datus.api.models.cli_models import SSEDataType
 from datus.api.services.action_sse_converter import action_to_sse_event
 from datus.schemas.action_bus import ActionBus
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
 from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel, PermissionRule
 from datus.tools.permission.permission_hooks import PermissionHooks
 from datus.tools.permission.permission_manager import PermissionManager
@@ -390,7 +391,8 @@ async def test_prepared_snapshot_streams_on_the_same_card_before_a_decision(tmp_
 
 
 @pytest.mark.asyncio
-async def test_feedback_is_a_review_outcome_and_never_commits(tmp_path):
+@pytest.mark.parametrize("revision_status", ["accepted", "cancelled"])
+async def test_feedback_is_a_review_outcome_and_never_commits(tmp_path, revision_status):
     node = node_for(tmp_path)
     apply_semantic_plan_review(node)
     running, preview = await start_review(node)
@@ -407,8 +409,20 @@ async def test_feedback_is_a_review_outcome_and_never_commits(tmp_path):
     assert revised["previousText"] == preview["newText"]
     assert json.loads(revised["newText"])["plan"]["revision"] > json.loads(preview["newText"])["plan"]["revision"]
     assert revised["newText"] != preview["newText"]
-    await node.tool_channel.publish("call-2", {"success": 1})
-    assert (await running)["success"] == 1
+    await node.tool_channel.publish(
+        "call-2", {"success": int(revision_status == "accepted"), "result": {"review_status": revision_status}}
+    )
+    result = await running
+    assert result["success"] == 1
+    assert result["result"]["review_status"] == revision_status
+    if revision_status == "accepted":
+        assert (tmp_path / revised["filePath"]).read_text() == revised["newText"]
+    else:
+        assert result["result"]["next_action"] == (
+            f"{SEMANTIC_PLAN_CANCELLED} Do not call any more tools, including submit_semantic_delivery. "
+            "Acknowledge the cancellation in plain text and finish."
+        )
+        assert not (tmp_path / revised["filePath"]).exists()
 
 
 @pytest.mark.asyncio

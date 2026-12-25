@@ -29,8 +29,31 @@ Put Dosi metadata in at most one `nonportable_extensions` entry per object, with
 
 - Default to qualified physical tables or views. Declare every referenced source column as a field. Physical datasets, single-table aggregates, ratios and windows need no primary or unique key.
 - Declare keys only from source DDL: preserve complete physical primary keys and whole-table unique constraints/indexes on plain columns, including composite order. Partial/expression indexes, sort keys, names, samples, JOINs and stated grain do not establish uniqueness. Never query data to discover or verify keys. Without DDL evidence, omit the key and continue independent modeling.
-- For ordinary `many_to_one`, pair `from_columns`/`to_columns` in order and require a complete DDL-declared target key. DATUS `many_to_many` instead pairs conformed fact dimensions after separate aggregation; it requires compatible dimension meaning/encoding, not unique target rows. Read `cardinality` before using it; it cannot replace an arbitrary row-level JOIN.
+- OSI core `cardinality` accepts `ManyToOne` (default), `OneToOne`, or `OneToMany`. Pair `from_columns` and `to_columns` in order. For `ManyToOne`, reference a complete DDL-declared target key.
+- The DATUS `many_to_many` extension pairs conformed fact dimensions after separate aggregation. It requires compatible dimension meaning and encoding. Read the `cardinality` reference before using it. It cannot replace an arbitrary row-level JOIN.
 - Try native fields, relationships, metric composition and windows before a query-backed dataset. Use the smallest query only for a concrete required row-set transformation those capabilities cannot express faithfully, or an explicit user requirement for a query source. Identify affected outputs and the gap or user requirement; preserve grain, retained rows, filters and NULLs. Missing keys, shared ranking populations, convenient preaggregation or a request to reproduce SQL do not justify SQL sources by themselves. Keep independent physical inputs and metrics. A SELECT establishes no new uniqueness; retain a source DDL key only when the query provably preserves it. Explain unsupported outputs and continue the rest.
+
+This model fragment links `order_lines` to `orders` using logical field names. Declare `primary_key` on the target dataset only when the source DDL declares that primary key.
+
+```yaml
+datasets:
+  - name: order_lines
+    source: analytics.order_lines
+    fields:
+      - {name: order_id, expression: {sql: order_id}}
+  - name: orders
+    source: analytics.orders
+    primary_key: [order_id]
+    fields:
+      - {name: order_id, expression: {sql: id}}
+relationships:
+  - name: order_lines_to_orders
+    from: order_lines
+    to: orders
+    from_columns: [order_id]
+    to_columns: [order_id]
+    cardinality: ManyToOne
+```
 
 ## Fields and grain
 

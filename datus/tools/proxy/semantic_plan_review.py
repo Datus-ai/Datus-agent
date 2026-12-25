@@ -112,7 +112,10 @@ def apply_semantic_plan_review(node: Any, *, context: SemanticPlanReviewContext 
                 return FuncToolResult(
                     result={
                         "review_status": "cancelled",
-                        "next_action": f"{SEMANTIC_PLAN_CANCELLED} Acknowledge the cancellation and finish.",
+                        "next_action": (
+                            f"{SEMANTIC_PLAN_CANCELLED} Do not call any more tools, including submit_semantic_delivery. "
+                            "Acknowledge the cancellation in plain text and finish."
+                        ),
                     }
                 ).model_dump()
             if status == "changes_requested" and decision.get("success") == 0:

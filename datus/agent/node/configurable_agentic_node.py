@@ -52,6 +52,7 @@ from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
 from datus.tools.func_tool.base import parse_tool_args, write_back_tool_args
 from datus.tools.func_tool.semantic_plan_file_tools import (
     SEMANTIC_PLAN_CANCELLED,
+    SEMANTIC_PLAN_CANCELLED_OUTCOME,
     SemanticPlanFileTools,
     SemanticPlanOutcome,
 )
@@ -1043,7 +1044,10 @@ class ConfigurableAgenticNode(AgenticNode):
             ):
                 error = "Could not restore the semantic model snapshot after cancelling the plan."
             return ConfigurableNodeResult(
-                success=error is None, response=error or SEMANTIC_PLAN_CANCELLED, error=error, tokens_used=tokens_used
+                success=error is None,
+                response=SEMANTIC_PLAN_CANCELLED_OUTCOME if error is None else error,
+                error=error,
+                tokens_used=tokens_used,
             )
         if self._stream_stop_requested():
             outcome = self._get_semantic_authoring_session().repeat_failure_outcome(self.execution_mode)

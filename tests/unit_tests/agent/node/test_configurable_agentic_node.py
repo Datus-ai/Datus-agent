@@ -2051,7 +2051,7 @@ async def test_cancelled_plan_restores_published_bundle_before_kb_reconcile(
     from datus.agent.node.stream_run_context import StreamRunContext
     from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
     from datus.schemas.action_history import ActionHistoryManager
-    from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED
+    from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED_OUTCOME
 
     model = ops_case_model
     baseline = model.read_bytes()
@@ -2089,7 +2089,7 @@ async def test_cancelled_plan_restores_published_bundle_before_kb_reconcile(
         ctx = StreamRunContext(ConfigurableNodeInput(user_message="Cancel the plan"), ActionHistoryManager())
         result = node._build_success_result(ctx)
         assert result.success is True, result.error
-        assert result.response == SEMANTIC_PLAN_CANCELLED
+        assert result.response == SEMANTIC_PLAN_CANCELLED_OUTCOME
         assert not live_state.artifact_snapshot_path
         assert live_state.artifact_snapshot_content is None
         assert live_state.artifact_sha256 == hashlib.sha256(baseline).hexdigest()

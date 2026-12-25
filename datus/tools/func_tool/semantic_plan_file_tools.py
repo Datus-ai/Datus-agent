@@ -634,6 +634,11 @@ def standalone_plan_model(path: Path) -> str | None:
 
 
 SEMANTIC_PLAN_CANCELLED = "The user cancelled the semantic plan. Authoring is closed for this turn."
+SEMANTIC_PLAN_CANCELLED_OUTCOME = (
+    "The user cancelled this proposed revision. It was not saved or approved for implementation. "
+    "Authoring is closed for this turn. No further verification, feedback lookup, or re-delegation "
+    "is needed for this proposal."
+)
 
 
 class SemanticPlanFileTools:

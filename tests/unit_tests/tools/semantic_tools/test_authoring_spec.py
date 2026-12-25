@@ -12,12 +12,33 @@ from datus.agent.node.semantic_authoring import prepare_authoring_references
 from datus.tools.semantic_tools.dosi import authoring_spec, engine
 
 
-def _advanced_model(dialect):
+def _skill_examples() -> list[str]:
     skill = resources.files("datus.resources.skills").joinpath("dosi-semantic-authoring/SKILL.md").read_text()
-    example = re.findall(r"```yaml\n(.*?)```", skill, re.S)[0]
+    return re.findall(r"```yaml\n(.*?)```", skill, re.S)
+
+
+def _advanced_model(dialect):
+    example = next(text for text in _skill_examples() if yaml.safe_load(text).get("name") == "sales_patterns")
     return example.replace("<osi_dialect>", dialect).replace(
         "<datus_extension_version>", engine.datus_extension_version()
     )
+
+
+@pytest.mark.parametrize("mode", ["basic", "datus"])
+def test_skill_relationship_fragment_validates_with_native_engine(mode: str):
+    fragment = next(text for text in _skill_examples() if "relationships" in yaml.safe_load(text))
+    model = f"version: 0.3.0.dev0\nname: order_relationships\n{fragment}"
+    validated = engine.load_binding().validate(model, mode=mode)
+    assert validated["valid"], validated
+    document = yaml.safe_load(fragment)
+    relationship = document["relationships"][0]
+    assert (relationship["from"], relationship["to"], relationship["cardinality"]) == (
+        "order_lines",
+        "orders",
+        "ManyToOne",
+    )
+    orders = next(dataset for dataset in document["datasets"] if dataset["name"] == "orders")
+    assert relationship["to_columns"] == orders["primary_key"]
 
 
 @pytest.mark.parametrize("dialect", ["STARROCKS", "DUCKDB"])
