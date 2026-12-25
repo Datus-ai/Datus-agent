@@ -93,6 +93,14 @@ logger = get_logger(__name__)
 # Bound waiting for datasource leases; their release worker never writes sessions.
 _DATABASE_CLOSE_TIMEOUT = 5.0
 
+_MERMAID_GUIDANCE = (
+    "For final answers to the user only: give a complete explanation in words. When a complex probability tree, "
+    "process or data lineage is much clearer visually, you may add one small flowchart TD in a fenced mermaid "
+    "code block. Use short labels and only established facts and values. Skip diagrams for simple answers or "
+    "plain-text requests. Respect all configured rules and output formats. No HTML, directives, front matter, "
+    "links or interactions."
+)
+
 
 class AgenticNode(Node):
     """
@@ -110,6 +118,9 @@ class AgenticNode(Node):
     FILESYSTEM_READ_ONLY: ClassVar[bool] = False
 
     DEFAULT_SUBAGENTS = "explore"
+
+    # Set by a rendering host on an individual node before streaming.
+    supports_mermaid: bool = False
 
     # Default skill patterns injected into ``<available_skills>`` when the user's
     # ``agent.yml`` does not override ``skills:`` for this node. Subclasses declare
@@ -1468,6 +1479,16 @@ class AgenticNode(Node):
         """
         node_config = getattr(self, "node_config", None) or {}
         return f"{node_config.get('system_prompt') or self.get_node_name()}_system"
+
+    def _build_turn_system_prompt(
+        self, prompt_version: Optional[str], template_context: Optional[Dict[str, Any]]
+    ) -> str:
+        """Append presentation guidance outside the shared session snapshot."""
+        prompt = self._get_session_system_prompt(prompt_version=prompt_version, template_context=template_context)
+        if not self.supports_mermaid:
+            return prompt
+
+        return f"{prompt}\n\n{_MERMAID_GUIDANCE}"
 
     def _get_session_system_prompt(
         self,
@@ -2855,7 +2876,7 @@ class AgenticNode(Node):
         self._ensure_compact_state()
 
         def refresh_instruction() -> str:
-            ctx.system_instruction = self._get_session_system_prompt(
+            ctx.system_instruction = self._build_turn_system_prompt(
                 prompt_version=getattr(ctx.user_input, "prompt_version", None),
                 template_context=self._build_template_context(ctx),
             )
@@ -3998,7 +4019,7 @@ class AgenticNode(Node):
             # re-persisted on a cache miss or when the snapshot meta is stale.
             prompt_task = asyncio.create_task(
                 asyncio.to_thread(
-                    self._get_session_system_prompt,
+                    self._build_turn_system_prompt,
                     prompt_version=prompt_version,
                     template_context=template_context,
                 )

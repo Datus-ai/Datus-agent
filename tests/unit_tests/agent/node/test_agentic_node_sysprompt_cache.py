@@ -37,7 +37,7 @@ from typing import Optional
 
 import pytest
 
-from datus.agent.node.agentic_node import AgenticNode
+from datus.agent.node.agentic_node import _MERMAID_GUIDANCE, AgenticNode
 from datus.models.session_manager import SessionManager
 from datus.tools.db_tools import ConnectorRegistry
 from datus.tools.db_tools.config import DuckDBConfig, SQLiteConfig
@@ -133,6 +133,40 @@ class _FinalizedSnapshotNode(_SnapshotNode):
     def _get_system_prompt(self, prompt_version=None, template_context=None):
         base = super()._get_system_prompt(prompt_version, template_context)
         return self._finalize_system_prompt(base)
+
+
+@pytest.mark.asyncio
+async def test_mermaid_is_a_per_node_suffix_outside_the_session_snapshot(real_agent_config, mock_llm_create):
+    from datus.agent.node.node_factory import create_interactive_node, create_node_input
+
+    async def send(message, *, enable=False):
+        node = create_interactive_node(None, real_agent_config, session_id="chat_session_resume")
+        try:
+            if enable:
+                node.supports_mermaid = True
+            node.input = create_node_input(message, node)
+            async for _ in node.execute_stream():
+                pass
+
+            call = mock_llm_create.call_history[-1]
+            assert message in call["prompt"]
+            assert _MERMAID_GUIDANCE not in call["prompt"]
+            snapshot = node.session_manager.load_system_prompt_snapshot(node.session_id)
+            assert _MERMAID_GUIDANCE not in snapshot["prompt"]
+            return call["instruction"]
+        finally:
+            await node.aclose()
+
+    base = await send("Start without a renderer")
+    first = await send("Explain the workflow", enable=True)
+    assert first == base + "\n\n" + _MERMAID_GUIDANCE
+    assert await send("One sentence only", enable=True) == first
+    assert await send("Resume in the CLI") == base
+
+    real_agent_config.language = "zh-CN"
+    translated = await send("Explain the branches", enable=True)
+    assert translated != first
+    assert translated == await send("Resume without a renderer") + "\n\n" + _MERMAID_GUIDANCE
 
 
 class TestGetSessionSystemPrompt:
