@@ -237,6 +237,24 @@ def test_services_serialization_preserves_datasource_identity(db_type):
     assert "impersonation_required" not in entry.to_dict()
 
 
+def test_adding_sqlite_preserves_duckdb_external_access_on_reload(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "agent.yml"
+    warehouse = {"type": "duckdb", "uri": "duckdb:///:memory:", "enable_external_access": True}
+    config = {"home": str(tmp_path / "home"), "services": {"datasources": {"warehouse": warehouse}}}
+    path.write_text(yaml.safe_dump({"agent": config}), encoding="utf-8")
+    manager = DatasourceManager(str(path))
+    manager.agent_config.services.datasources["scratch"] = DbConfig(
+        type="sqlite", uri="sqlite:///:memory:", extra={"read_only": False}
+    )
+
+    assert manager._save_configuration() is True
+
+    reloaded = DatasourceManager(str(path)).agent_config.services.datasources
+    assert reloaded["warehouse"].extra["enable_external_access"] is True
+    assert reloaded["scratch"].extra["read_only"] is False
+
+
 @pytest.mark.parametrize("manager_type", [DatasourceManager, ServiceManager])
 def test_datasource_save_preserves_raw_service_entries(tmp_path, monkeypatch, manager_type):
     monkeypatch.chdir(tmp_path)

@@ -71,6 +71,12 @@ def test_default_duckdb_rejects_external_access(tmp_path, statement):
         connector.close()
 
 
+def test_empty_iceberg_config_keeps_external_access_disabled():
+    with closing(DuckdbConnector(DuckDBConfig(db_path=":memory:", iceberg={}))) as connector:
+        with connector.exclusive_connection() as connection:
+            assert connection.execute("SELECT current_setting('enable_external_access')").fetchone() == (False,)
+
+
 def test_iceberg_requires_explicit_external_access(db_path):
     config = DuckDBConfig(
         db_path=db_path,
