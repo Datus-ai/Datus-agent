@@ -22,8 +22,8 @@ from datus.utils.bounded_tool_output import MAX_RESULT_BYTES, bound_data_tool_re
 
 
 @pytest.fixture
-def environment(tmp_path):
-    source = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "source.duckdb")))
+def environment(tmp_path, request):
+    source = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "source.duckdb"), **getattr(request, "param", {})))
     target = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb")))
     tool = DBFuncTool(source, filesystem_root=str(tmp_path))
     tool.agent_config = SimpleNamespace(bulk_query={"batch_rows": 2}, policy_context={}, sql_read_only=False)
@@ -60,7 +60,12 @@ def routed_environment(environment):
                 assert connector.execute_ddl(f"CREATE TABLE only_in_{database} AS SELECT 1 AS id").success is True
             finally:
                 connector.close()
-        configs[datasource] = DbConfig(type="duckdb", path_pattern=str(directory / "*.duckdb"), database=default)
+        configs[datasource] = DbConfig(
+            type="duckdb",
+            path_pattern=str(directory / "*.duckdb"),
+            database=default,
+            extra={"enable_external_access": True} if datasource == "local_files" else None,
+        )
     manager = DBManager(configs)
     tool._db_manager = manager
     tool._is_multi_connector = True
@@ -980,6 +985,7 @@ def test_export_reuses_uploads_guard_for_project_external_files(environment, sql
     assert not (root / "external.csv.meta.json").exists()
 
 
+@pytest.mark.parametrize("environment", [{"enable_external_access": True}], indirect=True)
 def test_export_keeps_registered_upload_views_readable(environment):
     tool, source, _, root = environment
     tool._default_datasource = "local_files"
@@ -1020,6 +1026,7 @@ def test_export_checks_uploads_guard_after_policy_rewrite(environment, monkeypat
     assert not (root / "rewritten.csv").exists()
 
 
+@pytest.mark.parametrize("environment", [{"enable_external_access": True}], indirect=True)
 def test_export_preserves_regular_duckdb_file_read_behavior(environment):
     tool, _, _, root = environment
     foreign = root.parent / (root.name + "-configured-source.csv")

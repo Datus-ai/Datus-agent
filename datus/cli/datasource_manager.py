@@ -67,11 +67,12 @@ def serialize_datasources(services_config: ServicesConfig) -> dict:
             entry = {
                 k: v for k, v in db_config.to_dict().items() if v and k not in ("path_pattern", "extra", "default")
             }
-            if isinstance(db_config.extra, dict):
-                for extra_key, extra_value in db_config.extra.items():
-                    if extra_value in (None, ""):
-                        continue
-                    entry.setdefault(extra_key, extra_value)
+
+        if isinstance(db_config.extra, dict):
+            for extra_key, extra_value in db_config.extra.items():
+                if extra_value in (None, ""):
+                    continue
+                entry.setdefault(extra_key, extra_value)
 
         if db_config.datasource_id:
             entry["datasource_id"] = db_config.datasource_id

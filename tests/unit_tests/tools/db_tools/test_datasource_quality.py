@@ -164,13 +164,15 @@ class TestQualityToolGate:
     """
 
     @pytest.fixture
-    def tool(self, tmp_path, monkeypatch):
+    def tool(self, tmp_path, monkeypatch, request):
         from datus.tools.db_tools.config import DuckDBConfig
         from datus.tools.db_tools.duckdb_connector import DuckdbConnector
         from datus.tools.func_tool.database import DBFuncTool
 
         monkeypatch.chdir(tmp_path)
-        connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb")))
+        connector = DuckdbConnector(
+            DuckDBConfig(db_path=str(tmp_path / "target.duckdb"), **getattr(request, "param", {}))
+        )
         with connector.exclusive_connection() as con:
             con.execute("CREATE TABLE keepme (id BIGINT)")
             con.execute("INSERT INTO keepme VALUES (1)")
@@ -215,6 +217,7 @@ class TestQualityToolGate:
         assert result.success == 1
         assert next(x for x in result.result["checks"] if x["check"] == "registered")["status"] == "PASS"
 
+    @pytest.mark.parametrize("tool", [{"enable_external_access": True}], indirect=True)
     def test_quality_retains_external_reads_on_user_configured_datasources(self, tool, tmp_path, tmp_path_factory):
         """The uploads-only guard does not narrow existing independent DuckDB datasources."""
         private = tmp_path_factory.mktemp("configured_source") / "input.csv"

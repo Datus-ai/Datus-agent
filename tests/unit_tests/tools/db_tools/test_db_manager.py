@@ -519,6 +519,10 @@ class TestDBManager:
             name, _ = mgr.first_conn_with_name("school")
         assert name == "california_schools"  # not "school"
 
+    def test_duckdb_disables_external_access_by_default(self):
+        cfg = _cfg(type="duckdb", uri="duckdb:///:memory:")
+        assert DBManager({})._db_config_to_connection_config(cfg).enable_external_access is False
+
     def test_duckdb_config_includes_extra_runtime_options(self):
         mgr = DBManager({})
         cfg = _cfg(
@@ -1323,7 +1327,9 @@ def test_duckdb_fixed_uri_can_bind_a_database_actually_attached_to_the_file(tmp_
     manager = DBManager(
         {
             "warehouse": DbConfig(
-                type="duckdb", uri=str(tmp_path / "primary.duckdb"), extra={"iceberg": {"catalog_alias": "attached"}}
+                type="duckdb",
+                uri=str(tmp_path / "primary.duckdb"),
+                extra={"enable_external_access": True, "iceberg": {"catalog_alias": "attached"}},
             )
         }
     )

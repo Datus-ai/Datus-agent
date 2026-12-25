@@ -296,11 +296,13 @@ class TestDuckDBTool:
         monkeypatch.setattr("datus.tools.func_tool.bulk_query_tools.PolicyRuntime", lambda config: runtime)
 
     @pytest.fixture
-    def duckdb_transfer(self, tmp_path):
+    def duckdb_transfer(self, tmp_path, request):
         from datus.tools.db_tools.config import DuckDBConfig
         from datus.tools.db_tools.duckdb_connector import DuckdbConnector
 
-        connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "transfer.duckdb")))
+        connector = DuckdbConnector(
+            DuckDBConfig(db_path=str(tmp_path / "transfer.duckdb"), **getattr(request, "param", {}))
+        )
         with connector.exclusive_connection() as connection:
             connection.execute("CREATE SCHEMA staging; SET schema='staging'")
             try:
@@ -407,6 +409,7 @@ class TestDuckDBTool:
         assert result.result["error_code"] == "500010"
         assert connection.execute("SELECT table_name FROM duckdb_tables() WHERE table_name='orders'").fetchall() == []
 
+    @pytest.mark.parametrize("duckdb_transfer", [{"enable_external_access": True}], indirect=True)
     def test_duckdb_transfer_rejects_read_only_attachment_even_for_empty_append(self, duckdb_transfer, tmp_path):
         import duckdb
 
@@ -443,6 +446,7 @@ class TestDuckDBTool:
         assert result.result["target_table_created"] is True
         assert connection.execute("SELECT * FROM archive.staging.orders").fetchall() == [(1,)]
 
+    @pytest.mark.parametrize("duckdb_transfer", [{"enable_external_access": True}], indirect=True)
     def test_duckdb_transfer_reports_physical_target_from_search_path(self, duckdb_transfer, tmp_path):
         tool, connection = duckdb_transfer
         connection.execute(

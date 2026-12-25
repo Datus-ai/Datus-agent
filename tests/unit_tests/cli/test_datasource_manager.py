@@ -114,7 +114,7 @@ class TestDatasourceManagerAdd:
             "duckdb",  # database type
             "/path/to/test.db",  # connection string
             "False",  # read_only
-            "True",  # enable_external_access
+            "False",  # enable_external_access
             "",  # memory_limit
             "",  # iceberg
         ]
@@ -123,6 +123,7 @@ class TestDatasourceManagerAdd:
         result = nm.add()
 
         assert result == 0  # 0 means success
+        mock_ask.assert_any_call("- Enable external access", default="False")
         # After add, the new entry should be in services.datasources keyed by the requested logical name.
         db_names = set(nm.agent_config.services.datasources.keys())
         assert "test_duckdb" in db_names, f"Expected 'test_duckdb' in services.datasources, got: {db_names}"
@@ -234,6 +235,24 @@ def test_services_serialization_preserves_datasource_identity(db_type):
     assert saved["impersonation_required"] is True
     assert "datasource_id" not in entry.to_dict()
     assert "impersonation_required" not in entry.to_dict()
+
+
+def test_adding_sqlite_preserves_duckdb_external_access_on_reload(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "agent.yml"
+    warehouse = {"type": "duckdb", "uri": "duckdb:///:memory:", "enable_external_access": True}
+    config = {"home": str(tmp_path / "home"), "services": {"datasources": {"warehouse": warehouse}}}
+    path.write_text(yaml.safe_dump({"agent": config}), encoding="utf-8")
+    manager = DatasourceManager(str(path))
+    manager.agent_config.services.datasources["scratch"] = DbConfig(
+        type="sqlite", uri="sqlite:///:memory:", extra={"read_only": False}
+    )
+
+    assert manager._save_configuration() is True
+
+    reloaded = DatasourceManager(str(path)).agent_config.services.datasources
+    assert reloaded["warehouse"].extra["enable_external_access"] is True
+    assert reloaded["scratch"].extra["read_only"] is False
 
 
 @pytest.mark.parametrize("manager_type", [DatasourceManager, ServiceManager])

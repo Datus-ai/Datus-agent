@@ -32,7 +32,7 @@ class DuckDBConfig(FileConnectionConfig):
     read_only_queries: bool = Field(
         default=False, description="Use shared read-only opens for file queries when close_after_use is enabled"
     )
-    enable_external_access: bool = Field(default=True, description="Enable external file access")
+    enable_external_access: bool = Field(default=False, description="Enable external file access")
     memory_limit: Optional[str] = Field(default=None, description="Memory limit (e.g., '2GB')")
     database_name: Optional[str] = Field(default=None, description="Optional database name override")
     schema_name: str = Field(default="", description="Initial native connection schema; empty selects main")

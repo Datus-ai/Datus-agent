@@ -650,14 +650,20 @@ class AutocompleteConfig:
 logger = get_logger(__name__)
 
 
-def _parse_single_file_db(db_config: Dict[str, Any], dialect: str) -> DbConfig:
-    uri = resolve_env(str(db_config["uri"]))
+def _file_db_extra(db_config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     known_fields = {"uri", "name", "type", "schema", "default", "datasource_id", "impersonation_required"}
+    if "path_pattern" in db_config:
+        known_fields.update({"path_pattern", "database"})
     extra = {
         key: _resolve_nested_value(value)
         for key, value in db_config.items()
         if key not in known_fields and value is not None and value != ""
     }
+    return extra or None
+
+
+def _parse_single_file_db(db_config: Dict[str, Any], dialect: str) -> DbConfig:
+    uri = resolve_env(str(db_config["uri"]))
     if "name" in db_config:
         login_name = db_config["name"]
         db_name = file_stem_from_uri(uri)
@@ -673,7 +679,7 @@ def _parse_single_file_db(db_config: Dict[str, Any], dialect: str) -> DbConfig:
         uri=uri,
         database=db_name,
         schema=db_config.get("schema", ""),
-        extra=extra or None,
+        extra=_file_db_extra(db_config),
     )
 
 
@@ -1403,10 +1409,7 @@ class AgentConfig:
 
             if db_type in (DBType.SQLITE, DBType.DUCKDB):
                 if "path_pattern" in db_config_dict:
-                    path_pattern = resolve_env(str(db_config_dict["path_pattern"]))
-                    self._parse_glob_pattern(
-                        db_name, path_pattern, db_type, is_default, db_config_dict.get("database", "")
-                    )
+                    self._parse_glob_pattern(db_name, db_config_dict)
                 elif "uri" in db_config_dict:
                     db_config = _parse_single_file_db(db_config_dict, db_type)
                     db_config.default = is_default
@@ -1423,14 +1426,14 @@ class AgentConfig:
                 db_config.default = is_default
                 self.services.datasources[db_name] = db_config
 
-    def _parse_glob_pattern(
-        self, base_name: str, path_pattern: str, db_type: str, is_default: bool = False, default_database: str = ""
-    ):
+    def _parse_glob_pattern(self, base_name: str, db_config: Dict[str, Any]) -> None:
         """Register ONE multi-database datasource backed by a glob ``path_pattern``.
 
         The matched files are this datasource's databases, enumerated at runtime from the
-        pattern (see ``list_databases``). ``default_database`` optionally names the default db.
+        pattern (see ``list_databases``). ``database`` optionally names the default db.
         """
+        path_pattern = resolve_env(str(db_config["path_pattern"]))
+        db_type = db_config["type"]
         if not get_files_from_glob_pattern(path_pattern, db_type):
             logger.warning(
                 f"No available database files found for '{base_name}', path_pattern: `{path_pattern}`. "
@@ -1440,9 +1443,10 @@ class AgentConfig:
         self.services.datasources[base_name] = DbConfig(
             type=db_type,
             path_pattern=path_pattern,
-            database=default_database,
+            database=db_config.get("database", ""),
             schema="",
-            default=is_default,
+            default=db_config.get("default", False),
+            extra=_file_db_extra(db_config),
         )
 
     def _init_permissions_config(self, permissions_raw: Dict[str, Any]):
