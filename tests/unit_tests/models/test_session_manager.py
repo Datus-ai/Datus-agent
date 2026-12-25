@@ -2891,57 +2891,6 @@ class TestSystemPromptSnapshot:
         sm_custom.delete_system_prompt_snapshot("chat_session_del")
         assert not os.path.exists(path)
 
-    def test_invalidation_keeps_an_unreadable_snapshot(self, sm_custom, monkeypatch):
-        session_id = "chat_session_read"
-        meta = {**self.META, "host_instructions": {"host": "app", "text": "original"}}
-        sm_custom.save_system_prompt_snapshot(session_id, "OLD", meta)
-        path = Path(self._path(sm_custom, session_id))
-        original = path.read_bytes()
-
-        def deny_read(*args, **kwargs):
-            raise PermissionError("snapshot unavailable")
-
-        with monkeypatch.context() as patch:
-            patch.setattr("datus.models.session_manager.open", deny_read, raising=False)
-            result = sm_custom.invalidate_system_prompt_snapshot(session_id)
-
-        assert path.read_bytes() == original
-        assert result is False
-
-    def test_invalidation_reports_when_neither_replace_nor_removal_is_possible(self, sm_custom, monkeypatch):
-        session_id = "chat_session_readonly"
-        meta = {**self.META, "host_instructions": {"host": "app", "text": "original"}}
-        sm_custom.save_system_prompt_snapshot(session_id, "OLD", meta)
-        Path(self._path(sm_custom, session_id) + ".tmp").mkdir()
-
-        def deny_remove(path):
-            raise PermissionError(path)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "remove", deny_remove)
-            assert sm_custom.invalidate_system_prompt_snapshot(session_id) is False
-        assert sm_custom.load_system_prompt_snapshot(session_id)["prompt"] == "OLD"
-
-    def test_invalidation_without_binding_still_removes_snapshot(self, sm_custom):
-        session_id = "chat_session_plain"
-        sm_custom.save_system_prompt_snapshot(session_id, "OLD", dict(self.META))
-        sm_custom.invalidate_system_prompt_snapshot(session_id)
-        assert sm_custom.load_system_prompt_snapshot(session_id) is None
-
-    def test_invalidation_evicts_stale_prompt_even_if_binding_cannot_be_recreated(self, sm_custom, monkeypatch):
-        session_id = "chat_session_full"
-        meta = {**self.META, "host_instructions": {"host": "app", "text": "original"}}
-        sm_custom.save_system_prompt_snapshot(session_id, "OLD", meta)
-
-        def deny_write(path, mode, **kwargs):
-            if mode != "r":
-                raise OSError("disk full")
-            return open(path, mode, **kwargs)
-
-        monkeypatch.setattr("datus.models.session_manager.open", deny_write, raising=False)
-        assert sm_custom.invalidate_system_prompt_snapshot(session_id) is False
-        assert sm_custom.load_system_prompt_snapshot(session_id) is None
-
     def test_delete_session_drops_snapshot(self, sm_custom):
         """Deleting a session (CLI /clear, API delete) drops its frozen prompt too."""
         session_id = "chat_session_dropall"

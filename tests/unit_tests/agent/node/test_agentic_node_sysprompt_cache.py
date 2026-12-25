@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import os
 import re
 from collections import OrderedDict
 from pathlib import Path
@@ -38,7 +37,7 @@ from typing import Optional
 
 import pytest
 
-from datus.agent.node.agentic_node import AgenticNode
+from datus.agent.node.agentic_node import _MERMAID_GUIDANCE, AgenticNode
 from datus.models.session_manager import SessionManager
 from datus.tools.db_tools import ConnectorRegistry
 from datus.tools.db_tools.config import DuckDBConfig, SQLiteConfig
@@ -137,128 +136,40 @@ class _FinalizedSnapshotNode(_SnapshotNode):
 
 
 @pytest.mark.asyncio
-async def test_host_instructions_follow_the_session_at_the_model_boundary(real_agent_config, mock_llm_create):
+async def test_mermaid_is_a_per_node_suffix_outside_the_session_snapshot(real_agent_config, mock_llm_create):
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
 
-    async def send(session_id, message, host="", instructions=""):
-        node = create_interactive_node(None, real_agent_config, session_id=session_id)
+    async def send(message, *, enable=False):
+        node = create_interactive_node(None, real_agent_config, session_id="chat_session_resume")
         try:
-            if host:
-                node.set_host_instructions(host, instructions)
+            if enable:
+                node.supports_mermaid = True
             node.input = create_node_input(message, node)
             async for _ in node.execute_stream():
                 pass
+
             call = mock_llm_create.call_history[-1]
             assert message in call["prompt"]
-            assert "host-only" not in call["prompt"]
+            assert _MERMAID_GUIDANCE not in call["prompt"]
+            snapshot = node.session_manager.load_system_prompt_snapshot(node.session_id)
+            assert _MERMAID_GUIDANCE not in snapshot["prompt"]
             return call["instruction"]
         finally:
             await node.aclose()
 
-    first = await send("host_session_1", "Explain the workflow", "app", "host-only v1")
-    base = await send("host_session_1", "Resume without a host")
-    assert first == base + "\n\nhost-only v1"
-    assert await send("host_session_1", "Short question", "app", "host-only v2") == first
-    assert await send("host_session_1", "Other host", "second", "host-only v2") == base
-    second = await send("host_session_2", "New conversation", "app", "host-only v2")
-    second_base = await send("host_session_2", "Resume without a host")
-    assert second == second_base + "\n\nhost-only v2"
+    base = await send("Start without a renderer")
+    first = await send("Explain the workflow", enable=True)
+    assert first == base + "\n\n" + _MERMAID_GUIDANCE
+    assert await send("One sentence only", enable=True) == first
+    assert await send("Resume in the CLI") == base
+
+    real_agent_config.language = "zh-CN"
+    translated = await send("Explain the branches", enable=True)
+    assert translated != first
+    assert translated == await send("Resume without a renderer") + "\n\n" + _MERMAID_GUIDANCE
 
 
 class TestGetSessionSystemPrompt:
-    @pytest.mark.asyncio
-    async def test_failed_first_snapshot_keeps_both_turns_plain(self, session_manager, tmp_path):
-        node = _SnapshotNode(session_manager, _agent_config())
-        node.set_host_instructions("app", "uncommitted")
-        blocked = tmp_path / f"{node.session_id}.sysprompt.json.tmp"
-        blocked.mkdir()
-        first = node._get_session_system_prompt()
-        blocked.rmdir()
-
-        session = session_manager.create_session(node.session_id)
-        await session.add_items([{"role": "user", "content": "first turn"}])
-        resumed = _SnapshotNode(session_manager, _agent_config())
-        resumed.set_host_instructions("app", "replacement")
-        assert first == resumed._get_session_system_prompt() == "SYS#1"
-        assert "host_instructions" not in session_manager.load_system_prompt_snapshot(node.session_id)
-
-    @pytest.mark.parametrize("failure", ["temporary", "replace"])
-    def test_compaction_write_failure_discards_stale_prompt_and_preserves_binding(
-        self, session_manager, tmp_path, monkeypatch, failure
-    ):
-        node = _SnapshotNode(session_manager, _agent_config())
-        node.set_host_instructions("app", "original")
-        assert node._get_session_system_prompt() == "SYS#1\n\noriginal"
-        node.set_host_instructions("app", "replacement")
-        blocked = tmp_path / f"{node.session_id}.sysprompt.json.tmp"
-
-        def deny_replace(src, dst):
-            raise PermissionError(dst)
-
-        with monkeypatch.context() as patch:
-            if failure == "temporary":
-                blocked.mkdir()
-            else:
-                patch.setattr(os, "replace", deny_replace)
-            session_manager.invalidate_system_prompt_snapshot(node.session_id)
-
-        if failure == "temporary":
-            blocked.rmdir()
-        assert node._get_session_system_prompt() == "SYS#2\n\noriginal"
-        cli = _SnapshotNode(session_manager, _agent_config())
-        assert cli._get_session_system_prompt() == "SYS#2"
-
-    def test_failed_prompt_refresh_keeps_existing_binding(self, session_manager, tmp_path):
-        node = _SnapshotNode(session_manager, _agent_config())
-        node.set_host_instructions("app", "original")
-        node._get_session_system_prompt()
-        node.set_host_instructions("app", "replacement")
-        (tmp_path / f"{node.session_id}.sysprompt.json.tmp").mkdir()
-        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2\n\noriginal"
-        assert session_manager.load_system_prompt_snapshot(node.session_id)["host_instructions"]["text"] == "original"
-
-    def test_transient_read_failure_does_not_replace_a_binding(self, session_manager, monkeypatch):
-        node = _SnapshotNode(session_manager, _agent_config())
-        node.set_host_instructions("app", "original")
-        original = node._get_session_system_prompt()
-        node.set_host_instructions("app", "replacement")
-
-        def deny_read(path, mode, **kwargs):
-            if mode == "r":
-                raise PermissionError(path)
-            return open(path, mode, **kwargs)
-
-        with monkeypatch.context() as patch:
-            patch.setattr("datus.models.session_manager.open", deny_read, raising=False)
-            assert node._get_session_system_prompt() == "SYS#2"
-        assert node._get_session_system_prompt() == original
-
-    def test_existing_snapshot_does_not_adopt_new_instructions(self, session_manager):
-        node = _SnapshotNode(session_manager, _agent_config())
-        original = node._get_session_system_prompt()
-        node.set_host_instructions("app", "new")
-        assert node._get_session_system_prompt() == original
-        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2"
-
-    @pytest.mark.asyncio
-    async def test_history_without_a_snapshot_keeps_plain_prompt(self, session_manager):
-        node = _SnapshotNode(session_manager, _agent_config())
-        session = session_manager.create_session(node.session_id)
-        await session.add_items([{"role": "user", "content": "existing message"}])
-        node.set_host_instructions("app", "new")
-        assert node._get_session_system_prompt() == "SYS#1"
-
-    def test_host_binding_survives_rebuild_and_major_compaction_but_not_clear(self, session_manager):
-        node = _SnapshotNode(session_manager, _agent_config())
-        node.set_host_instructions("app", "pinned")
-        assert node._get_session_system_prompt() == "SYS#1\n\npinned"
-        node.set_host_instructions("app", "replacement")
-        assert node._get_session_system_prompt(prompt_version="2.0") == "SYS#2\n\npinned"
-        session_manager.invalidate_system_prompt_snapshot(node.session_id)
-        assert node._get_session_system_prompt() == "SYS#3\n\npinned"
-        session_manager.delete_system_prompt_snapshot(node.session_id)
-        assert node._get_session_system_prompt() == "SYS#4\n\nreplacement"
-
     def test_filesystem_context_rebuilds_after_root_grant_and_client_changes(
         self, session_manager, tmp_path, monkeypatch
     ):

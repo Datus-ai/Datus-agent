@@ -93,6 +93,14 @@ logger = get_logger(__name__)
 # Bound waiting for datasource leases; their release worker never writes sessions.
 _DATABASE_CLOSE_TIMEOUT = 5.0
 
+_MERMAID_GUIDANCE = (
+    "For final answers to the user only: give a complete explanation in words. When a complex probability tree, "
+    "process or data lineage is much clearer visually, you may add one small flowchart TD in a fenced mermaid "
+    "code block. Use short labels and only established facts and values. Skip diagrams for simple answers or "
+    "plain-text requests. Respect all configured rules and output formats. No HTML, directives, front matter, "
+    "links or interactions."
+)
+
 
 class AgenticNode(Node):
     """
@@ -111,8 +119,8 @@ class AgenticNode(Node):
 
     DEFAULT_SUBAGENTS = "explore"
 
-    # Bound to an individual node by its embedding host, never a client input.
-    _host_instructions: tuple[str, str] | None = None
+    # Set by a rendering host on an individual node before streaming.
+    supports_mermaid: bool = False
 
     # Default skill patterns injected into ``<available_skills>`` when the user's
     # ``agent.yml`` does not override ``skills:`` for this node. Subclasses declare
@@ -1472,21 +1480,15 @@ class AgenticNode(Node):
         node_config = getattr(self, "node_config", None) or {}
         return f"{node_config.get('system_prompt') or self.get_node_name()}_system"
 
-    def set_host_instructions(self, host: str, instructions: str) -> None:
-        """Opt this node into a trusted host's session-stable system suffix.
+    def _build_turn_system_prompt(
+        self, prompt_version: Optional[str], template_context: Optional[Dict[str, Any]]
+    ) -> str:
+        """Append presentation guidance outside the shared session snapshot."""
+        prompt = self._get_session_system_prompt(prompt_version=prompt_version, template_context=template_context)
+        if not self.supports_mermaid:
+            return prompt
 
-        Call before streaming, including on reconstructed nodes. Only a new
-        session adopts the supplied text. Existing sessions keep their original
-        choice, including no suffix. A different host never receives that text.
-        """
-        self._host_instructions = (host, instructions) if host and instructions else None
-
-    def _with_host_instructions(self, prompt: str, binding: Any) -> str:
-        if self._host_instructions and isinstance(binding, dict) and binding.get("host") == self._host_instructions[0]:
-            text = binding.get("text")
-            if isinstance(text, str) and text:
-                return f"{prompt}\n\n{text}"
-        return prompt
+        return f"{prompt}\n\n{_MERMAID_GUIDANCE}"
 
     def _get_session_system_prompt(
         self,
@@ -1501,15 +1503,15 @@ class AgenticNode(Node):
         including new node instances, API per-request nodes, ``/resume``, and
         subagent sessions — replay the exact bytes, keeping the provider
         prefix cache warm and skipping the per-turn template render and
-        AGENTS.md/MEMORY.md file reads. A major compact refreshes the base
-        prompt but keeps the host binding. ``/clear`` drops both. A model
-        switch invalidates the prompt via the meta comparison.
+        AGENTS.md/MEMORY.md file reads. A major compact or ``/clear`` drops
+        the snapshot so it rebuilds (session-rebuild semantics); a model
+        switch invalidates it via the meta comparison.
         """
         session_id = getattr(self, "session_id", "") or ""
         # A resumed node still needs to load the required skills and make their references
         # available, even when the prompt itself is served from the snapshot.
         required_skills = self._required_skill_context()
-        meta: Dict[str, Any] = self._system_prompt_snapshot_meta(prompt_version)
+        meta = self._system_prompt_snapshot_meta(prompt_version)
         meta["injected_skills_sha256"] = hashlib.sha256(required_skills.encode()).hexdigest()
         sm = None
         if session_id:
@@ -1519,26 +1521,10 @@ class AgenticNode(Node):
                 logger.debug("System-prompt snapshot disabled (no session manager): %s", exc)
                 sm = None
 
-        # Store the binding beside the base prompt, outside the invalidation
-        # keys. A CLI resume must see exactly the original base prompt.
-        binding = None
-        snapshot = None
         if sm is not None:
-            try:
-                snapshot = sm.load_system_prompt_snapshot(session_id, raise_on_io_error=True)
-            except OSError:
-                sm = None  # Render without overwriting an unreadable snapshot.
-        if snapshot is not None:
-            binding = snapshot.get("host_instructions")
-            if all(snapshot.get(k) == v for k, v in meta.items()):
-                return self._with_host_instructions(snapshot["prompt"], binding)
-        elif sm is not None and self._host_instructions:
-            try:
-                if not sm.get_max_message_id(session_id):
-                    host, text = self._host_instructions
-                    binding = {"host": host, "text": text}
-            except Exception:
-                logger.warning("Cannot verify a new session for host instructions", exc_info=True)
+            snapshot = sm.load_system_prompt_snapshot(session_id)
+            if snapshot is not None and all(snapshot.get(k) == v for k, v in meta.items()):
+                return snapshot["prompt"]
 
         # Cache miss / stale meta: rebuild. Preserve the call shape — several
         # subclass overrides accept only ``prompt_version``.
@@ -1548,13 +1534,8 @@ class AgenticNode(Node):
             prompt = self._get_system_prompt(prompt_version=prompt_version)
 
         if sm is not None:
-            if binding:
-                meta["host_instructions"] = binding
-            saved = sm.save_system_prompt_snapshot(session_id, prompt, meta)
-            if not saved and snapshot is None and binding:
-                logger.warning("Skipping uncommitted host instructions for session %s", session_id)
-                return prompt
-        return self._with_host_instructions(prompt, binding)
+            sm.save_system_prompt_snapshot(session_id, prompt, meta)
+        return prompt
 
     def _get_system_prompt(
         self,
@@ -2646,10 +2627,9 @@ class AgenticNode(Node):
                 self._compacted_until = 0
                 if self.session_id:
                     try:
-                        if not self.session_manager.invalidate_system_prompt_snapshot(self.session_id):
-                            logger.warning("Incomplete system-prompt invalidation after rewrite of %s", self.session_id)
+                        self.session_manager.delete_system_prompt_snapshot(self.session_id)
                     except Exception:
-                        logger.warning("Failed to invalidate system prompt after rewrite", exc_info=True)
+                        logger.debug("Failed to invalidate system prompt after rewrite", exc_info=True)
 
         task = asyncio.create_task(replace())
         try:
@@ -2896,7 +2876,7 @@ class AgenticNode(Node):
         self._ensure_compact_state()
 
         def refresh_instruction() -> str:
-            ctx.system_instruction = self._get_session_system_prompt(
+            ctx.system_instruction = self._build_turn_system_prompt(
                 prompt_version=getattr(ctx.user_input, "prompt_version", None),
                 template_context=self._build_template_context(ctx),
             )
@@ -4039,7 +4019,7 @@ class AgenticNode(Node):
             # re-persisted on a cache miss or when the snapshot meta is stale.
             prompt_task = asyncio.create_task(
                 asyncio.to_thread(
-                    self._get_session_system_prompt,
+                    self._build_turn_system_prompt,
                     prompt_version=prompt_version,
                     template_context=template_context,
                 )
