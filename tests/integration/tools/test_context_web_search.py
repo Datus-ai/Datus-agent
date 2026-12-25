@@ -390,9 +390,23 @@ async def test_loaded_invalid_context_credential_never_exposes_search(search_ser
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "", "   ", "${UNSET_TAVILY_SEARCH_KEY}", "prefix-${UNSET_TAVILY_SEARCH_KEY}"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        "   ",
+        "${UNSET_TAVILY_SEARCH_KEY}",
+        "prefix-${UNSET_TAVILY_SEARCH_KEY}",
+        True,
+        123,
+        ["${OTHER_SERVICE_KEY}"],
+        {"token": "${OTHER_SERVICE_KEY}"},
+    ],
+)
 async def test_loaded_disabled_tavily_selects_context_despite_ambient_key(search_service, tmp_path, monkeypatch, value):
     monkeypatch.setenv("TAVILY_API_KEY", "synthetic-other-service-key")
+    monkeypatch.setenv("OTHER_SERVICE_KEY", "unrelated-synthetic-key")
     monkeypatch.delenv("UNSET_TAVILY_SEARCH_KEY", raising=False)
     config, _ = _load_web_config(tmp_path, {"context_dev_api_key": _KEY, "tavily_api_key": value})
     result = await _invoke(WebTool(config))
@@ -611,7 +625,7 @@ def test_native_project_export_keeps_empty_model_secret_default_disabled(search_
         ({}, {"mcp_servers": {"lookup": {"headers": {"authorization": False}}}}),
         (
             {},
-            {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": 728193950671}}},
+            {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": True}}},
         ),
     ],
 )
@@ -644,6 +658,43 @@ def test_native_project_export_rejects_unsupported_secret_values(search_service,
     assert repr(_KEY) not in process.stdout + process.stderr
     assert "728193950671" not in process.stdout + process.stderr
     assert not (project / "numeric_secret.zip").exists()
+    assert config.read_bytes() == original
+    assert search_service.calls == []
+
+
+@pytest.mark.parametrize("password", [728193950671, -728193950.625])
+def test_native_export_rebinds_numeric_datasource_password(search_service, tmp_path, monkeypatch, password):
+    project = tmp_path / "project"
+    config = project / "conf" / "agent.yml"
+    config.parent.mkdir(parents=True)
+    services = {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": password}}}
+    document = {"context_dev_api_key": "${DATUS_DS_PG_PASSWORD}"}
+    monkeypatch.setenv("DATUS_DS_PG_PASSWORD", _KEY)
+    before, _ = _load_web_config(tmp_path / "before", document, services=services)
+    assert before.services.datasources["pg"].password == str(password)
+    agent = {"home": str(tmp_path / "home"), "project_name": "numeric_db", "services": services, "document": document}
+    original = yaml.safe_dump({"agent": agent}).encode()
+    config.write_bytes(original)
+    process = subprocess.run(
+        [sys.executable, "-c", "from datus.entrypoints import cli_main; cli_main()", "package", "-y"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert str(password) not in process.stdout + process.stderr
+    assert process.returncode == 0, process.stdout + process.stderr
+    with zipfile.ZipFile(project / "numeric_db.zip") as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    assert all(str(password).encode() not in content for content in entries.values())
+    exported = yaml.safe_load(entries["conf/agent.yml"])["agent"]
+    bindings = json.loads(entries["package_manifest.json"])["env_vars"]
+    assert {row["var"] for row in bindings} == {"DATUS_DS_PG_PASSWORD", "DATUS_DS_PG_PASSWORD_2"}
+    monkeypatch.setenv("DATUS_DS_PG_PASSWORD_2", str(password))
+    after, _ = _load_web_config(tmp_path / "received", exported["document"], services=exported["services"])
+    assert after.services.datasources["pg"].password == str(password)
+    assert after.context_dev_api_key == _KEY
     assert config.read_bytes() == original
     assert search_service.calls == []
 

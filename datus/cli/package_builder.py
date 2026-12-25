@@ -1296,6 +1296,10 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                     continue
                 prefix = f"DATUS_DS_{_sanitize_var_component(name)}"
                 path = f"services.datasources.{name}"
+                # DbConfig.filter_kwargs loads nonzero numeric passwords as text.
+                password = entry.get("password")
+                if password and type(password) in (int, float):
+                    entry["password"] = str(password)
                 for fld in ("password", "username", "account", "private_key_file_pwd"):
                     _rewrite_secret_value(
                         entry, fld, f"{prefix}_{_sanitize_var_component(fld)}", f"{path}.{fld}", alloc
