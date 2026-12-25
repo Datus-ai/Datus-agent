@@ -450,9 +450,21 @@ class CoverageReview(unittest.TestCase):
 
     def test_dedicated_suite_requires_a_selected_case(self):
         mapping = gate.load_git_map(self.base)
-        path = "tests/integration/plugins/test_sql_policy_plugin.py"
+        # Find a real file excluded from broad collection with only individual
+        # cases scheduled. Product suites and their filenames change independently.
+        dedicated, commands = gate.dedicated_selection()
+        targets = {case for selected, omitted in commands for case in selected if not gate.registered(case, omitted)}
+        examples = sorted(
+            case
+            for case in targets
+            if "::" in case
+            and case.partition("::")[0] in dedicated - targets
+            and not gate.registered(case, gate.daily_exclusions())
+        )
+        self.assertTrue(examples, "Expected an exact pytest target from a dedicated Nightly suite")
+        selected = examples[0]
+        path = selected.partition("::")[0]
         gate.flows(mapping)["account"]["coverage"]["nightly"] = {"nodeids": [path]}
-        selected = path + "::test_managed_sql_policy_enforces_sql_semantic_and_api_reads"
         gate.validate_case(mapping, selected, {"nightly"})
         with self.assertRaisesRegex(ValueError, "dedicated daily"):
             gate.validate_case(mapping, path + "::test_unselected", {"nightly"})
