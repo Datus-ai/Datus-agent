@@ -54,8 +54,8 @@ required results in place.
 
 ```mermaid
 flowchart TD
-    A[Compare the merged tree with its base] --> B[Check flows, operation bindings and retired tests]
-    B --> C[Review each changed Python file and declared case]
+    A[Compare the merged tree with its base] --> B[Check flows, function history and retired tests]
+    B --> C[Review each changed function and declared case]
     C --> D{Any missing evidence?}
     D -->|Yes| E[Block the Merge Queue Gate]
     D -->|No| F[Build the E2E plan]
@@ -130,29 +130,56 @@ combines IDs from the description and commit trailers.
 E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_rename_keeps_original_question_and_history
 ```
 
-The ID must exist in both revisions. Use a literal `[variant]` when the
-registration covers only that parameter. A new route, tool or flow needs
-a new case. Removing registered cases requires replacement evidence.
+The cited ID must exist in both revisions. Include the literal `[variant]`
+for a parameterized observation. A new route, tool or flow needs a new
+case. Removing a registered case requires replacement evidence.
 
-For critical operations, edit `pr_operations` inside the owning flow
-in `ci/harness/coverage-groups/`. Each operation lists `sources` using
-`path.py::Class.method` or `path.py::function` and `cases` using exact pytest IDs.
-Admission checks each changed operation against its own cases and looks for an
-assertion in the test body. For files without a matching operation, admission
-checks the integration or impact rule and reviewers verify the behavior.
+#### How function evidence works
 
-Changes to a mapped operation always require evidence from its base revision.
-Adding a case to the mapping does not replace that evidence in the same PR.
-For a rename or move, preserve the test body, decorators, parameter IDs
-and inherited module and class markers, including their arguments. Update
-the binding in its existing group. The summary shows binding changes.
-Dropping a registered test's nightly marker requires another scheduled case.
+A successful full Nightly dispatch on the exact `main` revision publishes
+`nightly-function-index-v1` for seven days. During the pytest call phase,
+Python 3.12 records entries into functions and methods under `datus/`.
+The controller merges worker reports and keeps passing integration and
+regression cases by exact pytest ID. Setup, teardown and calls made by
+separate service processes are outside this trace. A call proves reachability.
+Reviewers still need to check what the assertion verifies.
+
+PR and queue admission compare Python syntax trees and look up only changed
+functions. The base revision downloads the index during Python setup for
+product changes. Admission never waits for it or adds all observed tests to
+the plan. Keep flow ownership and scheduling in the existing groups. There
+is no per-function list to edit.
+
+- **Observed** requires one matching ID per changed function. One test can
+  cover several functions if it called each of them. Use the IDs in the
+  summary when coverage is missing. A moved or renamed test must preserve
+  its body, decorators, parameter IDs and inherited module and class markers.
+  A rewritten test cannot reuse the old observation.
+- **Static fallback** applies before the first successful run, when the index
+  is unavailable or expired, and for functions with no usable history.
+  Admission discards observations for product or test files changed between
+  the indexed ancestor and the PR base. Provide a new test under the matching
+  owner with a reachable assertion, or cite an existing matching test that
+  directly calls the function or its HTTP method and path. Indirect calls
+  through helpers may need a new case. Review module-level changes by owner.
+  Missing evidence blocks admission for behavioral edits.
+
+To replay with the same evidence, choose the successful full Nightly run
+for the relevant base and set the variable before the local command above.
+
+```bash
+index_dir=$(mktemp -d)
+gh run download "$RUN_ID" -n nightly-function-index-v1 -D "$index_dir"
+export NIGHTLY_FUNCTION_INDEX="$index_dir/function-index.json"
+```
+
+Dropping a registered test's Nightly marker requires another scheduled case.
 
 Documentation, tooling and unit-test changes outside product and E2E paths
 need no declaration. Admission also recognizes equivalent Python syntax
 and literal wording edits in standalone `logger` calls with the same level,
 placeholders and arguments. The summary marks eligible files `Automatic`.
-A behavioral edit in the same file still requires review. Mapped functions,
+A behavioral edit in the same file still requires review. Functions with observed calls,
 sensitive changes, E2E registration and retirement checks remain protected.
 Reordering imports requires evidence, even within one `from` statement.
 Each name can trigger submodule initialization.
@@ -160,13 +187,13 @@ Each name can trigger submodule initialization.
 One PR reason can cover Python docstring edits together with the automatic
 changes above. The gate compares the full syntax trees again on every push.
 A different default, changed project or user filter, or executable refactor
-needs a matching case even if a reason remains in the description. Mapped
-operations and detected access changes stay protected. Without a PR reason,
+needs a matching case even if a reason remains in the description. Observed
+functions and detected access changes stay protected. Without a PR reason,
 each non-merge commit touching an eligible file must supply a trailer.
 Editing or removing a declaration triggers another review.
 
 The gate rejects obvious early exits and unconditional skips in evidence.
-Mapped assertions must be reachable in the test's own scope. Disabling an
+Evidence assertions must be reachable in the test's own scope. Disabling an
 existing registered test requires replacement coverage even if the PR never
 cites its ID. Runtime conditions still require execution in the assigned suite.
 

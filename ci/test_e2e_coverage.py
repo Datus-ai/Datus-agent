@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest.mock import patch
 import e2e_admission as gate
 import yaml
 
-from ci.e2e_coverage import automatic_reason, case_marks, changed_symbols, operation_map, protected, review_sources
+from ci.e2e_coverage import automatic_reason, case_marks, changed_symbols, protected
 from ci.harness.coverage_map import MAP_PATH
 
 
@@ -126,11 +127,10 @@ class CoverageReview(unittest.TestCase):
         self.test_file = Path("tests/integration/test_api.py")
         self.test_file.parent.mkdir(parents=True)
         self.test_file.write_text(
-            "import pytest\npytestmark = pytest.mark.acceptance\n\ndef test_name(): assert 2 + 2 == 4\ndef test_other(): assert 3 + 3 == 6\n"
+            "import pytest\npytestmark = pytest.mark.acceptance\n\ndef test_name(): assert client.post('/rename') and 2 + 2 == 4\ndef test_other(): assert 3 + 3 == 6\n"
         )
         self.case = str(self.test_file) + "::test_name"
         self.other = str(self.test_file) + "::test_other"
-        operations = {"rename": {"sources": [str(self.source) + "::rename"], "cases": [self.case]}}
         registry = Path(MAP_PATH)
         data = {
             "flow_groups": {
@@ -138,7 +138,6 @@ class CoverageReview(unittest.TestCase):
                     "flows": [
                         {
                             "id": "account",
-                            "pr_operations": operations,
                             "coverage": {"pr_acceptance": {"nodeids": [str(self.test_file)]}},
                         }
                     ]
@@ -154,7 +153,22 @@ class CoverageReview(unittest.TestCase):
         registry.parent.mkdir(parents=True)
         registry.write_text(yaml.safe_dump(data))
         self.base = self.commit("existing endpoint")
+        self.index(self.case)
         self.source.write_text(self.source.read_text().replace("'old'", "'changed'"))
+
+    def index(self, *cases, created=None):
+        index = Path(".git/nightly-functions.json")
+        index.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "revision": self.base,
+                    "created": int(time.time()) if created is None else created,
+                    "functions": {str(self.source) + "::rename": cases},
+                }
+            )
+        )
+        os.environ["NIGHTLY_FUNCTION_INDEX"] = str(index)
 
     def plan(self, message):
         return gate.plan(self.base, self.commit(message))
@@ -167,8 +181,13 @@ class CoverageReview(unittest.TestCase):
         self.assertEqual(self.plan("match\n\nE2E-Covers: " + self.case)["run"], sorted([self.case, self.other]))
         summary = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text()
         self.assertIn("Blocked", summary)
-        self.assertIn("Operation", summary)
+        self.assertIn("Observed", summary)
         self.assertIn("PR execution", summary)
+
+    def test_each_changed_function_needs_evidence_even_in_a_partly_indexed_file(self):
+        self.source.write_text(self.source.read_text() + "def update_owner(): return 2\n")
+        with self.assertRaisesRegex(ValueError, "update_owner: missing owner-matched"):
+            self.plan("mixed functions\n\nE2E-Covers: " + self.case)
 
     def description(self, body):
         event = Path(".git/event.json")
@@ -246,28 +265,31 @@ class CoverageReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rename needs"):
             self.plan("edit\n\nNightly-Exempt: Normalize existing title spacing")
 
-    def test_swapping_cases_in_the_same_owner_fails(self):
-        self.registry.write_text(self.registry.read_text().replace(self.case, self.other))
-        with self.assertRaisesRegex(ValueError, "lost baseline case"):
-            self.plan("swap\n\nE2E-Covers: " + self.other)
-        self.assertIn(self.case, Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
-
-    def test_expanding_a_binding_does_not_replace_the_baseline(self):
-        mapping = yaml.safe_load(self.registry.read_text())
-        group = gate.flows(mapping)["account"]
-        group["pr_operations"]["rename"]["cases"].append(self.other)
-        self.registry.write_text(yaml.safe_dump(mapping))
+    def test_rewriting_an_observed_test_invalidates_its_historical_calls(self):
+        self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "3 + 3 == 6"))
         with self.assertRaisesRegex(ValueError, "rename needs"):
-            self.plan("extend\n\nE2E-Covers: " + self.other)
-        self.assertIn(self.case, self.plan("cite baseline\n\nE2E-Covers: " + self.case)["run"])
+            self.plan("rewrite assertion\n\nE2E-Covers: " + self.case)
+
+    def test_no_index_never_grants_automatic_coverage(self):
+        self.index(self.case, created=1)
+        with self.assertRaisesRegex(ValueError, "owner-matched"):
+            self.plan("expired")
+        Path(os.environ["NIGHTLY_FUNCTION_INDEX"]).write_text("broken")
+        with self.assertRaisesRegex(ValueError, "owner-matched"):
+            gate.plan(self.base, "HEAD")
+        self.description("E2E-Covers: " + self.other)
+        with self.assertRaisesRegex(ValueError, "owner-matched"):
+            gate.plan(self.base, "HEAD")
+        self.description("E2E-Covers: " + self.case)
+        self.assertIn(self.case, gate.plan(self.base, "HEAD")["run"])
+        self.assertIn("Static fallback", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
 
     def test_equivalent_test_rename_preserves_coverage(self):
         renamed = self.case.replace("test_name", "test_renamed")
-        self.registry.write_text(self.registry.read_text().replace(self.case, renamed))
         self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_renamed"))
         self.assertEqual(self.plan("rename test")["run"], [renamed])
         self.test_file.write_text(self.test_file.read_text().replace("2 + 2 == 4", "1 + 1 == 2"))
-        with self.assertRaisesRegex(ValueError, "lost baseline case"):
+        with self.assertRaisesRegex(ValueError, "rename needs"):
             self.plan("replace assertion during rename")
 
     def edit_module_docstring(self):
@@ -279,6 +301,7 @@ class CoverageReview(unittest.TestCase):
         helper.write_text("def label(name):\n" + log)
         self.source.write_text("@router.post('/rename')\ndef rename(name):\n" + log + "    return name\n")
         self.base = self.commit("log messages")
+        self.index(self.case)
         helper.write_text(helper.read_text().replace("old", "new"))
         self.assertEqual(self.plan("wording only"), {"run": [], "nightly": []})
         self.assertIn("log wording", Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text())
@@ -322,7 +345,9 @@ class CoverageReview(unittest.TestCase):
             self.plan("empty new test")
 
     def test_empty_mapped_test_is_not_evidence(self):
-        self.test_file.write_text(self.test_file.read_text().replace("assert 2 + 2 == 4", "pass"))
+        self.test_file.write_text(
+            self.test_file.read_text().replace("assert client.post('/rename') and 2 + 2 == 4", "pass")
+        )
         with self.assertRaisesRegex(ValueError, "needs an assertion"):
             self.plan("weaken test\n\nE2E-Covers: " + self.case)
 
@@ -343,12 +368,6 @@ class CoverageReview(unittest.TestCase):
         self.assertTrue(protected("routes/auth.py", ""))
         self.assertEqual(changed_symbols(tree, ast.parse("")), {"test_name"})
         self.assertEqual(gate.removed_cases(path, tree, ast.parse("")), {self.case})
-        with self.assertRaises(ValueError):
-            operation_map({"x": {"pr_operations": {"delete": {}}}}, gate.SOURCE_DIR)
-        with self.assertRaisesRegex(ValueError, "lost operation"):
-            review_sources(
-                {}, {("old.py::rename", "rename"): {self.case}}, {}, set(), None, set(), [], {}, {"old.py": "new.py"}
-            )
 
     def test_skipif_conditions_and_retirement(self):
         path = str(self.test_file)
@@ -389,20 +408,20 @@ class CoverageReview(unittest.TestCase):
         registry.write_text(mapping)
         self.assertIn(str(moved_test) + "::test_name", self.plan("move source and test")["run"])
 
-    def test_operation_binding_respects_variant_scope(self):
+    def test_observed_variant_must_match_exactly(self):
         original = self.test_file.read_text().replace(
-            "def test_name():", "@pytest.mark.parametrize('x', [1])\ndef test_name(x):"
+            "def test_name():", "@pytest.mark.parametrize('x', [1, 2])\ndef test_name(x):"
         )
         self.test_file.write_text(original)
         self.source.write_text(self.git("show", "HEAD:" + str(self.source)))
         self.base = self.commit("parameterized baseline")
         self.source.write_text(self.source.read_text().replace("'old'", "'changed'"))
-        self.test_file.write_text(original.replace("[1]", "[1, 2]"))
-        self.assertEqual(self.plan("new variant")["run"], [self.case + "[2]"])
-        registry = Path(MAP_PATH)
-        registry.write_text(registry.read_text().replace(self.case, self.case + "[1]"))
-        with self.assertRaisesRegex(ValueError, "lost baseline case"):
-            self.plan("narrow binding")
+        self.index(self.case + "[1]")
+        self.description("E2E-Covers: " + self.case + "[2]")
+        with self.assertRaisesRegex(ValueError, "rename needs"):
+            self.plan("unobserved variant")
+        self.description("E2E-Covers: " + self.case + "[1]")
+        self.assertEqual(gate.plan(self.base, "HEAD")["run"], [self.case + "[1]"])
 
     def test_pr_admission_uses_actual_merge_parent(self):
         pr = self.commit("change handler\n\nE2E-Covers: " + self.case)

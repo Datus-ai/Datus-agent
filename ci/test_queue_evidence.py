@@ -134,5 +134,14 @@ class QueueEvidence(unittest.TestCase):
             job["steps"][0]["with"]["ref"],
             "${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}",
         )
-        self.assertEqual(config["jobs"]["admission"]["permissions"], {"contents": "read"})
-        self.assertNotIn("GH_TOKEN", str(config["jobs"]["admission"]))
+        admission = config["jobs"]["admission"]
+        self.assertEqual(admission["permissions"], {"contents": "read", "actions": "read"})
+        self.assertFalse(admission["steps"][0]["with"]["persist-credentials"])
+        (reader,) = [step for step in admission["steps"] if "GH_TOKEN" in step.get("env", {})]
+        self.assertEqual(reader["env"]["INDEX_BASE"], job["steps"][0]["with"]["ref"])
+        self.assertIn('git show "$INDEX_BASE:ci/function_index.py"', reader["run"])
+        self.assertIn("python3 -I -S read-index.py fetch", reader["run"])
+        self.assertIn("setsid timeout", reader["run"])
+        steps = [step.get("run", "") for step in admission["steps"]]
+        cleanup = next(i for i, cmd in enumerate(steps) if 'kill -KILL -- "-$pid"' in cmd)
+        self.assertLess(cleanup, next(i for i, cmd in enumerate(steps) if "unittest discover" in cmd))

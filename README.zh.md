@@ -134,6 +134,8 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # 格
 每个 PR 和合并队列候选都会运行 `E2E admission`，与合并基点比较。新增流程、工具或路由被识别后，应补充 pytest 用例，并在 [coverage-groups](ci/harness/coverage-groups/) 绑定所属流程或规则。直接新增 [YAML 分组文件](ci/harness/README.md#adding-coverage-groups) 即可，CI 自动发现，无需修改总表。准入按 ID 执行选中的本地用例；需要真实服务的用例核对 Nightly 登记。没有选中用例时不启动 E2E 套件。
 准入扫描 `tests/integration/`、`tests/integration_tests/` 和 `tests/regression/` 下的 `test_*.py` 文件。
 
+主干完整 Nightly 成功后，会把通过的测试实际调用过的函数记录在有效期为 7 天的 Actions 产物中，无需手工维护函数清单。对于有记录的变更函数，请从 Actions 摘要选择匹配的用例，用 `E2E-Covers` 声明。没有可用记录时仍需提供证据，详见[函数映射和静态检查规则](ci/acceptance-gate.md#how-function-evidence-works)。
+
 **何时可以豁免**  只改文档文件或标为 `Automatic` 的内容，无需声明。如果只修改非受保护的 Python 文档字符串，可以在 PR 描述中单独写一行具体理由。每次推送都会重新检查完整差异。修改默认值、权限、项目或用户范围，以及重构可执行逻辑，都需要提供对应的 `E2E-Covers` 或新增用例。
 
 ```text

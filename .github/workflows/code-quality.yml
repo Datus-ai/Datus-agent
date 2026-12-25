@@ -31,7 +31,7 @@ jobs:
       reuse_validation: ${{ github.event.action == 'edited' && !github.event.changes.base }}
 
   e2e:
-    # The reusable workflow only grants metadata access to its queue-only verifier.
+    # Only the base revision reads execution proof and Nightly artifacts.
     permissions:
       contents: read
       actions: read

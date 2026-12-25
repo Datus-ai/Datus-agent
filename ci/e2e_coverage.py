@@ -4,7 +4,6 @@ import ast
 import copy
 import os
 import re
-from collections.abc import Callable
 from pathlib import Path
 
 
@@ -152,37 +151,6 @@ def publish(rows, error=None):
             stream.write("\n".join(lines) + "\n")
 
 
-def operation_map(groups, source_dir):
-    result = {}
-    for owner, group in groups.items():
-        operations = group.get("pr_operations", {})
-        if not isinstance(operations, dict):
-            raise ValueError(f"{owner}: expected a pr_operations mapping")
-        for name, operation in operations.items():
-            if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
-                raise ValueError(f"{owner}: invalid operation name {name}")
-            key = f"{owner}.{name}"
-            if not isinstance(operation, dict) or set(operation) != {"sources", "cases"}:
-                raise ValueError(f"{key}: expected sources and cases")
-            for items in operation.values():
-                if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
-                    raise ValueError(f"{key}: expected nonempty lists of strings")
-                if len(set(items)) != len(items):
-                    raise ValueError(f"{key}: duplicate binding")
-            for source in operation["sources"]:
-                path, sep, symbol = source.partition("::")
-                if (
-                    not sep
-                    or not symbol
-                    or not path.startswith(source_dir)
-                    or not path.endswith(".py")
-                    or ".." in Path(path).parts
-                ):
-                    raise ValueError(f"{key}: expected source.py::function or source.py::Class.method")
-                result[source, key] = set(operation["cases"])
-    return result
-
-
 def case_marks(case, definitions, variants):
     """A reused ID must denote a test function or an actual literal variant, never a suite."""
     name, bracket, value = case.partition("[")
@@ -304,76 +272,89 @@ def require_assertion(case: str, tree: ast.Module) -> None:
     raise ValueError(f"{case}: mapped operation needs an assertion in the test body")
 
 
-def mapped_changes(changed: dict, bindings: dict) -> set[str]:
-    paths = set()
-    for source, _ in bindings:
-        path, _, symbol = source.partition("::")
-        if symbol in changed.get(path, ()):
-            paths.add(path)
-    return paths
+def direct_evidence(symbol: str, source: ast.Module, case: str, test: ast.Module) -> bool:
+    """Cold start: require a direct call or the matching HTTP method and route."""
+    node = case_node(case, test)
+    target = source
+    for part in symbol.split("."):
+        choices = [
+            child
+            for child in target.body
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == part
+        ]
+        if len(choices) != 1:
+            return False
+        target = choices[0]
+    routes = {
+        (d.func.attr, re.sub(r"\{[^}]+\}", "{}", d.args[0].value))
+        for d in target.decorator_list
+        if isinstance(d, ast.Call)
+        and isinstance(d.func, ast.Attribute)
+        and d.func.attr in {"get", "post", "put", "patch", "delete"}
+        and d.args
+        and isinstance(d.args[0], ast.Constant)
+        and isinstance(d.args[0].value, str)
+    }
+    values = {}
+    for stmt in ast.walk(node):
+        if isinstance(stmt, ast.Assign):
+            for var in stmt.targets:
+                if isinstance(var, ast.Name):
+                    values[var.id] = stmt.value if var.id not in values else None
+    pending = list(executable_body(node.body))
+    while pending:
+        child = pending.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        pending.extend(ast.iter_child_nodes(child))
+        if not isinstance(child, ast.Call):
+            continue
+        func = child.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if name == symbol.split(".")[-1] and not routes:
+            return True
+        if not routes or not child.args or not isinstance(func, ast.Attribute):
+            continue
+        arg = child.args[0]
+        if isinstance(arg, ast.Name):
+            arg = values.get(arg.id)
+        if isinstance(arg, ast.JoinedStr):
+            url = "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in arg.values)
+        elif isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            url = arg.value
+        else:
+            continue
+        if any(name == verb and path.startswith("/") and url.partition("?")[0].endswith(path) for verb, path in routes):
+            return True
+    return False
 
 
-def pin_operations(old: dict, current: dict, equivalent: Callable[[str, str], bool], rows: list) -> dict:
-    """Keep the base contract for this PR, even if the PR also expands it."""
-    before = {key: refs for (_, key), refs in old.items()}
-    after = {key: refs for (_, key), refs in current.items()}
-    required = {}
-    for key, refs in after.items():
-        prior = before.get(key, set())
-        added = refs - prior
-        required[key] = prior & refs if prior else refs
-        for ref in sorted(prior - refs):
-            moves = [new for new in added if equivalent(ref, new)]
-            if len(moves) != 1:
-                rows.append((ref, key, ", ".join(sorted(refs)), "Removed"))
-                raise ValueError(f"{key}: lost baseline case {ref}. Keep it or move the same test.")
-            replacement = moves[0]
-            required[key].add(replacement)
-            added.remove(replacement)
-            rows.append((ref, key, replacement, "Moved"))
-        for ref in sorted(added):
-            rows.append((ref.partition("::")[0], key, ref, "Added"))
-    return {(source, key): required[key] for source, key in current}
-
-
-def review_sources(changed, old, current, evidence, owners, exempt, rows, retired, moved):
+def review_sources(changed, history, evidence, owners, exempt, rows, retired, matches):
+    """Each changed function needs its own evidence, even in partially indexed files."""
     errors = []
-    for source, operation in old:
-        path, _, symbol = source.partition("::")
-        destination = moved.get(path, path)
-        if (source, operation) in current:
-            continue
-        if path in moved and (f"{destination}::{symbol}", operation) in current:
-            continue
-        # A renamed method must keep its operation and also appear in the diff.
-        replacements = [new for new, key in current if key == operation and (new, key) not in old]
-        if not (
-            symbol in changed.get(path, set())
-            and any(ref.split("::")[1] in changed.get(ref.split("::")[0], set()) for ref in replacements)
-        ):
-            errors.append(f"{source}: lost operation binding {operation}")
-    # All sources of an operation share its cases. A moved source must
-    # satisfy the current binding even when the old test ID was retired.
-    current_cases = {key: cases for (_, key), cases in current.items()}
     for path, names in changed.items():
         if path in exempt:
             continue
-        required = {}
-        for (source, key), cases in {**old, **current}.items():
-            file, _, symbol = source.partition("::")
-            if file == path and symbol in names:
-                required[key] = current_cases.get(key, cases)
-        if required:
-            for key, cases in required.items():
-                matches = sorted(ref for ref in evidence if ref in cases or ref.partition("[")[0] in cases)
-                rows.append((path, key, ", ".join(matches or sorted(cases)), "Operation" if matches else "Missing"))
-                if not matches:
-                    errors.append(f"{path}: {key} needs E2E-Covers or a new case from {sorted(cases)}")
-        else:
-            matches = sorted(case for case in evidence if owners(path, case))
-            rows.append((path, "Owner match", ", ".join(matches), "Review behavior" if matches else "Missing"))
-            if not matches:
-                errors.append(f"{path}: missing owner-matched E2E-Covers or new E2E evidence")
+        for name in sorted(names or {""}):
+            key = f"{path}::{name}"
+            candidates = history.get(key)
+            if candidates:
+                hits = sorted(ref for ref in evidence if matches(ref, candidates))
+                rows.append((path, name, ", ".join(hits or sorted(candidates)), "Observed" if hits else "Missing"))
+                if not hits:
+                    errors.append(f"{key} needs E2E-Covers from {sorted(candidates)[:8]} or an equivalent test move")
+            else:
+                hits = sorted(ref for ref in evidence if owners(path, name, ref))
+                rows.append(
+                    (
+                        path,
+                        name or "Module",
+                        ", ".join(hits),
+                        "Static fallback — review behavior" if hits else "Missing",
+                    )
+                )
+                if not hits:
+                    errors.append(f"{key}: missing owner-matched E2E-Covers or new E2E evidence")
     for ref, alternatives in retired.items():
         if not alternatives:
             errors.append(f"{ref}: removed case needs a replacement under the same owner")

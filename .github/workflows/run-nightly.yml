@@ -681,6 +681,14 @@ jobs:
           LANGFUSE_TRACING_ENABLED: "true"
           NIGHTLY_REQUIRE_LANGFUSE_TRACING: "1"
         run: |
+          # Publish only full runs of the exact main revision that dispatched this workflow.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main &&
+                -z "$NIGHTLY_GROUP_FILTER" && -z "$PRODUCT_TEST_BASE_REF" &&
+                "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]; then
+            export NIGHTLY_FUNCTION_DIR
+            NIGHTLY_FUNCTION_DIR="$(mktemp -d "$RUNNER_TEMP/nightly-functions.XXXXXXXX")"
+            echo "function_dir=$NIGHTLY_FUNCTION_DIR" >> "$GITHUB_OUTPUT"
+          fi
           ci/run-nightly-tests.sh
 
       - name: Stop nightly services
@@ -765,6 +773,22 @@ jobs:
               warehouseResult: '${{ steps.databricks_tests.outcome }}',
               nightlyOutcome: '${{ steps.nightly_tests.outcome }}',
             });
+
+      - name: Build the function index from passed Nightly calls
+        if: success() && steps.nightly_tests.outputs.function_dir != ''
+        id: functions
+        env:
+          NIGHTLY_FUNCTION_DIR: ${{ steps.nightly_tests.outputs.function_dir }}
+        run: python -I -S ci/function_index.py build "$NIGHTLY_FUNCTION_DIR/function-index.json"
+
+      - name: Publish the Nightly function index
+        if: steps.functions.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-function-index-v1
+          path: ${{ steps.nightly_tests.outputs.function_dir }}/function-index.json
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Upload test results
         id: test_results

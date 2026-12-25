@@ -311,3 +311,30 @@ def test_reason_masks_overlapping_environment_matches_and_complete_quoted_values
     monkeypatch.setenv("TAIL_SECRET", "xyz456")
     report = SimpleNamespace(when="call", longrepr="""abc123xyz456 password="one two" token='three; four' ok""")
     assert gate._report_reason(report) == "call: [REDACTED] password=[REDACTED] token=[REDACTED] ok"
+
+
+def test_nightly_records_only_passed_calls_and_merges_worker_results(tmp_path):
+    from ci.nightly_calls import NightlyCalls
+
+    worker = NightlyCalls(tmp_path, tmp_path)
+    module = {}
+    exec(compile("class Store:\n    def read(self): return 42", str(tmp_path / "datus" / "store.py"), "exec"), module)
+    read = module["Store"]().read
+    config = SimpleNamespace(workeroutput={})
+    nodeid = "tests/integration/test_store.py::test_read"
+    try:
+        for case in (nodeid + "[ok]", nodeid + "[skipped]", "tests/unit_tests/test_store.py::test_unit"):
+            hook = worker.pytest_runtest_call(SimpleNamespace(nodeid=case))
+            next(hook)
+            assert read() == 42
+            with pytest.raises(StopIteration):
+                next(hook)
+    finally:
+        worker.finish(config, set())
+    controller = NightlyCalls(tmp_path, tmp_path)
+    controller.pytest_testnodedown(config, error=None)
+    controller.finish(
+        SimpleNamespace(getoption=lambda option: "suite.json"),
+        {nodeid + "[ok]", "tests/unit_tests/test_store.py::test_unit"},
+    )
+    assert json.loads((tmp_path / "suite.json").read_text()) == {nodeid + "[ok]": ["datus/store.py::Store.read"]}

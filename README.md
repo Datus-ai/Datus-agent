@@ -139,6 +139,11 @@ The gate runs selected local cases by ID and checks registration for cases that
 need a live provider. An empty selection starts no E2E suite.
 The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
 
+A successful full Nightly on `main` records which passing tests called each product function.
+For observed functions, cite a matching ID from the Actions summary with `E2E-Covers`.
+The [function evidence guide](ci/acceptance-gate.md#how-function-evidence-works) explains
+the seven-day artifact and static fallback. No function list needs maintenance.
+
 **When to use `Nightly-Exempt`.** Give a reason for Python docstring edits outside protected operations.
 Documentation files and changes marked `Automatic` need no declaration.
 

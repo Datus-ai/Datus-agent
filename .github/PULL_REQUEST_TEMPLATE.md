@@ -19,7 +19,8 @@ E2E-Covers: tests/integration/api/test_api_chat.py::TestAPIChatN9::test_session_
 Files marked Automatic need no declaration. For Python docstring edits outside protected operations, give one reason outside this comment.
 Nightly-Exempt: Clarify the pagination helper docstring. The default page size is unchanged.
 
-Executable refactors, mapped operations, changed defaults and access rules still need evidence.
+For each function with Nightly history, cite a matching ID from the job summary, including its variant.
+Executable refactors, changed defaults and access rules still need evidence even without an index.
 Review the coverage summary after pushing or editing these lines.
 -->
 
