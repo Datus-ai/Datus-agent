@@ -129,34 +129,23 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # Lin
 
 See [CLAUDE.md](CLAUDE.md) for development conventions, architecture patterns, and testing rules.
 
-### Incremental E2E admission
+### Existing E2E coverage
 
-The `E2E admission` check compares each pull request or merge group with its
-merge base. For a new flow, tool or route detected by the gate, add a pytest
-case and map it to the owning flow or rule in [coverage-groups](ci/harness/coverage-groups/).
-CI discovers [new group files](ci/harness/README.md#adding-coverage-groups) automatically.
-The gate runs selected local cases by ID and checks registration for cases that
-need a live provider. An empty selection starts no E2E suite.
-The gate scans `test_*.py` under `tests/integration/`, `tests/integration_tests/` and `tests/regression/`.
+PRs and merge groups use the last usable main Nightly index to check existing
+coverage. When you change a covered function, update one of the tests listed
+for it in the Actions summary. New functions and functions with no observed
+calls have no requirement from this check. This job runs no product tests.
 
-**When to use `Nightly-Exempt`.** Use it for an internal refactor that preserves tool inputs, outputs and side effects. A
-new tool or a change to the agent's observable behavior normally needs coverage.
-Documentation-only edits need no trailer.
-
-Put the trailer at the end of the commit that changes the files, after a blank
-line, and give a nonempty reason. In a PR, every non-merge commit touching
-the file must carry a reason for that file to be exempt. In a merge group, an
-unrelated edit elsewhere in the file can preserve an exemption for an
-unchanged tool or route. See the admission rules below. Added tests still go
-through registration and selection.
+For a behavior-preserving refactor or a registered test removed or disabled
+without a replacement, give one specific reason on a standalone line in the
+PR description. Check the reason against each function and test ID in the
+summary. Sensitive changes still require a test update.
 
 ```text
-refactor(agent): extract tool argument normalization
-
-Nightly-Exempt: The helper preserves accepted arguments, defaults and tool results.
+Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
 ```
 
-[Detailed admission rules](ci/acceptance-gate.md)
+[Admission rules, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)
 
 ### Developing a plugin
 

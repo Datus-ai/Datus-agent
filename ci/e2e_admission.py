@@ -1,20 +1,34 @@
-"""Select newly introduced pytest cases between two Git trees; never fall back to a suite."""
+"""Check whether PRs update tests already observed calling changed product functions."""
 
 import argparse
 import ast
-import json
 import os
 import subprocess
 import sys
+from functools import cache
 from itertools import product
 from pathlib import Path
 
-from nightly_exempt import exempt_paths
+from e2e_coverage import (
+    automatic_reason,
+    case_node,
+    case_signature,
+    executable_body,
+    protected,
+    publish,
+    require_assertion,
+    symbols,
+    valid_reason,
+)
+from function_index import lookup as function_history
+from nightly_exempt import event_body, exemption
+from queue_evidence import queued_body
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci.harness.coverage_map import GROUPS_PATH, MAP_PATH, is_map_path, load_git_map  # noqa: E402
+from ci.harness.coverage_map import load_git_map  # noqa: E402
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+DISABLED = {"skip", "xfail", "quarantine", "disabled"}
 
 
 def git(*args):
@@ -22,19 +36,48 @@ def git(*args):
 
 
 def file_at(revision, path):
-    # A missing path can be expected for additions and deletions; other Git errors must surface.
-    if not git("ls-tree", "-z", revision, "--", path):
+    # One lookup per blob instead of ls-tree followed by show. A path may
+    # legitimately be absent on either side of the diff.
+    ref = f"{revision}:{path}".encode()
+    if b"\n" in ref:
+        raise ValueError("Unsupported newline in Git path")
+    data = subprocess.check_output(["git", "cat-file", "--batch"], input=ref + b"\n")
+    header, _, body = data.partition(b"\n")
+    if header == ref + b" missing":
         return ""
-    return git("show", f"{revision}:{path}").decode()
+    _, kind, size = header.split()
+    if kind != b"blob" or len(body) != int(size) + 1:
+        raise ValueError(f"Invalid source blob for {path}")
+    return body[:-1].decode()
+
+
+def truthy_skip_literal(condition):
+    """Recognize literal skip conditions without executing test expressions."""
+    try:
+        value = ast.literal_eval(condition)
+        # pytest treats a string as an expression, so "False" must not skip.
+        if isinstance(value, str):
+            value = ast.literal_eval(value)
+    except (ValueError, SyntaxError, RecursionError):
+        return False
+    return bool(value)
 
 
 def pytest_marks(nodes):
-    return {
+    marks = {
         part.attr
         for node in nodes
         for part in ast.walk(node)
         if isinstance(part, ast.Attribute) and ast.unparse(part.value) == "pytest.mark"
     }
+    for node in nodes:
+        if not isinstance(node, ast.Call) or ast.unparse(node.func) != "pytest.mark.skipif":
+            continue
+        # pytest gives the condition keyword precedence over positional conditions.
+        conditions = [kw.value for kw in node.keywords if kw.arg == "condition"] or node.args
+        if any(truthy_skip_literal(cond) for cond in conditions):
+            marks.add("skip")
+    return marks
 
 
 def parametrizations(decorators):
@@ -106,10 +149,11 @@ def test_definitions(tree, path):
                 visit(node.body, prefix + node.name + "::", node.decorator_list[::-1] + inherited)
             if isinstance(node, FUNCTIONS) and node.name.startswith("test_"):
                 marks = node.decorator_list[::-1] + inherited
-                result[path + "::" + prefix + node.name] = (
-                    pytest_marks(marks),
-                    parametrizations(marks),
-                )
+                ref = path + "::" + prefix + node.name
+                flags = pytest_marks(marks)
+                if not executable_body(node.body):
+                    flags.add("disabled")
+                result[ref] = flags, parametrizations(marks)
 
     module_marks = [
         child for mark in module_marks for child in (mark.elts if isinstance(mark, (ast.Tuple, ast.List)) else [mark])
@@ -134,44 +178,12 @@ def test_definitions(tree, path):
     return result
 
 
-def new_cases(path, before, after):
-    old = test_definitions(before, path)
-    result = {}
-    for case, (marks, params) in test_definitions(after, path).items():
-        if case not in old:
-            result[case] = marks
-            continue
-        previous = old[case][1]
-        if previous and not params:
-            # The bare node ID replaces the old bracketed variants.
-            result[case] = marks
-            continue
-        if [ast.dump(x) for x in params] == [ast.dump(x) for x in previous]:
-            continue
-        resolution_errors = (ValueError, TypeError, AttributeError, IndexError)
-        try:
-            added = variant_ids(params)
-        except resolution_errors as exc:
-            raise ValueError(f"{case}: could not isolate new parameter IDs; use explicit literal ids=: {exc}") from exc
-        try:
-            old_ids = variant_ids(previous)
-        except resolution_errors:
-            # A dynamic baseline cannot narrow the resolvable candidate selection.
-            old_ids = set()
-        added -= old_ids
-        if params:
-            result.update({f"{case}[{key}]": marks for key in added})
-    return result
-
-
 def registered(case, refs):
     return any(ref == case or case.startswith(ref + "::") or case.startswith(ref + "[") for ref in refs)
 
 
 TEST_DIRS = ("tests/integration/", "tests/integration_tests/", "tests/regression/")
 SOURCE_DIR = "datus/"
-SURFACE_MARKS = {"mcp_tool", "tool_contract", "function_tool"}
-ROUTE_MARKS = {"get", "post", "put", "patch", "delete", "websocket", "api_route"}
 
 
 def flows(mapping):
@@ -179,191 +191,281 @@ def flows(mapping):
 
 
 def flow_refs(flow, layer):
-    return flow.get("coverage", {}).get(layer, {}).get("nodeids", [])
+    coverage = flow.get("coverage", {}).get(layer, {})
+    return coverage.get("nodeids", []) + coverage.get("required_e2e", [])
 
 
-def bind(current, previous, new, surfaces, exempt=(), *, owners=None):
-    head_flows = flows(current)
-    run, nightly = [], []
-    errors = []
-    exe = current["execution"]
-    rules = exe["integration_rules"] + exe["impact_rules"]
-    mapped = set()
-    external = set()
-    for flow in head_flows.values():
-        mapped.update(flow_refs(flow, "pr_acceptance"))
-        mapped.update(flow_refs(flow, "nightly"))
-        external.update(flow_refs(flow, "nightly"))
-    for rule in rules:
-        external.update(rule.get("live_targets", []))
-        for key in ("targets", "required_targets", "live_targets"):
-            mapped.update(rule.get(key, []))
-    mapped.update(exe["core_nodeids"])
-    for case, marks in new.items():
-        if not registered(case, mapped):
-            errors.append(f"{case}: register the test under its flow or integration rule in {GROUPS_PATH}/")
-        if "quarantine" in marks or "skip" in marks:
-            errors.append(f"{case}: a permanently skipped/quarantined addition cannot supply E2E evidence")
-        elif (
-            marks & {"nightly", "product_e2e", "provider_health"}
-            or registered(case, external)
-            and not marks & {"component", "llm_harness", "acceptance", "ci"}
-        ):
-            if not registered(case, external):
-                errors.append(f"{case}: add the external case to nightly.nodeids or live_targets")
-            nightly.append(case)
-        elif marks & {"component", "llm_harness", "acceptance", "ci"}:
-            run.append(case)
+def rules_for(mapping):
+    return mapping["execution"]["integration_rules"] + mapping["execution"]["impact_rules"]
+
+
+def targets(rule):
+    return [ref for key in ("targets", "required_targets", "live_targets") for ref in rule.get(key, [])]
+
+
+def case_owners(mapping, case):
+    return {
+        key
+        for key, flow in flows(mapping).items()
+        if registered(case, flow_refs(flow, "pr_acceptance") + flow_refs(flow, "nightly"))
+    }
+
+
+def same_owner(previous, current, ref, case):
+    return bool(case_owners(previous, ref) & case_owners(current, case)) or (
+        ref.partition("::")[0] == case.partition("::")[0] and registered_test(current, case)
+    )
+
+
+def registered_test(mapping, case):
+    return (
+        bool(case_owners(mapping, case))
+        or registered(case, mapping["execution"]["core_nodeids"])
+        or any(registered(case, targets(rule)) for rule in rules_for(mapping))
+    )
+
+
+def removed_cases(prior, current):
+    removed = {ref: "Deleted" for ref in prior.keys() - current.keys()}
+    for ref in prior.keys() & current.keys():
+        old_marks, old = prior[ref]
+        marks, params = current[ref]
+        if (marks - old_marks) & DISABLED:
+            removed[ref] = "Disabled"
+        elif "nightly" in old_marks and "nightly" not in marks:
+            removed[ref] = "Nightly marker removed"
+        if ref not in removed and old and [ast.dump(p) for p in old] != [ast.dump(p) for p in params]:
+            try:
+                removed.update({f"{ref}[{v}]": "Variant removed" for v in variant_ids(old) - variant_ids(params)})
+            except (ValueError, TypeError, AttributeError, IndexError):
+                removed[ref] = "Parameter coverage changed"
+    return removed
+
+
+def scenario(body):
+    """Compare the exercised calls and assertions, including their local inputs."""
+    live = executable_body(body)
+    relevant = []
+    names = set()
+    for stmt in reversed(live):
+        if isinstance(stmt, ast.Assert):
+            stmt = stmt.test  # changing the failure message is cosmetic
+            if isinstance(stmt, ast.Constant):
+                continue
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            # A new unused variable alone cannot count as a test change.
+            if not any(
+                isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in names for n in ast.walk(stmt)
+            ):
+                if not any(isinstance(n, ast.Call) for n in ast.walk(stmt)):
+                    continue
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            fn = ast.unparse(stmt.value.func)
+            if fn == "print" or fn.startswith(("logger.", "logging.")):
+                continue
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        names.update(n.id for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
+        relevant.append(ast.dump(stmt))
+    return relevant
+
+
+def parameter_rows(params):
+    """Associate literal inputs with their exact pytest ID, ignoring sibling variants."""
+    groups = []
+    for decorator in params:
+        values = decorator.args[1]
+        if not isinstance(values, (ast.List, ast.Tuple)):
+            raise ValueError("Dynamic cases")
+        groups.append(list(zip(literal_ids(decorator), values.elts, strict=True)))
+    return {
+        "-".join(key for key, _ in group): tuple(ast.dump(value) for _, value in group) for group in product(*groups)
+    }
+
+
+def updated(ref, before, after, trees):
+    name, _, variant = ref.partition("[")
+    if name not in before or name not in after:
+        return False
+    old_marks, old_params = before[name]
+    marks, params = after[name]
+    if marks & DISABLED or ("nightly" in old_marks and "nightly" not in marks):
+        return False
+    try:
+        require_assertion(ref, trees[1])
+    except ValueError:
+        return False
+    changed_row = False
+    if variant and [ast.dump(p) for p in old_params] != [ast.dump(p) for p in params]:
+        try:
+            key = variant.removesuffix("]")
+            changed_row = parameter_rows(old_params)[key] != parameter_rows(params)[key]
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError):
+            return False
+    return changed_row or scenario(case_node(ref, trees[0]).body) != scenario(case_node(ref, trees[1]).body)
+
+
+def affected_cases(mapping, ref, params):
+    """Whole-test retirement can affect several independently registered variants."""
+    if params and "[" not in ref:
+        try:
+            variants = {f"{ref}[{key}]" for key in variant_ids(params)}
+        except (ValueError, TypeError, AttributeError, IndexError):
+            # Dynamic parameters cannot be evaluated from the PR. Use explicit base registrations.
+            refs = set(mapping["execution"]["core_nodeids"])
+            for flow in flows(mapping).values():
+                refs.update(flow_refs(flow, "pr_acceptance") + flow_refs(flow, "nightly"))
+            for rule in rules_for(mapping):
+                refs.update(targets(rule))
+            variants = {case for case in refs if case.startswith(ref + "[")}
+        if variants:
+            if registered_test(mapping, ref):
+                return sorted(variants)
+            return sorted(case for case in variants if registered_test(mapping, case))
+    return [ref] if registered_test(mapping, ref) else []
+
+
+def check_retirements(base, head, tests, retired, added, reason, rows, errors):
+    """Prefer a registered replacement, then report each remaining waiver separately."""
+    previous, current = load_git_map(base), load_git_map(head)
+    replacements = set()
+    for candidate in sorted(added):
+        _, definitions, (_, tree) = tests[candidate.partition("::")[0]]
+        if definitions[candidate][0] & DISABLED or not registered_test(current, candidate):
+            continue
+        try:
+            require_assertion(candidate, tree)
+        except ValueError:
+            continue
+        replacements.add(candidate)
+    for ref, change in sorted(retired.items()):
+        old, _, (before, _) = tests[ref.partition("::")[0]]
+        prior = old[ref.partition("[")[0]]
+        affected = affected_cases(previous, ref, prior[1])
+        if not affected:
+            continue
+        for candidate in sorted(replacements):
+            _, definitions, (_, after) = tests[candidate.partition("::")[0]]
+            if not all(same_owner(previous, current, case, candidate) for case in affected):
+                continue
+            if "nightly" in prior[0] and "nightly" not in definitions[candidate][0]:
+                continue
+            old_signature = case_signature(ref, before, prior)
+            new_signature = case_signature(candidate, after, definitions[candidate])
+            if old_signature[0] == new_signature[0] and old_signature != new_signature:
+                continue
+            replacements.remove(candidate)
+            rows.extend((case, change, candidate, "Replaced") for case in affected)
+            break
         else:
-            errors.append(f"{case}: mark deterministic PR tests or explicitly register the Nightly tier")
-    for flow_id in head_flows.keys() - flows(previous).keys():
-        if (owners or {}).get(flow_id, MAP_PATH) in exempt:
+            for case in affected:
+                if reason:
+                    rows.append((case, change, reason, "Exempt — reviewer verification required"))
+                else:
+                    rows.append((case, change, "No replacement or Nightly-Exempt reason", "Blocked"))
+                    errors.append(
+                        f"{case}: provide a registered replacement or explain the removal with Nightly-Exempt"
+                    )
+
+
+def review(base, head, rows):
+    diff = git("diff", "--name-only", "--no-renames", "-z", base, head, "--", "datus", "tests").decode().split("\0")
+    sources, tests, retired, added = {}, {}, {}, set()
+    for path in filter(None, diff):
+        source = path.startswith(SOURCE_DIR) and path.endswith(".py")
+        if not source and not (path.startswith(TEST_DIRS) and Path(path).match("test_*.py")):
             continue
-        refs = flow_refs(head_flows[flow_id], "nightly") + flow_refs(head_flows[flow_id], "pr_acceptance")
-        if not any(registered(c, refs) for c in new):
-            errors.append(f"New flow {flow_id} needs a newly added integration/E2E case in its coverage mapping")
-    for path, additions in surfaces.items():
-        if path in exempt:
+        before, after = (ast.parse(file_at(revision, path), filename=path) for revision in (base, head))
+        if source:
+            previous, current = symbols(before), symbols(after)
+            for name, old in previous.items():
+                new = current.get(name)
+                if new and ast.dump(old) == ast.dump(new):
+                    continue
+                if new and automatic_reason(old, new):
+                    rows.append((path, name, "Log wording only", "Automatic"))
+                    continue
+                sources.setdefault(path, set()).add(name)
+        else:
+            old, new = test_definitions(before, path), test_definitions(after, path)
+            tests[path] = old, new, (before, after)
+            retired.update(removed_cases(old, new))
+            added.update(new.keys() - old.keys())
+
+    errors = []
+    history = function_history(base, sources, rows)
+    reason = None
+    if history or retired:
+        body = queued_body(base, head) if os.getenv("GITHUB_EVENT_NAME") == "merge_group" else event_body()
+        try:
+            reason = exemption(body)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if reason and not valid_reason(reason):
+            errors.append("Nightly-Exempt needs a specific explanation of the refactor or test retirement")
+            reason = None
+    if retired:
+        check_retirements(base, head, tests, retired, added, reason, rows, errors)
+
+    @cache
+    def changed_case(case):
+        path = case.partition("::")[0]
+        return path in tests and updated(case, *tests[path])
+
+    @cache
+    def sensitive(path):
+        return protected(path, git("--literal-pathspecs", "diff", "-U0", base, head, "--", path).decode())
+
+    for key, cases in sorted(history.items()):
+        path, name = key.split("::", 1)
+        hits = sorted(case for case in cases if changed_case(case))
+        if hits:
+            rows.append((path, name, ", ".join(hits), "Updated"))
             continue
-        refs = set()
-        for rule in rules:
-            if any(path == p or (p.endswith("/") and path.startswith(p)) for p in rule["paths"]):
-                for key in ("targets", "required_targets", "live_targets"):
-                    refs.update(rule.get(key, []))
-        if not any(registered(case, refs) for case in new):
-            errors.append(f"{path}: new product surface {additions} needs an added case owned by a matching rule")
+        restricted = protected(name, "") or sensitive(path)
+        if reason and not restricted:
+            rows.append((path, name, reason, "Exempt — reviewer verification required"))
+            continue
+        choices = ", ".join(sorted(cases)[:8])
+        rows.append((path, name, choices, "Missing"))
+        hint = (
+            " A sensitive change cannot be exempted."
+            if restricted
+            else " For a refactor, explain unchanged behavior with Nightly-Exempt in the PR description."
+        )
+        errors.append(f"{key}: update a corresponding E2E test ({choices}).{hint}")
     if errors:
         raise ValueError("\n".join(errors))
-    return {"run": sorted(run), "nightly": sorted(nightly)}
 
 
-def surface_definitions(tree):
-    surfaces = {}
-    for fn in ast.walk(tree):
-        if not isinstance(fn, FUNCTIONS):
-            continue
-        for d in fn.decorator_list:
-            call = d.func if isinstance(d, ast.Call) else d
-            key = ast.unparse(call)
-            route = (
-                isinstance(call, ast.Attribute)
-                and call.attr in ROUTE_MARKS
-                and any(tag in ast.unparse(call.value).lower() for tag in ("router", "app"))
-            )
-            if route or key.split(".")[-1] in SURFACE_MARKS:
-                route = ast.unparse(d.args[0]) if isinstance(d, ast.Call) and d.args else fn.name
-                surfaces.setdefault(f"{key}:{route}", []).append(ast.dump(fn))
-    return surfaces
-
-
-def unchanged_exempt_surfaces(path, changes, head, additions):
-    """Keep a merge-group exemption only for handlers introduced intact by exempt commits."""
-    if not additions:
-        return False
-
-    def definitions(revision):
-        return surface_definitions(ast.parse(file_at(revision, path), filename=path))
-
-    introduced = set()
+def check(base, head):
+    rows = []
     try:
-        final = definitions(head)
-        for sha, exempt in changes:
-            before, after = definitions(sha + "^"), definitions(sha)
-            for key in additions:
-                if before.get(key) == after.get(key):
-                    continue
-                if not exempt:
-                    return False
-                if key not in before and after.get(key) == final[key] and len(final[key]) == 1:
-                    introduced.add(key)
-    except SyntaxError:
-        # Intermediate commits need not parse. Fall back to requiring evidence.
-        return False
-    return introduced == set(additions)
-
-
-def plan(base, head):
-    # Require real Git commits before interpreting any empty diff as success.
-    base = git("merge-base", base, head).decode().strip()
-    head = git("rev-parse", "--verify", f"{head}^{{commit}}").decode().strip()
-    diff = git("diff", "--name-only", "--no-renames", "-z", base, head, "--").decode().split("\0")
-    new = {}
-    surfaces = {}
-    for path in sorted(filter(None, diff)):
-        test = path.startswith(TEST_DIRS) and Path(path).match("test_*.py")
-        source = path.startswith(SOURCE_DIR) and path.endswith(".py")
-        if not (source or test):
-            continue
-        before = ast.parse(file_at(base, path), filename=path)
-        after = ast.parse(file_at(head, path), filename=path)
-        if test:
-            new.update(new_cases(path, before, after))
-        else:
-            extra = surface_definitions(after).keys() - surface_definitions(before).keys()
-            if extra:
-                surfaces[path] = sorted(extra)
-    if not new and not surfaces and not any(map(is_map_path, diff)):
-        return {"run": [], "nightly": []}
-    owners = {}
-    current = load_git_map(head, owners=owners)
-    previous = load_git_map(base)
-
-    def allow_mixed(path, changes):
-        return unchanged_exempt_surfaces(path, changes, head, surfaces.get(path))
-
-    queue = os.environ.get("GITHUB_EVENT_NAME") == "merge_group"
-    exempt = exempt_paths(base, head, allow_mixed=allow_mixed if queue else None)
-    return bind(current, previous, new, surfaces, exempt, owners=owners)
-
-
-def execute(plan_path):
-    cases = json.loads(plan_path.read_text())["run"]
-    if not cases:
-        print("No added runnable E2E cases.")
-        return
-    import pytest
-
-    class Evidence:
-        def __init__(self):
-            self.collected = set()
-            self.passed = set()
-
-        def pytest_collection_finish(self, session):
-            self.collected = {item.nodeid for item in session.items}
-
-        def pytest_runtest_logreport(self, report):
-            if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
-                self.passed.add(report.nodeid)
-
-    results = Evidence()
-    code = pytest.main(["--rootdir=.", "-q", *cases], plugins=[results])
-    if code:
-        raise SystemExit(code)
-    missed = [ref for ref in cases if not any(registered(node, [ref]) for node in results.collected)]
-    if missed or results.collected != results.passed:
-        raise SystemExit(f"E2E execution incomplete: {missed + sorted(results.collected - results.passed)}")
+        review(base, head, rows)
+    except (ValueError, SyntaxError) as exc:
+        publish(rows, exc)
+        raise
+    publish(rows)
+    return rows
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", type=Path)
     parser.add_argument("--base")
-    parser.add_argument("--head")
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--pr-head", help="Expected second parent of a GitHub PR test merge")
     args = parser.parse_args()
-    if args.execute:
-        execute(args.execute)
-        return
-    if not args.base or not args.head or not args.out:
-        parser.error("--base, --head, and --out are required when planning")
-    selected = plan(args.base, args.head)
-    args.out.write_text(json.dumps(selected, indent=2) + "\n")
-    print(json.dumps(selected, indent=2))
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-            print(f"run={'true' if selected['run'] else 'false'}", file=stream)
-    if selected["nightly"]:
-        print("Registered for Nightly; dependency-backed cases were not run by this PR check.")
+    if args.pr_head:
+        parents = git("show", "-s", "--format=%P", args.head).decode().split()
+        if len(parents) != 2 or parents[1] != args.pr_head:
+            raise ValueError("Expected a test merge with the PR head as its second parent")
+        args.base = parents[0]
+    if not args.base:
+        parser.error("provide --base or --pr-head")
+    rows = check(args.base, args.head)
+    if any(row[-1] == "Not checked" for row in rows):
+        print("::warning::Nightly index unavailable or stale. Review the unchecked scope in the E2E summary.")
+    print(f"Static E2E review complete ({len(rows)} entries).")
 
 
 if __name__ == "__main__":

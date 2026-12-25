@@ -42,25 +42,114 @@ Cross-repository harness ownership is tracked separately in
 `ci/cross-repo-harness.md`. Datus-agent merge queue acceptance should not replace
 adapter-owned Docker or package/build gates.
 
-### When a change needs no new Nightly scenario
+### PR admission flow
 
-Add a commit trailer after a blank line with a short reason, for example:
+[Code Quality](../.github/workflows/code-quality.yml) runs the static
+[E2E admission check](../.github/workflows/e2e-admission.yml) on PR updates.
+[PR coverage declarations](../.github/workflows/pr-declarations.yml) refreshes
+it on changes to the exemption or base branch. The merge queue checks its
+own tree again. This job does not execute pytest cases, install Agent or
+start services. The separate PR coverage harness keeps its normal selection.
+
+1. Compare existing Python functions and methods under `datus/` against
+   the first parent of the PR test merge or the queue base. Ignore unchanged
+   syntax, comments and standalone literal logger wording with unchanged
+   level, formatting directives and arguments. A new function or a function
+   with no matching Nightly history needs no new test from this gate.
+2. For each changed or removed function with history, update at least one
+   corresponding test. The summary lists the exact pytest IDs. A single test
+   may satisfy multiple functions only if it called each of them. Changing
+   another test in the same module does not count.
+3. For behavior-preserving refactors, explain the invariant in the PR
+   description as shown below. Without an update or eligible exemption, the
+   check blocks the PR. No coverage citation or per-commit declaration is needed.
+
+#### How to show coverage in a PR
+
+For a change to `rename_session`, update an observed rename scenario, for
+example its request or its expected response. A test that only deletes
+sessions cannot substitute for it. Admission compares the existing test ID,
+the executable test body and literal inputs for the observed parameter ID.
+It looks for a reachable assertion. Renaming the test, updating a comment,
+editing only an assertion message or adjusting a different parameter row
+does not count. Edits confined to a shared fixture or helper may require a
+corresponding change to the scenario.
+
+#### Removing or disabling an existing E2E test
+
+Provide a registered replacement under the same owner or explain why the
+coverage can be retired with `Nightly-Exempt` in the PR description. This
+also applies to test-only PRs, even without a Nightly index. The gate checks
+the base registry. It prefers a valid replacement and labels it **Replaced**.
+Preserve Nightly scheduling when replacing a daily case. An equivalent move
+must preserve the body, decorators, inherited markers and parameter scope.
+
+For example, if the legacy API has been removed, put this line in the PR body.
 
 ```text
-Nightly-Exempt: Internal refactor with unchanged product behavior
+Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
 ```
 
-This waives the incremental admission requirement to supply a new scenario for
-files changed by that commit. In a PR, another non-merge commit that changes
-the same file without a reason cancels the file exemption. This rule also
-applies to coverage maps in merge groups.
+The **E2E coverage review** summary lists each affected pytest ID, the
+change, and either its replacement or the reason for its exemption.
+Review deletions, disabled tests, removed Nightly markers and parameter
+variants individually. Without a replacement or valid reason the gate blocks
+the change. An exemption here does not modify the test registry, scheduled
+commands or independent validation checks. Keep them consistent with the PR.
 
-For tools and routes in a merge group, other commits may edit unrelated code
-in the same file. The gate compares Python definitions across non-merge
-commits. Every new tool or route in the file must have a single definition
-introduced by an exempt commit that matches the final definition. If a
-non-exempt commit adds or changes one of these handlers, or an intermediate
-definition cannot be parsed, the gate requires case coverage.
+#### Scope of the exemption
 
-The gate still validates and selects any E2E cases you added. Existing CI
-checks and scheduled suites run as usual.
+Use one standalone line outside comments, examples and code fences. For
+a behavior-preserving refactor, describe what stays the same.
+
+```text
+Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
+```
+
+One reason applies across the PR to eligible functions and retired cases.
+The summary repeats the reason on every exempted row. Check that it explains
+all of them after each push. For refactors, verify that inputs, returned
+values, errors, side effects and access boundaries remain the same. Remove
+the exemption when the explanation no longer applies. The check cannot prove
+semantic equivalence and does not automatically approve the PR. Changes
+flagged by the sensitive path, symbol or diff checks, including tenant and
+permission edits, still require corresponding test updates. A docstring can
+affect runtime prompts, so it is not automatically ignored.
+
+The queue reads the current PR body only if the active queue ref, base and
+PR head agree and merging the pinned PR head reproduces the queue tree.
+Otherwise no PR exemption is applied.
+
+#### How function evidence works
+
+A successful full Nightly dispatch on the exact main revision publishes
+`nightly-function-index-v1` for seven days. Python 3.12 records in-process
+function entries during passing integration and regression test calls.
+The controller merges worker reports by pytest ID, including variants.
+Setup, teardown and separate services are outside this trace. A call
+shows reachability. Reviewers still assess what the assertion verifies.
+
+The trusted base reader prefetches the index during Python setup for product
+changes. It checks the repository, workflow, run, attempt and revision.
+Only observations from an ancestor with unchanged product and test files
+are used. Until the first successful main run, or when evidence is missing,
+late, invalid or stale, admission warns and marks the affected scope
+**Not checked**. Review these functions manually. Missing history does not
+block a PR. Registered test retirement checks remain active independently.
+
+#### Replay a PR description locally
+
+Run from the PR checkout with a successful main Nightly run ID in `RUN_ID`.
+The local comparison uses committed HEAD. GitHub checks its test merge.
+
+```bash
+git fetch origin main
+work=$(mktemp -d)
+gh run download "$RUN_ID" -n nightly-function-index-v1 -D "$work"
+gh pr view --json body --jq '{pull_request: {body: .body}}' > "$work/event.json"
+export GITHUB_EVENT_NAME=pull_request NIGHTLY_PR_EVENT="$work/event.json"
+export NIGHTLY_FUNCTION_INDEX="$work/function-index.json"
+export GITHUB_STEP_SUMMARY="$work/review.md"
+python ci/e2e_admission.py --base "$(git merge-base origin/main HEAD)" --head HEAD
+cat "$work/review.md"
+```

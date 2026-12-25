@@ -1,0 +1,43 @@
+name: PR coverage declarations
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+jobs:
+  # A skipped job also publishes a check. Keep unrelated edits off required names.
+  declarations:
+    if: github.event.action == 'edited'
+    runs-on: ubuntu-latest
+    outputs:
+      check: ${{ steps.diff.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ci/nightly_exempt.py
+          sparse-checkout-cone-mode: false
+      - id: diff
+        run: python3 -I -S ci/nightly_exempt.py --edited >> "$GITHUB_OUTPUT"
+
+  e2e:
+    needs: declarations
+    if: always() && needs.declarations.outputs.check != 'false'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/e2e-admission.yml
+
+  merge-queue-context:
+    needs: [declarations, e2e]
+    name: ${{ needs.declarations.outputs.check == 'false' && 'Unrelated PR edit' || 'Merge Queue Gate' }}
+    if: always() && needs.declarations.outputs.check != 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require existing E2E coverage review
+        env:
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: test "$E2E_RESULT" = success

@@ -107,6 +107,10 @@ def pytest_sessionstart(session):
         # Resolve once, before fixtures or application tools change cwd. Both
         # incremental checkpoints and the final report must use this identity.
         _config.option.gate_report = str(Path(target).resolve())
+    if target and (directory := os.getenv("NIGHTLY_FUNCTION_DIR")) and os.getenv("DATUS_TEST_LAYER") == "nightly":
+        from ci.nightly_calls import NightlyCalls
+
+        _config.pluginmanager.register(NightlyCalls(Path(directory), Path.cwd().resolve()), "nightly_calls")
     _collected.clear()
     _executed.clear()
     _outcomes.clear()
@@ -201,6 +205,9 @@ def pytest_runtest_logreport(report):
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
+    if os.getenv("NIGHTLY_FUNCTION_DIR") and (calls := session.config.pluginmanager.get_plugin("nightly_calls")):
+        passed = {case for case in _executed if _outcomes.get(case) == "passed"} if not session.exitstatus else set()
+        calls.finish(session.config, passed)
     if hasattr(session.config, "workeroutput"):
         session.config.workeroutput["gate_excluded"] = _excluded
     target = session.config.getoption("--gate-report")

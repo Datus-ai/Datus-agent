@@ -129,22 +129,17 @@ uv run ruff format datus/ tests/ && uv run ruff check --fix datus/ tests/  # 格
 
 开发规范、架构模式与测试规则见 [CLAUDE.md](CLAUDE.md)。
 
-### 增量 E2E 准入
+### 存量 E2E 覆盖检查
 
-每个 PR 和合并队列候选都会运行 `E2E admission`，与合并基点比较。新增流程、工具或路由被识别后，应补充 pytest 用例，并在 [coverage-groups](ci/harness/coverage-groups/) 绑定所属流程或规则。直接新增 [YAML 分组文件](ci/harness/README.md#adding-coverage-groups) 即可，CI 自动发现，无需修改总表。准入按 ID 执行选中的本地用例；需要真实服务的用例核对 Nightly 登记。没有选中用例时不启动 E2E 套件。
-准入扫描 `tests/integration/`、`tests/integration_tests/` 和 `tests/regression/` 下的 `test_*.py` 文件。
+PR 和合并队列根据主干 Nightly 的实际调用记录进行静态检查。修改已有覆盖的函数时，每个函数至少要同步调整一个对应测试。Actions 摘要会列出匹配的用例。新增函数、没有覆盖记录的函数无需为此新增测试。该检查不执行 E2E。
 
-**何时可以豁免。** 例如，拆分内部函数且工具的输入、输出和副作用都保持一致。新增工具或改变 Agent 的对外行为通常需要覆盖。纯文档改动无需填写豁免。
-
-在实际修改文件的提交说明末尾空一行，填写 `Nightly-Exempt` 和非空理由。同一 PR 内，修改该文件的每个非合并提交都须填写理由才能豁免。合并队列中，如果其他提交只改了文件内的无关代码，已豁免且定义保持不变的工具或路由可以保留豁免。新增用例照常登记和选择，其他 CI 和定时任务照常运行。
+行为不变的重构，或删除、禁用已登记的 E2E 用例且没有替代测试时，可在 PR 描述中单独写一行具体理由。该理由适用于整个 PR，Reviewer 需逐项核对摘要中列出的豁免函数和用例。权限、租户隔离等被识别为敏感的改动仍需修改对应测试。
 
 ```text
-refactor(agent): 提取工具参数规范化函数
-
-Nightly-Exempt: 接受的参数、默认值和工具返回结果均保持一致。
+Nightly-Exempt: v1 会话接口已下线，移除该接口对应的旧版测试。
 ```
 
-[详细准入规则](ci/acceptance-gate.md)
+[准入规则、复核清单与本地重放](ci/acceptance-gate.md#pr-admission-flow)
 
 ### 开发 Plugin
 

@@ -92,10 +92,10 @@ Define each group name, flow ID and core node ID once. Rule IDs must be unique
 within their rule type. An unknown owner, repeated YAML key, duplicate ID or
 invalid file fails validation.
 
-New flows still need a matching new integration or E2E case. PR admission reads
-each revision from Git, including older single-file bases. Any `Nightly-Exempt`
-trailer applies to the particular file declaring the flow, with the existing
-per-commit checks. Run the following check from the repository root before pushing.
+Groups define ownership and suite selection. The [static E2E review](../acceptance-gate.md#pr-admission-flow)
+uses Nightly calls for existing functions and checks the registry when existing
+tests are removed or disabled. Adding a flow does not require a new test in this
+check. Validate the registry from the repository root before pushing.
 
 ```sh
 uv run --no-project --with pyyaml python ci/harness/validate_coverage_map.py --strict
@@ -310,22 +310,15 @@ Ordinary CI leaves select their exact CI tests; unknown CI leaves retain the CI
 package. Selector/runner/shared-fixture changes retain CI regression and the
 runtime core. The selection artifact records owners, targets, integration groups
 and broadening reasons. Classification uses paths and contents regardless of
-the PR title. PR validation always publishes the stable
-`format-check / format-check` and `run-coverage / coverage` contexts, including on
-title/body edits and base-branch changes. Metadata-only edits first run a
-read-only evidence check. Successful reuse skips dependency installation and
-Ruff/pytest. The verifier requires the same head SHA, PR number, base
-branch and base commit SHA. It selects the latest real Code Quality validation
-run and accepts only the matching job's successful outcome. Pending results
-are awaited; failed, cancelled or skipped validation cannot become green. The evidence wait
-is bounded to the existing one-hour test-command budget. Code pushes and
-base-branch changes always run real validation. Test selection, diff coverage
-and the product-test plan all use the base commit SHA recorded in that run,
-rather than a moving branch tip. If no real validation exists for that head and
-base, such as after the base advances, the metadata run performs fresh
-validation. Later edits can reuse that actual validation, but evidence-only
-copies never become sources. Missing or invalid base SHAs and API errors fail closed.
-Metadata-only events never cancel that validation.
+the PR title.
+
+[Code Quality](../../.github/workflows/code-quality.yml) publishes the
+`format-check / format-check` and `run-coverage / coverage` contexts on open,
+reopen and synchronize. [PR coverage declarations](../../.github/workflows/pr-declarations.yml)
+handles edits separately. It refreshes E2E admission and the PR queue gate
+when declarations or the base branch change. Editing the PR does not start
+the format and coverage jobs. See the [admission flow and reviewer checklist](../acceptance-gate.md#pr-admission-flow).
+
 Test Audit runs on PR events only; merge groups do not launch an audit job.
 Merge-queue quality contexts live in `merge-queue.yml`, which does not handle PR
 events. They run only on `merge_group`; manual dispatches use distinct, non-required
@@ -333,12 +326,13 @@ job names so skipped jobs cannot compete with the real PR check contexts.
 
 Merge Queue checks the generated tool catalog and the assembled coverage map
 on the merged tree. The consistency job needs only PyYAML and records both
-results in `ci/merge-queue-results.json`. A separate E2E admission job validates
-new flows and runs any selected local cases. Both jobs must pass for the
-required `Merge Queue Gate` check to succeed. Native packages, real services and model quality remain owned by
-Nightly, dedicated acceptance and release validation. No test-result cache is
-introduced. Queue failures remain visible through GitHub checks and run artifacts;
-automatic PR failure comments and Feishu notifications are no longer sent.
+results in `ci/merge-queue-results.json`. E2E admission separately compares the
+queue tree with its base. It accepts the current PR exemption only when the
+active queue entry matches the PR and reproduces the same tree. Both checks
+must pass for the queue gate. Admission runs no pytest cases and needs no PR
+execution artifacts. Only readers from the base revision receive credentials
+for queue metadata and Nightly artifacts. The separate PR coverage harness,
+Nightly and release validation retain their own suites.
 
 ## Managed plugins
 
