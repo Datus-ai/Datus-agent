@@ -656,7 +656,7 @@ class TestCompactMidTurn:
         assert node.running_turn_usage.session_total_tokens == 0
         node._session_manager.checkpoint_turn.assert_called_once_with("sid_test")
         assert node.mid_turn_rewrite_checkpoint == "CHECKPOINT"
-        node._session_manager.delete_system_prompt_snapshot.assert_not_called()
+        node._session_manager.invalidate_system_prompt_snapshot.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_major_stage_summarizes_the_archived_view(self, tmp_path):
@@ -708,7 +708,7 @@ class TestCompactMidTurn:
         assert json.loads(dumped[2])["output"] == items[2]["output"]  # original, un-archived text
         # Bookkeeping shared with the turn-start major pass.
         assert node._compacted_until == 0
-        node._session_manager.delete_system_prompt_snapshot.assert_called_once_with("sid_test")
+        node._session_manager.invalidate_system_prompt_snapshot.assert_called_once_with("sid_test")
         types = [c.args[0].action_type for c in node.action_bus.put.call_args_list]
         assert types == ["compact_progress", "compact_summary"]
         assert node.action_bus.put.call_args_list[1].args[0].output["summary"] == "## Summary\nprogress"
@@ -757,7 +757,7 @@ class TestCompactMidTurn:
             await node.compact_mid_turn(items, item_format="responses", base_tokens=950, tail_start=len(items))
         assert repr(items) == before
         assert node.mid_turn_rewrite_checkpoint is None
-        node._session_manager.delete_system_prompt_snapshot.assert_not_called()
+        node._session_manager.invalidate_system_prompt_snapshot.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_unknown_context_window_is_noop(self, tmp_path):
