@@ -19,6 +19,14 @@ Before drafting or revising the rule, use `read_file` to open [the decision lang
 5. Save the definition and labels in one `save_decision` call with the current file digest and model path. For revisions use the returned slug and model binding. Pass `description` for branch changes and whenever the previous summary would be stale, preserve the title unless a rename was requested, and keep unaffected labels. Rebuild rule IDs after inserting or removing branches, including any fallback wording. On conflict, reread and reconcile before saving.
 6. Return the saved project path. For a requested trial, use `preview_decision` with the saved fileDigest, verified keys and explicit as-of date. Use one call per composite key. Report only observed subjects, outcomes and matched conditions. If unavailable, identify the missing access or inputs and point to Trial Run in the IDE.
 
+## Evidence for readers
+
+For new decisions, agree on a short business name, its meaning and the evidence each outcome may disclose. Show a sample explanation when two outcomes sound alike. Reuse confirmed choices. Preserve identifiers and existing arguments on edits unless the user requests a contract change.
+
+- Return the smallest set of approved facts needed to explain each result, including missing data. Use named arguments on the outcome. Reuse the measured value, comparison baseline and effective parameter so overrides are reflected. Keep unknowns distinct from false and zero.
+- When several alternatives lead to one outcome, name each condition once in a let and return its flag. For example, for two approved flags use `elif late or damaged then REVIEW(late: late, damaged: damaged)`. Both can be true. Keep additional context distinct from the conditions that selected the outcome.
+- Readers can see every argument. Omit private fields, raw records and unrelated intermediate values. Use flags alone when measurements are restricted. Do not add data to a label-only revision.
+
 ## Resetting experimental files
 
 Flat labels from the earlier local prototype are unsupported. If a project owner needs to reset a test decision, have them back up its directory and move the old `labels.json` outside the project. Then read the decision again by slug and regenerate structured labels from the existing definition and model. Never remove files or replace a decision automatically after a validation error.
@@ -33,7 +41,14 @@ For the growth_check example in the reference, pass this object as `labels` (tra
     "id": "Item ID", "recent": "Units Sold in the Last 7 Days",
     "baseline": "Units Sold in the Previous 7 Days",
     "REVIEW": "No Prior Sales to Compare", "PROMOTE": "Promote This Item",
-    "KEEP": "Keep the Current Plan"
+    "KEEP": "Keep the Current Plan",
+    "REVIEW.baseline": "Units Sold in the Previous 7 Days",
+    "PROMOTE.recent": "Units Sold in the Last 7 Days",
+    "PROMOTE.baseline": "Units Sold in the Previous 7 Days",
+    "PROMOTE.growth": "Growth Threshold (Fraction)",
+    "KEEP.recent": "Units Sold in the Last 7 Days",
+    "KEEP.baseline": "Units Sold in the Previous 7 Days",
+    "KEEP.growth": "Growth Threshold (Fraction)"
   },
   "rules": {
     "1": "No units were sold in the previous 7 days, or sales were unavailable.",
