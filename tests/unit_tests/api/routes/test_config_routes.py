@@ -4,7 +4,7 @@
 """Unit tests for datus/api/routes/config_routes.py."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -21,6 +21,7 @@ from datus.api.routes.config_routes import (
     update_datasources_endpoint,
     update_models_endpoint,
 )
+from datus.tools.db_tools.db_manager import DBManager
 from datus.utils.exceptions import DatusException
 
 
@@ -432,6 +433,54 @@ async def test_test_model_connectivity_passes_extra_fields(monkeypatch):
     await probe_model_connectivity_endpoint(body, svc=MagicMock())
 
     assert captured["payload"].get("vendor") == "openai"
+
+
+@pytest.fixture
+def probe_manager():
+    """Stub connector creation and track calls to the real manager cleanup."""
+    with (
+        patch.object(DBManager, "_build_conn", autospec=True) as build,
+        patch.object(DBManager, "close", autospec=True, side_effect=DBManager.close) as close,
+    ):
+        yield build, close
+
+
+def test_probe_datasource_sync_resolves_config_and_closes(probe_manager):
+    build, close = probe_manager
+
+    config_routes._probe_datasource_sync({"type": "sqlite", "uri": "reports.sqlite"})
+
+    build.assert_called_once()
+    manager, config = build.call_args.args
+    assert config.database == "reports"
+    build.return_value.test_connection.assert_called_once_with()
+    close.assert_called_once_with(manager)
+    build.return_value.close.assert_called_once_with()
+
+
+def test_probe_datasource_sync_closes_on_connection_test_failure(probe_manager):
+    build, close = probe_manager
+    error = RuntimeError("connection refused")
+    build.return_value.test_connection.side_effect = error
+
+    with pytest.raises(RuntimeError) as exc:
+        config_routes._probe_datasource_sync({"type": "sqlite", "uri": "reports.sqlite"})
+
+    assert exc.value is error
+    close.assert_called_once_with(build.call_args.args[0])
+    build.return_value.close.assert_called_once_with()
+
+
+def test_probe_datasource_sync_closes_on_connector_creation_failure(probe_manager):
+    build, close = probe_manager
+    error = RuntimeError("connector unavailable")
+    build.side_effect = error
+
+    with pytest.raises(RuntimeError) as exc:
+        config_routes._probe_datasource_sync({"type": "sqlite", "uri": "reports.sqlite"})
+
+    assert exc.value is error
+    close.assert_called_once_with(build.call_args.args[0])
 
 
 @pytest.mark.asyncio
