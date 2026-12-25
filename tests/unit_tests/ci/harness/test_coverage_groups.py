@@ -119,10 +119,10 @@ def test_unreadable_or_ambiguous_group_cannot_be_silently_skipped(tmp_path, regi
         load_map(path)
 
 
-def test_real_registry_keeps_sql_policy_selection_on_group_changes():
+def test_real_registry_keeps_managed_plugin_selection_on_group_changes():
     group = impact_plan([GROUPS_PATH + "/new.yml"])
     original = impact_plan([MAP_PATH])
-    assert "sql-policy-host" in group["reasons"]
+    assert "managed-plugin-host" in group["reasons"]
     for key in ("unit_targets", "required_targets", "nightly_groups"):
         assert group[key] == original[key]
 

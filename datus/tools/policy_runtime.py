@@ -53,30 +53,6 @@ def _same_row_value(left: Any, right: Any) -> bool:
     return left == right
 
 
-def _plain_metadata_read(sql: str, dialect: str) -> bool:
-    """Only schema inspection may bypass the source rewrite, never query bodies."""
-    if sql.strip().rstrip(";").strip().upper() in {"SHOW TABLES", "SHOW DATABASES", "SHOW SCHEMAS", "SHOW CATALOGS"}:
-        return True
-    import sqlglot
-    from sqlglot import expressions as exp
-
-    from datus.utils.sql_utils import parse_dialect
-
-    try:
-        statements = sqlglot.parse(sql, read=parse_dialect(dialect))
-        if len(statements) != 1 or not isinstance(statements[0], exp.Describe):
-            return False
-        statement = statements[0]
-        table = statement.this
-        return (
-            isinstance(table, exp.Table)
-            and not any(statement.find_all(exp.Query, exp.Func))
-            and all(isinstance(part, exp.Identifier) for part in table.parts)
-        )
-    except Exception:
-        return False
-
-
 #: Sibling key on ``policy_context`` carrying *why* SaaS denied this caller.
 #:
 #: Written by Datus-backend when it assembles the context; policy plugins read
@@ -423,10 +399,7 @@ class PolicyRuntime:
             if callable(getattr(runtime, "bind_read", None)):
                 bound = self.bind_read(connector=connector, datasource=datasource, policy_context=context)
                 if bound is not None:
-                    if not _plain_metadata_read(current_sql, dialect):
-                        current_sql = self._invoke(
-                            plugin_name, "rewrite_sql", bound.rewrite_sql, current_sql, bound.target
-                        )
+                    current_sql = self._invoke(plugin_name, "rewrite_sql", bound.rewrite_sql, current_sql, bound.target)
                     verifier = bound.verify_context
                 continue
             hook = getattr(runtime, "before_sql_read", None)

@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import sqlglot
 from sqlglot import expressions
 from sqlglot.expressions import CTE, Table
+from sqlglot.tokens import Token, TokenType
 
 from datus.utils.config_utils import coerce_bool
 from datus.utils.constants import DBType, SQLType
@@ -159,22 +160,154 @@ def extract_table_names(sql, dialect="snowflake", ignore_empty=False) -> List[st
     return _table_names_from_expression(parsed, dialect=dialect, ignore_empty=ignore_empty)
 
 
-def extract_table_names_for_scope(sql: str, dialect: str) -> List[str]:
-    """Physical SQL identifiers with their component boundaries preserved.
+_SCOPE_ERROR = "Cannot determine the table scope of this SQL. Use list_tables or describe_table for scoped metadata."
 
-    Display-oriented extraction drops quotes and can turn a literal dot into a
-    namespace separator. Scope checks also need lexical CTE resolution: a CTE
-    named ``orders`` must not hide a physical ``private.orders`` reference.
-    """
+
+def _metadata_identifier(token: Token, *, allow_string: bool = False) -> str:
+    if token.text and (
+        token.token_type == TokenType.IDENTIFIER
+        or (allow_string and token.token_type == TokenType.STRING)
+        or (token.token_type != TokenType.STRING and re.fullmatch(r"[\w$]+", token.text))
+    ):
+        return token.text
+    raise ValueError(_SCOPE_ERROR)
+
+
+def _metadata_scope_targets(root: str, body: str, read_dialect: str) -> list[str | tuple[str, ...]]:
+    # Several dialects tokenize everything after SHOW as one opaque string.
+    # Tokenize its body separately, keeping quoted identifiers as single parts.
+    tokens = sqlglot.tokenize(body, read=read_dialect)
+    words = [body[token.start : token.end + 1].upper() for token in tokens]
+    if root == "PRAGMA":
+        # SQLGlot models both table_info(t) and table_info=t as EQ.
+        if read_dialect != "sqlite" or len(tokens) not in (4, 6) or words[-4] not in ("TABLE_INFO", "TABLE_XINFO"):
+            raise ValueError(_SCOPE_ERROR)
+        if words[-3] != "(" or words[-1] != ")" or (len(tokens) == 6 and words[1] != "."):
+            raise ValueError(_SCOPE_ERROR)
+        table = _metadata_identifier(tokens[-2], allow_string=True)
+        return [(_metadata_identifier(tokens[0]), table) if len(tokens) == 6 else (table,)]
+
+    columns = indexes = False
+    if root in ("DESC", "DESCRIBE"):
+        match words:
+            # A word followed by a dot belongs to the qualified name.
+            case [_, ".", *_]:
+                start = 0
+            case ["SELECT" | "WITH" | "VALUES" | "FROM" | "(", *_]:
+                parsed = sqlglot.parse_one(body, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE)
+                if not isinstance(parsed, (expressions.Query, expressions.Values)):
+                    raise ValueError(_SCOPE_ERROR)
+                # SQLGlot accepts an empty SELECT, including inside parentheses.
+                if any(not select.expressions for select in parsed.find_all(expressions.Select)):
+                    raise ValueError(_SCOPE_ERROR)
+                return _physical_scope_tables(parsed, read_dialect)
+            case ["TABLE" | "EXTENDED" | "FORMATTED", _, ".", *_]:
+                start = 1
+            case ["HISTORY", *_]:
+                raise ValueError(_SCOPE_ERROR)
+            case ["TABLE", "EXTENDED" | "FORMATTED", *_] | ["EXTENDED" | "FORMATTED", "TABLE", *_]:
+                start = 2
+            case ["TABLE" | "EXTENDED" | "FORMATTED", *_]:
+                start = 1
+            case _:
+                start = 0
+    else:
+        match words:
+            case ["CREATE", "TABLE" | "VIEW", *_]:
+                start = 2
+            case ["CREATE", "MATERIALIZED", "VIEW", *_]:
+                start = 3
+            case ["PARTITIONS", "FROM", *_]:
+                start = 2
+            case ["PARTITIONS" | "TBLPROPERTIES", *_]:
+                start = 1
+            case ["INDEX" | "INDEXES" | "KEYS", "FROM" | "IN", *_]:
+                indexes = True
+                start = 2
+            case ["COLUMNS" | "FIELDS", "FROM" | "IN", *_] | ["FULL", "COLUMNS" | "FIELDS", "FROM" | "IN", *_]:
+                columns = True
+                start = 3 if words[0] == "FULL" else 2
+                if words[start - 1] == "IN" and start < len(words):
+                    if words[start] in ("DATABASE", "SCHEMA", "ACCOUNT"):
+                        raise ValueError(_SCOPE_ERROR)
+                    if words[start] == "TABLE":
+                        start += 1
+            case _:
+                raise ValueError(_SCOPE_ERROR)
+
+    if start >= len(tokens):
+        raise ValueError(_SCOPE_ERROR)
+    parts = [_metadata_identifier(tokens[start])]
+    pos = start + 1
+    while pos + 1 < len(tokens) and words[pos] == ".":
+        parts.append(_metadata_identifier(tokens[pos + 1]))
+        pos += 2
+    if (columns or indexes) and pos + 1 < len(tokens) and words[pos] in ("FROM", "IN"):
+        if len(parts) != 1:
+            raise ValueError(_SCOPE_ERROR)
+        parts.insert(0, _metadata_identifier(tokens[pos + 1]))
+        pos += 2
+    if pos == len(tokens):
+        return [tuple(parts)]
+    if columns and pos + 2 == len(tokens) and words[pos] == "LIKE" and tokens[pos + 1].token_type == TokenType.STRING:
+        return [tuple(parts)]
+    if (columns or indexes) and words[pos] == "WHERE":
+        # The filter may itself read tables. Resolve its CTEs independently of the SHOW target.
+        query = sqlglot.parse_one("SELECT 1 " + body[tokens[pos].start :], read=read_dialect)
+        if isinstance(query, expressions.Select) and query.args.get("where"):
+            return [tuple(parts), *_physical_scope_tables(query, read_dialect)]
+    raise ValueError(_SCOPE_ERROR)
+
+
+def extract_table_names_for_scope(sql: str, dialect: str) -> list[str | tuple[str, ...]]:
+    """Return physical SQL names or decoded metadata parts, preserving literal dots."""
     analyzer = _registry_hook("get_sql_analyzer", dialect)
     if analyzer is not None:
         return list(analyzer(sql).require_complete().tables)
-    from sqlglot.optimizer.scope import Scope, traverse_scope
 
     read_dialect = parse_read_dialect(dialect)
-    parsed = sqlglot.parse_one(sql, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE)
-    if parsed is None:
-        raise ValueError("SQL parser returned no expression")
+    parser_dialect = sqlglot.Dialect.get_or_raise(read_dialect)
+    try:
+        tokens = parser_dialect.tokenize(sql)
+        if tokens and tokens[-1].token_type == TokenType.SEMICOLON:
+            # A trailing comment after the terminator can otherwise become a second AST root.
+            sql = sql[: tokens.pop().start]
+        if not tokens or any(token.token_type == TokenType.SEMICOLON for token in tokens):
+            raise ValueError(_SCOPE_ERROR)
+        first = tokens[0]
+        root = sql[first.start : first.end + 1].upper()
+        if root in ("SHOW", "DESCRIBE", "DESC", "PRAGMA"):
+            return _metadata_scope_targets(root, sql[first.end + 1 :], read_dialect)
+        if root == "EXPLAIN":
+            # EXPLAIN is an opaque Command on some dialects and a Describe on others.
+            inner = _EXPLAIN_PREFIX_RE.sub("", sql[first.start :], count=1)
+            parsed = sqlglot.parse_one(inner, read=read_dialect, error_level=sqlglot.ErrorLevel.RAISE)
+            if isinstance(parsed, expressions.Select) and not parsed.expressions:
+                raise ValueError(_SCOPE_ERROR)
+        else:
+            parsed = parser_dialect.parser(error_level=sqlglot.ErrorLevel.RAISE).parse(tokens, sql)[0]
+        if parsed is None or isinstance(
+            parsed, (expressions.Command, expressions.Show, expressions.Pragma, expressions.Describe)
+        ):
+            raise ValueError(_SCOPE_ERROR)
+        # MySQL represents a standalone VALUES (1) as a function call.
+        is_query = isinstance(parsed, (expressions.Query, expressions.Values)) or (
+            isinstance(parsed, expressions.Anonymous) and parsed.name.upper() == "VALUES"
+        )
+        if root == "EXPLAIN" and not is_query and not isinstance(parsed, (expressions.DML, expressions.DDL)):
+            raise ValueError(_SCOPE_ERROR)
+        tables = _physical_scope_tables(parsed, read_dialect)
+        if not tables and not is_query:
+            raise ValueError(_SCOPE_ERROR)
+        return tables
+    except sqlglot.errors.SqlglotError as exc:
+        raise ValueError(_SCOPE_ERROR) from exc
+
+
+def _physical_scope_tables(parsed: expressions.Expr, read_dialect: str) -> list[str]:
+    """Exclude lexical CTE references without hiding qualified physical tables."""
+    from sqlglot.optimizer.scope import Scope, traverse_scope
+
     original_tables = {
         id(table): ".".join(part.sql(dialect=read_dialect) for part in table.parts) for table in parsed.find_all(Table)
     }

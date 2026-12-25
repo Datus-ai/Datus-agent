@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 import dosi_engine
+import duckdb
 import pytest
 
 from datus.agent.node.node_factory import create_interactive_node
@@ -112,11 +113,21 @@ datasets:
     primary_key: [id]
     fields:
       - {name: id, expression: {sql: id}}
+  - name: sales
+    source: sales
+    fields:
+      - {name: item_id, expression: {sql: item_id}}
       - {name: qty, expression: {sql: qty}}
       - {name: day, datatype: Date, dimension: {is_time: true}, expression: {sql: day}}
+relationships:
+  - name: sold_item
+    from: sales
+    to: items
+    from_columns: [item_id]
+    to_columns: [id]
 metrics:
   - name: units_sold
-    expression: {sql: SUM(items.qty)}
+    expression: {sql: SUM(sales.qty)}
 """
     )
     view = engine.describe_decision(str(definition), "growth_check", as_of="2026-07-16")
@@ -128,3 +139,21 @@ metrics:
     ]
     for read in reads:
         assert engine.compile(read["query"], dialect="starrocks")["sql"]
+
+    db = tmp_path / "growth.duckdb"
+    with duckdb.connect(str(db)) as connection:
+        connection.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO items VALUES (1), (2)")
+        connection.execute("CREATE TABLE sales(item_id INTEGER, qty INTEGER, day DATE)")
+        connection.execute(
+            "INSERT INTO sales VALUES (1, 10, '2026-07-08'), (1, 14, '2026-07-14'), (2, 4, '2026-07-14')"
+        )
+
+    request = {"decisions": str(definition), "name": "growth_check", "as_of": "2026-07-16", "keys": {"id": [1, 2]}}
+    for params, expected, threshold in [({}, "PROMOTE", 0.3), ({"growth": 0.5}, "KEEP", 0.5)]:
+        result = engine.decide({**request, "params": params}, dialect="duckdb", db_path=str(db))
+        rows = {row["key"]["id"]: row for row in result["subjects"]}
+        assert rows[1]["outcome"] == expected
+        assert rows[1]["args"] == {"recent": 14, "baseline": 10, "growth": threshold}
+        assert rows[2]["outcome"] == "REVIEW"
+        assert rows[2]["args"] == {"baseline": 0}

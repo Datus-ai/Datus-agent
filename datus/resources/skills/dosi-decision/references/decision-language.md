@@ -47,9 +47,9 @@ decision growth_check for items
   param growth = 0.30
   let recent = coalesce(units_sold(time_range: last 7 days), 0)
   let baseline = coalesce(units_sold(time_range: last 7 days, offset: 1 week), 0)
-  if baseline = 0 then REVIEW
-  elif recent > baseline * (1 + growth) then PROMOTE
-  else KEEP
+  if baseline = 0 then REVIEW(baseline: baseline)
+  elif recent > baseline * (1 + growth) then PROMOTE(recent: recent, baseline: baseline, growth: growth)
+  else KEEP(recent: recent, baseline: baseline, growth: growth)
 ```
 
 For unequal windows such as `last 7 days` and `last 30 days`, convert totals to daily rates before comparing them.

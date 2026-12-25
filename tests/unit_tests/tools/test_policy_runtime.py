@@ -308,26 +308,32 @@ def test_empty_legacy_metric_provider_needs_no_connection(monkeypatch):
     assert runtime.protects_raw_reads({"region": "west"}, datasource="warehouse")
 
 
-@pytest.mark.parametrize("sql", ["SHOW TABLES", "DESCRIBE main.orders"])
-def test_only_plain_metadata_inspection_can_bypass_source_rewrite(sql):
-    from datus.tools.policy_runtime import _plain_metadata_read
-
-    assert _plain_metadata_read(sql, "duckdb")
-
-
 @pytest.mark.parametrize(
     "sql",
     [
+        "SHOW TABLES",
+        "SHOW CREATE TABLE main.orders",
+        "DESCRIBE main.orders",
+        "DESCRIBE main.orders /*!50000 WHERE 1 = 1 */",
         "DESCRIBE SELECT * FROM orders",
         "PRAGMA storage_info('orders')",
         "SHOW TABLES; SELECT * FROM orders",
         "EXPLAIN ANALYZE SELECT * FROM orders",
     ],
 )
-def test_query_bodies_cannot_bypass_rewrite_as_metadata(sql):
-    from datus.tools.policy_runtime import _plain_metadata_read
+def test_bound_policy_rewrites_metadata_and_query_bodies(monkeypatch, sql):
+    bound = SimpleNamespace(target=object(), rewrite_sql=Mock(return_value="SELECT 1"), verify_context=Mock())
+    provider = FakeRuntime()
+    provider.bind_read = Mock(return_value=bound)
+    runtime = runtime_with(provider, monkeypatch)
 
-    assert not _plain_metadata_read(sql, "duckdb")
+    decision = runtime.before_sql_read(
+        sql, datasource="warehouse", dialect="duckdb", policy_context={}, connector=connector()
+    )
+
+    bound.rewrite_sql.assert_called_once_with(sql, bound.target)
+    assert decision.allowed and decision.sql == "SELECT 1"
+    assert decision.verify_context is bound.verify_context
 
 
 def test_runtime_chains_sql_and_result_hooks(monkeypatch):

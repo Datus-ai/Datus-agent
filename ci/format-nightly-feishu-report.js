@@ -314,8 +314,8 @@ function summarizeTraceDiagnostics(processDiagnostics) {
   };
 }
 
-function nightlyStatus(testExitCode, policyResult) {
-  return String(testExitCode) === '0' && policyResult === 'success' ? 'PASSED' : 'FAILED';
+function nightlyStatus(testExitCode) {
+  return String(testExitCode) === '0' ? 'PASSED' : 'FAILED';
 }
 
 function buildNightlyFeishuMessage({

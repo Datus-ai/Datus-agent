@@ -250,6 +250,7 @@ class DBFuncTool(BulkQueryTools):
         connector_cache_size: int = DEFAULT_CONNECTOR_CACHE_SIZE,
         read_only: bool = False,
         filesystem_root: Optional[str] = None,
+        initialize_metadata: bool = True,
     ):
         """
         Initialize DBFuncTool.
@@ -269,6 +270,8 @@ class DBFuncTool(BulkQueryTools):
             additional_scoped_tables: Optional further restriction on table access.
                                       Tables must also match the original scope.
             connector_cache_size: Max lookup entries (LRU), default 8; DBManager owns connection limits
+            initialize_metadata: Open schema and semantic search indexes. Direct SQL
+                                 callers only need connector scope and policy enforcement.
             filesystem_root: Root that ``load_file_as_table`` resolves relative paths
                        against. Pass the node's own workspace root: a node configured
                        with ``node_config["workspace_root"]`` anchors its filesystem
@@ -365,10 +368,6 @@ class DBFuncTool(BulkQueryTools):
         # posture, before the deployment-wide switch is ORed in.
         self._read_only = read_only
         self._filesystem_root = filesystem_root
-        if storage_config and metadata_fts_enabled(storage_config):
-            self.schema_rag = create_metadata_rag(storage_config, sub_agent_name)
-        else:
-            self.schema_rag = SchemaWithValueRAG(storage_config, sub_agent_name) if storage_config else None
         self._field_order = self._determine_field_order()
         self._scoped_patterns = self._load_scoped_patterns(scoped_tables)
         self._tables_by_datasource = None
@@ -392,6 +391,16 @@ class DBFuncTool(BulkQueryTools):
             )
 
         self._semantic_datasets = None
+        if not initialize_metadata:
+            self.schema_rag = None
+            self.has_schema = False
+            self.has_semantic_datasets = False
+            return
+
+        if storage_config and metadata_fts_enabled(storage_config):
+            self.schema_rag = create_metadata_rag(storage_config, sub_agent_name)
+        else:
+            self.schema_rag = SchemaWithValueRAG(storage_config, sub_agent_name) if storage_config else None
         if agent_config and isinstance(getattr(agent_config, "project_name", ""), str):
             try:
                 self._semantic_datasets = SemanticDatasetRAG(storage_config, sub_agent_name)
@@ -1489,36 +1498,43 @@ class DBFuncTool(BulkQueryTools):
         scope_groups = self._table_scope_groups(routed_connector)
         if not any(scope_groups):
             return []
-        from datus.utils.sql_utils import extract_table_names_for_scope
+        from datus.utils.sql_utils import extract_table_names_for_scope, table_name_field_order
 
         dialect = getattr(routed_connector, "dialect", "") or ""
-        table_names = extract_table_names_for_scope(sql, dialect=dialect)
-        if not table_names:
-            return []  # Table-free statements such as SHOW have no table scope to check.
         out_of_scope: List[str] = []
-        analyzer_getter = getattr(connector_registry, "get_sql_analyzer", None)
-        native_analysis = callable(analyzer_getter) and analyzer_getter(dialect) is not None
-        for name in table_names:
-            coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
-            if native_analysis:
-                unresolved = [
-                    field
-                    for field in self._determine_field_order(routed_connector)
-                    if field != "table" and not getattr(coordinate, field)
-                ]
-                for patterns in scope_groups:
-                    candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
-                    if candidates and not any(
-                        all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
-                    ):
-                        field = next(
-                            field
-                            for field in unresolved
-                            if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
-                        )
-                        raise ValueError(
-                            f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
-                        )
+        for target in extract_table_names_for_scope(sql, dialect=dialect):
+            if isinstance(target, tuple):
+                # Metadata tokens are already decoded. A dot inside one token is literal.
+                fields = table_name_field_order(dialect)
+                if len(target) > len(fields):
+                    raise ValueError("Too many SQL qualifiers for this dialect. Use list_tables or describe_table.")
+                parts = dict(zip(fields[-len(target) :], target))
+                coordinate = TableCoordinate(
+                    **{
+                        field: parts.get(f"{field}_name") or self._default_field_value(field, "", routed_connector)
+                        for field in ("catalog", "database", "schema")
+                    },
+                    table=parts["table_name"],
+                )
+                name = ".".join(target)
+            else:
+                name = target
+                coordinate = self._build_table_coordinate(raw_name=name, connector=routed_connector)
+
+            unresolved = [field for field in ("catalog", "database", "schema") if not getattr(coordinate, field)]
+            for patterns in scope_groups:
+                candidates = [pattern for pattern in patterns if pattern.matches(coordinate)]
+                if candidates and not any(
+                    all(getattr(pattern, field) in ("", "*", "%") for field in unresolved) for pattern in candidates
+                ):
+                    field = next(
+                        field
+                        for field in unresolved
+                        if any(getattr(pattern, field) not in ("", "*", "%") for pattern in candidates)
+                    )
+                    raise ValueError(
+                        f"Unresolved {field} in SQL scope analysis; qualify the table or configure context"
+                    )
             if not self._table_matches_scope(coordinate, routed_connector):
                 out_of_scope.append(name)
         return out_of_scope

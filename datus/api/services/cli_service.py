@@ -31,6 +31,7 @@ from datus.schemas.action_history import (
     ActionRole,
     ActionStatus,
 )
+from datus.schemas.agent_models import SubAgentConfig
 from datus.tools.db_impersonation import (
     configured_datasource,
     current_db_impersonation,
@@ -137,8 +138,7 @@ class CLIService:
         self._connector_locks: Dict[str, threading.Lock] = {}
         self._db_tool_cache: Optional[func_tool_mod.DBFuncTool] = None
         # `_execute_sql_sync` runs under `asyncio.to_thread`, so two clicks on
-        # Run can reach the lazy build below at the same time and each pay for
-        # a DBManager and three RAG indexes.
+        # Run can reach the lazy DBManager initialization at the same time.
         self._db_tool_lock = threading.Lock()
         if self.agent_config:
             self._initialize_connection()
@@ -272,11 +272,21 @@ class CLIService:
         task_id: str,
         policy_context: Optional[Dict[str, Any]] = None,
         cancelled: Optional[threading.Event] = None,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Synchronous SQL execution logic (runs in a thread)."""
         token = DUCKDB_CANCEL.set(cancelled)
         try:
             datasource = (request.datasource or "").strip() or (self.current_datasource or "")
+            if sub_agent_name is not None:
+                sub_agent = SubAgentConfig.model_validate(self.agent_config.sub_agent_config(sub_agent_name))
+                if sub_agent.has_scoped_context() and not sub_agent.is_in_datasource(datasource):
+                    return Result(
+                        success=False,
+                        errorCode=ErrorCode.SQL_EXECUTION_ERROR,
+                        errorMessage=f"Datasource '{datasource}' is outside the scoped context.",
+                    )
+
             try:
                 identity = self._resolve_impersonation(datasource)
             except DatusException as exc:
@@ -295,27 +305,11 @@ class CLIService:
 
                 validate_impersonation_sql(request.sql_query, connector.dialect)
 
-            # Deployment-wide read-only posture. This route reaches the connector
-            # directly (see ``.execute`` below) and never touches DBFuncTool, so
-            # the ``execute_sql`` tool gate does not cover it — without this check
-            # a hardened deployment would still expose arbitrary SQL here. The
-            # rules come from the same helper the tool path uses so the two
-            # entry points cannot disagree.
-            #
-            # Read per request rather than snapshotted: CLIService is built from
-            # the shared service-level config, so a host hardening it at runtime
-            # takes effect without rebuilding the service. Placed before
-            # ``switch_context`` so a request about to be refused does not mutate
-            # connector state.
-            #
-            # Still needed after the statement-type dispatch below, and this is
-            # the reason: that dispatch sends identified single writes straight
-            # to ``current_db_connector.execute`` and only reads through
-            # ``execute_read_enforced``. So a write never reaches DBFuncTool and
-            # never meets the tool-layer read-only gate — this check is the only
-            # thing standing in front of it. Refusing here also means the write
-            # branch is simply unreachable on a hardened deployment.
-            if getattr(self.agent_config, "sql_read_only", False):
+            # Direct writes do not pass through DBFuncTool's table checks.
+            # Scoped requests must stay read-only even on a writable deployment.
+            # Refuse before switching the shared connector's context.
+            deployment_read_only = getattr(self.agent_config, "sql_read_only", False)
+            if deployment_read_only or sub_agent_name is not None:
                 from datus.utils.sql_utils import (
                     READ_ONLY_MULTI_STATEMENT,
                     READ_ONLY_NON_READ,
@@ -341,24 +335,22 @@ class CLIService:
                         ),
                         READ_ONLY_WRITABLE_PRAGMA: "Writable PRAGMA statements are not allowed in read-only mode.",
                     }[violation]
-                    # Same structured shape as the DBFuncTool refusal in
-                    # ``database._refuse_write_if_read_only`` so an operator can
-                    # filter both entry points on one field set — including the
-                    # finer statement kind, since ``ddl`` alone cannot tell them
-                    # whether a caller tried to CREATE or to DROP. ``source`` is
-                    # always "deployment" here: this route has no per-agent
-                    # read-only posture to distinguish it from.
+                    restriction = (
+                        "This deployment is read-only (agent.sql_read_only)."
+                        if deployment_read_only
+                        else "Direct SQL for a sub-agent is read-only."
+                    )
                     logger.warning(
                         "POST /sql/execute rejected by read-only policy",
                         sql_type=parse_sql_statement_kind(request.sql_query, dialect) or sql_type.value,
                         database=request.database_name or "",
-                        source="deployment",
+                        source="deployment" if deployment_read_only else "sub_agent",
                         rule=violation,
                     )
                     return Result(
                         success=False,
                         errorCode=ErrorCode.SQL_READ_ONLY,
-                        errorMessage=(f"This deployment is read-only (agent.sql_read_only). {reason}"),
+                        errorMessage=f"{restriction} {reason}",
                     )
 
             # Held from the context switch through the execute below: the
@@ -419,8 +411,12 @@ class CLIService:
                         config = self.agent_config.datasource_configs[datasource]
                         scope = config.schema_execution_context(datasource, request.catalog_name, request.schema_name)
                         with self.db_manager.acquire_conn(datasource, context=scope) as scoped:
-                            return self._execute_resolved_sql(request, task_id, policy_context, datasource, scoped)
-                return self._execute_resolved_sql(request, task_id, policy_context, datasource, connector)
+                            return self._execute_resolved_sql(
+                                request, task_id, policy_context, datasource, scoped, sub_agent_name
+                            )
+                return self._execute_resolved_sql(
+                    request, task_id, policy_context, datasource, connector, sub_agent_name
+                )
             finally:
                 execution_lock.release()
 
@@ -441,6 +437,7 @@ class CLIService:
         policy_context: Optional[Dict[str, Any]],
         datasource: str,
         connector: Any,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Run one statement on an already-resolved connector, under its lock."""
         try:
@@ -523,7 +520,21 @@ class CLIService:
                     result_format=request.result_format,
                 )
             else:
-                result = self._db_tool().execute_read_enforced(
+                # Scope belongs to this request and the actual routed connector
+                # (which may be a temporary schema lease). Never cache either on
+                # the project-wide tool used by unscoped console requests.
+                tool = (
+                    func_tool_mod.DBFuncTool(
+                        connector,
+                        agent_config=self.agent_config,
+                        default_datasource=datasource,
+                        sub_agent_name=sub_agent_name,
+                        initialize_metadata=False,
+                    )
+                    if sub_agent_name is not None
+                    else self._db_tool()
+                )
+                result = tool.execute_read_enforced(
                     request.sql_query,
                     connector,
                     datasource=datasource,
@@ -628,22 +639,23 @@ class CLIService:
     def _db_tool(self) -> "func_tool_mod.DBFuncTool":
         """The tool that owns the enforced-read path, built once.
 
-        Its constructor stands up a DBManager and three RAG indexes and sizes
-        two of them — far too much to pay per click on Run. ``CLIService`` is
-        already cached per project, so this rides along with it; the caller's
-        policy context is the only per-request part and travels as an argument.
+        Unscoped console reads share the project DBManager. Policy context
+        travels as an argument and metadata search is never used here.
         """
         if self._db_tool_cache is None:
             with self._db_tool_lock:
                 # Re-check: the other thread may have finished while we waited.
                 if self._db_tool_cache is None:
-                    self._db_tool_cache = func_tool_mod.DBFuncTool(agent_config=self.agent_config)
+                    self._db_tool_cache = func_tool_mod.DBFuncTool(
+                        agent_config=self.agent_config, initialize_metadata=False
+                    )
         return self._db_tool_cache
 
     async def execute_sql(
         self,
         request: ExecuteSQLInput,
         policy_context: Optional[Dict[str, Any]] = None,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Execute SQL query asynchronously with cancellation support.
 
@@ -656,7 +668,9 @@ class CLIService:
 
         async def _run() -> Result[ExecuteSQLData]:
             try:
-                return await drain_to_thread(self._execute_sql_sync, request, task_id, policy_context, cancelled)
+                return await drain_to_thread(
+                    self._execute_sql_sync, request, task_id, policy_context, cancelled, sub_agent_name
+                )
             except asyncio.CancelledError:
                 logger.info(f"SQL execution task cancelled: {task_id}")
                 return Result(

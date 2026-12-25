@@ -206,7 +206,7 @@ file/nodeid against successful test outcomes across product and dedicated groups
 deselected or unexecuted targets fail even when other product tests pass.
 Reports and `ci/product-execution-coverage.json` are uploaded with Nightly artifacts.
 Without a group filter or `product_test_base_ref`, Nightly runs its core acceptance,
-live SQL, PostgreSQL storage, SQL policy, semantic modeling and Superset suites
+live SQL, PostgreSQL storage, managed wheel, semantic modeling and Superset suites
 alongside the broader adapter, provider, UI and product suites. Real LLMs are not required
 in merge-group runs.
 
@@ -255,7 +255,7 @@ Supply runtime credentials through the runner's protected nightly environment. U
 | Agent, dashboard, init and capacity | Set GitHub Actions secret `CI_DEEPSEEK_API_KEY` and repository variable `CI_DEEPSEEK_MODEL_NAME`. The configured model must support tool calls and long input. The runner also needs the existing embedding models and benchmark fixtures. Core SQL and CLI benchmark tests use isolated local data. |
 | Nightly report | The workflow sends its final result to Feishu using the organization secret `FEISHU_NOTIFY_CI_URL`. |
 | Manual IM conversations | With dedicated bot and user credentials, run `DATUS_RUN_LIVE_IM=1 pytest tests/integration/gateway/test_live_channels.py` for Slack and Feishu direct and group conversations. |
-| Managed BI, scheduler, storage and HANA | Existing sibling source checkouts and private policy-release token, Docker Compose and capacity for the databases, HANA Express, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
+| Managed BI, scheduler, storage and HANA | Existing sibling source checkouts, Docker Compose and capacity for the databases, HANA Express, Superset, Grafana and Airflow. The Superset bootstrap fixture requires PostgreSQL on the Compose bridge to be reachable by the host and Superset. |
 | Image tool | Local filesystem and SQLite session storage. The nightly image test covers real image decoding and session resume. Visual inference and non-DeepSeek hosted search are outside nightly scope. |
 | Tracing | Langfuse public/secret keys with observation readback. GitHub secret `BRAINTRUST_API_KEY` with access to the CI project (`BRAINTRUST_PROJECT_NAME` repository variable, default `datus-nightly-ci`), and Docker for the pinned generic OTLP collector. A runner-owned collector may be selected with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and optional `OTEL_EXPORTER_OTLP_TRACES_HEADERS`. |
 | Platform documentation | GitHub read token and network access to the documented GitHub and website fixtures. |
@@ -340,64 +340,17 @@ Nightly, dedicated acceptance and release validation. No test-result cache is
 introduced. Queue failures remain visible through GitHub checks and run artifacts;
 automatic PR failure comments and Feishu notifications are no longer sent.
 
-## SQL policy host acceptance
+## Managed plugins
 
-Code changes affecting plugin installation, policy execution, datasource reads,
-Dosi, or shared integration fixtures select `SQL Policy Plugin Tests`.
-The product plan includes this deterministic group even without live-model targets.
-SQL policy integration runs once in the normal Nightly SQL policy group. The required
-`Merge Queue Gate` checks merged-tree consistency; SQL policy and BI host
-acceptance are not merge-queue dependencies. Documentation builds remain in Deploy Docs.
-
-Nightly downloads the latest published stable `datus-sql-policies` GitHub Release
-by default. The optional `policy_release` workflow input selects an explicit stable
-tag for reproduction. One Release response selects the asset IDs for the entire
-run; the wheel, platform build manifest and checksums all come from that response.
-The helper verifies the runner's Python/platform tags, asset digests, SHA256SUMS,
-release/source identity and that the manifest declares a valid Dosi host requirement.
-A version mismatch emits a warning and allows preparation to continue.
-`SQL Policy Plugin Tests` checks compatibility by executing protected queries with
-the installed Dosi version.
-Drafts, prereleases, incompatible/missing assets and failed checks stop preparation;
-there is no source-build fallback.
-
-The wheel is installed through the real managed-plugin CLI into an isolated HOME,
-not the global Agent environment. The existing contract checks SQL row filtering,
-Dosi metrics, denied and unrestricted contexts, HTTP Chat enforcement, and native
-payload equality with the downloaded wheel. The nightly group also starts the checkout's
-HTTP server and calls DeepSeek using the GitHub secret `CI_DEEPSEEK_API_KEY` and
-the variable `CI_DEEPSEEK_MODEL_NAME`. The model must submit unfiltered SQL, receive
-only the scoped row, and report its freshly seeded amount in the final chat reply.
-The fixture accepts `DATUS_SQL_POLICY_WHEEL` without requiring a private source checkout.
-Agent uses its normal test environment,
-and Dosi stays on its published dependency. Nightly performs no Policy/Dosi Rust
-builds; Policy's own build/release workflows own those checks.
-
-`sql-policy-release.json` evidence records the resolved tag, release/asset IDs,
-source/API revisions, Agent commit, declared Dosi requirement, installed Dosi version
-and wheel hash. It is included in `nightly-manifest.json` and uploaded with the test
-results. Payloads and credentials are not uploaded. A fresh per-run directory holds
-downloaded assets and is removed after evidence upload; credentials are scoped to
-the download step.
-The final notification requires both successful Release preparation and tests.
-
-The local `ci/sql_policy_gate.py` source-build diagnostic tool remains available;
-its reusable GitHub Actions workflow has been removed. Nightly does not invoke it.
-
-Local reproduction in the locked Agent environment:
-
-```sh
-policy_work="$(mktemp -d)"
-uv run python ci/sql_policy_release.py --release v0.5.3 --work "$policy_work"
-DATUS_SQL_POLICY_WHEEL="$(find "$policy_work" -name '*.whl')" \
-  uv run pytest tests/integration/plugins/test_sql_policy_plugin.py
-```
+Nightly installs a local sample wheel into an isolated store and checks discovery
+and removal in fresh CLI processes. Its sample hook accepts or rejects a request
+using the authenticated project context. Plugin repositories own their release assets,
+credentials and provider-specific test suites.
 
 ## Nightly product contracts
 
 `ci/run-nightly-tests.sh` directly selects core acceptance, three real-model SQL
-questions, PostgreSQL reconcile and feedback CRUD, SQL-policy enforcement through
-HTTP, real-model semantic authoring, managed Superset export and real-model dashboard
+questions, PostgreSQL reconcile and feedback CRUD, managed plugin installation, real-model semantic authoring, managed Superset export and real-model dashboard
 creation. These ordinary Nightly groups retain isolated Agent homes, strict skip
 checks, and the required PostgreSQL/pgvector or Superset service preparation.
 The broader collectors exclude dedicated service tests to avoid duplicate runs.
@@ -423,9 +376,7 @@ weekly/manual benchmarks.
 Publish And Finalize Release downloads the validated distributions, verifies their
 hashes and publishes them without rebuilding.
 
-Nightly installs the Agent and adapter repository-main source checkouts. The
-standalone SQL policy host verifier stages its own wheel harness with
-`ci/stage_harness.py`; it does not participate in release-candidate validation.
+Nightly installs the Agent and adapter repository-main source checkouts.
 
 Local commands (the complete gate requires Dosi and Docker):
 
