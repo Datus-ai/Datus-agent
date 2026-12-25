@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from nightly_exempt import relevant_edit
+
 
 class NightlyExemptTest(unittest.TestCase):
     def test_only_declaration_or_target_edits_require_admission(self):
@@ -37,6 +39,20 @@ class NightlyExemptTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.strip(), "check=" + str(check).lower())
+
+    def test_syntax_corrections_refresh_diagnostics_without_rerunning_for_prose(self):
+        def changed(before, after):
+            return relevant_edit({"changes": {"body": {"from": before}}, "pull_request": {"body": after}})
+
+        typo = "Nightly-Excempt: preserve the response"
+        colon = "Nightly-Exempt： preserve the response"
+        valid = "Nightly-Exempt: preserve the response"
+        self.assertTrue(changed("", typo))
+        self.assertTrue(changed(typo, colon))
+        self.assertTrue(changed(colon, valid))
+        self.assertFalse(changed(typo, typo + "\nMore details"))
+        self.assertFalse(changed(valid, valid + "\n" + typo))
+        self.assertFalse(changed("", "-" * 60000))
 
     def test_mixed_commits(self):
         script = Path(__file__).with_name("nightly_exempt.py").resolve()

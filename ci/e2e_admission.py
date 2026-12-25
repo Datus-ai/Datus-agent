@@ -10,15 +10,16 @@ from itertools import product
 from pathlib import Path
 
 from e2e_coverage import (
+    ExemptionError,
     automatic_reason,
     case_node,
     case_signature,
     executable_body,
     protected,
     publish,
+    reason_error,
     require_assertion,
     symbols,
-    valid_reason,
 )
 from function_index import lookup as function_history
 from nightly_exempt import event_body, exemption
@@ -395,17 +396,23 @@ def review(base, head, rows):
     errors = []
     history = function_history(base, sources, rows)
     reason = None
+    problem = hint = ""
     if history or retired:
-        body = queued_body(base, head) if os.getenv("GITHUB_EVENT_NAME") == "merge_group" else event_body()
-        try:
-            reason = exemption(body)
-        except ValueError as exc:
-            errors.append(str(exc))
-        if reason and not valid_reason(reason):
-            errors.append("Nightly-Exempt needs a specific explanation of the refactor or test retirement")
-            reason = None
+        queued = os.getenv("GITHUB_EVENT_NAME") == "merge_group"
+        body = queued_body(base, head) if queued else event_body()
+        if queued and not body:
+            hint = "Queue admission could not verify a non-empty PR description. Check the queue lookup logs."
+        else:
+            try:
+                reason, hint = exemption(body)
+            except ValueError as exc:
+                problem = str(exc)
+            if reason and (problem := reason_error(reason)):
+                reason = None
     if retired:
         check_retirements(base, head, tests, retired, added, reason, rows, errors)
+    missing_replacement = bool(errors)
+    eligible_gap = missing_replacement
 
     @cache
     def changed_case(case):
@@ -428,12 +435,14 @@ def review(base, head, rows):
             continue
         choices = ", ".join(sorted(cases)[:8])
         rows.append((path, name, choices, "Missing"))
-        hint = (
-            " A sensitive change cannot be exempted."
-            if restricted
-            else " For a refactor, explain unchanged behavior with Nightly-Exempt in the PR description."
-        )
-        errors.append(f"{key}: update a corresponding E2E test ({choices}).{hint}")
+        eligible_gap |= not restricted
+        note = " A sensitive change cannot be exempted." if restricted else ""
+        errors.append(f"{key}: update a corresponding E2E test ({choices}).{note}")
+    if problem or eligible_gap:
+        message = problem or hint or "No standalone declaration found. Update the tests or explain the exemption."
+        if errors and not eligible_gap:
+            message += " Sensitive changes still require a matching test update."
+        raise ExemptionError(message, errors, retirement=missing_replacement)
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -472,4 +481,6 @@ if __name__ == "__main__":
     try:
         main()
     except ValueError as error:
+        if isinstance(error, ExemptionError) and os.getenv("GITHUB_ACTIONS"):
+            print(f"::error title=Nightly-Exempt::{error.problem} See the job summary for an example.", flush=True)
         sys.exit(str(error))

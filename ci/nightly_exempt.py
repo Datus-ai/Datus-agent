@@ -6,18 +6,39 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from difflib import get_close_matches
 from pathlib import Path
+
+
+def format_hint(line):
+    """Only diagnose likely attempts. These hints never grant an exemption."""
+    text = line.strip()
+    if re.match(r"nightly-exempt\s*：", text, re.I):
+        return "Use the ASCII colon (:) instead of the full-width colon (：)."
+    if re.match(r"nightly-exempt\s+:", text, re.I):
+        return "Remove the space before the colon in Nightly-Exempt:."
+    if re.match(r"nightly-exempt\b", text, re.I) and not text.lower().startswith("nightly-exempt:"):
+        return "Insert the missing colon (:) after Nightly-Exempt."
+    if re.match(r"[-*+>#`0-9.()\[\]\s]*nightly-exempt\b", text, re.I):
+        return "Use a standalone line starting with Nightly-Exempt: without list markers, indentation or Markdown."
+    key = re.match(r"([a-z_-]{8,22})\s*[:：]", text, re.I)
+    if key and get_close_matches(key[1].lower(), ["nightly-exempt"], cutoff=0.8):
+        return "Check the spelling of Nightly-Exempt: including the hyphen."
+    return ""
 
 
 def declaration_lines(body):
     """Read standalone lines only. Template comments and fenced examples are inert."""
     fields = set()
+    hint = hidden = ""
     fence = ""
     # A multi-line HTML example must not turn into a live waiver.
     html = []
     tags = re.compile(r"<!--|--!?>|</?(?:pre|code)(?=[\s/>])[^>]*>")
     for line in (body or "").splitlines():
         if fence:
+            if "nightly-exempt:" in line.lower():
+                hidden = "Move the declaration outside the fenced code block."
             if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
                 fence = ""
             continue
@@ -39,27 +60,44 @@ def declaration_lines(body):
                 elif not tag.endswith("/>"):
                     html.append(name)
         if html or tokens:
+            if "nightly-exempt:" in line.lower() and not hidden:
+                hidden = (
+                    "HTML comments and code examples are ignored. Add the declaration outside the template comment."
+                )
             continue
         match = re.fullmatch(r" {0,3}Nightly-Exempt:[ \t]*(.*)", line, re.I)
         if match:
             fields.add(match[1].strip())
-    return sorted(fields)
+        elif not hint:
+            if line.startswith(("    ", "\t")) or line.lstrip().startswith(">"):
+                hidden = format_hint(line) or hidden
+            else:
+                hint = format_hint(line)
+    return sorted(fields), hint, hidden
 
 
 def relevant_edit(event):
     changes = event["changes"]
     if "base" in changes:
         return True
-    return "body" in changes and declaration_lines(changes["body"]["from"]) != declaration_lines(
-        event["pull_request"]["body"]
-    )
+    if "body" not in changes:
+        return False
+    before, old_hint, _ = declaration_lines(changes["body"]["from"])
+    after, new_hint, _ = declaration_lines(event["pull_request"]["body"])
+    # Refresh guidance on visible syntax changes. Edits to examples alone stay inert.
+    return before != after or (not after and old_hint != new_hint)
 
 
 def exemption(body):
-    reasons = declaration_lines(body)
-    if len(reasons) > 1 or "" in reasons:
-        raise ValueError("Use one Nightly-Exempt line with a specific reason")
-    return reasons[0] if reasons else None
+    reasons, hint, hidden = declaration_lines(body)
+    if not reasons:
+        return None, hint or hidden
+    if len(reasons) > 1:
+        raise ValueError("Found different reasons. Combine them into one specific Nightly-Exempt line.")
+    reason = reasons[0]
+    if not reason:
+        raise ValueError("The reason is empty. Put a specific reason on the same line after the colon.")
+    return reason, ""
 
 
 def event_body():
