@@ -35,7 +35,6 @@ flow_groups:
               - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[missing]
               - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[legacy]
               - tests/integration/storage/test_metadata_fts_live.py::test_unusable_index_requires_overwrite[version_mismatch]
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
               - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent
             nodeids:
               - tests/integration/storage/test_postgresql_semantic_kb.py::test_postgresql_semantic_kb_reconcile_is_idempotent

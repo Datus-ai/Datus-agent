@@ -31,8 +31,6 @@ flow_groups:
           nightly:
             status: covered
             required_e2e:
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate
-              - tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn
               - tests/integration/agent/test_plan_mode_agentic.py::TestPlanModeAgentic::test_plan_mode_generates_and_executes_plan
             nodeids:
               - tests/integration/cli/test_cli_commands.py

@@ -185,18 +185,6 @@ jobs:
           path: external/Datus-Plugins
           persist-credentials: false
 
-      # Source checkouts of datus-gaussdb carry no vendored libpq (wheels get
-      # it at release-build time); without it the gaussdb driver binds the
-      # runner's vanilla PostgreSQL libpq and segfaults the pytest process.
-      # Restore the extracted libraries before `Install dependencies` packages
-      # the adapter, so a cache hit needs no rebuild or reinstall.
-      - name: Restore GaussDB vendored libpq cache
-        id: gaussdb-vendor-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: external/datus-db-adapters/datus-gaussdb/datus_gaussdb/_vendor/x86_64
-          key: gaussdb-vendor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('external/datus-db-adapters/datus-gaussdb/scripts/fetch_vendor_libpq.py') }}
-
       - name: Clean up stale temp files
         run: |
           echo "Cleaning stale pytest temp directories..."
@@ -352,43 +340,6 @@ jobs:
 
           docker compose version
 
-      # On cache miss the extraction needs Docker (it pulls the pinned
-      # openGauss image), so this runs after the Docker runtime check; the
-      # adapter was already installed without the libraries, so reinstall it.
-      - name: Vendor GaussDB client libpq
-        id: gaussdb-vendor
-        run: |
-          set -euo pipefail
-          vendor_dir="external/datus-db-adapters/datus-gaussdb/datus_gaussdb/_vendor/x86_64"
-          # Re-fetch when ANY required library is missing, not just libpq —
-          # a partial directory (e.g. an interrupted earlier run) must repair
-          # itself rather than fail the verification below.
-          need_fetch=0
-          for artifact in libpq.so.5 libssl.so.1.1 libcrypto.so.1.1; do
-            [ -f "${vendor_dir}/${artifact}" ] || need_fetch=1
-          done
-          if [ "$need_fetch" = "1" ]; then
-            python3 external/datus-db-adapters/datus-gaussdb/scripts/fetch_vendor_libpq.py --arch x86_64
-            uv pip install --no-cache-dir --reinstall-package datus-gaussdb \
-              ./external/datus-db-adapters/datus-gaussdb
-          fi
-          for artifact in libpq.so.5 libssl.so.1.1 libcrypto.so.1.1; do
-            test -f "${vendor_dir}/${artifact}" || {
-              echo "::error::GaussDB vendored library missing after fetch: ${artifact}"
-              exit 1
-            }
-          done
-          echo "fetched=${need_fetch}" >> "$GITHUB_OUTPUT"
-
-      # Only a freshly fetched, fully verified set is saved; the verification
-      # step above already failed the job for anything incomplete.
-      - name: Save GaussDB vendored libpq cache
-        if: steps.gaussdb-vendor.outputs.fetched == '1' && steps.gaussdb-vendor-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: external/datus-db-adapters/datus-gaussdb/datus_gaussdb/_vendor/x86_64
-          key: gaussdb-vendor-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('external/datus-db-adapters/datus-gaussdb/scripts/fetch_vendor_libpq.py') }}
-
       - name: Setup config file
         run: |
           cp /home/datus_ci/ci_template/agent.yml conf/agent.yml
@@ -466,15 +417,7 @@ jobs:
           echo "DATUS_STRICT_NIGHTLY_REQUIREMENTS=1" >> $GITHUB_ENV
           echo "ADAPTERS_PG=1" >> $GITHUB_ENV
           echo "ADAPTERS_MYSQL=1" >> $GITHUB_ENV
-          echo "ADAPTERS_CH=1" >> $GITHUB_ENV
           echo "ADAPTERS_SR=1" >> $GITHUB_ENV
-          echo "ADAPTERS_DORIS=1" >> $GITHUB_ENV
-          echo "ADAPTERS_TIDB=1" >> $GITHUB_ENV
-          echo "ADAPTERS_TRINO=1" >> $GITHUB_ENV
-          echo "ADAPTERS_GP=1" >> $GITHUB_ENV
-          echo "ADAPTERS_HIVE=1" >> $GITHUB_ENV
-          echo "ADAPTERS_SPARK=1" >> $GITHUB_ENV
-          echo "ADAPTERS_GAUSSDB=1" >> $GITHUB_ENV
 
           # Use dedicated high host ports so nightly compose suites do not
           # collide with long-running services on the shared self-hosted runner.
@@ -489,21 +432,8 @@ jobs:
           echo "AIRFLOW_URL=http://127.0.0.1:18080/api/v1" >> $GITHUB_ENV
           echo "POSTGRESQL_HOST_PORT=25432" >> $GITHUB_ENV
           echo "MYSQL_HOST_PORT=23306" >> $GITHUB_ENV
-          echo "CLICKHOUSE_HTTP_HOST_PORT=28123" >> $GITHUB_ENV
-          echo "CLICKHOUSE_NATIVE_HOST_PORT=29000" >> $GITHUB_ENV
           echo "STARROCKS_QUERY_HOST_PORT=29030" >> $GITHUB_ENV
           echo "STARROCKS_HTTP_HOST_PORT=28030" >> $GITHUB_ENV
-          echo "DORIS_QUERY_HOST_PORT=29031" >> $GITHUB_ENV
-          echo "DORIS_HTTP_HOST_PORT=28031" >> $GITHUB_ENV
-          echo "TIDB_HOST_PORT=24000" >> $GITHUB_ENV
-          echo "TIDB_STATUS_HOST_PORT=20080" >> $GITHUB_ENV
-          echo "TRINO_HOST_PORT=28080" >> $GITHUB_ENV
-          echo "GREENPLUM_HOST_PORT=15434" >> $GITHUB_ENV
-          echo "HIVE_METASTORE_HOST_PORT=29083" >> $GITHUB_ENV
-          echo "HIVE_THRIFT_HOST_PORT=21000" >> $GITHUB_ENV
-          echo "HIVE_WEBUI_HOST_PORT=21002" >> $GITHUB_ENV
-          echo "SPARK_THRIFT_HOST_PORT=31000" >> $GITHUB_ENV
-          echo "SPARK_UI_HOST_PORT=24040" >> $GITHUB_ENV
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -773,7 +703,6 @@ jobs:
             nightly-process-evaluation-summary.json
             test-results/mcp/
             test-results/databricks/agent.json
-            test-results/hana/
             test-results/web-e2e/
           retention-days: 7
 

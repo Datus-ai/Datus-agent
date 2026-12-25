@@ -69,9 +69,9 @@ def test_nightly_pytest_commands_set_explicit_test_layer():
     ]
 
     assert pytest_commands
-    assert any("tests/integration/adapters/test_doris.py" in command for command in pytest_commands)
-    assert any("tests/integration/adapters/test_gaussdb.py" in command for command in pytest_commands)
-    assert any("tests/integration/adapters/test_tidb.py" in command for command in pytest_commands)
+    assert any("tests/integration/adapters/test_postgresql.py" in command for command in pytest_commands)
+    assert any("tests/integration/adapters/test_mysql.py" in command for command in pytest_commands)
+    assert any("tests/integration/adapters/test_starrocks.py" in command for command in pytest_commands)
     for command in pytest_commands:
         expected_layer = "unit" if "Full Unit Tests" in command else "nightly"
         assert f"env DATUS_TEST_LAYER={expected_layer}" in command

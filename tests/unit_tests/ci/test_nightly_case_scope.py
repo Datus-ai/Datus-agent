@@ -4,16 +4,23 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from ci import nightly_manifest
-from tests.unit_tests.ci.test_hive_nightly_runner import ROOT, _function
+
+ROOT = Path(__file__).resolve().parents[3]
 
 INIT = "tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents"
 SCALE = "tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop"
 CAPACITY = "tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction"
-INCEPTOR = "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics"
+
+
+def _function(name: str) -> str:
+    source = (ROOT / "ci/run-nightly-tests.sh").read_text()
+    start = source.index(f"{name}() {{")
+    return source[start : source.index("\n}\n", start) + 3]
 
 
 @pytest.mark.parametrize("scale,capacity", [(False, False), (True, False), (False, True), (True, True)])
@@ -27,7 +34,7 @@ def test_dedicated_live_cases_remain_required_without_weekly_opt_ins(monkeypatch
     for nodeid in (INIT, SCALE, CAPACITY):
         assert cases[nodeid]["status"] == "required"
         assert cases[nodeid]["frequency"] == "nightly"
-    assert INCEPTOR not in cases
+        assert cases[nodeid]["target"] == "deepseek"
     assert all(case["reason"] for case in cases.values())
 
 
