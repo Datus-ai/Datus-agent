@@ -272,6 +272,7 @@ class CLIService:
         task_id: str,
         policy_context: Optional[Dict[str, Any]] = None,
         cancelled: Optional[threading.Event] = None,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Synchronous SQL execution logic (runs in a thread)."""
         token = DUCKDB_CANCEL.set(cancelled)
@@ -295,12 +296,8 @@ class CLIService:
 
                 validate_impersonation_sql(request.sql_query, connector.dialect)
 
-            # Deployment-wide read-only posture. This route reaches the connector
-            # directly (see ``.execute`` below) and never touches DBFuncTool, so
-            # the ``execute_sql`` tool gate does not cover it — without this check
-            # a hardened deployment would still expose arbitrary SQL here. The
-            # rules come from the same helper the tool path uses so the two
-            # entry points cannot disagree.
+            # Writes reach the connector directly. Enforce read-only mode
+            # before dispatch, independently of the read tool's table scope.
             #
             # Read per request rather than snapshotted: CLIService is built from
             # the shared service-level config, so a host hardening it at runtime
@@ -419,8 +416,12 @@ class CLIService:
                         config = self.agent_config.datasource_configs[datasource]
                         scope = config.schema_execution_context(datasource, request.catalog_name, request.schema_name)
                         with self.db_manager.acquire_conn(datasource, context=scope) as scoped:
-                            return self._execute_resolved_sql(request, task_id, policy_context, datasource, scoped)
-                return self._execute_resolved_sql(request, task_id, policy_context, datasource, connector)
+                            return self._execute_resolved_sql(
+                                request, task_id, policy_context, datasource, scoped, sub_agent_name
+                            )
+                return self._execute_resolved_sql(
+                    request, task_id, policy_context, datasource, connector, sub_agent_name
+                )
             finally:
                 execution_lock.release()
 
@@ -441,6 +442,7 @@ class CLIService:
         policy_context: Optional[Dict[str, Any]],
         datasource: str,
         connector: Any,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Run one statement on an already-resolved connector, under its lock."""
         try:
@@ -523,7 +525,20 @@ class CLIService:
                     result_format=request.result_format,
                 )
             else:
-                result = self._db_tool().execute_read_enforced(
+                # Scope belongs to this request and the actual routed connector
+                # (which may be a temporary schema lease). Never cache either on
+                # the project-wide tool used by unscoped console requests.
+                tool = (
+                    func_tool_mod.DBFuncTool(
+                        connector,
+                        agent_config=self.agent_config,
+                        default_datasource=datasource,
+                        sub_agent_name=sub_agent_name,
+                    )
+                    if sub_agent_name is not None
+                    else self._db_tool()
+                )
+                result = tool.execute_read_enforced(
                     request.sql_query,
                     connector,
                     datasource=datasource,
@@ -644,6 +659,7 @@ class CLIService:
         self,
         request: ExecuteSQLInput,
         policy_context: Optional[Dict[str, Any]] = None,
+        sub_agent_name: Optional[str] = None,
     ) -> Result[ExecuteSQLData]:
         """Execute SQL query asynchronously with cancellation support.
 
@@ -656,7 +672,9 @@ class CLIService:
 
         async def _run() -> Result[ExecuteSQLData]:
             try:
-                return await drain_to_thread(self._execute_sql_sync, request, task_id, policy_context, cancelled)
+                return await drain_to_thread(
+                    self._execute_sql_sync, request, task_id, policy_context, cancelled, sub_agent_name
+                )
             except asyncio.CancelledError:
                 logger.info(f"SQL execution task cancelled: {task_id}")
                 return Result(
