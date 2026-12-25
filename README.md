@@ -136,12 +136,13 @@ coverage. When you change a covered function, update one of the tests listed
 for it in the Actions summary. New functions and functions with no observed
 calls have no requirement from this check. This job runs no product tests.
 
-For a behavior-preserving refactor, explain the unchanged behavior on one
-standalone line in the PR description. Reviewers should check the scope of
-every waiver. Sensitive changes still require a test update.
+For a behavior-preserving refactor or a registered test removed or disabled
+without a replacement, give one specific reason on a standalone line in the
+PR description. Check the reason against each function and test ID in the
+summary. Sensitive changes still require a test update.
 
 ```text
-Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
+Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
 ```
 
 [Admission rules, reviewer checklist and local replay](ci/acceptance-gate.md#pr-admission-flow)

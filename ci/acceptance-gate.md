@@ -75,28 +75,46 @@ editing only an assertion message or adjusting a different parameter row
 does not count. Edits confined to a shared fixture or helper may require a
 corresponding change to the scenario.
 
-Removing or disabling a registered test requires a registered replacement
-under the same owner. Preserve Nightly scheduling for a retired daily case.
-An exemption cannot waive this check. An equivalent move must also preserve
-the body, decorators, inherited markers and parameter scope.
+#### Removing or disabling an existing E2E test
 
-#### Refactor exemption
+Provide a registered replacement under the same owner or explain why the
+coverage can be retired with `Nightly-Exempt` in the PR description. This
+also applies to test-only PRs, even without a Nightly index. The gate checks
+the base registry. It prefers a valid replacement and labels it **Replaced**.
+Preserve Nightly scheduling when replacing a daily case. An equivalent move
+must preserve the body, decorators, inherited markers and parameter scope.
 
-Use one standalone line outside comments, examples and code fences.
+For example, if the legacy API has been removed, put this line in the PR body.
+
+```text
+Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
+```
+
+The **E2E coverage review** summary lists each affected pytest ID, the
+change, and either its replacement or the reason for its exemption.
+Review deletions, disabled tests, removed Nightly markers and parameter
+variants individually. Without a replacement or valid reason the gate blocks
+the change. An exemption here does not modify the test registry, scheduled
+commands or independent validation checks. Keep them consistent with the PR.
+
+#### Scope of the exemption
+
+Use one standalone line outside comments, examples and code fences. For
+a behavior-preserving refactor, describe what stays the same.
 
 ```text
 Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
 ```
 
-The reason applies to eligible functions across the PR. Admission lists
-each exempted function and the reason under **E2E coverage review**. Review
-the full diff after every push. Verify that inputs, returned values, errors,
-side effects and access boundaries remain the same. Remove the exemption
-when the explanation no longer applies. The check cannot prove semantic
-equivalence and does not automatically approve the PR. Changes flagged by
-the sensitive path, symbol or diff checks, including tenant and permission
-edits, still require corresponding test updates. A docstring can affect
-runtime prompts, so it is not automatically ignored.
+One reason applies across the PR to eligible functions and retired cases.
+The summary repeats the reason on every exempted row. Check that it explains
+all of them after each push. For refactors, verify that inputs, returned
+values, errors, side effects and access boundaries remain the same. Remove
+the exemption when the explanation no longer applies. The check cannot prove
+semantic equivalence and does not automatically approve the PR. Changes
+flagged by the sensitive path, symbol or diff checks, including tenant and
+permission edits, still require corresponding test updates. A docstring can
+affect runtime prompts, so it is not automatically ignored.
 
 The queue reads the current PR body only if the active queue ref, base and
 PR head agree and merging the pinned PR head reproduces the queue tree.

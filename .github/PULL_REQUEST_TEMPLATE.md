@@ -14,10 +14,11 @@
 
 <!--
 Check the Actions summary for existing E2E tests affected by this change.
-Update one matching test per covered function. For behavior-preserving refactors,
-explain the invariant on one standalone line outside this comment, for example
-Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
-Review the affected functions again after each push.
+Update one matching test per covered function. Replace removed or disabled cases.
+For a refactor or an intentional retirement without replacement, give one
+specific reason outside this comment that covers every exempted item.
+Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
+Review each affected function and test ID in the Actions summary after pushing.
 -->
 
 ## Backport

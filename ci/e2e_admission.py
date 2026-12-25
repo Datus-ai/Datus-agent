@@ -226,17 +226,19 @@ def registered_test(mapping, case):
 
 
 def removed_cases(prior, current):
-    removed = prior.keys() - current.keys()
+    removed = {ref: "Deleted" for ref in prior.keys() - current.keys()}
     for ref in prior.keys() & current.keys():
         old_marks, old = prior[ref]
         marks, params = current[ref]
-        if ("nightly" in old_marks and "nightly" not in marks) or (marks - old_marks) & DISABLED:
-            removed.add(ref)
-        if old and [ast.dump(p) for p in old] != [ast.dump(p) for p in params]:
+        if (marks - old_marks) & DISABLED:
+            removed[ref] = "Disabled"
+        elif "nightly" in old_marks and "nightly" not in marks:
+            removed[ref] = "Nightly marker removed"
+        if ref not in removed and old and [ast.dump(p) for p in old] != [ast.dump(p) for p in params]:
             try:
-                removed.update(f"{ref}[{v}]" for v in variant_ids(old) - variant_ids(params))
+                removed.update({f"{ref}[{v}]": "Variant removed" for v in variant_ids(old) - variant_ids(params)})
             except (ValueError, TypeError, AttributeError, IndexError):
-                removed.add(ref)
+                removed[ref] = "Parameter coverage changed"
     return removed
 
 
@@ -303,8 +305,28 @@ def updated(ref, before, after, trees):
     return changed_row or scenario(case_node(ref, trees[0]).body) != scenario(case_node(ref, trees[1]).body)
 
 
-def check_retirements(base, head, tests, retired, added, rows, errors):
-    """Dropping a registered case requires a distinct runnable replacement."""
+def affected_cases(mapping, ref, params):
+    """Whole-test retirement can affect several independently registered variants."""
+    if params and "[" not in ref:
+        try:
+            variants = {f"{ref}[{key}]" for key in variant_ids(params)}
+        except (ValueError, TypeError, AttributeError, IndexError):
+            # Dynamic parameters cannot be evaluated from the PR. Use explicit base registrations.
+            refs = set(mapping["execution"]["core_nodeids"])
+            for flow in flows(mapping).values():
+                refs.update(flow_refs(flow, "pr_acceptance") + flow_refs(flow, "nightly"))
+            for rule in rules_for(mapping):
+                refs.update(targets(rule))
+            variants = {case for case in refs if case.startswith(ref + "[")}
+        if variants:
+            if registered_test(mapping, ref):
+                return sorted(variants)
+            return sorted(case for case in variants if registered_test(mapping, case))
+    return [ref] if registered_test(mapping, ref) else []
+
+
+def check_retirements(base, head, tests, retired, added, reason, rows, errors):
+    """Prefer a registered replacement, then report each remaining waiver separately."""
     previous, current = load_git_map(base), load_git_map(head)
     replacements = set()
     for candidate in sorted(added):
@@ -316,14 +338,15 @@ def check_retirements(base, head, tests, retired, added, rows, errors):
         except ValueError:
             continue
         replacements.add(candidate)
-    for ref in sorted(retired):
-        if not registered_test(previous, ref):
-            continue
+    for ref, change in sorted(retired.items()):
         old, _, (before, _) = tests[ref.partition("::")[0]]
         prior = old[ref.partition("[")[0]]
+        affected = affected_cases(previous, ref, prior[1])
+        if not affected:
+            continue
         for candidate in sorted(replacements):
             _, definitions, (_, after) = tests[candidate.partition("::")[0]]
-            if not same_owner(previous, current, ref, candidate):
+            if not all(same_owner(previous, current, case, candidate) for case in affected):
                 continue
             if "nightly" in prior[0] and "nightly" not in definitions[candidate][0]:
                 continue
@@ -332,15 +355,22 @@ def check_retirements(base, head, tests, retired, added, rows, errors):
             if old_signature[0] == new_signature[0] and old_signature != new_signature:
                 continue
             replacements.remove(candidate)
-            rows.append((ref, "Retired", candidate, "Replaced"))
+            rows.extend((case, change, candidate, "Replaced") for case in affected)
             break
         else:
-            errors.append(f"{ref}: removed or disabled E2E test needs a registered replacement")
+            for case in affected:
+                if reason:
+                    rows.append((case, change, reason, "Exempt — reviewer verification required"))
+                else:
+                    rows.append((case, change, "No replacement or Nightly-Exempt reason", "Blocked"))
+                    errors.append(
+                        f"{case}: provide a registered replacement or explain the removal with Nightly-Exempt"
+                    )
 
 
 def review(base, head, rows):
     diff = git("diff", "--name-only", "--no-renames", "-z", base, head, "--", "datus", "tests").decode().split("\0")
-    sources, tests, retired, added = {}, {}, set(), set()
+    sources, tests, retired, added = {}, {}, {}, set()
     for path in filter(None, diff):
         source = path.startswith(SOURCE_DIR) and path.endswith(".py")
         if not source and not (path.startswith(TEST_DIRS) and Path(path).match("test_*.py")):
@@ -363,15 +393,19 @@ def review(base, head, rows):
             added.update(new.keys() - old.keys())
 
     errors = []
-    if retired:
-        check_retirements(base, head, tests, retired, added, rows, errors)
     history = function_history(base, sources, rows)
     reason = None
-    if history:
+    if history or retired:
         body = queued_body(base, head) if os.getenv("GITHUB_EVENT_NAME") == "merge_group" else event_body()
-        reason = exemption(body)
+        try:
+            reason = exemption(body)
+        except ValueError as exc:
+            errors.append(str(exc))
         if reason and not valid_reason(reason):
-            raise ValueError("Nightly-Exempt needs a specific explanation of the unchanged behavior")
+            errors.append("Nightly-Exempt needs a specific explanation of the refactor or test retirement")
+            reason = None
+    if retired:
+        check_retirements(base, head, tests, retired, added, reason, rows, errors)
 
     @cache
     def changed_case(case):

@@ -1,6 +1,7 @@
 """Exercise the admission CLI against committed product edits without starting services."""
 
 import ast
+import base64
 import json
 import os
 import subprocess
@@ -296,15 +297,93 @@ class CoverageReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rename: update"):
             self.review()
 
-    def test_waiver_cannot_retire_a_registered_test(self):
+    def test_test_only_retirements_show_the_reason_per_case_and_recheck_edits(self):
+        self.source.write_text(self.git("show", f"{self.base}:{self.source}") + "\n")
+        del os.environ["NIGHTLY_FUNCTION_INDEX"]
+        self.test_file.write_text("import pytest\n@pytest.mark.skip\ndef test_other(): assert 3 + 3 == 6\n")
+        head = self.commit("delete the first case and disable the second")
+        reason = "Retire legacy API cases after the v1 endpoint was removed."
+        self.description("Nightly-Exempt: " + reason)
+        rows = gate.check(self.base, head)
+        self.assertEqual(
+            [(ref, kind, why) for ref, kind, why, _ in rows],
+            [
+                (self.case, "Deleted", reason),
+                (self.other, "Disabled", reason),
+            ],
+        )
+        lines = [line for line in self.summary().splitlines() if "Exempt" in line]
+        self.assertEqual(len(lines), 2)
+        for ref, line in zip((self.case, self.other), lines, strict=True):
+            self.assertIn(ref, line)
+            self.assertIn(reason, line)
+        for body in ("", "Nightly-Exempt: skip nightly", f"<!--\nNightly-Exempt: {reason}\n-->"):
+            self.description(body)
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "replacement"):
+                gate.check(self.base, head)
+
+    def test_case_waiver_still_requires_verified_queue_tree(self):
+        self.source.write_text(self.git("show", f"{self.base}:{self.source}") + "\n")
+        self.test_file.unlink()
+        head = self.commit("remove obsolete suite")
+        reason = "Retire the removed legacy account API tests."
+        body = base64.b64encode(("Nightly-Exempt: " + reason).encode()).decode()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="merge_group", QUEUED_PR_HEAD=head, QUEUED_PR_BODY=body):
+            rows = gate.check(self.base, head)
+            self.assertEqual([r[2] for r in rows], [reason, reason])
+            os.environ["QUEUED_PR_HEAD"] = self.base
+            with self.assertRaisesRegex(ValueError, "replacement"):
+                gate.check(self.base, head)
+
+    def test_replacement_takes_precedence_over_waiver(self):
         self.description("Nightly-Exempt: Extract name formatting without changing the response.")
-        text = self.test_file.read_text()
-        self.test_file.write_text(text.replace("def test_name", "@pytest.mark.skip\ndef test_name"))
-        with self.assertRaisesRegex(ValueError, "replacement"):
+        self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_moved"))
+        rows = self.review()
+        self.assertIn((self.case, "Deleted", str(self.test_file) + "::test_moved", "Replaced"), rows)
+
+    def test_retiring_test_cannot_waive_sensitive_product_change(self):
+        self.description("Nightly-Exempt: Remove duplicate API checks covered by the client suite.")
+        self.test_file.write_text(
+            self.test_file.read_text().replace("def test_name", "@pytest.mark.xfail\ndef test_name")
+        )
+        self.source.write_text("def rename(): return session.user_id\n")
+        with self.assertRaisesRegex(ValueError, "sensitive"):
             self.review()
-        self.test_file.write_text(text.replace("test_name", "test_moved"))
-        self.review()
-        self.assertIn("Replaced", self.summary())
+        self.assertIn("Disabled", self.summary())
+        self.assertIn("Remove duplicate API checks", self.summary())
+
+    def test_marker_and_parameter_removals_are_reported_individually(self):
+        original = self.test_file.read_text().replace("def test_name", "@pytest.mark.nightly\ndef test_name")
+        original = original.replace("def test_other():", "@pytest.mark.parametrize('n', [1, 2, 3])\ndef test_other(n):")
+        self.test_file.write_text(original)
+        self.base = self.commit("schedule and parameterize existing cases")
+        self.test_file.write_text(original.replace("@pytest.mark.nightly\n", "").replace("[1, 2, 3]", "[1]"))
+        reason = "Consolidate duplicate scenarios in the account suite."
+        self.description("Nightly-Exempt: " + reason)
+        self.assertEqual(
+            [(ref, kind, why) for ref, kind, why, _ in self.review()],
+            [
+                (self.case, "Nightly marker removed", reason),
+                (self.other + "[2]", "Variant removed", reason),
+                (self.other + "[3]", "Variant removed", reason),
+            ],
+        )
+
+    def test_whole_test_disable_lists_exact_registered_variants(self):
+        original = self.test_file.read_text().replace(
+            "def test_other():", "@pytest.mark.parametrize('n', [1, 2, 3])\ndef test_other(n):"
+        )
+        self.test_file.write_text(original)
+        variants = [self.other + "[1]", self.other + "[3]"]
+        mapping = yaml.safe_load(self.registry.read_text())
+        mapping["flow_groups"]["account"]["flows"][0]["coverage"]["pr_acceptance"]["nodeids"] = variants
+        mapping["execution"]["integration_rules"] = []
+        self.registry.write_text(yaml.safe_dump(mapping))
+        self.base = self.commit("register two variants individually")
+        self.test_file.write_text(original.replace("def test_other(n):", "@pytest.mark.skip\ndef test_other(n):"))
+        reason = "Disable duplicate scenarios while replacing the legacy endpoint."
+        self.description("Nightly-Exempt: " + reason)
+        self.assertEqual([(ref, why) for ref, _, why, _ in self.review()], [(ref, reason) for ref in variants])
 
     def test_test_rename_alone_does_not_update_an_observed_function(self):
         self.test_file.write_text(self.test_file.read_text().replace("test_name", "test_moved"))
