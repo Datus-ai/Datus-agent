@@ -1088,8 +1088,8 @@ class _PlaceholderAllocator:
         self._by_value: Dict[str, str] = {}
         self._used: Dict[str, str] = {}
         self._reserved: Set[str] = set()
-        self._default_fingerprints: Dict[str, str] = {}
-        self._credential_sites: Set[Tuple[int, str]] = set()
+        self._default_fingerprints: Dict[str, Optional[str]] = {}
+        self._credential_offsets: Dict[Tuple[int, str], int] = {}
         self._seen: Set[Tuple[str, str]] = set()
 
     def reserve(self, tree: Any) -> None:
@@ -1109,23 +1109,25 @@ class _PlaceholderAllocator:
             self._seen.add(key)
             self.bindings.append(EnvVarBinding(var=var, config_path=config_path, preexisting=preexisting))
 
-    def reserve_default(self, var: str, default: str) -> None:
+    def reserve_default(self, var: str, default: Optional[str]) -> None:
         self._reserved.add(var)
-        fingerprint = hashlib.sha256(default.encode("utf-8")).hexdigest()
+        # Ordinary defaults can share a variable with each other, but binding a
+        # credential to it would also inject that credential into the setting.
+        fingerprint = None if default is None else hashlib.sha256(default.encode("utf-8")).hexdigest()
         if self._default_fingerprints.setdefault(var, fingerprint) != fingerprint:
             raise PackageError(
                 "Conflicting credential defaults share an environment variable; use distinct environment variable names."
             )
 
-    def keep_preexisting(self, match: re.Match[str], config_path: str, site: Tuple[int, str]) -> None:
+    def keep_preexisting(self, match: re.Match[str], config_path: str, site: Tuple[int, str], offset: int = 0) -> None:
         var, default = match.groups()
         if var in self._used:
             return
         # A recursive pass sees a stripped default as a bare reference. Compare each field
         # once by mapping and key, since dotted keys can share a display path with nested keys.
-        if site not in self._credential_sites:
+        if site not in self._credential_offsets:
             self.reserve_default(var, default or "")
-            self._credential_sites.add(site)
+            self._credential_offsets[site] = offset
         self._record(var, config_path, preexisting=True)
 
     def allocate(self, value: str, preferred_var: str, config_path: str) -> str:
@@ -1143,7 +1145,7 @@ class _PlaceholderAllocator:
         self._record(var, config_path, preexisting=False)
         return f"${{{var}}}"
 
-    def harvest(self, tree: Any, config_path: str) -> None:
+    def harvest(self, tree: Any, config_path: str, credential_offset: Optional[int] = None) -> None:
         """Record every ``${VAR}`` occurrence (whole-value or embedded) as a
         preexisting binding — non-secret fields (host/port/base URLs, …)
         never pass through the secret rewriters, but the receiver still has
@@ -1151,17 +1153,16 @@ class _PlaceholderAllocator:
         if isinstance(tree, dict):
             for key, value in tree.items():
                 child = f"{config_path}.{key}" if config_path else str(key)
-                self.harvest(value, child)
+                self.harvest(value, child, self._credential_offsets.get((id(tree), key)))
         elif isinstance(tree, list):
             for idx, item in enumerate(tree):
                 self.harvest(item, f"{config_path}[{idx}]")
         elif isinstance(tree, str):
             for match in _PLACEHOLDER_ANY_RE.finditer(tree):
                 var = match.group(1)
-                # A preserved setting (including a URI port) must still work with the variable
-                # unset. It cannot share a binding that a stripped credential makes mandatory.
-                if ":-" in match.group(0):
-                    self.reserve_default(var, "")
+                # Skip only the credential itself. A URI can also contain a port default.
+                if ":-" in match.group(0) and match.start() != credential_offset:
+                    self.reserve_default(var, None)
                 if var not in self._used:
                     self._record(var, config_path, preexisting=True)
 
@@ -1199,7 +1200,7 @@ def _rewrite_uri_password(
         pwd = match.group("pwd")
         placeholder_match = _PLACEHOLDER_RE.match(pwd)
         if placeholder_match:
-            alloc.keep_preexisting(placeholder_match, config_path, (id(container), key))
+            alloc.keep_preexisting(placeholder_match, config_path, (id(container), key), match.start("pwd"))
             placeholder = pwd if _SAFE_SECRET_PLACEHOLDER_RE.match(pwd) else f"${{{placeholder_match.group(1)}}}"
         else:
             placeholder = alloc.allocate(pwd, preferred_var, config_path)
@@ -1296,9 +1297,9 @@ def _sanitize_agent_tree(data: Dict[str, Any], alloc: _PlaceholderAllocator, war
                     continue
                 prefix = f"DATUS_DS_{_sanitize_var_component(name)}"
                 path = f"services.datasources.{name}"
-                # DbConfig.filter_kwargs loads nonzero numeric passwords as text.
+                # Use the same text representation as the datasource URI builder.
                 password = entry.get("password")
-                if password and type(password) in (int, float):
+                if type(password) in (int, float):
                     entry["password"] = str(password)
                 for fld in ("password", "username", "account", "private_key_file_pwd"):
                     _rewrite_secret_value(

@@ -662,16 +662,18 @@ def test_native_project_export_rejects_unsupported_secret_values(search_service,
     assert search_service.calls == []
 
 
-@pytest.mark.parametrize("password", [728193950671, -728193950.625])
+@pytest.mark.parametrize("password", [728193950671, -728193950.625, 0, 0.0])
 def test_native_export_rebinds_numeric_datasource_password(search_service, tmp_path, monkeypatch, password):
     project = tmp_path / "project"
     config = project / "conf" / "agent.yml"
     config.parent.mkdir(parents=True)
     services = {"datasources": {"pg": {"type": "postgres", "host": "db.example", "port": 5432, "password": password}}}
+    if not password:
+        services["datasources"]["pg"]["uri"] = "postgresql://db.example/warehouse"
     document = {"context_dev_api_key": "${DATUS_DS_PG_PASSWORD}"}
     monkeypatch.setenv("DATUS_DS_PG_PASSWORD", _KEY)
     before, _ = _load_web_config(tmp_path / "before", document, services=services)
-    assert before.services.datasources["pg"].password == str(password)
+    assert before.services.datasources["pg"].password == (str(password) if password else password)
     agent = {"home": str(tmp_path / "home"), "project_name": "numeric_db", "services": services, "document": document}
     original = yaml.safe_dump({"agent": agent}).encode()
     config.write_bytes(original)
@@ -683,17 +685,21 @@ def test_native_export_rebinds_numeric_datasource_password(search_service, tmp_p
         timeout=60,
         check=False,
     )
-    assert str(password) not in process.stdout + process.stderr
+    # A single zero occurs in unrelated CLI output and archive metadata.
+    plaintext = str(password) if password else f"password: {password}"
+    assert plaintext not in process.stdout + process.stderr
     assert process.returncode == 0, process.stdout + process.stderr
     with zipfile.ZipFile(project / "numeric_db.zip") as archive:
         entries = {name: archive.read(name) for name in archive.namelist()}
-    assert all(str(password).encode() not in content for content in entries.values())
+    assert all(plaintext.encode() not in content for content in entries.values())
     exported = yaml.safe_load(entries["conf/agent.yml"])["agent"]
     bindings = json.loads(entries["package_manifest.json"])["env_vars"]
+    assert exported["services"]["datasources"]["pg"]["password"] == "${DATUS_DS_PG_PASSWORD_2}"
     assert {row["var"] for row in bindings} == {"DATUS_DS_PG_PASSWORD", "DATUS_DS_PG_PASSWORD_2"}
     monkeypatch.setenv("DATUS_DS_PG_PASSWORD_2", str(password))
     after, _ = _load_web_config(tmp_path / "received", exported["document"], services=exported["services"])
     assert after.services.datasources["pg"].password == str(password)
+    assert after.services.datasources["pg"].uri == before.services.datasources["pg"].uri
     assert after.context_dev_api_key == _KEY
     assert config.read_bytes() == original
     assert search_service.calls == []
@@ -924,6 +930,20 @@ def test_native_export_rejects_shared_model_key_and_uri_port(search_service, tmp
     source = {"type": "postgres", "uri": "postgresql://db.example:${SHARED_DEFAULT:-5432}/warehouse"}
     sections = {"models": {"primary": model}, "services": {"datasources": {"pg": source}}}
     _assert_export_rejects_credential_conflict(tmp_path, sections, None)
+    assert search_service.calls == []
+
+
+@pytest.mark.parametrize("credential", ["context", "mcp"])
+@pytest.mark.parametrize("default", ["public", ""])
+def test_native_export_rejects_bare_key_shared_with_setting(search_service, tmp_path, credential, default):
+    source = {"type": "postgres", "uri": "postgresql://${SHARED_DEFAULT:-" + default + "}/warehouse"}
+    sections = {"services": {"datasources": {"pg": source}}}
+    mcp = None
+    if credential == "context":
+        sections["document"] = {"context_dev_api_key": "${SHARED_DEFAULT}"}
+    else:
+        mcp = {"mcpServers": {"lookup": {"headers": {"Authorization": "${SHARED_DEFAULT}"}}}}
+    _assert_export_rejects_credential_conflict(tmp_path, sections, mcp)
     assert search_service.calls == []
 
 
