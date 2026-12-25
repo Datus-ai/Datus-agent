@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
       
       
         <link rel="prev" href="../sqlite/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/datasources/duckdb/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/datasources/duckdb/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5114,7 +5108,7 @@
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">        </span><span class="nt">default</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </span></code></pre></div>
 <p>Use <code>duckdb:///:memory:</code> for a process-local in-memory database. Multiple files can be discovered with <code>path_pattern</code>, using the same rules as <a href="../sqlite/">SQLite</a>.</p>
-<p>The adapter default remains <code>true</code> for compatibility, but the baseline above disables external file and extension access. Set it to <code>true</code> only for a trusted workload that needs those capabilities. The Iceberg profile below opts in because it must load extensions and reach external storage.</p>
+<p>External access defaults to <code>false</code>. You can still query tables in the configured database. To read external files, use <code>ATTACH</code> with a file, import local files, or use Iceberg, explicitly set <code>enable_external_access: true</code> on the trusted DuckDB datasource. This also applies to <code>path_pattern</code>. Iceberg connections fail if external access is disabled.</p>
 <h2 id="parameters">Parameters<a class="headerlink" href="#parameters" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -5159,7 +5153,7 @@
 <td><code>enable_external_access</code></td>
 <td>boolean</td>
 <td style="text-align: right;">no</td>
-<td><code>true</code></td>
+<td><code>false</code></td>
 <td>Controls DuckDB access to external files and extensions.</td>
 </tr>
 <tr>
