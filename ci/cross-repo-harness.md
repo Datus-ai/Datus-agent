@@ -86,12 +86,11 @@ run. Coverage checks use actual passed/failed cases, never collection alone;
 skipped, expected-failure and unexecuted cases do not satisfy coverage claims.
 Declared coverage gaps remain in the advisory coverage digest.
 
-`case_scope` records the ordinary scoped-init journey as a daily requirement.
-The 20,000-table init and long-input capacity scenarios are collected only with
-their explicit `DATUS_RUN_LIVE_INIT_SCALE=1` / `DATUS_RUN_LIVE_CAPACITY=1` opt-ins;
-otherwise they are recorded as `scheduled_out` with weekly frequency and a
-reason. This declares their intended frequency; it does not claim an automated
-weekly run exists. Missing credentials never decide applicability.
+`case_scope` records the ordinary scoped-init journey, the 20,000-table init
+and the long-input capacity scenario as daily requirements. Each has status
+`required` and frequency `nightly`. The daily `DeepSeek Init and Capacity Tests`
+group sets `DATUS_RUN_LIVE_INIT_SCALE=1` and `DATUS_RUN_LIVE_CAPACITY=1`.
+Missing credentials never determine whether a case applies.
 
 The nightly image tool test reads a real PNG and reopens its SQLite session. Self-hosted vision inference is outside the DeepSeek-only nightly scope.
 
