@@ -19,7 +19,7 @@ agent:
 
 Use `duckdb:///:memory:` for a process-local in-memory database. Multiple files can be discovered with `path_pattern`, using the same rules as [SQLite](sqlite.md).
 
-The adapter default remains `true` for compatibility, but the baseline above disables external file and extension access. Set it to `true` only for a trusted workload that needs those capabilities. The Iceberg profile below opts in because it must load extensions and reach external storage.
+External access defaults to `false`. You can still query tables in the configured database. To read external files, use `ATTACH` with a file, import local files, or use Iceberg, explicitly set `enable_external_access: true` on the trusted DuckDB datasource. This also applies to `path_pattern`. Iceberg connections fail if external access is disabled.
 
 ## Parameters
 
@@ -29,7 +29,7 @@ The adapter default remains `true` for compatibility, but the baseline above dis
 | `path_pattern` | string | yes* | — | Glob for multiple `.duckdb` files. Required unless `uri` is used. |
 | `database` | string | no | first match | With `path_pattern`, selects the initial database by file stem. |
 | `read_only` | boolean | no | `false` | Opens the DuckDB file read-only. |
-| `enable_external_access` | boolean | no | `true` | Controls DuckDB access to external files and extensions. |
+| `enable_external_access` | boolean | no | `false` | Controls DuckDB access to external files and extensions. |
 | `memory_limit` | string | no | DuckDB default | Passed to `SET memory_limit`, for example `2GB`. |
 | `iceberg` | mapping | no | — | Attaches an Iceberg REST catalog; see below. |
 

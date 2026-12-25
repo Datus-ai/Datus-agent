@@ -297,6 +297,28 @@ class TestLoadCsv:
         views = connection.execute("SELECT view_name FROM duckdb_views() WHERE database_name != 'system'").fetchall()
         assert ("t",) in views
 
+    @pytest.mark.parametrize("kind", ["TABLE", "VIEW"])
+    def test_disabled_external_access_preserves_existing_object(self, tmp_path, connection, kind):
+        source = tmp_path / "t.csv"
+        source.write_text("n\n99\n")
+        connection.execute(f"CREATE {kind} t AS SELECT 7 AS n")
+        tag = ownership_tag("t.csv", None)
+        connection.execute(f"COMMENT ON {kind} t IS '{tag}'")
+        connection.execute("SET enable_external_access=false")
+
+        with pytest.raises(DataFileError, match="enable_external_access: true"):
+            load_file(
+                source,
+                "t.csv",
+                connection=connection,
+                conversion_cache_dir=tmp_path,
+                materialize=kind == "VIEW",
+                existing_objects=registered_objects(connection),
+            )
+
+        assert connection.execute("SELECT * FROM t").fetchall() == [(7,)]
+        assert registered_objects(connection)["t"] == tag
+
     def test_reload_can_flip_view_to_materialized(self, tmp_path, connection):
         source = tmp_path / "t.csv"
         source.write_text("n\n1\n")

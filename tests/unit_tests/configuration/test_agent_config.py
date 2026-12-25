@@ -891,6 +891,12 @@ class TestAgentConfigServiceSelectors:
                     "duck_files": {
                         "type": "duckdb",
                         "path_pattern": "${DATUS_TEST_DB_DIR}/*.duckdb",
+                        "database": "sample",
+                        "enable_external_access": True,
+                        "read_only": True,
+                        "read_only_queries": False,
+                        "memory_limit": "1GB",
+                        "iceberg": {"warehouse": "${DATUS_TEST_DB_DIR}/lake"},
                     }
                 }
             },
@@ -901,6 +907,14 @@ class TestAgentConfigServiceSelectors:
         ds_cfg = cfg.services.datasources["duck_files"]
         assert ds_cfg.path_pattern == f"{db_dir}/*.duckdb"  # env var expanded
         assert cfg.list_databases("duck_files") == ["sample"]
+        assert ds_cfg.database == "sample"
+        assert ds_cfg.extra == {
+            "enable_external_access": True,
+            "read_only": True,
+            "read_only_queries": False,
+            "memory_limit": "1GB",
+            "iceberg": {"warehouse": f"{db_dir}/lake"},
+        }
 
     # ── default_dashboard_service ─────────────────────────────────────
 
@@ -3041,6 +3055,7 @@ def test_file_datasource_keeps_artifact_identity_out_of_adapter_options(tmp_path
     source = {
         "type": dialect,
         "datasource_id": "saas-stable",
+        "read_only": True,
         source_kind: str(tmp_path / f"*.{dialect}") if source_kind == "path_pattern" else str(db),
     }
     config = AgentConfig(
@@ -3051,6 +3066,6 @@ def test_file_datasource_keeps_artifact_identity_out_of_adapter_options(tmp_path
     )
     entry = config.services.datasources["warehouse"]
     assert entry.datasource_id == "saas-stable"
-    assert "datasource_id" not in (entry.extra or {})
+    assert entry.extra == {"read_only": True}
     assert "datasource_id" not in entry.to_dict()
     assert list(config.services.datasources) == ["warehouse"]

@@ -687,7 +687,7 @@ class DBManager:
                 read_only=_bool_extra(extra.get("read_only"), False),
                 close_after_use=_bool_extra(extra.get("close_after_use"), False),
                 read_only_queries=_bool_extra(extra.get("read_only_queries"), False),
-                enable_external_access=_bool_extra(extra.get("enable_external_access"), True),
+                enable_external_access=_bool_extra(extra.get("enable_external_access"), False),
                 memory_limit=extra.get("memory_limit"),
                 iceberg=extra.get("iceberg"),
             )

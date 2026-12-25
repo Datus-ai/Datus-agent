@@ -1,10 +1,12 @@
 """Unit tests for DuckdbConnector.connect() — guards the in-process config
 alignment that lets datus and SQLAlchemy+duckdb_engine clients coexist."""
 
+import sqlite3
 import sys
 import threading
 import time
 import types
+from contextlib import closing
 from unittest.mock import Mock
 
 import duckdb
@@ -35,6 +37,50 @@ def test_connect_and_close(db_path):
     connector.connection.execute("SELECT 1").fetchone()
 
     connector.close()
+    assert connector.connection is None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT * FROM read_text('{csv}')",
+        "SELECT * FROM read_csv_auto('{csv}')",
+        "SELECT * FROM sqlite_scan('{sqlite}', 'items')",
+        "ATTACH '{sqlite}' AS external_db",
+    ],
+    ids=["read_text", "read_csv_auto", "sqlite_scan", "attach"],
+)
+def test_default_duckdb_rejects_external_access(tmp_path, statement):
+    csv = tmp_path / "items.csv"
+    csv.write_text("id\n42\n")
+    sqlite = tmp_path / "items.sqlite"
+    with closing(sqlite3.connect(sqlite)) as db:
+        db.execute("CREATE TABLE items AS SELECT 42 AS id")
+    sql = statement.format(csv=csv.as_posix().replace("'", "''"), sqlite=sqlite.as_posix().replace("'", "''"))
+
+    connector = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+    try:
+        with connector.exclusive_connection() as connection:
+            # Keep the sqlite_scan probe offline even if the default regresses.
+            connection.execute("SET autoinstall_known_extensions=false")
+            connection.execute("CREATE TABLE local_items AS SELECT 7 AS id")
+            with pytest.raises(duckdb.Error, match=r"(file system operations|Loading external extensions) .*disabled"):
+                connection.execute(sql)
+            assert connection.execute("SELECT * FROM local_items").fetchall() == [(7,)]
+    finally:
+        connector.close()
+
+
+def test_iceberg_requires_explicit_external_access(db_path):
+    config = DuckDBConfig(
+        db_path=db_path,
+        enable_external_access=False,
+        iceberg={"catalog_uri": "https://catalog.invalid", "warehouse": "w"},
+    )
+    connector = DuckdbConnector(config)
+    with pytest.raises(DatusException, match="DuckDB Iceberg requires enable_external_access: true") as exc_info:
+        connector.connect()
+    assert exc_info.value.code is ErrorCode.DB_CONNECTION_FAILED
     assert connector.connection is None
 
 
@@ -193,6 +239,7 @@ def test_connect_sets_up_iceberg_catalog(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -232,6 +279,7 @@ def test_connect_sets_up_iceberg_catalog_infers_ssl_from_https_endpoint(monkeypa
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -270,6 +318,7 @@ def test_iceberg_execute_ddl_rewrites_create_or_replace_table(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -310,6 +359,7 @@ def test_iceberg_execute_ddl_rewrites_quoted_create_or_replace_table(monkeypatch
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -352,6 +402,7 @@ def test_iceberg_execute_ddl_rewrite_rolls_back_on_create_failure(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -404,6 +455,7 @@ def test_connect_sets_up_iceberg_catalog_with_credential_chain(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -441,6 +493,7 @@ def test_iceberg_rejects_invalid_s3_provider(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "http://127.0.0.1:8181",
@@ -471,6 +524,7 @@ def test_connect_sets_up_iceberg_catalog_with_oauth_secret(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "https://catalog.example.com",
@@ -514,6 +568,7 @@ def test_iceberg_create_secret_false_without_secret_name_does_not_attach_uncreat
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "https://catalog.example.com",
@@ -551,6 +606,7 @@ def test_iceberg_create_secret_false_uses_explicit_existing_secret(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "https://catalog.example.com",
@@ -586,6 +642,7 @@ def test_iceberg_explicit_secret_name_without_credentials_does_not_attach_uncrea
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "lake",
                 "catalog_uri": "https://catalog.example.com",
@@ -619,6 +676,7 @@ def test_iceberg_rejects_invalid_catalog_alias(monkeypatch):
     connector = DuckdbConnector(
         DuckDBConfig(
             db_path=":memory:",
+            enable_external_access=True,
             iceberg={
                 "catalog_alias": "bad-name",
                 "catalog_uri": "http://127.0.0.1:8181",

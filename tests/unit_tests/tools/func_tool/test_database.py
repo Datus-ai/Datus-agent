@@ -4637,7 +4637,7 @@ class TestDatasourceIdentity:
         from datus.tools.db_tools.duckdb_connector import DuckdbConnector
 
         primary, attached = tmp_path / "primary.duckdb", tmp_path / "attached.duckdb"
-        connector = DuckdbConnector(DuckDBConfig(db_path=str(primary)))
+        connector = DuckdbConnector(DuckDBConfig(db_path=str(primary), enable_external_access=True))
         connector.connect()
         connector.connection.execute("ATTACH '" + str(attached).replace("'", "''") + "' AS selected")
         connector.database_name = "selected"

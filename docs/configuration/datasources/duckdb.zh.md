@@ -19,7 +19,7 @@ agent:
 
 进程内存数据库使用 `duckdb:///:memory:`。多文件发现使用 `path_pattern`，规则与 [SQLite](sqlite.md) 相同。
 
-Adapter 为兼容性仍默认开启外部访问，但上面的基础示例会将其关闭。只有可信工作负载确实需要访问外部文件或加载扩展时才设置为 `true`。下方 Iceberg 配置因为需要加载扩展并访问外部存储，所以显式开启。
+外部访问默认关闭（`false`），仍可查询已配置数据库中的表。如需读取外部文件、使用 `ATTACH` 挂载文件、导入本地文件或使用 Iceberg，请在可信的 DuckDB 数据源上显式设置 `enable_external_access: true`。通过 `path_pattern` 配置的数据源也适用此规则。关闭外部访问时，Iceberg 连接会失败。
 
 ## 参数
 
@@ -29,7 +29,7 @@ Adapter 为兼容性仍默认开启外部访问，但上面的基础示例会将
 | `path_pattern` | string | 是* | — | 匹配多个 `.duckdb` 文件的 glob；使用 `uri` 时不填。 |
 | `database` | string | 否 | 第一个匹配项 | 使用 `path_pattern` 时，按文件名（不含扩展名）选择初始 database。 |
 | `read_only` | boolean | 否 | `false` | 以只读方式打开 DuckDB 文件。 |
-| `enable_external_access` | boolean | 否 | `true` | 控制 DuckDB 是否可以访问外部文件和扩展。 |
+| `enable_external_access` | boolean | 否 | `false` | 控制 DuckDB 是否可以访问外部文件和扩展。 |
 | `memory_limit` | string | 否 | DuckDB 默认值 | 传给 `SET memory_limit`，例如 `2GB`。 |
 | `iceberg` | mapping | 否 | — | 挂载 Iceberg REST catalog，见下文。 |
 

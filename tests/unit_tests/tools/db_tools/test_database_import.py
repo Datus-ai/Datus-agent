@@ -243,7 +243,7 @@ class TestImportTool:
         from datus.tools.func_tool.database import DBFuncTool
 
         monkeypatch.chdir(tmp_path)
-        connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb")))
+        connector = DuckdbConnector(DuckDBConfig(db_path=str(tmp_path / "target.duckdb"), enable_external_access=True))
         return DBFuncTool(connector)
 
     @pytest.fixture

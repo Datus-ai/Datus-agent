@@ -919,6 +919,8 @@ def _drop_existing(connection: Any, table: str) -> None:
 
 
 def _create_view(connection: Any, table: str, scan: str, materialize: bool, tag: str) -> None:
+    if not connection.execute("SELECT current_setting('enable_external_access')").fetchone()[0]:
+        raise DataFileError("Loading external files requires enable_external_access: true on the DuckDB datasource.")
     _drop_existing(connection, table)
     quoted = quote_identifier(table)
     if materialize:

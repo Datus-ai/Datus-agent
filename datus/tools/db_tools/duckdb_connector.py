@@ -276,6 +276,14 @@ class DuckdbConnector(BaseSqlConnector, SchemaNamespaceMixin, MigrationTargetMix
         self.connection.execute(f"SET schema={self._sql_literal(identifier)}")
 
     def _connect_locked(self, *, deadline: float | None, read_only: bool) -> None:
+        if self.config.iceberg is not None and not self.enable_external_access:
+            raise DatusException(
+                ErrorCode.DB_CONNECTION_FAILED,
+                message_args={
+                    "error_message": "DuckDB Iceberg requires enable_external_access: true on the datasource."
+                },
+            )
+
         try:
             # Align with the `custom_user_agent` that duckdb_engine auto-injects on every connect:
             # without this, any same-process SQLAlchemy+duckdb_engine client hits

@@ -114,7 +114,7 @@ class TestDatasourceManagerAdd:
             "duckdb",  # database type
             "/path/to/test.db",  # connection string
             "False",  # read_only
-            "True",  # enable_external_access
+            "False",  # enable_external_access
             "",  # memory_limit
             "",  # iceberg
         ]
@@ -123,6 +123,7 @@ class TestDatasourceManagerAdd:
         result = nm.add()
 
         assert result == 0  # 0 means success
+        mock_ask.assert_any_call("- Enable external access", default="False")
         # After add, the new entry should be in services.datasources keyed by the requested logical name.
         db_names = set(nm.agent_config.services.datasources.keys())
         assert "test_duckdb" in db_names, f"Expected 'test_duckdb' in services.datasources, got: {db_names}"
