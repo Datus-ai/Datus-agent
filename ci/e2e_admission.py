@@ -413,6 +413,7 @@ def review(base, head, rows):
         check_retirements(base, head, tests, retired, added, reason, rows, errors)
     missing_replacement = bool(errors)
     eligible_gap = missing_replacement
+    sensitive_gap = False
 
     @cache
     def changed_case(case):
@@ -434,13 +435,15 @@ def review(base, head, rows):
             rows.append((path, name, reason, "Exempt — reviewer verification required"))
             continue
         choices = ", ".join(sorted(cases)[:8])
-        rows.append((path, name, choices, "Missing"))
+        decision = "Missing — sensitive change cannot be exempted" if restricted else "Missing"
+        rows.append((path, name, choices, decision))
         eligible_gap |= not restricted
+        sensitive_gap |= restricted
         note = " A sensitive change cannot be exempted." if restricted else ""
         errors.append(f"{key}: update a corresponding E2E test ({choices}).{note}")
     if problem or eligible_gap:
         message = problem or hint or "No standalone declaration found. Update the tests or explain the exemption."
-        if errors and not eligible_gap:
+        if sensitive_gap:
             message += " Sensitive changes still require a matching test update."
         raise ExemptionError(message, errors, retirement=missing_replacement)
     if errors:

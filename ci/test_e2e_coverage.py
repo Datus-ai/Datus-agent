@@ -310,6 +310,38 @@ class CoverageReview(unittest.TestCase):
         self.description("Nightly-Exempt: Extract title formatting while preserving empty titles.")
         gate.check(self.base, head)
 
+    def test_inline_html_hint_is_distinct_from_the_template_comment(self):
+        head = self.commit("change covered function")
+        template = "<!--\nNightly-Exempt: Replace this example.\n-->\n"
+        for tag in ("code", "pre"):
+            self.description(template + f"Nightly-Exempt: Extract <{tag}>format_name</{tag}> without changing output.")
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "HTML tags"):
+                gate.check(self.base, head)
+        self.assertNotIn("template comment", self.summary())
+        self.description(template + "Nightly-Exempt: Extract `format_name` without changing output.")
+        self.assertIn("Exempt", gate.check(self.base, head)[-1][-1])
+
+    def test_mixed_failure_identifies_the_function_that_requires_an_update(self):
+        sensitive = self.source.with_name("permissions.py")
+        sensitive.write_text("def lookup(): return 1\n")
+        self.base = self.commit("add protected function")
+        self.index(self.case)
+        index = Path(os.environ["NIGHTLY_FUNCTION_INDEX"])
+        data = json.loads(index.read_text())
+        data["functions"][f"{sensitive}::lookup"] = [self.other]
+        index.write_text(json.dumps(data))
+        sensitive.write_text("def lookup(): return 2\n")
+        self.source.write_text("def rename(): return 'new'\n")
+        self.description("Nightly-Exempt： Extract formatting without changing results.")
+        with self.assertRaisesRegex(ValueError, "ASCII colon"):
+            self.review()
+        summary = self.summary()
+        self.assertIn("Sensitive changes still require a matching test update.", summary)
+        self.assertIn("Nightly-Exempt: Extract title formatting", summary)
+        blocked_row = next(line for line in summary.splitlines() if str(sensitive) in line)
+        self.assertIn("cannot be exempted", blocked_row)
+        self.assertNotIn("cannot be exempted", next(line for line in summary.splitlines() if str(self.source) in line))
+
     def test_hint_never_creates_or_invalidates_an_exemption(self):
         self.description("Nightly-Exempt： wrong colon")
         self.update_case()

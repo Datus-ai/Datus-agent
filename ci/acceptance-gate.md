@@ -101,8 +101,9 @@ commands or independent validation checks. Keep them consistent with the PR.
 
 Put the reason on one standalone line in the PR description, outside
 comments, lists, quotes and code blocks. Write the ASCII colon immediately
-after `Nightly-Exempt`. For a behavior-preserving refactor, describe what
-stays the same.
+after `Nightly-Exempt`. Use plain text or Markdown backticks for inline
+code. The parser ignores lines containing `<code>` or `<pre>` tags.
+For a behavior-preserving refactor, describe what stays the same.
 
 ```text
 Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.

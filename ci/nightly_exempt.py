@@ -45,6 +45,7 @@ def declaration_lines(body):
         if not html and (match := re.match(r" {0,3}(`{3,}|~{3,})", line)):
             fence = match[1]
             continue
+        inside_block = bool(html)
         tokens = tags.findall(line.lower())
         for tag in tokens:
             if html and html[-1] == "<!--":
@@ -59,13 +60,17 @@ def declaration_lines(body):
                         html.pop()
                 elif not tag.endswith("/>"):
                     html.append(name)
-        if html or tokens:
-            if "nightly-exempt:" in line.lower() and not hidden:
-                hidden = (
-                    "HTML comments and code examples are ignored. Add the declaration outside the template comment."
-                )
-            continue
         match = re.fullmatch(r" {0,3}Nightly-Exempt:[ \t]*(.*)", line, re.I)
+        if html or tokens:
+            if (
+                not inside_block
+                and match
+                and any(tag.startswith(("<code", "</code", "<pre", "</pre")) for tag in tokens)
+            ):
+                hint = "Remove HTML tags (code or pre) from the reason. Use plain text or Markdown backticks."
+            elif "nightly-exempt:" in line.lower() and not hidden:
+                hidden = "Move the declaration outside HTML comments and HTML code blocks."
+            continue
         if match:
             fields.add(match[1].strip())
         elif not hint:
