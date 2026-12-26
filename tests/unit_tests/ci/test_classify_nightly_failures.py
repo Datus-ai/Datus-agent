@@ -329,11 +329,25 @@ def _pattern_findings(tmp_path, log, manifest):
     return [finding for finding in classification["findings"] if finding["source"] == "log.pattern"]
 
 
+def test_product_and_main_suites_exclude_provider_health():
+    for marker in (
+        "nightly and product_e2e and not provider_health",
+        "nightly and not provider_health and not product_e2e",
+    ):
+        suite = {"name": "Nightly Tests", "command": ["pytest", "-m", marker]}
+        assert classify_nightly_failures.suite_category(suite) == "product_regression"
+    provider = {"name": "Nightly Tests", "command": ["pytest", "-m", "nightly and provider_health"]}
+    assert classify_nightly_failures.suite_category(provider) == "provider_outage"
+
+
 def test_successful_suites_do_not_route_simulated_errors_as_failures(tmp_path):
     manifest = {"suites": [{"name": "Full Unit Tests", "status": "passed", "mode": "blocking"}]}
     log = (
         "=== Full Unit Tests ===\n"
+        "=== async task dump: 1 live task(s) ===\n"
+        "=== end async task dump ===\n"
         "tests/unit_tests/test_errors.py::test_auth[401 unauthorized] PASSED\n"
+        "tests/unit_tests/test_errors.py::test_retry[429 rate limit exceeded] PASSED\n"
         "ERROR API error: Authentication failed\n"
         "1 passed\n"
         "=== Starting Superset Services ===\n"
@@ -342,6 +356,19 @@ def test_successful_suites_do_not_route_simulated_errors_as_failures(tmp_path):
     )
     findings = _pattern_findings(tmp_path, log, manifest)
     assert findings == []
+
+
+def test_service_start_failure_after_passing_unit_suite_stays_visible(tmp_path):
+    manifest = {"suites": [{"name": "Full Unit Tests", "status": "passed"}]}
+    log = (
+        "=== Full Unit Tests ===\n"
+        "=== Starting Superset Tests Services (project=datus-nightly-superset) ===\n"
+        "ERROR: service readiness failed\n"
+    )
+    findings = _pattern_findings(tmp_path, log, manifest)
+    assert len(findings) == 1
+    assert findings[0]["category"] == "docker_infra"
+    assert findings[0]["blocking"] is True
 
 
 def test_failed_unit_suite_routes_only_failure_output(tmp_path):
