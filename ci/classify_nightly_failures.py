@@ -118,7 +118,9 @@ def suite_category(suite: dict[str, Any]) -> str:
     name = str(suite.get("name") or "")
     kind = str(suite.get("kind") or "")
     mode = str(suite.get("mode") or "")
-    text = " ".join([name, kind, mode, command_text(suite)])
+    # Both Main and Product E2E select tests with "not provider_health".
+    command = re.sub(r"\bnot\s+provider_health\b", "", command_text(suite), flags=re.IGNORECASE)
+    text = " ".join([name, kind, mode, command])
 
     if name in {"Flaky Registry Check", "Flaky Log Classification"}:
         return "harness_setup"
@@ -249,7 +251,8 @@ def failure_log_sections(log_text: str, manifest: dict[str, Any] | None) -> list
     sections: list[tuple[str, list[str]]] = [("", [])]
     for line in strip_ansi(log_text).splitlines():
         header = re.fullmatch(r"=== (.+?) ===", line)
-        if header:
+        # datus.utils.async_debug prints these banners within a running suite.
+        if header and not (header[1].startswith("async task dump:") or header[1] == "end async task dump"):
             name = header.group(1).removesuffix(" (warn-only)")
             sections.append((name, []))
         else:

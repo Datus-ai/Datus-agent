@@ -88,8 +88,10 @@ class TestRealLLMSkillExecution:
     """
 
     QUESTION = (
-        "Use load_skill to load the 'report-generator' skill, then follow its "
-        "instructions to produce a short report. Keep it simple."
+        "Use load_skill to load the 'report-generator' skill and follow its instructions. "
+        "Report the total number of schools in california_schools, counting every row. "
+        "Run `SELECT COUNT(*) AS school_count FROM schools` with the database tools. "
+        "Use the skill's JSON format and include the query result in your reply. No output file is needed."
     )
 
     @pytest.mark.asyncio
@@ -131,4 +133,4 @@ class TestRealLLMSkillExecution:
         assert successful_loads, "Loading report-generator must actually succeed; another skill does not count"
         final_action = all_actions[-1]
         assert final_action.status == "success", f"Skill execution failed: {final_action.output}"
-        assert node.result.success, node.result.error
+        assert node.result.success is True, node.result.error
