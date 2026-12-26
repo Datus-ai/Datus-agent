@@ -12,7 +12,7 @@ per active provider, but that decision lives outside this module:
   the model layer injects the hosted tool and the node suppresses the matching
   *local* function tool here via ``expose_local_search`` / ``expose_local_fetch``.
 * For every other provider, the local backends below are used:
-  ``web_search`` calls Tavily (needs a key) and ``web_fetch`` pulls the page
+  ``web_search`` calls Tavily or Context.dev (needs a key) and ``web_fetch`` pulls the page
   directly with httpx — no third-party API.
 
 This class deliberately does NOT inspect the provider; it only owns the local
@@ -95,7 +95,7 @@ class WebTool:
     """Function-call tool group for web access.
 
     Exposes up to two LLM-callable functions:
-    - web_search: Search the web (local backend = Tavily).
+    - web_search: Search the web (local backend = Tavily or Context.dev).
     - web_fetch: Fetch and extract the readable text of a single URL (httpx).
 
     Which functions are exposed locally is controlled by ``expose_local_search``
@@ -138,13 +138,19 @@ class WebTool:
         return ["web_search", "web_fetch"]
 
     def _tavily_key(self) -> Optional[str]:
+        # Parsed configurations already resolve environment fallback and explicit disable.
+        if isinstance(self.agent_config, AgentConfig):
+            return self.agent_config.tavily_api_key
         return getattr(self.agent_config, "tavily_api_key", None) or os.environ.get("TAVILY_API_KEY")
+
+    def _context_key(self) -> Optional[str]:
+        return getattr(self.agent_config, "context_dev_api_key", None)
 
     def available_tools(self) -> List[Tool]:
         """Return the locally-served web tools, filtered by backend availability.
 
         - ``web_search`` is exposed only when ``expose_local_search`` is set
-          AND a Tavily key is resolvable. When the provider serves search via a
+          AND a Tavily or Context.dev key is resolvable. When the provider serves search via a
           hosted tool, ``expose_local_search`` is False and we skip it.
         - ``web_fetch`` is exposed whenever ``expose_local_fetch`` is set; the
           httpx backend needs no key, so it is always available locally.
@@ -152,12 +158,12 @@ class WebTool:
         tools: List[Tool] = []
 
         if self.expose_local_search:
-            if self._tavily_key():
+            if self._tavily_key() or self._context_key():
                 tools.append(trans_to_function_tool(self.web_search))
             else:
                 logger.info(
-                    "Skipping web_tool.web_search: neither agent.document.tavily_api_key "
-                    "nor TAVILY_API_KEY env var is set, and no vendor-native search is available."
+                    "Skipping web_tool.web_search: no Tavily or Context.dev key is configured, "
+                    "and no vendor-native search is available."
                 )
 
         if self.expose_local_fetch:
@@ -191,30 +197,36 @@ class WebTool:
             (``{"query", "result_count", "results": [{"title", "url", "snippet", "age"}]}``).
         """
         try:
-            from datus.tools.search_tools.search_tool import search_by_tavily
+            from datus.tools.search_tools.search_tool import search_by_context, search_by_tavily
 
             tavily_key = self._tavily_key()
-            if not tavily_key:
+            context_key = self._context_key()
+            if not tavily_key and not context_key:
                 return FuncToolResult(
                     success=0,
-                    error="Web search is unavailable: set agent.document.tavily_api_key or TAVILY_API_KEY.",
+                    error="Web search is unavailable: configure a Tavily or Context.dev API key in agent.document.",
                 )
 
-            result = search_by_tavily(
-                keywords=keywords,
-                max_results=max_results,
-                search_depth="advanced",
-                include_answer="basic",
-                include_raw_content="markdown",
-                include_domains=include_domains,
-                api_key=tavily_key,
-                structured=True,
-            )
+            if tavily_key:
+                result = search_by_tavily(
+                    keywords=keywords,
+                    max_results=max_results,
+                    search_depth="advanced",
+                    include_answer="basic",
+                    include_raw_content="markdown",
+                    include_domains=include_domains,
+                    api_key=tavily_key,
+                    structured=True,
+                )
+            else:
+                result = search_by_context(
+                    keywords=keywords, max_results=max_results, include_domains=include_domains, api_key=context_key
+                )
 
             if not result.success:
                 return FuncToolResult(success=0, error=result.error)
 
-            # ``structured=True`` keys results by the tab-joined query; flatten
+            # Search helpers key results by the tab-joined query; flatten
             # to the canonical schema so every backend renders identically.
             query = "\t".join(keywords)
             items = result.docs.get(query) if result.docs else None
