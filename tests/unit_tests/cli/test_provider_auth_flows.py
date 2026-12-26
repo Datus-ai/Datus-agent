@@ -66,7 +66,7 @@ class TestConfigureClaudeSubscription:
             )
         assert isinstance(result, dict)
         assert result["model"] == "claude-sonnet-4-6"
-        assert result["api_key"] == "sk-ant-oat01-auto"
+        assert "api_key" not in result
         assert result["auth_type"] == "subscription"
         assert result["base_url"] == "https://api.anthropic.com"
         assert result["type"] == "claude"
