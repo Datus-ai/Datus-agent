@@ -285,9 +285,14 @@ def test_gate_keeps_first_failure_when_real_pytest_retry_passes(tmp_path, phase,
 )
 def test_sticky_failure_preserves_nonzero_or_ungated_exit(monkeypatch, tmp_path, enabled, initial, expected):
     with monkeypatch.context() as isolated:
+        # Full Nightly exports the directory to unit tests without registering the nightly_calls plugin.
+        isolated.setenv("NIGHTLY_FUNCTION_DIR", str(tmp_path / "functions"))
         isolated.setattr(gate, "_outcomes", {"test_example.py::test_failure": "failed"})
         session = SimpleNamespace(
-            config=SimpleNamespace(getoption=lambda _: str(tmp_path / "gate.json") if enabled else None),
+            config=SimpleNamespace(
+                pluginmanager=pytest.PytestPluginManager(),
+                getoption=lambda _: str(tmp_path / "gate.json") if enabled else None,
+            ),
             exitstatus=initial,
         )
         gate.pytest_sessionfinish(session, initial)
