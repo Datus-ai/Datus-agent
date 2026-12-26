@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from nightly_exempt import edit_decision
+
 
 class NightlyExemptTest(unittest.TestCase):
     def test_only_declaration_or_target_edits_require_admission(self):
@@ -37,6 +39,50 @@ class NightlyExemptTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.strip(), "check=" + str(check).lower())
+
+    def test_hint_only_edits_refresh_the_summary_without_replacing_the_gate(self):
+        def decision(before, after):
+            return edit_decision({"changes": {"body": {"from": before}}, "pull_request": {"body": after}})
+
+        typo = "Nightly-Excempt: preserve the response"
+        colon = "Nightly-Exempt： preserve the response"
+        valid = "Nightly-Exempt: preserve the response"
+        check, hint = decision("", typo)
+        self.assertFalse(check)
+        self.assertIn("spelling", hint)
+        self.assertEqual(decision(colon, valid), (True, ""))
+        self.assertEqual(decision(valid, typo), (True, ""))
+        self.assertEqual(decision(typo, typo + "\nMore details"), (False, ""))
+        self.assertEqual(decision(valid, valid + "\n" + typo), (False, ""))
+        self.assertEqual(decision("", "-" * 60000), (False, ""))
+
+        script = Path(__file__).with_name("nightly_exempt.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event"
+            summary = Path(tmp) / "summary"
+            event.write_text(json.dumps({"changes": {"body": {"from": typo}}, "pull_request": {"body": colon}}))
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-S", script, "--edited"],
+                env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_STEP_SUMMARY": str(summary)},
+                text=True,
+            )
+            self.assertEqual(output, "check=false\n")
+            guidance = summary.read_text()
+            self.assertIn("ASCII colon", guidance)
+            self.assertIn("Nightly-Exempt: ", guidance)
+            self.assertNotIn("preserve the response", guidance)
+
+            # A directory cannot be opened as a summary file, even when tests run as root.
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", script, "--edited"],
+                env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_STEP_SUMMARY": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.stdout, "check=false\n")
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("ASCII colon", result.stderr)
+            self.assertNotIn("preserve the response", result.stderr)
 
     def test_mixed_commits(self):
         script = Path(__file__).with_name("nightly_exempt.py").resolve()

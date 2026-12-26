@@ -70,24 +70,42 @@ def automatic_reason(before, after):
     return ", ".join(sorted(reasons)) if same(before, after) else ""
 
 
-def valid_reason(reason):
+def reason_error(reason):
+    if reason.lower().strip(" .!。") in {
+        "no behavior change",
+        "refactor only",
+        "not applicable",
+        "skip nightly",
+        "no tests needed",
+        "no test needed",
+        "specific reason",
+        "<specific reason>",
+        "<short reason>",
+    }:
+        return "Replace the placeholder with a specific explanation of what stays unchanged or why coverage can retire."
     letters = [c for c in reason if c.isalnum()]
-    return (
-        len(letters) >= (5 if re.search(r"[\u4e00-\u9fff]", reason) else 10)
-        and len(set(letters)) >= 4
-        and reason.lower().strip(" .!。")
-        not in {
-            "no behavior change",
-            "refactor only",
-            "not applicable",
-            "skip nightly",
-            "no tests needed",
-            "no test needed",
-            "specific reason",
-            "<specific reason>",
-            "<short reason>",
-        }
-    )
+    minimum = 5 if re.search(r"[\u4e00-\u9fff]", reason) else 10
+    if len(letters) < minimum:
+        return f"The reason is too short. Give a specific explanation with at least {minimum} letters or digits."
+    if len(set(letters)) < 4:
+        return "Give a specific reason with at least four distinct letters or digits."
+    return ""
+
+
+class ExemptionError(ValueError):
+    """Only fixed guidance is rendered as Markdown or a workflow annotation."""
+
+    def __init__(self, problem, errors, *, retirement):
+        self.problem = problem
+        self.example = (
+            "Nightly-Exempt: Remove v1 session tests because the v1 API has been retired."
+            if retirement
+            else "Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling."
+        )
+        self.instruction = (
+            "If eligible, edit the PR description and adapt this one-line example outside comments or code blocks."
+        )
+        super().__init__("\n".join([f"Nightly-Exempt — {problem}", self.instruction, self.example, *errors]))
 
 
 def protected(path, patch):
@@ -116,16 +134,26 @@ def publish(rows, error=None):
         safe = " ".join(str(value).split()).replace("|", "¦").replace("`", "′")
         return "`" + safe[:500] + "`"
 
-    lines = [
-        "### E2E coverage review",
-        "",
+    lines = ["### E2E coverage review", ""]
+    if isinstance(error, ExemptionError):
+        lines += [
+            f"**Nightly-Exempt** — {error.problem}",
+            "",
+            error.instruction,
+            "",
+            "```text",
+            error.example,
+            "```",
+            "",
+        ]
+    elif error:
+        rows.append(("Admission", "Coverage gap", str(error), "Blocked"))
+    lines += [
         "Static review of existing coverage. Verify each waiver against the entire diff.",
         "",
         "| Source | Function or case | Case or reason | Decision |",
         "| --- | --- | --- | --- |",
     ]
-    if error:
-        rows.append(("Admission", "Coverage gap", str(error), "Blocked"))
     if not rows:
         rows.append(("No relevant changes", "—", "—", "No affected functions"))
     lines.extend("| " + " | ".join(map(cell, row)) + " |" for row in rows)

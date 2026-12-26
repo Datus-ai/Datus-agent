@@ -99,8 +99,13 @@ commands or independent validation checks. Keep them consistent with the PR.
 
 #### Scope of the exemption
 
-Use one standalone line outside comments, examples and code fences. For
-a behavior-preserving refactor, describe what stays the same.
+Put the reason on one standalone line in the PR description, outside
+comments, lists, quotes and code blocks. Write the ASCII colon immediately
+after `Nightly-Exempt`. Use plain text for the reason. Lines containing
+`<code>` or `<pre>` tags are ignored even inside Markdown backticks. An
+unclosed tag earlier in the description can hide a later declaration,
+even across blank lines. Remove the tag or close it before the declaration.
+For a behavior-preserving refactor, describe what stays the same.
 
 ```text
 Nightly-Exempt: Extract title formatting while preserving empty titles and whitespace handling.
@@ -119,6 +124,22 @@ affect runtime prompts, so it is not automatically ignored.
 The queue reads the current PR body only if the active queue ref, base and
 PR head agree and merging the pinned PR head reproduces the queue tree.
 Otherwise no PR exemption is applied.
+
+#### Fixing a declaration error
+
+Check the first message in **E2E coverage review** or the failure log.
+It identifies common spelling, punctuation and Markdown mistakes and shows
+one example for the affected change. Copy only the declaration line and
+adapt the reason to the PR. Combine different reasons into a single line.
+A reason needs at least ten letters or digits (five if it contains Chinese
+characters), including at least four distinct characters. Placeholders such
+as `refactor only` do not qualify.
+
+Correcting the declaration in the PR description refreshes the gate without
+a new commit. If an edit only changes the format hint, look in the
+**PR coverage declarations** job summary. The previous gate result stays
+in place. Format hints cannot grant an exemption. If the queue cannot verify
+the PR description, check the queue lookup logs before editing it.
 
 #### How function evidence works
 

@@ -278,11 +278,101 @@ class CoverageReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rename: update"):
             self.review()
 
+    def test_malformed_declarations_explain_the_failure_once_in_log_and_summary(self):
+        head = self.commit("change covered function")
+        private = "private PR details"
+        example = "Nightly-Exempt: Extract title formatting"
+        for body, detail in (
+            ("Nightly-Exempt： " + private, "ASCII colon"),
+            ("Nightly-Excempt: " + private, "spelling"),
+            ("Nightly-Exempt " + private, "missing colon"),
+            ("Nightly-Exempt : " + private, "space before"),
+            ("Nightly-Exempt: 太短", "at least 5"),
+            ("Nightly-Exempt:", "empty"),
+            ("Nightly-Exempt: why", "too short"),
+            ("Nightly-Exempt: refactor only", "placeholder"),
+            ("Nightly-Exempt: aaaaaaaaaa", "distinct"),
+            ("Nightly-Exempt: first\nNightly-Exempt: second", "different reasons"),
+            ("- Nightly-Exempt: " + private, "standalone"),
+            ("```text\nNightly-Exempt: " + private + "\n```", "code block"),
+            ("<!--\nNightly-Exempt: " + private + "\n-->", "HTML comment"),
+            ("Nightly-Exempt: Remove `<code>` from " + private, "even inside backticks"),
+            ("Nightly-Exempt: Remove `<pre>` from " + private, "even inside backticks"),
+            ("Changed the <code> formatter.\n\nNightly-Exempt: " + private, "unclosed"),
+            ("<pre>\n\nNightly-Exempt: " + private + "\n</pre>", "HTML code block"),
+        ):
+            with self.subTest(detail=detail):
+                Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("")
+                self.description(body)
+                with self.assertRaises(ValueError) as exc:
+                    gate.check(self.base, head)
+                for text in (str(exc.exception), self.summary()):
+                    self.assertIn(detail, text)
+                    self.assertEqual(text.count(example), 1)
+                    self.assertNotIn(private, text)
+                    self.assertLess(text.index(example), text.index(self.case))
+        self.description("Nightly-Exempt: Extract title formatting while preserving empty titles.")
+        gate.check(self.base, head)
+
+    def test_inline_html_hint_is_distinct_from_the_template_comment(self):
+        head = self.commit("change covered function")
+        template = "<!--\nNightly-Exempt: Replace this example.\n-->\n"
+        for tag in ("code", "pre"):
+            self.description(template + f"Nightly-Exempt: Extract <{tag}>format_name</{tag}> without changing output.")
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "HTML tags"):
+                gate.check(self.base, head)
+        self.assertNotIn("template comment", self.summary())
+        self.description(template + "Nightly-Exempt: Extract `format_name` without changing output.")
+        self.assertIn("Exempt", gate.check(self.base, head)[-1][-1])
+
+    def test_mixed_failure_identifies_the_function_that_requires_an_update(self):
+        sensitive = self.source.with_name("permissions.py")
+        sensitive.write_text("def lookup(): return 1\n")
+        self.base = self.commit("add protected function")
+        self.index(self.case)
+        index = Path(os.environ["NIGHTLY_FUNCTION_INDEX"])
+        data = json.loads(index.read_text())
+        data["functions"][f"{sensitive}::lookup"] = [self.other]
+        index.write_text(json.dumps(data))
+        sensitive.write_text("def lookup(): return 2\n")
+        self.source.write_text("def rename(): return 'new'\n")
+        self.description("Nightly-Exempt： Extract formatting without changing results.")
+        with self.assertRaisesRegex(ValueError, "ASCII colon"):
+            self.review()
+        summary = self.summary()
+        self.assertIn("Sensitive changes still require a matching test update.", summary)
+        self.assertIn("Nightly-Exempt: Extract title formatting", summary)
+        blocked_row = next(line for line in summary.splitlines() if str(sensitive) in line)
+        self.assertIn("cannot be exempted", blocked_row)
+        self.assertNotIn("cannot be exempted", next(line for line in summary.splitlines() if str(self.source) in line))
+
+    def test_hint_never_creates_or_invalidates_an_exemption(self):
+        self.description("Nightly-Exempt： wrong colon")
+        self.update_case()
+        self.review()
+        self.assertNotIn("ASCII colon", self.summary())
+        self.description("Nightly-Exempt： wrong colon\nNightly-Exempt: Extract formatting without changing results.")
+        self.test_file.write_text(self.git("show", f"{self.base}:{self.test_file}"))
+        self.review()
+        self.assertIn("Exempt", self.summary())
+
+    def test_retirements_get_one_copyable_example_and_keep_case_details(self):
+        self.source.write_text(self.git("show", f"{self.base}:{self.source}"))
+        self.test_file.unlink()
+        self.description("- Nightly-Exempt: legacy tests retired")
+        with self.assertRaises(ValueError) as exc:
+            self.review()
+        for text in (str(exc.exception), self.summary()):
+            self.assertEqual(text.count("Nightly-Exempt: Remove v1 session tests"), 1)
+            self.assertIn(self.case, text)
+            self.assertIn(self.other, text)
+
     def test_sensitive_changes_cannot_inherit_an_exemption(self):
         self.description("Nightly-Exempt: Move the formatter without changing results.")
         self.source.write_text("def rename(): return session.user_id\n")
         with self.assertRaisesRegex(ValueError, "sensitive"):
             self.review()
+        self.assertNotIn("Nightly-Exempt:", self.summary())
         self.update_case()
         self.review()
 
@@ -332,8 +422,9 @@ class CoverageReview(unittest.TestCase):
             rows = gate.check(self.base, head)
             self.assertEqual([r[2] for r in rows], [reason, reason])
             os.environ["QUEUED_PR_HEAD"] = self.base
-            with self.assertRaisesRegex(ValueError, "replacement"):
+            with self.assertRaisesRegex(ValueError, "could not verify") as exc:
                 gate.check(self.base, head)
+            self.assertIn("replacement", str(exc.exception))
 
     def test_replacement_takes_precedence_over_waiver(self):
         self.description("Nightly-Exempt: Extract name formatting without changing the response.")

@@ -16,7 +16,9 @@
 Check the Actions summary for existing E2E tests affected by this change.
 Update one matching test per covered function. Replace removed or disabled cases.
 For a refactor or an intentional retirement without replacement, give one
-specific reason outside this comment that covers every exempted item.
+specific reason that covers every exempted item. Copy only the example line
+outside this comment, keep the ASCII colon and replace the reason. Avoid
+bullets and code fences.
 Nightly-Exempt: Remove v1 session tests because the v1 API has been retired.
 Review each affected function and test ID in the Actions summary after pushing.
 -->
