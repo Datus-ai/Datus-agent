@@ -9,6 +9,7 @@ from typing import ClassVar, Optional
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.tools.registry.contracts import tool_definition
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS
 from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, builtin_tools, resolve_tools
 
 
@@ -24,6 +25,7 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "analytics_explorer"
+    SEMANTIC_TOOL_GROUPS: ClassVar[tuple[str, ...]] = DOSI_ONTOLOGY_GROUPS
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
 
     def __init__(self, *args, node_name: Optional[str] = None, **kwargs):
@@ -48,37 +50,32 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
         supported = {pattern.split(".", 1)[0] for pattern in SUBAGENT_POLICIES[self.NODE_NAME].tools}
         return ((super()._selected_tool_families() or set()) & supported) | {"skills"}
 
-    def _setup_semantic_tools(self) -> None:
-        super()._setup_semantic_tools()
-        if self.semantic_tools is not None:
-            # Chat defers runtime loading, so enable ontology before mounting or
-            # the first call initializes the runtime without the advertised tools.
-            self.semantic_tools.ontology_enabled = True
-
-    def _available_context_search_tools(self) -> list:
-        # Availability can change between turns. Filter at discovery as well
-        # as rebuild so lazy prompt refresh cannot widen the host's selection.
-        tools = super()._available_context_search_tools()
-        definitions = [tool_definition(tool) for tool in tools]
-        allowed = set(
+    def _allowed_tool_ids(self, definitions: list) -> set:
+        return set(
             resolve_tools(
                 self.NODE_NAME,
                 (definition.tool_id for definition in definitions),
                 configured=self.node_config.get("tools") or "",
             )
         )
+
+    def _allowed_by_type(self, tools: list) -> list:
+        # Availability can change between turns. Filter at discovery as well
+        # as rebuild so lazy prompt refresh cannot widen the host's selection.
+        definitions = [tool_definition(tool) for tool in tools]
+        allowed = self._allowed_tool_ids(definitions)
         return [tool for tool, definition in zip(tools, definitions) if definition.tool_id in allowed]
+
+    def _available_context_search_tools(self) -> list:
+        return self._allowed_by_type(super()._available_context_search_tools())
+
+    def _available_semantic_tools(self) -> list:
+        return self._allowed_by_type(super()._available_semantic_tools())
 
     def _rebuild_tools(self):
         super()._rebuild_tools()
         definitions = [tool_definition(tool) for tool in self.tools]
-        allowed = set(
-            resolve_tools(
-                self.NODE_NAME,
-                (definition.tool_id for definition in definitions),
-                configured=self.node_config.get("tools") or "",
-            )
-        )
+        allowed = self._allowed_tool_ids(definitions)
         self.tools = [
             tool
             for tool, definition in zip(self.tools, definitions)

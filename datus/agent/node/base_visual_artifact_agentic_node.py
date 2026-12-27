@@ -197,8 +197,7 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
             return
 
         self.tools = []
-        config_value = self.node_config.get("tools") or self.DEFAULT_TOOLS
-        for pattern in (p.strip() for p in config_value.split(",") if p.strip()):
+        for pattern in self._tool_patterns():
             self._setup_tool_pattern(pattern)
 
         # Always provide the hardened filesystem tool — the node needs it
@@ -248,13 +247,21 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
 
         return super()._make_filesystem_tool(tool_cls=self.FILESYSTEM_TOOL_CLS, path_allowlist=read_only, **kwargs)
 
+    def _tool_patterns(self) -> List[str]:
+        tools = self.node_config.get("tools") or self.DEFAULT_TOOLS
+        return [pattern.strip() for pattern in tools.split(",") if pattern.strip()]
+
+    def _project_tools(self) -> list:
+        return self.semantic_tools.selected_tools(self._tool_patterns()) if self.semantic_tools else []
+
     def _setup_tool_pattern(self, pattern: str) -> None:
         try:
+            if pattern.partition(".")[0] == "semantic_tools":
+                self._setup_semantic_tools()
+                return
             if pattern.endswith(".*"):
                 base = pattern[:-2]
-                if base == "semantic_tools":
-                    self._setup_semantic_tools()
-                elif base == "db_tools":
+                if base == "db_tools":
                     self._setup_db_tools()
                 elif base == "context_search_tools":
                     self._setup_context_search_tools()
@@ -264,9 +271,7 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
                     logger.warning("Unknown tool type: %s", base)
                 return
 
-            if pattern == "semantic_tools":
-                self._setup_semantic_tools()
-            elif pattern == "db_tools":
+            if pattern == "db_tools":
                 self._setup_db_tools()
             elif pattern == "context_search_tools":
                 self._setup_context_search_tools()
@@ -300,13 +305,14 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
 
     def _setup_semantic_tools(self) -> None:
         try:
-            self.semantic_tools = SemanticTools(
-                agent_config=self.agent_config,
-                sub_agent_name=self.get_node_name(),
-                runtime_db_context_provider=self._semantic_runtime_db_context,
-                enforce_metric_scope=True,
-            )
-            self.tools.extend(self.semantic_tools.available_tools())
+            if not self.semantic_tools:
+                self.semantic_tools = SemanticTools(
+                    agent_config=self.agent_config,
+                    sub_agent_name=self.get_node_name(),
+                    runtime_db_context_provider=self._semantic_runtime_db_context,
+                    enforce_metric_scope=True,
+                )
+            self._mount_project_tools()
         except Exception as exc:
             logger.error("Failed to setup semantic tools: %s", exc)
 
@@ -326,16 +332,7 @@ class BaseVisualArtifactAgenticNode(AgenticNode, Generic[InputT, ResultT]):
 
     def _setup_specific_tool_method(self, tool_type: str, method_name: str) -> None:
         try:
-            if tool_type == "semantic_tools":
-                if not self.semantic_tools:
-                    self.semantic_tools = SemanticTools(
-                        agent_config=self.agent_config,
-                        sub_agent_name=self.get_node_name(),
-                        runtime_db_context_provider=self._semantic_runtime_db_context,
-                        enforce_metric_scope=True,
-                    )
-                tool_instance = self.semantic_tools
-            elif tool_type == "db_tools":
+            if tool_type == "db_tools":
                 if not self.db_func_tool:
                     self.db_func_tool = DBFuncTool(
                         read_only=bool(self.node_config.get("db_read_only")),

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -15,11 +16,13 @@ from agents import FunctionTool
 
 from datus.agent.semantic_authoring_session import AUTHORING_MUTATION_TOOL_IDS
 from datus.cli.execution_state import InteractionCancelled
+from datus.configuration.legacy_tool_names import is_gone
 from datus.schemas.agent_spec import MCPToolSelection
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.permission.permission_hooks import PermissionDeniedException
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
 from datus.tools.registry.contracts import definition_from_callable, tool_definition
+from datus.tools.registry.dosi_catalog import dosi_tool_ids, dosi_tools
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.mcp_decorators import get_tool_registry
 
@@ -32,13 +35,11 @@ def _tool_owners() -> dict[str, type]:
     from datus.agent.semantic_authoring_session import SemanticAuthoringSession
     from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
     from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
+    from datus.tools.func_tool.semantic_tools import SemanticTools
 
-    owners = {}
-    classes = [config.tool_class for config in get_tool_registry()]
-    classes.extend(
-        [SemanticAuthoringSession, SemanticModelEditingTools, SemanticPlanFileTools, SemanticVerificationTools]
-    )
+    owners = dict.fromkeys(dosi_tool_ids(), SemanticTools)
+    classes = [config.tool_class for config in get_tool_registry() if config.tool_class is not SemanticTools]
+    classes.extend([SemanticAuthoringSession, SemanticModelEditingTools, SemanticPlanFileTools])
     for cls in classes:
         category = getattr(cls, "permission_category", None)
         if not isinstance(category, str):
@@ -74,6 +75,8 @@ def resolve_native_tool_ids(selections: list[str]) -> list[str]:
     owners = _tool_owners()
     result = []
     for selection in selections:
+        if is_gone(selection):
+            continue
         matches = [tool_id for tool_id in owners if tool_id == selection or tool_id.split(".", 1)[1] == selection]
         if len(matches) != 1:
             qualifier = "ambiguous" if matches else "unknown or unavailable"
@@ -83,7 +86,7 @@ def resolve_native_tool_ids(selections: list[str]) -> list[str]:
             )
         if matches[0] not in result:
             result.append(matches[0])
-    if SEMANTIC_DELIVERY_TOOL_ID in result and not requests_semantic_authoring(result):
+    if SEMANTIC_DELIVERY_TOOL_ID in result and not requests_semantic_authoring(selections):
         raise DatusException(
             ErrorCode.COMMON_CONFIG_ERROR,
             message=f"{SEMANTIC_DELIVERY_TOOL_ID} requires selecting a semantic authoring tool.",
@@ -97,6 +100,12 @@ class ConfigurableToolSet:
     def __init__(self, node: ConfigurableAgenticNode):
         self.node = node
         self.groups: dict[type, Any] = {}
+        self.selected: list[str] = []
+
+    def _selected_dosi_groups(self) -> tuple[str, ...]:
+        """The groups of the engine's tools selected by name; one of ``ontology`` loads the ontologies."""
+        groups = {tool.tool_id: tool.group for tool in dosi_tools().values()}
+        return tuple(dict.fromkeys(groups[tool_id] for tool_id in self.selected if tool_id in groups))
 
     def _create(self, cls: type) -> Any:
         """Reuse special node context only where the existing factory cannot receive it."""
@@ -105,14 +114,11 @@ class ConfigurableToolSet:
         from datus.agent.semantic_authoring_session import SemanticAuthoringSession
         from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
         from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
-        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
         if cls is SemanticAuthoringSession:
             return node._get_semantic_authoring_session()
         if cls is SemanticModelEditingTools:
             return node._get_semantic_authoring_session().semantic_model_editing_tools
-        if cls is SemanticVerificationTools:
-            return node._get_semantic_authoring_session().semantic_verification_tools
         if cls is SemanticPlanFileTools:
             instance = (
                 node._get_semantic_authoring_session().semantic_plan_file_tool
@@ -145,6 +151,7 @@ class ConfigurableToolSet:
                 node.agent_config,
                 sub_agent_name=node.get_node_name(),
                 runtime_db_context_provider=node._semantic_runtime_db_context,
+                tool_groups=self._selected_dosi_groups(),
                 initialize_runtime=False,
                 enforce_metric_scope=True,
             )
@@ -168,21 +175,50 @@ class ConfigurableToolSet:
 
     def select(self, selections: list[str]) -> list[FunctionTool]:
         """Build only declared methods, once per owning tool class and execution instance."""
-        from datus.tools.func_tool.database import DBFuncTool
-        from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
+        owners = self._create_owners(selections)
+        return self._build(owners, self._engine_tools())
 
+    async def refresh(self, selections: list[str]) -> list[FunctionTool]:
+        """``select`` without holding up the event loop while the files of the project are read."""
+        owners = self._create_owners(selections)
+        return self._build(owners, await asyncio.to_thread(self._engine_tools))
+
+    def _create_owners(self, selections: list[str]) -> dict[str, type]:
         owners = _tool_owners()
-        tools = []
-        for tool_id in resolve_native_tool_ids(selections):
+        self.selected = resolve_native_tool_ids(selections)
+        for tool_id in self.selected:
             self.node.execution_scope.require_tool_scope(tool_id, {})
             cls = owners[tool_id]
             if cls not in self.groups:
                 with self.node.execution_scope.activate():
                     self.groups[cls] = self._create(cls)
-            instance = self.groups[cls]
+        return owners
+
+    def _engine_tools(self) -> dict[str, FunctionTool]:
+        """The selected ones of the engine's tools that the project has a use for and this agent may have."""
+        from datus.tools.func_tool.semantic_tools import SemanticTools
+
+        instance = self.groups.get(SemanticTools)
+        if instance is None:
+            return {}
+        return {tool_definition(tool).tool_id: tool for tool in instance.selected_tools(self.selected)}
+
+    def _build(self, owners: dict[str, type], engine_tools: dict[str, FunctionTool]) -> list[FunctionTool]:
+        from datus.tools.func_tool.database import DBFuncTool
+        from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
+        from datus.tools.func_tool.semantic_tools import SemanticTools
+
+        tools = []
+        for tool_id in self.selected:
+            instance = self.groups[owners[tool_id]]
             method_name = tool_id.split(".", 1)[1]
-            method = getattr(instance, method_name)
-            if isinstance(instance, SemanticModelFilesystemTools):
+            method = getattr(instance, method_name, None)
+            if isinstance(instance, SemanticTools):
+                tool = engine_tools.get(tool_id)
+                if tool is None:
+                    # The project has no use for it now, or the agent may not have it.
+                    continue
+            elif isinstance(instance, SemanticModelFilesystemTools):
                 tool = next((item for item in instance.available_tools() if item.name == method_name), None)
                 if tool is None:
                     raise DatusException(

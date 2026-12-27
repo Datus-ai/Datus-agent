@@ -16,6 +16,7 @@ from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.storage.semantic_dataset.store import MetricKindNotHere, SemanticDatasetRAG
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
+from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.reference_paths import format_scope_reference
@@ -302,7 +303,7 @@ class ContextSearchTools:
 
             logger.debug(f"enriched_tree: {enriched_tree}")
             return FuncToolResult(result=enriched_tree)
-        except ValueError as exc:
+        except (DatusException, ValueError) as exc:
             return FuncToolResult(success=0, error=str(exc))
         except Exception as exc:  # pragma: no cover - defensive logging
             logger.error(

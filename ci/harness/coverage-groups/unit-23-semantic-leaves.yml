@@ -14,6 +14,7 @@ execution:
     - id: leaf-tools-func-tool-semantic-tools
       paths:
         - datus/tools/func_tool/semantic_tools.py
+        - datus/tools/func_tool/dosi_tools.py
         - datus/tools/func_tool/generation_tools.py
       targets:
         - tests/unit_tests/agent/test_semantic_authoring_session.py
@@ -40,6 +41,7 @@ execution:
         - tests/unit_tests/storage/semantic_dataset/
         - tests/unit_tests/storage/semantic_model/
         - tests/unit_tests/test_mcp_server.py
+        - tests/unit_tests/tools/func_tool/test_dosi_tools.py
         - tests/unit_tests/tools/func_tool/test_filesystem_tools.py
         - tests/unit_tests/tools/func_tool/test_generation_tools.py
         - tests/unit_tests/tools/func_tool/test_metric_artifact_tools.py
@@ -50,7 +52,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
         - tests/unit_tests/tools/proxy/
@@ -97,7 +98,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/func_tool/test_sub_agent_task_tool.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
@@ -157,7 +157,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_semantic_model_workspace.py
         - tests/unit_tests/tools/func_tool/test_semantic_plan_file_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/mcp_tools/
         - tests/unit_tests/tools/permission/
         - tests/unit_tests/tools/proxy/

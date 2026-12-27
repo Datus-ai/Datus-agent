@@ -4,7 +4,6 @@
 
 """Shared runtime for semantic authoring agentic nodes."""
 
-from pathlib import Path
 from typing import Any, AsyncGenerator, ClassVar, Dict, List, Literal, Optional
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -17,7 +16,6 @@ from datus.tools.func_tool.generation_tools import GenerationTools
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
-from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -43,7 +41,6 @@ class SemanticAuthoringAgenticNode(AgenticNode):
     DB_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "semantic_authoring"
-    INCLUDE_OSI_CORE_SPEC = False
 
     def __init__(
         self,
@@ -167,56 +164,9 @@ class SemanticAuthoringAgenticNode(AgenticNode):
             **kwargs,
         )
 
-    def _get_required_skills(self) -> list:
-        """Host-inject the metric authoring specification skill."""
-        from datus.agent.node.semantic_authoring import required_authoring_skills
-
-        patterns = required_authoring_skills(self.agent_config, self.NODE_NAME)
-        return [pattern.strip() for pattern in patterns.split(",") if pattern.strip()]
-
-    def _render_required_skill_content(self, skill_name: str, content: str) -> str:
-        """Resolve runtime values in Dosi authoring specifications."""
-        from datus.agent.node.semantic_authoring import prepare_authoring_references, render_required_authoring_skill
-
-        reference_dir = None
-        if skill_name == "dosi-semantic-authoring":
-            data_dir = self._resolve_session_data_dir()
-            if not data_dir:
-                raise DatusException(ErrorCode.STORAGE_FAILED, message="Session data directory is unavailable")
-            cache_dir = Path(data_dir) / "semantic_authoring"
-            reference_dir = prepare_authoring_references(cache_dir)
-
-        return render_required_authoring_skill(
-            skill_name,
-            super()._render_required_skill_content(skill_name, content),
-            include_osi_core=self.INCLUDE_OSI_CORE_SPEC,
-            reference_dir=reference_dir,
-        )
-
     def _semantic_validation_metric_names(self) -> List[str]:
         """Return present touched metrics for same-pass compile evidence."""
         return self.authoring_session.validation_metric_names()
-
-    def _warehouse_dry_run_compiled_sql(self, sql: str) -> Dict[str, Any]:
-        """Validate adapter-compiled SQL with a read-only warehouse EXPLAIN."""
-        if self.db_func_tool is None:
-            return {"status": "failed", "error": "Database connection is unavailable."}
-        runtime_context = self._semantic_runtime_db_context()
-        result = self.db_func_tool.read_query(
-            f"EXPLAIN {sql.rstrip(';')}",
-            datasource=runtime_context.get("datasource", ""),
-            database=runtime_context.get("database", ""),
-        )
-        if not getattr(result, "success", False):
-            return {
-                "status": "failed",
-                "error": str(getattr(result, "error", None) or "Warehouse EXPLAIN failed."),
-            }
-        return {
-            "status": "success",
-            "datasource": runtime_context.get("datasource", ""),
-            "database": runtime_context.get("database", ""),
-        }
 
     def _prepare_template_context(self, user_input: SemanticNodeInput) -> dict:
         """
@@ -269,16 +219,12 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         return super()._build_enhanced_message(user_input, parts)
 
     def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
-        """Invalidate snapshots when semantic authoring policies or engine contracts change."""
-        from datus.agent.node.semantic_authoring import authoring_prompt_snapshot_meta
-
+        """Invalidate snapshots when semantic authoring policies change."""
         meta = super()._system_prompt_snapshot_meta(prompt_version)
-        # Earlier snapshots still instruct the model to validate keys against table data.
         meta["semantic_target_scope"] = "agent_bound_v4"
-        meta["semantic_evidence_policy"] = "direct_sql_and_business_checks_v2"
+        meta["semantic_evidence_policy"] = "reported_by_the_agent_v3"
         meta["metric_identity_policy"] = "cuid2_v1"
         meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
-        meta.update(authoring_prompt_snapshot_meta(self.agent_config, self.NODE_NAME))
         return meta
 
     def _get_system_prompt(
@@ -297,7 +243,6 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         Returns:
             System prompt string loaded from the template
         """
-        # The Dosi authoring contract is injected as a required skill.
         template_name = f"{self.NODE_NAME}_system"
         version = (
             prompt_version or getattr(self.input, "prompt_version", None) or self.node_config.get("prompt_version")

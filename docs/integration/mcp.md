@@ -308,11 +308,13 @@ The MCP server registers these tools. Availability depends on the datasource and
 | --- | --- |
 | **Database** | `check_datasource_quality`, `describe_table`, `execute_sql`, `get_migration_capabilities`, `import_database_file`, `list_databases`, `list_schemas`, `list_tables`, `load_file_as_table`, `plan_datasource`, `search_table`, `suggest_table_layout`, `validate_ddl` |
 | **Context Search** | `get_reference_sql`, `list_subject_tree`, `search_metrics`, `search_reference_sql`, `search_semantic_objects` |
-| **Semantic** | `attribute_dimensions`, `attribute_metrics`, `get_dataset`, `get_metric`, `get_query_metrics_result`, `list_metrics`, `query_metrics`, `validate_semantic` |
+| **Semantic** | `attribute_dimensions`, `attribute_metrics`, `get_dataset`, `get_metric`, `list_datasets`, `list_metrics`, `list_models`, `query_metrics`, `validate` |
 | **Reference Templates** | `execute_reference_template`, `get_reference_template`, `render_reference_template`, `search_reference_template` |
 | **Date Parsing** | `parse_temporal_expressions` |
 | **Platform Docs** | `get_document`, `list_document_nav`, `search_document` |
 | **Filesystem** | `glob`, `grep`, `read_file`, `read_image` |
+
+The semantic tools answer from metrics: a query can calculate with them, but not aggregate a field of a dataset directly. `select_records` and `compile_select` read other data: a static server offers them only for a subagent whose `tools` name them and that is not limited to some metrics.
 
 ## Command Line Options
 

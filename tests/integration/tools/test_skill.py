@@ -101,13 +101,21 @@ class TestAgenticNodeSkillFiltering:
         assert "admin-tools" not in names
 
     def test_school_all_node_sees_all_including_admin(self, agent_config):
-        """school_all node with skills: "*" and admin override sees everything."""
+        """school_all node with skills: "*" and admin override sees everything.
+
+        A saved override that denies a skill or a tool by its earlier name still denies it."""
         node_config = agent_config.agentic_nodes["school_all"]
         node_permissions = node_config.get("permissions", {})
+        denied = {
+            "rules": [
+                {"tool": "skills", "pattern": "dosi-semantic-authoring", "permission": "deny"},
+                {"tool": "semantic_tools", "pattern": "attribution_analyze", "permission": "deny"},
+            ]
+        }
 
         perm_manager = PermissionManager(
             global_config=agent_config.permissions_config,
-            node_overrides={"school_all": node_permissions},
+            node_overrides={"school_all": node_permissions, "semantic_modeling": denied},
         )
         manager = SkillManager(
             config=agent_config.skills_config,
@@ -123,6 +131,17 @@ class TestAgenticNodeSkillFiltering:
         assert "report-generator" in names
         assert "data-profiler" in names
         assert "admin-tools" in names
+
+        def modeling_skills(permissions):
+            skills = SkillManager(config=agent_config.skills_config, permission_manager=permissions)
+            return {skill.name for skill in skills.get_available_skills("semantic_modeling", patterns=["dosi-*"])}
+
+        unrestricted = PermissionManager(global_config=agent_config.permissions_config)
+        assert modeling_skills(unrestricted) - modeling_skills(perm_manager) == {"dosi-modeling"}
+        tool = ("semantic_tools", "attribute_metrics")
+        assert unrestricted.check_permission(*tool, "semantic_modeling") == PermissionLevel.ALLOW
+        assert perm_manager.check_permission(*tool, "semantic_modeling") == PermissionLevel.DENY
+        assert perm_manager.check_permission("semantic_tools", "query_metrics", "semantic_modeling") == "allow"
 
     def test_xml_generation_respects_node_patterns(self, agent_config):
         """XML generated for different nodes contains different skills."""

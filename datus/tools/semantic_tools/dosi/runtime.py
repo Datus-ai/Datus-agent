@@ -187,13 +187,6 @@ class DosiRuntime:
         policy = provider() if provider is not None else None
         return {"policy": policy, "policy_required": True} if policy is not None else {}
 
-    @staticmethod
-    def _policy_scope(kwargs: dict) -> str:
-        policy = kwargs.get("policy")
-        if policy is None:
-            return "unprotected"
-        return hashlib.sha256((policy.snapshot_json + policy.context_json).encode()).hexdigest()
-
     def initialize(self) -> dict[str, str]:
         """Load existing files independently; absent/broken models keep authoring usable."""
         self.model_errors: dict[str, str] = {}
@@ -716,7 +709,6 @@ class DosiRuntime:
                 columns=columns,
                 data=rows,
                 metadata={
-                    "_policy_scope": self._policy_scope(policy_kwargs),
                     "sql": result["sql"],
                     "dialect": result["dialect"],
                     "row_count": result["row_count"],
@@ -968,7 +960,6 @@ class DosiRuntime:
             raise_mapped(exc, binding, requested_dimensions=list(fields))
             raise  # unreachable; raise_mapped always raises
         metadata: Dict[str, Any] = {
-            "_policy_scope": self._policy_scope(policy_kwargs),
             "sql": result["sql"],
             "dialect": result["dialect"],
             "row_count": result["row_count"],

@@ -32,7 +32,11 @@ Apache Ossie ontologies live in the flat, project-wide `subject/ontology/` direc
 
 ## Agent features
 
-Agent uses Dosi to discover semantic models, metrics, and metric-specific dimensions; compile and execute metric queries; validate exact model artifacts; and run native attribution. The `semantic_modeling` workflow uses the native authoring contract and validation. Explorer reads, writes, and deletes metric nodes in OSI YAML files, then synchronizes the affected Knowledge Base entries. The external Dosi CLI, REST server, and MCP server are outside Agent's integration.
+Agents and MCP clients of Datus get Dosi's own tools: listing and reading models, metrics, datasets, and concepts, querying metrics and records, compiling, validating, and attribution. Datus passes their names, parameters, descriptions, and answers on unchanged, so what an agent is told always matches the installed engine. Datus decides which agent gets which tools, limits them to the data sources and metrics it is granted, and runs the SQL through the configured connection and SQL policies.
+
+The instructions on using the tools come with the engine too, as [skills](../skills/introduction.md#dosi-skills). `semantic_modeling` follows the engine's modeling skill and validates with the engine.
+
+Explorer reads, writes, and deletes metric nodes in OSI YAML files, then synchronizes the affected Knowledge Base entries. The external Dosi CLI, REST server, and MCP server are outside Agent's integration.
 
 Each model file has its own engine instance. The runtime refreshes it after the model file changes. Dosi handles SQL dialects and query planning; Agent supplies the active datasource connection and keeps subject paths in its Knowledge Base.
 

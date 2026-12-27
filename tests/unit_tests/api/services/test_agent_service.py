@@ -31,6 +31,7 @@ from datus.api.services.agent_service import (
     sanitize_agentic_node_name,
 )
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_ids
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
 
 ISO_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
@@ -182,7 +183,7 @@ class TestValidateToolsForAgentType:
         tools = [
             "db_tools.execute_sql",
             "date_parsing_tools.parse_temporal_expressions",
-            "semantic_tools.validate_semantic",
+            "semantic_tools.validate",
             "semantic_tools.*",
             "context_search_tools.search_reference_sql",
         ]
@@ -288,12 +289,7 @@ class TestConstants:
         entry = SUBAGENT_TOOL_REFERENCE["ask_metrics"]
         assert entry["default_tools"] == [
             "context_search_tools.search_metrics",
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS, metrics_only=True),
             "context_search_tools.list_subject_tree",
             "filesystem_tools.read_file",
             "filesystem_tools.glob",
@@ -318,16 +314,10 @@ class TestConstants:
         assert SUBAGENT_TOOL_REFERENCE["ask_metrics"]["default_tools"] == list(AskMetricsAgenticNode.DEFAULT_TOOLS)
 
     def test_tool_reference_chat_has_full_default_set(self):
-        """Chat's editor defaults include metric reads and cached rows, without authoring tools."""
+        """Chat's editor defaults include reads of the models, without authoring tools."""
         entry = SUBAGENT_TOOL_REFERENCE["chat"]
         assert entry["default_tools"] == [
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.get_query_metrics_result",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS),
             "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
@@ -358,13 +348,6 @@ class TestConstants:
     def test_valid_tool_methods_db_tools_has_methods(self):
         """db_tools category exposes core query methods."""
         assert "describe_table" in VALID_TOOL_METHODS["db_tools"]
-
-    @pytest.mark.parametrize("agent_type", list(SUBAGENT_TOOL_REFERENCE))
-    def test_cached_metric_reader_is_configurable_for_chat_and_analytics(self, agent_type):
-        reader = "semantic_tools.get_query_metrics_result"
-        expected = [] if agent_type in {"chat", "analytics_explorer", "analytics_builder"} else [reader]
-        assert _validate_tools([reader]) == []
-        assert _validate_tools_for_agent_type([reader], agent_type) == expected
 
     def test_valid_tool_methods_filesystem_tools_contains_read_file(self):
         """filesystem_tools contains read_file."""
@@ -535,7 +518,7 @@ class TestPerAgentTypeCategoryWhitelist:
                         else VALID_TOOL_METHODS[category]
                     )
                     if category == "semantic_tools" and agent_type == "chat":
-                        expected = expected | {"get_query_metrics_result", "list_existing_osi_semantic_models"}
+                        expected = expected | {"list_existing_osi_semantic_models"}
                     assert payload["tools"] == sorted(expected)
 
     def test_payload_no_longer_wraps_in_tools_key(self):

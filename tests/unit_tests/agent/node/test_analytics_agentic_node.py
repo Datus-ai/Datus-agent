@@ -31,7 +31,7 @@ def test_analytics_scope_and_read_only_sql(real_agent_config, mock_llm_create, k
     for _ in range(2):
         names = {tool.name for tool in node.tools}
         assert {"list_tables", "execute_sql", "read_file"} <= names
-        assert not names & {"write_file", "edit_file", "validate_semantic", "task", "bash", "describe_table"}
+        assert not names & {"write_file", "edit_file", "validate", "task", "bash", "describe_table"}
         result = node.db_func_tool.execute_sql("CREATE TABLE forbidden_write (id INTEGER)")
         assert result.success == 0
         node._rebuild_tools()
@@ -114,15 +114,34 @@ def test_analytics_defaults_and_wildcards_respect_type_policy(real_agent_config,
         data_tools = {d.tool_id for d in definitions if d.access != "session" and d.category != "skills"}
         assert data_tools <= catalog
         assert {"db_tools.execute_sql", "filesystem_tools.read_file", "semantic_tools.query_metrics"} <= data_tools
-        assert {
-            "semantic_tools.describe_concept",
-            "semantic_tools.find_concept_paths",
-            "semantic_tools.select_records",
-        } <= data_tools
+        assert "semantic_tools.select_records" in data_tools
+        # The project has no ontology, so the engine offers nothing that reads one.
+        assert not data_tools & {"semantic_tools.describe_concept", "semantic_tools.find_concept_paths"}
         assert ("filesystem_tools.write_file" in data_tools) == (kind == "analytics_builder")
-        assert not data_tools & {"semantic_tools.validate_semantic", "filesystem_tools.delete_file"}
+        assert not data_tools & {"semantic_tools.validate", "filesystem_tools.delete_file"}
         assert "ask_user" in {tool.name for tool in node.tools}
         node._rebuild_tools()
+
+
+@pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"tools": "semantic_tools.*", "scoped_context": {"metrics": "Sales.revenue"}},
+        {"tools": "semantic_tools.query_metrics,semantic_tools.compile_select,semantic_tools.validate"},
+        {"tools": "semantic_tools.query_metrics,semantic_tools.list_existing_osi_semantic_models"},
+    ],
+    ids=["granted metrics", "named engine tools", "named model list"],
+)
+def test_a_turn_brings_back_no_tool_the_type_does_not_have(real_agent_config, mock_llm_create, kind, config):
+    real_agent_config.agentic_nodes = {"analyst": {"node_class": kind, "subagents": "", **config}}
+    node = create_interactive_node("analyst", real_agent_config, execution_mode="workflow")
+    before = {tool.name for tool in node.tools}
+    assert "query_metrics" in before
+    node._prepare_turn_tools()
+    after = {tool.name for tool in node.tools}
+    assert not after & {"list_existing_osi_semantic_models", "compile_select", "validate"}
+    assert before <= after
 
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])

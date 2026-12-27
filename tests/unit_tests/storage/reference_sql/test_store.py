@@ -17,6 +17,7 @@ from datus.storage.knowledge_provenance import KnowledgeProvenanceStore, build_r
 from datus.storage.reference_sql.init_utils import gen_reference_sql_id
 from datus.storage.reference_sql.store import ReferenceSqlRAG, ReferenceSqlStorage
 from datus.storage.subject_tree.store import SubjectTreeStore
+from datus.utils.exceptions import DatusException
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -138,7 +139,7 @@ def test_context_sql_scope_denies_missing_subject_and_recovers(real_agent_config
         taxonomy = json.dumps(tools.list_subject_tree().result)
         assert "query_1" not in taxonomy
         assert "query_2" not in taxonomy
-        with pytest.raises(ValueError, match="scope"):
+        with pytest.raises(DatusException, match="scope"):
             tools.reference_sql_store.search_all_reference_sql()
 
     assert tree.rename(["ArchivedFinance"], ["Finance"]) is True

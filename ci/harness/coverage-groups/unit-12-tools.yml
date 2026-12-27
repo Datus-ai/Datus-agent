@@ -51,6 +51,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/models/
         - tests/unit_tests/prompts/test_artifact_prompt_contracts.py
+        - tests/unit_tests/prompts/test_engine_language_stays_in_the_engine.py
         - tests/unit_tests/prompts/test_skill_and_delegation_tool_contracts.py
         - tests/unit_tests/prompts/test_tool_routing_prompt_contracts.py
         - tests/unit_tests/test_mcp_server.py

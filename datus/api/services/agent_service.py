@@ -25,6 +25,7 @@ from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTool
 from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.func_tool.sub_agent_task_tool import BUILTIN_SUBAGENT_DESCRIPTIONS
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, DOSI_ONTOLOGY_GROUPS, dosi_tool_ids
 from datus.tools.registry.subagent_policy import ASK_METRICS_DEFAULT_TOOLS, GEN_SQL_DEFAULT_TOOLS, tool_reference
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
 from datus.utils.loggings import get_logger
@@ -35,10 +36,7 @@ logger = get_logger(__name__)
 # Valid tool categories and their methods, derived from tool classes in datus-agent.
 # Matches GenSQLAgenticNode._setup_tool_pattern() categories.
 
-_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {
-    "get_query_metrics_result",
-    "list_existing_osi_semantic_models",
-}
+_CHAT_SEMANTIC_TOOL_METHODS = set(SemanticTools.all_tools_name()) | {"list_existing_osi_semantic_models"}
 
 VALID_TOOL_METHODS: dict[str, set[str]] = {
     "db_tools": set(DBFuncTool.all_tools_name()),
@@ -151,13 +149,7 @@ SUBAGENT_TOOL_REFERENCE: dict[str, dict[str, Any]] = {
     "analytics_builder": tool_reference("analytics_builder"),
     "chat": {
         "default_tools": [
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.get_dataset",
-            "semantic_tools.query_metrics",
-            "semantic_tools.get_query_metrics_result",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_METRIC_GROUPS),
             "semantic_tools.list_existing_osi_semantic_models",
             "db_tools.*",
             "context_search_tools.*",
@@ -187,15 +179,9 @@ SUBAGENT_TOOL_REFERENCE: dict[str, dict[str, Any]] = {
     },
     "ontology_analyst": {
         "default_tools": [
-            "semantic_tools.describe_concept",
-            "semantic_tools.find_concept_paths",
-            "semantic_tools.select_records",
-            "semantic_tools.list_metrics",
-            "semantic_tools.get_metric",
-            "semantic_tools.query_metrics",
-            "semantic_tools.attribute_metrics",
-            "semantic_tools.attribute_dimensions",
+            *dosi_tool_ids(DOSI_ONTOLOGY_GROUPS),
             "context_search_tools.search_metrics",
+            "filesystem_tools.read_file",
         ],
         "tool_types": _build_tool_types("ontology_analyst"),
     },

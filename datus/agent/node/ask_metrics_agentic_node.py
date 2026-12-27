@@ -11,11 +11,6 @@ import json
 from copy import copy
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional
 
-from datus.tools.registry.contracts import tool_contract
-
-if TYPE_CHECKING:
-    from datus.agent.workflow import Workflow
-
 from agents import Tool
 
 from datus.agent.node.agentic_node import AgenticNode
@@ -36,10 +31,14 @@ from datus.tools.func_tool import (
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.contracts import tool_contract
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS
 from datus.tools.registry.subagent_policy import ASK_METRICS_DEFAULT_TOOLS
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
-from datus.utils.query_result_text import parse_query_result_text
+
+if TYPE_CHECKING:
+    from datus.agent.workflow import Workflow
 
 logger = get_logger(__name__)
 
@@ -54,11 +53,14 @@ class AskMetricsAgenticNode(AgenticNode):
     ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME = "ask_metrics"
-    HIDE_SINGLE_DATASOURCE = True
+    #: The Dosi engine's own skills: how to query is needed for every question, how to explain a change for some.
+    REQUIRED_SKILLS = "dosi-query"
+    DEFAULT_SKILLS = "dosi-attribution"
     result_class = AskMetricsNodeResult
     SUBJECT_TREE_PROMPT_LIMIT = 100
-    #: Tool calls whose successful result can become the node's final structured answer.
-    RESULT_ACTION_TYPES = ("query_metrics",)
+    #: Groups of the engine's tools this agent is given, and whether it answers from metrics alone.
+    SEMANTIC_TOOL_GROUPS: ClassVar[tuple[str, ...]] = DOSI_METRIC_GROUPS
+    METRICS_ONLY: ClassVar[bool] = True
     #: Prompt template used when the configured one is missing; None disables the fallback.
     FALLBACK_PROMPT_TEMPLATE: Optional[str] = "ask_metrics_system"
     DEFAULT_TOOLS = ASK_METRICS_DEFAULT_TOOLS
@@ -96,7 +98,6 @@ class AskMetricsAgenticNode(AgenticNode):
         self.subject_tree_metric_entries: List[Dict[str, Any]] = []
         self.subject_tree_mode: str = "none"
         self.subject_tree_prompt: str = ""
-        self._selected_final_metric_result_id: Optional[str] = None
         self.startup_error: Optional[str] = None
 
         super().__init__(
@@ -117,7 +118,12 @@ class AskMetricsAgenticNode(AgenticNode):
         self.bash_tool = None
         self.ask_user_tool = None
         self.sub_agent_task_tool = None
-        self.require_final_result_selection = self._resolve_bool_config("require_final_result_selection", False)
+        if self.node_config.get("require_final_result_selection"):
+            logger.warning(
+                "%s: require_final_result_selection is no longer read. The agent answers in text; a workflow "
+                "node that needs rows has to run its own query.",
+                self.get_node_name(),
+            )
         self.subject_tree_prompt_limit = self._resolve_subject_tree_prompt_limit()
         self.setup_tools()
         self._populate_tool_registry()
@@ -148,27 +154,18 @@ class AskMetricsAgenticNode(AgenticNode):
             return self.SUBJECT_TREE_PROMPT_LIMIT
         return limit
 
-    def _resolve_bool_config(self, key: str, default: bool = False) -> bool:
-        raw_value = self.node_config.get(key, default)
-        if isinstance(raw_value, bool):
-            return raw_value
-        if isinstance(raw_value, str):
-            normalized = raw_value.strip().lower()
-            if normalized in {"true", "1", "yes", "y", "on"}:
-                return True
-            if normalized in {"false", "0", "no", "n", "off", ""}:
-                return False
-        if raw_value in (0, 1):
-            return bool(raw_value)
-        logger.warning("Invalid ask_metrics %s=%r; using default %s", key, raw_value, default)
-        return default
-
     def setup_tools(self) -> None:
+        self._setup_readers()
+        self._mount_tools()
+
+    def _setup_readers(self) -> None:
+        """Create what the tools of the current data source and scope read with. They are mounted after it."""
         if not self.agent_config:
             return
 
         self._retire_db_func_tool(self.db_func_tool, getattr(self.reference_template_tools, "db_func_tool", None))
         self.tools = []
+        self._tools_mounted = False
         self._tool_transformers_applied = False
         self.startup_error = None
         self._metric_target, self._metric_sources, self._metric_scope = self._metric_context()
@@ -180,7 +177,6 @@ class AskMetricsAgenticNode(AgenticNode):
             self._set_subject_tree_prompt({}, [])
             return
         sub_agent_name = self.get_node_name()
-        tool_patterns = self._configured_tool_patterns()
 
         # KB readers bind to the configured default at construction. A turn can
         # pin a different connection without changing the session default.
@@ -203,21 +199,31 @@ class AskMetricsAgenticNode(AgenticNode):
                 agent_config=metric_config,
                 sub_agent_name=sub_agent_name,
                 runtime_db_context_provider=self._semantic_runtime_db_context,
-                **self._semantic_tools_kwargs(),
+                tool_groups=self.SEMANTIC_TOOL_GROUPS,
+                metrics_only=self.METRICS_ONLY,
             )
         except Exception as exc:  # noqa: BLE001
             self.startup_error = f"Dosi runtime unavailable: {exc}"
             logger.warning("AskMetrics Dosi runtime setup failed: %s", exc)
+
+    def _mount_tools(self, project_tools: Optional[List[Tool]] = None) -> None:
+        """Mount the configured tools, the engine's at the place of the first of them.
+
+        ``project_tools`` are the engine's as listed for this turn; without them they are listed here, once.
+        """
+        self._tools_mounted = True
+        if self.semantic_tools is None:
             return
+        engine_mounted = False
+        for pattern in self._configured_tool_patterns():
+            if pattern.partition(".")[0] != "semantic_tools":
+                self._setup_tool_pattern(pattern)
+            elif not engine_mounted:
+                self._mount_project_tools(project_tools)
+                engine_mounted = True
 
-        for pattern in tool_patterns:
-            self._setup_tool_pattern(pattern)
-        if self.require_final_result_selection:
-            self._append_tool(trans_to_function_tool(self.select_final_metric_result))
-
-    def _semantic_tools_kwargs(self) -> Dict[str, Any]:
-        """Extra ``SemanticTools`` arguments a specialised metric agent needs."""
-        return {}
+    def _project_tools(self) -> List[Tool]:
+        return self.semantic_tools.selected_tools(self._configured_tool_patterns()) if self.semantic_tools else []
 
     def _configured_tool_patterns(self) -> List[str]:
         config_value = self.node_config.get("tools")
@@ -300,7 +306,7 @@ class AskMetricsAgenticNode(AgenticNode):
         method = getattr(tool_instance, method_name)
         if category == "db_tools" and callable(getattr(tool_instance, "to_function_tool", None)):
             tool = tool_instance.to_function_tool(method)
-        elif category in {"semantic_tools", "context_search_tools"}:
+        elif category == "context_search_tools":
             tool = self._metric_tool(method)
         else:
             tool = trans_to_function_tool(method)
@@ -310,8 +316,6 @@ class AskMetricsAgenticNode(AgenticNode):
         sub_agent_name = self.get_node_name()
         if category == "context_search_tools":
             return self.context_search_tools
-        if category == "semantic_tools":
-            return self.semantic_tools
         if category == "db_tools":
             if not self.db_func_tool:
                 self.db_func_tool = self._make_db_tool()
@@ -350,12 +354,7 @@ class AskMetricsAgenticNode(AgenticNode):
         available_tools = getattr(tool_instance, "available_tools", None)
         if not callable(available_tools):
             return
-        tools = (
-            available_tools(tool_factory=self._metric_tool)
-            if tool_instance is self.semantic_tools
-            else available_tools()
-        )
-        for tool in tools:
+        for tool in available_tools():
             self._append_tool(tool)
 
     def _add_available_context_tools(self) -> None:
@@ -380,10 +379,16 @@ class AskMetricsAgenticNode(AgenticNode):
         return target, sorted(sources.intersection(self.agent_config.services.datasources)), scope
 
     def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        if self._metric_context() == (self._metric_target, self._metric_sources, self._metric_scope):
+        listed = ctx.extras if ctx is not None else {}
+        if self._metric_context() != (self._metric_target, self._metric_sources, self._metric_scope):
+            # Those listed are of the scope before.
+            listed.pop("project_tools", None)
+            self._setup_readers()
+            self._check_startup()
+        if self._tools_mounted:
+            super()._refresh_turn_tools(ctx)
             return
-        self.setup_tools()
-        self._check_startup()
+        self._mount_tools(listed.pop("project_tools", None))
         self._populate_tool_registry()
         if self.proxy_tool_patterns:
             from datus.tools.proxy.proxy_tool import apply_proxy_tools
@@ -393,14 +398,12 @@ class AskMetricsAgenticNode(AgenticNode):
     def _metric_tool(self, method: Callable) -> Tool:
         if "datasource" not in inspect.signature(method).parameters:
             return trans_to_function_tool(method)
-        if self.HIDE_SINGLE_DATASOURCE and len(self._metric_sources) <= 1:
+        if len(self._metric_sources) <= 1:
             return trans_to_function_tool(method, excluded_params={"datasource"})
         tool = trans_to_function_tool(method)
         properties = tool.params_json_schema["properties"]
         source = properties["datasource"]
         source["description"] = "Allowed connection name, or null for the current connection."
-        if "offset" in properties:
-            source["description"] += " Use the original source for pagination."
         for option in source["anyOf"]:
             if option.get("type") == "string":
                 option["enum"] = self._metric_sources
@@ -494,48 +497,16 @@ class AskMetricsAgenticNode(AgenticNode):
             entries = self._extract_subject_tree_metric_entries(tree.result)
         return FuncToolResult(result={"entries": entries, "total_entries": len(entries)})
 
-    @tool_contract(access="session", direct_call=False, category="tools")
-    def select_final_metric_result(self, result_id: str) -> FuncToolResult:
-        """
-        Select the query_metrics result that should be stored as the final structured result.
-
-        This tool is only exposed when require_final_result_selection is enabled.
-        The result_id must be returned by a successful query_metrics call.
-        """
-        result_id = str(result_id or "").strip()
-        if not result_id:
-            return FuncToolResult(success=0, error="result_id is required")
-        if (
-            self.semantic_tools
-            and hasattr(self.semantic_tools, "get_cached_query_metrics_result")
-            and self.semantic_tools.get_cached_query_metrics_result(result_id, use_query_datasource=True) is None
-        ):
-            return FuncToolResult(success=0, error=f"Unknown query_metrics result_id: {result_id}")
-
-        self._selected_final_metric_result_id = result_id
-        return FuncToolResult(result={"result_id": result_id})
-
-    @staticmethod
-    def _normalize_string_list(value: Optional[List[str]]) -> List[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            values = [value]
-        elif isinstance(value, (list, tuple)):
-            values = list(value)
-        else:
-            return []
-        return [str(item).strip() for item in values if str(item).strip()]
-
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         target, sources, scope = self._metric_context()
         if target not in sources:
             raise DatusException(
                 ErrorCode.COMMON_CONFIG_ERROR, message=f"Datasource '{target}' is outside the subject scope."
             )
-        # A changed context is checked after _refresh_turn_tools rebuilds its readers.
-        if (target, sources, scope) == (self._metric_target, self._metric_sources, self._metric_scope):
-            self._check_startup()
+        if (target, sources, scope) != (self._metric_target, self._metric_sources, self._metric_scope):
+            # The engine's tools are listed next, off the event loop, and _refresh_turn_tools mounts them all.
+            self._setup_readers()
+        self._check_startup()
 
     def _check_startup(self) -> None:
         if self.startup_error:
@@ -569,7 +540,6 @@ class AskMetricsAgenticNode(AgenticNode):
             "subject_tree_count": len(self.subject_tree_metric_entries),
             "subject_tree_prompt": self.subject_tree_prompt,
             "subject_tree_prompt_limit": self.subject_tree_prompt_limit,
-            "require_final_result_selection": self.require_final_result_selection,
             # The prompt names only the tools this node mounts.
             "tool_names": [getattr(tool, "name", "") for tool in self.tools or []],
             **self._extra_prompt_context(),
@@ -607,6 +577,11 @@ class AskMetricsAgenticNode(AgenticNode):
         """Template variables a specialised metric agent adds to the shared context."""
         return {}
 
+    def update_context(self, workflow: "Workflow") -> Dict:
+        """The answer is text. No later node may take the SQL of an earlier one for it."""
+        workflow.context.outdated_sql_contexts = len(workflow.context.sql_contexts)
+        return super().update_context(workflow)
+
     def _build_success_result(self, ctx: StreamRunContext) -> AskMetricsNodeResult:
         response_content = ctx.response_content
         if not response_content and ctx.last_successful_output:
@@ -636,159 +611,3 @@ class AskMetricsAgenticNode(AgenticNode):
                 "total_tokens": int(tokens_used),
             },
         )
-
-    @staticmethod
-    def _query_action_arguments(action: Dict[str, Any]) -> Dict[str, Any]:
-        raw_arguments = (action.get("input") or {}).get("arguments")
-        if isinstance(raw_arguments, dict):
-            return raw_arguments
-        if isinstance(raw_arguments, str) and raw_arguments.strip():
-            try:
-                parsed = json.loads(raw_arguments)
-            except json.JSONDecodeError:
-                return {}
-            return parsed if isinstance(parsed, dict) else {}
-        return {}
-
-    @staticmethod
-    def _query_result_payload(action: Dict[str, Any]) -> Any:
-        """The ``result`` of a successful tool action: the text of an executed
-        query, the dict of a selection; None for a failed one."""
-        output = action.get("output", {})
-        if not isinstance(output, dict):
-            return None
-        raw_output = output.get("raw_output", output)
-        if not isinstance(raw_output, dict) or not raw_output.get("success"):
-            return None
-        return raw_output.get("result")
-
-    @staticmethod
-    def _query_result_id(result: Any) -> Optional[str]:
-        if isinstance(result, dict):
-            result_id = result.get("result_id")
-        else:
-            parsed = parse_query_result_text(result)
-            result_id = parsed.result_id if parsed else None
-        if isinstance(result_id, str) and result_id.strip():
-            return result_id.strip()
-        return None
-
-    @classmethod
-    def _select_last_query_metrics_action(cls, actions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        selected: Optional[Dict[str, Any]] = None
-
-        for action in actions:
-            if not isinstance(action, dict):
-                continue
-            if action.get("action_type") not in cls.RESULT_ACTION_TYPES:
-                continue
-            if action.get("status") != "success":
-                continue
-            parsed = parse_query_result_text(cls._query_result_payload(action))
-            if parsed is None or not parsed.columns:
-                continue
-            selected = action
-
-        return selected
-
-    @classmethod
-    def _selected_final_result_id_from_actions(cls, actions: List[Dict[str, Any]]) -> Optional[str]:
-        selected_result_id: Optional[str] = None
-        for action in actions:
-            if not isinstance(action, dict):
-                continue
-            if action.get("action_type") != "select_final_metric_result":
-                continue
-            if action.get("status") != "success":
-                continue
-            result_id = cls._query_result_id(cls._query_result_payload(action))
-            if result_id:
-                selected_result_id = result_id
-        return selected_result_id
-
-    @classmethod
-    def _select_query_metrics_action_by_result_id(
-        cls,
-        actions: List[Dict[str, Any]],
-        result_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        for action in actions:
-            if not isinstance(action, dict):
-                continue
-            if action.get("action_type") not in cls.RESULT_ACTION_TYPES or action.get("status") != "success":
-                continue
-            if cls._query_result_id(cls._query_result_payload(action)) == result_id:
-                return action
-        return None
-
-    def update_context(self, workflow: "Workflow") -> Dict:
-        """Extract the selected query_metrics result into sql_context for OutputNode."""
-        actions = getattr(self.result, "action_history", None) or []
-        require_selection = getattr(self, "require_final_result_selection", False)
-        require_selection = require_selection if isinstance(require_selection, bool) else False
-        cached_result = None
-
-        if require_selection:
-            selected_result_id = self._selected_final_result_id_from_actions(actions)
-            if not selected_result_id:
-                selected_result_id = getattr(self, "_selected_final_metric_result_id", None)
-            if not selected_result_id:
-                logger.warning("ask_metrics requires select_final_metric_result, but no final result was selected")
-                return {"success": False, "message": "final query_metrics result was not selected"}
-            action = self._select_query_metrics_action_by_result_id(actions, selected_result_id)
-            if not action:
-                # A selected result can belong to an earlier invocation. Keep
-                # its trace out of this result and recheck cache authorization.
-                if self.semantic_tools and hasattr(self.semantic_tools, "get_cached_query_metrics_result"):
-                    cached_result = self.semantic_tools.get_cached_query_metrics_result(
-                        selected_result_id, use_query_datasource=True
-                    )
-                if not isinstance(cached_result, dict) or not cached_result.get("csv"):
-                    logger.warning("Selected query_metrics result_id was not found: %s", selected_result_id)
-                    return {
-                        "success": False,
-                        "message": f"selected query_metrics result not found: {selected_result_id}",
-                    }
-        else:
-            action = self._select_last_query_metrics_action(actions)
-
-        parsed = parse_query_result_text(self._query_result_payload(action)) if action else None
-        if (parsed is not None and parsed.columns) or cached_result is not None:
-            # The full result the text previews; the preview itself only when
-            # the cache no longer holds it.
-            if (
-                cached_result is None
-                and parsed is not None
-                and parsed.result_id
-                and self.semantic_tools
-                and hasattr(self.semantic_tools, "get_cached_query_metrics_result")
-            ):
-                cached_result = self.semantic_tools.get_cached_query_metrics_result(
-                    parsed.result_id, use_query_datasource=True
-                )
-                if cached_result is None and hasattr(self.semantic_tools, "can_use_query_metrics_preview"):
-                    if not self.semantic_tools.can_use_query_metrics_preview(
-                        parsed.result_id, use_query_datasource=True
-                    ):
-                        return {"success": False, "message": "query_metrics result policy scope cannot be verified"}
-            sql_query = ""
-            if isinstance(cached_result, dict) and cached_result.get("csv"):
-                sql_return = cached_result["csv"]
-                row_count = cached_result.get("row_count", parsed.row_count if parsed is not None else 0)
-                column_count = len(cached_result.get("columns") or []) if parsed is None else len(parsed.columns)
-                # The result text leaves the compiled SQL out; the cache keeps it.
-                sql_query = str((cached_result.get("metadata") or {}).get("sql") or "")
-            else:
-                sql_return = parsed.csv
-                row_count = parsed.row_count
-                column_count = len(parsed.columns)
-
-            from datus.schemas.node_models import SQLContext
-
-            workflow.context.sql_contexts.append(
-                SQLContext(sql_query=sql_query, sql_return=sql_return, row_count=row_count)
-            )
-            logger.info("Captured query_metrics result: %d columns, %d rows", column_count, row_count)
-            return {"success": True, "message": "query_metrics result captured"}
-
-        return super().update_context(workflow)

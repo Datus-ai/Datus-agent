@@ -39,7 +39,7 @@ import pyarrow as pa
 from agents import Tool
 from datus_db_core import BaseSqlConnector
 
-from datus.schemas.analysis_artifacts import SubjectAssetRef
+from datus.schemas.analysis_artifacts import NamedMetric
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.schemas.gen_visual_report_models import (
     QUERY_SLUG_RE,
@@ -59,6 +59,7 @@ from datus.tools.func_tool._visual_artifact_helpers import (
     staged_query_files,
     touch_manifest_after_save,
     utc_now_iso,
+    with_metric_paths,
     write_query_brief,
 )
 from datus.tools.func_tool._visual_artifact_target import VisualArtifactTarget
@@ -510,7 +511,7 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
         caveats: str = "",
         datasource: str = "",
         fallback_reason: str = "",
-        candidate_metrics: Optional[List[SubjectAssetRef]] = None,
+        candidate_metrics: Optional[List[NamedMetric]] = None,
         report_slug: str = "",
     ) -> FuncToolResult:
         """
@@ -534,17 +535,13 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 around promotional campaigns"). Required and non-empty. If
                 you don't have a hypothesis, skip the query — placeholder
                 hypotheses pollute the analysis layer.
-            uses: Optional ``{"metrics": [{"path": [...], "name": "..."}],
-                "reference_sql": [...]}``. Each
-                bucket lists subject-library assets this query draws on,
-                identified by their ``path`` + ``name`` pair (the same two
-                fields ``list_metrics`` / ``search_metrics`` /
-                ``list_subject_tree`` return). Empty / omitted is fine
-                for pure ad-hoc queries. Surfaced verbatim in
-                ``analysis/subject_refs.json`` for the follow-up
-                subagent, deduped on ``(path, name)``. Malformed entries
-                (missing ``path`` or ``name``, legacy string-id form)
-                are rejected immediately.
+            uses: Optional ``{"metrics": [{"name": "..."}],
+                "reference_sql": [{"path": [...], "name": "..."}]}``: the
+                subject-library assets this query draws on. A metric is found
+                by its name in the data source of this query; copy ``path``
+                and ``name`` of a reference SQL from the discovery tools.
+                Empty / omitted is fine for pure ad-hoc queries. Kept in
+                ``analysis/subject_refs.json`` for the follow-up subagent.
             caveats: Before deciding this field is empty, check the SQL
                 against these five gotchas a follow-up reader would otherwise
                 miss: (1) JOIN type changing the denominator (LEFT vs INNER);
@@ -561,9 +558,8 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
             fallback_reason: Required when metric tools are available. Explain
                 what the inspected metrics cannot express. Permission and
                 connection failures are not semantic gaps.
-            candidate_metrics: Metrics inspected before choosing raw SQL.
-                Copy each metric's path (list of strings) and name from
-                discovery. Omit or pass [] if no relevant metric was found.
+            candidate_metrics: Metrics inspected before choosing raw SQL, each
+                with its name. Omit or pass [] if no relevant metric was found.
 
         Returns:
             FuncToolResult.result is a dict like::
@@ -614,23 +610,21 @@ class ReportArtifactTools(MetricArtifactToolsMixin):
                 success=0,
                 error=(
                     "SQL fallback requires a non-empty fallback_reason explaining the semantic gap. "
-                    "Pass the inspected metrics as candidate_metrics entries with path and name, or [] if none were found."
+                    "Pass the names of the inspected metrics as candidate_metrics entries, or [] if none were found."
                 ),
             )
-        source_selection = (
-            {"reason": fallback_reason.strip(), "candidate_metrics": candidate_metrics or []}
-            if fallback_reason.strip()
-            else None
-        )
-        if source_selection is not None:
+        source_selection = None
+        if fallback_reason.strip():
             from datus.schemas.analysis_artifacts import SqlSourceSelection
 
             try:
+                candidates = with_metric_paths(candidate_metrics or [], self._semantic_tools, datasource)
+                source_selection = {"reason": fallback_reason.strip(), "candidate_metrics": candidates}
                 SqlSourceSelection.model_validate(source_selection)
             except ValueError as exc:
                 return FuncToolResult(success=0, error=f"Invalid SQL source selection: {exc}")
         try:
-            uses_obj = coerce_uses_arg(uses)
+            uses_obj = coerce_uses_arg(uses, self._semantic_tools, datasource)
         except ValueError as exc:
             return FuncToolResult(success=0, error=f"uses argument invalid: {exc}")
 

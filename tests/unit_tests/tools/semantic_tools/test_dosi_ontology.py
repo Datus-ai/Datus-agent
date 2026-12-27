@@ -937,7 +937,7 @@ metrics:
 
 
 def test_scoped_registry_excludes_mappings_with_unauthorized_references(tmp_path, ontology_binding):
-    from datus.tools.semantic_tools.dosi.engine import confirm_no_model_files, has_model_files
+    from datus.tools.semantic_tools.dosi.engine import has_model_files
 
     models, ontologies = _layout(tmp_path, models=("aviation", "hidden"))
     model = models / "aviation.yaml"
@@ -950,4 +950,3 @@ def test_scoped_registry_excludes_mappings_with_unauthorized_references(tmp_path
     assert {entry[0] for entry in signature} == {str(model)}
     assert has_model_files(config, path_allowed=path_allowed)
     assert not has_model_files(config, path_allowed=lambda path: path == mapping)
-    assert confirm_no_model_files(str(models), str(ontologies), path_allowed=lambda path: path == mapping)

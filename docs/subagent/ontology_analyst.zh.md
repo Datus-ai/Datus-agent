@@ -138,10 +138,10 @@ datus --datasource aviation
 
 工具调用会显示在对话中，重点看下面几项：
 
-- `describe_concept("FlightAlert")` 返回的 `FlightAlert.status` 带有 `domain: [OPEN, RESOLVED]`；
+- `describe_concept("FlightAlert")` 返回的结果里有 `FlightAlert.status: OPEN, RESOLVED`；
 - `find_concept_paths("Flight", "Airport")` 返回 4 条路径和 2 组等价关系，说明“机场”实际只有两种含义；
 - 如果代理先用了 `'unresolved'` 这样的字面量，会收到 `value_not_in_domain` 和允许值列表，随后改用 `OPEN` 重试；
-- 如果代理用 `Flight.arrives_at.code` 对 `delayed_flights` 分组，会收到 `invalid_relationship_path`，`candidates` 中给出 `Delay.flight.arrives_at.code`，代理随后按它重试。
+- 如果代理用 `Flight.arrives_at.code` 对 `delayed_flights` 分组，会收到 `invalid_relationship_path`，里面给出应使用的路径 `Delay.flight.arrives_at.code`，代理随后按它重试。
 
 ### 6. 常见问题
 
@@ -191,21 +191,28 @@ graph LR
     H --> I
 ```
 
-`FlightAlert.flight.arrives_at.name` 这样的概念路径可以用在任何接受字段的地方：`query_metrics` 的维度和过滤条件，以及 `select_records` 的字段和过滤条件。Dosi 编译出的 SQL 与 dataset 写法相同。`value_not_in_domain`、`invalid_relationship_path`、`unknown_concept` 等拒绝会作为结构化工具结果返回，附带 `candidates`、`hint`、`detail`，代理据此重试。
+`FlightAlert.flight.arrives_at.name` 这样的概念路径可以用在任何接受字段的地方：`query_metrics` 的分组和条件，以及 `select_records` 的字段和条件。Dosi 编译出的 SQL 与 dataset 写法相同。`value_not_in_domain`、`invalid_relationship_path`、`unknown_concept` 等拒绝会附带一行 `fix:`，说明该改什么，代理据此重试。
+
+怎么查询、怎么按概念提问，写在随 Dosi 提供的 `dosi-query` 和 `dosi-ontology` 两个 skill 里。它们的内容始终在 agent 的指令里，其中引用的文件由 agent 用 `read_file` 读取。
 
 ## 默认工具
 
 | 工具 | 用途 |
 |------|------|
-| `semantic_tools.describe_concept` | 概念目录，或单个概念的属性、值域、链接、可分组指标和时间轴 |
+| `semantic_tools.describe_concept` | 概念目录，或单个概念的属性、值域、链接和可分组指标 |
 | `semantic_tools.find_concept_paths` | 两个概念之间的所有命名路径（最多 3 跳），附角色和等价关系 |
-| `semantic_tools.select_records` | 以某个概念为根的明细查询（默认 200 行，完整结果会缓存） |
-| `semantic_tools.list_metrics` | 列出可执行指标 |
-| `semantic_tools.get_metric` | 描述单个指标 |
+| `semantic_tools.select_records` | 列出明细记录 |
+| `semantic_tools.list_models` | 项目有多个语义模型时列出它们 |
+| `semantic_tools.list_metrics`、`semantic_tools.get_metric` | 列出可执行指标；查看单个指标的定义 |
+| `semantic_tools.list_datasets`、`semantic_tools.get_dataset` | 列出数据集；查看单个数据集的字段和关联 |
 | `semantic_tools.query_metrics` | 查询指标值 |
 | `semantic_tools.attribute_metrics` | 按公式解释指标变化 |
-| `semantic_tools.attribute_dimensions` | 按维度分组解释指标变化 |
+| `semantic_tools.attribute_dimensions` | 按分组解释指标变化 |
 | `context_search_tools.search_metrics` | 按措辞查找候选指标 |
+| `filesystem_tools.read_file` | 只能读取正在使用的 skill 的文件，不能读项目里的其他文件 |
+| `load_skill` | 问题问的是指标为什么变化时，加载 `dosi-attribution` |
+
+`semantic_tools` 下的都是 Dosi 自己的工具，参数和返回内容见 [Dosi 文档](https://dosi.datus.ai/zh/mcp/)。要让 agent 读项目文件，就授予更多文件工具，例如 `filesystem_tools.*`。
 
 ## 配置
 

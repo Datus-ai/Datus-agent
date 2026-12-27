@@ -32,7 +32,11 @@ Apache Ossie ontology 放在项目级、只有一层的 `subject/ontology/` 目�
 
 ## Agent 使用的能力
 
-Agent 使用 Dosi 发现语义模型、指标及指标可用维度，编译和执行指标查询，校验指定模型，以及运行原生归因。`semantic_modeling` 使用引擎的创作规范和校验。Explorer 在 OSI YAML 中读取、修改和删除指标节点，并同步受影响的 Knowledge Base 条目。独立的 Dosi CLI、REST 和 MCP 服务不属于 Agent 集成范围。
+Datus 的 agent 和 MCP 客户端直接使用 Dosi 自己的工具：列出和查看模型、指标、数据集和概念，查询指标和明细记录，编译、校验和归因。Datus 原样提供它们的名字、参数、说明和返回内容，所以 agent 看到的说明始终和已安装的引擎一致。Datus 负责决定哪个 agent 有哪些工具，把范围限制在授权的数据源和指标内，并通过已配置的连接和 SQL 策略执行 SQL。
+
+怎么使用这些工具也由引擎提供，见 [Dosi 的 skill](../skills/introduction.zh.md#dosi-skills)。`semantic_modeling` 按引擎的建模 skill 工作，并用引擎校验。
+
+Explorer 在 OSI YAML 中读取、修改和删除指标节点，并同步受影响的 Knowledge Base 条目。独立的 Dosi CLI、REST 和 MCP 服务不属于 Agent 集成范围。
 
 每个模型文件对应一个引擎实例，文件变化后运行时会刷新。Dosi 负责 SQL 方言和查询规划；Agent 提供当前数据源连接，并在 Knowledge Base 中维护主题路径。
 

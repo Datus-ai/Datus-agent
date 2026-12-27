@@ -80,7 +80,9 @@ def environment(tmp_path):
     runtime = Runtime()
     detail = {**REF, "dimensions": [{"name": "orders.region"}], "description": "Net revenue"}
     semantic = SimpleNamespace(
-        runtime=runtime, metric_record=lambda **kwargs: SimpleNamespace(success=1, result=detail)
+        runtime=runtime,
+        metric_record=lambda **kwargs: SimpleNamespace(success=1, result=detail),
+        metric_subject_path=lambda name, path=None, datasource="": path,
     )
     return SimpleNamespace(
         root=tmp_path,
@@ -455,7 +457,7 @@ def test_raw_sql_tool_schema_reflects_fallback_contract(environment, cls, tool_n
     candidates = schema["properties"]["candidate_metrics"]
     array = next(option for option in candidates["anyOf"] if option.get("type") == "array")
     item = schema["$defs"][array["items"]["$ref"].split("/")[-1]]
-    assert set(item["required"]) == {"path", "name"}
+    assert item["required"] == ["name"]
 
 
 def test_sql_fallback_requires_recorded_reason_and_clears_previous_metric_source(environment):
@@ -1127,8 +1129,7 @@ def test_metric_tool_initializes_without_model_selection(monkeypatch):
 
     config = SimpleNamespace(active_model=MagicMock(side_effect=DatusException(ErrorCode.MODEL_NOT_SELECTED)))
     monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", lambda *args: None)
-    tool = SemanticTools(config)
-    assert tool.compressor.compress([{"revenue": 8}])["compressed_data"]
+    SemanticTools(config)
     config.active_model.assert_not_called()
 
 
@@ -1608,3 +1609,105 @@ def test_metric_estimate_and_read_share_one_duckdb_file_lock(environment, monkey
     with pytest.raises(ValueError, match="Query rejected before execution"):
         execute_metric_artifact_query(query, semantic_tools=env.semantic, db_tool=tool, project_root=env.root)
     assert connector.connection is None
+
+
+# --- metrics by name, with the real engine and the real knowledge base ------------
+
+FILED = ["Commerce", "Orders"]
+
+
+@pytest.fixture
+def filed_metrics(real_agent_config, tmp_path):
+    """A project whose knowledge base files the metrics of a model that does not say where."""
+    import duckdb
+
+    from datus.configuration.agent_config import DbConfig
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+
+    database = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute("CREATE TABLE sales AS SELECT 'North' AS region, 12 AS amount")
+    real_agent_config.services.datasources["shop"] = DbConfig(type="duckdb", uri=str(database), database="shop")
+    real_agent_config.current_datasource = "shop"
+    folder = real_agent_config.path_manager.semantic_model_path("shop")
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "shop.yml").write_text(
+        "version: 0.3.0.dev0\nname: shop\ndatasets:\n- name: sales\n  source: main.sales\n  fields:\n"
+        "  - {name: region, expression: {sql: region}}\n  - {name: amount, expression: {sql: amount}}\n"
+        "metrics:\n- {name: revenue, expression: {sql: SUM(sales.amount)}}\n"
+        "- {name: orders, expression: {sql: COUNT(sales.amount)}}\n"
+    )
+    semantic = SemanticTools(real_agent_config)
+    semantic.metric_rag.store_batch(
+        [
+            {"name": name, "semantic_model_name": "shop", "subject_path": path, "description": name}
+            for name, path in (("revenue", FILED), ("orders", ["Finance"]))
+        ]
+    )
+    return semantic
+
+
+def _artifact_tools(semantic, kind):
+    cls = ReportArtifactTools if kind == "report" else DashboardArtifactTools
+    config = semantic.agent_config
+    tools = cls(agent_config=config, db_func_tool=DBFuncTool(agent_config=config), semantic_tools=semantic)
+    start = tools.start_new_report if kind == "report" else tools.start_new_dashboard
+    assert start("demo", "Metric demo", "A metric backed artifact").success == 1
+    return tools
+
+
+def _save_metric(tools, kind, metric):
+    text = {"goal": "Total", "hypothesis": "There are sales"}
+    if kind == "report":
+        return tools.save_metric_query(name="total", query={"metric": metric}, **text)
+    return tools.save_metric_query_template(name="total", query={"metric": metric}, params=[], sample_params={}, **text)
+
+
+@pytest.mark.parametrize("kind", ["report", "dashboard"])
+@pytest.mark.parametrize("path", [None, [], ["shop"], FILED], ids=["none", "empty", "another", "the filed one"])
+def test_a_saved_metric_is_found_by_its_name(filed_metrics, kind, path):
+    tools = _artifact_tools(filed_metrics, kind)
+    saved = _save_metric(tools, kind, {"name": "revenue"} if path is None else {"name": "revenue", "path": path})
+    assert saved.success == 1, saved.error
+    recipe = json.loads((tools.queries_dir / "total.metric.json").read_text())
+    assert recipe["metric"] == {"name": "revenue", "path": FILED}
+    assert json.loads((tools.queries_dir / "total.brief.json").read_text())["uses"]["metrics"] == [recipe["metric"]]
+
+
+@pytest.mark.parametrize("path", [None, ["Commerce"]])
+def test_several_metrics_of_one_name_are_listed(filed_metrics, monkeypatch, path):
+    """Names are unique in a data source as they are stored now; an older knowledge base may have one twice."""
+    rows = [("orders", FILED), ("Orders", ["Finance"])]
+    monkeypatch.setattr(filed_metrics, "_metric_subject_rows", lambda: rows)
+    tools = _artifact_tools(filed_metrics, "report")
+    metric = {"name": "orders"} if path is None else {"name": "orders", "path": path}
+    refused = _save_metric(tools, "report", metric)
+    assert refused.success == 0
+    assert '["Commerce", "Orders"], ["Finance"]' in refused.error
+    saved = _save_metric(tools, "report", {"name": "orders", "path": ["Finance"]})
+    assert saved.success == 1, saved.error
+
+
+def test_a_metric_the_knowledge_base_does_not_have_is_named(filed_metrics):
+    refused = _save_metric(_artifact_tools(filed_metrics, "report"), "report", {"name": "profit"})
+    assert refused.success == 0 and "no metric 'profit'" in refused.error
+
+
+@pytest.mark.parametrize("kind", ["report", "dashboard"])
+def test_the_metrics_a_query_of_its_own_names_are_found_by_name(filed_metrics, kind):
+    tools = _artifact_tools(filed_metrics, kind)
+    save = tools.save_query if kind == "report" else tools.save_query_template
+    template = {"sql_template": "-- @datus-params n:integer\nSELECT :n AS n", "sample_params": {"n": 1}}
+    sql = {"sql": "SELECT 1 AS n"} if kind == "report" else template
+    text = {"name": "own", "goal": "One", "hypothesis": "It is one", "fallback_reason": "No metric counts to one"}
+    saved = save(
+        **sql,
+        **text,
+        uses={"metrics": [{"name": "revenue"}]},
+        candidate_metrics=[{"name": "revenue", "path": ["shop"]}, {"name": "orders", "path": ["Finance"]}],
+    )
+    assert saved.success == 1, saved.error
+    brief = json.loads((tools.queries_dir / "own.brief.json").read_text())
+    revenue = {"name": "revenue", "path": FILED}
+    assert brief["uses"]["metrics"] == [revenue]
+    assert brief["source_selection"]["candidate_metrics"] == [revenue, {"name": "orders", "path": ["Finance"]}]

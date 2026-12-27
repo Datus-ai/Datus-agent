@@ -567,11 +567,10 @@ class TestDataCompressorCompress:
         assert overridden["removed_columns"] == ["detail"]
         assert compressor.compress(data, row_threshold=50) == baseline
 
-    @pytest.mark.parametrize("name", ["default", "sql", "metrics"])
+    @pytest.mark.parametrize("name", ["default", "sql"])
     def test_a_typical_result_keeps_every_column(self, name):
         """Preview budgets are in estimated tokens, which run higher than real ones on numbers."""
         from datus.tools.func_tool.database import SQL_PREVIEW_ROW_THRESHOLD, SQL_PREVIEW_TOKEN_THRESHOLD
-        from datus.tools.func_tool.semantic_tools import METRIC_RESULT_TOKEN_BUDGET
 
         def order(i):
             return {
@@ -591,10 +590,6 @@ class TestDataCompressorCompress:
                 "warehouse_code": f"WH-{i % 9:03d}",
             }
 
-        def metric_row(i):
-            values = {f"metric_{j:02d}": round(1234.567 * (i * 31 + j * 7 + 1), 2) for j in range(60)}
-            return {"month": f"2026-{i % 12 + 1:02d}", "region": f"region {i}", **values}
-
         compressor, rows, options = {
             "default": (DataCompressor(), [order(i) for i in range(60)], {}),
             "sql": (
@@ -602,7 +597,6 @@ class TestDataCompressorCompress:
                 [order(i) for i in range(36)],
                 {"row_threshold": SQL_PREVIEW_ROW_THRESHOLD, "token_threshold": SQL_PREVIEW_TOKEN_THRESHOLD},
             ),
-            "metrics": (DataCompressor(METRIC_RESULT_TOKEN_BUDGET), [metric_row(i) for i in range(20)], {}),
         }[name]
         assert compressor.compress(rows, **options)["removed_columns"] == []
 

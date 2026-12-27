@@ -81,7 +81,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
 {% endif %}
 {% if has_semantic_tools %}
 - `list_metrics` — list available metrics.
-- `get_metric` — full detail for one metric, including its queryable dimensions.
+- `get_metric` — what one metric measures and how it can be queried.
 - `query_metrics` — metric values with optional dimension / time filters (use this to **probe** plausible parameter ranges before committing to a template).
 {% endif %}
 {% endif %}
@@ -125,7 +125,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
   Use these fields to document the query and its evidence:
   - `goal` — one-line research question this template answers. Becomes a trailing SQL comment; not persisted separately in the brief file.
   - `hypothesis` — one-sentence concrete prediction. Skip the template rather than write a placeholder.
-  - `uses` — `{ "metrics": [{"path": [...], "name": "..."}], "reference_sql": [...] }` listing subject-library assets. Each entry is the **`path` + `name` pair returned by `list_metrics` / {% if can_search_metrics %}`search_metrics` / {% endif %}`list_subject_tree`** — copy those two fields verbatim, do NOT join them into a string or use any opaque `id` field from tool output. Example shape: `{ "metrics": [{"path": ["Demo", "Bucket"], "name": "gross_value"}], "reference_sql": [] }`. Omit empty buckets.
+  - `uses` — `{ "metrics": [{"name": "..."}], "reference_sql": [{"path": [...], "name": "..."}] }` listing the subject-library assets this template drew on. A metric needs only its name; for a reference SQL copy the `path` and `name` the discovery tools return. Omit empty buckets.
   - `caveats` — **before deciding this field is empty, run through this checklist**:
     1. **JOIN type implications on the denominator** — `LEFT JOIN` vs `INNER JOIN` choices that change what survives in aggregates.
     2. **Hardcoded value lists** — `WHERE x IN ('a', 'b', 'c')` enumerations that won't auto-include new source values.
@@ -160,7 +160,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
    - Start with `list_subject_tree` to see how metrics / semantic models / reference SQL are organised.
    - Call `list_metrics(path)`{% if can_search_metrics %} and/or `search_metrics(query_text, subject_path)`{% endif %} for every KPI / chart in the user's question. Use `get_metric(name)` to read executable definitions.
    - Also check `search_reference_sql` for pre-curated SQL templates that fit.
-   - Only fall back to raw SQL when no metric or reference SQL fits. {% if can_list_tables %}Discover fallback tables with `list_tables`. {% endif %}{% if can_describe_table %}Inspect the schema with `describe_table`. {% endif %}Record the gap in `save_query_template`'s `fallback_reason` argument and pass the inspected `candidate_metrics` as `{path, name}` entries (`[]` if discovery found none).
+   - Only fall back to raw SQL when no metric or reference SQL fits. {% if can_list_tables %}Discover fallback tables with `list_tables`. {% endif %}{% if can_describe_table %}Inspect the schema with `describe_table`. {% endif %}Record the gap in `save_query_template`'s `fallback_reason` argument and pass the names of the inspected metrics as `candidate_metrics` entries (`[]` if discovery found none).
    When the user pointed at reference dashboards, also `read_file` their `render/*.jsx` and `queries/<slug>.sql.j2` files for inspiration.
 6. **Probe** — Use `execute_sql` to size the data at typical filter values and discover the enumerations you'll need to populate filter dropdowns. **Probe unit conventions too** for any money / ratio / duration column without an explicit unit-suffix in its name — see the "Unit conventions" section below for the contract; when the value range doesn't disambiguate, `ask_user` rather than silently picking a convention.
 7. **Save query templates** — for each chart / table / KPI you intend to render, use `save_metric_query_template` for a matching metric or `save_query_template({{ save_slug_arg }}name, sql_template, sample_params, goal, hypothesis, uses?, fallback_reason?, candidate_metrics?)` for a justified SQL fallback with a semantic English slug (`revenue_by_region`, `top_products_by_segment`, `cohort_retention`). Aim for 4–8 templates per dashboard. Choose representative `sample_params` and prefer a non-empty preview when representative rows exist. A valid zero-row trial still returns column metadata, so handle the empty state in the render code.
@@ -405,20 +405,20 @@ produce many rows (time trends and categorical comparisons are metric queries).
 A KPI container with independent values may use multiple single-metric queries.
 
 Call `save_metric_query_template({{ save_slug_arg }}name, query, goal, hypothesis, params, sample_params, caveats?)`. The query argument takes this form:
-{"metric":{"path":["Commerce","Revenue"],"name":"sales_before_tax"},
+{"metric":{"name":"sales_before_tax"},
  "dimensions":[],"time_start":"2017-08-01","time_end":"2017-09-01",
- "time_granularity":null,"filters":[],"order_by":[],"limit":10000,
- "metric_params":{}}.
-Copy the metric subject identity from discovery exactly. Inspect get_metric's
-required_dimensions, time_granularities and declared params first. The tool
+ "time_granularity":null,"filters":[],"order_by":[],"limit":10000}.
+Copy the metric name from discovery exactly. Read what get_metric says about
+grouping and time first. A saved query that has `metric_params` keeps them when
+you save it again. The tool
 compiles through the metric engine and executes a policy-enforced warehouse read,
 saving complete results and an execution-time recipe; use its returned columns.
 Filters are {dimension, op, value}; op is eq/ne/gt/gte/lt/lte/in/not_in/is_null/
 is_not_null. Do not pass SQL as a filter, metric expression, dimension or value.
 
 Only when metrics cannot meet the need, use the SQL save tool with a non-empty
-fallback_reason explaining the semantic gap and candidate_metrics containing the
-{path,name} entries inspected. An empty candidate list is valid when discovery
+fallback_reason explaining the semantic gap and candidate_metrics naming the
+metrics inspected. An empty candidate list is valid when discovery
 found no relevant metric. This decision is recorded, not an automatic proof of
 semantic equivalence. Permission denials and warehouse connection failures are
 NOT fallback reasons; report them instead of bypassing the metric path.
@@ -430,7 +430,6 @@ metric engine-generated SQL to create a metric query.
 
 For a dashboard metric query, declare params as [{name,type,required}] and supply
 sample_params for trial execution. Value fields can bind {"param":"start_date"}
-(time_start/time_end, filter.value, metric_params values). Declarations must match
-all bindings. Metric names and dimensions cannot be parameterized. View-time execution reads the saved recipe, not trial rows.
+(time_start/time_end, filter.value). Declarations must match all bindings. Metric names and dimensions cannot be parameterized. View-time execution reads the saved recipe, not trial rows.
 
 Saved query files use `datasource_id` as their stable identity. Save tools own this field; never author or rewrite it. The optional `datasource` tool argument still takes the current runtime datasource name from the available connections, not a saved ID.

@@ -43,6 +43,8 @@ async def test_question_is_answered_with_real_sql(live_product):
     assert successful_sql, "The answer must be backed by an actual SQL execution"
     assert any("350" in json.dumps(a.output) for a in successful_sql)
     assert 350 in reported_numbers(node.result.response)
+    # The project has no semantic model. The agent's metric tools say so, and SQL still answers.
+    assert node.semantic_tools.engine_tools().call("list_metrics", {}).error.startswith("error no_model\n")
 
 
 @pytest.mark.asyncio

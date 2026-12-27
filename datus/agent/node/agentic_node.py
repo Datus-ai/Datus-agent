@@ -63,6 +63,7 @@ from datus.models.base import LLMBaseModel
 from datus.models.request_capacity import ContextCapacityError
 from datus.observability.compaction import compact_metrics, compact_started, observe_compaction
 from datus.prompts.prompt_manager import get_prompt_manager
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.base import BaseInput, BaseResult
 from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
@@ -1681,6 +1682,8 @@ class AgenticNode(Node):
         skills_xml = self._skill_announcement()
         if skills_xml:
             base_prompt += "\n\n" + skills_xml
+        if skills_xml or getattr(self, "_host_injected_skills", None):
+            base_prompt += "\n\n" + SKILL_CONTRACT
 
         # Inject memory context for eligible nodes.
         base_prompt = self._inject_memory_context(base_prompt, override_node_name=memory_node_name_override)
@@ -1700,8 +1703,54 @@ class AgenticNode(Node):
         self._ensure_interaction_channel()
         self._register_plan_mode_tools()
 
+    def _project_tools(self) -> List[Tool]:
+        """The tools that follow what the project holds, such as its models, as they are now."""
+        return []
+
+    def _mount_project_tools(self, tools: Optional[List[Tool]] = None) -> List[Tool]:
+        """Mount ``_project_tools`` into a rebuilt list, and note how they were.
+
+        ``tools`` are those the caller has listed already: listing them reads the files of the project.
+        """
+        if tools is None:
+            tools = self._project_tools()
+        self._project_tool_faces = {tool.name: self._tool_face(tool) for tool in tools}
+        self._mount_missing_tools(tools)
+        return tools
+
+    @staticmethod
+    def _tool_face(tool: Tool) -> str:
+        """What the model sees of a tool."""
+        return json.dumps([tool.description, tool.params_json_schema], sort_keys=True)
+
     def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        """Refresh subclass tools whose availability depends on the current turn."""
+        """Mount again those of ``_project_tools`` that changed since the last turn."""
+        tools = ctx.extras.pop("project_tools", None) if ctx is not None else None
+        if tools is None:
+            tools = self._project_tools()
+        faces = {tool.name: self._tool_face(tool) for tool in tools}
+        previous = getattr(self, "_project_tool_faces", {})
+        changed = {name for name, face in previous.items() if faces.get(name) != face}
+        # Permission filtering can take a tool off the list, and a restored grant brings it back:
+        # compare with what is mounted as well.
+        mounted = self._visible_tool_names() - changed
+        added = [tool for tool in tools if tool.name not in mounted]
+        self._project_tool_faces = faces
+        if not changed and not added:
+            return
+        self.tools[:] = [tool for tool in self.tools if tool.name not in changed]
+        self._mount_missing_tools(added)
+        self._populate_tool_registry()
+        patterns = getattr(self, "proxy_tool_patterns", None)
+        if patterns and added:
+            from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+            apply_proxy_tools(
+                self,
+                patterns,
+                channel=getattr(self, "_proxy_tool_channel", None),
+                only_tool_names={tool.name for tool in added},
+            )
 
     def _prepare_turn_tools(self, ctx: Optional[StreamRunContext] = None) -> None:
         """Converge the model-visible tool list before rendering any prompts."""
@@ -3002,6 +3051,7 @@ class AgenticNode(Node):
             "scoped_kb_path",
             "adapter_type",
             "subject_tree_prompt_limit",
+            # Not read any more: ask_metrics says so where a configuration has it.
             "require_final_result_selection",
             # ontology_analyst: how many concepts the startup catalog may
             # inline in the prompt.
@@ -4008,6 +4058,8 @@ class AgenticNode(Node):
 
         try:
             await self._before_stream(ctx)
+            # Listing them reads the files of the project.
+            ctx.extras["project_tools"] = await asyncio.to_thread(self._project_tools)
             self._prepare_turn_tools(ctx)
             # Explore and AskMetrics can replace the connector during turn setup.
             self._apply_turn_db_context()

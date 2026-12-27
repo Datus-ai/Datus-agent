@@ -6,14 +6,13 @@
 
 from __future__ import annotations
 
-import copy
 import fnmatch
 import glob
 import json
 import os
-import re
 import threading
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -30,8 +29,6 @@ from datus.tools.db_impersonation import (
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 from datus.tools.semantic_tools.dosi.model import (
-    legacy_window_error,
-    legacy_window_findings,
     load_document,
     load_document_source,
 )
@@ -366,27 +363,6 @@ def _scan_model_candidates(directory: str, *, recursive: bool = False) -> list[s
     return candidates
 
 
-def confirm_no_model_files(
-    models_dir: Optional[str], ontology_dir: str, *, path_allowed: PathAllowed | None = None
-) -> bool:
-    """Allow metric listing to report an empty catalog after a discovery miss."""
-    from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
-
-    if not models_dir:
-        return False
-    try:
-        with semantic_bundle_read_lock(models_dir, ontology_dir):
-            if _authorized_paths(_scan_model_candidates(models_dir, recursive=True), path_allowed):
-                return False
-            ontology_files = _authorized_paths(_scan_model_candidates(ontology_dir), path_allowed)
-            if any(not os.path.isfile(path) for path in ontology_files):
-                return False
-            bindings, unpaired = plan_ontologies([], ontology_files, models_dir, path_allowed=path_allowed)
-            return not bindings and not unpaired
-    except OSError:
-        return False
-
-
 def datasource_has_ontology(models_dir: str, ontology_dir: str) -> bool:
     """Whether a mapping in ``ontology_dir`` binds a model of ``models_dir``, or carries one inline."""
     from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
@@ -448,46 +424,6 @@ def datus_extension_version() -> str:
     return str(version).strip()
 
 
-def datus_authoring_contract() -> dict[str, Any]:
-    """Return a defensive copy of the active engine's authoring contract."""
-
-    contract = getattr(load_binding(), "DATUS_AUTHORING_CONTRACT", None)
-    if not isinstance(contract, dict):
-        raise SemanticCoreException(
-            "the installed dosi-engine does not expose DATUS_AUTHORING_CONTRACT; install a current dosi-engine build"
-        )
-
-    contract_version = str(contract.get("extension_version") or "").strip()
-    engine_version = datus_extension_version()
-    if contract_version != engine_version:
-        raise SemanticCoreException(
-            "the installed dosi-engine exposes inconsistent DATUS authoring "
-            f"metadata: contract version {contract_version!r}, engine version "
-            f"{engine_version!r}"
-        )
-    contract_osi_version = str(contract.get("osi_spec_version") or "").strip()
-    engine_osi_version = str(getattr(load_binding(), "SPEC_VERSION", "") or "").strip()
-    if contract_osi_version != engine_osi_version:
-        raise SemanticCoreException(
-            "the installed dosi-engine exposes inconsistent OSI authoring "
-            f"metadata: contract version {contract_osi_version!r}, engine version "
-            f"{engine_osi_version!r}"
-        )
-    return copy.deepcopy(contract)
-
-
-def datus_authoring_contract_digest() -> str:
-    """Return the stable digest for the active engine's authoring contract."""
-
-    digest = str(getattr(load_binding(), "DATUS_AUTHORING_CONTRACT_DIGEST", "") or "").strip()
-    if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
-        raise SemanticCoreException(
-            "the installed dosi-engine does not expose a valid "
-            "DATUS_AUTHORING_CONTRACT_DIGEST; install a current dosi-engine build"
-        )
-    return digest
-
-
 def resolve_dosi_impersonation(config: DosiConfig):
     """Use the configured datasource, even when the engine profile has an alias."""
     return resolve_datasource_impersonation(
@@ -508,6 +444,48 @@ def call_dosi(method, *args, identity, **kwargs):
             raise impersonation_refusal("the installed Dosi runtime lacks impersonation support")
         kwargs["impersonation"] = {"mode": identity.mode, "target": identity.target}
     return method(*args, **kwargs)
+
+
+def engine_connection(db_config: Mapping[str, Any]) -> dict[str, Any]:
+    """A datasource of agent.yml as a connection of the engine.
+
+    The engine's connections vocabulary IS the agent.yml datasource vocabulary, so
+    fields pass through verbatim. Datasource aliases are normalized where the native
+    executor uses a narrower vocabulary, and so is ``type``, which the engine derives
+    the dialect from.
+    """
+    entry = dict(db_config)
+    entry.pop("datasource_id", None)
+    if not entry.get("impersonation_required"):
+        entry.pop("impersonation_required", None)
+    db_type = str(entry.get("type") or "").strip().lower()
+    if db_type == "oracle":
+        # datus-oracle calls the PDB/service target `service_name` and
+        # accepts `database` as a compatibility alias. The native Dosi
+        # executor uses the shared Connection.database field exclusively,
+        # so preserve the Datus spelling and materialize its native alias.
+        # Match datus-oracle precedence when both aliases are present:
+        # the recommended service_name wins over database.
+        service_name = entry.get("service_name")
+        if service_name:
+            entry["database"] = service_name
+    if db_type == "sqlite":
+        source = entry.get("uri") or entry.get("path")
+        if not source:
+            raise SemanticCoreException(
+                "SQLite datasource config has no `uri`/`path`; cannot configure the engine's SQLite storage connector"
+            )
+        # `path` is a Datus compatibility alias; the native connections
+        # vocabulary uses `uri`. URI spelling itself passes through so the
+        # engine owns the file-path contract.
+        entry["uri"] = source
+        entry.pop("path", None)
+    if db_type == "spark" and getattr(load_binding(), "POLICY_EXECUTION_HOST_VERSION", 0) >= 1:
+        entry["server_type"] = "spark"
+    dialect = normalize_dialect(entry.get("type"))
+    if dialect:
+        entry["type"] = dialect
+    return entry
 
 
 class _ImpersonationEngine:
@@ -761,9 +739,6 @@ class EngineHandle:
                 raise SemanticCoreException(
                     f"cannot read semantic model {model_file!r}: {parse_error}"
                 ) from parse_error
-            findings = legacy_window_findings(document)
-            if findings:
-                raise SemanticCoreException(legacy_window_error(findings))
             return engine
         except TypeError as exc:
             if config.mapping_path and "mapping_path" in str(exc):
@@ -781,49 +756,10 @@ class EngineHandle:
             raise SemanticCoreException(f"Dosi failed to load model {model_file!r}: {exc}") from exc
 
     def _runtime_connections(self, config: DosiConfig) -> Optional[dict[str, dict[str, Any]]]:
-        """Normalize ``db_config`` into the engine's in-memory mapping.
-
-        The engine's connections vocabulary IS the agent.yml datasource
-        vocabulary, so fields pass through verbatim. Datasource aliases
-        are normalized where the native executor uses a narrower vocabulary;
-        the `type` alias is normalized (the engine derives the dialect from it)
-        and the entry is marked default so connection-less execution lands on
-        it.
-        """
+        """The one connection of the engine, marked default so that execution without a name lands on it."""
         if not config.db_config:
             return None
-        entry = dict(config.db_config or {})
-        entry.pop("datasource_id", None)
-        if not entry.get("impersonation_required"):
-            entry.pop("impersonation_required", None)
-        db_type = str(entry.get("type") or "").strip().lower()
-        if db_type == "oracle":
-            # datus-oracle calls the PDB/service target `service_name` and
-            # accepts `database` as a compatibility alias. The native Dosi
-            # executor uses the shared Connection.database field exclusively,
-            # so preserve the Datus spelling and materialize its native alias.
-            # Match datus-oracle precedence when both aliases are present:
-            # the recommended service_name wins over database.
-            service_name = entry.get("service_name")
-            if service_name:
-                entry["database"] = service_name
-        if db_type == "sqlite":
-            source = entry.get("uri") or entry.get("path")
-            if not source:
-                raise SemanticCoreException(
-                    "SQLite datasource config has no `uri`/`path`; cannot "
-                    "configure the engine's SQLite storage connector"
-                )
-            # `path` is a Datus compatibility alias; the native connections
-            # vocabulary uses `uri`. URI spelling itself passes through so the
-            # engine owns the file-path contract.
-            entry["uri"] = source
-            entry.pop("path", None)
-        if db_type == "spark" and getattr(load_binding(), "POLICY_EXECUTION_HOST_VERSION", 0) >= 1:
-            entry["server_type"] = "spark"
-        dialect = normalize_dialect(entry.get("type"))
-        if dialect:
-            entry["type"] = dialect
+        entry = engine_connection(config.db_config)
         entry.setdefault("default", True)
         return {self.profile_name or "default": entry}
 

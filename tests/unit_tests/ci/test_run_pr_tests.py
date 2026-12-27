@@ -85,7 +85,7 @@ def test_select_impacted_unit_tests_keeps_prompt_node_and_skill_consumers():
     impacted = run_pr_tests.pr_test_plan(
         [
             "datus/prompts/prompt_templates/semantic_modeling_system_1.0.j2",
-            "datus/resources/skills/dosi-semantic-authoring/SKILL.md",
+            "datus/resources/skills/build-kb/SKILL.md",
         ]
     )["targets"]
 

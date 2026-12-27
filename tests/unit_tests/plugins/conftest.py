@@ -53,7 +53,9 @@ def plugin_env(tmp_path, monkeypatch):
     creates a package without a manifest; ``value`` overrides the entry-point
     value (e.g. to simulate a legacy ``pkg:Class`` ref).
     """
-    eps = []
+    # The engine is no plugin: its skills are there in every installation.
+    skills = importlib_metadata.entry_points(group="datus.skills")
+    eps = [entry for entry in skills if entry.value.startswith("dosi_engine.")]
     monkeypatch.setattr(importlib_metadata, "entry_points", lambda: FakeEntryPoints(eps))
 
     def register(name, manifest_yaml=None, *, init_body="", files=None, value=None):

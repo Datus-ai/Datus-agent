@@ -15,7 +15,7 @@ execution:
         - datus/agent/node/configurable_scope.py
         - datus/agent/node/node.py
         - datus/agent/node/node_factory.py
-        - datus/resources/skills/dosi-decision/
+        - datus/resources/skills/decision-authoring/
         - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
       targets:
         - tests/integration/agent/test_project_decision_tools.py

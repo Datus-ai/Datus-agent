@@ -3574,7 +3574,7 @@ async def test_plan_helpers_bypass_denials_on_all_hosts(mock_broker, enforce_met
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restricted", [False, True])
-@pytest.mark.parametrize("name", ["ask_user", "submit_task_result", "select_final_metric_result"])
+@pytest.mark.parametrize("name", ["ask_user", "submit_task_result"])
 async def test_session_channels_survive_node_denials(mock_broker, restricted, name):
     """A child must be able to ask questions and return its already-computed result."""
     manager = PermissionManager(
@@ -3642,7 +3642,7 @@ async def test_restricted_skill_dispatch_still_authorizes_the_selected_name(mock
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["submit_task_result", "select_final_metric_result"])
+@pytest.mark.parametrize("name", ["submit_task_result"])
 @pytest.mark.parametrize("category_hint", [False, True])
 async def test_unregistered_manual_callback_cannot_claim_session_exemption(mock_broker, name, category_hint):
     """An arbitrary callback with a session name must still obey explicit DENY."""

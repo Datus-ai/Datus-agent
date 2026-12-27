@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +22,7 @@ from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
+from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import metric_definitions, metric_uid, prepare_metric_uids
 from datus.utils.ossie_format import upgrade_document
 
@@ -152,12 +152,15 @@ class SemanticModelWorkspace:
         return issues[0].message if issues else None
 
     def validate_document(self, document: dict[str, Any] | str) -> str | None:
-        """Validate the complete OSI document before committing a mutation."""
-        from datus.agent.node.semantic_authoring import (
-            validate_osi_authoring_document,
-        )
+        """Check the complete document before a mutation, in the engine's own words."""
+        from datus.tools.semantic_tools.dosi.authoring import dosi_document_findings
 
-        return validate_osi_authoring_document(document)
+        if not isinstance(document, (dict, str)):
+            return "YAML document must be an object"
+        try:
+            return dosi_document_findings(document)
+        except SemanticCoreException as exc:
+            return str(exc)
 
     def ensure_metric_uids(self, path: str) -> dict[str, str]:
         """Host-only preparation before final validation; never an LLM tool."""
@@ -179,26 +182,3 @@ class SemanticModelWorkspace:
                     # even if notification fails or observes a newer revision.
                     self.target_state.record_metric_touch(target_path, serialized.encode("utf-8"), changed)
             return {metric["name"]: metric_uid(metric) for metric in metric_definitions(document).values()}
-
-    @staticmethod
-    def query_source_extensions(value: Any) -> list[dict[str, Any]]:
-        """Stamp query-backed datasets with the active Datus extension version."""
-        from datus.tools.semantic_tools.dosi.engine import datus_extension_version
-
-        version = datus_extension_version()
-        extensions = list(value) if isinstance(value, list) else ([value] if isinstance(value, dict) else [])
-        for extension in extensions:
-            if not isinstance(extension, dict) or str(extension.get("vendor_name") or "").upper() != "DATUS":
-                continue
-            data = extension.get("data")
-            if isinstance(data, str):
-                # A payload written as JSON text, as the 0.2 format did.
-                try:
-                    data = json.loads(data)
-                except json.JSONDecodeError:
-                    data = {}
-            parsed = dict(data) if isinstance(data, dict) else {}
-            extension["data"] = {**parsed, "source_type": "query", "v": version}
-            return extensions
-        extensions.append({"vendor_name": "DATUS", "data": {"source_type": "query", "v": version}})
-        return extensions

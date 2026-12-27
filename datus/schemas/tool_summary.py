@@ -17,8 +17,8 @@ live in one place. Only the ``success`` path is per-tool; failure
 summaries are produced uniformly by :func:`format_failure`.
 
 Most summaries are clipped to ``SUMMARY_TEXT_MAX_CHARS`` characters at the
-registry exit. Tools whose compact contract requires complete identifiers,
-including filesystem tools and the two attribution tools, bypass the clip.
+registry exit. Filesystem and web tools, whose compact line has to show the
+whole path or title, bypass the clip.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ import json
 from typing import Any, Callable, Dict, Optional
 
 from datus.utils.loggings import get_logger
-from datus.utils.query_result_text import parse_query_result_text
 
 logger = get_logger(__name__)
 
@@ -41,9 +40,6 @@ SUMMARY_ERROR_MAX_CHARS = 19
 FS_TOOLS_NO_CLIP = frozenset(
     {"read_file", "read_image", "write_file", "edit_file", "delete_file", "glob", "grep", "web_search", "web_fetch"}
 )
-# Tools whose result is text, not JSON: MCP and legacy adapters pass it bare.
-_TEXT_RESULT_TOOLS = frozenset({"attribute_metrics", "attribute_dimensions"})
-SUMMARY_TOOLS_NO_CLIP = FS_TOOLS_NO_CLIP | _TEXT_RESULT_TOOLS
 
 
 # ── Generic helpers (public API) ────────────────────────────────────────
@@ -178,12 +174,12 @@ def _list_count(value: Any, singular: str, plural: str) -> str:
 def _clip_short(text: str, tool_name: str = "", limit: int = SUMMARY_TEXT_MAX_CHARS) -> str:
     """Final-stage clip applied at registry exit.
 
-    Tools in ``SUMMARY_TOOLS_NO_CLIP`` are exempt because their summaries carry
+    Tools in ``FS_TOOLS_NO_CLIP`` are exempt because their summaries carry
     identifiers that must remain complete.
     """
     if not isinstance(text, str):
         return text
-    if tool_name in SUMMARY_TOOLS_NO_CLIP:
+    if tool_name in FS_TOOLS_NO_CLIP:
         return text
     if len(text) <= limit:
         return text
@@ -508,68 +504,6 @@ def _fmt_write_query(result: Any) -> str:
 
 
 # === Semantic tools ===
-
-
-def _fmt_list_metrics(result: Any) -> str:
-    """The text page list_metrics answers with: one ``- name`` line per metric,
-    a ``more:`` line when there is another page. Older records hold the envelope."""
-    if isinstance(result, str):
-        n = sum(1 for line in result.splitlines() if line.startswith("- "))
-        base = pluralize(n, "metric")
-        return f"{base}+" if any(line.startswith("more: ") for line in result.splitlines()) else base
-    return _envelope_with_label(result, "metric", "metrics")
-
-
-def _fmt_get_metric(result: Any) -> str:
-    """One metric with its dimensions, so summarize the dimension count."""
-    if isinstance(result, dict):
-        dimensions = result.get("dimensions")
-        if isinstance(dimensions, list):
-            return pluralize(len(dimensions), "dimension")
-        if result.get("dimensions_error"):
-            return "no dims"
-    return ""
-
-
-def _fmt_query_metrics(result: Any) -> str:
-    """An executed result's shape: from its text, or from the envelope older records hold."""
-    parsed = parse_query_result_text(result)
-    if parsed is not None:
-        return f"{parsed.row_count}r × {len(parsed.columns)}c"
-    if isinstance(result, dict):
-        cols = result.get("columns")
-        data = result.get("data")
-        rows: Optional[int] = None
-        if isinstance(data, dict):
-            rows = data.get("original_rows")
-        if isinstance(cols, list) and isinstance(rows, int):
-            return f"{rows}r × {len(cols)}c"
-        if isinstance(rows, int):
-            return pluralize(rows, "row")
-        if isinstance(cols, list):
-            n = len(cols)
-            return f"{n} col" if n == 1 else f"{n} cols"
-    return ""
-
-
-def _fmt_validate_semantic(result: Any) -> str:
-    if isinstance(result, dict):
-        valid = result.get("valid")
-        issues = result.get("issues") or []
-        if valid is True:
-            return "valid"
-        if valid is False:
-            n = len(issues) if isinstance(issues, list) else 0
-            return f"{pluralize(n, 'issue')}" if n else "invalid"
-    return ""
-
-
-def _fmt_attribution(result: Any) -> str:
-    """``complete · Δ +1.08 · store_sales_amount +0.355 (32.9%)`` from the text
-    either attribution tool returns."""
-    from datus.tools.semantic_tools.dosi.attribution_text import summarize_attribution_text
-
-    return summarize_attribution_text(result)
 
 
 def _fmt_search_metrics(result: Any) -> str:
@@ -1127,7 +1061,7 @@ class ToolSummaryRegistry:
     success and the unwrapped ``result`` is non-empty.
 
     The registry exit applies :func:`_clip_short`; tools outside
-    ``SUMMARY_TOOLS_NO_CLIP`` are bounded to ``SUMMARY_TEXT_MAX_CHARS``.
+    ``FS_TOOLS_NO_CLIP`` are bounded to ``SUMMARY_TEXT_MAX_CHARS``.
     """
 
     def __init__(self) -> None:
@@ -1175,13 +1109,8 @@ class ToolSummaryRegistry:
         try:
             data = json.loads(content)
         except (TypeError, ValueError):
-            data = content
-            if tool_name not in _TEXT_RESULT_TOOLS:
-                return _clip_short(truncate_text(content), tool_name)
+            return _clip_short(truncate_text(content), tool_name)
 
-        if isinstance(data, str) and tool_name in _TEXT_RESULT_TOOLS:
-            # The bare text, or a JSON string of it, summarizes as the wrapped result does.
-            return self.summarize_dict({"success": 1, "result": data}, tool_name)
         if isinstance(data, dict):
             return self.summarize_dict(data, tool_name)
         if isinstance(data, list):
@@ -1228,13 +1157,6 @@ def _register_builtins(registry: ToolSummaryRegistry) -> None:
         "delete_dataset": _fmt_delete_dataset,
         "write_query": _fmt_write_query,
         # Semantic tools
-        "list_metrics": _fmt_list_metrics,
-        "get_metric": _fmt_get_metric,
-        "query_metrics": _fmt_query_metrics,
-        "select_records": _fmt_query_metrics,
-        "validate_semantic": _fmt_validate_semantic,
-        "attribute_metrics": _fmt_attribution,
-        "attribute_dimensions": _fmt_attribution,
         "search_metrics": _fmt_search_metrics,
         "search_reference_sql": _fmt_search_reference_sql,
         "search_semantic_objects": _fmt_search_semantic_objects,

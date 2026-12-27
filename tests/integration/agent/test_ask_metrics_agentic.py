@@ -14,8 +14,6 @@ california_schools.sqlite. Each test copies the database and semantic model
 into a temporary project with its own knowledge base.
 """
 
-import csv
-import io
 import sqlite3
 
 import pytest
@@ -25,7 +23,6 @@ from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
 from datus.utils.loggings import get_logger
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.reported_numbers import reported_numbers
 
 logger = get_logger(__name__)
@@ -56,23 +53,17 @@ class TestAskMetricsAgentic:
         assert "list_metrics" in tool_names, f"Missing list_metrics tool, got: {sorted(tool_names)}"
         assert "query_metrics" in tool_names, f"Missing query_metrics tool, got: {sorted(tool_names)}"
 
-        result = node.semantic_tools.list_metrics(limit=50, offset=0)
-        assert result.success == 1, f"list_metrics failed: {getattr(result, 'error', None)}"
-        # The catalog page is text: one ``- name -- description`` line per metric.
-        metric_names = {
-            line[2:].split(" -- ", 1)[0] for line in str(result.result or "").splitlines() if line.startswith("- ")
-        }
-        assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
+        tools = node.semantic_tools.engine_tools()
+        metrics = ["school_count", "total_enrollment_k12"]
+        listed = tools.call("list_metrics", {})
+        assert listed.success == 1, listed.error
+        assert all(metric in listed.result for metric in metrics), listed.result
 
-        queried = node.semantic_tools.query_metrics(metrics=["school_count", "total_enrollment_k12"])
-        assert queried.success == 1, f"query_metrics failed: {queried.error}"
-        cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
-        assert cached["columns"] == ["school_count", "total_enrollment_k12"]
-        assert cached["row_count"] == 1
-        rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-        assert len(rows) == 1
-        assert int(rows[0]["school_count"]) == 9986
-        assert float(rows[0]["total_enrollment_k12"]) == 6199569.0
+        queried = tools.call("query_metrics", {"metrics": metrics})
+        assert queried.success == 1, queried.error
+        columns, values = (line.split(",") for line in queried.result.splitlines()[-2:])
+        assert columns == metrics
+        assert [float(value) for value in values] == [9986, 6199569]
 
     @pytest.mark.asyncio
     async def test_answers_metric_question_end_to_end(self, bird_school_semantic_project):

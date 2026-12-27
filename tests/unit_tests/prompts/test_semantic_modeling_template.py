@@ -1,47 +1,18 @@
-"""The active semantic modeling prompt uses the Dosi authoring contract."""
+"""The modeling prompt has the flow and Datus's own rules; the engine's skill has the rest."""
 
 import pytest
 
 from datus.prompts.prompt_manager import get_prompt_manager
 
 
-@pytest.mark.parametrize(
-    "datasource_dialect, expected_dialect",
-    [
-        ("duckdb", "DUCKDB"),
-        ("postgresql", "POSTGRESQL"),
-        ("greenplum", "POSTGRESQL"),
-        ("snowflake", "SNOWFLAKE"),
-        ("sqlite", "ANSI_SQL"),
-        ("athena", "ANSI_SQL"),
-        ("hive", "HIVE"),
-        ("spark", "HIVE"),
-        ("mssql", "MSSQL"),
-        ("sqlserver", "MSSQL"),
-        ("hana", "HANA"),
-        ("dws", "DWS"),
-        ("  duckdb  ", "DUCKDB"),
-    ],
-)
-def test_semantic_modeling_template_maps_dialect_to_engine_enum(datasource_dialect: str, expected_dialect: str):
+@pytest.mark.parametrize("authoring_scope", ["datasets", "full"])
+def test_semantic_modeling_asks_for_the_comparisons_of_metrics_only(authoring_scope):
     text = get_prompt_manager().render_template(
-        template_name="semantic_modeling_system",
-        authoring_scope="full",
-        current_datasource="warehouse",
-        current_datasource_dialect=datasource_dialect,
-        kind_subdir="subject/semantic_models/warehouse",
-        has_ask_user_tool=False,
+        template_name="semantic_modeling_system", authoring_scope=authoring_scope
     )
-    assert "write `expression.sql` in Ossie SQL" in text
-    if expected_dialect == "ANSI_SQL":
-        # Planner v2 sends an ANSI_SQL entry to any warehouse as written: a
-        # type with no dialect of its own writes expression.sql only.
-        assert "nonportable_dialects" not in text
-    else:
-        assert f"`nonportable_dialects` entry with dialect `{expected_dialect}`" in text
-    assert 'scope="all"' in text
-    assert 'scope="semantic_model"' in text
-    assert "<required_skill>" in text
+    assert "`dosi-modeling` skill" in text
+    assert "Validate the final model with `validate` after the last mutation." in text
+    assert ("which metrics were compared, with what" in text) is (authoring_scope == "full")
 
 
 def test_semantic_modeling_stops_after_covered_metric_queries_or_cancelled_reviews():

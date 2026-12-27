@@ -19,6 +19,7 @@ import yaml
 from datus.storage.embedding_models import get_metric_embedding_model
 from datus.storage.metric.store import MetricStorage, metric_definition_conflict
 from datus.storage.vector.metric_lookup import create_postgres_metric_indexes
+from datus.utils.exceptions import DatusException
 
 
 def test_postgres_base_measure_names_match_native_catalog_only_for_the_same_dependencies():
@@ -1343,7 +1344,7 @@ class TestMetricRAGScopeReads:
         fresh = ContextSearchTools(real_agent_config, sub_agent_name="metric_reader")
         assert fresh.has_metrics is False
         assert "search_metrics" not in {tool.name for tool in fresh.available_tools()}
-        with pytest.raises(ValueError, match="scope"):
+        with pytest.raises(DatusException, match="scope"):
             fresh.metric_rag.search_all_metrics()
 
         assert tree.rename(["ArchivedFinance"], ["Finance"]) is True
@@ -1372,7 +1373,7 @@ class TestMetricRAGScopeReads:
                 started = entered.wait(5)
                 assert started is True
                 assert rag.storage.subject_tree.rename(["Finance"], ["ArchivedFinance"]) is True
-                with pytest.raises(ValueError, match="scope"):
+                with pytest.raises(DatusException, match="scope"):
                     rag.search_all_metrics()
             finally:
                 release.set()

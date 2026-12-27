@@ -218,17 +218,17 @@ and usage in the failed result and session; reasoning is not returned as the ans
 and incomplete tool calls are not executed. Datus does not automatically retry these
 runs. Continue with the existing session when more output is needed.
 
-Tools own their result sizes. Agent calls to `list_tables`, `list_databases`,
-`list_schemas`, `query_metrics` and `select_records` default to 200 items per
-page; `query_lineage` defaults to 100. `page_size` is caller-controlled with no
-hard maximum. Continue directory/lineage results with the original tool,
-`snapshot_id`, `offset` and (for lineage) `section`. Continue metric/record
-results with the original tool, `result_id` and `offset`; this reads the cached
-rows without rerunning SQL. For catalog/lineage pages with `has_more=true`, use
+Tools own their result sizes. Agent calls to `list_tables`, `list_databases` and
+`list_schemas` default to 200 items per page; `query_lineage` defaults to 100.
+`page_size` is caller-controlled with no hard maximum. Continue
+directory/lineage results with the original tool, `snapshot_id`, `offset` and
+(for lineage) `section`. `query_metrics` and `select_records` have no pages: a
+long answer is shortened and says how many rows there are; narrow the query to
+read the others. For catalog/lineage pages with `has_more=true`, use
 `offset=extra.next_offset`; `extra.offset` identifies the current page. Business
 `limit` remains independent of page size.
 Direct Python/MCP calls without pagination arguments retain their existing
-complete catalog/graph or compressed query preview. `execute_sql` and
+complete catalog/graph. `execute_sql` and
 `execute_reference_template` keep their existing compression.
 
 There is no `read_tool_result` tool or generic result projection. Historical

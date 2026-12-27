@@ -26,6 +26,7 @@ from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.semantic_plan_file_tools import SEMANTIC_PLAN_CANCELLED_OUTCOME
 from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.registry.contracts import tool_contract, tool_definition
+from datus.tools.skill_tools.skill_config import MODELING_SKILL
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
@@ -162,7 +163,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
 
     defer_model_output = True
     NODE_NAME = "semantic_modeling"
-    INCLUDE_OSI_CORE_SPEC = True
+    REQUIRED_SKILLS = MODELING_SKILL
     result_class = SemanticModelingNodeResult
 
     def __init__(
@@ -217,7 +218,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             "semantic_model_workspace",
             "semantic_model_editing_tools",
             "semantic_plan_file_tool",
-            "semantic_verification_tools",
         ):
             setattr(self, name, getattr(self.authoring_session, name))
         self.tools = self.authoring_session.available_tools()
@@ -422,7 +422,7 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 error=error,
                 tokens_used=self._extract_total_tokens(ctx.get_run_actions()),
             )
-        if outcome := self.authoring_session.repeat_failure_outcome(self.execution_mode):
+        if outcome := self.authoring_session.repeat_failure_outcome():
             return SemanticModelingNodeResult(**outcome, tokens_used=self._extract_total_tokens(ctx.get_run_actions()))
         response_content = ctx.response_content
         if isinstance(response_content, str) and not response_content.strip():
@@ -513,9 +513,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             status=status,
             blocker_code=payload.get("blocker_code"),
             skip_reason=payload.get("skip_reason"),
-            business_validation=self.generation_evidence.business_verification_summary(
-                self.osi_target_state.selected_path or ""
-            ),
         )
 
     def _target_was_mutated(self) -> bool:

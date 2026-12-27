@@ -520,9 +520,7 @@ class TestPromptTemplateSandbox:
         assert manager.render_template("blocks", "1.0", flag=True) == "start\nkept\nend"
 
     def test_macro_import_still_resolves(self, tmp_path):
-        """The loader must survive the swap: three shipped templates use
-        ``{% import %}`` to call macros from _osi_dialect_map.j2.
-        """
+        """A template may import the macros of another one."""
         manager = _make_manager(tmp_path, path_manager=DatusPathManager(tmp_path / "tenant_home"))
         (manager.default_templates_dir / "_macros.j2").write_text(
             "{% macro shout(word) %}{{ word|upper }}{% endmacro %}", encoding="utf-8"

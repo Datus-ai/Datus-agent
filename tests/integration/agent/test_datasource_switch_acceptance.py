@@ -19,12 +19,14 @@ from datus.storage.metric.store import MetricRAG
 from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.tools.func_tool.context_search import ContextSearchTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.subagent_policy import tool_reference
 from datus.utils.exceptions import DatusException
 from datus.utils.path_manager import reset_path_manager
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, product_config, tool_call
 from tests.integration.agent.test_semantic_modeling_agentic import (
+    _call,
     _catalog_names,
+    _metric_value,
     _orders_dataset,
     _revenue_metric,
     _use_deterministic_embeddings,
@@ -32,6 +34,10 @@ from tests.integration.agent.test_semantic_modeling_agentic import (
 )
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.timeout(60), pytest.mark.usefixtures("restore_storage_defaults")]
+
+
+def _revenue(node, **arguments):
+    return _metric_value(node, "revenue", **arguments)
 
 
 @pytest.mark.asyncio
@@ -153,27 +159,15 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             assert node.result.semantic_models == [target]
             assert (Path(config.project_root) / target).is_file()
             assert not list(config.path_manager.semantic_model_path("source_a").glob("*.yml"))
-            assert _catalog_names(node.semantic_tools.list_metrics().result) == {"revenue"}
-            catalog = node.semantic_tools.list_metrics(datasource="source_b")
-            assert catalog.success == 1, catalog.error
-            assert _catalog_names(catalog.result) == {"revenue"}
-            detail = node.semantic_tools.get_metric("revenue", datasource="source_b")
+            for arguments in ({}, {"datasource": "source_b"}):
+                catalog = _call(node, "list_metrics", **arguments)
+                assert catalog.success == 1, catalog.error
+                assert _catalog_names(catalog.result) == {"revenue"}
+                assert _revenue(node, **arguments) == 777
+            detail = _call(node, "get_metric", name="revenue", datasource="source_b")
             assert detail.success == 1, detail.error
             assert "orders" in detail.result
             assert MetricRAG(config, datasource_id="source_a").get_metrics_size() == 0
-            result = node.semantic_tools.query_metrics(metrics=["revenue"], datasource="source_b")
-            assert result.success == 1, result.error
-            cached = node.semantic_tools.get_cached_query_metrics_result(
-                parse_query_result_text(result.result).result_id
-            )
-            page = node.semantic_tools.get_query_metrics_result(
-                parse_query_result_text(result.result).result_id, datasource="source_b"
-            )
-            assert page.success == 1, page.error
-            assert page.result["csv"] == cached["csv"]
-            rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-            assert len(rows) == 1
-            assert float(rows[0]["revenue"]) == 777
 
             # A fresh Chat turn on A can explicitly read B without changing its default.
             DatasourceCommands(cli).cmd("source_a")
@@ -186,15 +180,13 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             assert subjects.list_subject_tree().result == {}
 
             chat_metrics = SemanticTools(
-                config, sub_agent_name="chat", enforce_metric_scope=True, initialize_runtime=False
+                config,
+                sub_agent_name="chat",
+                tool_groups=("query",),
+                enforce_metric_scope=True,
+                initialize_runtime=False,
             )
-            cross = chat_metrics.query_metrics(metrics=["revenue"], datasource="source_b")
-            assert cross.success == 1, cross.error
-            result_id = parse_query_result_text(cross.result).result_id
-            assert not chat_metrics.get_query_metrics_result(result_id).success
-            other_page = chat_metrics.get_query_metrics_result(result_id, datasource="source_b")
-            assert other_page.success == 1, other_page.error
-            assert other_page.result["csv"] == page.result["csv"]
+            assert _revenue(SimpleNamespace(semantic_tools=chat_metrics), datasource="source_b") == 777
             assert config.current_datasource == "source_a"
     finally:
         reset_path_manager()
@@ -250,7 +242,7 @@ async def test_ask_metrics_single_source_request(tmp_path, monkeypatch, tools):
                 assert "datasource" not in schemas[name].get("required", [])
             metric = next(t for t in reader.tools if t.name == "get_metric")
             forged = await metric.on_invoke_tool(None, json.dumps({"name": "revenue", "datasource": "orders_db"}))
-            assert not forged["success"] and "Unsupported parameters" in forged["error"]
+            assert not forged["success"] and forged["error"].startswith("error unknown_datasource\n")
     finally:
         reset_path_manager()
 
@@ -341,37 +333,30 @@ def test_gen_sql_table_routing_does_not_grant_metric_access(sales_reader, node_n
     assert sql.success == 1, sql.error
     assert float(next(csv.DictReader(io.StringIO(sql.result["compressed_data"])))["total"]) == 777
 
-    for result in (
-        node.context_search_tools.search_metrics("revenue", datasource="west"),
-        node.semantic_tools.query_metrics(metrics=["revenue"], datasource="west"),
-    ):
-        assert result.success == 0 and "outside the subject scope" in result.error
-    metric = node.semantic_tools.query_metrics(metrics=["revenue"])
-    assert metric.success == 1, metric.error
-    assert float(next(csv.DictReader(io.StringIO(parse_query_result_text(metric.result).csv)))["revenue"]) == 111
+    search = node.context_search_tools.search_metrics("revenue", datasource="west")
+    assert search.success == 0 and "outside the subject scope" in search.error
+    query = _call(node, "query_metrics", metrics=["revenue"], datasource="west")
+    assert query.success == 0 and query.error.startswith("error unknown_datasource\n")
+    assert _revenue(node) == 111
 
 
 def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
     reader = sales_reader
     config = reader.agent_config
     for ds, expected in (("east", 111), ("west", 777), ("east", 111)):
-        result = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource=ds)
-        assert result.success == 1, result.error
-        page = parse_query_result_text(result.result)
-        rows = list(csv.DictReader(io.StringIO(page.csv)))
-        assert [float(row["revenue"]) for row in rows] == [expected]
+        assert _revenue(reader, datasource=ds) == expected
     assert config.current_datasource == "east"
     schemas = {tool.name: tool.params_json_schema for tool in reader.tools}
     for name in (
-        "list_subject_tree",
-        "get_metric",
-        "search_metrics",
         "query_metrics",
         "list_metrics",
+        "get_metric",
         "get_dataset",
         "attribute_metrics",
         "attribute_dimensions",
     ):
+        assert "datasource" in schemas[name]["properties"], name
+    for name in ("list_subject_tree", "search_metrics"):
         options = schemas[name]["properties"]["datasource"]["anyOf"]
         assert {"type": "null"} in options
         assert next(opt for opt in options if opt["type"] == "string")["enum"] == ["east", "west"]
@@ -384,8 +369,8 @@ def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
         tree = reader.list_subject_tree(datasource=ds)
         assert tree.success == 1, tree.error
         assert tree.result["entries"] == [{"path": [ds, "orders"], "metrics": ["revenue"]}]
-    denied_query = reader.semantic_tools.query_metrics(metrics=["revenue"], datasource="private_source")
-    assert denied_query.success == 0 and "outside the subject scope" in denied_query.error
+    denied_query = _call(reader, "query_metrics", metrics=["revenue"], datasource="private_source")
+    assert denied_query.success == 0 and denied_query.error.startswith("error unknown_datasource\n")
     denied = reader.list_subject_tree(datasource="private_source")
     assert denied.success == 0 and "outside the subject scope" in denied.error
     assert reader.list_subject_tree().result["entries"] == [{"path": ["east", "orders"], "metrics": ["revenue"]}]
@@ -393,16 +378,11 @@ def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
 
 def test_ask_metrics_refreshes_metric_catalog_on_switch(sales_reader):
     reader = sales_reader
-    first = reader.semantic_tools.query_metrics(metrics=["revenue"])
-    assert first.success == 1, first.error
-    result_id = parse_query_result_text(first.result).result_id
+    assert _revenue(reader) == 111
     reader.agent_config.current_datasource = "west"
     reader._prepare_turn_tools()
     assert reader.list_subject_tree().result["entries"] == [{"path": ["west", "orders"], "metrics": ["revenue"]}]
-    assert not reader.semantic_tools.query_metrics(result_id=result_id).success
-    page = reader.semantic_tools.query_metrics(metrics=["revenue"])
-    assert page.success == 1, page.error
-    assert float(next(csv.DictReader(io.StringIO(parse_query_result_text(page.result).csv)))["revenue"]) == 777
+    assert _revenue(reader) == 777
 
 
 @pytest.mark.asyncio
@@ -422,20 +402,24 @@ async def test_ask_metrics_rechecks_startup_on_source_change(sales_reader, monke
     reader.input = AskMetricsNodeInput(user_message="Revenue?", datasource="west")
     await reader._before_stream(None)
     reader._prepare_turn_tools()
-    page = reader.semantic_tools.query_metrics(metrics=["revenue"])
-    assert page.success == 1, page.error
-    assert float(next(csv.DictReader(io.StringIO(parse_query_result_text(page.result).csv)))["revenue"]) == 777
+    assert _revenue(reader) == 777
 
     reader.input = AskMetricsNodeInput(user_message="Revenue?", datasource="east")
-    await reader._before_stream(None)
     with pytest.raises(DatusException, match="east offline"):
-        reader._prepare_turn_tools()
+        await reader._before_stream(None)
 
 
 def test_ask_metrics_search_follows_pinned_turn_source(sales_reader):
     reader = sales_reader
     reader.agent_config.set_runtime_db_context(datasource="west")
     reader._prepare_turn_tools()
+    # The turn mounts what the agent type is documented to have: the engine's own tools for metrics.
+    supported = tool_reference("ask_metrics")
+    mounted = [tool.name for tool in reader.tools]
+    metric_tools = {name for name in mounted if reader.tool_registry.get(name) == "semantic_tools"}
+    assert metric_tools == set(supported["tool_types"]["semantic_tools"]["tools"])
+    assert {f"semantic_tools.{name}" for name in metric_tools} <= set(supported["default_tools"])
+    assert _revenue(reader) == 777
     result = reader.context_search_tools.search_metrics("revenue")
     assert result.success == 1, result.error
     assert [row["subject_path"] for row in result.result] == [["west", "orders"]]
@@ -448,9 +432,7 @@ def _check_west_metrics(reader, pinned):
     message = reader._build_enhanced_message(reader.input)
     assert "Current datasource: west" in message and "database: warehouse_west" in message
     assert reader.list_subject_tree().result["entries"] == [{"path": ["west", "orders"], "metrics": ["revenue"]}]
-    metric = reader.semantic_tools.query_metrics(metrics=["revenue"])
-    assert metric.success == 1, metric.error
-    assert float(next(csv.DictReader(io.StringIO(parse_query_result_text(metric.result).csv)))["revenue"]) == 777
+    assert _revenue(reader) == 777
     assert reader.agent_config.current_datasource == "east"
 
 
@@ -542,9 +524,11 @@ def test_ask_metrics_denies_revoked_default(sales_reader, revocation):
         search.search_metrics("revenue"),
         search.search_reference_sql("orders"),
         search.get_reference_sql(["east"], "orders"),
-        reader.semantic_tools.get_dataset("orders"),
     ):
         assert not result.success and "outside the subject scope" in result.error
+    for name, arguments in (("get_dataset", {"name": "orders"}), ("query_metrics", {"metrics": ["revenue"]})):
+        denied = _call(reader, name, **arguments)
+        assert not denied.success and denied.error.startswith("error unknown_datasource\n")
 
 
 @pytest.mark.asyncio
@@ -571,48 +555,23 @@ async def test_ask_metrics_rejects_unbound_turn_before_model_request(sales_reade
     assert f"Datasource '{denied}' is outside the subject scope" in reader.result.error
 
 
-def test_ask_metrics_attribution_uses_requested_model(sales_reader):
-    tools = sales_reader.semantic_tools
-    periods = dict(
-        metric="revenue",
-        baseline_start="2024-01-01",
-        baseline_end="2024-02-01",
-        current_start="2024-02-01",
-        current_end="2024-03-01",
-    )
-    for name in ("attribute_metrics", "attribute_dimensions"):
-        tool = next(tool for tool in sales_reader.tools if tool.name == name)
-        assert "datasource" in tool.params_json_schema["properties"]
-    for fn, args in ((tools.attribute_metrics, {}), (tools.attribute_dimensions, {"dimensions": ["orders.region"]})):
-        for source, expected in (("west", "700 → 77"), (None, "37 → 74")):
-            result = fn(**periods, **args, datasource=source)
-            assert result.success == 1, result.error
-            assert expected in result.result
-        denied = fn(**periods, **args, datasource="private_source")
-        assert denied.success == 0 and "outside the subject scope" in denied.error
+@pytest.mark.parametrize(
+    "name, arguments", [("attribute_metrics", {}), ("attribute_dimensions", {"dimensions": ["orders.region"]})]
+)
+def test_ask_metrics_attribution_uses_requested_model(sales_reader, name, arguments):
+    arguments = {
+        "metric": "revenue",
+        "baseline": {"start": "2024-01-01", "end": "2024-02-01"},
+        "current": {"start": "2024-02-01", "end": "2024-03-01"},
+        **arguments,
+    }
+    for source, expected in (({"datasource": "west"}, "700 → 77"), ({}, "37 → 74")):
+        result = _call(sales_reader, name, **arguments, **source)
+        assert result.success == 1, result.error
+        assert expected in result.result
+    denied = _call(sales_reader, name, **arguments, datasource="private_source")
+    assert denied.success == 0 and denied.error.startswith("error unknown_datasource\n")
     assert sales_reader.agent_config.current_datasource == "east"
-
-
-def test_ask_metrics_pages_keep_source(sales_reader):
-    query = sales_reader.semantic_tools.query_metrics
-    result = query(datasource="west", metrics=["revenue"], dimensions=["orders.region"], page_size=1)
-    assert result.success == 1, result.error
-    first = parse_query_result_text(result.result)
-    assert first.row_count == 2 and first.shown_rows == 1
-    continuation = dict(result_id=first.result_id, offset=1, page_size=1)
-    for source in (None, "east"):
-        wrong = query(datasource=source, **continuation)
-        assert wrong.success == 0 and "Unknown or expired" in wrong.error
-    result = query(datasource="west", **continuation)
-    assert result.success == 1, result.error
-    second = parse_query_result_text(result.result)
-    assert second.result_id == first.result_id and second.shown_rows == 1
-    assert sorted(float(next(csv.DictReader(io.StringIO(page.csv)))["revenue"]) for page in (first, second)) == [
-        77,
-        700,
-    ]
-    assert "Repeat the original `datasource`" in sales_reader._get_system_prompt()
-    assert "Repeat the original datasource" in query.__doc__
 
 
 def test_ask_metrics_tree_does_not_read_reference_sql(sales_reader, monkeypatch):

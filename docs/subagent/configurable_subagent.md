@@ -276,7 +276,7 @@ agent:
         - semantic_tools.bind_osi_semantic_model_target
         - semantic_tools.upsert_osi_datasets
         - semantic_tools.upsert_osi_metrics
-        - semantic_tools.validate_semantic
+        - semantic_tools.validate
         - semantic_tools.write_semantic_model_plan_file
         - filesystem_tools.read_file
       scoped_context:
@@ -299,14 +299,14 @@ A private runtime uses the injected host by duck typing, with no `datus` import
 or shared SDK. Existing `host.call_tool(tool_id, arguments)` calls invoke only
 selected native tools through ordinary permissions. Semantic target inventory,
 selection and edits additionally honor `project_files`. The required
-`dosi-semantic-authoring` specification is injected by the host; its references
+`dosi-modeling` specification is injected by the host; its references
 are read-only runtime documentation, separate from business file grants.
 
 ```python
 async def finalize(self, result, context):
     # prepare_turn starts isolation with await host.semantic_authoring.begin_draft().
     # Prepare UID before validating the exact document. These methods return
-    # the complete document, model path, revision and business-validation data.
+    # the complete document, model path and revision.
     await self.host.semantic_authoring.prepare()
     checked = await self.host.semantic_authoring.validate()
     # files contains project-relative ontology/mapping paths and UTF-8 text.

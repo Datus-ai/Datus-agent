@@ -22,6 +22,7 @@ execution:
       targets:
         - tests/unit_tests/agent/node/test_agentic_node_skills.py
         - tests/unit_tests/agent/node/test_skill_creator_agentic_node.py
+        - tests/unit_tests/prompts/test_engine_language_stays_in_the_engine.py
         - tests/unit_tests/tools/skill_tools/
     - id: datasource-skill
       paths: [datus/resources/skills/gen-datasource/]

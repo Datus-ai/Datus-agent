@@ -35,12 +35,14 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 from agents import FunctionTool
+from pydantic import BaseModel
 
 from datus.schemas.action_history import ActionHistory
 from datus.schemas.analysis_artifacts import QueryBrief, SubjectRefs
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.storage.semantic_model.artifact_file import path_mutation_lock, windows_file_lock
 from datus.tools.func_tool.base import trans_to_function_tool
+from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -430,7 +432,32 @@ def write_query_brief(
         return f"Failed to write query brief: {exc}"
 
 
-def coerce_uses_arg(uses: Any) -> SubjectRefs:
+def with_metric_paths(metrics: Any, semantic_tools: Any, datasource: str = "") -> Any:
+    """Complete the metrics an agent named with the path the subject library has for each.
+
+    A path the agent gave only tells several metrics of one name apart. An entry that names
+    no metric is left as it is, for the schema to refuse.
+    """
+    if semantic_tools is None or not isinstance(metrics, list):
+        return metrics
+    completed = []
+    for metric in metrics:
+        entry = metric.model_dump(exclude_none=True) if isinstance(metric, BaseModel) else metric
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            given = entry.get("path")
+            try:
+                path = semantic_tools.metric_subject_path(entry["name"], given, datasource)
+            except DatusException as exc:
+                raise ValueError(exc.detail) from exc
+            if path:
+                entry = {**entry, "path": path}
+            elif not given:
+                raise ValueError(f"the subject library has no metric {entry['name']!r} for this data source")
+        completed.append(entry)
+    return completed
+
+
+def coerce_uses_arg(uses: Any, semantic_tools: Any = None, datasource: str = "") -> SubjectRefs:
     """Normalize an LLM-supplied ``uses`` argument into a :class:`SubjectRefs`.
 
     The tool framework deserializes function args from the LLM as plain
@@ -457,6 +484,8 @@ def coerce_uses_arg(uses: Any) -> SubjectRefs:
         return uses
     if not isinstance(uses, dict):
         raise ValueError(f"uses must be a JSON object; got {type(uses).__name__}")
+    if uses.get("metrics"):
+        uses = {**uses, "metrics": with_metric_paths(uses["metrics"], semantic_tools, datasource)}
     try:
         return SubjectRefs.model_validate(uses)
     except Exception as exc:

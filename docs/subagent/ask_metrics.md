@@ -72,7 +72,7 @@ graph LR
     B --> C{Direct metric match?}
     C -->|Yes| D[Use metric name and path]
     C -->|No| E[Search metrics]
-    D --> F[Get dimensions when needed]
+    D --> F[Read the metric's definition]
     E --> F
     F --> G[Query metrics]
     G --> H{Attribution question?}
@@ -85,11 +85,9 @@ Key behavior:
 
 - Direct subject-tree matches are preferred over search.
 - `search_metrics` is used only when the subject tree is missing, partial, or ambiguous.
-- `get_metric` is called for each metric before it is queried. It states how the metric is computed (`expr`), the datasets it reads and can be grouped by, its parameters, and its time grains.
-- `get_dataset` is called for every dataset a query reads. Dataset and field descriptions hold conventions every query on it follows, such as a snapshot's version day or what a code value means.
-- Grouping and filtering names are `dataset.field`, with the field name `get_dataset` shows.
-- `query_metrics` is the primary tool for metric values.
-- Change explanation and contribution questions use `attribute_metrics` to split a change over the inputs of the metric's formula, and `attribute_dimensions` to split it over the groups of one or more dimensions (one call per dimension to compare dimensions; several dimensions in one call drill down in order).
+- Finding, querying, and reading metrics follow `dosi-query`, the skill that comes with Dosi. Its text is always in the agent's instructions.
+- `query_metrics` is the primary tool for metric values. A calculation over existing metrics that is not a metric itself, such as a ratio of two of them, can be written in the query; the answer says that the calculation is the query's own. It is made of metrics only: a query that aggregates a field of a dataset directly is refused.
+- Change explanation and contribution questions load the `dosi-attribution` skill and use `attribute_metrics` and `attribute_dimensions`.
 - Raw SQL tools are not part of the default AskMetrics surface.
 
 ## Default Tools
@@ -98,15 +96,20 @@ Key behavior:
 |------|---------|
 | `context_search_tools.search_metrics` | Find candidate metrics when direct subject-tree matching is not enough |
 | `context_search_tools.list_subject_tree` | List metric subject paths when the startup subject tree is too large to inline |
-| `semantic_tools.list_metrics` | Enumerate executable metrics from Dosi |
-| `semantic_tools.get_metric` | Describe one metric: how it is computed, the datasets it reads and can be grouped by, its parameters, and its time grains |
-| `semantic_tools.get_dataset` | Describe one dataset: its fields with their definitions, fixed fields, time field, and relationships |
+| `semantic_tools.list_models` | List the semantic models, in a project that has several |
+| `semantic_tools.list_metrics` | List the executable metrics |
+| `semantic_tools.get_metric` | One metric's definition, and what a query of it can use |
+| `semantic_tools.list_datasets` | List the datasets |
+| `semantic_tools.get_dataset` | One dataset's fields and relationships |
 | `semantic_tools.query_metrics` | Query metric values |
 | `semantic_tools.attribute_metrics` | Explain a metric's change through its formula: how much each input contributed |
-| `semantic_tools.attribute_dimensions` | Explain a metric's change by the groups of its dimensions: how much each group contributed |
+| `semantic_tools.attribute_dimensions` | Explain a metric's change by groups: how much each group contributed |
+| `load_skill` | Load `dosi-attribution` when a question asks why a metric changed |
 | `filesystem_tools.read_file` | Read relevant project business definitions or background |
 | `filesystem_tools.glob` | Locate relevant project files |
 | `filesystem_tools.grep` | Search project files for specific business terms |
+
+The `semantic_tools` entries are Dosi's own tools. Their parameters and answers are described in the [Dosi documentation](https://dosi.datus.ai/mcp/).
 
 File exploration is optional for any question when business scope or interpretation needs more context. AskMetrics first reuses supplied knowledge and metric/dataset descriptions; a simple query with enough context proceeds without a file lookup. Attribution may benefit from business definitions or operational records, but does not require a file-discovery step. When using project documents, AskMetrics cites their paths and distinguishes measured contributions from business hypotheses.
 
@@ -159,6 +162,8 @@ When `system_prompt` is omitted, Datus first looks for a prompt template matchin
 `tools` can be a comma-separated string or a list. An explicit allowlist replaces the defaults; the three file tools are not appended automatically. To enable project-file access in an existing custom allowlist, add the desired `filesystem_tools.read_file`, `filesystem_tools.glob`, and `filesystem_tools.grep` entries alongside its metric tools. Custom agents can also opt into other user-facing tool categories when needed.
 
 For existing custom tool lists, remove `context_search_tools.get_metrics`. Use `semantic_tools.get_metric` when the metric definition is needed; `context_search_tools.search_metrics` remains available for discovery.
+
+`skills` replaces the skills the agent can load on demand. An empty string turns the loader off; `dosi-query` stays in the instructions.
 
 ## When Not To Use AskMetrics
 

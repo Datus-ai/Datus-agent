@@ -83,7 +83,6 @@ NIGHTLY_OPTIONAL_CLOUD_IGNORES=(
   --ignore tests/integration/adapters/test_trino.py
   --ignore tests/integration/tools/test_dosi_hive.py
   --ignore tests/integration/tools/hs2
-  --ignore tests/integration/tools/test_hana_semantic_verification.py
   --ignore tests/integration/agent/test_hana_chat_agentic.py
 )
 

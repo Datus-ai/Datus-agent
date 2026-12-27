@@ -29,8 +29,7 @@ from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEdit
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_contract, tool_definition
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
-from datus.utils.exceptions import DatusException
+from datus.tools.registry.dosi_catalog import dosi_tools
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -47,12 +46,9 @@ SemanticBlockerCode = Literal[
     "semantic_model_inline_in_mapping",
 ]
 DeliveryRevision = tuple[str | None, str | None, tuple[str, ...], str | None, bool]
-_READ_TOOLS = frozenset({"query_metrics", "get_metric", "list_metrics"})
-_TARGET_REQUIRED_TOOLS = frozenset({"validate_semantic", "verify_semantic_outputs"})
+#: The engine's tools the authoring agent is given.
+AUTHORING_TOOL_GROUPS = ("browse", "query", "compile", "modeling", "materialization")
 _REPEAT_BLOCK_LIMIT = 3
-_DETERMINISTIC_CATALOG_CODES = frozenset(
-    {"unknown_metric", "no_semantic_model_files", "ambiguous_semantic_catalog", "metric_outside_scope"}
-)
 _FailureKey = tuple[str, str, Hashable]
 
 
@@ -70,7 +66,6 @@ AUTHORING_TOOL_NAMES = frozenset(
         "delete_osi_datasets",
         "upsert_osi_metrics",
         "delete_osi_metrics",
-        "verify_semantic_outputs",
     }
 )
 AUTHORING_MUTATION_TOOL_IDS = frozenset(
@@ -85,8 +80,12 @@ AUTHORING_MUTATION_TOOL_IDS = frozenset(
 
 
 def requests_semantic_authoring(selections: list[str]) -> bool:
-    """Recognize explicit authoring tools, including unambiguous short names."""
-    return any(name.rsplit(".", 1)[-1] in AUTHORING_TOOL_NAMES for name in selections)
+    """Recognize explicit authoring tools, including unambiguous short names.
+
+    A name whose tool is gone counts as well: a saved agent keeps the checks it was written with.
+    """
+    names = {name.rsplit(".", 1)[-1] for name in selections}
+    return bool(names & AUTHORING_TOOL_NAMES) or "verify_semantic_outputs" in names
 
 
 def missing_semantic_target_guidance(available_tools: set[str], *, for_mutation: bool = False) -> str:
@@ -144,7 +143,6 @@ class SemanticAuthoringSession:
         self.filesystem_func_tool = None
         self.semantic_model_workspace = None
         self.semantic_model_editing_tools = None
-        self.semantic_verification_tools = None
         self.semantic_plan_file_tool = SemanticPlanFileTools(
             agent_config.project_root,
             path_allowed=path_allowed,
@@ -178,7 +176,6 @@ class SemanticAuthoringSession:
         caller's real project, matching the permission hook's file resolution.
         """
         from datus.tools.func_tool.database import DBFuncTool
-        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
         self._runtime_db_context = runtime_db_context
         self.osi_target_tools.integrity_config = database_config if database_config is not None else self.agent_config
@@ -188,9 +185,9 @@ class SemanticAuthoringSession:
                 sub_agent_name=self.node_name,
                 generation_evidence=self.generation_evidence,
                 runtime_db_context_provider=runtime_db_context,
-                warehouse_dry_run_provider=self.warehouse_dry_run,
                 semantic_model_path_provider=lambda: self.osi_target_state.selected_path,
                 semantic_metric_names_provider=self.validation_metric_names,
+                tool_groups=AUTHORING_TOOL_GROUPS,
                 initialize_runtime=self.path_allowed is None,
                 enforce_metric_scope=self.path_allowed is not None,
                 path_allowed=self.path_allowed,
@@ -233,25 +230,11 @@ class SemanticAuthoringSession:
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
-        if self.authoring_scope == "full":
-            self.semantic_verification_tools = SemanticVerificationTools(
-                self.db_func_tool,
-                self.semantic_tools,
-                self.generation_evidence,
-                lambda: self.osi_target_state.selected_path,
-                authoring_precondition=lambda path: self._target_precondition(
-                    "verify_semantic_outputs", semantic_model_file=path
-                ),
-            )
 
     def available_tools(self) -> list[Any]:
         tools = []
         if self.semantic_tools is not None:
-            tools.extend(
-                t
-                for t in self.semantic_tools.available_tools()
-                if t.name in {"get_metric", "query_metrics", "validate_semantic"}
-            )
+            tools.extend(self.semantic_tools.available_tools())
         tools.append(trans_to_function_tool(self.list_existing_osi_semantic_models))
         delivery_tool = trans_to_function_tool(self.submit_semantic_delivery)
         delivery_tool.__datus_tool_local_only__ = True
@@ -267,8 +250,6 @@ class SemanticAuthoringSession:
                 if self.authoring_scope != "datasets" or t.name not in {"upsert_osi_metrics", "delete_osi_metrics"}
             )
         tools.extend(self.semantic_plan_file_tool.available_tools())
-        if self.semantic_verification_tools is not None:
-            tools.extend(self.semantic_verification_tools.available_tools())
         return [self.mount_read_boundary(tool) for tool in tools]
 
     def _target_revision(self) -> tuple[str, str] | None:
@@ -279,14 +260,12 @@ class SemanticAuthoringSession:
         """Apply the authoring contract to a model-facing tool instance."""
         identity = tool_definition(tool).tool_id
         name = tool.name
-        if identity != f"semantic_tools.{name}" or name not in _READ_TOOLS | _TARGET_REQUIRED_TOOLS:
+        if identity != f"semantic_tools.{name}" or name not in dosi_tools():
             return tool
         mounted = copy(tool)
         note = (
-            "In semantic authoring, before selecting a target this reads existing authorized models in the active "
-            "datasource. Once a target is selected, it reads only that target draft."
-            if name in _READ_TOOLS
-            else "Supply semantic_model_file to resolve an existing model, or omit it to use the active target."
+            "In semantic authoring this reads the existing models until a target is selected, "
+            "and from then on only the draft of the target."
         )
         mounted.description = f"{tool.description}\n\n{note}"
 
@@ -298,28 +277,13 @@ class SemanticAuthoringSession:
                 return await tool.on_invoke_tool(context, arguments)
             if self.repeat_limit_failure is not None:
                 return self.repeat_limit_failure.model_dump(mode="json")
-            datasource = args.get("datasource")
-            key = await asyncio.to_thread(self._failure_key, identity, args, datasource)
+            key = await asyncio.to_thread(self._failure_key, identity, args)
             if key is not None and (previous := self._failed_calls.get(key)) is not None:
                 return self._record_failure(key, previous).model_dump(mode="json")
             result = await tool.on_invoke_tool(context, arguments)
             if isinstance(result, dict) and not result.get("success"):
                 data = result.get("result")
-                # A load error can clear without changing the model or catalog revision.
-                if (
-                    isinstance(data, dict)
-                    and data.get("code") != "model_load_error"
-                    and (
-                        data.get("attempt") == 1
-                        or (
-                            name in _READ_TOOLS
-                            and (
-                                data.get("error_type") == "semantic_validation_error"
-                                or data.get("code") in _DETERMINISTIC_CATALOG_CODES
-                            )
-                        )
-                    )
-                ):
+                if isinstance(data, dict) and data.get("attempt") == 1:
                     failure = FuncToolResult.model_validate(result)
                     return self._record_failure(key, failure).model_dump(mode="json")
             return result
@@ -327,36 +291,26 @@ class SemanticAuthoringSession:
         mounted.on_invoke_tool = invoke
         return mounted
 
-    def _target_precondition(
-        self, name: str, datasource: str | None = None, *, semantic_model_file: str = ""
-    ) -> FuncToolResult | None:
-        if semantic_model_file:
-            try:
-                self.osi_target_tools.resolve_target(semantic_model_file)
-            except (ValueError, OSError) as exc:
-                return FuncToolResult(success=0, error=str(exc), result={"code": "semantic_model_target_invalid"})
+    def _target_precondition(self, datasource: str | None = None) -> FuncToolResult | None:
+        """Why the selected target cannot be read now; without a target the existing models are read."""
         state = self.osi_target_state
         if state.selected is None:
-            if name in _READ_TOOLS:
-                return None
-            code = "semantic_model_required"
-            message = self._selection_guidance()
+            return None
+        active = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
+        if datasource and datasource != active:
+            code = "semantic_model_datasource_mismatch"
+            message = f"Use the selected semantic model's active datasource {active!r} or omit datasource."
         else:
-            active = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
-            if datasource and datasource != active:
-                code = "semantic_model_datasource_mismatch"
-                message = f"Use the selected semantic model's active datasource {active!r} or omit datasource."
-            else:
-                try:
-                    self._selected_osi_artifact()
-                    return None
-                except (RuntimeError, PermissionError) as exc:
-                    code = (
-                        "semantic_model_target_unwritten"
-                        if state.planned is not None and not state.artifact_sha256
-                        else "semantic_model_target_invalid"
-                    )
-                    message = str(exc)
+            try:
+                self._selected_osi_artifact()
+                return None
+            except (RuntimeError, PermissionError) as exc:
+                code = (
+                    "semantic_model_target_unwritten"
+                    if state.planned is not None and not state.artifact_sha256
+                    else "semantic_model_target_invalid"
+                )
+                message = str(exc)
         return FuncToolResult(
             success=0,
             error=message,
@@ -368,10 +322,9 @@ class SemanticAuthoringSession:
             return self._missing_target_guidance()
         return "No semantic model is selected for this turn. Supply the exact semantic model file."
 
-    def _failure_key(self, identity: str, args: dict[str, Any], datasource: str | None) -> _FailureKey | None:
+    def _failure_key(self, identity: str, args: dict[str, Any]) -> _FailureKey | None:
         canonical = json.dumps(args, sort_keys=True, separators=(",", ":"))
         context = json.dumps(self._runtime_db_context(), sort_keys=True)
-        catalog_read = identity.rsplit(".", 1)[-1] in _READ_TOOLS
         revision = self._target_revision()
         version: Hashable = (context, revision)
         if revision is not None:
@@ -390,27 +343,16 @@ class SemanticAuthoringSession:
                 allowed,
                 (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns) if stat else None,
             )
-        elif catalog_read:
-            try:
-                version = self.semantic_tools.visible_catalog_version(datasource)
-            except (DatusException, OSError, SemanticCoreException, TypeError, ValueError):
-                # A catalog we cannot inspect cannot establish a stable rejection.
-                return None
-        if catalog_read:
-            version = (version, self.semantic_tools.metric_scope_signature(datasource))
         return identity, canonical, version
 
     def _record_failure(self, key: _FailureKey | None, failure: FuncToolResult) -> FuncToolResult:
-        data = dict(failure.result or {})
+        data = dict(failure.result)
         previous = self._failed_calls.get(key) if key is not None else None
         attempt = previous.result["attempt"] + 1 if previous is not None else 1
-        cause = data.get("cause_code") or data.get("code") or data.get("error_type") or "semantic_authoring_error"
+        cause = data.get("cause_code") or data["code"]
         repeats = attempt - 1
         message = data.get("original_error") or failure.error
-        next_steps = data.get("next_steps") or [
-            data.get("hint") or "Check the metric names and arguments against the authorized model catalog."
-        ]
-        data.update(code=cause, attempt=attempt, repeat_blocked=bool(repeats), next_steps=next_steps)
+        data.update(code=cause, attempt=attempt, repeat_blocked=bool(repeats))
         if repeats and key is not None:
             data.update(code="semantic_authoring_repeat_blocked", cause_code=cause, original_error=message)
             logger.warning(
@@ -427,24 +369,14 @@ class SemanticAuthoringSession:
             self.repeat_limit_failure = result
         return result
 
-    def repeat_failure_outcome(self, execution_mode: str) -> dict[str, Any] | None:
+    def repeat_failure_outcome(self) -> dict[str, Any] | None:
         failure = self.repeat_limit_failure
         if failure is None:
             return None
-        changed = self.has_delivery_work()
-        blocked = (
-            execution_mode == "workflow" and failure.result["cause_code"] == "semantic_model_required" and not changed
-        )
         error = f"Semantic modeling stopped after repeated tool failures. {failure.result['original_error']}"
-        if changed:
+        if self.has_delivery_work():
             error = f"Semantic model delivery did not complete. {error}"
-        return {
-            "success": False,
-            "error": error,
-            "response": error,
-            "status": "blocked" if blocked else None,
-            "blocker_code": "semantic_model_required" if blocked else None,
-        }
+        return {"success": False, "error": error, "response": error}
 
     def begin_turn(self) -> None:
         self.semantic_plan_file_tool.reset_turn()
@@ -518,7 +450,8 @@ class SemanticAuthoringSession:
 
         Args:
             status: Use generated for validated work ready to publish, skipped for no change, or blocked for a target issue.
-            output: User-facing summary, skip explanation, or guidance for resolving the blocker.
+            output: User-facing summary with the metrics that were compared with a reference and those that were not,
+                skip explanation, or guidance for resolving the blocker.
             blocker_code: Required only for a blocked target outcome.
             skip_reason: Required only for a skipped outcome.
             knowledge_sources: Sources used to make the modeling decisions.
@@ -608,21 +541,6 @@ class SemanticAuthoringSession:
         names = self.generation_tools.extract_osi_metric_names(path)
         present, _ = self.osi_target_state.partition_touched_metrics(names)
         return present
-
-    def warehouse_dry_run(self, sql: str) -> dict[str, Any]:
-        if self.db_func_tool is None:
-            return {"status": "failed", "error": "Database connection is unavailable."}
-        runtime = self._runtime_db_context()
-        result = self.db_func_tool.read_query(
-            f"EXPLAIN {sql.rstrip(';')}", datasource=runtime.get("datasource", ""), database=runtime.get("database", "")
-        )
-        if not result.success:
-            return {"status": "failed", "error": str(result.error or "Warehouse EXPLAIN failed.")}
-        return {
-            "status": "success",
-            "datasource": runtime.get("datasource", ""),
-            "database": runtime.get("database", ""),
-        }
 
     @staticmethod
     def _tool_succeeded(result: Any) -> bool:
@@ -752,18 +670,20 @@ class SemanticAuthoringSession:
         return not state.artifact_snapshot_existed or content != state.artifact_snapshot_content
 
     @staticmethod
-    def _metric_definitions(content: bytes) -> list[Any]:
+    def _metric_definitions(content: bytes) -> dict[str, Any]:
+        """The model's own metrics under an empty name, and those a dataset has of its own under its name."""
         if not content:
-            return []
+            return {}
         try:
             document = yaml.safe_load(content.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError) as exc:
             raise RuntimeError(f"Cannot inspect semantic-model metrics for scope enforcement: {exc}") from exc
-        models = [document] if isinstance(document, dict) and "datasets" in document else None
-        if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
-            return []
-        metrics = models[0].get("metrics") or []
-        return metrics if isinstance(metrics, list) else []
+        if not isinstance(document, dict) or "datasets" not in document:
+            return {}
+        datasets = document["datasets"] if isinstance(document["datasets"], list) else []
+        owners = {str(item.get("name") or ""): item for item in datasets if isinstance(item, dict)}
+        owners[""] = document
+        return {name: owner["metrics"] for name, owner in owners.items() if owner.get("metrics")}
 
     def _enforce_authoring_scope(self) -> None:
         """Reject and roll back metric mutations made during a datasets-only run."""
@@ -833,7 +753,6 @@ class SemanticAuthoringSession:
             "semantic_model_name": model_name,
             "artifact_sha256": hashlib.sha256(content).hexdigest(),
             "document": yaml.safe_load(content),
-            "business_validation": self.generation_evidence.business_verification_summary(resolved),
             "changed": self._target_was_mutated(),
         }
 

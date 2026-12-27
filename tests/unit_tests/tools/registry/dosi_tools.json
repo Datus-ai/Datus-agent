@@ -1,0 +1,303 @@
+{
+  "attribute_dimensions": {
+    "group": "attribution",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "baseline",
+      "current",
+      "datasource",
+      "dimensions",
+      "group_by",
+      "having",
+      "metric",
+      "top_groups",
+      "where_sql"
+    ]
+  },
+  "attribute_metrics": {
+    "group": "attribution",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "baseline",
+      "current",
+      "datasource",
+      "group_by",
+      "having",
+      "metric",
+      "where_sql"
+    ]
+  },
+  "check_decision_runs": {
+    "group": "decision",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "as_of",
+      "datasource",
+      "expects",
+      "logs",
+      "max_subjects",
+      "today"
+    ]
+  },
+  "compile_metrics": {
+    "group": "compile",
+    "reads": "compile",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "as_of",
+      "calendar",
+      "datasource",
+      "dialect",
+      "expand_derived",
+      "group_by",
+      "having",
+      "limit",
+      "metrics",
+      "order_by",
+      "plan",
+      "time_range",
+      "where_sql"
+    ]
+  },
+  "compile_select": {
+    "group": "compile",
+    "reads": "compile",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "as_of",
+      "datasource",
+      "dialect",
+      "distinct",
+      "expand_derived",
+      "fields",
+      "from",
+      "limit",
+      "model",
+      "order_by",
+      "plan",
+      "time_range",
+      "where_sql"
+    ]
+  },
+  "describe_concept": {
+    "group": "ontology",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasource",
+      "model",
+      "name"
+    ]
+  },
+  "describe_decision": {
+    "group": "decision",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "name"
+    ]
+  },
+  "diff_decision_runs": {
+    "group": "decision",
+    "reads": "history",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "by_as_of",
+      "chain",
+      "logs",
+      "renames",
+      "sample"
+    ]
+  },
+  "find_concept_paths": {
+    "group": "ontology",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasource",
+      "from",
+      "model",
+      "to"
+    ]
+  },
+  "get_dataset": {
+    "group": "browse",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasource",
+      "model",
+      "name"
+    ]
+  },
+  "get_metric": {
+    "group": "browse",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "datasource",
+      "name"
+    ]
+  },
+  "list_datasets": {
+    "group": "browse",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasource",
+      "model"
+    ]
+  },
+  "list_decision_rows": {
+    "group": "decision",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "as_of",
+      "datasource",
+      "limit",
+      "logs",
+      "outcomes",
+      "show",
+      "today",
+      "where"
+    ]
+  },
+  "list_decision_runs": {
+    "group": "decision",
+    "reads": "history",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "decision",
+      "limit",
+      "production"
+    ]
+  },
+  "list_decisions": {
+    "group": "decision",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": []
+  },
+  "list_metrics": {
+    "group": "browse",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "datasource",
+      "model",
+      "path"
+    ]
+  },
+  "list_models": {
+    "group": "browse",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": []
+  },
+  "materialize_verify": {
+    "group": "materialization",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasets",
+      "datasource",
+      "expand_derived",
+      "full",
+      "ignore",
+      "model",
+      "sample",
+      "time_range"
+    ]
+  },
+  "query_metrics": {
+    "group": "query",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": true,
+    "parameters": [
+      "as_of",
+      "calendar",
+      "datasource",
+      "group_by",
+      "having",
+      "limit",
+      "metrics",
+      "order_by",
+      "time_range",
+      "where_sql"
+    ]
+  },
+  "run_decision": {
+    "group": "decision",
+    "reads": "warehouse",
+    "read_only": false,
+    "metric_scope": false,
+    "parameters": [
+      "as_of",
+      "datasource",
+      "every",
+      "keys",
+      "label",
+      "max_subjects",
+      "name",
+      "outcome",
+      "params",
+      "production",
+      "replay",
+      "rows",
+      "run",
+      "where_sql"
+    ]
+  },
+  "select_records": {
+    "group": "query",
+    "reads": "warehouse",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "as_of",
+      "datasource",
+      "distinct",
+      "fields",
+      "from",
+      "limit",
+      "model",
+      "order_by",
+      "time_range",
+      "where_sql"
+    ]
+  },
+  "validate": {
+    "group": "modeling",
+    "reads": "model",
+    "read_only": true,
+    "metric_scope": false,
+    "parameters": [
+      "datasource",
+      "model_text",
+      "path"
+    ]
+  }
+}

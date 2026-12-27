@@ -138,10 +138,10 @@ Start a new session (`/clear`) for each question so that one answer does not inf
 
 Tool calls appear in the conversation. Things to look for:
 
-- `describe_concept("FlightAlert")` shows `FlightAlert.status` with `domain: [OPEN, RESOLVED]`.
+- `describe_concept("FlightAlert")` shows `FlightAlert.status: OPEN, RESOLVED`.
 - `find_concept_paths("Flight", "Airport")` returns four paths and two equivalences: "the airport" has only two meanings.
 - If the agent first tries a literal such as `'unresolved'`, it gets `value_not_in_domain` with the allowed values and retries with `OPEN`.
-- If it groups `delayed_flights` by `Flight.arrives_at.code`, it gets `invalid_relationship_path` with `Delay.flight.arrives_at.code` in `candidates`, and retries with that path.
+- If it groups `delayed_flights` by `Flight.arrives_at.code`, it gets `invalid_relationship_path` with `Delay.flight.arrives_at.code` as the path to use, and retries with it.
 
 ### 6. Troubleshooting
 
@@ -191,21 +191,28 @@ graph LR
     H --> I
 ```
 
-Concept paths such as `FlightAlert.flight.arrives_at.name` work anywhere a field is accepted: in `query_metrics` dimensions and filters, and in `select_records` fields and filters. Dosi compiles them to the same SQL as the dataset spelling. Rejections such as `value_not_in_domain`, `invalid_relationship_path` and `unknown_concept` come back as structured tool results with `candidates`, `hint` and `detail`, and the agent retries from those.
+Concept paths such as `FlightAlert.flight.arrives_at.name` work anywhere a field is accepted: in the grouping and conditions of `query_metrics`, and in the fields and conditions of `select_records`. Dosi compiles them to the same SQL as the dataset spelling. Rejections such as `value_not_in_domain`, `invalid_relationship_path` and `unknown_concept` come back with a `fix:` line that says what to change, and the agent retries from it.
+
+How to query and how to ask by concepts is in the skills that come with Dosi, `dosi-query` and `dosi-ontology`. Their text is always in the agent's instructions, and the agent reads the files they refer to with `read_file`.
 
 ## Default Tools
 
 | Tool | Purpose |
 |------|---------|
-| `semantic_tools.describe_concept` | Concept catalog, or one concept's properties, value domains, links, groupable metrics and time axes |
+| `semantic_tools.describe_concept` | Concept catalog, or one concept's properties, value domains, links, and groupable metrics |
 | `semantic_tools.find_concept_paths` | Every named path between two concepts (up to 3 hops), with roles and equivalences |
-| `semantic_tools.select_records` | Record-level query rooted on one concept (default 200 rows; the full result is cached) |
-| `semantic_tools.list_metrics` | Enumerate executable metrics |
-| `semantic_tools.get_metric` | Describe one metric |
+| `semantic_tools.select_records` | List individual records |
+| `semantic_tools.list_models` | List the semantic models, in a project that has several |
+| `semantic_tools.list_metrics`, `semantic_tools.get_metric` | List the executable metrics; one metric's definition |
+| `semantic_tools.list_datasets`, `semantic_tools.get_dataset` | List the datasets; one dataset's fields and relationships |
 | `semantic_tools.query_metrics` | Query metric values |
 | `semantic_tools.attribute_metrics` | Explain a metric's change through its formula |
-| `semantic_tools.attribute_dimensions` | Explain a metric's change by the groups of its dimensions |
+| `semantic_tools.attribute_dimensions` | Explain a metric's change by groups |
 | `context_search_tools.search_metrics` | Find candidate metrics by wording |
+| `filesystem_tools.read_file` | Read the files of the skills in use, and nothing else of the project |
+| `load_skill` | Load `dosi-attribution` when a question asks why a metric changed |
+
+The `semantic_tools` entries are Dosi's own tools. Their parameters and answers are described in the [Dosi documentation](https://dosi.datus.ai/mcp/). To let the agent read project files, grant more of the file tools, for example `filesystem_tools.*`.
 
 ## Configuration
 

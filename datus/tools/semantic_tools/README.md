@@ -7,7 +7,6 @@ Only Agent-used behavior lives here:
 - `dosi/engine.py`, `model.py`, `dialects.py`, and `errors.py`: model discovery, connection setup, native calls, and error mapping.
 - `dosi/runtime.py`: semantic model and metric discovery, dimensions, query, attribution, validation, lineage, and Explorer metric source methods.
 - `dosi/authoring.py`, `metric_author.py`, and `authoring.py`: native validated OSI YAML metric editing for Explorer.
-- `dosi/authoring_spec.py`: prompt contract from the installed engine plus the OSI core authoring reference.
 
 Knowledge Base synchronization runs through the OSI source indexer after validated file edits.
 

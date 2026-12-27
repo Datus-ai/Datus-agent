@@ -17,6 +17,7 @@ from datus_storage_base.conditions import Node, and_, eq, or_
 
 from datus.schemas.agent_models import SubAgentConfig
 from datus.storage.scoped_filter import ScopedFilterBuilder, build_selected_subject_filter
+from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 if TYPE_CHECKING:
@@ -62,7 +63,9 @@ def validate_subject_datasource(
     """Validate an explicit source and decide whether to use source-specific readers."""
     sources, config = subject_datasources(agent_config, sub_agent_name, current_datasource)
     if datasource not in sources:
-        raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+        raise DatusException(
+            ErrorCode.COMMON_VALIDATION_FAILED, message=f"Datasource '{datasource}' is outside the subject scope."
+        )
     scope = config.scoped_context if config else None
     return datasource != current_datasource or (scope is not None and scope.subjects_by_datasource is not None)
 
@@ -99,7 +102,9 @@ def _build_sub_agent_filter(
     if check_scope_attr in ("metrics", "sqls") and grouped_subjects is not None:
         source = datasource or agent_config.current_datasource
         if source not in grouped_subjects:
-            raise ValueError(f"Datasource '{source}' is outside the subject scope.")
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message=f"Datasource '{source}' is outside the subject scope."
+            )
         subject_tree = storage.subject_tree
         kind = "metric" if check_scope_attr == "metrics" else "reference_sql"
         selected = [item for item in grouped_subjects[source] if item.kind == kind]
@@ -125,8 +130,6 @@ def _build_sub_agent_filter(
         source = agent_config.current_datasource
         scopes = sub_agent_config.scoped_context.tables_by_datasource
         if source not in scopes:
-            from datus.utils.exceptions import DatusException, ErrorCode
-
             raise DatusException(
                 code=ErrorCode.COMMON_VALIDATION_FAILED,
                 message=f"Datasource '{source}' is outside the scoped context.",
@@ -141,8 +144,6 @@ def _build_sub_agent_filter(
         if grouped_tables and not scope_value and grouped_subjects is not None:
             return and_(eq(table_column, ""), eq(table_column, "*"))
         if grouped_tables and table_filter is None:
-            from datus.utils.exceptions import DatusException, ErrorCode
-
             raise DatusException(
                 code=ErrorCode.COMMON_VALIDATION_FAILED,
                 message=f"Datasource '{source}' has no valid table scope; use '*' to explicitly allow all tables.",
@@ -151,8 +152,6 @@ def _build_sub_agent_filter(
     elif check_scope_attr in ("metrics", "sqls"):
         subject_tree = getattr(storage, "subject_tree", None)
         if subject_tree is None:
-            from datus.utils.exceptions import DatusException, ErrorCode
-
             raise DatusException(
                 code=ErrorCode.COMMON_VALIDATION_FAILED,
                 message=(
@@ -168,7 +167,10 @@ def _build_sub_agent_filter(
             resolve_exact_sql=resolve_exact_sql,
         )
         if fail_closed and condition is None:
-            raise ValueError(f"Configured {check_scope_attr} scope does not resolve to an existing subject.")
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED,
+                message=f"Configured {check_scope_attr} scope does not resolve to an existing subject.",
+            )
         return condition
 
     return None

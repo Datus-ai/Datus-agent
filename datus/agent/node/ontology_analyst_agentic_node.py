@@ -13,6 +13,9 @@ from typing import Any, Dict, List, Optional
 
 from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.schemas.ontology_analyst_agentic_node_models import OntologyAnalystNodeResult
+from datus.tools.func_tool.filesystem_tools import SkillFilesystemFuncTool
+from datus.tools.func_tool.fs_path_policy import PathAllowlist
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS, dosi_tool_ids
 from datus.tools.semantic_tools.dosi.engine import binding_supports_ontology
 from datus.utils.loggings import get_logger
 
@@ -30,26 +33,20 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
     """
 
     NODE_NAME = "ontology_analyst"
-    # The ontology prompt passes the original datasource when resuming a metric page.
-    HIDE_SINGLE_DATASOURCE = False
+    REQUIRED_SKILLS = "dosi-query, dosi-ontology"
     result_class = OntologyAnalystNodeResult
-    RESULT_ACTION_TYPES = ("query_metrics", "select_records")
+    SEMANTIC_TOOL_GROUPS = DOSI_ONTOLOGY_GROUPS
+    METRICS_ONLY = False
     FALLBACK_PROMPT_TEMPLATE = "ontology_analyst_system"
     CONCEPT_CATALOG_PROMPT_LIMIT = 60
     DEFAULT_TOOLS = (
-        "semantic_tools.describe_concept",
-        "semantic_tools.find_concept_paths",
-        "semantic_tools.select_records",
-        "semantic_tools.list_metrics",
-        "semantic_tools.get_metric",
-        "semantic_tools.query_metrics",
-        "semantic_tools.attribute_metrics",
-        "semantic_tools.attribute_dimensions",
+        *dosi_tool_ids(DOSI_ONTOLOGY_GROUPS),
         "context_search_tools.search_metrics",
+        "filesystem_tools.read_file",
     )
 
-    def setup_tools(self) -> None:
-        """Set up the AskMetrics tools with ontologies enabled, then load the concept catalog.
+    def _setup_readers(self) -> None:
+        """Set up what AskMetrics reads with, ontologies enabled, then load the concept catalog.
 
         A missing or unloadable ontology is recorded as ``startup_error`` rather than raised.
         """
@@ -57,15 +54,21 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
         self.concept_catalog_mode: str = "none"
         self.concept_catalog_count: int = 0
         self.concept_catalog_prompt: str = ""
-        super().setup_tools()
+        super()._setup_readers()
         if not self.agent_config or self.startup_error or not self.semantic_tools:
             return
         self.startup_error = self._prepare_ontology()
         if self.startup_error:
             logger.warning("OntologyAnalyst unavailable: %s", self.startup_error)
 
-    def _semantic_tools_kwargs(self) -> Dict[str, Any]:
-        return {"ontology_enabled": True}
+    def _make_filesystem_tool(self, **kwargs):
+        """``read_file`` on its own is there for the reference files of skills. A
+        configuration that grants more of the file tools grants the project's files."""
+        granted = {pattern for pattern in self._configured_tool_patterns() if pattern.startswith("filesystem_tools")}
+        if granted == {"filesystem_tools.read_file"}:
+            # No root of the host's: the skills loaded so far are added to this list at each call.
+            kwargs.update(tool_cls=SkillFilesystemFuncTool, path_allowlist=PathAllowlist())
+        return super()._make_filesystem_tool(**kwargs)
 
     def _prepare_ontology(self) -> Optional[str]:
         """Load the ontology catalog; return why the node cannot run, or None."""

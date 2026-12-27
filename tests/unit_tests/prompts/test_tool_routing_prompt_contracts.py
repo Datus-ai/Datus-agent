@@ -1,6 +1,8 @@
 """Check system-prompt instructions against the tools exposed on a real node turn."""
 
 import re
+import shutil
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -12,9 +14,7 @@ from datus.agent.node.node_factory import create_interactive_node, create_node_i
 from datus.agent.node.stream_run_context import StreamRunContext
 from datus.prompts.prompt_manager import PromptManager
 from datus.schemas.action_history import ActionHistoryManager
-from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
-from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
 from datus.utils.path_manager import DatusPathManager
 
 DELIVERABLE_NODES = {
@@ -80,8 +80,20 @@ TURN_CASES = [
 ]
 
 
+def _add_ontology(config):
+    """Give the current data source the aviation model and the ontology mapped onto it."""
+    data = Path(__file__).resolve().parents[2] / "data"
+    models = config.path_manager.semantic_model_path(config.current_datasource)
+    models.mkdir(parents=True, exist_ok=True)
+    shutil.copy(data / "semantic_models/aviation/aviation.yaml", models)
+    shutil.copytree(data / "ontology", config.path_manager.ontology_dir)
+    for mapping in Path(config.path_manager.ontology_dir).glob("*.mapping.yaml"):
+        text = mapping.read_text(encoding="utf-8")
+        mapping.write_text(text.replace("semantic_models/aviation/", f"semantic_models/{config.current_datasource}/"))
+
+
 @pytest_asyncio.fixture
-async def rendered_turn(request, real_agent_config, mock_llm_create, monkeypatch):
+async def rendered_turn(request, real_agent_config, mock_llm_create):
     name, mode, patterns, scoped, *version_override = request.param
     version = next(iter(version_override), "1.2" if name == "chat" else "1.0")
     config = real_agent_config
@@ -89,13 +101,7 @@ async def rendered_turn(request, real_agent_config, mock_llm_create, monkeypatch
     if patterns:
         config.agentic_nodes[name]["tools"] = patterns
     if name == "ontology_analyst":
-        monkeypatch.setattr("datus.agent.node.ontology_analyst_agentic_node.binding_supports_ontology", lambda: True)
-        monkeypatch.setattr(DosiRuntime, "has_ontology", lambda self: True)
-
-        async def describe_catalog(self):
-            return {"concepts": [{"name": "FlightAlert"}]}
-
-        monkeypatch.setattr(DosiRuntime, "describe", describe_catalog)
+        _add_ontology(config)
     if name in DELIVERABLE_NODES:
         node = DELIVERABLE_NODES[name](agent_config=config, execution_mode=mode)
     else:
@@ -174,7 +180,7 @@ def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
 
     required_tools = {
         "explore": {"describe_table", "execute_sql"} | (set() if scoped else {"list_tables"}),
-        "ask_metrics": {"get_metric", "query_metrics", "search_metrics"},
+        "ask_metrics": {"query_metrics", "search_metrics"},
     }.get(name, set())
     assert required_tools <= (calls | mentions)
 
@@ -211,8 +217,7 @@ def test_tool_call_keyword_arguments_match_mounted_schema(rendered_turn):
         assert keywords <= properties.keys(), f"{tool}: {sorted(keywords - properties.keys())}"
         checked.add(tool)
 
-    expected = {"gen_job": MIGRATION_HELPERS, "ask_metrics": {"query_metrics"}}.get(name, set())
-    assert expected <= checked
+    assert (MIGRATION_HELPERS if name == "gen_job" else set()) <= checked
 
 
 @pytest.mark.parametrize(
@@ -235,56 +240,6 @@ def test_sql_summary_examples_use_named_arguments_from_mounted_schema(rendered_t
             if not required <= set(KEYWORD_ARGUMENT.findall(example)) <= properties.keys()
         ]
     assert invalid == {name: [] for name in expected}, f"Missing or invalid named arguments: {invalid}"
-
-
-@pytest.mark.parametrize(
-    "rendered_turn", [("ontology_analyst", "workflow", None, False)], indirect=True, ids=["ontology-analyst"]
-)
-@pytest.mark.parametrize(
-    ("tool_name", "datasource"), [("query_metrics", True), ("select_records", False)], ids=["metrics", "records"]
-)
-def test_ontology_prompt_teaches_native_continuation(rendered_turn, tool_name, datasource):
-    _, _, _, _, _, prompt, tools = rendered_turn
-    assert '"name": "FlightAlert"' in prompt
-    tool = tools[tool_name]
-    assert isinstance(tool, FunctionTool)
-    assert getattr(SemanticTools, tool_name).__datus_default_page_size__ > 0
-    page_args = {"result_id", "offset", "page_size"}
-    properties = tool.params_json_schema["properties"]
-    assert page_args <= properties.keys()
-    assert ("datasource" in properties) is datasource
-
-    # Follow-up examples must use the cache cursor, not repeat the original query.
-    calls = [(name, args) for name, args in TOOL_CALL.findall(prompt) if name == tool_name and "result_id" in args]
-    expected = page_args | ({"datasource"} if datasource else set())
-    assert calls and all(set(KEYWORD_ARGUMENT.findall(args)) == expected for _, args in calls), (
-        f"{tool_name} continuation must show {sorted(expected)}; found {calls}"
-    )
-    assert re.search(r"\boffset\b[^.\n]*\bnext_offset\b|\bnext_offset\b[^.\n]*\boffset\b", prompt), (
-        "Use the returned next_offset as the next offset"
-    )
-
-
-@pytest.mark.parametrize(
-    "rendered_turn", [("ontology_analyst", "workflow", None, False)], indirect=True, ids=["ontology-analyst"]
-)
-def test_ontology_prompt_interprets_nulls_and_pages_without_requerying(rendered_turn):
-    _, _, _, _, _, prompt, _ = rendered_turn
-    rules = " ".join(prompt.split("## Tool Rules", 1)[1].split("## ", 1)[0].split()).lower()
-    expectations = {
-        "joined NULL needs evidence of a missing match": r"(non-null joined key|match indicator)",
-        "blank metric has multiple possible causes": r"(null inputs?|undefined calculation|zero denominator)",
-        "blank metric is not replaced with zero": r"(?:do not|never) substitute zero",
-        "omitted rows are fetched from the cached result": r"next_offset",
-        "preview does not justify re-querying": r"(?:do not|never) (?:re-query|rerun|re-run)",
-    }
-    missing = [contract for contract, pattern in expectations.items() if not re.search(pattern, rules)]
-    contradictions = re.findall(
-        r"joined value is empty or null holds facts that match no related record"
-        r"|metric left blank for a group means no facts|shows its first and last rows",
-        rules,
-    )
-    assert (missing, contradictions) == ([], []), f"Missing guidance: {missing}; stale claims: {contradictions}"
 
 
 def _plan_prompt_actions(prompt: str) -> tuple[bool, bool, bool]:
