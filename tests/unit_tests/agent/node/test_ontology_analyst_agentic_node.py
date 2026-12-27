@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.node_type import NodeType
 from datus.schemas.base import BaseInput
 from datus.tools.func_tool.base import FuncToolResult
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS
 from datus.utils.exceptions import DatusException
 
 CATALOG = {
@@ -52,9 +54,9 @@ def _semantic_tools(runtime):
         "find_concept_paths",
         "select_records",
     )
-    for name in names:
-        setattr(tools, name, Mock(name=name))
-    tools.available_tools.return_value = [_fake_function_tool(getattr(tools, name)) for name in names]
+    tools.selected_tools.return_value = [
+        SimpleNamespace(name=name, description=name, params_json_schema={}) for name in names
+    ]
     return tools
 
 
@@ -98,22 +100,24 @@ def _make_node(
 
 
 class TestSetup:
-    def test_default_tools_and_ontology_enabled_semantic_tools(self, real_agent_config, mock_llm_create):
+    def test_default_tools_read_the_ontology_and_its_detail_rows(self, real_agent_config, mock_llm_create):
         node, factory, _ = _make_node(real_agent_config)
 
         assert node.startup_error is None
         assert [tool.name for tool in node.tools] == [
-            "describe_concept",
-            "find_concept_paths",
-            "select_records",
             "list_metrics",
             "get_metric",
             "query_metrics",
             "attribute_metrics",
             "attribute_dimensions",
+            "describe_concept",
+            "find_concept_paths",
+            "select_records",
             "search_metrics",
+            "read_file",
         ]
-        assert factory.call_args.kwargs["ontology_enabled"] is True
+        assert factory.call_args.kwargs["tool_groups"] == DOSI_ONTOLOGY_GROUPS
+        assert factory.call_args.kwargs["metrics_only"] is False
 
     def test_catalog_is_loaded_into_the_prompt(self, real_agent_config, mock_llm_create):
         node, _, runtime = _make_node(real_agent_config)
@@ -259,35 +263,6 @@ class TestPromptAndResult:
             with pytest.raises(FileNotFoundError):
                 node._get_system_prompt()
         assert prompt_manager.render_template.call_count == 1
-
-    @staticmethod
-    def _action(action_type, rows, value):
-        # Both tools answer with the result text: a result_id line, a rows line, then CSV.
-        csv_rows = "".join(f"\n{value},P1" for _ in range(rows))
-        return {
-            "action_type": action_type,
-            "status": "success",
-            "input": {"arguments": "{}"},
-            "output": {
-                "raw_output": {
-                    "success": 1,
-                    "result": f"result_id: {action_type}:{value}\nrows: {rows}\n\nalert_id,priority{csv_rows}",
-                }
-            },
-        }
-
-    @pytest.mark.parametrize("last", ["select_records", "query_metrics"])
-    def test_update_context_captures_the_last_result_of_either_tool(self, real_agent_config, mock_llm_create, last):
-        node, _, _ = _make_node(real_agent_config)
-        first = "query_metrics" if last == "select_records" else "select_records"
-        node.result = Mock(action_history=[self._action(first, 5, "A001"), self._action(last, 2, "A007")])
-        workflow = Mock()
-        workflow.context.sql_contexts = []
-
-        assert node.update_context(workflow)["success"] is True
-        [captured] = workflow.context.sql_contexts
-        assert captured.row_count == 2
-        assert captured.sql_return == "alert_id,priority\nA007,P1\nA007,P1"
 
     def test_success_result_uses_ontology_result_class(self, real_agent_config, mock_llm_create):
         from datus.schemas.action_history import ActionHistoryManager

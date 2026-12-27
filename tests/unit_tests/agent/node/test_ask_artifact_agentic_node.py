@@ -2125,6 +2125,16 @@ class TestToolsWhitelist:
         assert "read_query" not in names
         assert "query_metrics" in names
 
+    @pytest.mark.parametrize("scope", [None, {"metrics": "Sales.revenue"}], ids=["open", "metrics"])
+    def test_rows_are_not_for_an_agent_granted_metrics(self, real_agent_config, scope):
+        tools = "semantic_tools.query_metrics,semantic_tools.select_records"
+        node = _make_ask_report_with_tools(real_agent_config, tools)
+        assert {"query_metrics", "select_records"} <= _tool_names(node)
+        real_agent_config.agentic_nodes[node.get_node_name()]["scoped_context"] = scope
+        node._rebuild_tools()
+        assert ("select_records" in _tool_names(node)) is (scope is None)
+        assert "query_metrics" in _tool_names(node)
+
     def test_semantic_build_failure_degrades_gracefully(self, real_agent_config, monkeypatch):
         """If building the whitelisted semantic group raises (e.g. a broken
         adapter import), node init must not crash: the db prune still holds

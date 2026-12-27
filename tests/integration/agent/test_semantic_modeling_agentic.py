@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import sqlite3
@@ -28,16 +26,28 @@ from datus.storage.registry import clear_storage_registry, configure_storage_def
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
 from datus.tools.permission.profiles import get_profile
 from datus.utils.path_manager import DatusPathManager
-from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, tool_call
 from tests.unit_tests.plugins.conftest import plugin_env as plugin_env
 
 pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
 
 
-def _catalog_names(page: str) -> set[str]:
-    """Metric names on a ``list_metrics`` page: one ``- name -- description`` line each."""
-    return {line[2:].split(" -- ", 1)[0] for line in page.splitlines() if line.startswith("- ")}
+def _call(node, tool, /, **arguments):
+    """One call of an engine tool as the agent of ``node`` makes it."""
+    return node.semantic_tools.engine_tools().call(tool, arguments)
+
+
+def _metric_value(node, metric, **arguments) -> float:
+    """The value of a metric over all rows, as ``query_metrics`` answers it."""
+    result = _call(node, "query_metrics", metrics=[metric], **arguments)
+    assert result.success == 1, result.error
+    return float(result.result.splitlines()[-1])
+
+
+def _catalog_names(tree: str) -> set[str]:
+    """The metrics of a ``list_metrics`` tree: a line that ends in a colon is a model or a directory."""
+    lines = [line.strip() for line in tree.splitlines()]
+    return {line.split(":", 1)[0].split(" (", 1)[0] for line in lines if line and not line.endswith(":")}
 
 
 def _use_dosi(agent_config, project_root):
@@ -196,24 +206,16 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     assert public_path == "subject/semantic_models/orders/orders_model.yml"
     assert config.path_manager.project_root.joinpath(public_path).is_file()
 
-    catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
+    catalog = _call(node, "list_metrics")
     assert catalog.success == 1, catalog.error
     assert _catalog_names(catalog.result) == {"revenue"}
 
-    dry_run = node.semantic_tools.query_metrics(metrics=["revenue"], dry_run=True)
-    assert dry_run.success == 1, dry_run.error
-    assert "main.orders" in dry_run.result["metadata"]["sql"]
+    compiled = _call(node, "compile_metrics", metrics=["revenue"])
+    assert compiled.success == 1, compiled.error
+    assert "main.orders" in compiled.result
+    assert _metric_value(node, "revenue") == 450.0
 
-    live = node.semantic_tools.query_metrics(metrics=["revenue"])
-    assert live.success == 1, live.error
-    cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(live.result).result_id)
-    assert cached["columns"] == ["revenue"]
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-    assert len(rows) == 1
-    assert float(rows[0]["revenue"]) == 450.0
-
-    validated = node.semantic_tools.validate_semantic(scope="all")
-    assert validated.success == 1, validated.error
+    assert _call(node, "validate").result == "valid"
 
     semantic_rag = SemanticDatasetRAG(config)
     metric_rag = MetricRAG(config)
@@ -259,7 +261,7 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 "dataset",
             ),
             tool_call("upsert_osi_metrics", {"path": target, "metrics_json": [_revenue_metric()]}, "metric"),
-            tool_call("validate_semantic", {"scope": "all"}, "validate"),
+            tool_call("validate", {}, "validate"),
             tool_call("submit_semantic_delivery", {"status": "generated", "output": summary}, "delivery"),
             answer("The revenue definition is ready for review."),
         )
@@ -272,7 +274,7 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
                 for action in actions
                 if action.role == ActionRole.TOOL and action.status == ActionStatus.SUCCESS
             }
-            assert {"upsert_osi_datasets", "upsert_osi_metrics", "validate_semantic", "submit_semantic_delivery"} <= (
+            assert {"upsert_osi_datasets", "upsert_osi_metrics", "validate", "submit_semantic_delivery"} <= (
                 successful_tools
             )
             assert actions[-1].status == ActionStatus.SUCCESS, actions[-1].output
@@ -299,9 +301,15 @@ async def test_repeated_missing_target_stops_openai_compatible_model_stream(
     with isolated_connectors(), ModelServer().running() as server:
         config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
         config.workflow_permission_profile = "dangerous"
-        server.enqueue(*(tool_call("validate_semantic", {}, f"validate_{i}") for i in range(4)))
+        check = {
+            "name": "Revenue",
+            "metric": "revenue",
+            "reference_sql": "SELECT SUM(amount) AS revenue FROM orders",
+            "reference_column": "revenue",
+        }
+        server.enqueue(*(tool_call("verify_semantic_outputs", {"checks": [check]}, f"verify_{i}") for i in range(4)))
         node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
-        node.input = SemanticNodeInput(user_message="Validate the selected semantic model.")
+        node.input = SemanticNodeInput(user_message="Verify the selected semantic model.")
         try:
             actions = [action async for action in node.execute_stream(ActionHistoryManager())]
             assert len(server.requests) == 4
@@ -383,20 +391,16 @@ async def test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm(
 
     model_path = config.path_manager.project_root / actions[-1].output["semantic_models"][0]
     assert model_path.is_file()
-    metric_catalog = node.semantic_tools.list_metrics(limit=50, offset=0)
+    metric_catalog = _call(node, "list_metrics")
     assert metric_catalog.success == 1, metric_catalog.error
     assert "school_count" in _catalog_names(metric_catalog.result)
 
     # Query the generated metric independently of the agent's final response.
-    result = node.semantic_tools.query_metrics(metrics=["school_count"])
-    assert result.success == 1, result.error
-    cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(result.result).result_id)
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-    assert len(rows) == 1
+    value = _metric_value(node, "school_count")
     connector = node.db_func_tool.connector
     oracle = connector.execute_query("SELECT COUNT(*) AS school_count FROM schools", result_format="list")
     assert oracle.success is True, oracle.error
-    assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
+    assert value == oracle.sql_return[0]["school_count"]
 
 
 @pytest.mark.asyncio
@@ -450,7 +454,7 @@ def create_runtime(config, host):
             "semantic_tools.plan_osi_semantic_model_target",
             "semantic_tools.upsert_osi_datasets",
             "semantic_tools.upsert_osi_metrics",
-            "semantic_tools.validate_semantic",
+            "semantic_tools.validate",
             "filesystem_tools.read_file",
             "db_tools.execute_sql",
             "db_tools.describe_table",
@@ -474,15 +478,11 @@ def create_runtime(config, host):
         assert actions[-1].output["status"] == "generated"
         target = config.path_manager.project_root / actions[-1].output["semantic_models"][0]
         assert target.is_file()
-        queried = node.semantic_tools.query_metrics(metrics=["school_count"])
-        assert queried.success == 1, queried.error
-        cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
-        rows = list(csv.DictReader(io.StringIO(cached["csv"])))
+        value = _metric_value(node, "school_count")
         oracle = node._semantic_authoring_session.db_func_tool.connector.execute_query(
             "SELECT COUNT(*) AS school_count FROM schools", result_format="list"
         )
         assert oracle.success is True, oracle.error
-        assert len(rows) == 1
-        assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
+        assert value == oracle.sql_return[0]["school_count"]
     finally:
         await node.aclose()

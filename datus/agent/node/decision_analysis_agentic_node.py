@@ -19,6 +19,7 @@ from datus.schemas.agent_models import ScopedContext
 from datus.schemas.agent_spec import AgentSpec
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
+from datus.tools.registry.dosi_catalog import dosi_tool_ids
 from datus.tools.skill_tools.skill_config import SkillConfig
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -86,7 +87,7 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
         subjects = grouped.subjects_by_datasource
         tools = ["filesystem_tools.glob", "filesystem_tools.read_file"]
         if sources:
-            tools.extend(["semantic_tools.list_metrics", "semantic_tools.get_metric", "semantic_tools.query_metrics"])
+            tools.extend(dosi_tool_ids(("browse", "query")))
         spec = AgentSpec(
             name=name,
             description=description,

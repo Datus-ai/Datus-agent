@@ -323,6 +323,11 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             if self._tool_matches_whitelist("context_search_tools", tool.name, patterns)
         ]
 
+    def _available_semantic_tools(self) -> list:
+        if not self.semantic_tools:
+            return []
+        return self.semantic_tools.selected_tools(self._parse_tool_whitelist(self.node_config.get("tools")))
+
     @staticmethod
     def _parse_tool_whitelist(tools_value: Any) -> List[str]:
         """Split the comma-separated ``tools`` field into trimmed patterns."""
@@ -366,10 +371,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             except Exception as exc:
                 logger.error("%s: failed to build whitelisted semantic_tools: %s", self.get_node_name(), exc)
                 return
-        present = {t.name for t in self.tools}
-        for tool in self.semantic_tools.available_tools():
-            if tool.name not in present:
-                self.tools.append(tool)
+        self._mount_project_tools()
 
     def _whitelist_tool_groups(self) -> Dict[str, str]:
         """Map each selectable tool *name* -> its whitelist group label.
@@ -385,7 +387,8 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
             if not inst:
                 continue
             try:
-                for tool in inst.available_tools():
+                tools = self._available_semantic_tools() if group == "semantic_tools" else inst.available_tools()
+                for tool in tools:
                     name_to_group[tool.name] = group
             except Exception as exc:
                 logger.warning("%s: cannot enumerate %s tools for whitelist: %s", self.get_node_name(), group, exc)

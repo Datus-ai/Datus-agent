@@ -367,27 +367,6 @@ def _scan_model_candidates(directory: str, *, recursive: bool = False) -> list[s
     return candidates
 
 
-def confirm_no_model_files(
-    models_dir: Optional[str], ontology_dir: str, *, path_allowed: PathAllowed | None = None
-) -> bool:
-    """Allow metric listing to report an empty catalog after a discovery miss."""
-    from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
-
-    if not models_dir:
-        return False
-    try:
-        with semantic_bundle_read_lock(models_dir, ontology_dir):
-            if _authorized_paths(_scan_model_candidates(models_dir, recursive=True), path_allowed):
-                return False
-            ontology_files = _authorized_paths(_scan_model_candidates(ontology_dir), path_allowed)
-            if any(not os.path.isfile(path) for path in ontology_files):
-                return False
-            bindings, unpaired = plan_ontologies([], ontology_files, models_dir, path_allowed=path_allowed)
-            return not bindings and not unpaired
-    except OSError:
-        return False
-
-
 def datasource_has_ontology(models_dir: str, ontology_dir: str) -> bool:
     """Whether a mapping in ``ontology_dir`` binds a model of ``models_dir``, or carries one inline."""
     from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock

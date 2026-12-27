@@ -356,7 +356,6 @@ _AUTO_EXTRA_RULES = [
     # plan writes
     _rule("tools", "todo_write", PermissionLevel.ALLOW),
     _rule("tools", "todo_update", PermissionLevel.ALLOW),
-    _rule("semantic_tools", "validate_semantic", PermissionLevel.ALLOW),
     # db statements: gated dynamically by ``PermissionHooks._handle_sql_permission``
     # via auto's ``sql_statements`` ruleset below (reads + non-destructive writes
     # auto-allow, destructive statements ASK), so only the standalone cross-DB

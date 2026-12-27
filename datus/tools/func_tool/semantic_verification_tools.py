@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from datus.tools.func_tool.base import FuncToolResult, tool_schema, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
-from datus.utils.query_result_text import parse_query_result_text
 
 
 class MetricQueryCheck(BaseModel):
@@ -374,10 +373,7 @@ class SemanticVerificationTools:
             return
         result["query_status"] = "passed"
         result["cause"] = "metric_result"
-        # The agent reads the result text; the cached result keeps the rows and
-        # the metadata this check compares by.
-        parsed = parse_query_result_text(response.result)
-        cache = self.semantic_tools.get_cached_query_metrics_result(parsed.result_id or "") if parsed else None
+        cache = self.semantic_tools.get_cached_query_metrics_result(response.result["result_id"] or "")
         if cache is None:
             raise ValueError("Complete metric result is unavailable")
         actual = _rows(cache["data"], cache["columns"])

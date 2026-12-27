@@ -30,7 +30,7 @@ The agent follows each requested calculation through the original SQL, including
 
 | Tool | What it checks |
 |------|----------------|
-| `validate_semantic` | Model structure, references and compilation; no business query execution. |
+| `validate` | Model structure, references and compilation; no business query execution. |
 | `query_metrics` | Actual metric queries when no numerical reference exists. |
 | `verify_semantic_outputs` | Executes one metric and one explicit reference SELECT, then compares their complete result keys and values. No separate metric query is needed first. |
 
@@ -162,7 +162,7 @@ It edits exactly one semantic model per run. If no existing model fits, it creat
 
 The result reports `generated`, `skipped`, or `blocked`. A blocked result identifies a missing, ambiguous or invalid target model. Missing calculation evidence is reported for the affected outputs and does not by itself block independent work.
 
-Key declarations come only from source DDL: physical primary keys become `primary_key`, and unique constraints or whole-table unique indexes on plain columns become `unique_keys`, preserving composite-column order. Semantic modeling does not scan table data to discover or verify keys. Missing key evidence leaves the key and an ordinary `many_to_one` relationship requiring that target key undeclared; it does not prevent using a physical source. Supported `many_to_many` fact pairings follow the active DATUS contract, aggregate each fact separately, and do not assert target-row uniqueness. If a particular output still cannot be represented faithfully, its limitation is reported while independent physical datasets and metrics are retained. Moving a JOIN into SQL does not prove uniqueness. The final model still undergoes `validate_semantic` validation.
+Key declarations come only from source DDL: physical primary keys become `primary_key`, and unique constraints or whole-table unique indexes on plain columns become `unique_keys`, preserving composite-column order. Semantic modeling does not scan table data to discover or verify keys. Missing key evidence leaves the key and an ordinary `many_to_one` relationship requiring that target key undeclared; it does not prevent using a physical source. Supported `many_to_many` fact pairings follow the active DATUS contract, aggregate each fact separately, and do not assert target-row uniqueness. If a particular output still cannot be represented faithfully, its limitation is reported while independent physical datasets and metrics are retained. Moving a JOIN into SQL does not prove uniqueness. The final model still undergoes `validate` validation.
 
 The `write_semantic_model_plan_file` tool is available by default to write a review graph without changing the semantic model. Use it as directed by a planning workflow; ordinary authoring needs no plan file. Permission rules still apply. Its tool specification defines the plan object format, which differs from OSI model objects.
 

@@ -5,10 +5,8 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -478,14 +476,12 @@ def _publish_order_metric(config, subject_path: list[str]) -> str:
 
 
 def _query_metric_total(semantic, name: str) -> float:
-    from datus.utils.query_result_text import parse_query_result_text
 
     result = semantic.query_metrics(metrics=[name])
     assert result.success == 1, result.error
-    cached = semantic.get_cached_query_metrics_result(parse_query_result_text(result.result).result_id)
-    rows = list(csv.DictReader(io.StringIO(cached["csv"])))
-    assert len(rows) == 1
-    return float(rows[0][name])
+    kept = semantic.get_cached_query_metrics_result(result.result["result_id"])
+    (row,) = kept["data"]
+    return float(row[name])
 
 
 @pytest.mark.nightly

@@ -386,45 +386,6 @@ async def test_semantic_authoring_base_rolls_back_terminal_failure(monkeypatch):
     assert rolled_back == [True]
 
 
-def test_semantic_authoring_base_reports_unavailable_warehouse_connection():
-    from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
-
-    node = SemanticAuthoringAgenticNode.__new__(SemanticAuthoringAgenticNode)
-    node.db_func_tool = None
-
-    assert node._warehouse_dry_run_compiled_sql("SELECT 1") == {
-        "status": "failed",
-        "error": "Database connection is unavailable.",
-    }
-
-
-@pytest.mark.parametrize(
-    ("read_result", "expected"),
-    [
-        (
-            SimpleNamespace(success=False, error="EXPLAIN rejected"),
-            {"status": "failed", "error": "EXPLAIN rejected"},
-        ),
-        (
-            SimpleNamespace(success=True, error=None),
-            {"status": "success", "datasource": "warehouse", "database": "analytics"},
-        ),
-    ],
-)
-def test_semantic_authoring_base_validates_compiled_sql_with_warehouse_explain(read_result, expected):
-    from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
-
-    calls: list[tuple[str, str, str]] = []
-    node = SemanticAuthoringAgenticNode.__new__(SemanticAuthoringAgenticNode)
-    node._semantic_runtime_db_context = lambda: {"datasource": "warehouse", "database": "analytics"}
-    node.db_func_tool = SimpleNamespace(
-        read_query=lambda sql, *, datasource, database: calls.append((sql, datasource, database)) or read_result,
-    )
-
-    assert node._warehouse_dry_run_compiled_sql("SELECT 1;") == expected
-    assert calls == [("EXPLAIN SELECT 1", "warehouse", "analytics")]
-
-
 def _ontology_config(ontology_dir):
     return SimpleNamespace(current_datasource="warehouse", path_manager=SimpleNamespace(ontology_dir=ontology_dir))
 

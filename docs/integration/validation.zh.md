@@ -1,7 +1,7 @@
 # 校验
 
 Validation 是面向“已经创建或更新了持久资源”的 subagent 的后置保护层。
-它和生成过程里的 `read_query`、`validate_ddl`、`validate_semantic` 不同：
+它和生成过程里的 `read_query`、`validate_ddl`、`validate` 不同：
 这些工具帮助主 agent 在结束前生成正确 SQL 或 YAML，而 validation hook 会在写入类工具上报
 deliverable 之后自动运行。
 
@@ -14,8 +14,8 @@ deliverable 之后自动运行。
 | `gen_table` | `execute_ddl` 产出的表 | 表存在 | `table-validation` |
 | `gen_job` | DDL、DML、`transfer_query_result` 产出的表和跨库传输 | 表存在、传输行数一致 | `table-validation`、`transfer-reconciliation` |
 
-语义模型和指标生成走自己的发布门禁：`validate_semantic`，以及指标场景里的
-`query_metrics(..., dry_run=True)`。这些流程不使用 `ValidationHook` target。
+语义模型和指标生成走自己的发布门禁：整个模型要通过校验，改过的每个指标都要能编译。
+这些流程不使用 `ValidationHook` target。
 
 ## 运行流程
 

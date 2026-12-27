@@ -115,8 +115,10 @@ def project(tmp_path):
 
 
 def tools_of(config, name=None, groups=("browse", "query", "attribution"), metrics_only=False, **options) -> DosiTools:
-    host = SemanticTools(config, sub_agent_name=name, initialize_runtime=False, **options)
-    return DosiTools(host, groups, metrics_only=metrics_only)
+    host = SemanticTools(
+        config, name, tool_groups=groups, metrics_only=metrics_only, initialize_runtime=False, **options
+    )
+    return host.engine_tools()
 
 
 def names(tools) -> set[str]:
@@ -154,7 +156,7 @@ def test_the_loader_knows_no_tool_by_name():
 
 
 def test_ontology_tools_appear_only_with_an_ontology(project):
-    assert names(tools_of(project(), groups=["ontology"], ontology_enabled=True)) == set()
+    assert names(tools_of(project(), groups=["ontology"])) == set()
 
 
 def test_the_data_source_is_a_parameter_only_where_there_is_a_choice(project):
@@ -198,7 +200,7 @@ def test_a_broken_ontology_does_not_reach_an_agent_that_reads_none(project, tmp_
     ontology.parent.mkdir()
     ontology.write_text(BROKEN_MAPPING)
     assert tools_of(project()).call("query_metrics", REVENUE).success == 1
-    assert tools_of(project(), ontology_enabled=True).call("query_metrics", REVENUE).success == 0
+    assert tools_of(project(), groups=("ontology", "query")).call("query_metrics", REVENUE).success == 0
 
 
 # --- data sources --------------------------------------------------------------
@@ -218,6 +220,12 @@ def test_a_data_source_outside_the_agents_is_refused(project, arguments):
     answer = tools_of(project(ask={}), "ask").call("query_metrics", arguments)
     assert answer.success == 0
     assert "ledger_dw" not in answer.error
+
+
+def test_an_agent_granted_no_data_source_reads_none(project):
+    tools = tools_of(project(ask={"scoped_context": {"subjects_by_datasource": {}}}), "ask")
+    for datasource in ({}, {"datasource": "sales_dw"}):
+        assert tools.call("query_metrics", {**REVENUE, **datasource}).success == 0
 
 
 # --- metrics -------------------------------------------------------------------
@@ -275,6 +283,17 @@ def test_a_tool_outside_the_agents_groups_is_given_only_by_name(project):
     assert invoke(tools.function_tool("query_metrics"), REVENUE)["success"] == 1
 
 
+def test_a_configuration_selects_the_agents_groups_or_single_tools(project):
+    tools = tools_of(project(), groups=["browse"])
+
+    def selected(*selections):
+        return {tool.name for tool in tools.selected_tools(selections)}
+
+    assert selected("semantic_tools.*") == selected("semantic_tools") == names(tools)
+    assert selected("semantic_tools.query_metrics", "semantic_tools.unknown", "db_tools.*") == {"query_metrics"}
+    assert selected("semantic_tools.*", "semantic_tools.query_metrics") == names(tools) | {"query_metrics"}
+
+
 @pytest.mark.parametrize("name", [name for name, tool in dosi_tools().items() if tool.group == "decision"])
 def test_no_agent_gets_a_tool_that_runs_or_shows_decisions(project, name):
     tools = tools_of(project(), groups=DOSI_TOOL_GROUPS)
@@ -294,12 +313,20 @@ def test_a_tool_without_the_engines_mark_is_withheld(project, monkeypatch):
     assert tools.call("query_metrics", REVENUE).success == 0
 
 
-def test_a_scope_that_changes_during_a_call_takes_its_answer_back(project, knowledge_base, monkeypatch):
+@pytest.mark.parametrize("after, error", [("other", "Call again"), (None, "policy context is down")])
+def test_a_scope_that_changes_during_a_call_takes_its_answer_back(project, monkeypatch, after, error):
     tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
-    scopes = iter(["before", "after"])
-    monkeypatch.setattr(SemanticTools, "read_scope", lambda self, bound: next(scopes))
+    scopes = iter(["before", after])
+
+    def read_scope(self, bound):
+        scope = next(scopes)
+        if scope is None:
+            raise RuntimeError("policy context is down")
+        return scope
+
+    monkeypatch.setattr(SemanticTools, "read_scope", read_scope)
     answer = tools.call("query_metrics", {"metrics": ["Order_Count"]})
-    assert answer.success == 0 and answer.result is None and "Call again" in answer.error
+    assert answer.success == 0 and answer.result is None and error in answer.error
 
 
 def test_an_agent_that_may_read_some_model_files_is_refused_with_the_reason(project, tmp_path):
@@ -307,7 +334,7 @@ def test_an_agent_that_may_read_some_model_files_is_refused_with_the_reason(proj
     other.write_text(LEDGER)
     config = project()
     assert tools_of(config, path_allowed=lambda path: True).call("query_metrics", REVENUE).success == 1
-    answer = tools_of(config, path_allowed=lambda path: Path(path).name != "other.yml").call("query_metrics", REVENUE)
+    answer = tools_of(config, path_allowed=lambda path: path.name != "other.yml").call("query_metrics", REVENUE)
     assert answer.success == 0 and "only some of the model files" in answer.error
     assert "other.yml" not in answer.error
 

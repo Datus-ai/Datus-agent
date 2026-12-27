@@ -50,6 +50,7 @@ import inspect
 from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
+from types import MethodType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from datus.observability.mcp import mcp_request, mcp_step, record_result
@@ -70,6 +71,9 @@ class MCPToolConfig:
     """MCP tool configuration metadata (for method-level decorator)."""
 
     availability_check: Optional[str] = None  # Attribute name like "has_schema"
+    # The parameters of a tool that declares them itself. It is listed with them as they are,
+    # and gets the arguments as the client sent them.
+    input_schema: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -117,7 +121,8 @@ def mcp_tool(availability_check: Optional[str] = None):
 
 def get_mcp_tools(cls: type) -> List[Tuple[str, Callable, MCPToolConfig]]:
     """
-    Get all methods with @mcp_tool decorator from a class.
+    Get all methods with @mcp_tool decorator from a class, and the tools the class lists
+    in ``declared_mcp_tools`` because they are no methods of its own.
 
     Args:
         cls: The class to inspect
@@ -132,7 +137,37 @@ def get_mcp_tools(cls: type) -> List[Tuple[str, Callable, MCPToolConfig]]:
             if name not in (definition.name, *definition.aliases):
                 raise ToolDefinitionError(f"MCP alias {name!r} is not declared by {definition.tool_id}")
             tools.append((name, method, method._mcp_config))
+    declared = getattr(cls, "declared_mcp_tools", None)
+    if declared is not None:
+        tools.extend(declared())
     return tools
+
+
+def _bound(instance: Any, name: str, method: Callable, config: MCPToolConfig) -> Callable:
+    return getattr(instance, name) if config.input_schema is None else MethodType(method, instance)
+
+
+def _add_tool(mcp: Any, wrapper: Callable, config: MCPToolConfig) -> None:
+    """Register ``wrapper``, with the parameters the tool declares or those of its signature."""
+    if config.input_schema is None:
+        mcp.tool()(wrapper)
+        return
+    # Agents without an MCP server import this module too.
+    from mcp.server.fastmcp.tools import Tool
+    from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase, FuncMetadata
+
+    class AnyArguments(ArgModelBase, extra="allow"):
+        def model_dump_one_level(self) -> Dict[str, Any]:
+            return dict(self.model_extra or {})
+
+    mcp._tool_manager._tools[wrapper.__name__] = Tool(
+        fn=wrapper,
+        name=wrapper.__name__,
+        description=wrapper.__doc__,
+        parameters=config.input_schema,
+        fn_metadata=FuncMetadata(arg_model=AnyArguments),
+        is_async=True,
+    )
 
 
 def _apply_plugin_transformers(instance: Any, method_name: str, kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -299,7 +334,7 @@ def create_dynamic_tool_wrapper(
 
         # Call the actual method
         return _call_with_plugin_transformers(
-            instance, getattr(instance, method_name), method_name, kwargs, format_result
+            instance, _bound(instance, method_name, method, config), method_name, kwargs, format_result
         )
 
     async def wrapper(**kwargs) -> Dict[str, Any]:
@@ -402,7 +437,7 @@ def register_dynamic_tools(
             format_result=format_result,
             executor=executor,
         )
-        mcp.tool()(wrapper)
+        _add_tool(mcp, wrapper, config)
 
 
 def register_static_tools(
@@ -433,22 +468,23 @@ def register_static_tools(
             format_result=self._format_result,
         )
     """
-    for name, _, config in get_mcp_tools(type(tool_instance)):
+    configured = getattr(tool_instance, "configured_mcp_tools", None)
+    tools = get_mcp_tools(type(tool_instance)) + (configured() if configured is not None else [])
+    for name, method, config in tools:
         # Check availability at registration time if requested
         if skip_unavailable and config.availability_check:
             if not getattr(tool_instance, config.availability_check, False):
                 continue
 
-        bound_method = getattr(tool_instance, name)
         wrapper = create_static_tool_wrapper(
             method_name=name,
-            bound_method=bound_method,
+            bound_method=_bound(tool_instance, name, method, config),
             config=config,
             format_result=format_result,
             executor=executor,
             resource=resource,
         )
-        mcp.tool()(wrapper)
+        _add_tool(mcp, wrapper, config)
 
 
 # ============================================================================

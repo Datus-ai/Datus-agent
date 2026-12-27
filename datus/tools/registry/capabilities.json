@@ -281,16 +281,6 @@
       "companion_of": null,
       "direct_call": true
     },
-    "semantic_tools.attribute_dimensions": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.attribute_metrics": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
     "semantic_tools.bind_osi_semantic_model_target": {
       "access": "write",
       "companion_of": null,
@@ -311,42 +301,12 @@
       "companion_of": null,
       "direct_call": false
     },
-    "semantic_tools.describe_concept": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.find_concept_paths": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
     "semantic_tools.generate_sql_summary_id": {
       "access": "read",
       "companion_of": null,
       "direct_call": true
     },
-    "semantic_tools.get_dataset": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.get_metric": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.get_query_metrics_result": {
-      "access": "read",
-      "companion_of": "semantic_tools.query_metrics",
-      "direct_call": true
-    },
     "semantic_tools.list_existing_osi_semantic_models": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.list_metrics": {
       "access": "read",
       "companion_of": null,
       "direct_call": true
@@ -371,16 +331,6 @@
       "companion_of": null,
       "direct_call": false
     },
-    "semantic_tools.query_metrics": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
-    "semantic_tools.select_records": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
     "semantic_tools.submit_semantic_delivery": {
       "access": "write",
       "companion_of": null,
@@ -398,11 +348,6 @@
     },
     "semantic_tools.upsert_osi_metrics": {
       "access": "write",
-      "companion_of": null,
-      "direct_call": false
-    },
-    "semantic_tools.validate_semantic": {
-      "access": "read",
       "companion_of": null,
       "direct_call": false
     },
@@ -463,11 +408,6 @@
     },
     "tools.search_skill_usage": {
       "access": "read",
-      "companion_of": null,
-      "direct_call": false
-    },
-    "tools.select_final_metric_result": {
-      "access": "session",
       "companion_of": null,
       "direct_call": false
     },

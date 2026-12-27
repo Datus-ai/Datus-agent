@@ -276,7 +276,7 @@ agent:
         - semantic_tools.bind_osi_semantic_model_target
         - semantic_tools.upsert_osi_datasets
         - semantic_tools.upsert_osi_metrics
-        - semantic_tools.validate_semantic
+        - semantic_tools.validate
         - semantic_tools.write_semantic_model_plan_file
         - filesystem_tools.read_file
       scoped_context:

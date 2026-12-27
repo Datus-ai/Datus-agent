@@ -19,13 +19,14 @@ import json
 import os
 import threading
 from collections import OrderedDict
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from agents import FunctionTool
 
 from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, write_back_tool_args
 from datus.tools.registry.contracts import registered_function_tool
-from datus.tools.registry.dosi_catalog import DOSI_TOOL_GROUPS, DosiTool, dosi_tools
+from datus.tools.registry.dosi_catalog import DOSI_TOOL_FAMILY, DOSI_TOOL_GROUPS, DosiTool, dosi_tools
 from datus.tools.semantic_tools.dosi.engine import (
     engine_connection,
     load_binding,
@@ -91,27 +92,28 @@ class DosiTools:
 
     def available_tools(self) -> list[FunctionTool]:
         """The tools of the agent's groups that the project has a use for now."""
-        return [
-            self._function_tool(tool, named=False) for tool in self._offered(self.groups) if not self._withheld(tool)
-        ]
+        return [self._function_tool(tool) for tool in self._offered(self.groups) if not self._withheld(tool)]
+
+    def selected_tools(self, selections: Iterable[str]) -> list[FunctionTool]:
+        """The tools a configuration selects: ``semantic_tools.*`` for the agent's groups, or
+        single ones by name, of whatever group. One that this agent cannot have is left out."""
+        wanted = {selection.strip() for selection in selections}
+        whole = bool(wanted & {DOSI_TOOL_FAMILY, f"{DOSI_TOOL_FAMILY}.*"})
+        tools = []
+        for tool in self._offered(DOSI_TOOL_GROUPS):
+            named = tool.tool_id in wanted
+            if not named and not (whole and tool.group in self.groups):
+                continue
+            reason = self._withheld(tool, named=named)
+            if reason is None:
+                tools.append(self._function_tool(tool, named=named))
+            elif named:
+                logger.warning("%s is not mounted: %s", tool.tool_id, reason)
+        return tools
 
     def function_tool(self, name: str) -> Optional[FunctionTool]:
-        """The tool a configuration names, of whatever group, or ``None`` where it cannot be given."""
-        for tool in self._offered(DOSI_TOOL_GROUPS):
-            if tool.name == name:
-                reason = self._withheld(tool, named=True)
-                if reason is None:
-                    return self._function_tool(tool, named=True)
-                logger.warning("semantic_tools.%s is not mounted: %s", name, reason)
-                return None
-        return None
-
-    def signature(self) -> str:
-        """What the agent sees of its tools. A turn mounts them again only when it changes."""
-        seen = [
-            [tool.name, tool.description, tool.input_schema] for tool in self._offered() if not self._withheld(tool)
-        ]
-        return hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()
+        """The tool a configuration names, or ``None`` where this agent cannot have it."""
+        return next(iter(self.selected_tools([f"{DOSI_TOOL_FAMILY}.{name}"])), None)
 
     def _offered(self, groups: Iterable[str]) -> list[DosiTool]:
         try:
@@ -168,7 +170,7 @@ class DosiTools:
 
     # ==================== One call ====================
 
-    def _function_tool(self, tool: DosiTool, *, named: bool) -> FunctionTool:
+    def _function_tool(self, tool: DosiTool, *, named: bool = False) -> FunctionTool:
         async def invoke(context: Any, arguments: str) -> dict[str, Any]:
             parsed, canonical, error = parse_tool_args(
                 arguments, tool_name=tool.name, tool_call_id=getattr(context, "tool_call_id", None)
@@ -281,7 +283,7 @@ def _unreadable(host: SemanticTools, config: DosiConfig) -> Optional[str]:
         files = resolve_model_files(config)
     except SemanticCoreException:
         return None
-    if all(allowed(os.path.realpath(path)) for path in files):
+    if all(allowed(Path(path).resolve()) for path in files):
         return None
     return (
         f"this agent may read only some of the model files of data source {config.datasource!r}, "

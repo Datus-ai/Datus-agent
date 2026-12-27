@@ -2,14 +2,11 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""``query_metrics`` filter placement against the real Dosi binding: ``where``
-versus ``context_filter`` on a window metric, ``where`` on a selected metric
-(HAVING), and the structured refusal each of them can produce."""
+"""The program's own metric queries against the real Dosi binding: where a filter applies,
+business verification, and the queries that reports and dashboards save."""
 
 from __future__ import annotations
 
-import csv
-import io
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +18,6 @@ from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.tools.func_tool import DBFuncTool, ReportArtifactTools
 from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.utils.query_result_text import parse_query_result_text
 
 pytestmark = [pytest.mark.acceptance, pytest.mark.nightly]
 
@@ -80,15 +76,10 @@ def query_tool(tmp_path, monkeypatch) -> SemanticTools:
 
 
 def _rows(tool: SemanticTools, result) -> list[dict[str, str]]:
-    """The full rows behind a successful ``query_metrics`` result.
-
-    Read through ``get_query_metrics_result``, the tool an agent uses when the
-    compressed preview is not enough, so the test consumes the same contract.
-    """
+    """The full rows behind a successful query, as text."""
     assert result.success == 1, result.error
-    page = tool.get_query_metrics_result(parse_query_result_text(result.result).result_id)
-    assert page.success == 1, page.error
-    return list(csv.DictReader(io.StringIO(page.result["csv"])))
+    kept = tool.get_cached_query_metrics_result(result.result["result_id"])
+    return [{name: str(value) for name, value in row.items()} for row in kept["data"]]
 
 
 def _by_item(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
@@ -481,10 +472,8 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
         metrics=[ref["name"]], dimensions=dimensions, where="scores.product = 'no_matching_product'"
     )
     assert native.success == 1, native.error
-    native_page = query_tool.get_query_metrics_result(parse_query_result_text(native.result).result_id)
-    assert native_page.success == 1, native_page.error
-    native_rows = csv.DictReader(io.StringIO(native_page.result["csv"]))
-    assert list(native_rows) == []
+    kept = query_tool.get_cached_query_metrics_result(native.result["result_id"])
+    assert kept["data"] == []
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
         db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
@@ -505,7 +494,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     assert actual["rows"] == []
     assert actual["row_count"] == 0
-    assert [column["name"] for column in actual["columns"]] == native_rows.fieldnames
+    assert [column["name"] for column in actual["columns"]] == kept["columns"]
     assert {column["name"]: column["type"] for column in actual["columns"]} == {
         **{item.removeprefix("scores."): "string" for item in dimensions},
         "score_total": "number",

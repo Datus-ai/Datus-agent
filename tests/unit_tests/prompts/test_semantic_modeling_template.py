@@ -39,8 +39,7 @@ def test_semantic_modeling_template_maps_dialect_to_engine_enum(datasource_diale
         assert "nonportable_dialects" not in text
     else:
         assert f"`nonportable_dialects` entry with dialect `{expected_dialect}`" in text
-    assert 'scope="all"' in text
-    assert 'scope="semantic_model"' in text
+    assert "Validate the final model with `validate` after the last mutation." in text
     assert "<required_skill>" in text
 
 

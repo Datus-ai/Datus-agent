@@ -27,12 +27,16 @@ from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
-# Old name -> its successors, as they are written in a ``tools`` list.
+# Old name -> its successors, as they are written in a ``tools`` list; none for a tool
+# that is gone.
 REPLACED_TOOLS: Dict[str, Tuple[str, ...]] = {
     "semantic_tools.attribution_analyze": (
         "semantic_tools.attribute_metrics",
         "semantic_tools.attribute_dimensions",
     ),
+    "semantic_tools.validate_semantic": ("semantic_tools.validate",),
+    # Read the rest of a kept query result. An answer now says how to ask for less.
+    "semantic_tools.get_query_metrics_result": (),
 }
 
 _warned: Set[Tuple[str, str]] = set()
@@ -45,10 +49,13 @@ def _warn_once(node_name: str, old: str, new: Tuple[str, ...]) -> None:
         if key in _warned:
             return
         _warned.add(key)
+    if not new:
+        logger.warning(f"agentic_nodes.{node_name}.tools: `{old}` no longer exists and is ignored. Remove it.")
+        return
     successors = " and ".join(f"`{name}`" for name in new)
     logger.warning(
         f"agentic_nodes.{node_name}.tools: `{old}` has been replaced by {successors}; "
-        "both are enabled for this run. Rename it in agent.yml — the old name stops working in the next release."
+        "enabled for this run. Rename it in agent.yml — the old name stops working in the next release."
     )
 
 
@@ -84,6 +91,9 @@ def expand_replaced_tools(node_name: str, tools: Any) -> Any:
                 continue
             _warn_once(node_name or "<unnamed>", name, successors)
             expanded.extend(successors)
+    if not expanded:
+        # An empty list would select the defaults of most agents, which is more than was asked for.
+        return tools
     seen: Set[str] = set()
     unique: List[Any] = []
     for item in expanded:

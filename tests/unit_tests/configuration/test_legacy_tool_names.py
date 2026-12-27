@@ -10,6 +10,7 @@ from datus.configuration import legacy_tool_names
 from datus.configuration.agent_config import AgentConfig, NodeConfig
 from datus.configuration.legacy_tool_names import expand_replaced_tools
 from datus.schemas.agent_models import SubAgentConfig
+from datus.schemas.agent_spec import AgentSpec
 
 OLD = "semantic_tools.attribution_analyze"
 NEW = "semantic_tools.attribute_metrics, semantic_tools.attribute_dimensions"
@@ -62,9 +63,30 @@ def test_old_name_becomes_its_successors(tools, expanded, warnings_logged):
     assert expand_replaced_tools("ask_sales", tools) == expanded
     assert warnings_logged == [
         "agentic_nodes.ask_sales.tools: `semantic_tools.attribution_analyze` has been replaced by "
-        "`semantic_tools.attribute_metrics` and `semantic_tools.attribute_dimensions`; both are enabled for "
+        "`semantic_tools.attribute_metrics` and `semantic_tools.attribute_dimensions`; enabled for "
         "this run. Rename it in agent.yml — the old name stops working in the next release."
     ]
+
+
+@pytest.mark.parametrize(
+    "tools, expanded",
+    [
+        ("semantic_tools.validate_semantic", "semantic_tools.validate"),
+        (
+            ["semantic_tools.query_metrics", "semantic_tools.get_query_metrics_result"],
+            ["semantic_tools.query_metrics"],
+        ),
+        # Without another name the list stays: an empty one would select the agent's defaults.
+        ("semantic_tools.get_query_metrics_result", "semantic_tools.get_query_metrics_result"),
+    ],
+)
+def test_the_names_before_the_engines_own_tools(tools, expanded, warnings_logged):
+    assert expand_replaced_tools("ask_sales", tools) == expanded
+    assert len(warnings_logged) == 1
+
+
+def test_a_plugin_agents_tools_are_renamed():
+    assert AgentSpec(name="modeler", tools=["semantic_tools.validate_semantic"]).tools == ["semantic_tools.validate"]
 
 
 @pytest.mark.parametrize(

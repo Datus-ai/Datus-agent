@@ -9,6 +9,7 @@ from typing import ClassVar, Optional
 
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.tools.registry.contracts import tool_definition
+from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS
 from datus.tools.registry.subagent_policy import SUBAGENT_POLICIES, builtin_tools, resolve_tools
 
 
@@ -24,6 +25,7 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     FILESYSTEM_READ_ONLY: ClassVar[bool] = True
 
     NODE_NAME = "analytics_explorer"
+    SEMANTIC_TOOL_GROUPS: ClassVar[tuple[str, ...]] = DOSI_ONTOLOGY_GROUPS
     DEFAULT_SUBAGENTS = ",".join(SUBAGENT_POLICIES[NODE_NAME].subagents)
 
     def __init__(self, *args, node_name: Optional[str] = None, **kwargs):
@@ -47,13 +49,6 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
     def _selected_tool_families(self) -> set:
         supported = {pattern.split(".", 1)[0] for pattern in SUBAGENT_POLICIES[self.NODE_NAME].tools}
         return ((super()._selected_tool_families() or set()) & supported) | {"skills"}
-
-    def _setup_semantic_tools(self) -> None:
-        super()._setup_semantic_tools()
-        if self.semantic_tools is not None:
-            # Chat defers runtime loading, so enable ontology before mounting or
-            # the first call initializes the runtime without the advertised tools.
-            self.semantic_tools.ontology_enabled = True
 
     def _available_context_search_tools(self) -> list:
         # Availability can change between turns. Filter at discovery as well

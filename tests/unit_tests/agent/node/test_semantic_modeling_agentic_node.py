@@ -134,7 +134,7 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "delete_osi_metrics",
         "glob",
         "grep",
-        "validate_semantic",
+        "validate",
         "write_semantic_model_plan_file",
     }.issubset(tool_names)
     assert {

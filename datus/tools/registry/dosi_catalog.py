@@ -23,8 +23,14 @@ DOSI_TOOL_FAMILY = "semantic_tools"
 #: project, whoever they ran as, so ``decision`` is not among them.
 DOSI_TOOL_GROUPS = ("browse", "ontology", "query", "compile", "attribution", "modeling", "materialization")
 
+#: Groups of an agent that answers questions from the project's models.
+DOSI_METRIC_GROUPS = ("browse", "query", "attribution")
+
+#: The same, for an agent that also reads the project's ontologies.
+DOSI_ONTOLOGY_GROUPS = ("browse", "ontology", "query", "attribution")
+
 #: Groups of the MCP servers.
-DOSI_MCP_GROUPS = ("browse", "query", "attribution", "modeling")
+DOSI_MCP_GROUPS = (*DOSI_METRIC_GROUPS, "modeling")
 
 #: What a tool reads besides the model: the SQL or the rows of a warehouse, or
 #: what earlier runs recorded.
@@ -76,7 +82,10 @@ class DosiTool:
 
     @property
     def capability(self) -> ToolCapability:
-        return ToolCapability("read" if self.read_only else "write", direct_call=self.read_only)
+        # A direct call comes from outside an agent's turn: it may read metrics and no other data,
+        # and checking a model is part of writing one.
+        direct = self.read_only and not self.exceeds_metrics and self.group != "modeling"
+        return ToolCapability("read" if self.read_only else "write", direct_call=direct)
 
     @property
     def definition(self) -> ToolDefinition:
@@ -100,8 +109,10 @@ def dosi_tool_names(groups: Iterable[str] = DOSI_TOOL_GROUPS) -> list[str]:
     return [name for name, tool in dosi_tools().items() if tool.group in wanted and tool.read_only]
 
 
-def dosi_tool_ids(groups: Iterable[str] = DOSI_TOOL_GROUPS) -> list[str]:
-    return [dosi_tools()[name].tool_id for name in dosi_tool_names(groups)]
+def dosi_tool_ids(groups: Iterable[str] = DOSI_TOOL_GROUPS, *, metrics_only: bool = False) -> list[str]:
+    """The same as registry identities; with ``metrics_only``, those a grant of metrics covers."""
+    tools = [dosi_tools()[name] for name in dosi_tool_names(groups)]
+    return [tool.tool_id for tool in tools if not (metrics_only and tool.exceeds_metrics)]
 
 
 def dosi_capabilities() -> dict[str, ToolCapability]:

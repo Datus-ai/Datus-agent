@@ -33,12 +33,6 @@ Use the metric workflow below. Each tool's description says how to call it and h
 {% else %}
 - `query_metrics` is the only tool that may produce metric results.
 {% endif %}
-{% if require_final_result_selection %}
-- When you have the query result that should be used as the final structured answer, call `select_final_metric_result` with the `result_id` from that successful `query_metrics` result. This selection is required; do not select diagnostic or exploratory queries as final.
-- Before selecting the final result, verify that its columns include every grouping dimension explicitly requested by the user and every requested metric value that is exposed as a metric. If another successful query result better matches those requested dimensions and metrics, select that result instead.
-- The selected result is the deliverable. It must already hold every requested value the catalog can compute, averages and ratios included, and only the requested rows. Do not compute values or drop rows outside the query when a query can do it: fix the query and select the new result.
-- When the engine's `suggested_retry` splits the question into two queries, no single result can hold every value: select the one with the main requested values and give the other query's values in the answer.
-{% endif %}
 
 {% include "_metric_workflow.j2" %}
 {% include "_ask_metrics_query_rules.j2" %}
@@ -90,7 +84,7 @@ Include:
 
 {% if metric_datasources and metric_datasources | length > 1 %}
 - Allowed datasources: {{ metric_datasources | tojson }}. Default to the current datasource unless the question requests another allowed source.
-- For multiple sources, query each separately and label the results by source. Pass the same `datasource` to every supporting lookup, metric query, attribution and result page that accepts it. Never assume identically named metrics are interchangeable.
+- For multiple sources, query each separately and label the results by source. Pass the same `datasource` to every supporting lookup, metric query and attribution that accepts it. Never assume identically named metrics are interchangeable.
 {% else %}
 - The current datasource and its SQL dialect for THIS turn are given in the `<system_reminder>` block of the user message. Use only that datasource. If the user asks for another datasource, say AskMetrics is scoped to the current datasource.
 {% endif %}

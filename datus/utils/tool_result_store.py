@@ -104,8 +104,6 @@ class ToolResultStore:
 
     def recovery_references(self, items: list[Any], limit: int = 8, max_tokens: int = 4096) -> list[dict]:
         """Retain exact native-tool continuation arguments across compaction."""
-        from datus.utils.query_result_text import parse_query_result_text
-
         calls = {}
         for item in items:
             if not isinstance(item, dict):
@@ -144,25 +142,6 @@ class ToolResultStore:
                 for block in reversed(parsed):
                     if isinstance(block, dict) and block.get("type") in {"text", "input_text", "output_text"}:
                         output(block.get("text"), tool)
-                return
-            if isinstance(parsed, str):
-                page = parse_query_result_text(parsed)
-                if page and page.result_id and tool in {"query_metrics", "select_records"}:
-                    info = next((line[6:] for line in page.lines if line.startswith("page: ")), None)
-                    if info:
-                        try:
-                            data = json.loads(info)
-                        except (TypeError, ValueError):
-                            return
-                        if not isinstance(data, dict):
-                            return
-                        add(
-                            {
-                                "tool": tool,
-                                "result_id": page.result_id,
-                                "offset": data.get("next_offset") if data.get("has_more") else data.get("offset", 0),
-                            }
-                        )
                 return
             if not isinstance(parsed, dict):
                 return

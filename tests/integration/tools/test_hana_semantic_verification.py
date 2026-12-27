@@ -14,7 +14,6 @@ from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 from datus.utils.loggings import get_logger
-from datus.utils.query_result_text import parse_query_result_text
 
 logger = get_logger(__name__)
 pytestmark = [pytest.mark.integration, pytest.mark.nightly]
@@ -87,9 +86,7 @@ def test_hana_derived_metric_bindings_and_business_verification(tmp_path, monkey
         semantic.runtime_connection_config().timeout_seconds,
     )
     assert queried.success == 1, queried.error
-    parsed = parse_query_result_text(queried.result)
-    assert parsed and parsed.result_id
-    cached = semantic.get_cached_query_metrics_result(parsed.result_id)
+    cached = semantic.get_cached_query_metrics_result(queried.result["result_id"])
     assert isinstance(cached, dict)
     assert cached["columns"] == ["region", "average_order"]
     assert cached["metadata"]["outputs"][0]["column"] == "average_order"

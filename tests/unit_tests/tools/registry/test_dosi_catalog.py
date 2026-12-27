@@ -16,7 +16,6 @@ from datus.tools.permission.permission_manager import PermissionManager
 from datus.tools.permission.profiles import get_profile
 from datus.tools.registry import dosi_catalog
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
-from datus.tools.registry.contracts import ToolCapability
 
 SAVED = Path(__file__).with_name("dosi_tools.json")
 
@@ -50,8 +49,14 @@ def test_the_engine_offers_the_tools_that_were_reviewed():
 
 def test_every_engine_tool_has_a_contract():
     for tool in dosi_catalog.dosi_tools().values():
-        expected = ToolCapability("read" if tool.read_only else "write", direct_call=tool.read_only)
-        assert TOOL_CAPABILITIES[tool.tool_id] == expected == tool.definition.capability
+        assert TOOL_CAPABILITIES[tool.tool_id] == tool.definition.capability
+        assert tool.capability.access == ("read" if tool.read_only else "write")
+
+
+def test_a_direct_caller_reads_metrics_and_no_other_data():
+    direct = {name for name, tool in dosi_catalog.dosi_tools().items() if tool.capability.direct_call}
+    assert {"query_metrics", "get_dataset", "attribute_dimensions"} <= direct
+    assert not direct & {"select_records", "compile_select", "validate", "run_decision"}
 
 
 @pytest.mark.parametrize("profile", ["normal", "auto"])

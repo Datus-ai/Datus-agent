@@ -2,7 +2,7 @@
 
 Validation is the post-deliverable guardrail for subagents that create or
 update durable resources. It is separate from generation-time checks such as
-`read_query`, `validate_ddl`, or `validate_semantic`: those tools help the
+`read_query`, `validate_ddl`, or `validate`: those tools help the
 main agent produce correct SQL or YAML before it finishes, while the validation
 hook runs after mutating tools report what they delivered.
 
@@ -15,8 +15,8 @@ hook runs after mutating tools report what they delivered.
 | `gen_table` | Tables from `execute_ddl` | Table exists | `table-validation` |
 | `gen_job` | Tables and transfers from DDL, DML, and `transfer_query_result` | Table exists, transfer row-count parity | `table-validation`, `transfer-reconciliation` |
 
-Semantic model and metric generation use their own publish gate:
-`validate_semantic` and, for metrics, `query_metrics(..., dry_run=True)`.
+Semantic model and metric generation use their own publish gate: the complete
+model has to validate, and every changed metric has to compile.
 Those flows do not use `ValidationHook` targets.
 
 ## Runtime flow

@@ -197,27 +197,6 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         """Return present touched metrics for same-pass compile evidence."""
         return self.authoring_session.validation_metric_names()
 
-    def _warehouse_dry_run_compiled_sql(self, sql: str) -> Dict[str, Any]:
-        """Validate adapter-compiled SQL with a read-only warehouse EXPLAIN."""
-        if self.db_func_tool is None:
-            return {"status": "failed", "error": "Database connection is unavailable."}
-        runtime_context = self._semantic_runtime_db_context()
-        result = self.db_func_tool.read_query(
-            f"EXPLAIN {sql.rstrip(';')}",
-            datasource=runtime_context.get("datasource", ""),
-            database=runtime_context.get("database", ""),
-        )
-        if not getattr(result, "success", False):
-            return {
-                "status": "failed",
-                "error": str(getattr(result, "error", None) or "Warehouse EXPLAIN failed."),
-            }
-        return {
-            "status": "success",
-            "datasource": runtime_context.get("datasource", ""),
-            "database": runtime_context.get("database", ""),
-        }
-
     def _prepare_template_context(self, user_input: SemanticNodeInput) -> dict:
         """
         Prepare template context variables for semantic authoring.

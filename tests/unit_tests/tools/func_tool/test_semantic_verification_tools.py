@@ -63,9 +63,7 @@ def setup_verifier(tmp_path):
                 }
             },
         }
-        # The text deliberately previews one group; comparison must use full rows.
-        preview = [",".join(columns)] + [",".join(str(row[c]) for c in columns) for row in rows[:1]]
-        return FuncToolResult(result=f"result_id: {metric}\nrows: {len(rows)}\n\n" + "\n".join(preview))
+        return FuncToolResult(result={"result_id": metric, "row_count": len(rows)})
 
     artifact = tmp_path / "model.yml"
     artifact.write_text("name: model\ndatasets: []\n")
@@ -320,7 +318,7 @@ def test_result_key_mapping_and_parameterized_output_aliases(setup_verifier):
             data=[{"Market": row["market"], "good__brand_KFC": row["good"]} for row in cached["data"]],
             metadata={"outputs": [{"metric": "good", "column": "good__brand_KFC"}]},
         )
-        return FuncToolResult(result="result_id: aliased\nrows: 1\n\nMarket,good__brand_KFC\nNorth,1")
+        return FuncToolResult(result={"result_id": "aliased", "row_count": 1})
 
     state.semantic.query_metrics.side_effect = query
     reader = state.semantic.get_cached_query_metrics_result

@@ -2,10 +2,10 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-import inspect
+import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -13,8 +13,7 @@ from datus.agent.node.stream_run_context import StreamRunContext
 from datus.configuration.node_type import NodeType
 from datus.schemas.base import BaseInput
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.utils.query_result_text import parse_query_result_text
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_ids, dosi_tools
 
 
 @pytest.mark.parametrize("mode", ["interactive", "workflow"])
@@ -107,16 +106,6 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
         await stream.aclose()
 
 
-def _query_action(text, *, action_type="query_metrics", **extra):
-    """A successful query action whose result is the text an executed query returns."""
-    return {
-        "action_type": action_type,
-        "status": "success",
-        "output": {"raw_output": {"success": 1, "result": text}},
-        **extra,
-    }
-
-
 def _fake_function_tool(method, **kwargs):
     tool = Mock()
     tool.name = getattr(method, "__name__", None) or getattr(method, "_mock_name", "tool")
@@ -124,28 +113,29 @@ def _fake_function_tool(method, **kwargs):
     return tool
 
 
-def _semantic_tools():
-    tools = Mock()
-    for name in (
-        "list_metrics",
-        "get_metric",
-        "get_dataset",
-        "query_metrics",
-        "validate_semantic",
-        "attribute_metrics",
-        "attribute_dimensions",
-    ):
-        setattr(tools, name, Mock(name=name))
-    tools.available_tools.return_value = [
-        _fake_function_tool(tools.list_metrics),
-        _fake_function_tool(tools.get_metric),
-        _fake_function_tool(tools.get_dataset),
-        _fake_function_tool(tools.query_metrics),
-        _fake_function_tool(tools.validate_semantic),
-        _fake_function_tool(tools.attribute_metrics),
-        _fake_function_tool(tools.attribute_dimensions),
-    ]
-    return tools
+#: What the engine offers for a project of at most one model.
+METRIC_TOOLS = [
+    tool.split(".")[1]
+    for tool in dosi_tool_ids(DOSI_METRIC_GROUPS, metrics_only=True)
+    if tool != "semantic_tools.list_models"
+]
+
+
+def _write_model(agent_config):
+    folder = agent_config.path_manager.semantic_model_path(agent_config.current_datasource)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "schools.yml").write_text("""
+version: 0.3.0.dev0
+name: schools
+datasets:
+- name: schools
+  source: schools
+  fields:
+  - {name: county, expression: {sql: County}}
+  - {name: code, expression: {sql: CDSCode}}
+metrics:
+- {name: school_count, expression: {sql: COUNT(schools.code)}}
+""")
 
 
 def _context_tools(tree, semantic_objects=True):
@@ -163,10 +153,8 @@ def _make_node(real_agent_config, *, tree, node_config=None, node_name="ask_metr
     if node_config is not None:
         real_agent_config.agentic_nodes[node_name] = node_config
 
-    semantic_tools = _semantic_tools()
     context_tools = _context_tools(tree)
     with (
-        patch("datus.agent.node.ask_metrics_agentic_node.SemanticTools", return_value=semantic_tools),
         patch("datus.agent.node.ask_metrics_agentic_node.ContextSearchTools", return_value=context_tools),
         patch("datus.agent.node.ask_metrics_agentic_node.trans_to_function_tool", side_effect=_fake_function_tool),
     ):
@@ -178,73 +166,72 @@ def _make_node(real_agent_config, *, tree, node_config=None, node_name="ask_metr
             agent_config=real_agent_config,
             node_name=node_name,
         )
-    return node, semantic_tools, context_tools
+    return node, node.semantic_tools, context_tools
 
 
 class TestAskMetricsAgenticNode:
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "tool_patterns, expected_names",
+        ("tools", "expected"),
         [
-            (
-                "semantic_tools.list_metrics,semantic_tools.query_metrics",
-                {"list_metrics", "query_metrics"},
-            ),
-            (
-                "semantic_tools.*",
-                {
-                    "list_metrics",
-                    "get_metric",
-                    "get_dataset",
-                    "query_metrics",
-                    "validate_semantic",
-                    "attribute_metrics",
-                    "attribute_dimensions",
-                },
-            ),
+            ("semantic_tools.*", METRIC_TOOLS),
+            ("semantic_tools.query_metrics", ["query_metrics"]),
+            ("semantic_tools.*, semantic_tools.select_records", [*METRIC_TOOLS, "select_records"]),
         ],
     )
-    @pytest.mark.parametrize("params", [None, {"regions": ["APAC", "EMEA"], "threshold": 100}])
-    async def test_registered_query_metrics_executes_with_parameter_bindings(
-        self, real_agent_config, mock_llm_create, tool_patterns, expected_names, params
+    def test_the_engines_tools_answer_from_the_projects_models(
+        self, real_agent_config, mock_llm_create, tools, expected
     ):
-        from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
-        from datus.tools.func_tool.semantic_tools import SemanticTools
-        from datus.tools.semantic_tools.models import QueryResult
+        """Detail records are read only where the configuration names the tool."""
+        _write_model(real_agent_config)
+        node, _, _ = _make_node(real_agent_config, tree={}, node_config={"tools": tools})
+        mounted = {tool.name: tool for tool in node.tools}
+        assert sorted(mounted) == sorted(expected)
 
-        real_agent_config.agentic_nodes["ask_metrics"] = {"tools": tool_patterns}
-        semantic_tools = SemanticTools(real_agent_config)
-        runtime = Mock()
-        runtime.query_metrics = AsyncMock(return_value=QueryResult(columns=["revenue"], data=[{"revenue": 100}]))
-        semantic_tools._runtime = runtime
-        with (
-            patch("datus.agent.node.ask_metrics_agentic_node.SemanticTools", return_value=semantic_tools),
-            patch("datus.agent.node.ask_metrics_agentic_node.ContextSearchTools", return_value=_context_tools({})),
-        ):
-            node = AskMetricsAgenticNode(
-                node_id="ask_metrics_schema_test",
-                description="Ask metrics",
-                node_type=NodeType.TYPE_ASK_METRICS,
-                agent_config=real_agent_config,
-            )
+        answer = asyncio.run(mounted["query_metrics"].on_invoke_tool(None, json.dumps({"metrics": ["school_count"]})))
+        assert answer["success"] == 1 and answer["result"].splitlines()[-1] == "17686"
 
-        tools = {tool.name: tool for tool in node.tools}
-        assert set(tools) == expected_names
-        assert tools["list_metrics"].strict_json_schema is True
-        query_tool = tools["query_metrics"]
-        assert query_tool.strict_json_schema is False
+    def test_a_model_added_between_turns_shows_in_the_tools(self, real_agent_config, mock_llm_create):
+        _write_model(real_agent_config)
+        node, _, _ = _make_node(real_agent_config, tree={}, node_config={"tools": "semantic_tools.*"})
+        assert "list_models" not in {tool.name for tool in node.tools}
+        before = list(node.tools)
+        node._refresh_turn_tools(None)
+        assert node.tools == before
 
-        arguments = {"metrics": ["revenue"]}
-        if params is not None:
-            arguments["params"] = params
-        result = await query_tool.on_invoke_tool(None, json.dumps(arguments))
+        folder = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+        second = (folder / "schools.yml").read_text().replace("schools\ndatasets", "other\ndatasets")
+        (folder / "other.yml").write_text(second.replace("school_count", "other_count"))
+        node._refresh_turn_tools(None)
+        assert "list_models" in {tool.name for tool in node.tools}
 
-        assert result["success"] == 1
-        assert parse_query_result_text(result["result"]).columns == ["revenue"]
-        assert parse_query_result_text(result["result"]).row_count == 1
-        assert runtime.query_metrics.await_count == 1
-        assert runtime.query_metrics.call_args.kwargs["metrics"] == ["revenue"]
-        assert runtime.query_metrics.call_args.kwargs.get("params") == params
+    def test_a_workflow_gets_no_rows_from_the_answer(self, real_agent_config, mock_llm_create, monkeypatch):
+        """No query of the agent stands for its answer: a later node that needs rows is told so."""
+        from datus.agent.node import ask_metrics_agentic_node as module
+        from datus.agent.workflow import Workflow
+        from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeResult
+        from datus.utils.exceptions import DatusException
+
+        warnings = []
+        monkeypatch.setattr(module.logger, "warning", lambda message, *args: warnings.append(message % args))
+        node, _, _ = _make_node(real_agent_config, tree={}, node_config={"require_final_result_selection": True})
+        assert [text for text in warnings if "require_final_result_selection is no longer read" in text]
+
+        query = {"action_type": "query_metrics", "status": "success", "output": {"result": "rows: 1\n\nrevenue\n7"}}
+        node.result = AskMetricsNodeResult(success=True, response="7", action_history=[query])
+        workflow = MagicMock(spec=Workflow)
+        workflow.context = MagicMock(sql_contexts=[])
+        assert node.update_context(workflow)["success"]
+        assert workflow.context.sql_contexts == []
+        with pytest.raises(DatusException, match="answers in text, such as ask_metrics, leaves no SQL and no rows"):
+            Workflow.get_last_sqlcontext(workflow)
+
+    def test_prompt_names_no_parameter_of_the_engines_tools(self, real_agent_config, mock_llm_create):
+        node, _, _ = _make_node(real_agent_config, tree={"Sales": {"Orders": {"metrics": ["revenue"]}}})
+        prompt = node._get_system_prompt()
+        parameters = {name for tool in dosi_tools().values() for name in tool.input_schema["properties"] if "_" in name}
+        retired = {"time_start", "time_granularity", "context_filter", "dry_run", "result_id", "page_size"}
+        assert parameters
+        assert [name for name in sorted(parameters | retired) if name in prompt] == []
 
     def test_small_subject_tree_in_prompt_and_no_list_subject_tree_tool(self, real_agent_config, mock_llm_create):
         tree = {
@@ -263,12 +250,7 @@ class TestAskMetricsAgenticNode:
         tool_names = [tool.name for tool in node.tools]
         assert tool_names == [
             "search_metrics",
-            "list_metrics",
-            "get_metric",
-            "get_dataset",
-            "query_metrics",
-            "attribute_metrics",
-            "attribute_dimensions",
+            *METRIC_TOOLS,
             "read_file",
             "glob",
             "grep",
@@ -299,55 +281,16 @@ class TestAskMetricsAgenticNode:
         assert "Compare candidate dimensions in parallel calls" in prompt
         assert "look inside the groups with the largest effects, of either sign" in prompt
         assert "When the status is not complete, say so and give the reason" in prompt
-        assert "`query_metrics.time_end` is inclusive" not in prompt
         # How to read a result is the tools' own description, not the prompt's.
         for absent in ("drill_down", "per_dimension", "strategy", "non_additive", "dimension_analysis_failed"):
             assert absent not in prompt, absent
         assert "Do not invent helper metrics" in prompt
-        assert "do not add a `where` filter that enumerates dimension values" in prompt
-        assert "Never pass empty JSON values" in prompt
-        assert "request those metrics in one `query_metrics(metrics=[...])` call" in prompt
+        assert "do not add a filter that enumerates dimension values" in prompt
+        assert "request those metrics in one `query_metrics` call" in prompt
         assert "query all requested catalog metrics together" in prompt
         assert "do not add sibling display/name/label dimensions" in prompt
         assert "Call `get_dataset` for every dataset the query reads" in prompt
-        assert "extra.time_dimension" not in prompt
-        assert "extra.time_granularities" not in prompt
-        assert "`time_start` and `time_end` only to filter the date range" in prompt
-        assert "For a total over the range, omit `time_granularity` unless the metric requires a time axis" in prompt
-        assert "requires_time_axis: true" in prompt
-        assert "business definition in `dimensions`, then pass `time_granularity`" in prompt
-        assert "as advisory defaults" in prompt
-        assert "for Dosi validation" in prompt
         assert node.subject_tree_prompt_limit == 100
-
-    def test_prompt_leaves_tool_usage_to_tool_descriptions(self, real_agent_config, mock_llm_create):
-        """Every tool rule is sent once: what a tool's description states, the
-        system prompt does not repeat."""
-        node, _, _ = _make_node(real_agent_config, tree={"Sales": {"Orders": {"metrics": ["revenue"]}}})
-        prompt = " ".join(node._get_system_prompt().split())
-        # The node mounts mocks here; the descriptions the model reads come from these docstrings.
-        tools = {
-            name: " ".join(inspect.getdoc(getattr(SemanticTools, name)).split())
-            for name in ("get_metric", "get_dataset", "query_metrics")
-        }
-
-        for rule, tool in (
-            ("Do not pass limit just to preview data", "query_metrics"),
-            ("also pass order_by", "query_metrics"),
-            ("Full rows are cached", "query_metrics"),
-            ("never the same start and end", "query_metrics"),
-            ("never repeated in `where`", "query_metrics"),
-            ("follow its `suggested_retry`", "query_metrics"),
-            ("finest first (the first is", "get_metric"),
-            ("dimensions every query of it must group by", "get_metric"),
-            ("issue several calls in parallel", "get_metric"),
-            ("issue the calls in", "get_dataset"),
-        ):
-            assert rule in tools[tool], rule
-            assert rule.replace("`", "") not in prompt.replace("`", ""), rule
-        assert "## Placing Conditions" not in prompt
-        assert "Pass every name under `required`" not in prompt
-        assert "OSI half-open `[start, end)` semantics" not in prompt
 
     def test_prompt_names_only_mounted_tools(self, real_agent_config, mock_llm_create):
         node, _, _ = _make_node(
@@ -394,19 +337,6 @@ class TestAskMetricsAgenticNode:
         assert "Current date: 2025-12-31" in prompt
         assert "Available datasources:" not in prompt
         assert "Current sql files root directory:" not in prompt
-
-    def test_dosi_prompt_uses_metric_time_as_input_not_suffixed_output_alias(self, real_agent_config, mock_llm_create):
-        node, _, _ = _make_node(
-            real_agent_config,
-            tree={"Sales": {"Orders": {"metrics": ["running_revenue"]}}},
-        )
-
-        prompt = node._get_system_prompt()
-
-        assert "Never pass a suffixed output name such as `metric_time__day` in `dimensions`" in prompt
-        assert "the query input remains `metric_time` plus `time_granularity`" in prompt
-        assert "Order time-axis window results by their grained time result" in prompt
-        assert "Order value-oriented window results" in prompt
 
     def test_large_subject_tree_exposes_list_subject_tree_tool(self, real_agent_config, mock_llm_create):
         tree = {
@@ -476,26 +406,6 @@ class TestAskMetricsAgenticNode:
         assert "metric_0" in prompt
         assert "metric_1" in prompt
         assert "metric_2" not in prompt
-
-    def test_final_result_selection_tool_is_opt_in(self, real_agent_config, mock_llm_create):
-        tree = {"Sales": {"Orders": {"metrics": ["revenue"]}}}
-
-        default_node, _, _ = _make_node(
-            real_agent_config,
-            tree=tree,
-            node_name="default_final_selection_agent",
-        )
-        strict_node, _, _ = _make_node(
-            real_agent_config,
-            tree=tree,
-            node_config={"require_final_result_selection": True},
-            node_name="strict_final_selection_agent",
-        )
-
-        assert "select_final_metric_result" not in [tool.name for tool in default_node.tools]
-        assert "select_final_metric_result" not in default_node._get_system_prompt()
-        assert "select_final_metric_result" in [tool.name for tool in strict_node.tools]
-        assert "select_final_metric_result" in strict_node._get_system_prompt()
 
     def test_invalid_subject_tree_prompt_limit_uses_default(self, real_agent_config, mock_llm_create):
         tree = {"Sales": {"Orders": {"metrics": ["revenue"]}}}
@@ -569,123 +479,11 @@ class TestAskMetricsAgenticNode:
         assert [tool.name for tool in list_node.tools] == ["query_metrics", "search_metrics"]
         assert [tool.name for tool in invalid_node.tools] == [
             "search_metrics",
-            "list_metrics",
-            "get_metric",
-            "get_dataset",
-            "query_metrics",
-            "attribute_metrics",
-            "attribute_dimensions",
+            *METRIC_TOOLS,
             "read_file",
             "glob",
             "grep",
         ]
-
-    def test_update_context_defaults_to_last_query_metrics_result(
-        self,
-        real_agent_config,
-        mock_llm_create,
-    ):
-        node, _, _ = _make_node(real_agent_config, tree={})
-
-        def query_action(rows, *, limit):
-            return _query_action(
-                f"result_id: query_metrics:{rows}\nrows: {rows}\n\nmetric_time__month,order_count\nrows={rows}",
-                input={"arguments": f'{{"limit": {limit}}}'},
-            )
-
-        node.result = Mock(
-            action_history=[
-                query_action(21, limit=100),
-                query_action(3, limit=5),
-            ]
-        )
-        workflow = Mock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result == {"success": True, "message": "query_metrics result captured"}
-        assert len(workflow.context.sql_contexts) == 1
-        assert workflow.context.sql_contexts[0].sql_return == "metric_time__month,order_count\nrows=3"
-        assert workflow.context.sql_contexts[0].row_count == 3
-
-    def test_update_context_required_selection_uses_selected_result_id(
-        self,
-        real_agent_config,
-        mock_llm_create,
-    ):
-        node, _, _ = _make_node(
-            real_agent_config,
-            tree={},
-            node_config={"require_final_result_selection": True},
-            node_name="strict_ask_metrics",
-        )
-
-        def query_action(result_id, rows):
-            return _query_action(f"result_id: {result_id}\nrows: {rows}\n\nmetric_time__month,order_count\nrows={rows}")
-
-        node.result = Mock(
-            action_history=[
-                query_action("query_metrics:1", 21),
-                query_action("query_metrics:2", 3),
-                {
-                    "action_type": "select_final_metric_result",
-                    "status": "success",
-                    "output": {
-                        "raw_output": {
-                            "success": 1,
-                            "result": {"result_id": "query_metrics:1"},
-                        }
-                    },
-                },
-            ]
-        )
-        workflow = Mock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result == {"success": True, "message": "query_metrics result captured"}
-        assert workflow.context.sql_contexts[0].sql_return == "metric_time__month,order_count\nrows=21"
-        assert workflow.context.sql_contexts[0].row_count == 21
-
-    def test_update_context_required_selection_fails_without_selection(
-        self,
-        real_agent_config,
-        mock_llm_create,
-    ):
-        node, _, _ = _make_node(
-            real_agent_config,
-            tree={},
-            node_config={"require_final_result_selection": True},
-            node_name="strict_ask_metrics_missing_selection",
-        )
-        node.result = Mock(
-            action_history=[
-                {
-                    "action_type": "query_metrics",
-                    "status": "success",
-                    "output": {
-                        "raw_output": {
-                            "success": 1,
-                            "result": {
-                                "result_id": "query_metrics:1",
-                                "columns": ["order_count"],
-                                "data": {"original_rows": 1, "compressed_data": "order_count\n1"},
-                                "metadata": {},
-                            },
-                        }
-                    },
-                }
-            ]
-        )
-        workflow = Mock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result == {"success": False, "message": "final query_metrics result was not selected"}
-        assert workflow.context.sql_contexts == []
 
     def test_unsupported_tool_patterns_are_ignored(self, real_agent_config, mock_llm_create):
         node, _, _ = _make_node(
@@ -695,8 +493,7 @@ class TestAskMetricsAgenticNode:
             node_name="custom_metric_agent",
         )
 
-        node.semantic_tools = object()
-        node._setup_specific_tool_method("semantic_tools", "missing_method")
+        node._setup_tool_pattern("semantic_tools.missing_method")
 
         assert node.tools == []
 
@@ -771,7 +568,6 @@ class TestAskMetricsAgenticNode:
 
         node.input = AskMetricsNodeInput(user_message="Show revenue", database="california_schools")
         with (
-            patch("datus.agent.node.ask_metrics_agentic_node.SemanticTools", return_value=_semantic_tools()),
             patch("datus.agent.node.ask_metrics_agentic_node.ContextSearchTools", return_value=_context_tools(tree)),
             patch("datus.agent.node.ask_metrics_agentic_node.trans_to_function_tool", side_effect=_fake_function_tool),
         ):
@@ -783,10 +579,8 @@ class TestAskMetricsAgenticNode:
     def test_setup_tools_handles_context_search_failure(self, real_agent_config, mock_llm_create):
         from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 
-        semantic_tools = _semantic_tools()
         with (
             patch("datus.agent.node.ask_metrics_agentic_node.ContextSearchTools", side_effect=RuntimeError("rag down")),
-            patch("datus.agent.node.ask_metrics_agentic_node.SemanticTools", return_value=semantic_tools),
             patch("datus.agent.node.ask_metrics_agentic_node.trans_to_function_tool", side_effect=_fake_function_tool),
         ):
             node = AskMetricsAgenticNode(
@@ -802,12 +596,7 @@ class TestAskMetricsAgenticNode:
         tree = node.list_subject_tree(datasource=real_agent_config.current_datasource)
         assert not tree.success and "unavailable" in tree.error
         assert [tool.name for tool in node.tools] == [
-            "list_metrics",
-            "get_metric",
-            "get_dataset",
-            "query_metrics",
-            "attribute_metrics",
-            "attribute_dimensions",
+            *METRIC_TOOLS,
             "read_file",
             "glob",
             "grep",
@@ -949,12 +738,7 @@ class TestAskMetricsAgenticNode:
         node, _, _ = _make_node(real_agent_config, tree=tree)
 
         assert {tool.name for tool in node.tools} == {
-            "list_metrics",
-            "get_metric",
-            "get_dataset",
-            "query_metrics",
-            "attribute_metrics",
-            "attribute_dimensions",
+            *METRIC_TOOLS,
             "search_metrics",
             "read_file",
             "glob",
@@ -1043,10 +827,8 @@ class TestAskMetricsAgenticNode:
         real_agent_config.agentic_nodes["ask_metrics"] = {
             "tools": "context_search_tools.search_metrics,context_search_tools.search_semantic_objects"
         }
-        semantic_tools = _semantic_tools()
         context_tools = _context_tools({"Sales": {"metrics": ["revenue"]}}, semantic_objects=synced)
         with (
-            patch("datus.agent.node.ask_metrics_agentic_node.SemanticTools", return_value=semantic_tools),
             patch("datus.agent.node.ask_metrics_agentic_node.ContextSearchTools", return_value=context_tools),
             patch(
                 "datus.agent.node.ask_metrics_agentic_node.trans_to_function_tool",
@@ -1069,197 +851,6 @@ class TestAskMetricsAgenticNode:
         from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 
         assert AskMetricsAgenticNode._extract_subject_tree_metric_entries(["not", "a", "tree"]) == []
-
-
-class TestUpdateContext:
-    """Tests for AskMetricsAgenticNode.update_context."""
-
-    def _make_node_with_result(self, action_history):
-        from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
-
-        node = MagicMock(spec=AskMetricsAgenticNode)
-        node.result = MagicMock()
-        node.result.action_history = action_history
-        node.require_final_result_selection = False
-        node._select_last_query_metrics_action = AskMetricsAgenticNode._select_last_query_metrics_action
-        node._selected_final_result_id_from_actions = AskMetricsAgenticNode._selected_final_result_id_from_actions
-        node._select_query_metrics_action_by_result_id = AskMetricsAgenticNode._select_query_metrics_action_by_result_id
-        node._query_result_payload = AskMetricsAgenticNode._query_result_payload
-        node._query_result_id = AskMetricsAgenticNode._query_result_id
-        node.update_context = AskMetricsAgenticNode.update_context.__get__(node)
-        return node
-
-    def test_captures_the_preview_when_the_cache_no_longer_holds_the_result(self):
-        actions = [_query_action("result_id: query_metrics:1\nrows: 1\n\nmetric_time__month,order_count\n2025-06,100")]
-        node = self._make_node_with_result(actions)
-        node.semantic_tools = MagicMock()
-        node.semantic_tools.get_cached_query_metrics_result.return_value = None
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result["success"] is True
-        assert len(workflow.context.sql_contexts) == 1
-        ctx = workflow.context.sql_contexts[0]
-        assert ctx.sql_return == "metric_time__month,order_count\n2025-06,100"
-        assert ctx.sql_query == ""
-        assert ctx.row_count == 1
-
-    def test_captures_full_cached_data_before_the_preview(self):
-        actions = [
-            _query_action(
-                "result_id: query_metrics:1\nrows: 21\n\nmetric_time__month,order_count\n2025-01-01,1\n"
-                "... 19 rows omitted\n2025-12-01,12"
-            )
-        ]
-        node = self._make_node_with_result(actions)
-        node.semantic_tools = MagicMock()
-        node.semantic_tools.get_cached_query_metrics_result.return_value = {
-            "csv": "metric_time__month,order_count\n2025-01-01,1\n2025-02-01,2\n",
-            "row_count": 21,
-            "metadata": {"sql": "SELECT DATE_TRUNC('month', created_at), COUNT(*) FROM orders GROUP BY 1"},
-        }
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result["success"] is True
-        node.semantic_tools.get_cached_query_metrics_result.assert_called_once_with(
-            "query_metrics:1", use_query_datasource=True
-        )
-        ctx = workflow.context.sql_contexts[0]
-        assert "2025-02-01,2" in ctx.sql_return
-        assert "omitted" not in ctx.sql_return
-        assert ctx.row_count == 21
-        # The text leaves the SQL out; the cached metadata keeps it for the workflow context.
-        assert ctx.sql_query.startswith("SELECT DATE_TRUNC")
-
-    def test_rejected_scope_does_not_fall_back_to_the_action_preview(self):
-        actions = [_query_action("result_id: query_metrics:1\nrows: 1\n\nrevenue\n100")]
-        node = self._make_node_with_result(actions)
-        node.semantic_tools = MagicMock()
-        node.semantic_tools.get_cached_query_metrics_result.return_value = None
-        node.semantic_tools.can_use_query_metrics_preview.return_value = False
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-        assert node.update_context(workflow)["success"] is False
-        assert workflow.context.sql_contexts == []
-
-    def test_captures_zero_row_result(self):
-        actions = [_query_action("result_id: query_metrics:1\nrows: 0\n\nmetric_time__month,order_count")]
-        node = self._make_node_with_result(actions)
-        node.semantic_tools = MagicMock()
-        node.semantic_tools.get_cached_query_metrics_result.return_value = {
-            "csv": "metric_time__month,order_count\r\n",
-            "row_count": 0,
-        }
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        result = node.update_context(workflow)
-
-        assert result["success"] is True
-        assert len(workflow.context.sql_contexts) == 1
-        ctx = workflow.context.sql_contexts[0]
-        assert ctx.sql_return == "metric_time__month,order_count\r\n"
-        assert ctx.row_count == 0
-
-    def test_a_dry_run_result_is_not_captured(self):
-        """A dry run returns compiled SQL, not rows: it is never the answer."""
-        actions = [
-            {
-                "action_type": "query_metrics",
-                "status": "success",
-                "output": {"raw_output": {"success": 1, "result": {"columns": ["sql"], "data": {}, "metadata": {}}}},
-            }
-        ]
-        node = self._make_node_with_result(actions)
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        with patch(
-            "datus.agent.node.agentic_node.AgenticNode.update_context",
-            return_value={"success": True, "message": "parent called"},
-        ):
-            result = node.update_context(workflow)
-
-        assert result["message"] == "parent called"
-        assert workflow.context.sql_contexts == []
-
-    def test_query_result_helpers_handle_defensive_branches(self):
-        from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
-
-        assert AskMetricsAgenticNode._query_action_arguments({"input": {"arguments": {"a": 1}}}) == {"a": 1}
-        assert AskMetricsAgenticNode._query_action_arguments({"input": {"arguments": '{"a": 1}'}}) == {"a": 1}
-        assert AskMetricsAgenticNode._query_action_arguments({"input": {"arguments": "not-json"}}) == {}
-        assert AskMetricsAgenticNode._query_action_arguments({"input": {"arguments": "[1]"}}) == {}
-        assert AskMetricsAgenticNode._query_action_arguments({}) == {}
-
-        assert AskMetricsAgenticNode._query_result_payload({"output": "not-dict"}) is None
-        assert AskMetricsAgenticNode._query_result_payload({"output": {"raw_output": {"success": 0}}}) is None
-        assert AskMetricsAgenticNode._query_result_id({"result_id": " rid "}) == "rid"
-        assert AskMetricsAgenticNode._query_result_id({"result_id": None}) is None
-        assert AskMetricsAgenticNode._query_result_id("result_id: rid\nrows: 1\n\nx\n1") == "rid"
-        assert AskMetricsAgenticNode._query_result_id("rows: 1\n\nx\n1") is None
-        assert AskMetricsAgenticNode._query_result_id("not a result") is None
-        assert AskMetricsAgenticNode._query_result_id(None) is None
-
-        assert AskMetricsAgenticNode._select_last_query_metrics_action(["bad"]) is None
-        assert AskMetricsAgenticNode._selected_final_result_id_from_actions(["bad"]) is None
-        assert AskMetricsAgenticNode._select_query_metrics_action_by_result_id(["bad"], "missing") is None
-
-    def test_skips_failed_actions(self):
-        actions = [
-            {
-                "action_type": "query_metrics",
-                "status": "failed",
-                "output": {"error": "some error"},
-            }
-        ]
-        node = self._make_node_with_result(actions)
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        with patch(
-            "datus.agent.node.agentic_node.AgenticNode.update_context",
-            return_value={"success": True},
-        ):
-            node.update_context(workflow)
-
-        assert len(workflow.context.sql_contexts) == 0
-
-    def test_picks_last_successful_call(self):
-        actions = [
-            _query_action("result_id: query_metrics:1\nrows: 1\n\nx\nfirst"),
-            _query_action("result_id: query_metrics:2\nrows: 1\n\nx\nlast"),
-        ]
-        node = self._make_node_with_result(actions)
-        node.semantic_tools = None
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        node.update_context(workflow)
-
-        assert "last" in workflow.context.sql_contexts[0].sql_return
-
-    def test_no_query_metrics_falls_back_to_super(self):
-        actions = [
-            {"action_type": "list_metrics", "status": "success", "output": {}},
-        ]
-        node = self._make_node_with_result(actions)
-        workflow = MagicMock()
-        workflow.context.sql_contexts = []
-
-        with patch(
-            "datus.agent.node.agentic_node.AgenticNode.update_context",
-            return_value={"success": True, "message": "parent called"},
-        ) as parent_update:
-            result = node.update_context(workflow)
-
-        parent_update.assert_called_once()
-        assert result["message"] == "parent called"
 
 
 def test_configured_project_skill_is_loadable(real_agent_config, mock_llm_create, tmp_path):

@@ -29,7 +29,6 @@ execution:
         - datus/utils/artifact_files.py
         - datus/utils/async_utils.py
         - datus/utils/metric_artifact_models.py
-        - datus/utils/query_result_text.py
       targets:
         - tests/integration/tools/test_dosi_attribution.py
         - tests/integration/tools/test_dosi_catalog_alignment.py

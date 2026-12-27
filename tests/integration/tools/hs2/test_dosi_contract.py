@@ -1,7 +1,5 @@
 """Real query_metrics with owned ORC fixtures and an explicit HS2 profile."""
 
-import csv
-import io
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -72,8 +70,8 @@ def test_query_metrics_contract(hs2_tool, case):
         time_granularity=next(iter(grains), None),
     )
     assert result.success == 1, result.error
-    page = tool.get_query_metrics_result(result.result["result_id"])
-    assert page.success == 1, page.error
-    rows = list(csv.reader(io.StringIO(page.result["csv"])))
-    compare(case["expected"], rows[0], rows[1:], csv_values=True)
+    kept = tool.get_cached_query_metrics_result(result.result["result_id"])
+    columns = kept["columns"]
+    rows = [["" if row[name] is None else str(row[name]) for name in columns] for row in kept["data"]]
+    compare(case["expected"], columns, rows, csv_values=True)
     record["status"] = "passed"

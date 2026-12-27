@@ -20,6 +20,7 @@ from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.permission.permission_hooks import PermissionDeniedException
 from datus.tools.registry.capabilities import TOOL_CAPABILITIES
 from datus.tools.registry.contracts import definition_from_callable, tool_definition
+from datus.tools.registry.dosi_catalog import dosi_tool_ids, dosi_tools
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.mcp_decorators import get_tool_registry
 
@@ -32,10 +33,11 @@ def _tool_owners() -> dict[str, type]:
     from datus.agent.semantic_authoring_session import SemanticAuthoringSession
     from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
     from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
+    from datus.tools.func_tool.semantic_tools import SemanticTools
     from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
-    owners = {}
-    classes = [config.tool_class for config in get_tool_registry()]
+    owners = dict.fromkeys(dosi_tool_ids(), SemanticTools)
+    classes = [config.tool_class for config in get_tool_registry() if config.tool_class is not SemanticTools]
     classes.extend(
         [SemanticAuthoringSession, SemanticModelEditingTools, SemanticPlanFileTools, SemanticVerificationTools]
     )
@@ -97,6 +99,12 @@ class ConfigurableToolSet:
     def __init__(self, node: ConfigurableAgenticNode):
         self.node = node
         self.groups: dict[type, Any] = {}
+        self.selected: list[str] = []
+
+    def _selected_dosi_groups(self) -> tuple[str, ...]:
+        """The groups of the engine's tools selected by name; one of ``ontology`` loads the ontologies."""
+        groups = {tool.tool_id: tool.group for tool in dosi_tools().values()}
+        return tuple(dict.fromkeys(groups[tool_id] for tool_id in self.selected if tool_id in groups))
 
     def _create(self, cls: type) -> Any:
         """Reuse special node context only where the existing factory cannot receive it."""
@@ -145,6 +153,7 @@ class ConfigurableToolSet:
                 node.agent_config,
                 sub_agent_name=node.get_node_name(),
                 runtime_db_context_provider=node._semantic_runtime_db_context,
+                tool_groups=self._selected_dosi_groups(),
                 initialize_runtime=False,
                 enforce_metric_scope=True,
             )
@@ -170,10 +179,12 @@ class ConfigurableToolSet:
         """Build only declared methods, once per owning tool class and execution instance."""
         from datus.tools.func_tool.database import DBFuncTool
         from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
+        from datus.tools.func_tool.semantic_tools import SemanticTools
 
         owners = _tool_owners()
         tools = []
-        for tool_id in resolve_native_tool_ids(selections):
+        self.selected = resolve_native_tool_ids(selections)
+        for tool_id in self.selected:
             self.node.execution_scope.require_tool_scope(tool_id, {})
             cls = owners[tool_id]
             if cls not in self.groups:
@@ -181,8 +192,13 @@ class ConfigurableToolSet:
                     self.groups[cls] = self._create(cls)
             instance = self.groups[cls]
             method_name = tool_id.split(".", 1)[1]
-            method = getattr(instance, method_name)
-            if isinstance(instance, SemanticModelFilesystemTools):
+            method = getattr(instance, method_name, None)
+            if isinstance(instance, SemanticTools):
+                tool = instance.function_tool(method_name)
+                if tool is None:
+                    # The project has no use for it now, or the agent may not have it.
+                    continue
+            elif isinstance(instance, SemanticModelFilesystemTools):
                 tool = next((item for item in instance.available_tools() if item.name == method_name), None)
                 if tool is None:
                     raise DatusException(

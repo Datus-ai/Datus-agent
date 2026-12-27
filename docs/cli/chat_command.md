@@ -40,9 +40,7 @@ Datus streams the output as it thinks — showing each action's execution result
 
 ### Metric Queries and Attribution
 
-Chat can directly discover and query existing semantic metrics and run attribution with `list_metrics`, `get_metric`, `get_dataset`, `query_metrics`, `attribute_metrics` and `attribute_dimensions`. Follow-up questions and longer analysis stay in the same chat; these capabilities do not require an AskMetrics handoff.
-
-For complete tables, chat continues `query_metrics` with the same `result_id`, the next `offset` and a `page_size`. It can also read bounded cached pages with `get_query_metrics_result`. Both paths read the existing cache without rerunning the query; cached rows remain subject to the current policy, datasource and metric scope.
+Chat can directly discover and query existing semantic metrics, read detail rows and run attribution with `list_metrics`, `get_metric`, `list_datasets`, `get_dataset`, `query_metrics`, `select_records`, `attribute_metrics` and `attribute_dimensions`. A chat limited to some metrics does not get `select_records`. Follow-up questions and longer analysis stay in the same chat; these capabilities do not require an AskMetrics handoff.
 
 When no suitable metric exists, chat can generate and execute read-only SQL using available schema and business knowledge. A missing metric does not require creating one. Metric authoring starts only when you explicitly request creating or changing definitions.
 

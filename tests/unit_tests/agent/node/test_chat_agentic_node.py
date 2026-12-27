@@ -21,8 +21,6 @@ Tests verify:
 NO MOCK EXCEPT LLM: The only mock is LLMBaseModel.create_model -> MockLLMModel.
 """
 
-import csv
-import io
 import json
 import shutil
 from pathlib import Path
@@ -38,10 +36,11 @@ from tests.unit_tests.mock_llm_model import MockToolCall, build_simple_response,
 LINEAGE_TOOL_NAMES = {"upsert_lineage", "delete_lineage", "query_lineage"}
 METRIC_TOOL_NAMES = {
     "list_metrics",
+    "list_datasets",
     "get_metric",
     "get_dataset",
     "query_metrics",
-    "get_query_metrics_result",
+    "select_records",
     "attribute_metrics",
     "attribute_dimensions",
 }
@@ -106,12 +105,8 @@ datasets:
 # ===========================================================================
 
 
-_ATTRIBUTION_PERIODS = {
-    "baseline_start": "2024-01-01",
-    "baseline_end": "2024-02-01",
-    "current_start": "2024-02-01",
-    "current_end": "2024-03-01",
-}
+_JANUARY = {"start": "2024-01-01", "end": "2024-02-01"}
+_ATTRIBUTION_PERIODS = {"baseline": _JANUARY, "current": {"start": "2024-02-01", "end": "2024-03-01"}}
 
 
 def _inflight_scoped_semantic_tools(real_agent_config, tmp_path):
@@ -214,201 +209,40 @@ class TestChatMetricTools:
         assert "write_file" in node.proxied_tool_names
         assert server_path.exists() is False
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("page_size", [None, 10])
-    @pytest.mark.parametrize("change_at", ["query", "cache"])
-    async def test_inflight_metric_scope_change_does_not_publish_rows(
-        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch, page_size, change_at
+    def test_inflight_metric_scope_change_keeps_no_rows(
+        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch
     ):
         semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
+        original = semantic.runtime.query_metrics
 
-        if change_at == "query":
-            original = semantic.runtime.query_metrics
+        async def changed_query(**kwargs):
+            result = await original(**kwargs)
+            narrow_scope()
+            return result
 
-            async def changed_query(**kwargs):
-                result = await original(**kwargs)
-                narrow_scope()
-                return result
+        monkeypatch.setattr(semantic.runtime, "query_metrics", changed_query)
 
-            monkeypatch.setattr(semantic.runtime, "query_metrics", changed_query)
-        else:
-            original = semantic._query_data_to_csv
-
-            def changed_csv(columns, data):
-                text = original(columns, data)
-                narrow_scope()
-                return text
-
-            monkeypatch.setattr(semantic, "_query_data_to_csv", changed_csv)
-
-        result = semantic.query_metrics(["net"], time_start="2024-01-01", time_end="2024-02-01", page_size=page_size)
+        result = semantic.query_metrics(["net"], time_start="2024-01-01", time_end="2024-02-01")
         assert result.success == 0
         assert result.result is None
         assert "scope changed" in result.error
         assert len(semantic._query_metrics_result_cache) == 0
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool", ["attribute_metrics", "attribute_dimensions"])
-    async def test_inflight_metric_scope_change_does_not_return_an_attribution(
-        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch, tool
-    ):
+    def test_kept_rows_are_given_only_within_the_metric_scope(self, real_agent_config, mock_llm_create, tmp_path):
+
         semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
-        original = getattr(semantic.runtime, tool)
+        answer = semantic.query_metrics(["net"], time_start="2024-01-01", time_end="2024-02-01")
+        assert answer.success == 1, answer.error
+        key = answer.result["result_id"]
+        assert semantic.get_cached_query_metrics_result(key)["row_count"] == 1
 
-        async def changed_call(request):
-            result = await original(request)
-            narrow_scope()
-            return result
-
-        monkeypatch.setattr(semantic.runtime, tool, changed_call)
-        kwargs = {"metric": "net", **_ATTRIBUTION_PERIODS}
-        if tool == "attribute_dimensions":
-            kwargs["dimensions"] = ["ledger.cat"]
-
-        result = getattr(semantic, tool)(**kwargs)
-        assert result.success == 0
-        assert result.result is None
-        assert "scope changed" in result.error
-
-    @pytest.mark.asyncio
-    async def test_a_scope_that_cannot_be_read_after_the_call_returns_no_attribution(
-        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch
-    ):
-        semantic, _ = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
-        original = semantic.runtime.attribute_metrics
-
-        def unreadable():
-            raise RuntimeError("policy context provider is down")
-
-        async def call_then_fail(request):
-            result = await original(request)
-            monkeypatch.setattr(semantic, "_policy_cache_scope", unreadable)
-            return result
-
-        monkeypatch.setattr(semantic.runtime, "attribute_metrics", call_then_fail)
-
-        result = semantic.attribute_metrics(metric="net", **_ATTRIBUTION_PERIODS)
-        assert result.success == 0
-        assert result.result is None
-        assert result.error == "Configured metric scope could not be verified."
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("reader", ["query_metrics", "get_query_metrics_result"])
-    async def test_registered_cache_reader_recovers_omitted_rows_without_requery(
-        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch, reader
-    ):
-        import duckdb
-
-        from datus.configuration.agent_config import DbConfig
-        from datus.utils.query_result_text import parse_query_result_text
-
-        database = tmp_path / "metric_pages.duckdb"
-        with duckdb.connect(str(database)) as connection:
-            connection.execute("CREATE TABLE ledger(d DATE, cat VARCHAR, x DOUBLE, y DOUBLE)")
-            connection.execute(
-                "INSERT INTO ledger SELECT DATE '2024-01-01' + CAST(i AS INTEGER), 'a', i + 1, 0 FROM range(30) t(i)"
-            )
-        real_agent_config.services.datasources["metric_pages"] = DbConfig(type="duckdb", uri=str(database))
-        real_agent_config.current_datasource = "metric_pages"
-        fixtures = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution"
-        models = real_agent_config.path_manager.semantic_model_path("metric_pages")
-        models.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(fixtures / "model.yaml", models / "model.yaml")
-        from datus.storage.metric.store import MetricRAG
-
-        MetricRAG(real_agent_config).store_batch(
-            [
-                {
-                    "name": name,
-                    "semantic_model_name": "attribution_model",
-                    "subject_path": ["Finance", subject],
-                    "description": f"{name} in the {subject} subject",
-                }
-                for name, subject in (("net", "Allowed"), ("x_total", "Allowed"), ("y_total", "Hidden"))
-            ]
-        )
-        real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Allowed"}
-        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
-        node.semantic_tools.MAX_QUERY_METRICS_RESULT_CACHE_SIZE = 1
-        tools = {tool.name: tool for tool in node.tools}
-        calls = []
-        runtime = node.semantic_tools.runtime
-        original = runtime.query_metrics
-
-        async def observed(*args, **kwargs):
-            calls.append(True)
-            return await original(*args, **kwargs)
-
-        monkeypatch.setattr(runtime, "query_metrics", observed)
-        query = await tools["query_metrics"].on_invoke_tool(
-            None,
-            json.dumps(
-                {
-                    "metrics": ["net"],
-                    "dimensions": ["metric_time"],
-                    "time_granularity": "day",
-                    "time_start": "2024-01-01",
-                    "time_end": "2024-01-31",
-                    "order_by": ["metric_time:day"],
-                    "page_size": 10,
-                }
-            ),
-        )
-        assert query["success"] == 1, query
-        parsed = parse_query_result_text(query["result"])
-        assert parsed.row_count == 30
-        assert parsed.shown_rows == 10
-        values = []
-        for offset, expected_more in ((0, True), (15, False)):
-            size_argument = "page_size" if reader == "query_metrics" else "limit"
-            page = await tools[reader].on_invoke_tool(
-                None, json.dumps({"result_id": parsed.result_id, "offset": offset, size_argument: 15})
-            )
-            assert page["success"] == 1, page
-            if reader == "query_metrics":
-                result = parse_query_result_text(page["result"])
-                assert result.row_count == 30
-                info = json.loads(
-                    next(line.removeprefix("page: ") for line in result.lines if line.startswith("page: "))
-                )
-                csv_data = result.csv
-            else:
-                info = page["result"]
-                assert info["row_count"] == 30
-                csv_data = info["csv"]
-            assert info["returned"] == 15
-            assert info["has_more"] is expected_more
-            values.extend(float(row["net"]) for row in csv.DictReader(io.StringIO(csv_data)))
-        assert values == list(range(1, 31))
-        assert len(calls) == 1
-
-        semantic = node.semantic_tools
         storage = semantic.metric_rag.storage
-        before = semantic._query_cache_scope(semantic._policy_cache_scope())
         assert storage.rename(["Finance", "Allowed", "net"], ["Finance", "Hidden", "net"]) is True
-        assert semantic._query_cache_scope(semantic._policy_cache_scope()) == before
-        moved = await tools[reader].on_invoke_tool(None, json.dumps({"result_id": parsed.result_id}))
-        assert moved["success"] == 0
-        assert moved["result"] is None
-        assert len(calls) == 1
+        assert semantic.get_cached_query_metrics_result(key) is None
         assert storage.rename(["Finance", "Hidden", "net"], ["Finance", "Allowed", "net"]) is True
-        assert semantic.get_cached_query_metrics_result(parsed.result_id)["row_count"] == 30
-
-        second = semantic.query_metrics(["net"], time_start="2024-01-01", time_end="2024-01-31")
-        assert second.success == 1, second
-        second_id = parse_query_result_text(second.result).result_id
-        assert semantic.can_use_query_metrics_preview(parsed.result_id) is True
-        assert storage.rename(["Finance", "Allowed", "net"], ["Finance", "Hidden", "net"]) is True
-        assert semantic.can_use_query_metrics_preview(parsed.result_id) is False
-        assert semantic.get_cached_query_metrics_result(second_id) is None
-        assert storage.rename(["Finance", "Hidden", "net"], ["Finance", "Allowed", "net"]) is True
-        assert float(semantic.get_cached_query_metrics_result(second_id)["csv"].splitlines()[1]) == 465.0
-
-        real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "UnavailableSubject"}
-        denied = await tools[reader].on_invoke_tool(None, json.dumps({"result_id": second_id}))
-        assert denied["success"] == 0
-        assert denied["result"] is None
-        assert len(calls) == 2
+        assert semantic.get_cached_query_metrics_result(key)["row_count"] == 1
+        narrow_scope()
+        assert semantic.get_cached_query_metrics_result(key) is None
 
     @pytest.mark.asyncio
     async def test_metric_scope_uses_runtime_datasource(self, real_agent_config, mock_llm_create, tmp_path):
@@ -416,7 +250,6 @@ class TestChatMetricTools:
 
         from datus.configuration.agent_config import DbConfig
         from datus.storage.metric.store import MetricRAG
-        from datus.utils.query_result_text import parse_query_result_text
 
         fixtures = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution"
         for datasource, factor, subject in (("scope_a", 1, "Allowed"), ("scope_b", 2, "Hidden")):
@@ -455,17 +288,16 @@ class TestChatMetricTools:
         ):
             result = await tools[name].on_invoke_tool(None, json.dumps(arguments))
             assert result["success"] == 0
-            assert "outside this agent's configured metric scope" in result["error"]
+            assert result["error"].startswith("error metric_not_allowed\n")
         assert node.semantic_tools.metric_rag.datasource_id == "scope_b"
         assert real_agent_config.current_datasource == "scope_a"
 
         real_agent_config.agentic_nodes["chat"].pop("scoped_context")
         result = await tools["query_metrics"].on_invoke_tool(
-            None, json.dumps({"metrics": ["net"], "time_start": "2024-01-01", "time_end": "2024-02-01"})
+            None, json.dumps({"metrics": ["net"], "time_range": _JANUARY})
         )
         assert result["success"] == 1
-        parsed = parse_query_result_text(result["result"])
-        assert float(parsed.csv.splitlines()[1]) == 240.0
+        assert result["result"].splitlines()[-2:] == ["net", "240.0"]
 
     def test_session_snapshot_tracks_tools_and_replays_when_unchanged(self, real_agent_config, mock_llm_create):
         session_id = "chat_session_metric_tools_snapshot"
@@ -594,7 +426,7 @@ class TestChatMetricTools:
         for _ in range(2):
             names = [tool.name for tool in node.tools]
             assert METRIC_TOOL_NAMES <= set(names)
-            assert not {"validate_semantic", "describe_concept", "find_concept_paths", "select_records"} & set(names)
+            assert not {"validate", "compile_metrics", "describe_concept", "find_concept_paths"} & set(names)
             assert all(names.count(name) == 1 for name in METRIC_TOOL_NAMES)
             assert all(node.tool_registry.get(name) == "semantic_tools" for name in METRIC_TOOL_NAMES)
             node._rebuild_tools()
@@ -603,12 +435,12 @@ class TestChatMetricTools:
         "patterns, expected",
         [
             ("semantic_tools.query_metrics", {"query_metrics"}),
-            ("semantic_tools.get_query_metrics_result", {"get_query_metrics_result"}),
+            ("semantic_tools.compile_metrics", {"compile_metrics"}),
             (
                 ["semantic_tools.query_metrics", "semantic_tools.attribute_dimensions"],
                 {"query_metrics", "attribute_dimensions"},
             ),
-            ("semantic_tools.*", METRIC_TOOL_NAMES | {"validate_semantic"}),
+            ("semantic_tools.*", METRIC_TOOL_NAMES),
             ("db_tools.*", set()),
         ],
     )
@@ -616,13 +448,38 @@ class TestChatMetricTools:
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, tools=patterns)
         for _ in range(2):
             names = {tool.name for tool in node.tools}
-            assert names & (METRIC_TOOL_NAMES | {"validate_semantic"}) == expected
+            assert names & (METRIC_TOOL_NAMES | {"validate", "compile_metrics"}) == expected
             prompt = node._get_system_prompt()
             assert ("## Attribution" in prompt) == bool({"attribute_metrics", "attribute_dimensions"} & expected)
             assert ("Read `get_metric` for the selected definition" in prompt) == ("get_metric" in expected)
             assert ("including fixed period-over-period metrics" in prompt) == ("query_metrics" in expected)
             assert ("read-only `execute_sql`" in prompt) == ("execute_sql" in names)
             node._rebuild_tools()
+
+    @pytest.mark.parametrize("tools", [None, "semantic_tools.*,semantic_tools.select_records"])
+    def test_a_chat_granted_metrics_gets_no_tool_that_reads_other_data(self, real_agent_config, mock_llm_create, tools):
+        real_agent_config.agentic_nodes["chat"]["scoped_context"] = {"metrics": "Finance.Allowed"}
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, **({"tools": tools} if tools else {}))
+        names = {tool.name for tool in node.tools}
+        assert names & METRIC_TOOL_NAMES == METRIC_TOOL_NAMES - {"select_records"}
+
+    def test_a_turn_mounts_what_the_project_has_a_use_for_by_then(self, real_agent_config, mock_llm_create):
+        fixture = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution/model.yaml"
+        models = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+        models.mkdir(parents=True, exist_ok=True)
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
+        first, second = models / "first.yaml", models / "second.yaml"
+        for path, name in ((first, "first"), (second, "second")):
+            path.write_text(fixture.read_text().replace("name: attribution_model", f"name: {name}"))
+        before = {tool.name: tool for tool in node.tools}
+        assert "list_models" not in before
+        node._prepare_turn_tools()
+        after = {tool.name: tool for tool in node.tools}
+        assert "list_models" in after and node.tool_registry.get("list_models") == "semantic_tools"
+        assert after["execute_sql"] is before["execute_sql"]
+        second.unlink()
+        node._prepare_turn_tools()
+        assert "list_models" not in {tool.name for tool in node.tools}
 
     def test_metric_setup_failure_preserves_sql_and_files(self, real_agent_config, mock_llm_create, monkeypatch):
         def fail_setup(*args, **kwargs):
@@ -667,22 +524,11 @@ class TestChatMetricTools:
 
     @pytest.mark.asyncio
     async def test_registered_tools_query_attribute_and_refresh_models(
-        self, real_agent_config, mock_llm_create, tmp_path, monkeypatch
+        self, real_agent_config, mock_llm_create, tmp_path
     ):
         import duckdb
 
         from datus.configuration.agent_config import DbConfig
-        from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
-        from datus.utils.query_result_text import parse_query_result_text
-
-        initialized = []
-        initialize = DosiRuntime.initialize
-
-        def observed(runtime):
-            initialized.append(runtime.datasource)
-            return initialize(runtime)
-
-        monkeypatch.setattr(DosiRuntime, "initialize", observed)
 
         fixtures = Path(__file__).resolve().parents[3] / "data/semantic_models/attribution"
         database = tmp_path / "attribution.duckdb"
@@ -696,47 +542,22 @@ class TestChatMetricTools:
         shutil.copy2(fixtures / "model.yaml", model_path)
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
         tools = {tool.name: tool for tool in node.tools}
-        assert initialized == []
 
         async def invoke(name, arguments):
             result = await tools[name].on_invoke_tool(None, json.dumps(arguments))
             assert result["success"] == 1, result
             return result["result"]
 
-        definition = await invoke("get_metric", {"name": "net"})
-        assert initialized == ["attribution"]
-        assert "expr:" in definition
+        assert "expr:" in await invoke("get_metric", {"name": "net"})
         assert "cat" in await invoke("get_dataset", {"name": "ledger"})
-        query = await invoke(
-            "query_metrics", {"metrics": ["net"], "time_start": "2024-01-01", "time_end": "2024-02-01"}
-        )
-        parsed = parse_query_result_text(query)
-        assert parsed is not None and float(parsed.csv.splitlines()[1]) == 120.0
-        cached = node.semantic_tools.get_cached_query_metrics_result(parsed.result_id)
-        assert cached["columns"] == ["net"]
-        assert cached["row_count"] == 1
-        assert float(cached["csv"].splitlines()[1]) == 120.0
+        january = {"metrics": ["net"], "time_range": _JANUARY}
+        assert (await invoke("query_metrics", january)).splitlines()[-2:] == ["net", "120.0"]
         by_formula = await invoke("attribute_metrics", {"metric": "net", **_ATTRIBUTION_PERIODS})
-        # January and February differ in length: the tool says so.
-        assert by_formula.splitlines() == [
-            "status complete",
-            "note the periods differ in length (31 days and 29 days); values are not scaled to one length",
-            "",
-            "net | 120 → 140 | +20 (100.0%)",
-            "  x_total | 150 → 230 | +80 (400.0%)",
-            "  (SUM(y)) | 30 → 90 | -60 (-300.0%)",
-        ]
+        assert "net | 120 → 140 | +20 (100.0%)" in by_formula.splitlines()
         by_group = await invoke(
             "attribute_dimensions", {"metric": "net", "dimensions": ["ledger.cat"], **_ATTRIBUTION_PERIODS}
         )
-        assert by_group.splitlines() == [
-            "status complete",
-            "note the periods differ in length (31 days and 29 days); values are not scaled to one length",
-            "",
-            "net by ledger.cat | 120 → 140 | change +20",
-            "- a | 80 → 120 | +40 (200.0%)",
-            "- b | 40 → 20 | -20 (-100.0%)",
-        ]
+        assert "- a | 80 → 120 | +40 (200.0%)" in by_group.splitlines()
         node.semantic_tools.metric_rag.store_batch(
             [
                 {
@@ -766,7 +587,7 @@ class TestChatMetricTools:
         ):
             denied = await tools[tool_name].on_invoke_tool(None, json.dumps(arguments))
             assert denied["success"] == 0
-            assert "outside this agent's configured metric scope" in denied["error"]
+            assert denied["error"].startswith("error metric_not_allowed\n")
         tree = node.semantic_tools.metric_rag.storage.subject_tree
         assert tree.rename(["Finance"], ["ArchivedFinance"]) is True
         for tool_name, arguments in (
@@ -795,11 +616,8 @@ class TestChatMetricTools:
         next_models = real_agent_config.path_manager.semantic_model_path("next")
         next_models.mkdir(parents=True, exist_ok=True)
         shutil.copy2(model_path, next_models / "model.yaml")
-        query = await invoke(
-            "query_metrics", {"metrics": ["net_updated"], "time_start": "2024-01-01", "time_end": "2024-02-01"}
-        )
-        assert float(parse_query_result_text(query).csv.splitlines()[1]) == 240.0
-        assert initialized == ["attribution", "next"]
+        query = await invoke("query_metrics", {**january, "metrics": ["net_updated"]})
+        assert query.splitlines()[-2:] == ["net_updated", "240.0"]
 
 
 class TestChatAgenticNodeInheritance:
@@ -2889,7 +2707,6 @@ class TestChatAgenticNodeNoBITools:
             "list_dashboards",
             "get_dashboard",
             "list_charts",
-            "list_datasets",
             "create_dashboard",
             "update_dashboard",
             "delete_dashboard",
