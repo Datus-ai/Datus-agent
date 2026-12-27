@@ -5,7 +5,6 @@ from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from typing import Dict, List
-from unittest.mock import patch
 
 import pandas as pd
 import pyarrow as pa
@@ -31,8 +30,8 @@ def test_compress_mock():
 
     np.random.seed(0)
 
-    compressor_csv = DataCompressor(model_name="gpt-3.5-turbo", token_threshold=1024, output_format="csv")
-    compressor_table = DataCompressor(model_name="gpt-3.5-turbo", token_threshold=1024, output_format="table")
+    compressor_csv = DataCompressor(token_threshold=1024, output_format="csv")
+    compressor_table = DataCompressor(token_threshold=1024, output_format="table")
 
     sample_data = []
     for i in range(100):
@@ -97,7 +96,7 @@ def test_compress_mock():
 def test_compressed_csv_quotes_values_with_commas():
     data = [{"month": "2025-04-01", "ac_channel": f"1,{i}", "activity_count": i} for i in range(25)]
 
-    result = DataCompressor(model_name="gpt-3.5-turbo", token_threshold=1024, output_format="csv").compress(data)
+    result = DataCompressor(token_threshold=1024, output_format="csv").compress(data)
 
     assert result["is_compressed"] is True
     rows = list(csv.DictReader(StringIO(result["compressed_data"])))
@@ -169,11 +168,6 @@ ORDER BY
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _mock_token_counter(model, text):
-    """Return a token count based on text length so tests are deterministic."""
-    return len(text) // 4
 
 
 def _make_list(n: int) -> List[Dict]:
@@ -486,22 +480,19 @@ class TestGetDataDimensions:
 class TestDataCompressorCompress:
     """All token counts are mocked for determinism."""
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_empty_list_returns_none_result(self, _mock):
+    def test_empty_list_returns_none_result(self):
         dc = DataCompressor()
         result = dc.compress([])
         assert result["is_compressed"] is False
         assert result["compressed_data"] == "Empty dataset"
         assert result["original_rows"] == 0
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_empty_dataframe(self, _mock):
+    def test_empty_dataframe(self):
         dc = DataCompressor()
         result = dc.compress(pd.DataFrame())
         assert result["is_compressed"] is False
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_small_list_no_compression(self, _mock):
+    def test_small_list_no_compression(self):
         dc = DataCompressor(token_threshold=100000)
         result = dc.compress(_make_list(5))
         assert result["is_compressed"] is False
@@ -509,8 +500,7 @@ class TestDataCompressorCompress:
         assert result["original_rows"] == 5
 
     @pytest.mark.parametrize("output_format", ["csv", "table"])
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_small_arrow_output_preserves_nullable_int64_precision(self, _mock, output_format):
+    def test_small_arrow_output_preserves_nullable_int64_precision(self, output_format):
         large_id = (1 << 53) + 123
         ids = [large_id, None, *range(33)]
         table = pa.table({"id": pa.array(ids, type=pa.int64())})
@@ -527,24 +517,21 @@ class TestDataCompressorCompress:
             rows = result["compressed_data"].splitlines()[1:]
             assert [row.split()[1] for row in rows] == ["NaN" if value is None else str(value) for value in ids]
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_large_list_row_compression(self, _mock):
+    def test_large_list_row_compression(self):
         dc = DataCompressor(token_threshold=100000)
         result = dc.compress(_make_list(50))
         assert result["is_compressed"] is True
         assert result["compression_type"] == "rows"
         assert result["original_rows"] == 50
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_large_dataframe_row_compression(self, _mock):
+    def test_large_dataframe_row_compression(self):
         dc = DataCompressor(token_threshold=100000)
         df = pd.DataFrame(_make_list(30))
         result = dc.compress(df)
         assert result["is_compressed"] is True
         assert result["compression_type"] == "rows"
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_large_pyarrow_table_row_compression(self, _mock):
+    def test_large_pyarrow_table_row_compression(self):
         dc = DataCompressor(token_threshold=100000)
         table = pa.table(
             {
@@ -557,11 +544,8 @@ class TestDataCompressorCompress:
         assert result["compression_type"] == "rows"
         assert "..." in result["compressed_data"]
 
-    @patch("datus.utils.compress_utils.litellm.token_counter")
-    def test_small_data_column_compression_when_over_threshold(self, mock_tc):
-        """Force column compression on small data by returning high token count."""
-        # Return huge count first (triggers compression), then small count
-        mock_tc.side_effect = [99999, 100]
+    def test_small_data_column_compression_when_over_threshold(self):
+        """A few wide rows over the budget lose columns, not rows."""
         dc = DataCompressor(token_threshold=10)
         data = [{"id": i, "col1": "x" * 100, "col2": "y" * 100, "col3": "z" * 100} for i in range(5)]
         result = dc.compress(data)
@@ -572,8 +556,7 @@ class TestDataCompressorCompress:
     @pytest.mark.parametrize(
         "row_count, default_type, override_type", [(3, "none", "columns"), (51, "rows", "rows_and_columns")]
     )
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_token_threshold_override_is_local(self, _mock, row_count, default_type, override_type):
+    def test_token_threshold_override_is_local(self, row_count, default_type, override_type):
         compressor = DataCompressor(token_threshold=10_000, tolerance_ratio=0)
         data = [{"id": i, "label": "ok", "detail": "x" * 320} for i in range(row_count)]
 
@@ -584,31 +567,63 @@ class TestDataCompressorCompress:
         assert overridden["removed_columns"] == ["detail"]
         assert compressor.compress(data, row_threshold=50) == baseline
 
-    @patch("datus.utils.compress_utils.litellm.token_counter")
-    def test_rows_and_columns_compression(self, mock_tc):
+    @pytest.mark.parametrize("name", ["default", "sql", "metrics"])
+    def test_a_typical_result_keeps_every_column(self, name):
+        """Preview budgets are in estimated tokens, which run higher than real ones on numbers."""
+        from datus.tools.func_tool.database import SQL_PREVIEW_ROW_THRESHOLD, SQL_PREVIEW_TOKEN_THRESHOLD
+        from datus.tools.func_tool.semantic_tools import METRIC_RESULT_TOKEN_BUDGET
+
+        def order(i):
+            return {
+                "order_id": 100000 + i,
+                "customer_name": "Alice Johnson",
+                "city": "San Francisco",
+                "status": "shipped",
+                "order_date": f"2026-12-{i % 28 + 1:02d}",
+                "quantity": i % 40 + 1,
+                "unit_price": round(12.37 * (i + 1), 2),
+                "total_amount": round(12.37 * (i + 1) * (i % 40 + 1), 2),
+                "currency": "USD",
+                "product_category": "Home & Garden",
+                "sales_channel": "retail store",
+                "discount_rate": round(i / 997, 3),
+                "tax_amount": round(1.13 * (i + 1), 2),
+                "warehouse_code": f"WH-{i % 9:03d}",
+            }
+
+        def metric_row(i):
+            values = {f"metric_{j:02d}": round(1234.567 * (i * 31 + j * 7 + 1), 2) for j in range(60)}
+            return {"month": f"2026-{i % 12 + 1:02d}", "region": f"region {i}", **values}
+
+        compressor, rows, options = {
+            "default": (DataCompressor(), [order(i) for i in range(60)], {}),
+            "sql": (
+                DataCompressor(),
+                [order(i) for i in range(36)],
+                {"row_threshold": SQL_PREVIEW_ROW_THRESHOLD, "token_threshold": SQL_PREVIEW_TOKEN_THRESHOLD},
+            ),
+            "metrics": (DataCompressor(METRIC_RESULT_TOKEN_BUDGET), [metric_row(i) for i in range(20)], {}),
+        }[name]
+        assert compressor.compress(rows, **options)["removed_columns"] == []
+
+    def test_rows_and_columns_compression(self):
         """Large data that still exceeds threshold after row compression → rows_and_columns."""
-        # First call (after row compression): still too many tokens
-        # Second call (after column compression): within threshold
-        mock_tc.side_effect = [99999, 100]
         dc = DataCompressor(token_threshold=10)
         data = [{"id": i, "col1": "x" * 100, "col2": "y" * 100, "col3": "z"} for i in range(30)]
         result = dc.compress(data)
         assert result["compression_type"] == "rows_and_columns"
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_compress_output_format_table(self, _mock):
+    def test_compress_output_format_table(self):
         dc = DataCompressor(output_format="table", token_threshold=100000)
         result = dc.compress(_make_list(5))
         assert isinstance(result["compressed_data"], str)
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_compress_with_pyarrow_none_data(self, _mock):
+    def test_compress_with_pyarrow_none_data(self):
         dc = DataCompressor()
         result = dc.compress(None)
         assert result["is_compressed"] is False
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_result_has_all_keys(self, _mock):
+    def test_result_has_all_keys(self):
         dc = DataCompressor(token_threshold=100000)
         result = dc.compress(_make_list(3))
         assert set(result.keys()) == {
@@ -620,40 +635,19 @@ class TestDataCompressorCompress:
             "compression_type",
         }
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_original_columns_is_list(self, _mock):
+    def test_original_columns_is_list(self):
         dc = DataCompressor(token_threshold=100000)
         result = dc.compress(_make_list(3))
         assert isinstance(result["original_columns"], list)
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_compress_large_list_table_format(self, _mock):
+    def test_compress_large_list_table_format(self):
         dc = DataCompressor(output_format="table", token_threshold=100000)
         result = dc.compress(_make_list(30))
         assert "..." in result["compressed_data"]
 
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_quick_compress_returns_string(self, _mock):
+    def test_quick_compress_returns_string(self):
         result = DataCompressor.quick_compress(_make_list(5), token_threshold=100000)
         assert isinstance(result, str)
-
-    @patch("datus.utils.compress_utils.litellm.token_counter", side_effect=_mock_token_counter)
-    def test_count_tokens_fallback_on_exception(self, _mock):
-        """When litellm raises, fallback estimation is used."""
-        _mock.side_effect = Exception("model not found")
-        dc = DataCompressor()
-        count = dc.count_tokens("hello world test token")
-        assert count == len("hello world test token") // 4
-
-    def test_custom_model_name_stored(self):
-        """DataCompressor stores the provided model_name for token counting."""
-        dc = DataCompressor(model_name="gpt-4o")
-        assert dc.model_name == "gpt-4o"
-
-    def test_default_model_name(self):
-        """DataCompressor defaults to gpt-3.5-turbo when no model_name is given."""
-        dc = DataCompressor()
-        assert dc.model_name == "gpt-3.5-turbo"
 
 
 # ---------------------------------------------------------------------------
@@ -662,21 +656,16 @@ class TestDataCompressorCompress:
 
 
 class TestCompressColumns:
-    @patch("datus.utils.compress_utils.litellm.token_counter")
-    def test_no_compressible_columns_returns_unchanged(self, mock_tc):
+    def test_no_compressible_columns_returns_unchanged(self):
         """If all columns are id/time columns there's nothing to remove."""
-        mock_tc.return_value = 9999
         dc = DataCompressor(token_threshold=10)
         df = pd.DataFrame({"user_id": [1, 2], "created_time": ["a", "b"]})
         compressed_df, removed = dc._compress_columns(df)
         assert removed == []
         assert list(compressed_df.columns) == list(df.columns)
 
-    @patch("datus.utils.compress_utils.litellm.token_counter")
-    def test_removes_middle_columns(self, mock_tc):
+    def test_removes_middle_columns(self):
         """Columns are removed from the middle outward when over threshold."""
-        # First call: over threshold; subsequent calls: under
-        mock_tc.side_effect = [9999, 1]
         dc = DataCompressor(token_threshold=10)
         df = pd.DataFrame({"id": [1], "col_a": ["x"], "col_b": ["y"], "col_c": ["z"], "col_d": ["w"]})
         compressed_df, removed = dc._compress_columns(df)

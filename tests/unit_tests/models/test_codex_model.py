@@ -322,8 +322,7 @@ class TestCodexModelUtils:
 
         mock_oauth_cls.return_value = MagicMock()
         model = CodexModel(model_config=model_config)
-        # Simple heuristic: len / 4
-        assert model.token_count("Hello World!") == 3
+        assert model.token_count("Hello World!") == 5
 
     @patch("datus.models.codex_model.OAuthManager")
     def test_context_length_known_model(self, mock_oauth_cls, model_config):
@@ -1195,7 +1194,7 @@ class TestCodexResponsesModelPatch:
                 new=_fake_parent_stream,
             ):
                 collected_yielded = []
-                async for evt in _CodexResponsesModel.stream_response(instance):
+                async for evt in _CodexResponsesModel.stream_response(instance, None, "question"):
                     collected_yielded.append(evt)
 
         # Should have yielded 2 events
@@ -1280,7 +1279,7 @@ class TestCodexResponsesModelPatch:
             "agents.models.openai_responses.OpenAIResponsesModel.stream_response",
             new=_fake_parent_stream,
         ):
-            async for _ in _CodexResponsesModel.stream_response(instance):
+            async for _ in _CodexResponsesModel.stream_response(instance, None, "question"):
                 pass
 
         # Only the tool_item should be injected; reasoning_item must be excluded
@@ -1333,7 +1332,7 @@ class TestCodexResponsesModelPatch:
             new=_fake_parent_stream,
         ):
             yielded = []
-            async for evt in _CodexResponsesModel.stream_response(instance):
+            async for evt in _CodexResponsesModel.stream_response(instance, None, "question"):
                 yielded.append(evt)
 
         assert len(yielded) == 2
@@ -1721,6 +1720,7 @@ class TestCodexUsageExtraction:
         assert info["cache_write_tokens"] == 15
         assert info["cached_tokens"] == 20
         assert info["last_call_input_tokens"] == 60
+        assert info["last_call_output_tokens"] == 20
 
     def test_ignores_cache_write_tokens_from_custom_endpoint(self, mock_oauth):
         from agents import Usage
@@ -1747,3 +1747,120 @@ class TestCodexUsageExtraction:
 
         assert info["cached_tokens"] == 20
         assert info["cache_write_tokens"] == 0
+
+
+class TestCodexSystemPromptPlacement:
+    """Prompt caching covers a prefix of the request, so the system prompt has to lead the input."""
+
+    @staticmethod
+    def _model(model_config, bodies):
+        """A Codex model on a fake transport: the first request calls a tool, later ones answer."""
+        import httpx
+        from openai import AsyncOpenAI
+
+        from datus.models.codex_model import CodexModel
+
+        def respond(request):
+            body = json.loads(request.content)
+            bodies.append(body)
+            number = len(bodies)
+            item = {
+                "id": f"msg_{number}",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": f"answer {number}", "annotations": []}],
+            }
+            if number == 1:
+                item = {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "probe",
+                    "arguments": "{}",
+                    "status": "completed",
+                }
+            response = {
+                "id": f"resp_{number}",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": body["model"],
+                "tools": [],
+                "tool_choice": "auto",
+                "parallel_tool_calls": False,
+                "output": [item],
+            }
+            if not body.get("stream"):
+                return httpx.Response(200, json=response)
+            events = [
+                {"type": "response.output_item.done", "sequence_number": 0, "output_index": 0, "item": item},
+                {"type": "response.completed", "sequence_number": 1, "response": {**response, "output": []}},
+            ]
+            content = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content.encode())
+
+        model = CodexModel(model_config=model_config)
+        model._async_client = AsyncOpenAI(
+            api_key="test",
+            base_url=model_config.base_url,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+        return model
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [True, False])
+    async def test_every_request_extends_the_one_before(self, model_config, mock_oauth, tmp_path, streaming):
+        from agents import Agent, Runner, SQLiteSession, function_tool
+
+        from datus.models import request_capacity
+
+        @function_tool
+        def probe() -> str:
+            """Return a fixed result."""
+            return "tool finished"
+
+        bodies, measured = [], []
+        model = self._model(model_config, bodies)
+        session = SQLiteSession("s1", tmp_path / "session.db")
+
+        def guard(capacity, params, **kwargs):
+            measured.append(params)
+            return guard_request(capacity, params, **kwargs)
+
+        async def ask(question):
+            if streaming:
+                async for _ in model.generate_with_tools_stream(
+                    prompt=question, tools=[probe], mcp_servers={}, instruction="RULES", session=session
+                ):
+                    pass
+            else:
+                agent = Agent(name="test", instructions="RULES", tools=[probe], model=model._get_responses_model())
+                await Runner.run(agent, question, session=session)
+
+        guard_request = request_capacity.guard_request
+        with patch.object(request_capacity, "guard_request", guard):
+            await ask("first question")
+            await ask("second question")
+        stored = await session.get_items()
+        session.close()
+
+        inputs = [body["input"] for body in bodies]
+        assert [len(items) for items in inputs] == [2, 4, 6]
+        assert [body["instructions"] for body in bodies] == ["", "", ""]
+        assert inputs[0] == [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "RULES"}]},
+            {"role": "user", "content": "first question"},
+        ]
+        assert inputs[1][:2] == inputs[0]
+        assert inputs[2][:4] == inputs[1]
+        # The capacity check measures what is sent; the session holds the conversation only.
+        assert [params["input"] for params in measured] == inputs
+        assert [item.get("role") or item["type"] for item in stored] == [
+            "user",
+            "function_call",
+            "function_call_output",
+            "assistant",
+            "user",
+            "assistant",
+        ]

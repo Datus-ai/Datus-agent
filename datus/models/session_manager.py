@@ -12,7 +12,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
@@ -280,20 +280,22 @@ class SessionManager:
         See :meth:`save_session_meta` for the ghost-session and write-failure
         guarantees this inherits.
         """
-        self.save_session_meta(session_id, SESSION_CONTEXT_USED_KEY, str(state.last_call_input_tokens))
+        self.save_session_meta(session_id, SESSION_CONTEXT_USED_KEY, json.dumps(asdict(state)))
 
     def load_context_state(self, session_id: str) -> Optional[ContextState]:
         """Read the durable measurement, or ``None`` when none was recorded.
 
         ``None`` and a recorded zero are different answers: the first lets the
         caller fall through to the legacy JSON mirror, the second is a session
-        whose reading a rewrite has invalidated.
+        whose reading a rewrite has invalidated. A bare number, such as that
+        zero, is an input reading without a known output.
         """
         raw = self.load_session_meta(session_id, SESSION_CONTEXT_USED_KEY)
         if raw is None:
             return None
         try:
-            return ContextState(max(0, int(raw)))
+            value = json.loads(raw)
+            return ContextState.from_dict(value if isinstance(value, dict) else {"last_call_input_tokens": value})
         except (TypeError, ValueError):
             logger.warning("Ignoring unreadable occupancy %r for session %s", raw, session_id)
             return ContextState()

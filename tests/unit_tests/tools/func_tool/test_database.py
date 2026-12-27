@@ -88,41 +88,8 @@ def test_single_connector_without_get_type_uses_its_dialect():
     config.current_db_configs.assert_not_called()
 
 
-class TestDBFuncToolCompressorModelName:
-    """Verify that DBFuncTool uses agent_config's model name for DataCompressor."""
-
-    def test_compressor_uses_agent_config_model(self):
-        """When agent_config is provided, compressor should use its active model name."""
-        mock_connector = Mock()
-        mock_connector.dialect = "sqlite"
-        mock_connector.get_databases.return_value = []
-
-        mock_config = _mock_agent_config()
-        mock_config.active_model.return_value.model = "claude-sonnet-4"
-
-        with (
-            patch("datus.tools.func_tool.database.SchemaWithValueRAG") as mock_rag,
-            patch("datus.tools.func_tool.database.SemanticDatasetRAG") as mock_sem,
-        ):
-            mock_rag.return_value.schema_store.table_size.return_value = 0
-            mock_sem.return_value.get_size.return_value = 0
-            tool = DBFuncTool(mock_connector, agent_config=mock_config)
-
-        assert tool.compressor.model_name == "claude-sonnet-4"
-
-    def test_compressor_defaults_without_agent_config(self):
-        """When agent_config is None, compressor should fall back to gpt-3.5-turbo."""
-        mock_connector = Mock()
-        mock_connector.dialect = "sqlite"
-        mock_connector.get_databases.return_value = []
-
-        with (
-            patch("datus.tools.func_tool.database.SchemaWithValueRAG"),
-            patch("datus.tools.func_tool.database.SemanticDatasetRAG"),
-        ):
-            tool = DBFuncTool(mock_connector)
-
-        assert tool.compressor.model_name == "gpt-3.5-turbo"
+class TestDBFuncToolSemanticProfileStore:
+    """The semantic profile store is optional."""
 
     def test_table_semantic_profile_store_disabled_when_size_probe_fails(self):
         mock_connector = Mock()
@@ -2544,7 +2511,7 @@ class TestDBFuncToolExecuteSql:
         assert result["success"] == 1, result
         assert json.loads(context.tool_arguments)["timeout"] == 600
         connector.execute_query.assert_called_once_with(sql, result_format="list", query_timeout_seconds=600)
-        compress.assert_called_once_with([{"n": 1}], row_threshold=50, token_threshold=2048)
+        compress.assert_called_once_with([{"n": 1}], row_threshold=50, token_threshold=3584)
 
         connector.execute_query.reset_mock()
         results = await asyncio.gather(
@@ -2770,7 +2737,7 @@ class TestDBFuncToolExecuteSql:
 
         assert result.success == 1
         mock_connector.execute_query.assert_called_once()
-        tool.compressor.compress.assert_called_once_with([{"a": 1}], row_threshold=50, token_threshold=2048)
+        tool.compressor.compress.assert_called_once_with([{"a": 1}], row_threshold=50, token_threshold=3584)
         # Read results are the compressor payload (carries compressed_data).
         assert result.result == {"original_rows": 1, "compressed_data": "a\n1"}
 
@@ -4346,11 +4313,9 @@ def test_uncompressed_policy_read_never_resolves_model(tmp_path):
     assert result.success is True
     assert result.sql_return == [{"n": 1}]
     assert [event.phase for event in observed] == ["before_sql", "after_sql"]
+    # A result preview is sized without a model too.
+    assert tool.compressor.compress(result.sql_return)["compressed_data"]
     config.active_model.assert_not_called()
-    # Operations that actually need a model still surface the existing error.
-    with pytest.raises(DatusException) as error:
-        _ = tool.compressor
-    assert error.value.code == ErrorCode.MODEL_NOT_SELECTED
 
 
 def test_same_datasource_argument_keeps_the_turn_database():

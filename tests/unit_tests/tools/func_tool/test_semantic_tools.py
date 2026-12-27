@@ -2977,19 +2977,8 @@ class TestReloadRuntime:
             assert tool._reload_runtime() is False
 
 
-class TestCompressorModelName:
-    """Verify that SemanticTools uses agent_config's model name for DataCompressor."""
-
-    def test_compressor_uses_agent_config_model(self):
-        with (
-            patch("datus.tools.func_tool.semantic_tools.MetricRAG"),
-        ):
-            from datus.tools.func_tool.semantic_tools import SemanticTools
-
-            config = Mock()
-            config.active_model.return_value.model = "deepseek/deepseek-chat"
-            tool = SemanticTools(agent_config=config)
-            assert tool.compressor.model_name == "deepseek/deepseek-chat"
+class TestListMetricsText:
+    """list_metrics never goes through DataCompressor."""
 
     def test_list_metrics_returns_text_without_compressor(self, semantic_tools_with_runtime):
         """list_metrics answers with its own text page.

@@ -1845,13 +1845,15 @@ class ClaudeModel(OpenAICompatibleModel):
         raw_cache_write = getattr(provider_usage, "cache_creation_input_tokens", None) or 0
         cache_write = raw_cache_write if self._supports_cache_write_usage() else 0
         call_input = (getattr(provider_usage, "input_tokens", None) or 0) + cached + raw_cache_write
+        call_output = getattr(provider_usage, "output_tokens", None) or 0
         return self._build_sdk_usage(
             requests=requests,
             cumulative_input_tokens=previous.input_tokens + call_input,
-            cumulative_output_tokens=previous.output_tokens + (getattr(provider_usage, "output_tokens", None) or 0),
+            cumulative_output_tokens=previous.output_tokens + call_output,
             cache_read_tokens=previous.input_tokens_details.cached_tokens + cached,
             cache_write_tokens=(getattr(previous.input_tokens_details, "cache_write_tokens", None) or 0) + cache_write,
             last_call_input_tokens=call_input,
+            last_call_output_tokens=call_output,
             last_call_cache_read_tokens=cached,
             last_call_cache_write_tokens=cache_write,
         )
@@ -1865,6 +1867,7 @@ class ClaudeModel(OpenAICompatibleModel):
         cache_read_tokens: int,
         cache_write_tokens: int,
         last_call_input_tokens: int,
+        last_call_output_tokens: int,
         last_call_cache_read_tokens: int,
         last_call_cache_write_tokens: int,
     ) -> Usage:
@@ -1875,7 +1878,7 @@ class ClaudeModel(OpenAICompatibleModel):
         Runner would. ``TokenUsageHook._emit`` reads ``context.usage`` and calls
         :meth:`OpenAICompatibleModel._extract_usage_info` (inherited here), which
         consumes the standard SDK token-detail fields and
-        ``request_usage_entries[-1]`` for the last-call input.
+        ``request_usage_entries[-1]`` for the last call's input and output.
         ``cumulative_input_tokens`` already folds in the cache-read/cache-write
         components (done by the caller) so the OpenAI "input includes cached"
         semantics carry through cache-hit-rate and context-usage-ratio derivation.
@@ -1902,8 +1905,8 @@ class ClaudeModel(OpenAICompatibleModel):
             request_usage_entries=[
                 RequestUsage(
                     input_tokens=last_call_input_tokens,
-                    output_tokens=0,
-                    total_tokens=last_call_input_tokens,
+                    output_tokens=last_call_output_tokens,
+                    total_tokens=last_call_input_tokens + last_call_output_tokens,
                     input_tokens_details=InputTokensDetails.model_validate(
                         {
                             "cached_tokens": last_call_cache_read_tokens,

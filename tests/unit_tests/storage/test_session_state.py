@@ -117,9 +117,17 @@ class TestContextStateRoundTrip:
 
     def test_on_disk_layout_is_nested_under_context_state(self, tmp_path):
         path = tmp_path / "ctx.json"
-        ContextState(10).save(path)
+        ContextState(10, 4, 2, "gpt-4o").save(path)
         data = json.loads(path.read_text(encoding="utf-8"))
-        assert data == {"context_state": {"last_call_input_tokens": 10}}
+        assert data == {
+            "context_state": {
+                "last_call_input_tokens": 10,
+                "last_call_output_tokens": 4,
+                "last_call_response_index": 2,
+                "last_call_model": "gpt-4o",
+            }
+        }
+        assert ContextState.load(path) == ContextState(10, 4, 2, "gpt-4o")
 
     def test_load_missing_file_returns_default(self, tmp_path):
         assert ContextState.load(tmp_path / "absent.json").last_call_input_tokens == 0

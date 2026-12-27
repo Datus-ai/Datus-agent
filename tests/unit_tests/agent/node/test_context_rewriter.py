@@ -13,7 +13,7 @@ double. The end-to-end behaviour inside a real agents-SDK loop lives in
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,13 +25,14 @@ from datus.agent.node.context_rewriter import (
     build_mid_turn_view,
     build_user_item,
     detect_item_format,
-    estimate_items_tokens,
     extract_user_text,
     find_turn_request,
+    response_ends,
     select_current_turn_user_items,
 )
 from datus.configuration.agent_config import CompactConfig
-from datus.schemas.token_usage import TokenUsage
+from datus.storage.session_state import ContextState
+from datus.utils.token_estimate import estimate_tokens
 
 # ---------------------------------------------------------------------------
 # Item builders
@@ -82,17 +83,31 @@ def _anth_assistant_tool_use(tool_use_id: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-class TestEstimateItemsTokens:
-    def test_is_serialized_length_over_four(self):
-        items = [_user("x" * 400)]
-        assert estimate_items_tokens(items) == len(json.dumps(items[0], ensure_ascii=False)) // 4
+class TestResponseEnds:
+    def test_each_response_ends_once_in_both_formats(self):
+        reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "sealed"}
+        responses = [
+            _plain_user("ask"),
+            *(reasoning, _assistant("two lookups"), _call("c1"), _call("c2")),
+            *(_out("c1"), _out("c2"), _user("inserted")),
+            {"type": "web_search_call", "id": "ws1"},
+            _assistant("done"),
+            _user("next"),
+        ]
+        assert response_ends(responses) == [5, 10]
+        anthropic = [
+            _anth_user("ask"),
+            _anth_assistant_tool_use("t1"),
+            _anth_tool_result("t1"),
+            _anth_tool_result("t2"),
+            _anth_user("inserted"),
+            {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        ]
+        assert response_ends(anthropic) == [2, 6]
 
-    def test_empty_is_zero(self):
-        assert estimate_items_tokens([]) == 0
-
-    def test_unserializable_item_falls_back_to_str(self):
-        weird = object()
-        assert estimate_items_tokens([weird]) == len(json.dumps(weird, default=str)) // 4
+    def test_history_without_a_response_has_no_end(self):
+        assert response_ends([]) == []
+        assert response_ends([_user("ask"), _out("c1")]) == []
 
 
 class TestDetectItemFormat:
@@ -278,13 +293,19 @@ class _FakeNode:
 
     def __init__(self, *, context_length: int = 1000, output_reserve: int = 0) -> None:
         self.context_length = context_length
-        self.running_turn_usage: Optional[TokenUsage] = None
+        self._context_state = ContextState()
+        self._responses_in_request = 0
+        self._request_model = ""
         self._compact_cfg = CompactConfig()
         self._output_reserve = output_reserve
         self.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
 
     def _mid_turn_output_reserve(self) -> int:
         return self._output_reserve
+
+    def report_usage(self, input_tokens: int, output_tokens: int) -> None:
+        """Record the usage of the request just prepared, like ``TokenUsageHook`` does."""
+        self._context_state = ContextState(input_tokens, output_tokens, self._responses_in_request, self._request_model)
 
     def script_major(self, summary: str = "SUMMARY") -> None:
         """Make ``compact_mid_turn`` rebuild the view like the real node does."""
@@ -296,6 +317,7 @@ class _FakeNode:
             base_tokens,
             tail_start,
             instruction,
+            tools,
             turn_request,
             reason,
             first_call=False,
@@ -303,16 +325,13 @@ class _FakeNode:
             pending_user_turns=0,
             output_tokens=None,
         ):
-            if first_call and estimate_items_tokens(items) < self.context_length * 0.9:
+            if first_call and estimate_tokens(items) < self.context_length * 0.9:
                 return {"mode": "noop", "success": True}
             view = build_mid_turn_view(items, summary, item_format=item_format, turn_request=turn_request)
+            self._context_state = ContextState()  # a rewrite invalidates the measurement
             return {"mode": "major", "success": True, "items": view, "summary": summary}
 
         self.compact_mid_turn = AsyncMock(side_effect=_compact)
-
-
-def _usage(requests: int, occupancy: int) -> TokenUsage:
-    return TokenUsage(requests=requests, input_tokens=occupancy, session_total_tokens=occupancy, context_length=1000)
 
 
 class TestViewOf:
@@ -420,7 +439,6 @@ class TestRewriteSdkInput:
     async def test_second_call_installs_the_view_and_replays_it(self):
         node = _FakeNode()
         node.script_major()
-        node.running_turn_usage = _usage(requests=1, occupancy=950)
         compactor = MidTurnCompactor(node)
         request = _plain_user("current")
         raw1 = [request]
@@ -433,42 +451,9 @@ class TestRewriteSdkInput:
         # overlay is re-applied and the new items are appended.
         node.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
         raw3 = raw2 + [_call("c2"), _out("c2")]
-        node.running_turn_usage = _usage(requests=2, occupancy=100)
         view3 = await compactor.rewrite_sdk_input(raw3)
         assert view3 == view2 + [_call("c2"), _out("c2")]
         assert compactor.compactions == 1
-
-    @pytest.mark.asyncio
-    async def test_base_tokens_come_from_fresh_usage_plus_tail(self):
-        node = _FakeNode()
-        node.running_turn_usage = _usage(requests=1, occupancy=500)
-        compactor = MidTurnCompactor(node)
-        raw1 = [_plain_user("current")]
-        await compactor.rewrite_sdk_input(raw1)
-        raw2 = raw1 + [_call("c1"), _out("c1")]
-        await compactor.rewrite_sdk_input(raw2)
-        kwargs = node.compact_mid_turn.await_args.kwargs
-        assert kwargs["base_tokens"] == 500
-        assert kwargs["tail_start"] == 1  # everything after the previous call's view
-        assert kwargs["item_format"] == "responses"
-        assert kwargs["turn_request"] is raw1[0]
-
-    @pytest.mark.asyncio
-    async def test_stale_usage_falls_back_to_estimating_the_whole_view(self):
-        node = _FakeNode()
-        node.script_major()
-        node.running_turn_usage = _usage(requests=1, occupancy=950)
-        compactor = MidTurnCompactor(node)
-        raw1 = [_plain_user("current")]
-        await compactor.rewrite_sdk_input(raw1)
-        raw2 = raw1 + [_call("c1"), _out("c1")]
-        await compactor.rewrite_sdk_input(raw2)  # compacts; fence = requests 1
-        node.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
-        raw3 = raw2 + [_call("c2"), _out("c2")]
-        view3 = await compactor.rewrite_sdk_input(raw3)  # usage NOT refreshed yet
-        kwargs = node.compact_mid_turn.await_args.kwargs
-        assert kwargs["base_tokens"] == estimate_items_tokens(view3) + compactor._overhead_tokens()
-        assert kwargs["tail_start"] == len(view3)
 
     @pytest.mark.asyncio
     async def test_noop_passes_the_raw_input_through(self):
@@ -558,7 +543,6 @@ class TestRewriteSdkInput:
     async def test_stale_overlay_is_dropped_when_the_raw_list_no_longer_matches(self):
         node = _FakeNode()
         node.script_major()
-        node.running_turn_usage = _usage(requests=1, occupancy=950)
         compactor = MidTurnCompactor(node)
         raw1 = [_plain_user("current")]
         await compactor.rewrite_sdk_input(raw1)
@@ -573,7 +557,6 @@ class TestRewriteSdkInput:
     async def test_on_start_resets_everything(self):
         node = _FakeNode()
         node.script_major()
-        node.running_turn_usage = _usage(requests=1, occupancy=950)
         compactor = MidTurnCompactor(node)
         raw1 = [_plain_user("current")]
         await compactor.rewrite_sdk_input(raw1)
@@ -589,7 +572,6 @@ class TestRewriteSdkInput:
     async def test_disabled_when_the_compacted_view_is_still_over_threshold(self):
         node = _FakeNode(context_length=10)  # absurdly small window: nothing fits
         node.script_major(summary="x" * 200)
-        node.running_turn_usage = _usage(requests=1, occupancy=9)
         compactor = MidTurnCompactor(node)
         raw1 = [_plain_user("current")]
         await compactor.rewrite_sdk_input(raw1)
@@ -616,7 +598,6 @@ class TestRewriteNativeMessages:
     async def test_second_call_returns_the_node_view(self):
         node = _FakeNode()
         node.script_major()
-        node.running_turn_usage = _usage(requests=1, occupancy=950)
         compactor = MidTurnCompactor(node)
         request = _anth_user("now")
         first = [request]
@@ -625,8 +606,6 @@ class TestRewriteNativeMessages:
         view = await compactor.rewrite_native_messages(second)
         assert view == build_mid_turn_view(second, "SUMMARY", item_format="anthropic", turn_request=request)
         assert node.compact_mid_turn.await_args.kwargs["item_format"] == "anthropic"
-        assert node.compact_mid_turn.await_args.kwargs["tail_start"] == 1
-        assert compactor._prev_view_len == len(view)
 
     @pytest.mark.asyncio
     async def test_noop_returns_none(self):
@@ -637,53 +616,154 @@ class TestRewriteNativeMessages:
         assert await compactor.rewrite_native_messages(first + [_anth_tool_result("t1")]) is None
 
 
+def _responses_turn(calls, *, answered=True):
+    """One model response with ``calls`` parallel tool calls, and their results."""
+    return [*(_call(c) for c in calls), *(_out(c, "row " * 50) for c in calls if answered)]
+
+
+def _anthropic_turn(calls):
+    blocks = [{"type": "tool_use", "id": c, "name": "execute_sql", "input": {}} for c in calls]
+    return [{"role": "assistant", "content": blocks}, *(_anth_tool_result(c, "row " * 50) for c in calls)]
+
+
+class TestMeasuredUsagePlusNewItems:
+    """Occupancy is the reported input and output plus an estimate of what the model has not seen."""
+
+    FORMATS = {
+        "responses": (_user, _assistant, _responses_turn),
+        "anthropic": (
+            _anth_user,
+            lambda text: {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            _anthropic_turn,
+        ),
+    }
+
+    @staticmethod
+    async def _prepare(node, item_format, items, compactor=None):
+        """Prepare one request and return ``(base_tokens, unseen items)``."""
+        compactor = compactor or MidTurnCompactor(node)
+        if item_format == "responses":
+            await compactor.rewrite_sdk_input(items)
+        else:
+            await compactor.rewrite_native_messages(items)
+        kwargs = node.compact_mid_turn.await_args.kwargs
+        return kwargs["base_tokens"], items[kwargs["tail_start"] :]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("item_format", ["responses", "anthropic"])
+    async def test_within_a_turn_and_across_turns(self, item_format):
+        user, assistant, tool_turn = self.FORMATS[item_format]
+        node = _FakeNode(context_length=100_000)
+        compactor = MidTurnCompactor(node)
+
+        history = [user("first question")]
+        base, unseen = await self._prepare(node, item_format, history, compactor)
+        assert (base, unseen) == (estimate_tokens(history) + compactor._overhead_tokens(), [])
+
+        # Parallel tool calls are one response; all of their results are new.
+        node.report_usage(5000, 120)
+        results = tool_turn(["c1", "c2", "c3"])
+        history += results
+        inserted = user("also check refunds")
+        history.append(inserted)
+        assert await self._prepare(node, item_format, history, compactor) == (5120, [*results[-3:], inserted])
+
+        node.report_usage(5600, 40)
+        history.append(assistant("Refunds are down."))
+        # The next turn, in the same process or after the session was reopened.
+        history.append(user("second question"))
+        assert await self._prepare(node, item_format, history) == (5640, [history[-1]])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("item_format", ["responses", "anthropic"])
+    async def test_a_reply_without_usage_does_not_hide_the_results_before_it(self, item_format):
+        """An interrupted reply and a stop marker are stored as assistant text.
+
+        No usage covers them, so the tool results before them are still new.
+        """
+        user, assistant, tool_turn = self.FORMATS[item_format]
+        node = _FakeNode(context_length=100_000)
+        history = [user("question")]
+        await self._prepare(node, item_format, history)
+        node.report_usage(5000, 120)
+        results = tool_turn(["c1"])
+        history += [*results, assistant("[Turn interrupted before completion]"), user("continue")]
+        assert await self._prepare(node, item_format, history) == (5120, history[2:])
+
+    @pytest.mark.asyncio
+    async def test_a_pinned_insert_is_new_only_until_the_model_has_seen_it(self):
+        node = _FakeNode(context_length=100_000)
+        compactor = MidTurnCompactor(node)
+        raw = [_plain_user("question")]
+        await compactor.rewrite_sdk_input(raw)
+        node.report_usage(5000, 120)
+        raw = raw + _responses_turn(["c1"])
+        compactor.pin_insert(len(raw), _user("inserted"))
+        view = await compactor.rewrite_sdk_input(raw)
+        assert view[node.compact_mid_turn.await_args.kwargs["tail_start"] :] == [raw[-1], _user("inserted")]
+        node.report_usage(5300, 60)
+        raw = raw + _responses_turn(["c2"])
+        view = await compactor.rewrite_sdk_input(raw)
+        kwargs = node.compact_mid_turn.await_args.kwargs
+        assert kwargs["base_tokens"] == 5360
+        assert view[kwargs["tail_start"] :] == [raw[-1]]
+
+    @pytest.mark.asyncio
+    async def test_the_request_after_a_rewrite_is_estimated_then_measured_again(self):
+        node = _FakeNode()
+        node.script_major()
+        compactor = MidTurnCompactor(node)
+        raw = [_plain_user("question")]
+        await compactor.rewrite_sdk_input(raw)
+        node.report_usage(950, 20)
+        raw = raw + _responses_turn(["c1"])
+        await compactor.rewrite_sdk_input(raw)
+        assert compactor.compactions == 1
+        node.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
+
+        # No usage arrived for the compacted request, so everything is estimated.
+        raw = raw + _responses_turn(["c2"])
+        view = await compactor.rewrite_sdk_input(raw)
+        kwargs = node.compact_mid_turn.await_args.kwargs
+        assert kwargs["base_tokens"] == estimate_tokens(view) + compactor._overhead_tokens()
+        assert kwargs["tail_start"] == len(view)
+
+        node.report_usage(300, 20)
+        raw = raw + _responses_turn(["c3"])
+        await compactor.rewrite_sdk_input(raw)
+        kwargs = node.compact_mid_turn.await_args.kwargs
+        assert kwargs["base_tokens"] == 320
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("usage", [(0, 0), (5000, 0), (0, 120)])
+    async def test_incomplete_usage_falls_back_to_the_estimate(self, usage):
+        node = _FakeNode(context_length=100_000)
+        compactor = MidTurnCompactor(node, system_instruction="rules " * 100)
+        compactor.set_request_context("rules " * 100, [{"name": "query", "description": "Run a query"}])
+        history = [_user("question")]
+        await self._prepare(node, "responses", history, compactor)
+        node.report_usage(*usage)
+        history += _responses_turn(["c1"])
+        base, unseen = await self._prepare(node, "responses", history, compactor)
+        assert unseen == []
+        assert base == estimate_tokens(history) + compactor._overhead_tokens() > 300
+        assert node.compact_mid_turn.await_args.kwargs["tools"] == [{"name": "query", "description": "Run a query"}]
+
+
 @pytest.mark.asyncio
-async def test_estimated_pressure_reaches_existing_context_preparation():
+@pytest.mark.parametrize(
+    "provider,name", [("claude", "claude-sonnet-4-5"), ("deepseek", "deepseek-v4-flash"), ("openai", "gpt-6.3-astra")]
+)
+async def test_an_estimate_over_the_limit_reaches_compaction_and_is_then_sent(provider, name):
     from datus.configuration.agent_config import ModelConfig
-    from datus.models.openai_model import OpenAIModel
+    from datus.models.base import LLMBaseModel
 
     node = _FakeNode()
-    node.model = OpenAIModel(
-        ModelConfig(type="openai", model="private-deployment", api_key="test", context_length=8192, max_tokens=1024)
+    node.model = LLMBaseModel.from_config(
+        ModelConfig(type=provider, model=name, api_key="test", context_length=8192, max_tokens=1024)
     )
-    raw = [{"role": "user", "content": "\N{CJK UNIFIED IDEOGRAPH-8868}" * 5000}]
+    raw = [{"role": "user", "content": "\N{CJK UNIFIED IDEOGRAPH-8868}" * 7000}]
     compactor = MidTurnCompactor(node)
     assert await compactor.rewrite_sdk_input(raw) == raw
     prepared = node.compact_mid_turn.await_args.kwargs
     assert prepared["base_tokens"] > node.model.request_capacity().input_limit()
-
-
-@pytest.mark.asyncio
-async def test_over_budget_fallback_reports_failed_compaction():
-    from datus.configuration.agent_config import ModelConfig
-    from datus.models.openai_model import OpenAIModel
-    from datus.models.request_capacity import ContextCapacityError
-
-    node = _FakeNode()
-    node.model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="gpt-4o",
-            api_key="test",
-            context_length=4096,
-            max_tokens=512,
-            tokenizer_ref="tiktoken:cl100k_base",
-        )
-    )
-    node.compact_mid_turn.return_value = {
-        "mode": "noop",
-        "success": True,
-        "major_error": "raw provider detail",
-        "major_error_reason": "MODEL_TIMEOUT",
-    }
-    compactor = MidTurnCompactor(node)
-    oversized = [_user("catalog record " * 4000)]
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED") as raised:
-        await compactor.rewrite_sdk_input(oversized)
-    assert any("MODEL_TIMEOUT" in note for note in raised.value.__notes__)
-    assert all("raw provider detail" not in note for note in raised.value.__notes__)
-
-    node.compact_mid_turn.return_value = {"mode": "noop", "success": True}
-    with pytest.raises(ContextCapacityError) as unrelated:
-        await compactor.rewrite_sdk_input(oversized)
-    assert not getattr(unrelated.value, "__notes__", [])

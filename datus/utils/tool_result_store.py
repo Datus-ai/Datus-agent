@@ -11,9 +11,10 @@ import json
 import re
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from datus.storage.semantic_model.artifact_file import atomic_write_text
+from datus.utils.token_estimate import estimate_tokens
 
 ACTIVE_RESULT_STORE: ContextVar["ToolResultStore | None"] = ContextVar("datus_tool_result_store", default=None)
 _RESULT_ID = re.compile(r"^[a-f0-9]{64}$")
@@ -42,9 +43,8 @@ def parse_result(value: Any) -> Any:
 class ToolResultStore:
     """One store per active session; result IDs never resolve outside its directory."""
 
-    def __init__(self, archive: Any, counter: Callable[[Any], int] | None = None, *, page_tokens: int = 2048):
+    def __init__(self, archive: Any, *, page_tokens: int = 2048):
         self.root = Path(archive.dir) / "tool_results"
-        self.counter = counter or (lambda value: len(json_text(value).encode("utf-8")))
         self.page_tokens = page_tokens
 
     def _archive_text(self, key: str, wire: str) -> dict:
@@ -100,7 +100,7 @@ class ToolResultStore:
         }
 
     def _fits(self, value: Any, tokens: int, size: int) -> bool:
-        return len(json_text(value).encode("utf-8")) <= size and self.counter(value) <= tokens
+        return len(json_text(value).encode("utf-8")) <= size and estimate_tokens(value) <= tokens
 
     def recovery_references(self, items: list[Any], limit: int = 8, max_tokens: int = 4096) -> list[dict]:
         """Retain exact native-tool continuation arguments across compaction."""
@@ -134,7 +134,7 @@ class ToolResultStore:
                 ref.get("snapshot_id") or ref.get("result_id") or ref.get("archive_path"),
                 ref.get("section"),
             )
-            if key not in seen and self.counter([*refs, ref]) <= max_tokens:
+            if key not in seen and estimate_tokens([*refs, ref]) <= max_tokens:
                 seen.add(key)
                 refs.append(ref)
 

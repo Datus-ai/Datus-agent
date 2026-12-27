@@ -46,9 +46,9 @@ async def test_rewrite_preserves_billing_and_monotonic_turns(tmp_path):
             )
         )
     )
-    manager.save_context_state("billing", ContextState(100))
+    manager.save_context_state("billing", ContextState(100, 20, 1))
     await session.replace_items([{"role": "assistant", "content": "recap"}])
-    assert manager.load_context_state("billing") == ContextState(0)
+    assert manager.load_context_state("billing") == ContextState()
     await session.add_items([{"role": "user", "content": "second"}])
     await session.store_run_usage(
         SimpleNamespace(
@@ -75,6 +75,7 @@ async def test_rewrite_invalidates_live_measurement_without_refunding_spend(tmp_
             "output_tokens": 100,
             "total_tokens": 1300,
             "last_call_input_tokens": 900,
+            "last_call_output_tokens": 60,
             "context_usage_ratio": 0.9,
         },
         1000,
@@ -82,6 +83,7 @@ async def test_rewrite_invalidates_live_measurement_without_refunding_spend(tmp_
     await session.replace_items([{"role": "assistant", "content": "recap"}])
     cumulative = manager.get_running_turn_usage("running")["cumulative"]
     assert cumulative["last_call_input_tokens"] == 0
+    assert cumulative["last_call_output_tokens"] == 0
     assert cumulative["context_usage_ratio"] == 0
     assert cumulative["total_tokens"] == 1300
     session.close()

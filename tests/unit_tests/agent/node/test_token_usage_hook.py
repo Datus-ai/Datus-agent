@@ -109,6 +109,7 @@ async def test_on_llm_end_first_call_emits_full_delta_and_persists():
                 "cache_write_tokens": 120,
                 "reasoning_tokens": 0,
                 "last_call_input_tokens": 800,
+                "last_call_output_tokens": 200,
             }
         ]
     )
@@ -138,9 +139,8 @@ async def test_on_llm_end_first_call_emits_full_delta_and_persists():
     assert kwargs["cumulative"]["total_tokens"] == 1000
     assert kwargs["cumulative"]["cache_write_tokens"] == 120
 
-    # context-window occupancy persisted to the on-disk session_state via the
-    # node, using the call's real context window (``last_call_input_tokens``).
-    node.persist_context_state.assert_called_once_with(800)
+    # The call's real input and output are persisted via the node.
+    node.persist_context_state.assert_called_once_with(800, 200)
 
     # node snapshot populated so the status bar's next render sees it
     snapshot = node.running_turn_usage

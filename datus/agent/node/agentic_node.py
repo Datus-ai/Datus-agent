@@ -54,7 +54,6 @@ from datus.agent.node.context_rewriter import (
     build_assistant_item,
     build_mid_turn_view,
     detect_item_format,
-    estimate_items_tokens,
     recent_user_history,
 )
 from datus.agent.node.node import Node
@@ -77,6 +76,7 @@ from datus.utils.language_utils import resolve_language_name as _resolve_languag
 from datus.utils.language_utils import resolve_native_directive as _resolve_native_directive
 from datus.utils.loggings import get_logger
 from datus.utils.message_utils import build_structured_content
+from datus.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from datus.agent.node.stream_run_context import StreamRunContext
@@ -121,6 +121,11 @@ class AgenticNode(Node):
 
     # Set by a rendering host on an individual node before streaming.
     supports_mermaid: bool = False
+
+    # Model responses already present in the request being sent, and the model
+    # it goes to; set by the context rewriter and stored with its usage.
+    _responses_in_request: int = 0
+    _request_model: str = ""
 
     # Default skill patterns injected into ``<available_skills>`` when the user's
     # ``agent.yml`` does not override ``skills:`` for this node. Subclasses declare
@@ -829,8 +834,8 @@ class AgenticNode(Node):
             self.workflow_prompt_sent,
         )
 
-    def persist_context_state(self, last_call_input_tokens: int) -> None:
-        """Publish a measured occupancy, then persist it. Zero invalidates.
+    def persist_context_state(self, last_call_input_tokens: int, last_call_output_tokens: int = 0) -> None:
+        """Publish the usage of the last call, then persist it. Zero invalidates.
 
         Memory is authoritative for the running node even when persistence
         fails. The session db holds the durable value, zeroed by any history
@@ -842,7 +847,12 @@ class AgenticNode(Node):
         """
         from datus.storage.session_state import ContextState
 
-        state = ContextState(max(0, int(last_call_input_tokens or 0)))
+        state = ContextState(
+            int(last_call_input_tokens or 0),
+            int(last_call_output_tokens or 0),
+            self._responses_in_request,
+            self._request_model,
+        )
         self._context_state = state
         self._restored_context_used = state.last_call_input_tokens
         if self.session_id:
@@ -2695,6 +2705,7 @@ class AgenticNode(Node):
         base_tokens: int,
         tail_start: int,
         instruction: str = "",
+        tools: Optional[List[Any]] = None,
         turn_request: Optional[Dict[str, Any]] = None,
         reason: str = "before_model_call",
         first_call: bool = False,
@@ -2707,9 +2718,9 @@ class AgenticNode(Node):
 
         Called by :class:`~datus.agent.node.context_rewriter.MidTurnCompactor`
         before every model call, including the first, with the exact item list the model would
-        receive. Occupancy is estimated as ``base_tokens`` (the last call's
-        real input tokens) plus a chars/4 estimate of ``items[tail_start:]``
-        (everything appended since) plus the output headroom.
+        receive. Occupancy is ``base_tokens`` (the last call's real input and
+        output tokens) plus an estimate of ``items[tail_start:]`` (everything
+        appended since) plus the output headroom.
 
         On the first request, archive eligible historical user turns once.
         On subsequent requests:
@@ -2743,7 +2754,8 @@ class AgenticNode(Node):
                 cfg = self._compact_cfg
                 output_reserve = output_tokens if output_tokens is not None else self._mid_turn_output_reserve()
                 tail_start = max(0, min(int(tail_start), len(items)))
-                effective = int(base_tokens or 0) + estimate_items_tokens(items[tail_start:]) + output_reserve
+                input_tokens = int(base_tokens or 0) + estimate_tokens(items[tail_start:])
+                effective = input_tokens + output_reserve
                 ratio = effective / float(context_length) if context_length > 0 else 0.0
                 mode = self._decide_mid_turn_compact_mode(ratio, first_call=first_call)
                 if mode == "noop" and not archive_history:
@@ -2778,11 +2790,15 @@ class AgenticNode(Node):
                             )
                         if archived_count:
                             result.update(mode="minor", archived_count=archived_count)
-                            # Subtract what the archive saved from the measured
-                            # occupancy instead of re-estimating the items alone:
-                            # the system prompt and tool schemas still count.
-                            saved = estimate_items_tokens(items) - estimate_items_tokens(view)
-                            ratio = max(0.0, (effective - saved) / float(context_length)) if context_length > 0 else 0.0
+                            # Scale the occupancy by the estimated size of the whole
+                            # request. Subtracting an estimate that leans high from
+                            # a measurement would overstate what the archive freed.
+                            before, after = (
+                                estimate_tokens({"instructions": instruction, "input": part, "tools": tools})
+                                for part in (items, view)
+                            )
+                            effective = input_tokens * after / before + output_reserve
+                            ratio = effective / float(context_length) if context_length > 0 else 0.0
                         else:
                             view = items
 
@@ -2827,14 +2843,6 @@ class AgenticNode(Node):
                     except Exception as exc:  # noqa: BLE001 — degrade to the archive result
                         logger.error("Mid-turn major compact failed to summarize: %s", exc)
                         result["major_error"] = str(exc)
-                        # The final capacity exception can reach a caller. Keep raw provider
-                        # messages in the existing log and report only the structured cause.
-                        if isinstance(exc, ContextCapacityError):
-                            result["major_error_reason"] = exc.reason
-                        elif isinstance(exc, DatusException):
-                            result["major_error_reason"] = exc.code.name
-                        else:
-                            result["major_error_reason"] = type(exc).__name__
                     finally:
                         self._emit_compact_display_action(compact_action_id, "summary", result if major_ok else None)
 
@@ -2904,9 +2912,7 @@ class AgenticNode(Node):
             or store.root.parent != archive.dir
             or getattr(self, "_tool_result_capacity", None) != capacity
         ):
-            store = ToolResultStore(
-                archive, counter=capacity.count, page_tokens=max(2048, min(8192, capacity.input_limit() // 16))
-            )
+            store = ToolResultStore(archive, page_tokens=max(2048, min(8192, capacity.input_limit() // 16)))
             self._tool_result_store = store
             self._tool_result_capacity = capacity
         return store

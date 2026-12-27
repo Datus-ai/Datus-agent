@@ -37,10 +37,10 @@ SESSION_TITLE_KEY = "title"
 #: always written together cannot land out of step with each other.
 SESSION_PLAN_MODE_KEY = "plan_mode"
 
-#: Context-window occupancy of the last model call, as a decimal integer.
-#: Unlike its neighbours this one is rewritten on every model response and
-#: reset to ``"0"`` by any history rewrite — the reading describes the history
-#: that was just deleted, so it cannot outlive it.
+#: Usage of the last model call, one JSON object holding every
+#: ``ContextState`` field. Unlike its neighbours this one is rewritten on every
+#: model response and reset to ``"0"`` by any history rewrite — the reading
+#: describes the history that was just deleted, so it cannot outlive it.
 SESSION_CONTEXT_USED_KEY = "context_used"
 
 #: Cap on the stored title. It labels a list row, it is not a document.
@@ -380,7 +380,10 @@ class DatusSQLiteSession(AdvancedSQLiteSession):
                             if not isinstance(cumulative, dict):
                                 cumulative = {}
                             cumulative.update(
-                                last_call_input_tokens=0, context_usage_ratio=0.0, context_usage_valid=False
+                                last_call_input_tokens=0,
+                                last_call_output_tokens=0,
+                                context_usage_ratio=0.0,
+                                context_usage_valid=False,
                             )
                             conn.execute(
                                 "UPDATE running_turn_usage SET cumulative_json = ? WHERE session_id = ?",
