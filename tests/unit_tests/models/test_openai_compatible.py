@@ -1519,7 +1519,7 @@ class TestModelSpecsOpenRouterCacheMerge:
 
 @pytest.mark.parametrize("name", ["gpt-4o", "claude-sonnet-4-5", "private-deployment"])
 def test_token_count_is_the_same_estimate_for_every_model(name):
-    assert _make_model(_make_model_config(model=name)).token_count("hello world") == 5
+    assert _make_model(_make_model_config(model=name)).token_count("hello world") == 4
 
 
 # ---------------------------------------------------------------------------

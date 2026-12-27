@@ -86,7 +86,8 @@ logger = get_logger(__name__)
 # Default Agent wait after approval, independently of driver/server deadlines.
 SQL_TOOL_TIMEOUT_SECONDS = 300.0
 SQL_PREVIEW_ROW_THRESHOLD = 50
-SQL_PREVIEW_TOKEN_THRESHOLD = 2048
+# Estimated tokens, about 2048 real ones.
+SQL_PREVIEW_TOKEN_THRESHOLD = 3584
 _SQL_TOOL_MAX_TIMEOUT_ENV = "DATUS_SQL_TOOL_MAX_TIMEOUT_SECONDS"
 _sql_query_timeout: ContextVar[int | None] = ContextVar("sql_query_timeout", default=None)
 

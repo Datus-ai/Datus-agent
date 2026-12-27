@@ -620,11 +620,9 @@ class TestCompactMidTurn:
 
     @pytest.mark.asyncio
     async def test_output_reserve_and_tail_estimate_count_towards_the_ratio(self, tmp_path):
-        """base 500 + reserve 100 = 0.3 of a 2000 window (noop); with the
-        ~1050-token tail of appended tool rounds it lands in the archive band.
-        After archiving, the ratio is the measured total minus what the markers
-        saved (not a fresh estimate of the items alone), so it drops but stays
-        well above zero and below the major threshold."""
+        """base 500 + reserve 100 = 0.3 of a 2000 window (noop); with the tail
+        of appended tool rounds it lands in the archive band. Archiving then
+        frees enough to stay below the major threshold."""
         node = self._node(tmp_path, keep_recent=10, context_length=2000)
         items = self._items(2)
         noop = await node.compact_mid_turn(items, item_format="responses", base_tokens=500, tail_start=len(items))
@@ -1002,6 +1000,22 @@ class TestMeasuredContextContracts:
         node._agent_state_file = lambda: tmp_path / "state.json"
         return node
 
+    @staticmethod
+    def _run_usage(node):
+        """Report the usage of one run's model calls, call by call, the way the SDK runner does."""
+        from agents.usage import Usage
+
+        from datus.agent.node.token_usage_hook import TokenUsageHook
+
+        hook, usage = TokenUsageHook(node), Usage()
+
+        async def report(input_tokens, output_tokens):
+            total = input_tokens + output_tokens
+            usage.add(Usage(1, input_tokens, output_tokens=output_tokens, total_tokens=total))
+            await hook.on_llm_end(MagicMock(usage=usage, usage_run_id=None), None, None)
+
+        return report
+
     @pytest.mark.asyncio
     async def test_compact_invalidates_measured_usage_until_next_response(self, tmp_path):
         """A rewritten history has no measured occupancy, including after resume."""
@@ -1098,7 +1112,6 @@ class TestMeasuredContextContracts:
     async def test_reported_usage_decides_and_a_large_estimate_does_not(self, tmp_path, provider, name):
         """Text the estimate puts far over the window stays while the model reports little usage."""
         from datus.agent.node.context_rewriter import MidTurnCompactor
-        from datus.agent.node.token_usage_hook import TokenUsageHook
         from datus.configuration.agent_config import ModelConfig
         from datus.models.base import LLMBaseModel
 
@@ -1116,7 +1129,6 @@ class TestMeasuredContextContracts:
             ModelConfig(type=provider, model=name, api_key="test", context_length=self.WINDOW, max_tokens=2000)
         )
         node._pinned_model.summarize_items = summarize
-        hook = TokenUsageHook(node)
 
         async def prepare(question):
             """Send the stored history plus one question, as the first call of a new turn."""
@@ -1129,7 +1141,7 @@ class TestMeasuredContextContracts:
         compactions, _, _ = await prepare("first question")
         assert compactions == 0
         await node._session.add_items(turn("first question", "x" * 400_000))
-        hook._publish({"requests": 1, "last_call_input_tokens": 20_000, "last_call_output_tokens": 30_000})
+        await self._run_usage(node)(20_000, 30_000)
         node.restore_context_state()  # the session is reopened by another process
 
         compactions, sent, request = await prepare("second question")
@@ -1138,7 +1150,7 @@ class TestMeasuredContextContracts:
         summarize.assert_not_awaited()
 
         await node._session.add_items(turn("second question", "short answer"))
-        hook._publish({"requests": 1, "last_call_input_tokens": 50_100, "last_call_output_tokens": 37_800})
+        await self._run_usage(node)(50_100, 37_800)
         compactions, sent, request = await prepare("third question")
         assert compactions == 0, "87,900 measured + the question + 2,000 reserved is still below 90%"
 
@@ -1152,7 +1164,6 @@ class TestMeasuredContextContracts:
     async def test_usage_reported_by_another_model_is_not_reused(self, tmp_path):
         """A switched model counts the same text differently, so its first request is estimated."""
         from datus.agent.node.context_rewriter import MidTurnCompactor
-        from datus.agent.node.token_usage_hook import TokenUsageHook
         from datus.configuration.agent_config import ModelConfig
         from datus.models.base import LLMBaseModel
 
@@ -1173,9 +1184,7 @@ class TestMeasuredContextContracts:
             await MidTurnCompactor(node).rewrite_sdk_input(request)
             await node._session.add_items([asked, {"role": "assistant", "content": "answer"}])
             shown = node.get_context_usage().last_call_input_tokens
-            TokenUsageHook(node)._publish(
-                {"requests": 1, "last_call_input_tokens": usage[0], "last_call_output_tokens": usage[1]}
-            )
+            await self._run_usage(node)(*usage)
             kwargs = node.compact_mid_turn.await_args.kwargs
             whole = kwargs["base_tokens"] >= estimate_tokens(request) and kwargs["tail_start"] == len(request)
             return shown, "estimated" if whole else kwargs["base_tokens"]
@@ -1185,6 +1194,102 @@ class TestMeasuredContextContracts:
         # The displayed occupancy stays; only the decision ignores the old count.
         assert await turn(claude, "third", (90, 9)) == (60, "estimated")
         assert await turn(claude, "fourth", (110, 9)) == (90, 99)
+        node._session.close()
+
+    @staticmethod
+    def _tool_round(call_id, output_tokens):
+        """One tool call whose result is estimated at ``output_tokens``, three letters each."""
+        return [
+            {"type": "function_call", "call_id": call_id, "name": "read_file", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": call_id, "output": "row" * output_tokens},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_usage_leaves_its_items_to_be_estimated(self, tmp_path):
+        """The last reading stays tied to the response it measured, not to the unmeasured one after it."""
+        from datus.agent.node.context_rewriter import MidTurnCompactor
+        from datus.configuration.agent_config import ModelConfig
+        from datus.models.base import LLMBaseModel
+
+        node = self._node(tmp_path)
+        node.running_turn_usage = None
+        node._pinned_model = LLMBaseModel.from_config(
+            ModelConfig(type="openai", model="gpt-6.3-astra", api_key="test", context_length=self.WINDOW)
+        )
+        node.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
+        rewriter, report = MidTurnCompactor(node), self._run_usage(node)
+
+        items = [{"role": "user", "content": "question"}]
+        await rewriter.rewrite_sdk_input(items)
+        await report(100, 20)
+        items += self._tool_round("c1", 50)
+        await rewriter.rewrite_sdk_input(items)
+        await report(0, 0)
+        items += self._tool_round("c2", 50)
+        await rewriter.rewrite_sdk_input(items)
+
+        asked = node.compact_mid_turn.await_args.kwargs
+        assert (asked["base_tokens"], asked["tail_start"]) == (120, 2)
+        assert node.get_context_usage().last_call_input_tokens == 100
+        node._session.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("archived,mode", [(8_000, "major"), (100_000, "minor")])
+    async def test_an_archive_frees_its_share_of_the_measured_input(self, tmp_path, archived, mode):
+        """The model reports 96,000 tokens for a request estimated at 160,000, 45,000 of it outside the items."""
+        node = self._node(tmp_path)
+        node._compact_cfg.minor.keep_recent_tool_results = 1
+        items = [
+            {"role": "user", "content": "compare the exports"},
+            *self._tool_round("c1", archived),
+            *self._tool_round("c2", 115_000 - archived),
+        ]
+
+        result = await node.compact_mid_turn(
+            items,
+            item_format="responses",
+            base_tokens=96_000,
+            tail_start=len(items),
+            instruction="row" * 25_000,
+            tools=[{"name": "read_file", "description": "row" * 20_000}],
+        )
+
+        assert (result["mode"], result["archived_count"]) == (mode, 1)
+        node._session.close()
+
+    @pytest.mark.asyncio
+    async def test_an_archive_pass_leaves_later_compaction_enabled(self, tmp_path):
+        """A large estimate after an archive does not mean that summarizing cannot help."""
+        from datus.agent.node.context_rewriter import MidTurnCompactor
+        from datus.configuration.agent_config import ModelConfig
+        from datus.models.base import LLMBaseModel
+
+        node = self._node(tmp_path)
+        summarize = node._pinned_model.summarize_items
+        node._pinned_model = LLMBaseModel.from_config(
+            ModelConfig(
+                type="openai", model="gpt-6.3-astra", api_key="test", context_length=self.WINDOW, max_tokens=2000
+            )
+        )
+        node._pinned_model.summarize_items = summarize
+        node._compact_cfg.minor.keep_recent_tool_results = 2
+        rewriter, report = MidTurnCompactor(node), self._run_usage(node)
+
+        items = [{"role": "user", "content": "compare the exports"}]
+        await rewriter.rewrite_sdk_input(items)
+        for call_id, estimated, measured in (("c1", 10_000, 50), ("c2", 60_000, 5_000), ("c3", 50_000, 30_000)):
+            await report(measured, 20)
+            items += self._tool_round(call_id, estimated)
+            sent = await rewriter.rewrite_sdk_input(items)
+        assert rewriter.compactions == 1
+        assert estimate_tokens(sent) > self.WINDOW
+        summarize.assert_not_awaited()
+
+        await report(55_000, 20)
+        items += self._tool_round("c4", 100_000)
+        await rewriter.rewrite_sdk_input(items)
+        assert rewriter.compactions == 2
+        summarize.assert_awaited()
         node._session.close()
 
 

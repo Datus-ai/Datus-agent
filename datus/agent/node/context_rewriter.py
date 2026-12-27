@@ -596,6 +596,7 @@ class MidTurnCompactor(AgentHooks):
             base_tokens=base_tokens,
             tail_start=tail_start,
             instruction=self._system_instruction,
+            tools=self._request_tools,
             turn_request=self._turn_request,
             reason=f"before_model_call_{item_format}",
             first_call=self._calls == 0,
@@ -632,7 +633,8 @@ class MidTurnCompactor(AgentHooks):
                 logger.exception("Failed to refresh system instructions after compaction")
         threshold = float(getattr(getattr(self._node._compact_cfg, "major", None), "token_threshold", 0.9) or 0.9)
         if (
-            context_length > 0
+            mode == "major"
+            and context_length > 0
             and (estimate_tokens(new_items) + self._overhead_tokens() + self._node._mid_turn_output_reserve())
             / context_length
             >= threshold

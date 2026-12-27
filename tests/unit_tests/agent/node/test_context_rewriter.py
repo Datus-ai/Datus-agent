@@ -317,6 +317,7 @@ class _FakeNode:
             base_tokens,
             tail_start,
             instruction,
+            tools,
             turn_request,
             reason,
             first_call=False,
@@ -746,6 +747,7 @@ class TestMeasuredUsagePlusNewItems:
         base, unseen = await self._prepare(node, "responses", history, compactor)
         assert unseen == []
         assert base == estimate_tokens(history) + compactor._overhead_tokens() > 300
+        assert node.compact_mid_turn.await_args.kwargs["tools"] == [{"name": "query", "description": "Run a query"}]
 
 
 @pytest.mark.asyncio

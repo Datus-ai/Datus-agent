@@ -12,6 +12,9 @@ import pyarrow as pa
 from datus.utils.token_estimate import estimate_tokens
 
 DEFAULT_ROW_COMPRESSION_THRESHOLD = 20
+#: Preview budgets are in units of ``estimate_tokens``, which counts tabular text
+#: about 1.75 times higher than a tokenizer. This one is about 1024 real tokens.
+DEFAULT_TOKEN_THRESHOLD = 1792
 
 
 # Static utility functions outside of class
@@ -234,7 +237,7 @@ class DataCompressor:
 
     def __init__(
         self,
-        token_threshold: int = 1024,
+        token_threshold: int = DEFAULT_TOKEN_THRESHOLD,
         tolerance_ratio: float = 0.1,
         output_format: Literal["table", "csv"] = "csv",
     ):
@@ -506,7 +509,7 @@ class DataCompressor:
     def quick_compress(
         cls,
         data: Union[List[Dict], pd.DataFrame, pa.Table],
-        token_threshold: int = 1024,
+        token_threshold: int = DEFAULT_TOKEN_THRESHOLD,
         output_format: Literal["table", "csv"] = "csv",
     ) -> str:
         """

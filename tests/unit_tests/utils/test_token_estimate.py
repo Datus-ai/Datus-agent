@@ -4,7 +4,6 @@ import base64
 import copy
 import io
 import json
-import math
 
 import pytest
 from PIL import Image
@@ -23,9 +22,12 @@ def _png(size, compress_level=9):
     [
         ("", 0),
         ("a", 1),
-        ("abcde", 2),
-        ("abcdef", 3),
-        ("SELECT 1;\n", 4),
+        ("abc", 1),
+        ("abcd", 2),
+        ("привет", 2),
+        ("12,345.67", 9),
+        ("a_b", 2),
+        ("SELECT 1;\n", 5),
         ("订单金额", 4),
         ("売上レポート", 6),
         ("매출", 2),
@@ -33,14 +35,15 @@ def _png(size, compress_level=9):
         ("订单 orders", 5),
     ],
 )
-def test_cjk_characters_cost_one_token_and_other_text_two_and_a_half_characters(text, tokens):
+def test_only_letters_and_whitespace_share_a_token(text, tokens):
     assert estimate_tokens(text) == tokens
 
 
 def test_requests_are_measured_as_unescaped_json():
     request = {"instructions": "核对订单", "input": [{"role": "user", "content": "€ total"}], "tools": [{"name": "t"}]}
     text = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
-    assert estimate_tokens(request) == math.ceil(4 + (len(text) - 4) / 2.5)
+    assert "核对订单" in text and "€ total" in text
+    assert estimate_tokens(request) == estimate_tokens(text)
 
 
 @pytest.mark.parametrize(
@@ -81,7 +84,7 @@ def test_an_image_costs_the_same_whatever_its_encoding(kind, container):
     small, large = request(_png(16)), request(_png(512, compress_level=0))
     original = copy.deepcopy(large)
     assert len(str(large)) > 100 * len(str(small))
-    assert MEDIA_TOKENS < estimate_tokens(large) == estimate_tokens(small) < MEDIA_TOKENS + 100
+    assert MEDIA_TOKENS < estimate_tokens(large) == estimate_tokens(small) < MEDIA_TOKENS + 150
     assert large == original
 
 
@@ -98,12 +101,12 @@ def test_an_image_costs_the_same_whatever_its_encoding(kind, container):
     ],
 )
 def test_every_attachment_costs_the_fixed_media_allowance(block):
-    assert MEDIA_TOKENS < estimate_tokens({"messages": [{"role": "user", "content": [block]}]}) < MEDIA_TOKENS + 100
+    assert MEDIA_TOKENS < estimate_tokens({"messages": [{"role": "user", "content": [block]}]}) < MEDIA_TOKENS + 150
 
 
 def test_a_text_document_is_text():
     document = {"type": "document", "source": {"type": "text", "data": "order " * 5000}}
-    assert 12000 < estimate_tokens([{"role": "user", "content": [document]}]) < 12100
+    assert 10000 < estimate_tokens([{"role": "user", "content": [document]}]) < 10100
 
 
 def test_media_shapes_in_business_data_stay_text():
@@ -115,7 +118,7 @@ def test_media_shapes_in_business_data_stay_text():
         ],
         "tools": [{"parameters": business}],
     }
-    assert 12000 < estimate_tokens(request) < 12200
+    assert 10000 < estimate_tokens(request) < 10200
 
 
 def test_schema_types_and_unserializable_values_do_not_break_the_estimate():

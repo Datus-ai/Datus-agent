@@ -2511,7 +2511,7 @@ class TestDBFuncToolExecuteSql:
         assert result["success"] == 1, result
         assert json.loads(context.tool_arguments)["timeout"] == 600
         connector.execute_query.assert_called_once_with(sql, result_format="list", query_timeout_seconds=600)
-        compress.assert_called_once_with([{"n": 1}], row_threshold=50, token_threshold=2048)
+        compress.assert_called_once_with([{"n": 1}], row_threshold=50, token_threshold=3584)
 
         connector.execute_query.reset_mock()
         results = await asyncio.gather(
@@ -2737,7 +2737,7 @@ class TestDBFuncToolExecuteSql:
 
         assert result.success == 1
         mock_connector.execute_query.assert_called_once()
-        tool.compressor.compress.assert_called_once_with([{"a": 1}], row_threshold=50, token_threshold=2048)
+        tool.compressor.compress.assert_called_once_with([{"a": 1}], row_threshold=50, token_threshold=3584)
         # Read results are the compressor payload (carries compressed_data).
         assert result.result == {"original_rows": 1, "compressed_data": "a\n1"}
 

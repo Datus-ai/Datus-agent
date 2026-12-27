@@ -19,14 +19,17 @@ from pydantic import BaseModel
 
 from datus.utils.image_content import is_image_block
 
-CHARS_PER_TOKEN = 2.5
+#: Letters and whitespace pack several characters into a token. Digits, symbols
+#: and CJK characters are counted one by one.
+CHARS_PER_TOKEN = 3
 #: Fixed allowance for one image or file, whatever its encoded size.
 MEDIA_TOKENS = 4096
 
 # Chinese, Japanese and Korean scripts with their punctuation and full-width forms.
-_CJK = re.compile(
-    "[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U0003ffff]"
+_CJK = (
+    "\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U0003ffff"
 )
+_LETTERS_AND_SPACE = re.compile(rf"[^\W\d_{_CJK}]+|\s+")
 #: Encrypted payloads carried by model reasoning, opaque to the token count.
 _ENCRYPTED_REASONING = {"reasoning": "encrypted_content", "thinking": "signature", "redacted_thinking": "data"}
 
@@ -73,5 +76,5 @@ def estimate_tokens(value: Any) -> int:
     text = value
     if not isinstance(value, str):
         text = json.dumps(_text_view(value, media), ensure_ascii=False, separators=(",", ":"), default=str)
-    cjk = len(text) - len(_CJK.sub("", text))
-    return math.ceil(cjk + (len(text) - cjk) / CHARS_PER_TOKEN) + MEDIA_TOKENS * len(media)
+    single = len(_LETTERS_AND_SPACE.sub("", text))
+    return math.ceil(single + (len(text) - single) / CHARS_PER_TOKEN) + MEDIA_TOKENS * len(media)

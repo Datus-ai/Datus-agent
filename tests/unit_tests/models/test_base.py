@@ -599,6 +599,7 @@ class _CompactingFakeNode:
         base_tokens,
         tail_start,
         instruction,
+        tools,
         turn_request,
         reason,
         first_call=False,

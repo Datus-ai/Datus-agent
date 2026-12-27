@@ -564,13 +564,13 @@ _TIME_GRANULARITY_ORDER = ("day", "week", "month", "quarter", "year")
 _TIME_GRANULARITIES = set(_TIME_GRANULARITY_ORDER)
 
 # Token budget for a ``query_metrics`` payload, well above the ``DataCompressor``
-# default of 1024. A metric query returns aggregated rows whose width the caller
+# default. A metric query returns aggregated rows whose width the caller
 # chose explicitly through ``metrics``/``dimensions``: 16 metrics over 32 grouped
 # rows is ~2.4k tokens, which the old budget cut down by dropping metric columns —
 # losing the requested metric to save a few hundred tokens. Row compression still
 # applies above this budget, where result size is driven by dimension cardinality
-# rather than by the caller's column choice.
-METRIC_RESULT_TOKEN_BUDGET = 8000
+# rather than by the caller's column choice. Estimated tokens, about 8000 real ones.
+METRIC_RESULT_TOKEN_BUDGET = 14000
 
 # Default page for ``list_metrics``. One line per metric makes a whole catalog
 # cheap — 338 metrics with Chinese descriptions is ~12.6k tokens — so the default

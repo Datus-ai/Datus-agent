@@ -2705,6 +2705,7 @@ class AgenticNode(Node):
         base_tokens: int,
         tail_start: int,
         instruction: str = "",
+        tools: Optional[List[Any]] = None,
         turn_request: Optional[Dict[str, Any]] = None,
         reason: str = "before_model_call",
         first_call: bool = False,
@@ -2753,7 +2754,8 @@ class AgenticNode(Node):
                 cfg = self._compact_cfg
                 output_reserve = output_tokens if output_tokens is not None else self._mid_turn_output_reserve()
                 tail_start = max(0, min(int(tail_start), len(items)))
-                effective = int(base_tokens or 0) + estimate_tokens(items[tail_start:]) + output_reserve
+                input_tokens = int(base_tokens or 0) + estimate_tokens(items[tail_start:])
+                effective = input_tokens + output_reserve
                 ratio = effective / float(context_length) if context_length > 0 else 0.0
                 mode = self._decide_mid_turn_compact_mode(ratio, first_call=first_call)
                 if mode == "noop" and not archive_history:
@@ -2788,11 +2790,15 @@ class AgenticNode(Node):
                             )
                         if archived_count:
                             result.update(mode="minor", archived_count=archived_count)
-                            # Subtract what the archive saved from the measured
-                            # occupancy instead of re-estimating the items alone:
-                            # the system prompt and tool schemas still count.
-                            saved = estimate_tokens(items) - estimate_tokens(view)
-                            ratio = max(0.0, (effective - saved) / float(context_length)) if context_length > 0 else 0.0
+                            # Scale the occupancy by the estimated size of the whole
+                            # request. Subtracting an estimate that leans high from
+                            # a measurement would overstate what the archive freed.
+                            before, after = (
+                                estimate_tokens({"instructions": instruction, "input": part, "tools": tools})
+                                for part in (items, view)
+                            )
+                            effective = input_tokens * after / before + output_reserve
+                            ratio = effective / float(context_length) if context_length > 0 else 0.0
                         else:
                             view = items
 
