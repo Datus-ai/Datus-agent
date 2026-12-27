@@ -2,27 +2,51 @@
 
 import csv
 import io
+import logging
 import os
+import time
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from tests.integration.adapters.databricks_session import connect_warehouse
 from tests.nightly_requirements import require_opt_in_env
 
-require_opt_in_env("ADAPTERS_DATABRICKS", "tests/integration/adapters/README.md")
-
-from datus_databricks import DatabricksConfig, DatabricksConnector  # noqa: E402
-
-from datus.tools.func_tool.database import DBFuncTool  # noqa: E402
-
 pytestmark = [pytest.mark.integration, pytest.mark.regression]
+
+_RESOURCE_UNAVAILABLE = "BAD_REQUEST: Cannot create the resource, please try again later."
+
+
+def connect_warehouse(sql, config):
+    """Retry only session allocation. Cursor creation and all SQL stay outside this loop."""
+    delays = iter((5, 15))
+    while True:
+        try:
+            return sql.connect(
+                server_hostname=config.host,
+                http_path=config.resolved_http_path(),
+                access_token=config.access_token.get_secret_value(),
+                catalog=config.catalog,
+                schema=config.schema_name,
+            )
+        except sql.exc.RequestError as exc:
+            # Subclasses include UnsafeToRetryError and non-recoverable network failures.
+            if type(exc) is not sql.exc.RequestError or _RESOURCE_UNAVAILABLE not in str(exc):
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            logging.getLogger(__name__).warning("Databricks session allocation failed. Retrying in %ds.", delay)
+            time.sleep(delay)
 
 
 @pytest.fixture(scope="module")
 def warehouse_config():
+    # Collect the four cases without cloud dependencies. Require opt-in before any live setup.
+    require_opt_in_env("ADAPTERS_DATABRICKS", "tests/integration/adapters/README.md")
+    from datus_databricks import DatabricksConfig
+
     return DatabricksConfig(
         host=os.environ["DATABRICKS_HOST"],
         warehouse_id=os.environ["DATABRICKS_WAREHOUSE_ID"],
@@ -43,6 +67,10 @@ def native_cursor(warehouse_config):
 
 @pytest.fixture
 def db_tool(warehouse_config):
+    from datus_databricks import DatabricksConnector
+
+    from datus.tools.func_tool.database import DBFuncTool
+
     with closing(DatabricksConnector(warehouse_config)) as connector:
         yield DBFuncTool(connector)
 

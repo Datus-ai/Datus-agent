@@ -5,7 +5,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from tests.integration.adapters.databricks_session import connect_warehouse
+from tests.integration.adapters.test_databricks import connect_warehouse, warehouse_config
 
 RESOURCE_ERROR = "BAD_REQUEST: Cannot create the resource, please try again later."
 
@@ -21,6 +21,13 @@ class UnsafeToRetryError(RequestError):
 @pytest.fixture
 def driver():
     return SimpleNamespace(connect=Mock(), exc=SimpleNamespace(RequestError=RequestError))
+
+
+def test_strict_weekly_run_requires_opt_in_before_loading_the_driver(monkeypatch):
+    monkeypatch.delenv("ADAPTERS_DATABRICKS", raising=False)
+    monkeypatch.setenv("DATUS_STRICT_NIGHTLY_REQUIREMENTS", "1")
+    with pytest.raises(RuntimeError, match="ADAPTERS_DATABRICKS=1 not set"):
+        warehouse_config.__wrapped__()
 
 
 def test_session_recovers_from_resource_error_before_opening_a_cursor(driver):
