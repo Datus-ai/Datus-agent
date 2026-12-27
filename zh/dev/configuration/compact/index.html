@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/compact/">
       
       
         <link rel="prev" href="../agent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/compact/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5206,7 +5200,7 @@
 <li>由于它只归档（不做摘要），不会丢失任何信息，也不消耗 LLM 调用。开销低、速度快、触发频繁。</li>
 </ul>
 <h2 id="major-compact">Major compact<a class="headerlink" href="#major-compact" title="Permanent link">&para;</a></h2>
-<p><strong>触发条件</strong> —— 每次请求前，Datus 估算即将发送的输入大小，并预留回复空间。达到 <code>major.token_threshold</code>（默认 <code>0.9</code>）时，先尝试适用的归档策略，再判断是否需要摘要。有本轮最近一次调用的有效统计时，在它的基础上加上新增消息的估算；否则估算完整消息、系统指令和工具定义。手动 <code>/compact</code> 不受这个阈值限制。</p>
+<p><strong>触发条件</strong> —— 每次请求前，Datus 计算即将发送的输入大小，并预留回复空间。达到 <code>major.token_threshold</code>（默认 <code>0.9</code>）时，先尝试适用的归档策略，再判断是否需要摘要。输入大小等于服务商返回的上一次输入加输出（也可以是上一轮的），再加上之后新增内容的估算。没有可用的统计时，比如新会话、刚压缩过或中途换了模型，就估算完整消息、系统指令和工具定义。手动 <code>/compact</code> 不受这个阈值限制。</p>
 <p><strong>保留哪些内容</strong> —— 自动压缩和手动 <code>/compact</code> 都会在摘要前按时间顺序保留近期用户原文。Datus 从最新消息往前选取完整消息，遇到下一条放不下时停止。历史原文总长度由 <code>major.user_message_max_chars</code> 控制，默认 10,000 个字符。工具结果、系统附加的上下文和自动生成的继续执行指令都不计入历史原文。任务执行中，本轮请求和中途追加的指令始终完整保留，不占这个额度。</p>
 <p>Datus 会把压缩前的会话记录归档为 JSONL，并在摘要后附上文件路径和可用的分页参数。Agent 优先根据摘要和用户原文继续任务。需要下一页数据时，继续调用原工具。只有缺少影响下一步的具体信息时，才查阅归档中的相关片段。</p>
 <p><strong>产生的行为</strong></p>
@@ -5344,7 +5338,7 @@
 <li>显示的上下文占用来自最近一次模型响应的输入 token 数，包含缓存输入。<code>context_usage_ratio</code> 是该数值除以当前模型的上下文窗口。累计输入、输出用量单独统计，不会因压缩而减少。</li>
 <li>会话改写会同时使内存和持久化记录中的旧占用量失效。恢复会话后也显示 0，等待下一次实际统计。自动检查使用的估算只用于内部判断，不会作为实际占用量显示或落盘。</li>
 <li>压缩 API 的 <code>new_token_count</code>、<code>tokens_saved</code>、<code>compression_ratio</code> 返回 <code>null</code>。摘要输出的 token 数不能代表压缩后的请求大小；摘要面板中的 token 数仅表示摘要调用的输出量。</li>
-<li>当前容量估算约按每 4 个字符一个 token 计算，并包含系统指令、工具定义和回复预留。这只是估算，不能保证所有请求都不会超限；仍无法容纳的请求由服务商错误处理路径处理。</li>
+<li>估算对所有模型都一样：中日韩字符、数字和符号每个算 1 个 token，字母和空格每 3 个算 1 个。估算有意偏高，但不能保证所有请求都不会超限；仍无法容纳的请求由服务商错误处理路径处理。</li>
 <li>改写缓存前缀可能降低下一次请求的缓存复用率。这就是归档阶段等到 75% 才运行、而不是持续运行的原因。</li>
 <li>上下文窗口大小未知时，跳过基于 token 的判断；第一次请求前的历史归档和手动 <code>/compact</code> 仍然可用。</li>
 <li>Minor compact 依据会话的 user 轮次计数判断轮次开始时是否触发，因此在 resume 之后仍能正确工作。</li>

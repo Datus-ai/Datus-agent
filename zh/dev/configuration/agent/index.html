@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/agent/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/agent/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5560,7 +5554,7 @@
 </div>
 <h3 id="_3">上下文容量和大工具结果<a class="headerlink" href="#_3" title="Permanent link">&para;</a></h3>
 <p>每次模型请求都会为最大输出和安全余量预留空间，余量为
-<code>max(2048, ceil(context_length * 0.05))</code>。以下三个配置都是可选项，已有配置无需补齐：</p>
+<code>max(2048, ceil(context_length * 0.05))</code>。以下两个配置都是可选项，已有配置无需补齐：</p>
 <table>
 <thead>
 <tr>
@@ -5577,10 +5571,6 @@
 <td><code>max_tokens</code></td>
 <td>保留已有输出默认值，未知时默认 <code>384000</code>，与内置 DeepSeek V4 Flash 预算对齐。默认输出还会为输入和安全余量留空间，小窗口的默认输出可能更低</td>
 </tr>
-<tr>
-<td><code>tokenizer_ref</code></td>
-<td>已知 OpenAI 模型使用 LiteLLM 计数；其他模型（包括自部署别名）按 UTF-8 字节数保守估算，无需下载 tokenizer</td>
-</tr>
 </tbody>
 </table>
 <p>自定义 OpenAI 端点上的未知模型仍以 <code>384000</code> 做本地输出预留。未显式配置且无法获取
@@ -5596,7 +5586,7 @@ Agent home 下的 <code>cache/openrouter_models.json</code>，没有有效缓存
 <code>384000</code> 为默认值，在目录上限或剩余上下文不足时调低。公共目录描述其服务供应商的
 限制；自定义端点使用这些参数做规划参考，不会用目录输出上限否决显式配置。</p>
 <p>默认窗口是本地预算假设，不代表自动探测到了服务端容量。私有部署可以只覆盖需要调整的项；
-已知实际窗口较小时应配置实际值，窗口较大或提供准确 tokenizer 时可更充分地利用容量：
+已知实际窗口较小时应配置实际值，窗口较大时配置后可更充分地利用容量：
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nt">agent</span><span class="p">:</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nt">models</span><span class="p">:</span>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">    </span><span class="nt">warehouse_llm</span><span class="p">:</span>
@@ -5606,29 +5596,23 @@ Agent home 下的 <code>cache/openrouter_models.json</code>，没有有效缓存
 </span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="w">      </span><span class="nt">model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">warehouse-model</span>
 </span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">      </span><span class="nt">context_length</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">262144</span>
 </span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="w">      </span><span class="nt">max_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8192</span>
-</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a><span class="w">      </span><span class="nt">tokenizer_ref</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/opt/model/tokenizer.json</span>
 </span></code></pre></div></p>
 <p><code>context_length</code> 和 <code>max_tokens</code> 必须是正整数，单次调用的输出上限优先于配置默认值。
-<code>tokenizer_ref</code> 支持本地 Hugging Face tokenizer JSON、Hugging Face tokenizer 引用，
-以及与部署编码一致的 <code>tiktoken:&lt;encoding&gt;</code>；本地文件必须能被运行 Datus 的进程读取。
-省略配置会使用默认行为，显式填写无效数值仍会报错。tokenizer 无法加载或计数失败时，
-会退回可用的模型计数器或 UTF-8 字节估算，并在日志中记录降级原因。
-tokenizer 初始化失败后，容量检查最多复用该失败状态 5 分钟，之后再尝试加载，
-避免连续规划检查反复等待同一下载失败。
-本地计数包含序列化消息、指令、工具定义、
-输出格式和消息格式余量；实际部署的模板或路由限制不同，仍可能拒绝请求，需要据此校准配置。
-UTF-8 字节估算可能提前触发压缩，不等同于供应商返回的实际 token 用量。
-自定义端点和没有目录元数据的模型可以在估算超过规划预算时继续发送请求。可信计数会单独保留：
-如果可信部分已经超过明确配置的部署限制，附带无法计数的图片或文件也不会取消这项限制。
-已知的标准供应商端点保留原有上下文检查和目录输出上限校验。
-图片优先使用可用计数器，无法计数时每张按 4096 tokens 估算；远程图片引用和无法解析的文件
-也按每个 4096 tokens 占位，另计可见文本。二进制内容不参与文本估算，实际发送的内容和引用保持完整。
-估算无需注册模型，也不代表探测到了服务端的实际限制。</p>
+省略配置会使用默认行为，显式填写无效数值仍会报错。</p>
+<p>请求大小按服务商返回的上一次用量（输入加输出）计算，再加上之后新增内容的估算，
+即工具结果和用户新消息。只有没有可用的用量时才估算整个请求：新会话、历史刚被压缩，
+或者中途换了模型。</p>
+<p>估算对所有模型都一样，不需要 tokenizer：中日韩字符、数字和符号每个算 1 个 token，
+字母和空格每 3 个算 1 个，图片和文件每个算 4096 个，加密的推理内容不计。估算有意偏高，不等同于服务商返回的
+实际用量。</p>
+<p>估算只用来决定何时压缩，不会用来拒绝请求。压缩后仍然很大的请求会照常发送，由服务商决定。
+只有输出预留加上安全余量后没有给输入留下空间时，才会在本地停止。已知的服务商端点仍保留
+输出上限校验。</p>
 <p>OpenAI 兼容接口及原生 OpenAI Responses 路径收到明确的输出上限终止状态时，会报告失败。
 工具调用执行会在失败结果和会话中保留已收到的回答正文与用量；reasoning 不会作为回答返回，
 未完成的工具调用不会执行。Datus 不会自动重试这类执行；需要继续输出时可沿用原会话。</p>
 <p>工具自行管理结果量。Agent 调用 <code>list_tables</code>、<code>list_databases</code>、<code>list_schemas</code>、<code>query_metrics</code> 和 <code>select_records</code> 默认每页 200 条，<code>query_lineage</code> 默认每页 100 条；<code>page_size</code> 可调整，没有硬上限。目录和血缘用原工具及 <code>snapshot_id</code>、<code>offset</code>（血缘还可指定 <code>section</code>）续读快照；指标和记录用原工具及 <code>result_id</code>、<code>offset</code> 续读缓存，不重复执行 SQL。目录/血缘页的 <code>has_more=true</code> 时，续读使用 <code>offset=extra.next_offset</code>；<code>extra.offset</code> 表示当前页的位置。业务 <code>limit</code> 与分页大小相互独立。直接 Python/MCP 调用不传分页参数时，保留完整目录/图或压缩查询预览的既有行为。<code>execute_sql</code> 和 <code>execute_reference_template</code> 保留现有压缩。</p>
-<p>不再提供 <code>read_tool_result</code> 或通用结果裁剪。旧归档引用会恢复为可通过 <code>read_file</code> 按行读取的文件。源结果截断、分析完整性与分页分别表示。关闭 <code>agent.compact</code> 不会关闭最终容量检查；压缩后仍无法容纳的输入会在发送到模型前停止。分页大小按完整记录数计算，不按 token 或字节自动缩小，因此很宽的记录页仍可能触发容量检查。</p>
+<p>不再提供 <code>read_tool_result</code> 或通用结果裁剪。旧归档引用会恢复为可通过 <code>read_file</code> 按行读取的文件。源结果截断、分析完整性与分页分别表示。分页大小按完整记录数计算，不按 token 或字节自动缩小，因此很宽的记录页仍可能超出上下文窗口。</p>
 <p>Codex 订阅接口的请求协议没有输出上限字段。该路径保留现有协议，按已知的模型最大输出
 （包含供应商目录中的上界）预留容量，不把较小的请求值当作已经生效的限制。
 标准 API 路径会显式发送解析后的输出上限。</p>
