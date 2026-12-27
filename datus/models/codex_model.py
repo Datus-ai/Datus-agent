@@ -15,7 +15,7 @@ from contextlib import aclosing, nullcontext
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
-from agents import ModelSettings, Runner, SQLiteSession, Tool, WebSearchTool
+from agents import ItemHelpers, ModelSettings, Runner, SQLiteSession, Tool, WebSearchTool
 from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
 from agents.run import RunConfig
@@ -90,6 +90,20 @@ async def _stream_events_with_trace_baggage(result, agent_name: Optional[str]):
             await close()
 
 
+def _system_prompt_first(system_instructions, input):
+    """Move the system prompt into the first message, so the prompt cache covers it.
+
+    Some Codex models place the ``instructions`` field after the
+    conversation, where it is never part of the cached prefix. Only the
+    request changes; the message is not part of the run's items or session.
+    """
+    if not system_instructions:
+        return system_instructions, input
+    content = [{"type": "input_text", "text": system_instructions}]
+    message = {"type": "message", "role": "developer", "content": content}
+    return "", [message, *ItemHelpers.input_to_new_input_list(input)]
+
+
 class _CodexResponsesModel(ObservedResponsesModel):
     """OpenAIResponsesModel subclass that fixes Codex returning output:[] in response.completed.
 
@@ -105,11 +119,16 @@ class _CodexResponsesModel(ObservedResponsesModel):
 
     _datus_impl = "codex"
 
-    async def stream_response(self, *args, **kwargs):  # type: ignore[override]
+    async def get_response(self, system_instructions, input, *args, **kwargs):
+        system_instructions, input = _system_prompt_first(system_instructions, input)
+        return await super().get_response(system_instructions, input, *args, **kwargs)
+
+    async def stream_response(self, system_instructions, input, *args, **kwargs):
         from openai.types.responses import ResponseCompletedEvent, ResponseOutputItemDoneEvent, ResponseReasoningItem
 
         collected: list = []
-        async with aclosing(super().stream_response(*args, **kwargs)) as stream:
+        system_instructions, input = _system_prompt_first(system_instructions, input)
+        async with aclosing(super().stream_response(system_instructions, input, *args, **kwargs)) as stream:
             async for event in stream:
                 if isinstance(event, ResponseOutputItemDoneEvent):
                     # Reasoning items are reference-only ({type, id}) and cannot be replayed

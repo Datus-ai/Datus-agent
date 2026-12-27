@@ -103,6 +103,37 @@ def test_codex_direct_requests_and_auth_retry_keep_each_raw_id(native_exporter, 
     model.oauth_manager.refresh_tokens.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_codex_trace_shows_the_system_prompt(exported_calls, monkeypatch):
+    from agents import Agent, Runner
+    from openai import AsyncOpenAI
+
+    exporter, _, _ = exported_calls
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=responses_sse("answer")
+        )
+    )
+    with patch("datus.models.codex_model.OAuthManager"):
+        model = CodexModel(ModelConfig(type="codex", model="test-model", api_key="", auth_type="oauth"))
+    model._async_client = AsyncOpenAI(
+        api_key="test", base_url="https://fixture.invalid/v1", http_client=httpx.AsyncClient(transport=transport)
+    )
+    monkeypatch.setattr(model, "_get_access_token", lambda: "test")
+
+    result = Runner.run_streamed(Agent(name="test", instructions="RULES", model=model._get_responses_model()), "hi")
+    async for _ in result.stream_events():
+        pass
+
+    (sent,) = (
+        json.loads(span.attributes["input.value"])["messages"]
+        for span in exporter.get_finished_spans()
+        if span.attributes.get("openinference.span.kind") == "LLM"
+    )
+    assert [message["role"] for message in sent] == ["developer", "user"]
+    assert sent[0]["content"] == [{"type": "input_text", "text": "RULES"}]
+
+
 def _claude(client, async_client=None):
     config = ModelConfig(
         type="claude",
