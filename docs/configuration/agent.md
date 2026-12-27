@@ -203,9 +203,9 @@ user messages. The whole request is estimated only when no usage applies to it: 
 a new session, after the history was compacted, or after a switch of model.
 
 The estimate is the same for every model and needs no tokenizer: one token for each
-Chinese, Japanese or Korean character, one for every 2.5 other characters, and 4096
-for each image or file. Encrypted reasoning is not counted. It is meant to be high
-rather than low, and is not provider token usage.
+Chinese, Japanese or Korean character, digit and symbol, one for every three letters
+or spaces, and 4096 for each image or file. Encrypted reasoning is not counted. It is
+meant to be high rather than low, and is not provider token usage.
 
 An estimate decides when to compact and never refuses a request: what is still
 large after compaction is sent, and the provider decides. A request is stopped
