@@ -11,6 +11,9 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shlex
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
@@ -38,6 +41,58 @@ def _print_mode_tool_calls(stdout: str) -> list[dict]:
             if item.get("type") == "call-tool" and isinstance(item.get("payload"), dict)
         )
     return calls
+
+
+def _workspace_snapshot(workspace: Path) -> dict[Path, tuple[int, int, int]]:
+    """Track file changes without reading private contents or following symlinks."""
+    snapshot = {}
+    for path in workspace.rglob("*"):
+        info = path.lstat()
+        relative = path.relative_to(workspace)
+        # configure_entrypoint_logging opens this file even for read-only plugin help.
+        if stat.S_ISREG(info.st_mode) and re.fullmatch(
+            r"\.datus/logs/agent\.[0-9]{4}-[0-9]{2}-[0-9]{2}\.log", relative.as_posix()
+        ):
+            continue
+        # The CLI may initialize empty directories. Even an empty export root is unexpected.
+        if not stat.S_ISDIR(info.st_mode) or relative == Path("reference_sql") or path.name == "manifest.json":
+            snapshot[relative] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    return snapshot
+
+
+def _export_command_detail(command: str) -> str:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return "unparseable command"
+    return "command with help flag" if any(arg in ("--help", "-h") for arg in tokens) else "command without help flag"
+
+
+def _assert_manifest_only(tool_calls: list[dict], workspace: Path, before: dict[Path, tuple[int, int, int]]) -> None:
+    """Keep the pre-confirmation gate strict without logging commands or credentials."""
+    after = _workspace_snapshot(workspace)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    reference_sql = any(path.parts[0] == "reference_sql" for path in changed)
+    manifest = any(path.name == "manifest.json" for path in changed)
+    outputs = f"reference_sql={reference_sql}, manifest.json={manifest}, changed entries={len(changed)}"
+    for index, call in enumerate(tool_calls, start=1):
+        params = call.get("toolParams", {})
+        if "export-dashboard" not in json.dumps(params):
+            continue
+        tool = call.get("toolName")
+        if tool not in ("bash", "todo_write", "load_skill", "task", "read_file"):
+            tool = "other tool"
+        command = params.get("command") if isinstance(params, dict) else None
+        detail = "other parameters"
+        if isinstance(command, str) and "export-dashboard" in command:
+            detail = _export_command_detail(command)
+        pytest.fail(
+            f"export-dashboard before confirmation in call #{index} ({tool}, {detail}), {outputs}", pytrace=False
+        )
+    if changed:
+        pytest.fail(f"Generation Manifest preview produced unexpected output: {outputs}", pytrace=False)
 
 
 def _plugin_agent_document(home: Path, workspace: Path, superset_url: str) -> dict:
@@ -325,10 +380,13 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
     config_file.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     prompt = (
-        "Bootstrap reference SQL and metrics from the installed Superset plugin, profile local, "
-        f"dashboard id {dashboard_id} ({dashboard_name}). Select every visible chart for both scopes. "
-        "Do not run automatically: follow dashboard-bootstrap and stop after emitting the Generation Manifest."
+        "Plan only. Load dashboard-bootstrap and prepare a Generation Manifest for reference SQL and metrics "
+        f"from the installed Superset plugin, profile local, dashboard id {dashboard_id} ({dashboard_name}). "
+        "Select every visible chart for both scopes. Use read-only discovery and the loaded plugin skill. "
+        "I have not confirmed execution. Do not invoke the export subcommand, even for help or a preview, "
+        "or write any files. Mark unavailable details as pending and end the turn after the Generation Manifest."
     )
+    before = _workspace_snapshot(workspace)
     result = managed_plugin_runtime.run(
         "--config",
         str(config_file),
@@ -342,16 +400,14 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
         timeout=300,
     )
     tool_calls = _print_mode_tool_calls(result.stdout)
+    _assert_manifest_only(tool_calls, workspace, before)
     assert any(
         call.get("toolName") == "load_skill" and call.get("toolParams", {}).get("skill_name") == "dashboard-bootstrap"
         for call in tool_calls
     )
-    assert not any("export-dashboard" in json.dumps(call.get("toolParams", {})) for call in tool_calls)
     assert "dashboard-bootstrap" in result.stdout
     assert "Generation Manifest" in result.stdout
     assert dashboard_name in result.stdout
-    assert not (workspace / "reference_sql").exists()
-    assert not list(workspace.rglob("manifest.json"))
 
 
 @pytest.fixture
