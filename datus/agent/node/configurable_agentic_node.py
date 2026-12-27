@@ -295,9 +295,8 @@ class ConfigurableAgenticNode(AgenticNode):
         return super()._required_skill_agent(skill_name)
 
     def _render_required_skill_content(self, skill_name: str, content: str) -> str:
-        if self._uses_semantic_authoring:
-            # The skill's own references are read with read_file.
-            self.execution_scope.host_read_roots += (self.skill_manager.get_skill(skill_name).location.resolve(),)
+        # The skill's own references are read with read_file.
+        self.execution_scope.host_read_roots += (self.skill_manager.get_skill(skill_name).location.resolve(),)
         return super()._render_required_skill_content(skill_name, content)
 
     def _get_database_skill_candidates(self) -> list[str]:
@@ -316,9 +315,7 @@ class ConfigurableAgenticNode(AgenticNode):
     def _finalize_system_prompt(self, base_prompt: str, memory_node_name_override: str | None = None) -> str:
         # Business project files, memory and unrelated plugin context are not
         # read implicitly. Skill metadata is controlled by the selected names.
-        prompt = self._inject_runtime_context(base_prompt)
-        if self._uses_semantic_authoring:
-            prompt = self._inject_required_skills(prompt)
+        prompt = self._inject_required_skills(self._inject_runtime_context(base_prompt))
         if self._active_skills:
             prompt += "\n\n" + self._get_available_skills_context()
         return self._inject_response_language(prompt)

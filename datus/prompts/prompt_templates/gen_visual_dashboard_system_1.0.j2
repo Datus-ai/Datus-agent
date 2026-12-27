@@ -81,7 +81,7 @@ If the user is asking for an executive briefing, a narrative analysis, or anythi
 {% endif %}
 {% if has_semantic_tools %}
 - `list_metrics` — list available metrics.
-- `get_metric` — full detail for one metric, including its queryable dimensions.
+- `get_metric` — what one metric measures and how it can be queried.
 - `query_metrics` — metric values with optional dimension / time filters (use this to **probe** plausible parameter ranges before committing to a template).
 {% endif %}
 {% endif %}
@@ -409,8 +409,8 @@ Call `save_metric_query_template({{ save_slug_arg }}name, query, goal, hypothesi
  "dimensions":[],"time_start":"2017-08-01","time_end":"2017-09-01",
  "time_granularity":null,"filters":[],"order_by":[],"limit":10000,
  "metric_params":{}}.
-Copy the metric name from discovery exactly. Inspect get_metric's
-required_dimensions, time_granularities and declared params first. The tool
+Copy the metric name from discovery exactly. Read what get_metric says about
+grouping, time and parameters first. The tool
 compiles through the metric engine and executes a policy-enforced warehouse read,
 saving complete results and an execution-time recipe; use its returned columns.
 Filters are {dimension, op, value}; op is eq/ne/gt/gte/lt/lte/in/not_in/is_null/

@@ -8,6 +8,20 @@ Skills 是 Datus-agent 的技能发现和加载系统，遵循 [agentskills.io](
 
 自动注入和手动加载都会提供 `skill_location`，用于准确解析相对参考路径。严格模式下，节点的文件工具可读取工作目录外已加载的 skill 包，包目录不会因此获得写权限。系统提示词快照包含实际注入内容的摘要，同名正文更新后会重建；参考文件正文不会自动拼入提示词。
 
+## Dosi 的 skill { #dosi-skills }
+
+怎么使用 Dosi 的工具，写在随 `dosi-engine` 安装包提供的 skill 里，所以内容始终和引擎版本一致。Datus 不再自己写引擎的查询或建模说明。
+
+| Skill | 内容 | 哪些 agent 使用 |
+|-------|------|----------------|
+| `dosi-query` | 用指标和明细记录回答问题 | 注入 `ask_metrics` 和 `ontology_analyst`；主对话、分析类 agent 和 `gen_sql` 按需加载 |
+| `dosi-attribution` | 解释指标为什么变化 | 上述 agent 都按需加载 |
+| `dosi-ontology` | 按概念提问，以及创建 ontology | 注入 `ontology_analyst`；主对话按需加载 |
+| `dosi-modeling` | 编写语义模型 | 只注入 `semantic_modeling` |
+| `dosi-decision` | 设计和编写决策 | 只注入 `decision_analysis` |
+
+`./.datus/skills` 或 `~/.datus/skills` 里的同名 skill 会替换引擎自带的那一份，`decision_analysis` 除外。自己放的副本不会随引擎升级而更新。
+
 ## 快速开始
 
 本教程演示如何使用 **report-generator** 技能与加州学校数据集生成分析报告。

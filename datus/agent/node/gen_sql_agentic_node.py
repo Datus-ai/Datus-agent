@@ -60,6 +60,8 @@ class GenSQLAgenticNode(AgenticNode):
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = True
 
+    #: The skills of the installed database adapters, and the Dosi engine's on metrics.
+    DEFAULT_SKILLS = "db-*-sql, dosi-query, dosi-attribution"
     result_class = GenSQLNodeResult
 
     def __init__(

@@ -16,6 +16,22 @@ the node's filesystem tools in strict mode, without granting write access to tho
 System-prompt snapshots fingerprint injected contents, so an updated same-named entrypoint
 rebuilds the snapshot. Reference bodies are not automatically inlined into the prompt.
 
+## Dosi skills
+
+The installed `dosi-engine` package brings the skills on using its tools, so they always match the
+engine version. Datus adds no text of its own about the engine's queries or models.
+
+| Skill | About | Agents |
+|-------|-------|--------|
+| `dosi-query` | Answering questions from metrics and records | Injected into `ask_metrics` and `ontology_analyst`; on demand in chat, the analytics agents and `gen_sql` |
+| `dosi-attribution` | Explaining why a metric changed | On demand in the same agents |
+| `dosi-ontology` | Asking by concepts, and building an ontology | Injected into `ontology_analyst`; on demand in chat |
+| `dosi-modeling` | Writing a semantic model | Injected into `semantic_modeling` only |
+| `dosi-decision` | Designing and writing a decision | Injected into `decision_analysis` only |
+
+A skill of the same name in `./.datus/skills` or `~/.datus/skills` replaces the engine's, except in
+`decision_analysis`. Such a copy does not follow later engine versions.
+
 ## Quick Start
 
 This tutorial demonstrates how to use the **report-generator** skill with the California Schools dataset to generate analysis reports.

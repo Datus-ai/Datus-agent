@@ -27,9 +27,12 @@ logger = logging.getLogger(__name__)
 #: The Dosi engine's skill on writing a model.
 MODELING_SKILL = "dosi-modeling"
 
-#: Skills of other packages that Datus gives to some agents only. The modeling skill has an agent
-#: write the model file, which is safe only where a target is selected and the metrics are published.
-_HOST_ALLOWED_AGENTS = {MODELING_SKILL: ["semantic_modeling"]}
+#: The Dosi engine's skill on writing a decision.
+DECISION_SKILL = "dosi-decision"
+
+#: Skills of other packages that Datus gives to some agents only. Both have an agent write project
+#: files, which is safe only where the node selects the target and publishes or checks the result.
+_HOST_ALLOWED_AGENTS = {MODELING_SKILL: ["semantic_modeling"], DECISION_SKILL: ["decision_analysis"]}
 
 _directory_normalizer: ContextVar[Callable[[str], Path | str] | None] = ContextVar(
     "skill_directory_normalizer", default=None

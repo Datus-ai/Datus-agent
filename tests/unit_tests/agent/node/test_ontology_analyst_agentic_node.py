@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -130,7 +131,7 @@ class TestSetup:
         prompt = node._get_system_prompt()
         assert "## Concept Catalog" in prompt
         assert '"FlightAlert"' in prompt
-        assert "describe_concept" in prompt and "find_concept_paths" in prompt and "select_records" in prompt
+        assert re.findall(r'<required_skill name="([^"]+)">', prompt) == ["dosi-query", "dosi-ontology"]
 
     def test_large_catalog_prompts_names_only(self, real_agent_config, mock_llm_create):
         catalog = {"concepts": [{"name": f"C{i}", "identity": ["id"], "root": True} for i in range(5)]}

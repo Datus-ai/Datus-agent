@@ -71,6 +71,7 @@ Use context search when the request involves metrics, rates, business definition
 {% if can_list_metrics or can_query_metrics %}
 ## Semantic Metric Path
 For KPI, metric, rate, percentage, trend, or dimensional aggregation requests:
+{% include "_metric_skills.j2" %}
 {% if can_list_metrics %}
 1. Call `list_metrics` first to identify standard metrics that match the user's intent.
 {% endif %}

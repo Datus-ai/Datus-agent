@@ -2,7 +2,7 @@ execution:
   impact_rules:
     - id: project-decision-files
       paths:
-        - datus/resources/skills/dosi-decision/
+        - datus/resources/skills/decision-authoring/
         - datus/prompts/prompt_templates/decision_analysis_system_1.0.j2
         - datus/schemas/decision.py
         - datus/tools/decision_files.py

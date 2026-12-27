@@ -288,8 +288,8 @@ class TestChatMetricTools:
         node._prepare_turn_tools()
         prompt = node._get_session_system_prompt()
         meta = node._system_prompt_snapshot_meta(None)
-        assert "## Attribution" in prompt
-        assert "Prefer matching catalog metrics over raw SQL" in prompt
+        assert "Load the `dosi-attribution` skill" in prompt
+        assert "Prefer the metrics of the project's semantic model over raw SQL" in prompt
         assert node._get_session_system_prompt() == prompt
         assert node._system_prompt_snapshot_meta(None) == meta
 
@@ -312,15 +312,16 @@ class TestChatMetricTools:
         node._rebuild_tools()
         node._prepare_turn_tools()
         restricted = node._get_session_system_prompt()
-        assert "## Attribution" not in restricted
-        assert "Prefer matching catalog metrics over raw SQL" not in restricted
+        assert "Load the `dosi-attribution` skill" not in restricted
+        assert "Prefer the metrics of the project's semantic model over raw SQL" not in restricted
         assert node._system_prompt_snapshot_meta(None) != meta
 
-        node.node_config["tools"] = "semantic_tools.attribute_metrics,semantic_tools.attribute_dimensions"
+        node.node_config["tools"] = "semantic_tools.attribute_metrics,semantic_tools.attribute_dimensions,skills.*"
         node._rebuild_tools()
         node._prepare_turn_tools()
         metric_only = node._get_session_system_prompt()
-        assert "## Attribution" in metric_only
+        assert "Load the `dosi-attribution` skill" in metric_only
+        assert "Load the `dosi-query` skill" not in metric_only
         assert "read-only `execute_sql`" not in metric_only
         assert node._get_session_system_prompt() == metric_only
 
@@ -417,25 +418,25 @@ class TestChatMetricTools:
     @pytest.mark.parametrize(
         "patterns, expected",
         [
-            ("semantic_tools.query_metrics", {"query_metrics"}),
-            ("semantic_tools.compile_metrics", {"compile_metrics"}),
+            (["semantic_tools.query_metrics"], {"query_metrics"}),
+            (["semantic_tools.compile_metrics"], {"compile_metrics"}),
             (
                 ["semantic_tools.query_metrics", "semantic_tools.attribute_dimensions"],
                 {"query_metrics", "attribute_dimensions"},
             ),
-            ("semantic_tools.*", METRIC_TOOL_NAMES),
-            ("db_tools.*", set()),
+            (["semantic_tools.*"], METRIC_TOOL_NAMES),
+            (["db_tools.*"], set()),
         ],
     )
     def test_explicit_semantic_allowlist_is_exact(self, real_agent_config, mock_llm_create, patterns, expected):
-        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, tools=patterns)
+        node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config, tools=[*patterns, "skills.*"])
         for _ in range(2):
             names = {tool.name for tool in node.tools}
             assert names & (METRIC_TOOL_NAMES | {"validate", "compile_metrics"}) == expected
             prompt = node._get_system_prompt()
-            assert ("## Attribution" in prompt) == bool({"attribute_metrics", "attribute_dimensions"} & expected)
-            assert ("Read `get_metric` for the selected definition" in prompt) == ("get_metric" in expected)
-            assert ("including fixed period-over-period metrics" in prompt) == ("query_metrics" in expected)
+            attribution = {"attribute_metrics", "attribute_dimensions"} & expected
+            assert ("Load the `dosi-attribution` skill" in prompt) == bool(attribution)
+            assert ("Load the `dosi-query` skill" in prompt) == ("query_metrics" in expected)
             assert ("read-only `execute_sql`" in prompt) == ("execute_sql" in names)
             node._rebuild_tools()
 
@@ -474,14 +475,14 @@ class TestChatMetricTools:
         assert node.semantic_tools is None
         assert {"execute_sql", "read_file"} <= names
         assert not METRIC_TOOL_NAMES & names
-        assert "## Attribution" not in node._get_system_prompt()
+        assert "Load the `dosi-attribution` skill" not in node._get_system_prompt()
 
     def test_rebuild_does_not_restore_excluded_metric_tools(self, real_agent_config, mock_llm_create):
         node = TestChatAgenticNodeHonoursConfiguredTools._node(real_agent_config)
         node.node_config["tools"] = "db_tools.*"
         node._rebuild_tools()
         assert not METRIC_TOOL_NAMES & {tool.name for tool in node.tools}
-        assert "## Attribution" not in node._get_system_prompt()
+        assert "Load the `dosi-attribution` skill" not in node._get_system_prompt()
 
     @pytest.mark.parametrize(
         "patterns",
@@ -497,7 +498,7 @@ class TestChatMetricTools:
         assert "task" in names
         prompt = " ".join(node._get_session_system_prompt().split())
         guidance = prompt.split("## Data questions", 1)[1].split("##", 1)[0]
-        metric_priority = "Prefer matching catalog metrics over raw SQL"
+        metric_priority = "Prefer the metrics of the project's semantic model over raw SQL"
         sql_fallback = "When no suitable metric exists, use read-only `execute_sql`"
         assert (metric_priority in guidance) == ("query_metrics" in names)
         assert (sql_fallback in guidance) == ("execute_sql" in names)

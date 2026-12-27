@@ -4,8 +4,10 @@
 
 """Author static decisions in the current project's file workspace."""
 
+from pathlib import Path
 from typing import Any
 
+import dosi_engine.skills
 from agents import FunctionTool
 
 from datus.agent.agent_registry import ResolvedAgentDefinition
@@ -20,7 +22,7 @@ from datus.schemas.agent_spec import AgentSpec
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
 from datus.tools.registry.dosi_catalog import dosi_tool_ids
-from datus.tools.skill_tools.skill_config import SkillConfig
+from datus.tools.skill_tools.skill_config import DECISION_SKILL, SkillConfig
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.resource_utils import package_data_path
@@ -92,7 +94,7 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
             name=name,
             description=description,
             tools=tools,
-            skills=["dosi-decision"],
+            skills=["decision-authoring"],
             scoped_context={
                 **declared.model_dump(exclude_none=True),
                 "subjects_by_datasource": (
@@ -117,14 +119,20 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
         if declared.project_files is not None:
             self.execution_scope.restrict_files(declared.project_files)
 
+    def _get_required_skills(self) -> list[str]:
+        return [DECISION_SKILL]
+
     def _setup_skill_manager(self) -> None:
-        # Loading a skill grants read access to its reference directory. Resolve
-        # the bundled authoring guide independently of project or user overrides.
-        root = package_data_path("resources/skills/dosi-decision")
-        if root is None:
-            raise DatusException(ErrorCode.COMMON_CONFIG_ERROR, message="Packaged dosi-decision skill is unavailable.")
+        # Loading a skill grants read access to its directory. Take both skills from
+        # their packages, so that no project or user copy of the name replaces them.
+        labels = package_data_path("resources/skills/decision-authoring")
+        if labels is None:
+            raise DatusException(
+                ErrorCode.COMMON_CONFIG_ERROR, message="Packaged decision-authoring skill is unavailable."
+            )
+        language = Path(dosi_engine.skills.directory()) / DECISION_SKILL
         self.skill_manager = SkillManager(
-            config=SkillConfig(directories=[str(root)]),
+            config=SkillConfig(directories=[str(labels), str(language)]),
             permission_manager=self.permission_manager,
             agent_config=self.agent_config,
             config_mutable=self._resolve_config_mutable(),

@@ -53,6 +53,9 @@ class AskMetricsAgenticNode(AgenticNode):
     ALLOW_PLAN_MODE: ClassVar[bool] = False
 
     NODE_NAME = "ask_metrics"
+    #: The Dosi engine's own skills: how to query is needed for every question, how to explain a change for some.
+    REQUIRED_SKILLS = "dosi-query"
+    DEFAULT_SKILLS = "dosi-attribution"
     result_class = AskMetricsNodeResult
     SUBJECT_TREE_PROMPT_LIMIT = 100
     #: Groups of the engine's tools this agent is given, and whether it answers from metrics alone.

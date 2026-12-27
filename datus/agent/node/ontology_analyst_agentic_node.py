@@ -33,6 +33,7 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
     """
 
     NODE_NAME = "ontology_analyst"
+    REQUIRED_SKILLS = "dosi-query, dosi-ontology"
     result_class = OntologyAnalystNodeResult
     SEMANTIC_TOOL_GROUPS = DOSI_ONTOLOGY_GROUPS
     METRICS_ONLY = False

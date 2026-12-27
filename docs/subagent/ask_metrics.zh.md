@@ -72,7 +72,7 @@ graph LR
     B --> C{直接命中指标?}
     C -->|是| D[使用指标名和路径]
     C -->|否| E[搜索指标]
-    D --> F[必要时获取维度]
+    D --> F[查看指标定义]
     E --> F
     F --> G[查询指标]
     G --> H{是否为归因问题?}
@@ -85,11 +85,9 @@ graph LR
 
 - 优先使用主题树中的直接指标匹配，而不是搜索。
 - 只有在主题树缺失、不完整或存在歧义时才使用 `search_metrics`。
-- 查询每个指标前先调用 `get_metric`，看它怎么算（`expr`）、读哪些数据集、可以按哪些数据集分组、有哪些参数和时间粒度。
-- 查询用到的每个数据集都先调用 `get_dataset`。数据集和字段的描述里写着查询它时要遵守的约定，比如快照取哪一天、编码值代表什么。
-- 分组和过滤的字段写成 `dataset.field`，字段名用 `get_dataset` 显示的名字。
-- `query_metrics` 是查询指标值的主要工具。
-- 变化解释和贡献分析问题用 `attribute_metrics` 把变化分给指标公式里的各个输入，用 `attribute_dimensions` 把变化分给一个或几个维度的分组（比较不同维度时每个维度调用一次；一次给几个维度是按顺序逐层下钻）。
+- 查找、查询指标和读结果都按 `dosi-query` 来做。这是随 Dosi 提供的 skill，内容始终在 agent 的指令里。
+- `query_metrics` 是查询指标值的主要工具。用现有指标就能算、但本身不是指标的计算（比如两个指标的比值），可以直接写在查询里；答案会说明这个计算是本次查询自己写的。
+- 变化解释和贡献分析问题先加载 `dosi-attribution` skill，再用 `attribute_metrics` 和 `attribute_dimensions`。
 - 默认工具面不包含原始 SQL 工具。
 
 ## 默认工具
@@ -98,15 +96,20 @@ graph LR
 |------|------|
 | `context_search_tools.search_metrics` | 当主题树无法直接匹配时搜索候选指标 |
 | `context_search_tools.list_subject_tree` | 当启动时主题树过大、只能内联部分内容时列出指标主题路径 |
-| `semantic_tools.list_metrics` | 从 Dosi 列出可执行指标 |
-| `semantic_tools.get_metric` | 描述单个指标：怎么算、读哪些数据集、可按哪些数据集分组、参数和时间粒度 |
-| `semantic_tools.get_dataset` | 描述单个数据集：字段及其定义、fixed 字段、时间字段和关联 |
+| `semantic_tools.list_models` | 项目有多个语义模型时列出它们 |
+| `semantic_tools.list_metrics` | 列出可执行指标 |
+| `semantic_tools.get_metric` | 单个指标的定义，以及查询它时能用什么 |
+| `semantic_tools.list_datasets` | 列出数据集 |
+| `semantic_tools.get_dataset` | 单个数据集的字段和关联 |
 | `semantic_tools.query_metrics` | 查询指标值 |
 | `semantic_tools.attribute_metrics` | 按公式解释指标变化：每个输入贡献了多少 |
-| `semantic_tools.attribute_dimensions` | 按维度分组解释指标变化：每个分组贡献了多少 |
+| `semantic_tools.attribute_dimensions` | 按分组解释指标变化：每个分组贡献了多少 |
+| `load_skill` | 问题问的是指标为什么变化时，加载 `dosi-attribution` |
 | `filesystem_tools.read_file` | 读取相关的项目业务定义或背景 |
 | `filesystem_tools.glob` | 定位相关项目文件 |
 | `filesystem_tools.grep` | 在项目文件中搜索具体业务关键词 |
+
+`semantic_tools` 下的都是 Dosi 自己的工具，参数和返回内容见 [Dosi 文档](https://dosi.datus.ai/zh/mcp/)。
 
 任何问题在业务范围或解释存在信息缺口时，都可以按需探索文件。AskMetrics 优先复用已提供的知识和指标、数据集描述；上下文充分的简单问数直接查询。归因分析可以参考业务定义或运营记录，但不要求先探索文件。使用项目文档时会引用文件路径，并区分实测贡献与业务假设。
 
@@ -159,6 +162,8 @@ agent:
 `tools` 可以是逗号分隔字符串，也可以是列表。显式白名单会替换默认工具，不会自动追加这三个文件工具。如果已有自定义白名单需要读取项目文件，请在指标工具之外按需加入 `filesystem_tools.read_file`、`filesystem_tools.glob` 和 `filesystem_tools.grep`。自定义 agent 也可以按需选择其他用户可见工具类别。
 
 已有自定义工具列表需要移除 `context_search_tools.get_metrics`。需要指标定义时使用 `semantic_tools.get_metric`；发现候选指标仍可使用 `context_search_tools.search_metrics`。
+
+`skills` 会替换 agent 能按需加载的 skill。设为空字符串就关掉加载工具；`dosi-query` 仍在指令里。
 
 ## 不适合使用 AskMetrics 的场景
 

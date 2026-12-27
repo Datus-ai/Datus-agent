@@ -4,9 +4,11 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
+import dosi_engine.skills
 import pytest
 
 from datus.agent.node.stream_run_context import StreamRunContext
@@ -104,6 +106,11 @@ async def test_late_custom_question_reaches_the_already_listening_parent(real_ag
             future.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         await stream.aclose()
+
+
+def _template_part(prompt):
+    """The shipped template without what the host appends: project context, skills, memory."""
+    return prompt.split("\n\nCurrent context:\n- Current date:", 1)[0]
 
 
 def _fake_function_tool(method, **kwargs):
@@ -235,11 +242,26 @@ class TestAskMetricsAgenticNode:
 
     def test_prompt_names_no_parameter_of_the_engines_tools(self, real_agent_config, mock_llm_create):
         node, _, _ = _make_node(real_agent_config, tree={"Sales": {"Orders": {"metrics": ["revenue"]}}})
-        prompt = node._get_system_prompt()
+        prompt = _template_part(node._get_system_prompt())
         parameters = {name for tool in dosi_tools().values() for name in tool.input_schema["properties"] if "_" in name}
         retired = {"time_start", "time_granularity", "context_filter", "dry_run", "result_id", "page_size"}
         assert parameters
         assert [name for name in sorted(parameters | retired) if name in prompt] == []
+
+    def test_the_engines_skills_come_with_the_agent(self, real_agent_config, mock_llm_create):
+        node, _, _ = _make_node(real_agent_config, tree={"Sales": {"Orders": {"metrics": ["revenue"]}}})
+        node._ensure_lazy_tools_mounted()
+        prompt = node._get_system_prompt()
+
+        query = (Path(dosi_engine.skills.directory()) / "dosi-query/SKILL.md").read_text(encoding="utf-8")
+        body = query.split("---", 2)[2].strip()
+        assert body in prompt.split('<required_skill name="dosi-query">', 1)[1].split("</required_skill>", 1)[0]
+        announced = prompt.split("<available_skills>", 1)[1].split("</available_skills>", 1)[0]
+        assert re.findall(r'<skill name="([^"]+)">', announced) == ["dosi-attribution"]
+        assert "load the `dosi-attribution` skill first" in _template_part(prompt)
+
+        reference = Path(dosi_engine.skills.directory()) / "dosi-query/references/time.md"
+        assert node.filesystem_func_tool.read_file(str(reference)).success == 1
 
     def test_small_subject_tree_in_prompt_and_no_list_subject_tree_tool(self, real_agent_config, mock_llm_create):
         tree = {
@@ -268,7 +290,7 @@ class TestAskMetricsAgenticNode:
             {"path": ["Sales", "Orders"], "metrics": ["order_count", "revenue"]}
         ]
 
-        prompt = node._get_system_prompt()
+        prompt = _template_part(node._get_system_prompt())
         assert "The complete metric subject entries are available below" in prompt
         assert "order_count" in prompt
         subject_tree_prompt = node.subject_tree_prompt
@@ -282,22 +304,7 @@ class TestAskMetricsAgenticNode:
         # list_subject_tree is mounted only for a partial tree.
         assert "list_subject_tree" not in prompt
         assert "do not call `search_metrics` for metrics that match these entries directly" in prompt
-        assert "When the subject tree gives a direct metric/path match" in prompt
-        assert "dedicated catalog metric" in prompt
-        assert "## Explaining a Change" in prompt
-        assert "call `attribute_metrics` first, then `attribute_dimensions` on the nodes" in prompt
-        assert "Compare candidate dimensions in parallel calls" in prompt
-        assert "look inside the groups with the largest effects, of either sign" in prompt
-        assert "When the status is not complete, say so and give the reason" in prompt
-        # How to read a result is the tools' own description, not the prompt's.
-        for absent in ("drill_down", "per_dimension", "strategy", "non_additive", "dimension_analysis_failed"):
-            assert absent not in prompt, absent
-        assert "Do not invent helper metrics" in prompt
-        assert "do not add a filter that enumerates dimension values" in prompt
-        assert "request those metrics in one `query_metrics` call" in prompt
-        assert "query all requested catalog metrics together" in prompt
-        assert "do not add sibling display/name/label dimensions" in prompt
-        assert "Call `get_dataset` for every dataset the query reads" in prompt
+        assert "When the subject tree gives a direct match" in prompt
         assert node.subject_tree_prompt_limit == 100
 
     def test_prompt_names_only_mounted_tools(self, real_agent_config, mock_llm_create):
@@ -310,7 +317,7 @@ class TestAskMetricsAgenticNode:
         )
         assert {tool.name for tool in node.tools} == {"list_metrics", "get_metric", "query_metrics"}
 
-        prompt = node._get_system_prompt()
+        prompt = _template_part(node._get_system_prompt())
 
         for absent in (
             "attribution",
@@ -321,9 +328,6 @@ class TestAskMetricsAgenticNode:
             "get_dataset",
         ):
             assert absent not in prompt, absent
-        # The steps stay numbered in order when a tool's step is left out.
-        assert "3. Call `get_metric` for each metric before querying it.\n" in prompt
-        assert "4. Call `query_metrics` to retrieve metric values." in prompt
         assert "`query_metrics` is the only tool that may produce metric results." in prompt
         assert "Use them as the routing catalog for direct metric matching." in prompt
 
@@ -812,7 +816,7 @@ class TestAskMetricsAgenticNode:
             assert "## Project Business Knowledge" not in prompt
             assert "consider a targeted project-file lookup" not in prompt
         else:
-            context = prompt.split("## Project Business Knowledge", 1)[1].split("## Explaining a Change", 1)[0]
+            context = prompt.split("## Project Business Knowledge", 1)[1].split("## Subject Tree", 1)[0]
             for name in ("read_file", "glob", "grep"):
                 assert (f"Use `{name}`" in context) == (name == file_tool)
             assert (
@@ -824,7 +828,6 @@ class TestAskMetricsAgenticNode:
             assert "no need to re-read supplied background merely to repeat it" in context
             assert ("skip clearly unrelated files" in context) == (file_tool == "glob")
             assert "Stop once there is enough evidence to proceed" in context
-            assert "Attribution says how much each part contributed, not why" in prompt
 
     @pytest.mark.parametrize("synced", [True, False])
     def test_semantic_object_search_is_mounted_only_with_objects_to_search(

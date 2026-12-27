@@ -180,7 +180,7 @@ def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
 
     required_tools = {
         "explore": {"describe_table", "execute_sql"} | (set() if scoped else {"list_tables"}),
-        "ask_metrics": {"get_metric", "query_metrics", "search_metrics"},
+        "ask_metrics": {"query_metrics", "search_metrics"},
     }.get(name, set())
     assert required_tools <= (calls | mentions)
 
@@ -240,27 +240,6 @@ def test_sql_summary_examples_use_named_arguments_from_mounted_schema(rendered_t
             if not required <= set(KEYWORD_ARGUMENT.findall(example)) <= properties.keys()
         ]
     assert invalid == {name: [] for name in expected}, f"Missing or invalid named arguments: {invalid}"
-
-
-@pytest.mark.parametrize(
-    "rendered_turn", [("ontology_analyst", "workflow", None, False)], indirect=True, ids=["ontology-analyst"]
-)
-def test_ontology_prompt_interprets_nulls(rendered_turn):
-    _, _, _, _, _, prompt, _ = rendered_turn
-    assert '"name": "FlightAlert"' in prompt
-    rules = " ".join(prompt.split("## Tool Rules", 1)[1].split("## ", 1)[0].split()).lower()
-    expectations = {
-        "joined NULL needs evidence of a missing match": r"(non-null joined key|match indicator)",
-        "blank metric has multiple possible causes": r"(null inputs?|undefined calculation|zero denominator)",
-        "blank metric is not replaced with zero": r"(?:do not|never) substitute zero",
-    }
-    missing = [contract for contract, pattern in expectations.items() if not re.search(pattern, rules)]
-    contradictions = re.findall(
-        r"joined value is empty or null holds facts that match no related record"
-        r"|metric left blank for a group means no facts|shows its first and last rows",
-        rules,
-    )
-    assert (missing, contradictions) == ([], []), f"Missing guidance: {missing}; stale claims: {contradictions}"
 
 
 def _plan_prompt_actions(prompt: str) -> tuple[bool, bool, bool]:
