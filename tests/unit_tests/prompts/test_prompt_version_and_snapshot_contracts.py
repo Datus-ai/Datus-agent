@@ -185,7 +185,7 @@ def test_semantic_modeling_scope_change_rebuilds_same_session_snapshot(real_agen
     node.authoring_scope = "datasets"
     after = node._get_session_system_prompt(template_context=node._prepare_template_context(node.input))
 
-    assert "Do not author metrics in this datasets-only run" in after
+    assert "This run is datasets-only" in after
     assert node.session_manager.load_system_prompt_snapshot(node.session_id)["prompt"] == after
 
 

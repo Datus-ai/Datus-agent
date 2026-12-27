@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import duckdb
 import pytest
+import yaml
 
 from datus.configuration.agent_config import AgentConfig
 from datus.tools.db_impersonation import db_impersonation_scope
@@ -18,6 +19,7 @@ from datus.tools.func_tool.dosi_tools import DosiTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_definition
 from datus.tools.registry.dosi_catalog import DOSI_TOOL_GROUPS, dosi_tool_names, dosi_tools
+from datus.tools.semantic_tools.dosi.errors import SemanticValidationException
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
 SALES = """
@@ -693,3 +695,63 @@ def test_a_cancelled_call_stops_and_no_other(project, policies):
 
     assert asyncio.run(scenario()).success == 1
     assert [answer.success for answer in answers] == [0]
+
+
+# --- models the engine does not read -------------------------------------------
+
+
+OLD_WINDOW_KEYS = {
+    "grain_to_date": "month",
+    "offset_window": "1 month",
+    "period_over_period": {"offset": "1 month"},
+    "window_aggregation": "sum",
+    "window": "7 days",
+}
+
+
+def _old_metric(version: str, payload: dict) -> str:
+    """The sales model with a metric that says how it runs over time in a key the engine left."""
+    model = yaml.safe_load(SALES)
+    metric = {"name": "old_form", "expression": {"sql": "SUM(orders.amount)"}}
+    if version == "0.2.0.dev0":
+        for item in [*model["metrics"], metric, *(field for ds in model["datasets"] for field in ds["fields"])]:
+            item["expression"] = {"dialects": [{"dialect": "ANSI_SQL", "expression": item["expression"]["sql"]}]}
+        metric["custom_extensions"] = [{"vendor_name": "DATUS", "data": json.dumps(payload)}]
+    else:
+        metric["nonportable_extensions"] = [{"vendor_name": "DATUS", "data": payload}]
+    model["version"] = version
+    model["metrics"].append(metric)
+    return yaml.safe_dump(model, sort_keys=False)
+
+
+@pytest.mark.parametrize("version", ["0.2.0.dev0", "0.3.0.dev0"])
+@pytest.mark.parametrize("key", OLD_WINDOW_KEYS)
+def test_an_old_window_key_is_refused_by_the_tools_and_by_the_runtime(project, tmp_path, version, key):
+    """Read without its key such a metric would be its plain aggregate, a wrong number."""
+    config = project()
+    model = tmp_path / "subject/semantic_models/sales_dw/sales.yml"
+    model.write_text(_old_metric(version, {key: OLD_WINDOW_KEYS[key]}))
+    host = SemanticTools(config, tool_groups=("query", "modeling"), initialize_runtime=False)
+    tools = host.engine_tools()
+
+    checked = tools.call("validate", {})
+    assert checked.result.startswith("invalid")
+    assert key in checked.result
+    queried = tools.call("query_metrics", {"metrics": ["old_form"]})
+    assert queried.success == 0
+    assert key in queried.error
+
+    assert asyncio.run(host.runtime.validate_semantic()).valid is False
+    with pytest.raises(SemanticValidationException, match=key):
+        asyncio.run(host.runtime.query_metrics(["old_form"]))
+
+
+def test_a_model_that_is_not_yaml_is_a_finding_of_the_runtime(project, tmp_path):
+    config = project()
+    (tmp_path / "subject/semantic_models/sales_dw/sales.yml").write_text("datasets: [\n")
+    host = SemanticTools(config, tool_groups=("modeling",), initialize_runtime=False)
+
+    checked = asyncio.run(host.runtime.validate_semantic())
+
+    assert checked.valid is False
+    assert "parse_error" in checked.issues[0].message

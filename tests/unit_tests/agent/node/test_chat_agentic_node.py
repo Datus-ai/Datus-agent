@@ -209,7 +209,7 @@ class TestChatMetricTools:
         assert "write_file" in node.proxied_tool_names
         assert server_path.exists() is False
 
-    def test_inflight_metric_scope_change_keeps_no_rows(
+    def test_inflight_metric_scope_change_gives_no_rows(
         self, real_agent_config, mock_llm_create, tmp_path, monkeypatch
     ):
         semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
@@ -226,23 +226,6 @@ class TestChatMetricTools:
         assert result.success == 0
         assert result.result is None
         assert "scope changed" in result.error
-        assert len(semantic._query_metrics_result_cache) == 0
-
-    def test_kept_rows_are_given_only_within_the_metric_scope(self, real_agent_config, mock_llm_create, tmp_path):
-
-        semantic, narrow_scope = _inflight_scoped_semantic_tools(real_agent_config, tmp_path)
-        answer = semantic.query_metrics(["net"], time_start="2024-01-01", time_end="2024-02-01")
-        assert answer.success == 1, answer.error
-        key = answer.result["result_id"]
-        assert semantic.get_cached_query_metrics_result(key)["row_count"] == 1
-
-        storage = semantic.metric_rag.storage
-        assert storage.rename(["Finance", "Allowed", "net"], ["Finance", "Hidden", "net"]) is True
-        assert semantic.get_cached_query_metrics_result(key) is None
-        assert storage.rename(["Finance", "Hidden", "net"], ["Finance", "Allowed", "net"]) is True
-        assert semantic.get_cached_query_metrics_result(key)["row_count"] == 1
-        narrow_scope()
-        assert semantic.get_cached_query_metrics_result(key) is None
 
     @pytest.mark.asyncio
     async def test_metric_scope_uses_runtime_datasource(self, real_agent_config, mock_llm_create, tmp_path):
@@ -599,7 +582,7 @@ class TestChatMetricTools:
         ):
             denied = await tools[tool_name].on_invoke_tool(None, json.dumps(arguments))
             assert denied["success"] == 0
-            assert "could not be checked" in denied["error"]
+            assert "metrics scope does not resolve to an existing subject" in denied["error"]
         assert tree.rename(["ArchivedFinance"], ["Finance"]) is True
         assert "expr:" in await invoke("get_metric", {"name": "net"})
         real_agent_config.agentic_nodes["chat"].pop("scoped_context")

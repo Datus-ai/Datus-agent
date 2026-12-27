@@ -7,7 +7,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -25,7 +25,6 @@ from datus.tools.func_tool.semantic_model_filesystem_tools import (
     SemanticModelFilesystemTools,
 )
 from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
-from datus.tools.semantic_tools.dosi.engine import datus_extension_version
 
 
 def _osi_metric(name, expression):
@@ -162,13 +161,8 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
     array_schema = schema["properties"][parameter]
     assert array_schema["type"] == "array"
     assert "anyOf" not in array_schema
-    item_ref = array_schema["items"]["$ref"]
-    item_schema = schema["$defs"][item_ref.removeprefix("#/$defs/")]
-    expected_required = {"name", "source"} if parameter == "datasets_json" else {"name"}
-    assert set(item_schema["required"]) == expected_required
-    assert all(shape["additionalProperties"] is False for shape in schema["$defs"].values())
-    ext_ref = item_schema["properties"]["nonportable_extensions"]["items"]["$ref"]
-    assert schema["$defs"][ext_ref.removeprefix("#/$defs/")]["properties"]["data"]["type"] == "object"
+    # The engine owns the keys of a model object, so the schema names none of them.
+    assert array_schema["items"] == {"type": "object", "additionalProperties": True}
     payload = json.dumps(objects) if encoded else objects
     result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
     assert result["success"] == 1, result
@@ -181,35 +175,6 @@ async def test_write_tool_schema_and_invocation_accept_structured_arrays(
     retry = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: payload}))
     assert retry["result"]["unchanged"] == [stored["name"]]
     assert target.read_bytes() == before_retry
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "parameter,valid,invalid,path,error_type",
-    [
-        ("datasets_json", {"name": "a", "source": "a"}, {"action": "create"}, "action", "extra_forbidden"),
-        ("metrics_json", _osi_metric("a", "COUNT(*)"), {"reason": "requested"}, "reason", "extra_forbidden"),
-        (
-            "metrics_json",
-            _osi_metric("a", "COUNT(*)"),
-            {"nonportable_extensions": [{"vendor_name": "Example", "data": "{}"}]},
-            "nonportable_extensions.0.data",
-            "dict_type",
-        ),
-    ],
-)
-async def test_invalid_later_upsert_item_preserves_file(identity_tool, parameter, valid, invalid, path, error_type):
-    tool, target, state, _ = identity_tool([])
-    before = target.read_bytes()
-    name = "upsert_osi_" + parameter.removesuffix("_json")
-    exposed = next(t for t in SemanticModelEditingTools(tool.workspace).available_tools() if t.name == name)
-    batch = [valid, {**valid, "name": "b", **invalid}]
-    result = await exposed.on_invoke_tool(None, json.dumps({"path": str(target), parameter: batch}))
-    assert result["success"] == 0
-    errors = [(error["parameter"], error["type"]) for error in result["result"]["argument_errors"]]
-    assert errors == [(f"{parameter}.1.{path}", error_type)]
-    assert target.read_bytes() == before
-    state.require_selected_revision(target)
 
 
 @pytest.mark.asyncio
@@ -908,13 +873,7 @@ class TestSemanticModelFilesystemTools:
         assert model["relationships"] == [{"name": "orders_to_customers"}]
         assert model["metrics"] == [_osi_metric("revenue", "SUM(orders.amount)")]
         authored_query_dataset = model["datasets"][-1]
-        assert {key: value for key, value in authored_query_dataset.items() if key != "nonportable_extensions"} == {
-            key: value for key, value in query_dataset.items() if key != "nonportable_extensions"
-        }
-        assert authored_query_dataset["nonportable_extensions"][0]["data"] == {
-            "source_type": "query",
-            "v": datus_extension_version(),
-        }
+        assert authored_query_dataset == query_dataset
         assert state.target_mutated is True
         assert state.planned_dataset_names == ["retention_query_dataset"]
         assert set(tool.name for tool in tool.available_tools()) == {
@@ -1304,6 +1263,7 @@ class TestSemanticModelFilesystemTools:
                     {
                         "name": "regional_order_counts",
                         "source": source_sql,
+                        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"source_type": "query"}}],
                     }
                 ]
             ),
@@ -1314,7 +1274,6 @@ class TestSemanticModelFilesystemTools:
         assert result.result["created"] == ["regional_order_counts"]
         authored = yaml.safe_load(target.read_text(encoding="utf-8"))["datasets"][0]
         assert authored["source"] == source_sql
-        assert authored["nonportable_extensions"][0]["data"]["source_type"] == "query"
         osi_schema_validator.assert_called_once()
 
     @pytest.mark.parametrize(
@@ -1352,6 +1311,7 @@ class TestSemanticModelFilesystemTools:
                         "source": exact_sql,
                         "description": "One row containing the scoped sale count.",
                         "ai_context": {"instructions": "Use for the generated scoped result."},
+                        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"source_type": "query"}}],
                     }
                 ]
             ),
@@ -1360,8 +1320,6 @@ class TestSemanticModelFilesystemTools:
         assert result.success == 1
         dataset = yaml.safe_load(target.read_text(encoding="utf-8"))["datasets"][0]
         assert dataset["source"] == exact_sql
-        extension_data = dataset["nonportable_extensions"][0]["data"]
-        assert extension_data == {"source_type": "query", "v": datus_extension_version()}
 
     def test_generated_query_can_replace_same_named_dataset_source(
         self,
@@ -1403,6 +1361,7 @@ class TestSemanticModelFilesystemTools:
                         "name": "retained_users",
                         "source": exact_sql,
                         "description": "Current retained-user cohort.",
+                        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"source_type": "query"}}],
                     }
                 ]
             ),
@@ -1412,25 +1371,7 @@ class TestSemanticModelFilesystemTools:
         assert result.result["updated"] == ["retained_users"]
         dataset = yaml.safe_load(target.read_text(encoding="utf-8"))["datasets"][0]
         assert dataset["source"] == exact_sql
-        assert dataset["nonportable_extensions"][0]["data"]["source_type"] == "query"
         osi_schema_validator.assert_called_once()
-
-    def test_query_source_extension_preserves_object_payload(self, tmp_path):
-        tool = SemanticModelFilesystemTools(
-            root_path=str(tmp_path),
-            current_node="semantic_modeling",
-        )
-
-        extensions = tool.workspace.query_source_extensions(
-            [{"vendor_name": "DATUS", "data": {"owner": "semantic-authoring"}}]
-        )
-
-        assert isinstance(extensions[0]["data"], dict)
-        assert extensions[0]["data"] == {
-            "owner": "semantic-authoring",
-            "source_type": "query",
-            "v": datus_extension_version(),
-        }
 
     def test_existing_query_backed_dataset_can_be_replaced_with_physical_source(
         self,
@@ -1810,17 +1751,6 @@ metrics:
         assert target.is_file()
         assert tool.workspace.rollback_failed_authoring() is True
         assert not target.exists()
-
-    def test_semantic_modeling_stamps_query_source_with_runtime_dosi_version(self, tmp_path):
-        tool = SemanticModelFilesystemTools(
-            root_path=str(tmp_path),
-            current_node="semantic_modeling",
-        )
-
-        with patch("datus.tools.semantic_tools.dosi.engine.datus_extension_version", return_value="1.3"):
-            extensions = tool.workspace.query_source_extensions([])
-
-        assert extensions[0]["data"] == {"source_type": "query", "v": "1.3"}
 
     def test_failed_metric_authoring_rollback_returns_false_on_invalid_snapshot(self, tmp_path):
         target = tmp_path / "subject" / "semantic_models" / "warehouse" / "sales.yml"

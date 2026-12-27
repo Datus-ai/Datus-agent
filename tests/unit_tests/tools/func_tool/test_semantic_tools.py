@@ -17,11 +17,6 @@ from datus.tools.semantic_tools.models import QueryResult
 from tests.conftest import TEST_DATA_DIR
 
 
-def _keep(tool, value, **metadata):
-    """Keep a result of the metric ``revenue``, and return its id."""
-    return tool._cache_query_metrics_result(["revenue"], [{"revenue": value}], metadata, metric_names=["revenue"])
-
-
 class _Severity(Enum):
     ERROR = "error"
 
@@ -132,15 +127,6 @@ class TestQueryMetrics:
             "metrics": ["revenue"],
             "params": {"regions": ["APAC", "EMEA"], "threshold": 100},
         }
-
-    def test_query_metrics_full_result_cache_is_bounded(self, semantic_tools):
-        semantic_tools.MAX_QUERY_METRICS_RESULT_CACHE_SIZE = 2
-
-        first, second, third = (_keep(semantic_tools, value) for value in (1, 2, 3))
-
-        assert semantic_tools.get_cached_query_metrics_result(first) is None
-        assert semantic_tools.get_cached_query_metrics_result(second)["row_count"] == 1
-        assert semantic_tools.get_cached_query_metrics_result(third)["row_count"] == 1
 
     @pytest.mark.parametrize("metrics", [[], ["null", "", None], ""])
     def test_query_metrics_rejects_empty_metrics_before_runtime_call(self, semantic_tools, mock_runtime, metrics):
@@ -1308,16 +1294,15 @@ def _ontology_config(tmp_path=None):
     return config
 
 
-def test_cached_results_are_scoped_to_effective_policy_and_namespace(semantic_tools, monkeypatch):
-    bound = SimpleNamespace(snapshot_json='{"version":"tenant-1"}', context_json='{"database":"sales"}')
-    monkeypatch.setattr(semantic_tools, "_bind_dosi_read", lambda: bound)
-    key = _keep(semantic_tools, 100)
-    assert semantic_tools.get_cached_query_metrics_result(key) is not None
-    bound.snapshot_json = '{"version":"tenant-2"}'
-    assert semantic_tools.get_cached_query_metrics_result(key) is None
-    bound.snapshot_json = '{"version":"tenant-1"}'
-    bound.context_json = '{"database":"other"}'
-    assert semantic_tools.get_cached_query_metrics_result(key) is None
+def test_what_a_call_may_read_is_told_by_policy_and_namespace(semantic_tools):
+    def scope(snapshot, context):
+        return semantic_tools.read_scope(SimpleNamespace(snapshot_json=snapshot, context_json=context))
+
+    first = scope('{"version":"tenant-1"}', '{"database":"sales"}')
+    assert first == scope('{"version":"tenant-1"}', '{"database":"sales"}')
+    assert first != scope('{"version":"tenant-2"}', '{"database":"sales"}')
+    assert first != scope('{"version":"tenant-1"}', '{"database":"other"}')
+    assert first != semantic_tools.read_scope(None)
 
 
 @pytest.fixture
@@ -1339,41 +1324,6 @@ def grouped_tool(semantic_tools, monkeypatch):
     return semantic_tools, scope
 
 
-def test_a_kept_result_is_only_for_the_warehouse_identity_that_ran_it(grouped_tool, monkeypatch):
-    from datus.configuration.agent_config import DbConfig
-    from datus.tools.db_impersonation import db_impersonation_scope
-
-    tool, scope = grouped_tool
-    scope.legacy_subjects_by_datasource["second"] = ""
-    tool.agent_config.datasource_configs = {
-        "second": DbConfig(type="trino", datasource_id="asset", impersonation_required=True)
-    }
-    runtime = Mock(query_metrics=AsyncMock(return_value=QueryResult(columns=["revenue"], data=[{"revenue": 42}])))
-    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtime, None))
-
-    def decision(user):
-        entry = {
-            "datasourceId": "asset",
-            "datasourceName": "second",
-            "dialect": "trino",
-            "mode": "user",
-            "target": user,
-            "status": "resolved",
-        }
-        return {"version": 1, "datasources": {"asset": entry}}
-
-    tool.set_runtime_db_context({"datasource": "second"})
-    with db_impersonation_scope(decision("alice")):
-        result = tool.query_metrics(metrics=["revenue"])
-        assert result.success == 1, result.error
-        key = result.result["result_id"]
-        assert tool.get_cached_query_metrics_result(key)["data"] == [{"revenue": 42}]
-    for payload in (decision("bob"), None):
-        with db_impersonation_scope(payload):
-            assert tool.get_cached_query_metrics_result(key) is None
-    runtime.query_metrics.assert_awaited_once()
-
-
 def test_metric_paths_follow_the_turn_datasource(semantic_tools, monkeypatch):
     tool = semantic_tools
     tool.sub_agent_name = "analyst"
@@ -1386,30 +1336,6 @@ def test_metric_paths_follow_the_turn_datasource(semantic_tools, monkeypatch):
     tool.set_runtime_db_context({"datasource": "secondary"})
     assert tool._metric_subject_paths() == {"orders": ["Sales", "Secondary"]}
     reader_factory.assert_called_once_with(tool.agent_config, "analyst", datasource_id="secondary")
-
-
-def test_cache_uses_execution_scope_without_rebinding(semantic_tools, monkeypatch):
-    def unexpected_rebind():
-        raise AssertionError("execution already supplied the policy scope")
-
-    monkeypatch.setattr(semantic_tools, "_bind_dosi_read", unexpected_rebind)
-    key = _keep(semantic_tools, 100, _policy_scope="execution-scope")
-    assert semantic_tools._query_metrics_result_cache[key]["policy_scope"] == "execution-scope"
-
-
-@pytest.mark.parametrize("failure", ["denied", "namespace"])
-def test_cached_results_expire_when_policy_binding_cannot_be_verified(semantic_tools, monkeypatch, failure):
-    from datus.utils.exceptions import DatusException, ErrorCode
-
-    key = _keep(semantic_tools, 100, _policy_scope="old")
-
-    def fail_binding():
-        if failure == "denied":
-            raise DatusException(ErrorCode.POLICY_DENIED, message="required connector unavailable")
-        raise ValueError("execution namespace changed")
-
-    monkeypatch.setattr(semantic_tools, "_bind_dosi_read", fail_binding)
-    assert semantic_tools.get_cached_query_metrics_result(key) is None
 
 
 @pytest.mark.parametrize("actual_database", ["selected", "configured_default"])

@@ -35,13 +35,10 @@ def _tool_owners() -> dict[str, type]:
     from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
     from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
     from datus.tools.func_tool.semantic_tools import SemanticTools
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
     owners = dict.fromkeys(dosi_tool_ids(), SemanticTools)
     classes = [config.tool_class for config in get_tool_registry() if config.tool_class is not SemanticTools]
-    classes.extend(
-        [SemanticAuthoringSession, SemanticModelEditingTools, SemanticPlanFileTools, SemanticVerificationTools]
-    )
+    classes.extend([SemanticAuthoringSession, SemanticModelEditingTools, SemanticPlanFileTools])
     for cls in classes:
         category = getattr(cls, "permission_category", None)
         if not isinstance(category, str):
@@ -114,14 +111,11 @@ class ConfigurableToolSet:
         from datus.agent.semantic_authoring_session import SemanticAuthoringSession
         from datus.tools.func_tool.semantic_model_editing_tools import SemanticModelEditingTools
         from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools
-        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
         if cls is SemanticAuthoringSession:
             return node._get_semantic_authoring_session()
         if cls is SemanticModelEditingTools:
             return node._get_semantic_authoring_session().semantic_model_editing_tools
-        if cls is SemanticVerificationTools:
-            return node._get_semantic_authoring_session().semantic_verification_tools
         if cls is SemanticPlanFileTools:
             instance = (
                 node._get_semantic_authoring_session().semantic_plan_file_tool

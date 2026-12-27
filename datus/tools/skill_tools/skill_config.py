@@ -24,6 +24,13 @@ from datus.validation.report import TargetFilter
 
 logger = logging.getLogger(__name__)
 
+#: The Dosi engine's skill on writing a model.
+MODELING_SKILL = "dosi-modeling"
+
+#: Skills of other packages that Datus gives to some agents only. The modeling skill has an agent
+#: write the model file, which is safe only where a target is selected and the metrics are published.
+_HOST_ALLOWED_AGENTS = {MODELING_SKILL: ["semantic_modeling"]}
+
 _directory_normalizer: ContextVar[Callable[[str], Path | str] | None] = ContextVar(
     "skill_directory_normalizer", default=None
 )
@@ -485,7 +492,7 @@ class SkillMetadata(BaseModel):
             version=frontmatter.get("version"),
             disable_model_invocation=frontmatter.get("disable_model_invocation", False),
             user_invocable=frontmatter.get("user_invocable", True),
-            allowed_agents=frontmatter.get("allowed_agents", []),
+            allowed_agents=frontmatter.get("allowed_agents") or _HOST_ALLOWED_AGENTS.get(name, []),
             requires_mutable_config=bool(frontmatter.get("requires_mutable_config", False)),
             context=frontmatter.get("context"),
             agent=frontmatter.get("agent"),

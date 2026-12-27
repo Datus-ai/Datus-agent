@@ -24,7 +24,6 @@ execution:
         - datus/tools/func_tool/report_artifact_tools.py
         - datus/tools/func_tool/semantic_plan_file_tools.py
         - datus/tools/func_tool/semantic_tools.py
-        - datus/tools/func_tool/semantic_verification_tools.py
         - datus/tools/semantic_tools/
         - datus/utils/artifact_files.py
         - datus/utils/async_utils.py

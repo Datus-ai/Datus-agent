@@ -11,10 +11,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from dosi_engine import skills
 
 from datus.agent.node import semantic_authoring
 from datus.schemas.action_history import ActionHistoryManager
 from datus.schemas.semantic_agentic_node_models import SemanticNodeInput
+from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
 from tests.unit_tests.mock_llm_model import MockLLMResponse, MockToolCall, build_simple_response
 from tests.unit_tests.semantic_plan_support import plan_writer
 
@@ -23,16 +25,7 @@ from tests.unit_tests.semantic_plan_support import plan_writer
 def _accept_any_authoring_document(monkeypatch):
     """These drive the node, not the validator, which is covered on its own."""
     monkeypatch.setattr(semantic_authoring, "validate_osi_authoring_document", lambda document, **kwargs: None)
-    monkeypatch.setattr(
-        semantic_authoring,
-        "render_required_authoring_skill",
-        lambda _name, content, *, include_osi_core=False, reference_dir=None: (
-            content
-            + ("\n## OSI Core reference shapes" if include_osi_core else "")
-            + "\n## Active DATUS capability directory"
-        ),
-    )
-    monkeypatch.setattr(semantic_authoring, "prepare_authoring_references", lambda cache_dir: cache_dir)
+    monkeypatch.setattr(SemanticModelWorkspace, "validate_document", lambda self, document: None)
 
 
 def _stream_call_count(mock_llm_create) -> int:
@@ -125,7 +118,8 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "list_tables",
         "describe_table",
         "execute_sql",
-        "verify_semantic_outputs",
+        "query_metrics",
+        "compile_metrics",
         "read_file",
         "edit_file",
         "upsert_osi_datasets",
@@ -146,7 +140,6 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         "task",
     }.isdisjoint(tool_names)
     assert node.db_func_tool.read_only is True
-    assert node._get_required_skills() == ["dosi-semantic-authoring"]
 
     with patch("datus.storage.metric.store.MetricStorage.get_subject_tree_flat") as subject_tree_lookup:
         prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
@@ -154,11 +147,15 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
     assert "Resolve one model file" in prompt
     assert "The first operation on an existing file selects it for the turn" in prompt
     assert "pass the intended name as `create_model_name`" in prompt
-    assert "Treat SQL as evidence rather than a required persisted result shape" in prompt
-    assert "extract reusable fields, relationships, and native business metrics" in prompt
-    assert '<required_skill name="dosi-semantic-authoring">' in prompt
+    assert "Say in `output` which metrics were compared" in prompt
+    assert '<required_skill name="dosi-modeling">' in prompt
+    # The host injects the engine's skill as it is, and its references are read from where it is.
+    installed = Path(skills.directory()) / "dosi-modeling"
+    assert (installed / "SKILL.md").read_text() in prompt
+    assert f"<skill_location>{installed.resolve()}</skill_location>" in prompt
+    reference = installed / "references" / "from-sql.md"
+    assert node.filesystem_func_tool.read_file(str(reference)).result == reference.read_text()
     node._populate_tool_registry()
-    assert node.tool_registry.get("verify_semantic_outputs") == "semantic_tools"
     from datus.tools.registry.contracts import tool_definition
 
     for name in ("upsert_osi_metrics", "delete_osi_metrics", "upsert_osi_datasets", "delete_osi_datasets"):
@@ -166,8 +163,6 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
         assert tool_definition(mounted).tool_id == f"semantic_tools.{name}"
         assert node.tool_registry.get(name) == "semantic_tools"
 
-    assert "## OSI Core reference shapes" in prompt
-    assert "## Active DATUS capability directory" in prompt
     assert "ensure_metric_uids" not in tool_names
 
 
@@ -328,24 +323,19 @@ def test_semantic_modeling_db_tools_reject_writes_even_with_mutable_datasource(
     assert "read-only" in refused.error
 
 
-def test_resumed_session_rebuilds_legacy_key_policy_and_caches_current_skill(
-    real_agent_config, mock_llm_create, tmp_path, monkeypatch
+def test_resumed_session_rebuilds_an_older_policy_and_caches_the_current_skill(
+    real_agent_config, mock_llm_create, tmp_path
 ):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
     from datus.models.session_manager import SessionManager
 
-    monkeypatch.setattr(
-        semantic_authoring,
-        "authoring_prompt_snapshot_meta",
-        lambda *_args: {"datus_extension_version": "1.5", "datus_authoring_contract_digest": "sha256:unchanged"},
-    )
     node = SemanticModelingAgenticNode(
         agent_config=real_agent_config, execution_mode="workflow", session_id="semantic_session"
     )
     node.input = SemanticNodeInput(user_message="Update the order dataset")
     node._session_manager = SessionManager(session_dir=str(tmp_path))
     old_meta = node._system_prompt_snapshot_meta(None)
-    old_meta["semantic_target_scope"] = "agent_bound_v3"
+    old_meta["semantic_evidence_policy"] = "direct_sql_and_business_checks_v2"
     node.session_manager.save_system_prompt_snapshot(
         node.session_id, "Declare a new key only after full-table validation.", old_meta
     )
@@ -354,9 +344,8 @@ def test_resumed_session_rebuilds_legacy_key_policy_and_caches_current_skill(
     with patch.object(node, "_get_system_prompt", wraps=node._get_system_prompt) as build_prompt:
         prompt = node._get_session_system_prompt(template_context=context)
 
-        assert '<required_skill name="dosi-semantic-authoring">' in prompt
-        assert "Declare keys only from source DDL" in prompt
-        assert "Never query data to discover or verify keys" in prompt
+        assert '<required_skill name="dosi-modeling">' in prompt
+        assert "Declare a new key only after full-table validation." not in prompt
         assert node.session_manager.load_system_prompt_snapshot(node.session_id)["prompt"] == prompt
         assert node._get_session_system_prompt(template_context=context) == prompt
         build_prompt.assert_called_once()
@@ -385,7 +374,6 @@ def test_datasets_only_scope_hides_metric_mutations_and_updates_prompt(real_agen
 
     prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
     assert "This run is datasets-only" in prompt
-    assert "Do not author metrics in this datasets-only run" in prompt
     assert "Keep all existing metric definitions unchanged" in prompt
 
 

@@ -1010,11 +1010,11 @@ class TestBuiltinNodeDefaultSkills:
 
         assert GenTableAgenticNode.DEFAULT_SKILLS == "gen-table"
 
-    def test_semantic_modeling_defaults_derive_from_dosi_runtime(self):
+    def test_semantic_modeling_requires_the_engine_skill(self):
         from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 
         assert SemanticModelingAgenticNode.DEFAULT_SKILLS is None
-        assert SemanticModelingAgenticNode.REQUIRED_SKILLS is None
+        assert SemanticModelingAgenticNode.REQUIRED_SKILLS == "dosi-modeling"
 
     def test_gen_skill_defaults(self):
         from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
@@ -1078,7 +1078,6 @@ class TestSkillAllowedAgentsConsistency:
         [
             ("gen_job", ["gen-table", "table-validation", "data-migration"]),
             ("gen_table", ["gen-table", "table-validation"]),
-            ("semantic_modeling", ["dosi-semantic-authoring"]),
             ("gen_skill", ["create-skill"]),
         ],
     )

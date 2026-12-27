@@ -6,6 +6,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from dosi_engine import skills as engine_skills
+
 from datus.tools.skill_tools.skill_config import SkillConfig, SkillMetadata
 from datus.tools.skill_tools.skill_manager import SkillManager
 
@@ -81,6 +83,17 @@ class TestGetAvailableSkills:
         skills = manager.get_available_skills("gen_visual_dashboard")
         assert len(skills) == 1
         assert skills[0].name == "test-skill"
+
+    def test_the_engine_skill_on_modeling_is_for_the_modeling_agent_only(self):
+        """The engine names no agents for it; Datus does, as it has an agent write the model file."""
+        manager = SkillManager(config=SkillConfig(directories=[str(engine_skills.directory())]))
+
+        in_chat = {skill.name for skill in manager.get_available_skills("chat")}
+        assert "dosi-query" in in_chat
+        assert "dosi-modeling" not in in_chat
+        assert manager.load_skill("dosi-modeling", "chat")[0] is False
+        assert "dosi-modeling" in {skill.name for skill in manager.get_available_skills("semantic_modeling")}
+        assert manager.load_skill("dosi-modeling", "my_modeler", node_class="semantic_modeling")[0] is True
 
     def test_empty_allowed_agents_visible_to_everyone(self):
         registry = MagicMock()

@@ -11,6 +11,7 @@ from datus_storage_base.conditions import build_where
 
 from datus.storage.rag_scope import _build_sub_agent_filter
 from datus.tools.db_tools import ConnectorRegistry, connector_registry
+from datus.utils.exceptions import DatusException
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -112,7 +113,7 @@ class TestBuildSubAgentFilter:
         config = _mock_agent_config(sub_agent_configs={"team_a": {"scoped_context": {"metrics": "MissingSubject"}}})
         storage = _mock_storage(has_subject_tree=True)
         storage.subject_tree.get_matched_children_id.return_value = []
-        with pytest.raises(ValueError, match="scope"):
+        with pytest.raises(DatusException, match="scope"):
             _build_sub_agent_filter(config, "team_a", storage, "metrics", fail_closed=True)
 
 

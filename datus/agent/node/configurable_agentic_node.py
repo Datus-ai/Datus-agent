@@ -60,6 +60,7 @@ from datus.tools.permission.permission_config import PermissionLevel
 from datus.tools.permission.permission_hooks import CompositeHooks
 from datus.tools.registry.contracts import tool_definition
 from datus.tools.registry.tool_registry import ToolRegistry
+from datus.tools.skill_tools.skill_config import MODELING_SKILL
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
@@ -286,30 +287,18 @@ class ConfigurableAgenticNode(AgenticNode):
         return f"{self.get_node_class_name()}_system"
 
     def _get_required_skills(self) -> list[str]:
-        return ["dosi-semantic-authoring"] if self._uses_semantic_authoring else []
+        return [MODELING_SKILL] if self._uses_semantic_authoring else []
 
     def _required_skill_agent(self, skill_name: str) -> str:
-        if self._uses_semantic_authoring and skill_name == "dosi-semantic-authoring":
+        if self._uses_semantic_authoring and skill_name == MODELING_SKILL:
             return "semantic_modeling"
         return super()._required_skill_agent(skill_name)
 
     def _render_required_skill_content(self, skill_name: str, content: str) -> str:
-        from datus.agent.node.semantic_authoring import prepare_authoring_references, render_required_authoring_skill
-
-        if not self._uses_semantic_authoring:
-            return super()._render_required_skill_content(skill_name, content)
-        data_dir = self._resolve_session_data_dir()
-        if not data_dir:
-            raise DatusException(ErrorCode.STORAGE_FAILED, message="Session data directory is unavailable")
-        reference_dir = prepare_authoring_references(Path(data_dir) / "semantic_authoring")
-        skill = self.skill_manager.get_skill(skill_name)
-        self.execution_scope.host_read_roots += (reference_dir, skill.location.resolve())
-        return render_required_authoring_skill(
-            skill_name,
-            super()._render_required_skill_content(skill_name, content),
-            include_osi_core=True,
-            reference_dir=reference_dir,
-        )
+        if self._uses_semantic_authoring:
+            # The skill's own references are read with read_file.
+            self.execution_scope.host_read_roots += (self.skill_manager.get_skill(skill_name).location.resolve(),)
+        return super()._render_required_skill_content(skill_name, content)
 
     def _get_database_skill_candidates(self) -> list[str]:
         if self._uses_semantic_authoring:
@@ -349,10 +338,7 @@ class ConfigurableAgenticNode(AgenticNode):
             ],
         }
         if self._uses_semantic_authoring:
-            from datus.agent.node.semantic_authoring import authoring_prompt_snapshot_meta
-
             meta["allow_conversational_response"] = str(self.execution_mode != "workflow")
-            meta.update(authoring_prompt_snapshot_meta(self.agent_config, "semantic_modeling"))
         meta["agent_definition_sha256"] = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
         return meta
 
@@ -1053,7 +1039,7 @@ class ConfigurableAgenticNode(AgenticNode):
                 tokens_used=tokens_used,
             )
         if self._stream_stop_requested():
-            outcome = self._get_semantic_authoring_session().repeat_failure_outcome(self.execution_mode)
+            outcome = self._get_semantic_authoring_session().repeat_failure_outcome()
             return ConfigurableNodeResult(**outcome, tokens_used=tokens_used)
         plan_path = self.semantic_plan_file_tool.saved_plan_path if self.semantic_plan_file_tool is not None else None
         # Use the native selection so filtering a denied tool cannot enable text delivery.
@@ -1163,7 +1149,6 @@ class ConfigurableAgenticNode(AgenticNode):
             result.__pydantic_extra__ = {
                 **(result.__pydantic_extra__ or {}),
                 "semantic_models": [completed["semantic_model_file"]],
-                "business_validation": completed["business_validation"],
             }
         elif state.artifact_snapshot_path or not session._reconciled_sha256:
             raise RuntimeError("Complete semantic authoring through the host before returning success")

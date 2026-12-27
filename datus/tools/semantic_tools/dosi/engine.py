@@ -6,12 +6,10 @@
 
 from __future__ import annotations
 
-import copy
 import fnmatch
 import glob
 import json
 import os
-import re
 import threading
 import warnings
 from collections.abc import Mapping
@@ -31,8 +29,6 @@ from datus.tools.db_impersonation import (
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.dialects import normalize_dialect
 from datus.tools.semantic_tools.dosi.model import (
-    legacy_window_error,
-    legacy_window_findings,
     load_document,
     load_document_source,
 )
@@ -428,46 +424,6 @@ def datus_extension_version() -> str:
     return str(version).strip()
 
 
-def datus_authoring_contract() -> dict[str, Any]:
-    """Return a defensive copy of the active engine's authoring contract."""
-
-    contract = getattr(load_binding(), "DATUS_AUTHORING_CONTRACT", None)
-    if not isinstance(contract, dict):
-        raise SemanticCoreException(
-            "the installed dosi-engine does not expose DATUS_AUTHORING_CONTRACT; install a current dosi-engine build"
-        )
-
-    contract_version = str(contract.get("extension_version") or "").strip()
-    engine_version = datus_extension_version()
-    if contract_version != engine_version:
-        raise SemanticCoreException(
-            "the installed dosi-engine exposes inconsistent DATUS authoring "
-            f"metadata: contract version {contract_version!r}, engine version "
-            f"{engine_version!r}"
-        )
-    contract_osi_version = str(contract.get("osi_spec_version") or "").strip()
-    engine_osi_version = str(getattr(load_binding(), "SPEC_VERSION", "") or "").strip()
-    if contract_osi_version != engine_osi_version:
-        raise SemanticCoreException(
-            "the installed dosi-engine exposes inconsistent OSI authoring "
-            f"metadata: contract version {contract_osi_version!r}, engine version "
-            f"{engine_osi_version!r}"
-        )
-    return copy.deepcopy(contract)
-
-
-def datus_authoring_contract_digest() -> str:
-    """Return the stable digest for the active engine's authoring contract."""
-
-    digest = str(getattr(load_binding(), "DATUS_AUTHORING_CONTRACT_DIGEST", "") or "").strip()
-    if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
-        raise SemanticCoreException(
-            "the installed dosi-engine does not expose a valid "
-            "DATUS_AUTHORING_CONTRACT_DIGEST; install a current dosi-engine build"
-        )
-    return digest
-
-
 def resolve_dosi_impersonation(config: DosiConfig):
     """Use the configured datasource, even when the engine profile has an alias."""
     return resolve_datasource_impersonation(
@@ -783,9 +739,6 @@ class EngineHandle:
                 raise SemanticCoreException(
                     f"cannot read semantic model {model_file!r}: {parse_error}"
                 ) from parse_error
-            findings = legacy_window_findings(document)
-            if findings:
-                raise SemanticCoreException(legacy_window_error(findings))
             return engine
         except TypeError as exc:
             if config.mapping_path and "mapping_path" in str(exc):

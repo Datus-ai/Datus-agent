@@ -3,113 +3,22 @@
 """Object-level semantic editing through a shared authoring workspace."""
 
 import copy
-import re
-from typing import TYPE_CHECKING, Any, Dict, List, Literal
+from typing import TYPE_CHECKING, Any, Dict, List
 
 import yaml
-from pydantic import ConfigDict
-from typing_extensions import NotRequired, Required, TypedDict
 
 from datus.storage.metric.store import normalize_metric_name
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
 from datus.tools.func_tool.base import FuncToolResult, load_tool_json, tool_schema, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
-from datus.tools.semantic_tools.dosi.authoring import (
-    materialize_derived_metric_expressions,
-    validate_derived_metric_dialects,
-)
-from datus.tools.semantic_tools.dosi.model import datus_payload
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import (
     ensure_metric_uid,
     validate_metric_uids,
 )
-from datus.utils.ossie_format import CURRENT_VERSION, EXTENSIONS, upgrade_dataset, upgrade_document, upgrade_extensions
+from datus.utils.ossie_format import CURRENT_VERSION, upgrade_document
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.semantic_model_workspace import SemanticModelWorkspace
-
-
-class OsiDialectExpressionInput(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    dialect: str
-    expression: str
-
-
-class OsiExpressionInput(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    # Ossie SQL, the same on every warehouse: what a new expression is written in.
-    sql: NotRequired[str]
-    # A construct of one warehouse Ossie SQL cannot write, keyed by its dialect.
-    nonportable_dialects: NotRequired[list[OsiDialectExpressionInput]]
-    # The 0.2 name of the same list, kept by an expression that already has it.
-    dialects: NotRequired[list[OsiDialectExpressionInput]]
-
-
-class OsiDimensionInput(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    is_time: NotRequired[bool | None]
-
-
-class OsiExtensionInput(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    vendor_name: str
-    data: dict[str, Any]
-
-
-class _OsiNamedInput(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    name: Required[str]
-    description: NotRequired[str | None]
-    ai_context: NotRequired[str | dict[str, Any] | None]
-    nonportable_extensions: NotRequired[list[OsiExtensionInput]]
-
-
-class OsiFieldMetadata(TypedDict, total=False):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    default_aggregation: Literal[
-        "sum", "avg", "min", "max", "count", "count_distinct", "median", "stddev", "variance", "none"
-    ]
-    default_time_granularity: Literal["day", "week", "month", "quarter", "year", "auto"]
-    hidden: bool
-    group_labels: list[str]
-
-
-class OsiMetricMetadata(TypedDict, total=False):
-    __pydantic_config__ = ConfigDict(extra="forbid")
-
-    desired_direction: Literal["higher_is_better", "lower_is_better", "neutral"]
-    hidden: bool
-    group_labels: list[str]
-
-
-class OsiFieldInput(_OsiNamedInput):
-    display_name: NotRequired[str]
-    extended_metadata: NotRequired[OsiFieldMetadata]
-    expression: Required[OsiExpressionInput]
-    dimension: NotRequired[OsiDimensionInput | None]
-    datatype: NotRequired[str | None]
-    label: NotRequired[str | None]
-
-
-class OsiDatasetInput(_OsiNamedInput):
-    source: Required[str]
-    fields: NotRequired[list[OsiFieldInput]]
-    primary_key: NotRequired[list[str]]
-    unique_keys: NotRequired[list[list[str]]]
-
-
-class OsiMetricInput(_OsiNamedInput):
-    display_name: NotRequired[str]
-    extended_metadata: NotRequired[OsiMetricMetadata]
-    expression: NotRequired[OsiExpressionInput | None]
-    datatype: NotRequired[str | None]
 
 
 class SemanticModelEditingTools:
@@ -145,17 +54,12 @@ class SemanticModelEditingTools:
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
     def upsert_osi_datasets(
-        self, path: str, datasets_json: list[OsiDatasetInput], create_model_name: str = ""
+        self, path: str, datasets_json: list[dict[str, Any]], create_model_name: str = ""
     ) -> FuncToolResult:
         """Create or update datasets in the specified OSI semantic-model file.
 
-        Pass datasets_json as a non-empty array of complete OSI dataset objects,
-        with all fields to retain. By default,
-        ``source`` is a qualified physical table or view; this does not require
-        a primary or unique key. Follow the authoring skill's source-selection
-        rules for a specific native capability gap or an explicit user request
-        for a query-backed source. Such datasets provide a complete SELECT in
-        ``source``; the DATUS query-source extension is added automatically.
+        Each object is a complete dataset as the model file writes it, with
+        every key to retain; the ``dosi-modeling`` skill describes its keys.
         Supply create_model_name to initialize a new file with the first batch.
         An exact unwritten target already reserved by a plan can use its planned name.
         Existing datasets are replaced by ``name`` and new datasets are appended.
@@ -163,7 +67,7 @@ class SemanticModelEditingTools:
 
         Args:
             path: Exact project path of the OSI semantic-model YAML file.
-            datasets_json: Non-empty array of complete OSI dataset objects.
+            datasets_json: Non-empty array of complete dataset objects.
             create_model_name: Exact name for a new model. The file must not already exist.
         """
         resolved = self.workspace.resolve_path(path)
@@ -195,14 +99,6 @@ class SemanticModelEditingTools:
         for index, dataset in enumerate(incoming_datasets):
             if not isinstance(dataset, dict):
                 return FuncToolResult(success=0, error=f"datasets_json[{index}] must be a JSON object")
-            dataset = dict(dataset)
-            try:
-                upgrade_dataset(dataset)
-            except ValueError as exc:
-                return FuncToolResult(success=0, error=str(exc))
-            source = str(dataset.get("source") or "").lstrip().lower()
-            if re.match(r"^(?:select|with)\s", source):
-                dataset[EXTENSIONS] = self.workspace.query_source_extensions(dataset.get(EXTENSIONS))
             name = str(dataset.get("name") or "").strip()
             if not name:
                 return FuncToolResult(success=0, error=f"datasets_json[{index}].name is required")
@@ -455,28 +351,22 @@ class SemanticModelEditingTools:
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
-    def upsert_osi_metrics(self, path: str, metrics_json: list[OsiMetricInput]) -> FuncToolResult:
+    def upsert_osi_metrics(self, path: str, metrics_json: list[dict[str, Any]]) -> FuncToolResult:
         """Create or update metrics in an existing OSI semantic-model file.
 
-        Pass metrics_json as a non-empty array of complete OSI metric objects,
-        with all fields to retain. Existing metrics are
-        replaced by ``name`` and new metrics are appended. Identical metrics
-        leave the file bytes unchanged but still enter this request's exact
-        publish scope. The tool only owns the ``metrics`` collection, so
-        datasets, fields, relationships, and model metadata remain unchanged.
-        Metric UIDs are assigned by the host and preserved on updates.
-        Omit ``expression`` (or pass null) to generate it for a flattenable
-        ``filter`` or ``compose`` derive. Base metrics, windows, and derives
-        that depend on window or LOD semantics need explicit SQL. An explicit
-        expression must match the derive. Include dependencies first or in
-        the same batch. When an upstream edit makes a downstream expression
-        stale, include that metric in the batch and omit its expression if
-        it can be materialized. A rejected batch writes none of its members.
-        The result lists generated names in ``materialized_metrics``.
+        Each object is a complete metric as the model file writes it, with
+        every key to retain; the ``dosi-modeling`` skill describes its keys.
+        Existing metrics are replaced by ``name`` and new metrics are appended.
+        Identical metrics leave the file bytes unchanged but still enter this
+        request's exact publish scope. The tool only owns the ``metrics``
+        collection, so datasets, fields, relationships, and model metadata
+        remain unchanged. Metric UIDs are assigned by the host and preserved
+        on updates. Include the metrics a new metric reads first or in the
+        same batch. A rejected batch writes none of its members.
 
         Args:
             path: Existing OSI semantic-model YAML file under the project workspace.
-            metrics_json: Non-empty array of complete OSI metric objects.
+            metrics_json: Non-empty array of complete metric objects.
         """
         resolved = self.workspace.resolve_path(path)
         policy_error = self.workspace.reject_write_policy(resolved)
@@ -501,10 +391,6 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"metrics_json[{index}].name is required")
             if name in incoming_by_name:
                 return FuncToolResult(success=0, error=f"metrics_json contains duplicate metric name: {name}")
-            try:
-                upgrade_extensions(metric)
-            except ValueError as exc:
-                return FuncToolResult(success=0, error=str(exc))
             incoming_by_name[name] = metric
 
         target_path = resolved.resolved
@@ -571,15 +457,11 @@ class SemanticModelEditingTools:
                     metric_indexes[name] = index
 
             candidate_metrics = existing_metrics.copy()
-            materialized_metrics: list[str] = []
             try:
                 for name, metric in incoming_by_name.items():
                     index = metric_indexes.get(name)
                     previous = existing_metrics[index] if index is not None else {}
                     ensure_metric_uid(metric, previous)
-                    if metric.get("expression") is None and "derive" in datus_payload(metric):
-                        metric.pop("expression", None)
-                        materialized_metrics.append(name)
                     if index is None:
                         candidate_metrics.append(metric)
                     else:
@@ -589,18 +471,6 @@ class SemanticModelEditingTools:
                 return FuncToolResult(success=0, error=f"Invalid OSI metric identity: {exc}")
 
             model["metrics"] = candidate_metrics
-            if materialized_metrics:
-                try:
-                    expressions = materialize_derived_metric_expressions(document, materialized_metrics)
-                except (SemanticCoreException, yaml.YAMLError, ValueError) as exc:
-                    return FuncToolResult(
-                        success=0,
-                        error=f"Invalid OSI metric update: {exc}\nNo metrics were written.",
-                        result={"written": False, "semantic_model_file": resolved.display},
-                    )
-                for name in materialized_metrics:
-                    incoming_by_name[name]["expression"] = expressions[name]
-
             created: List[str] = []
             updated: List[str] = []
             unchanged: List[str] = []
@@ -615,8 +485,6 @@ class SemanticModelEditingTools:
 
             if created or updated:
                 validation_error = self.workspace.validate_document(document)
-                if not validation_error:
-                    validation_error = validate_derived_metric_dialects(document)
                 if not validation_error:
                     validation_error = self.workspace.validate_identities(directory, target_path, document)
                 if validation_error:
@@ -654,7 +522,6 @@ class SemanticModelEditingTools:
                 "created": created,
                 "updated": updated,
                 "unchanged": unchanged,
-                "materialized_metrics": materialized_metrics,
             }
         )
 

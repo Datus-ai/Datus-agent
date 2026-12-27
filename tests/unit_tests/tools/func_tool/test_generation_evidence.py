@@ -282,7 +282,7 @@ class TestGenerationEvidence:
         assert "revenue_total" in ev.metric_sqls
 
 
-def test_rebase_preserves_exact_validation_and_business_evidence(tmp_path):
+def test_rebase_preserves_exact_validation_evidence(tmp_path):
     source, target = tmp_path / "draft.yaml", tmp_path / "published.yaml"
     for path in (source, target):
         path.write_text("name: sales\n")
@@ -293,13 +293,11 @@ def test_rebase_preserves_exact_validation_and_business_evidence(tmp_path):
         },
         compiled_artifact_sha256={before: "validated"},
         mutated_artifact_paths={before},
-        business_verifications={"sales": {"artifact": {"path": before}, "status": "passed"}},
     )
     evidence.rebase_artifact(before, after)
     assert evidence.validated_semantic_artifacts["sales"]["path"] == after
     assert evidence.compiled_artifact_sha256 == {after: "validated"}
     assert evidence.mutated_artifact_paths == {after}
-    assert evidence.business_verifications["sales"] == {"artifact": {"path": after}, "status": "passed"}
     source.write_text("name: different\n")
     with pytest.raises(ValueError, match="bytes differ"):
         evidence.rebase_artifact(before, after)

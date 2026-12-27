@@ -178,7 +178,7 @@ agentic_nodes:
 
 ## Using Skills in Subagents
 
-Chat exposes permitted discovered skills for on-demand `load_skill` calls; it does not inject all skill bodies. Other subagents expose optional skills through their `agent.yml` configuration or built-in defaults. Database guidance and node-required skills, such as `dosi-semantic-authoring`, are injected independently of that optional catalog.
+Chat exposes permitted discovered skills for on-demand `load_skill` calls; it does not inject all skill bodies. Other subagents expose optional skills through their `agent.yml` configuration or built-in defaults. Database guidance and node-required skills, such as `dosi-modeling`, are injected independently of that optional catalog.
 
 ### Enabling Skills for Customized Subagents
 

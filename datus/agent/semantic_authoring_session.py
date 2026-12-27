@@ -48,7 +48,6 @@ SemanticBlockerCode = Literal[
 DeliveryRevision = tuple[str | None, str | None, tuple[str, ...], str | None, bool]
 #: The engine's tools the authoring agent is given.
 AUTHORING_TOOL_GROUPS = ("browse", "query", "compile", "modeling", "materialization")
-_TARGET_REQUIRED_TOOLS = frozenset({"verify_semantic_outputs"})
 _REPEAT_BLOCK_LIMIT = 3
 _FailureKey = tuple[str, str, Hashable]
 
@@ -67,7 +66,6 @@ AUTHORING_TOOL_NAMES = frozenset(
         "delete_osi_datasets",
         "upsert_osi_metrics",
         "delete_osi_metrics",
-        "verify_semantic_outputs",
     }
 )
 AUTHORING_MUTATION_TOOL_IDS = frozenset(
@@ -141,7 +139,6 @@ class SemanticAuthoringSession:
         self.filesystem_func_tool = None
         self.semantic_model_workspace = None
         self.semantic_model_editing_tools = None
-        self.semantic_verification_tools = None
         self.semantic_plan_file_tool = SemanticPlanFileTools(
             agent_config.project_root,
             path_allowed=path_allowed,
@@ -175,7 +172,6 @@ class SemanticAuthoringSession:
         caller's real project, matching the permission hook's file resolution.
         """
         from datus.tools.func_tool.database import DBFuncTool
-        from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
         self._runtime_db_context = runtime_db_context
         self.osi_target_tools.integrity_config = database_config if database_config is not None else self.agent_config
@@ -230,16 +226,6 @@ class SemanticAuthoringSession:
             self.semantic_model_editing_tools = SemanticModelEditingTools(self.semantic_model_workspace)
         except Exception as exc:
             logger.error("Failed to setup semantic-modeling filesystem tools: %s", exc)
-        if self.authoring_scope == "full":
-            self.semantic_verification_tools = SemanticVerificationTools(
-                self.db_func_tool,
-                self.semantic_tools,
-                self.generation_evidence,
-                lambda: self.osi_target_state.selected_path,
-                authoring_precondition=lambda path: self._target_precondition(
-                    "verify_semantic_outputs", semantic_model_file=path
-                ),
-            )
 
     def available_tools(self) -> list[Any]:
         tools = []
@@ -260,8 +246,6 @@ class SemanticAuthoringSession:
                 if self.authoring_scope != "datasets" or t.name not in {"upsert_osi_metrics", "delete_osi_metrics"}
             )
         tools.extend(self.semantic_plan_file_tool.available_tools())
-        if self.semantic_verification_tools is not None:
-            tools.extend(self.semantic_verification_tools.available_tools())
         return [self.mount_read_boundary(tool) for tool in tools]
 
     def _target_revision(self) -> tuple[str, str] | None:
@@ -272,15 +256,12 @@ class SemanticAuthoringSession:
         """Apply the authoring contract to a model-facing tool instance."""
         identity = tool_definition(tool).tool_id
         name = tool.name
-        from_engine = name in dosi_tools()
-        if identity != f"semantic_tools.{name}" or not (from_engine or name in _TARGET_REQUIRED_TOOLS):
+        if identity != f"semantic_tools.{name}" or name not in dosi_tools():
             return tool
         mounted = copy(tool)
         note = (
             "In semantic authoring this reads the existing models until a target is selected, "
             "and from then on only the draft of the target."
-            if from_engine
-            else "Supply semantic_model_file to resolve an existing model, or omit it to use the active target."
         )
         mounted.description = f"{tool.description}\n\n{note}"
 
@@ -306,36 +287,26 @@ class SemanticAuthoringSession:
         mounted.on_invoke_tool = invoke
         return mounted
 
-    def _target_precondition(
-        self, name: str, datasource: str | None = None, *, semantic_model_file: str = ""
-    ) -> FuncToolResult | None:
-        if semantic_model_file:
-            try:
-                self.osi_target_tools.resolve_target(semantic_model_file)
-            except (ValueError, OSError) as exc:
-                return FuncToolResult(success=0, error=str(exc), result={"code": "semantic_model_target_invalid"})
+    def _target_precondition(self, datasource: str | None = None) -> FuncToolResult | None:
+        """Why the selected target cannot be read now; without a target the existing models are read."""
         state = self.osi_target_state
         if state.selected is None:
-            if name not in _TARGET_REQUIRED_TOOLS:
-                return None
-            code = "semantic_model_required"
-            message = self._selection_guidance()
+            return None
+        active = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
+        if datasource and datasource != active:
+            code = "semantic_model_datasource_mismatch"
+            message = f"Use the selected semantic model's active datasource {active!r} or omit datasource."
         else:
-            active = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
-            if datasource and datasource != active:
-                code = "semantic_model_datasource_mismatch"
-                message = f"Use the selected semantic model's active datasource {active!r} or omit datasource."
-            else:
-                try:
-                    self._selected_osi_artifact()
-                    return None
-                except (RuntimeError, PermissionError) as exc:
-                    code = (
-                        "semantic_model_target_unwritten"
-                        if state.planned is not None and not state.artifact_sha256
-                        else "semantic_model_target_invalid"
-                    )
-                    message = str(exc)
+            try:
+                self._selected_osi_artifact()
+                return None
+            except (RuntimeError, PermissionError) as exc:
+                code = (
+                    "semantic_model_target_unwritten"
+                    if state.planned is not None and not state.artifact_sha256
+                    else "semantic_model_target_invalid"
+                )
+                message = str(exc)
         return FuncToolResult(
             success=0,
             error=message,
@@ -394,24 +365,14 @@ class SemanticAuthoringSession:
             self.repeat_limit_failure = result
         return result
 
-    def repeat_failure_outcome(self, execution_mode: str) -> dict[str, Any] | None:
+    def repeat_failure_outcome(self) -> dict[str, Any] | None:
         failure = self.repeat_limit_failure
         if failure is None:
             return None
-        changed = self.has_delivery_work()
-        blocked = (
-            execution_mode == "workflow" and failure.result["cause_code"] == "semantic_model_required" and not changed
-        )
         error = f"Semantic modeling stopped after repeated tool failures. {failure.result['original_error']}"
-        if changed:
+        if self.has_delivery_work():
             error = f"Semantic model delivery did not complete. {error}"
-        return {
-            "success": False,
-            "error": error,
-            "response": error,
-            "status": "blocked" if blocked else None,
-            "blocker_code": "semantic_model_required" if blocked else None,
-        }
+        return {"success": False, "error": error, "response": error}
 
     def begin_turn(self) -> None:
         self.semantic_plan_file_tool.reset_turn()
@@ -485,7 +446,8 @@ class SemanticAuthoringSession:
 
         Args:
             status: Use generated for validated work ready to publish, skipped for no change, or blocked for a target issue.
-            output: User-facing summary, skip explanation, or guidance for resolving the blocker.
+            output: User-facing summary with the metrics that were compared with a reference and those that were not,
+                skip explanation, or guidance for resolving the blocker.
             blocker_code: Required only for a blocked target outcome.
             skip_reason: Required only for a skipped outcome.
             knowledge_sources: Sources used to make the modeling decisions.
@@ -785,7 +747,6 @@ class SemanticAuthoringSession:
             "semantic_model_name": model_name,
             "artifact_sha256": hashlib.sha256(content).hexdigest(),
             "document": yaml.safe_load(content),
-            "business_validation": self.generation_evidence.business_verification_summary(resolved),
             "changed": self._target_was_mutated(),
         }
 

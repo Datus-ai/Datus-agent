@@ -76,6 +76,10 @@ def test_old_name_becomes_its_successors(tools, expanded, warnings_logged):
             ["semantic_tools.query_metrics", "semantic_tools.get_query_metrics_result"],
             ["semantic_tools.query_metrics"],
         ),
+        (
+            ["semantic_tools.verify_semantic_outputs", "db_tools.execute_sql"],
+            ["db_tools.execute_sql"],
+        ),
         # Without another name the list stays: an empty one would select the agent's defaults.
         ("semantic_tools.get_query_metrics_result", "semantic_tools.get_query_metrics_result"),
     ],

@@ -42,6 +42,7 @@ from datus.schemas.analysis_artifacts import QueryBrief, SubjectRefs
 from datus.schemas.artifact_manifest import ArtifactManifest
 from datus.storage.semantic_model.artifact_file import path_mutation_lock, windows_file_lock
 from datus.tools.func_tool.base import trans_to_function_tool
+from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -444,7 +445,10 @@ def with_metric_paths(metrics: Any, semantic_tools: Any, datasource: str = "") -
         entry = metric.model_dump(exclude_none=True) if isinstance(metric, BaseModel) else metric
         if isinstance(entry, dict) and isinstance(entry.get("name"), str):
             given = entry.get("path")
-            path = semantic_tools.metric_subject_path(entry["name"], given, datasource)
+            try:
+                path = semantic_tools.metric_subject_path(entry["name"], given, datasource)
+            except DatusException as exc:
+                raise ValueError(exc.detail) from exc
             if path:
                 entry = {**entry, "path": path}
             elif not given:

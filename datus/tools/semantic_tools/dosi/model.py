@@ -6,8 +6,7 @@
 
 The native Dosi engine remains authoritative for validation and execution.
 These helpers only read the presentation metadata that is not currently part
-of ``Engine.metrics()`` and detect legacy execution hints that Dosi would
-otherwise ignore.
+of ``Engine.metrics()``.
 """
 
 from __future__ import annotations
@@ -21,18 +20,6 @@ import yaml
 
 DATUS_VENDOR = "DATUS"
 TIME_GRAINS = ("day", "week", "month", "quarter", "year")
-
-# These keys belonged to the retired semantic execution profile. They are
-# not native structured-window aliases. Letting Dosi ignore them would silently
-# execute the undecorated base aggregate, so every Dosi entry point fails closed.
-LEGACY_WINDOW_KEYS = frozenset(
-    {
-        "grain_to_date",
-        "window_aggregation",
-        "offset_window",
-        "period_over_period",
-    }
-)
 
 
 def load_document(path: str | Path) -> dict[str, Any]:
@@ -134,30 +121,6 @@ def metric_payloads(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if carrier == "metric" and name and name != "<unnamed-metric>":
             result[name] = datus_payload(node)
     return result
-
-
-def legacy_window_findings(document: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return legacy execution hints that are unsafe under native Dosi."""
-
-    findings: list[dict[str, Any]] = []
-    for carrier, name, node in iter_named_nodes(document):
-        if carrier != "metric":
-            continue
-        payload = datus_payload(node)
-        keys = sorted(LEGACY_WINDOW_KEYS.intersection(payload))
-        if isinstance(payload.get("window"), str):
-            keys = sorted({*keys, "window"})
-        if keys:
-            findings.append({"carrier": carrier, "name": name, "keys": keys})
-    return findings
-
-
-def legacy_window_error(findings: list[dict[str, Any]]) -> str:
-    details = "; ".join(f"metric {finding['name']!r}: {', '.join(finding['keys'])}" for finding in findings)
-    return (
-        "legacy Python-OSI window hints are not executable by native Dosi "
-        f"({details}). Replace them with native structured window definitions."
-    )
 
 
 def queryable_grains(native_grain: Any) -> list[str]:

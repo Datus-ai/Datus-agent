@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
+from dosi_engine import skills
 
 from datus.agent import semantic_authoring_session
 from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
@@ -154,18 +155,16 @@ async def test_private_runtime_authors_and_queries_using_only_injected_host(
         assert [(item["name"], item["uid"]) for item in rows] == [("school_count", uid)]
         queried = node.semantic_tools.query_metrics(metrics=["school_count"])
         assert queried.success == 1, queried.error
-        cached = node.semantic_tools.get_cached_query_metrics_result(queried.result["result_id"])
-        rows = cached["data"]
+        rows = queried.result["data"]
         oracle = node._semantic_authoring_session.db_func_tool.connector.execute_query(
             "SELECT COUNT(*) AS school_count FROM schools", result_format="list"
         )
         assert oracle.success is True, oracle.error
         assert len(rows) == 1
         assert float(rows[0]["school_count"]) == oracle.sql_return[0]["school_count"]
-        # Required reference files are readable without granting unrelated files.
-        references = list((Path(node._resolve_session_data_dir()) / "semantic_authoring").rglob("osi-core.yaml"))
-        assert len(references) == 1
-        read = await node._host.call_tool("filesystem_tools.read_file", {"path": str(references[0])})
+        # The references of the injected skill are readable without granting unrelated files.
+        reference = Path(skills.directory()) / "dosi-modeling" / "references" / "core.md"
+        read = await node._host.call_tool("filesystem_tools.read_file", {"path": str(reference)})
         assert read["success"] == 1, read
         with pytest.raises(DatusException, match="project_files"):
             await node._host.call_tool("filesystem_tools.read_file", {"path": "unselected.txt"})
@@ -757,14 +756,6 @@ metrics:
     return model
 
 
-COUNT_CHECK = {
-    "name": "School count",
-    "metric": "school_count",
-    "reference_sql": "SELECT COUNT(*) AS n FROM schools",
-    "reference_column": "n",
-}
-
-
 def _authoring_read_node(config, entrypoint, mode, *, project_files=None, metrics=None, source=None):
     config.active_profile_name = "dangerous"
     config.permissions_config = get_profile("dangerous")
@@ -779,7 +770,6 @@ def _authoring_read_node(config, entrypoint, mode, *, project_files=None, metric
             "query_metrics",
             "list_metrics",
             "validate",
-            "verify_semantic_outputs",
             "upsert_osi_datasets",
             "upsert_osi_metrics",
             "execute_sql",
@@ -799,15 +789,9 @@ def _authoring_read_node(config, entrypoint, mode, *, project_files=None, metric
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entrypoint", ["builtin", "configurable"])
-async def test_authoring_reads_before_selection_but_verification_requires_target(
-    real_agent_config, authoring_read_model, mock_llm_create, entrypoint, monkeypatch
+async def test_authoring_reads_the_existing_models_before_a_target_is_selected(
+    real_agent_config, authoring_read_model, mock_llm_create, entrypoint
 ):
-    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
-
-    def unexpected_target_access(*args, **kwargs):
-        pytest.fail("Target comparison started before target selection")
-
-    monkeypatch.setattr(DosiRuntime, "artifact_metric_binding", unexpected_target_access)
     node = _authoring_read_node(real_agent_config, entrypoint, "interactive")
     mock_llm_create.reset(
         responses=[
@@ -817,7 +801,6 @@ async def test_authoring_reads_before_selection_but_verification_requires_target
                     MockToolCall("get_metric", {"name": "school_count"}),
                     MockToolCall("query_metrics", {"metrics": ["school_count"]}),
                     MockToolCall("validate", {}),
-                    MockToolCall("verify_semantic_outputs", {"checks": [COUNT_CHECK]}),
                     MockToolCall("execute_sql", {"sql": "SELECT 1"}),
                 ],
                 content="Read an existing metric",
@@ -830,11 +813,6 @@ async def test_authoring_reads_before_selection_but_verification_requires_target
         assert results["get_metric"]["success"] == 1, results["get_metric"]
         assert results["query_metrics"]["success"] == 1, results["query_metrics"]
         assert results["validate"] == {"success": 1, "error": None, "result": "valid"}
-        refused = results["verify_semantic_outputs"]
-        assert refused["success"] == 0
-        assert refused["result"]["code"] == "semantic_model_required"
-        assert refused["result"]["attempt"] == 1
-        assert "list_existing_osi_semantic_models" in " ".join(refused["result"]["next_steps"])
         assert results["execute_sql"]["success"] == 1, results["execute_sql"]
         session = (
             node._get_semantic_authoring_session()
@@ -849,9 +827,9 @@ async def test_authoring_reads_before_selection_but_verification_requires_target
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entrypoint", ["builtin", "configurable"])
-@pytest.mark.parametrize(("mode", "status"), [("interactive", None), ("workflow", "blocked")])
-async def test_authoring_missing_target_loop_stops_at_node_boundary(
-    real_agent_config, mock_llm_create, monkeypatch, entrypoint, mode, status
+@pytest.mark.parametrize("mode", ["interactive", "workflow"])
+async def test_authoring_unwritten_target_loop_stops_at_node_boundary(
+    real_agent_config, mock_llm_create, monkeypatch, entrypoint, mode
 ):
     node = _authoring_read_node(real_agent_config, entrypoint, mode)
     generate = mock_llm_create.generate_with_tools_stream
@@ -870,27 +848,37 @@ async def test_authoring_missing_target_loop_stops_at_node_boundary(
     mock_llm_create.reset(
         responses=[
             MockLLMResponse(
-                tool_calls=[MockToolCall("verify_semantic_outputs", {"checks": [COUNT_CHECK]}) for _ in range(8)],
+                tool_calls=[
+                    _select_target(real_agent_config, "draft"),
+                    *[MockToolCall("get_metric", {"name": "school_count"}) for _ in range(8)],
+                ],
                 content="This response should not be needed",
             )
         ]
     )
     try:
         actions = await _run(node)
-        calls = [call["output"] for call in mock_llm_create.tool_results]
-        assert len(calls) == 4
+        selected, *calls = [call["output"] for call in mock_llm_create.tool_results]
+        assert selected["success"] == 1, selected
         assert [call["result"]["attempt"] for call in calls] == [1, 2, 3, 4]
         assert [call["result"]["repeat_blocked"] for call in calls] == [False, True, True, True]
         assert actions[-1].output["success"] is False
-        assert actions[-1].output["status"] == status
-        assert "No semantic model is selected" in actions[-1].output["response"]
-        assert actions[-1].output["blocker_code"] == ("semantic_model_required" if mode == "workflow" else None)
+        assert "Write the planned semantic model" in actions[-1].output["response"]
         assert actions[-1].output["tokens_used"] == 150
         assert (await node.get_last_turn_usage()).total_tokens == 150
         saved_usage = node.session_manager.get_running_turn_usage(node.session_id)
         assert saved_usage["cumulative"]["total_tokens"] == 150
     finally:
         await node.aclose()
+
+
+def _select_target(config, model_name):
+    """Select a model file for the turn without editing it: an existing one, or one still to be written."""
+    path = f"subject/semantic_models/{config.current_datasource}/{model_name}.yml"
+    return MockToolCall(
+        "write_semantic_model_plan_file",
+        {"model_name": model_name, "semantic_model_file": path, "plan_json": {}},
+    )
 
 
 async def _call_authoring_tool(node, name, arguments):
@@ -998,7 +986,8 @@ async def test_configurable_authoring_with_some_of_the_model_files_reads_only_it
     text = authoring_read_model.read_text().replace("name: schools\ndatasets", "name: hidden\ndatasets")
     hidden.write_text(text.replace("school_count", "hidden_count"), encoding="utf-8")
     visible = authoring_read_model.relative_to(real_agent_config.project_root).as_posix()
-    node = _authoring_read_node(real_agent_config, "configurable", "interactive", project_files=[visible])
+    files = [visible, ".datus/semantic-model-plans/**"]
+    node = _authoring_read_node(real_agent_config, "configurable", "interactive", project_files=files)
     mock_llm_create.reset(responses=[MockLLMResponse(content="Ready")])
     calls = [("list_metrics", {}), ("get_metric", {"name": "hidden_count"}), ("validate", {})]
     try:
@@ -1008,10 +997,9 @@ async def test_configurable_authoring_with_some_of_the_model_files_reads_only_it
             assert refused["success"] == 0 and refused["result"] is None
             assert "only some of the model files" in refused["error"] and "hidden" not in refused["error"]
 
-        checked = await _call_authoring_tool(
-            node, "verify_semantic_outputs", {"semantic_model_file": visible, "checks": [COUNT_CHECK]}
-        )
-        assert checked["success"] == 1, checked
+        selection = {"model_name": "schools", "semantic_model_file": visible, "plan_json": {}}
+        selected = await _call_authoring_tool(node, "write_semantic_model_plan_file", selection)
+        assert selected["success"] == 1, selected
         listed, missing, valid = [await _call_authoring_tool(node, *call) for call in calls]
         assert "school_count" in listed["result"] and "hidden" not in listed["result"]
         assert missing["success"] == 0
@@ -1025,21 +1013,24 @@ async def test_authoring_repeat_tracker_counts_only_its_own_refusals_of_a_turn(
     real_agent_config, authoring_read_model, mock_llm_create, caplog
 ):
     node = _authoring_read_node(real_agent_config, "builtin", "interactive")
-    unchecked = MockToolCall("verify_semantic_outputs", {"checks": [COUNT_CHECK]})
+    select = _select_target(real_agent_config, "schools")
+    elsewhere = MockToolCall("get_metric", {"name": "school_count", "datasource": "elsewhere"})
     try:
         mock_llm_create.reset(
             responses=[
                 MockLLMResponse(
-                    tool_calls=[unchecked, unchecked, *[MockToolCall("get_metric", {"name": "unknown"})] * 6],
+                    tool_calls=[select, elsewhere, elsewhere, *[MockToolCall("get_metric", {"name": "unknown"})] * 6],
                     content="Still absent",
                 )
             ]
         )
         with caplog.at_level("INFO", logger="datus.agent.semantic_authoring_session"):
             await _run(node)
-        first, second, *unknown = [call["output"] for call in mock_llm_create.tool_results]
-        assert (first["result"]["code"], first["result"]["attempt"]) == ("semantic_model_required", 1)
-        assert (second["result"]["cause_code"], second["result"]["attempt"]) == ("semantic_model_required", 2)
+        selected, first, second, *unknown = [call["output"] for call in mock_llm_create.tool_results]
+        assert selected["success"] == 1, selected
+        cause = "semantic_model_datasource_mismatch"
+        assert (first["result"]["code"], first["result"]["attempt"]) == (cause, 1)
+        assert (second["result"]["cause_code"], second["result"]["attempt"]) == (cause, 2)
         assert second["result"]["repeat_blocked"] is True
         assert "First semantic authoring failure" in caplog.text
         assert "Blocked repeated semantic authoring failure" in caplog.text
@@ -1048,9 +1039,9 @@ async def test_authoring_repeat_tracker_counts_only_its_own_refusals_of_a_turn(
         assert all(answer["error"].startswith("error unknown_metric\n") for answer in unknown)
         assert node.result.response == "Still absent"
 
-        mock_llm_create.reset(responses=[MockLLMResponse(tool_calls=[unchecked], content="Still no target")])
+        mock_llm_create.reset(responses=[MockLLMResponse(tool_calls=[select, elsewhere], content="Still elsewhere")])
         await _run(node)
-        assert mock_llm_create.tool_results[0]["output"]["result"]["attempt"] == 1
+        assert mock_llm_create.tool_results[1]["output"]["result"]["attempt"] == 1
     finally:
         await node.aclose()
 
@@ -1114,7 +1105,6 @@ async def test_authoring_mount_describes_target_contract_without_changing_standa
             assert mounted[name].startswith(standard[name])
             assert "In semantic authoring this reads the existing models until" in mounted[name]
             assert "In semantic authoring" not in standard[name]
-        assert "Supply semantic_model_file to resolve an existing model" in mounted["verify_semantic_outputs"]
     finally:
         await node.aclose()
 
@@ -1346,36 +1336,6 @@ async def test_direct_file_edit_pins_only_an_existing_model(
         denied = await _call_authoring_tool(node, operation, {"path": str(other), **arguments})
         assert denied["success"] == 0 and "refusing target" in denied["error"]
         assert other.read_bytes() == other_baseline
-    finally:
-        await node.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("entrypoint", ["builtin", "configurable"])
-async def test_direct_business_verification_selects_and_queries_exact_model(
-    real_agent_config, authoring_read_model, mock_llm_create, entrypoint
-):
-    node = _authoring_read_node(real_agent_config, entrypoint, "interactive")
-    mock_llm_create.reset(responses=[MockLLMResponse(content="Ready")])
-    try:
-        await _run(node)
-        result = await _call_authoring_tool(
-            node,
-            "verify_semantic_outputs",
-            {
-                "semantic_model_file": str(authoring_read_model),
-                "checks": [
-                    {
-                        "name": "School count",
-                        "metric": "school_count",
-                        "reference_sql": "SELECT COUNT(*) AS n FROM schools",
-                        "reference_column": "n",
-                    }
-                ],
-            },
-        )
-        assert result["success"] == 1, result
-        assert result["result"]["checks"][0]["status"] == "passed", result
     finally:
         await node.aclose()
 

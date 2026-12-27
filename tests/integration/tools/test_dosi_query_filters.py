@@ -3,7 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 """The program's own metric queries against the real Dosi binding: where a filter applies,
-business verification, and the queries that reports and dashboards save."""
+and the queries that reports and dashboards save."""
 
 from __future__ import annotations
 
@@ -75,146 +75,14 @@ def query_tool(tmp_path, monkeypatch) -> SemanticTools:
     return tool
 
 
-def _rows(tool: SemanticTools, result) -> list[dict[str, str]]:
-    """The full rows behind a successful query, as text."""
+def _rows(result) -> list[dict[str, str]]:
+    """The rows of a successful query, as text."""
     assert result.success == 1, result.error
-    kept = tool.get_cached_query_metrics_result(result.result["result_id"])
-    return [{name: str(value) for name, value in row.items()} for row in kept["data"]]
+    return [{name: str(value) for name, value in row.items()} for row in result.result["data"]]
 
 
 def _by_item(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
     return {(row["product"], row["item"]): row for row in rows}
-
-
-def test_business_verification_compares_explicit_window_queries_without_changing_scope(query_tool):
-    """Compare real native ranks, keeping post-window and input filtering explicit."""
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
-
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    artifact = Path(query_tool.agent_config.project_root) / "subject/semantic_models/window_filters/model.yaml"
-    verifier = SemanticVerificationTools(db, query_tool, GenerationEvidence(), lambda: artifact)
-    reference = (
-        "SELECT product,item,MIN(day) unused_day,"
-        "RANK() OVER (PARTITION BY product ORDER BY SUM(score) DESC) r "
-        "FROM main.activity_scores GROUP BY product,item"
-    )
-    selected = "item IN ('b','i')"
-    post_filter = f"SELECT * FROM ({reference}) original WHERE {selected}"
-    pre_filter = reference.replace(" GROUP BY", f" WHERE {selected} GROUP BY")
-    base = {
-        "name": "Item rank",
-        "metric": "item_rank",
-        "reference_column": "r",
-        "dimension_mapping": {"product": "scores.product", "item": "scores.item"},
-    }
-    result = verifier.verify_semantic_outputs(
-        [
-            {
-                **base,
-                "reference_sql": post_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "where": "scores.item IN ('b','i')"},
-            },
-            {
-                **base,
-                "reference_sql": post_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "context_filter": "scores.item IN ('b','i')"},
-            },
-            {
-                **base,
-                "reference_sql": pre_filter,
-                "query": {"dimensions": PRODUCT_ITEM, "context_filter": "scores.item IN ('b','i')"},
-            },
-            {**base, "reference_sql": "DELETE FROM main.activity_scores", "query": {"dimensions": PRODUCT_ITEM}},
-        ]
-    )
-    assert result.success, result.error
-    full_population, changed_population, scoped_population, refused_write = result.result["checks"]
-    assert full_population["status"] == "passed" and full_population["reference_groups"] == 2
-    assert changed_population["status"] == "failed" and changed_population["value_differences"] == 2
-    assert scoped_population["status"] == "passed"
-    assert refused_write["status"] == "unverified" and refused_write["reference_status"] == "failed"
-    assert db.read_query("SELECT COUNT(*) n FROM main.activity_scores", compress=False).result == [{"n": 10}]
-
-
-@pytest.mark.parametrize(
-    "dimension,grain,mapping",
-    [
-        ("metric_time", None, "metric_time"),
-        ("metric_time", "month", "metric_time"),
-        ("scores.day", None, "scores.day"),
-        ("scores.day", "month", "scores.day"),
-        ("scores.day", "month", "day__month"),
-    ],
-)
-def test_business_verification_normalizes_native_time_dimensions(query_tool, dimension, grain, mapping):
-    """A month label and its native date key compare without inventing a query grain."""
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
-
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    verifier = SemanticVerificationTools(db, query_tool, GenerationEvidence(), lambda: None)
-    query = {"dimensions": [dimension], "context_filter": "scores.day = DATE '2025-06-01'"}
-    if grain:
-        query["time_granularity"] = grain
-    result = verifier.verify_semantic_outputs(
-        [
-            {
-                "name": "Score at period start",
-                "metric": "score_total",
-                "query": query,
-                "reference_sql": (
-                    "SELECT strftime(day, '%Y-%m') AS month, SUM(score) AS total "
-                    "FROM main.activity_scores WHERE day = DATE '2025-06-01' GROUP BY day"
-                ),
-                "reference_column": "total",
-                "dimension_mapping": {"month": mapping},
-            }
-        ]
-    )
-    comparison = result.result["checks"][0]
-    assert comparison["status"] == "passed", comparison
-    assert comparison["reference_groups"] == 1
-
-
-def test_business_verification_binds_the_queried_model_and_invalidates_changes(query_tool):
-    import yaml
-
-    from datus.tools.func_tool.generation_evidence import GenerationEvidence
-    from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
-
-    selected = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
-    other = yaml.safe_load(selected.read_text())
-    model = other
-    model["name"] = "other_model"
-    model["metrics"] = [{**model["metrics"][0], "name": "other_total"}]
-    other_path = selected.with_name("other.yaml")
-    other_path.write_text(yaml.safe_dump(other))
-
-    evidence = GenerationEvidence()
-    db = DBFuncTool(agent_config=query_tool.agent_config, read_only=True)
-    verifier = SemanticVerificationTools(db, query_tool, evidence, lambda: selected)
-    check = {
-        "name": "Total score",
-        "metric": "other_total",
-        "reference_sql": "SELECT SUM(score) AS total FROM main.activity_scores",
-        "reference_column": "total",
-    }
-    refused = verifier.verify_semantic_outputs([check]).result["checks"][0]
-    assert refused["status"] == "unverified" and refused["query_status"] == "not_run"
-    assert "not the selected model" in refused["reason"]
-    assert not evidence.business_verification_summary(selected)
-
-    # Standalone callers can compare without selecting a model; the runtime
-    # still supplies the actual file and revision for their recorded result.
-    verifier.artifact_provider = lambda: None
-    compared = verifier.verify_semantic_outputs([check]).result["checks"][0]
-    assert compared["status"] == "passed", compared
-    assert evidence.business_verification_summary(other_path)[0]["status"] == "passed"
-    assert not evidence.business_verification_summary(selected)
-    model["metrics"][0]["expression"]["nonportable_dialects"][0]["expression"] = "2 * SUM(scores.score)"
-    other_path.write_text(yaml.safe_dump(other))
-    assert evidence.business_verification_summary(other_path)[0]["status"] == "unverified"
 
 
 def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them(query_tool):
@@ -225,12 +93,11 @@ def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them
     unfiltered query gives them. ``context_filter`` ranks the selected items
     against each other only, so each is first of a partition of one.
     """
-    unfiltered = _by_item(_rows(query_tool, query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM)))
+    unfiltered = _by_item(_rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM)))
     selected = {("p1", "b"), ("p2", "i")}
 
     shown = _by_item(
         _rows(
-            query_tool,
             query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="scores.item IN ('b', 'i')"),
         )
     )
@@ -245,7 +112,6 @@ def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them
 
     rescoped = _by_item(
         _rows(
-            query_tool,
             query_tool.query_metrics(
                 metrics=RANKING, dimensions=PRODUCT_ITEM, context_filter="scores.item IN ('b', 'i')"
             ),
@@ -257,7 +123,6 @@ def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them
 
 def test_where_on_a_selected_metric_filters_the_result_rows(query_tool):
     rows = _rows(
-        query_tool,
         query_tool.query_metrics(metrics=["score_total"], dimensions=PRODUCT_ITEM, where="score_total > 20"),
     )
     assert {(row["product"], row["item"]) for row in rows} == {("p1", "d"), ("p1", "e")}
@@ -275,7 +140,7 @@ def test_where_on_an_unselected_metric_is_refused_with_a_retry(query_tool):
     retried = query_tool.query_metrics(
         metrics=payload["suggested_retry"]["metrics"], dimensions=PRODUCT_ITEM, where="item_rank > 1"
     )
-    rows = _rows(query_tool, retried)
+    rows = _rows(retried)
     assert rows, "the suggested retry must be a runnable query"
     assert all(int(row["item_rank"]) > 1 for row in rows)
 
@@ -312,7 +177,6 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
     assert saved.success, saved.error
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     direct = _rows(
-        query_tool,
         query_tool.query_metrics(
             metrics=["score_total"],
             dimensions=PRODUCT_ITEM,
@@ -401,7 +265,6 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
         recipe = recipe.model_copy(update={"model_path": "model.yaml"})
     meta = (tools.queries_dir / "scores.params.json").read_text(encoding="utf-8")
     direct = _rows(
-        query_tool,
         query_tool.query_metrics(
             metrics=["score_total"],
             dimensions=["scores.product"],
@@ -472,8 +335,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
         metrics=[ref["name"]], dimensions=dimensions, where="scores.product = 'no_matching_product'"
     )
     assert native.success == 1, native.error
-    kept = query_tool.get_cached_query_metrics_result(native.result["result_id"])
-    assert kept["data"] == []
+    assert native.result["data"] == []
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
         db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
@@ -494,7 +356,7 @@ def test_metric_artifact_preserves_native_projection_when_no_rows_match(query_to
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     assert actual["rows"] == []
     assert actual["row_count"] == 0
-    assert [column["name"] for column in actual["columns"]] == kept["columns"]
+    assert [column["name"] for column in actual["columns"]] == native.result["columns"]
     assert {column["name"]: column["type"] for column in actual["columns"]} == {
         **{item.removeprefix("scores."): "string" for item in dimensions},
         "score_total": "number",
@@ -630,7 +492,7 @@ def test_mixed_conditions_preserve_input_and_result_scopes(query_tool):
         where="scores.score > 5 AND (score_total >= 9 OR score_total = 5)",
         context_filter="scores.product = 'p2'",
     )
-    assert [(r["product"], r["item"]) for r in _rows(query_tool, result)] == [("p2", "j")]
+    assert [(r["product"], r["item"]) for r in _rows(result)] == [("p2", "j")]
 
 
 def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
@@ -647,4 +509,4 @@ def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
     )
     model.write_text(yaml.safe_dump(document))
     result = query_tool.query_metrics(metrics=["doubled_rank"], dimensions=PRODUCT_ITEM, where="scores.item = 'b'")
-    assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(query_tool, result)] == [("p1", "b", 6)]
+    assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(result)] == [("p1", "b", 6)]

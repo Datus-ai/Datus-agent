@@ -34,7 +34,6 @@ def test_every_declared_reader_is_allowed_by_default(profile):
         "db_tools.get_migration_capabilities",
         "db_tools.suggest_table_layout",
         "semantic_tools.list_existing_osi_semantic_models",
-        "semantic_tools.verify_semantic_outputs",
         "web_tool.web_fetch",
         "tools.validate_skill",
         "tools.search_skill_usage",

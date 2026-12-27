@@ -11,9 +11,7 @@ Its other methods are for the program, which reads metrics through ``DosiRuntime
 
 import hashlib
 import json
-import secrets
 import weakref
-from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
@@ -66,6 +64,12 @@ logger = get_logger(__name__)
 
 
 NO_METRICS_PRESENT_MESSAGE = "No metrics present in the model."
+
+
+def _outside_scope(datasource: str) -> DatusException:
+    return DatusException(
+        ErrorCode.COMMON_VALIDATION_FAILED, message=f"Datasource '{datasource}' is outside the subject scope."
+    )
 
 
 def _normalize_metric_metadata(raw) -> dict:
@@ -303,8 +307,6 @@ class SemanticTools:
 
     permission_category: str = "semantic_tools"
 
-    MAX_QUERY_METRICS_RESULT_CACHE_SIZE = 100
-
     @classmethod
     def all_tools_name(cls) -> List[str]:
         """The tools a configuration may name."""
@@ -406,7 +408,6 @@ class SemanticTools:
         # The KB says which metrics a configured scope covers and where they are filed.
         self.metric_rag = MetricRAG(agent_config, sub_agent_name)
         self._metric_scope_key = None
-        self._query_metrics_result_cache: OrderedDict[str, dict] = OrderedDict()
 
         # Lazy load runtime and attribution tool
         self._runtime: Optional[DosiRuntime] = None
@@ -459,15 +460,9 @@ class SemanticTools:
     def _query_datasource(self):
         return self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
 
-    def _check_authoring_target(
-        self, tool: str, datasource: str | None = None, *, semantic_model_file: str = ""
-    ) -> FuncToolResult | None:
+    def _check_authoring_target(self, datasource: str | None = None) -> FuncToolResult | None:
         check = getattr(self, "_authoring_precondition", None)
-        if check is not None:
-            return check(tool, datasource or self._query_datasource(), semantic_model_file=semantic_model_file)
-        if semantic_model_file:
-            return FuncToolResult(success=0, error="semantic_model_file requires a semantic authoring session")
-        return None
+        return check(datasource or self._query_datasource()) if check is not None else None
 
     def _for_datasource(self, datasource: str):
         """Keep the per-call runtime and storage routers isolated from sibling tool calls."""
@@ -479,7 +474,9 @@ class SemanticTools:
             and getattr(self, "_authoring_precondition", None)
             and self._selected_semantic_model_path()
         ):
-            raise ValueError("Use the selected semantic model's active datasource.")
+            raise DatusException(
+                ErrorCode.COMMON_VALIDATION_FAILED, message="Use the selected semantic model's active datasource."
+            )
         validate_subject_datasource(
             self.agent_config, getattr(self, "sub_agent_name", None), datasource=datasource, current_datasource=current
         )
@@ -508,7 +505,7 @@ class SemanticTools:
         datasource = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
         if grouped is not None:
             if datasource not in grouped or datasource not in self.agent_config.services.datasources:
-                raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+                raise _outside_scope(datasource)
             metrics = (
                 tuple(item.model_dump_json() for item in grouped[datasource]),
                 (scope.legacy_subjects_by_datasource or {}).get(datasource),
@@ -575,26 +572,7 @@ class SemanticTools:
             logger.warning("Could not verify configured metric scope: %s", exc)
             return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
 
-    @staticmethod
-    def _query_data_row_count(data: Any) -> int:
-        if data is None:
-            return 0
-        if hasattr(data, "num_rows"):
-            try:
-                return int(data.num_rows)
-            except (TypeError, ValueError):
-                return 0
-        if hasattr(data, "shape"):
-            try:
-                return int(data.shape[0])
-            except (TypeError, ValueError, IndexError):
-                return 0
-        try:
-            return len(data)
-        except TypeError:
-            return 0
-
-    def _policy_cache_scope(self) -> str:
+    def _current_policy_scope(self) -> str:
         if getattr(self, "agent_config", None) is None:
             return "unprotected"
         return self._policy_scope(self._bind_dosi_read())
@@ -607,10 +585,10 @@ class SemanticTools:
 
     def read_scope(self, bound: Any) -> Optional[str]:
         """Identify what a call may read now, under the policy ``bound`` to its connection."""
-        return self._query_cache_scope(self._policy_scope(bound))
+        return self._scope_identity(self._policy_scope(bound))
 
-    def _query_cache_scope(self, native_scope: Optional[str]) -> Optional[str]:
-        """Bind rows to the policy, routing and metric scope they were read under."""
+    def _scope_identity(self, native_scope: Optional[str]) -> Optional[str]:
+        """Identify the policy, routing and metric scope that a call reads under."""
         datasource = self._query_datasource()
         config = configured_datasource(self.agent_config, datasource)
         warehouse = resolve_datasource_impersonation(config, datasource, current_db_impersonation())
@@ -623,7 +601,7 @@ class SemanticTools:
         if grouped is not None and (
             datasource not in grouped or datasource not in self.agent_config.services.datasources
         ):
-            raise ValueError(f"Datasource '{datasource}' is outside the subject scope.")
+            raise _outside_scope(datasource)
         identity = [
             native_scope,
             datasource if grouped is not None or warehouse is not None else None,
@@ -639,55 +617,6 @@ class SemanticTools:
             condition = self.metric_rag._sub_agent_filter
             identity.extend((self._metric_scope_key, build_where(condition) if condition is not None else ""))
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-
-    def _cache_query_metrics_result(
-        self,
-        columns: List[str],
-        data: Any,
-        metadata: Mapping[str, Any],
-        *,
-        metric_names: List[str],
-        authorized_scope: Optional[str] = None,
-        execution_datasource: Optional[str] = None,
-    ) -> Optional[str]:
-        if data is None:
-            return None
-        scope = self._query_cache_scope(
-            metadata["_policy_scope"] if "_policy_scope" in metadata else self._policy_cache_scope()
-        )
-        if authorized_scope is not None and scope != authorized_scope:
-            raise ValueError("Configured metric scope changed while the query was running; retry in the current scope.")
-
-        cache_key = f"query_metrics:{secrets.token_urlsafe(12)}"
-        self._query_metrics_result_cache[cache_key] = {
-            "policy_scope": scope,
-            "metric_names": tuple(metric_names),
-            "datasource": execution_datasource or self._query_datasource(),
-            "columns": list(columns),
-            "row_count": self._query_data_row_count(data),
-            "data": data,
-            "metadata": dict(metadata),
-        }
-        while len(self._query_metrics_result_cache) > self.MAX_QUERY_METRICS_RESULT_CACHE_SIZE:
-            self._query_metrics_result_cache.popitem(last=False)
-        return cache_key
-
-    def _cached_query_scope_is_current(self, cached: Mapping[str, Any]) -> bool:
-        try:
-            if cached["datasource"] != self._query_datasource():
-                return False
-            if cached["policy_scope"] != self._query_cache_scope(self._policy_cache_scope()):
-                return False
-            return self._check_metric_scope(list(cached["metric_names"])) is None
-        except (DatusException, ValueError):
-            return False
-
-    def get_cached_query_metrics_result(self, cache_key: str) -> Optional[dict]:
-        """The rows of an executed query, for the program that compares them."""
-        cached = self._query_metrics_result_cache.get(cache_key)
-        if cached is None or not self._cached_query_scope_is_current(cached):
-            return None
-        return cached
 
     # ==================== For the program ====================
 
@@ -1196,11 +1125,10 @@ class SemanticTools:
     ) -> FuncToolResult:
         """Run or, with ``dry_run``, compile a metric query for the program.
 
-        Not the agent's ``query_metrics``: that one is the engine's. A run answers with the
-        ``result_id`` its rows are kept under (``get_cached_query_metrics_result``), a compile
-        with ``result["metadata"]["sql"]``.
+        Not the agent's ``query_metrics``: that one is the engine's. The result has the
+        ``columns``, the rows as ``data``, and in ``metadata`` the ``sql``.
         """
-        if error := self._check_authoring_target("query_metrics"):
+        if error := self._check_authoring_target():
             return error
         authorized_scope = None
         try:
@@ -1209,7 +1137,7 @@ class SemanticTools:
                 or self._grouped_subjects() is not None
                 or getattr(self, "_target_revision_provider", None) is not None
             ):
-                authorized_scope = self._query_cache_scope(self._policy_cache_scope())
+                authorized_scope = self._scope_identity(self._current_policy_scope())
         except Exception as exc:
             logger.warning("Could not capture configured metric scope: %s", exc)
             return FuncToolResult(success=0, error="Configured metric scope could not be verified.")
@@ -1314,26 +1242,11 @@ class SemanticTools:
             if context_filter:
                 runtime_query_kwargs["context_filter"] = context_filter
             execution_context = self._query_execution_context(runtime)
-            datasource = execution_context.get("datasource") or self._query_datasource()
             compile_or_query = runtime.compile_for_sql_execution if external_sql_execution else runtime.query_metrics
             result = _run_async(compile_or_query(**runtime_query_kwargs))
             scope_error = self._query_scope_error(metrics, authorized_scope)
             if scope_error is not None:
                 return scope_error
-            if not dry_run:
-                cached_id = self._cache_query_metrics_result(
-                    result.columns,
-                    result.data,
-                    result.metadata or {},
-                    authorized_scope=authorized_scope,
-                    metric_names=metrics,
-                    execution_datasource=datasource,
-                )
-                rows = self._query_data_row_count(result.data)
-                return FuncToolResult(
-                    execution_context=execution_context, result={"result_id": cached_id, "row_count": rows}
-                )
-
             # What cannot be written as JSON is of no use to the caller either.
             safe_metadata = {}
             for k, v in (result.metadata or {}).items():
@@ -1347,7 +1260,7 @@ class SemanticTools:
                 result_dict["metadata"] = safe_metadata
 
             tool_result = FuncToolResult(execution_context=execution_context, result=result_dict)
-            if self.generation_evidence:
+            if self.generation_evidence and dry_run:
                 self.generation_evidence.record_metric_dry_run(
                     metrics,
                     tool_result,
@@ -1374,7 +1287,7 @@ class SemanticTools:
             )
 
     def _query_scope_error(self, metrics: List[str], authorized_scope: Optional[str]) -> Optional[FuncToolResult]:
-        if authorized_scope is not None and self._query_cache_scope(self._policy_cache_scope()) != authorized_scope:
+        if authorized_scope is not None and self._scope_identity(self._current_policy_scope()) != authorized_scope:
             scope = (
                 "Semantic model target or metric scope"
                 if getattr(self, "_target_revision_provider", None) is not None
@@ -1390,7 +1303,6 @@ class SemanticTools:
         self,
         scope: Literal["all", "semantic_model"] = "all",
         semantic_model_name: str = "",
-        semantic_model_file: str = "",
     ) -> FuncToolResult:
         """Check the saved models and record what publishing them needs to know.
 
@@ -1400,9 +1312,8 @@ class SemanticTools:
         Args:
             scope: ``semantic_model`` checks models before they have metrics; ``all`` expects some.
             semantic_model_name: The model to check, where a data source has several.
-            semantic_model_file: The model's file, in a semantic authoring session.
         """
-        if error := self._check_authoring_target("validate_semantic", semantic_model_file=semantic_model_file):
+        if error := self._check_authoring_target():
             return error
         scope = normalize_null(scope) or "all"
         semantic_model_name = str(normalize_null(semantic_model_name) or "").strip()

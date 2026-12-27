@@ -230,7 +230,7 @@ class DosiTools:
         if not tool.read_only or tool.group not in (DOSI_TOOL_GROUPS if named else self.groups):
             return FuncToolResult(success=0, error=f"This agent does not have the tool {tool.name}.")
         requested = arguments.get("datasource")
-        if refused := host._check_authoring_target(tool.name, requested if isinstance(requested, str) else None):
+        if refused := host._check_authoring_target(requested if isinstance(requested, str) else None):
             return refused
 
         session = host._query_datasource()

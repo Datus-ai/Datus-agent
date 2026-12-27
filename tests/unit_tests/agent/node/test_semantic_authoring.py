@@ -11,7 +11,6 @@ from datus.agent.node import semantic_authoring
 from datus.agent.node.semantic_authoring import (
     discover_osi_semantic_models,
     plan_osi_semantic_model_target,
-    required_authoring_skills,
     validate_osi_authoring_document,
 )
 
@@ -87,34 +86,6 @@ semantic_model:
     assert [(entry["semantic_model_name"], entry["artifact_sha256"]) for entry in inventory["models"]] == [
         ("orders", hashlib.sha256(content).hexdigest())
     ]
-
-
-def test_dosi_prompt_uses_engine_owned_contract(monkeypatch):
-    from datus.tools.semantic_tools.dosi import authoring_spec, engine
-
-    monkeypatch.setattr(authoring_spec, "compact_authoring_spec_text", lambda dialect: f"core dialect: {dialect}")
-    monkeypatch.setattr(authoring_spec, "authoring_overview_text", lambda: "engine contract")
-    monkeypatch.setattr(engine, "datus_extension_version", lambda: "1.8")
-    rendered = semantic_authoring.render_required_authoring_skill(
-        "dosi-semantic-authoring", 'extension version: "<datus_extension_version>"', include_osi_core=True
-    )
-    assert 'extension version: "1.8"' in rendered
-    assert "core dialect: <osi_dialect>" in rendered
-    assert "engine contract" in rendered
-
-
-def test_dosi_prompt_snapshot_includes_engine_and_core_contract_digests(monkeypatch):
-    from datus.tools.semantic_tools.dosi import authoring_spec, engine
-
-    monkeypatch.setattr(authoring_spec, "authoring_spec_text", lambda dialect: f"core {dialect}")
-    monkeypatch.setattr(authoring_spec, "datus_extension_authoring_spec_digest", lambda: "sha256:contract")
-    monkeypatch.setattr(engine, "datus_extension_version", lambda: "1.8")
-    core_digest = hashlib.sha256(b"core <osi_dialect>").hexdigest()
-    assert semantic_authoring.authoring_prompt_snapshot_meta(_agent_config(), "semantic_modeling") == {
-        "datus_extension_version": "1.8",
-        "datus_authoring_contract_digest": "sha256:contract",
-        "osi_core_authoring_spec_digest": f"sha256:{core_digest}",
-    }
 
 
 def test_osi_target_explicit_name_wins_over_domain_and_existing_fact(tmp_path):
@@ -315,22 +286,6 @@ def test_osi_target_refuses_to_reuse_an_occupied_filename_with_a_different_model
 
     assert target["ambiguous"] is True
     assert "already occupied" in target["reason"]
-
-
-def test_semantic_modeling_required_skills_are_dosi_native():
-    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
-
-    node = SemanticModelingAgenticNode.__new__(SemanticModelingAgenticNode)
-    node.agent_config = _agent_config()
-    assert node._get_required_skills() == ["dosi-semantic-authoring"]
-    assert required_authoring_skills(None, "semantic_modeling") == "dosi-semantic-authoring"
-
-
-def test_semantic_authoring_base_configuration_is_neutral():
-    from datus.agent.node.semantic_authoring_agentic_node import SemanticAuthoringAgenticNode
-
-    assert SemanticAuthoringAgenticNode.NODE_NAME == "semantic_authoring"
-    assert SemanticAuthoringAgenticNode.INCLUDE_OSI_CORE_SPEC is False
 
 
 @pytest.mark.asyncio

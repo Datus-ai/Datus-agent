@@ -86,7 +86,6 @@ execution:
         - tests/unit_tests/tools/func_tool/test_report_artifact_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_discovery_tools.py
         - tests/unit_tests/tools/func_tool/test_semantic_tools.py
-        - tests/unit_tests/tools/func_tool/test_semantic_verification_tools.py
         - tests/unit_tests/tools/func_tool/test_sub_agent_task_tool.py
         - tests/unit_tests/tools/mcp_tools/test_mcp_registration.py
         - tests/unit_tests/tools/registry/test_capabilities.py

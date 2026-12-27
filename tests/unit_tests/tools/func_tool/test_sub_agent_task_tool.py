@@ -1020,7 +1020,6 @@ class TestConvertToFuncResult:
             "response": "Choose the intended semantic model.",
             "semantic_models": [],
             "tokens_used": 73,
-            "business_validation": [],
             "session_id": "semantic_modeling_session_blocked01",
             **({"plan_path": plan_path} if plan_path is not None else {}),
         }
@@ -3552,7 +3551,6 @@ async def test_task_delegation_reviews_plans_through_the_parent_session(task_too
 def test_semantic_result_keeps_host_validation_and_reconciliation(task_tool, outcome):
     """The parent receives structured host evidence for authored, reused and failed outcomes."""
     evidence = {
-        "business_validation": {"status": "passed", "checks": ["native_month_of_year"]},
         "validation": {"status": "passed"},
         "reconciliation": {"success": True},
     }

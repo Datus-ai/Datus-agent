@@ -178,7 +178,7 @@ def _revenue_metric() -> dict:
         "nonportable_extensions": [
             {
                 "vendor_name": "DATUS",
-                "data": {"v": "1.4", "dataset": "orders", "subject_path": ["sales", "orders"]},
+                "data": {"v": "1.4", "subject_path": ["sales", "orders"]},
             }
         ],
     }
@@ -294,29 +294,27 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
 
 @pytest.mark.acceptance
 @pytest.mark.asyncio
-async def test_repeated_missing_target_stops_openai_compatible_model_stream(
-    tmp_path, monkeypatch, restore_storage_defaults
-):
+async def test_repeated_refusal_stops_openai_compatible_model_stream(tmp_path, monkeypatch, restore_storage_defaults):
     """Stop a real SDK run at the tool failure cap and release its model stream."""
     with isolated_connectors(), ModelServer().running() as server:
         config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)
         config.workflow_permission_profile = "dangerous"
-        check = {
-            "name": "Revenue",
-            "metric": "revenue",
-            "reference_sql": "SELECT SUM(amount) AS revenue FROM orders",
-            "reference_column": "revenue",
+        plan = {
+            "model_name": "orders_model",
+            "semantic_model_file": "subject/semantic_models/orders/orders_model.yml",
+            "plan_json": {},
         }
-        server.enqueue(*(tool_call("verify_semantic_outputs", {"checks": [check]}, f"verify_{i}") for i in range(4)))
+        server.enqueue(
+            tool_call("write_semantic_model_plan_file", plan, "plan"),
+            *(tool_call("query_metrics", {"metrics": ["revenue"]}, f"query_{i}") for i in range(4)),
+        )
         node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
-        node.input = SemanticNodeInput(user_message="Verify the selected semantic model.")
+        node.input = SemanticNodeInput(user_message="Create the orders model.")
         try:
             actions = [action async for action in node.execute_stream(ActionHistoryManager())]
-            assert len(server.requests) == 4
+            assert len(server.requests) == 5
             assert actions[-1].status == ActionStatus.FAILED
-            assert actions[-1].output["status"] == "blocked"
-            assert actions[-1].output["blocker_code"] == "semantic_model_required"
-            assert "list_existing_osi_semantic_models" in actions[-1].output["response"]
+            assert "Write the planned semantic model" in actions[-1].output["response"]
         finally:
             await node.aclose()
 

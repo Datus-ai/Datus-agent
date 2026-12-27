@@ -351,11 +351,6 @@
       "companion_of": null,
       "direct_call": false
     },
-    "semantic_tools.verify_semantic_outputs": {
-      "access": "read",
-      "companion_of": null,
-      "direct_call": true
-    },
     "semantic_tools.write_semantic_model_plan_file": {
       "access": "write",
       "companion_of": null,

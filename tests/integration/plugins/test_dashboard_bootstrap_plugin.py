@@ -479,8 +479,7 @@ def _query_metric_total(semantic, name: str) -> float:
 
     result = semantic.query_metrics(metrics=[name])
     assert result.success == 1, result.error
-    kept = semantic.get_cached_query_metrics_result(result.result["result_id"])
-    (row,) = kept["data"]
+    (row,) = result.result["data"]
     return float(row[name])
 
 

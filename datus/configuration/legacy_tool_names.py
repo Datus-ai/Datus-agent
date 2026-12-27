@@ -37,6 +37,8 @@ REPLACED_TOOLS: Dict[str, Tuple[str, ...]] = {
     "semantic_tools.validate_semantic": ("semantic_tools.validate",),
     # Read the rest of a kept query result. An answer now says how to ask for less.
     "semantic_tools.get_query_metrics_result": (),
+    # Compared a metric with a reference query. The modeling agent now compares with its query tools.
+    "semantic_tools.verify_semantic_outputs": (),
 }
 
 _warned: Set[Tuple[str, str]] = set()

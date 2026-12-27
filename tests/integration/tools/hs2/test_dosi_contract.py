@@ -70,8 +70,7 @@ def test_query_metrics_contract(hs2_tool, case):
         time_granularity=next(iter(grains), None),
     )
     assert result.success == 1, result.error
-    kept = tool.get_cached_query_metrics_result(result.result["result_id"])
-    columns = kept["columns"]
-    rows = [["" if row[name] is None else str(row[name]) for name in columns] for row in kept["data"]]
+    columns = result.result["columns"]
+    rows = [["" if row[name] is None else str(row[name]) for name in columns] for row in result.result["data"]]
     compare(case["expected"], columns, rows, csv_values=True)
     record["status"] = "passed"

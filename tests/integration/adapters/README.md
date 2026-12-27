@@ -28,8 +28,7 @@ ADAPTERS_TIDB=1 uv run --no-sync pytest tests/integration/adapters/test_tidb.py
 ADAPTERS_TRINO=1 uv run --no-sync pytest tests/integration/adapters/test_trino.py
 ```
 
-Hive and HANA have separate manual tests for Dosi, HS2, semantic verification
-and chat. Choose the command for the environment you have prepared.
+Hive and HANA have separate manual tests for Dosi, HS2 and chat. Choose the command for the environment you have prepared.
 
 ```bash
 # Set DOSI_TEST_HIVE_CONNECTIONS to the profile file and DOSI_TEST_HIVE_CONNECTION to its entry.
@@ -37,8 +36,7 @@ uv run --no-sync pytest tests/integration/tools/test_dosi_hive.py
 # Select the HS2 environment with HS2_TEST_PROFILE.
 uv run --no-sync pytest tests/integration/tools/hs2/
 # Configure HANA_HOST, HANA_PORT, HANA_USER, HANA_PASSWORD, the ODBC driver and chat model credentials.
-uv run --no-sync pytest tests/integration/tools/test_hana_semantic_verification.py \
-  tests/integration/agent/test_hana_chat_agentic.py
+uv run --no-sync pytest tests/integration/agent/test_hana_chat_agentic.py
 ```
 
 ### PostgreSQL

@@ -1455,41 +1455,6 @@ async def test_validate_semantic_rejects_missing_requested_metric(make_runtime):
 
 
 @pytest.mark.asyncio
-async def test_validate_semantic_returns_structured_invalid_yaml_issue(make_runtime, model_file):
-    model_file.write_text("datasets: [\n")
-
-    result = await make_runtime().validate_semantic()
-
-    assert result.valid is False
-    assert len(result.issues) == 1
-    assert "invalid_yaml" in result.issues[0].message
-
-
-@pytest.mark.asyncio
-async def test_validate_semantic_rejects_legacy_window_hints(make_runtime, model_file):
-    model_file.write_text(
-        """
-version: 0.2.0.dev0
-name: orders_model
-datasets: []
-metrics:
-  - name: legacy_revenue
-    expression:
-      dialects: [{dialect: ANSI_SQL, expression: 'SUM(orders.amount)'}]
-    custom_extensions:
-      - vendor_name: DATUS
-        data: '{\"grain_to_date\":\"year\",\"window_aggregation\":\"sum\"}'
-""".lstrip()
-    )
-
-    result = await make_runtime().validate_semantic()
-
-    assert result.valid is False
-    assert len(result.issues) == 1
-    assert "legacy_window_hint" in result.issues[0].message
-
-
-@pytest.mark.asyncio
 async def test_validate_semantic_supports_targeted_single_model(make_runtime, model_file):
     model_file.write_text("version: '0.2.0.dev0'\nname: activity_management\n")
     runtime = make_runtime()
