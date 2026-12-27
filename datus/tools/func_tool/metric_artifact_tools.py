@@ -401,7 +401,7 @@ class MetricArtifactToolsMixin:
     ) -> FuncToolResult:
         """Save a report using ONE existing metric, never authored SQL.
 
-        query: metric {path, name}, dimensions, time_start/time_end,
+        query: metric {name}, dimensions, time_start/time_end,
         time_granularity, filters [{dimension, op, value}], order_by, limit,
         metric_params. Use get_metric to inspect capabilities first.
         Returns complete-result data_ref, columns and a small row preview.
@@ -434,7 +434,11 @@ class MetricArtifactToolsMixin:
     ) -> FuncToolResult:
         """Persist a metric recipe and query result, then refresh the manifest timestamp."""
         from datus.api.services.dashboard_service import _validate_params
-        from datus.tools.func_tool._visual_artifact_helpers import staged_query_files, touch_manifest_after_save
+        from datus.tools.func_tool._visual_artifact_helpers import (
+            staged_query_files,
+            touch_manifest_after_save,
+            with_metric_paths,
+        )
         from datus.tools.func_tool.report_artifact_tools import _MAX_QUERY_BYTES, _atomic_write_text
 
         kind = "dashboard" if params is not None else "report"
@@ -446,7 +450,8 @@ class MetricArtifactToolsMixin:
                 success=0, error="semantic tools unavailable; inspect metric configuration before saving"
             )
         try:
-            request = MetricQueryRequest.model_validate(query)
+            [metric] = with_metric_paths([query.get("metric")], self._semantic_tools)
+            request = MetricQueryRequest.model_validate({**query, "metric": metric})
             declarations = [TemplateParamDecl.model_validate(item) for item in params or []]
             if len({item.name for item in declarations}) != len(declarations):
                 raise ValueError("duplicate parameter declaration")

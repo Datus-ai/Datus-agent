@@ -92,7 +92,7 @@ class AgentSpec(BaseModel):
     @field_validator("tools")
     @classmethod
     def rename_replaced_tools(cls, value: list[str], info: ValidationInfo) -> list[str]:
-        return expand_replaced_tools(str(info.data.get("name") or ""), value)
+        return expand_replaced_tools(str(info.data.get("name") or ""), value, configurable=True)
 
     @field_validator("tools", "skills")
     @classmethod

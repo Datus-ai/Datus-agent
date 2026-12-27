@@ -59,8 +59,11 @@ def _warn_once(node_name: str, old: str, new: Tuple[str, ...]) -> None:
     )
 
 
-def expand_replaced_tools(node_name: str, tools: Any) -> Any:
+def expand_replaced_tools(node_name: str, tools: Any, *, configurable: bool = False) -> Any:
     """``tools`` with every replaced name swapped for its successors.
+
+    ``configurable`` marks the list of an agent of that type. It may name a tool
+    without its category, and when it is empty it selects nothing.
 
     ``tools`` is a ``tools`` value as configured: a comma-separated string, or
     a list whose strings may each hold several comma-separated names; a string
@@ -74,8 +77,11 @@ def expand_replaced_tools(node_name: str, tools: Any) -> Any:
         entries = list(tools)
     else:
         return tools
+    replaced = dict(REPLACED_TOOLS)
+    if configurable:
+        replaced.update({old.partition(".")[2]: new for old, new in REPLACED_TOOLS.items()})
     names = [name.strip() for entry in entries if isinstance(entry, str) for name in entry.split(",")]
-    if not any(name in REPLACED_TOOLS for name in names):
+    if not any(name in replaced for name in names):
         return tools
     expanded: List[Any] = []
     for entry in entries:
@@ -84,15 +90,15 @@ def expand_replaced_tools(node_name: str, tools: Any) -> Any:
             continue
         for item in entry.split(","):
             name = item.strip()
-            successors = REPLACED_TOOLS.get(name)
+            successors = replaced.get(name)
             if successors is None:
                 if name:
                     expanded.append(name)
                 continue
             _warn_once(node_name or "<unnamed>", name, successors)
             expanded.extend(successors)
-    if not expanded:
-        # An empty list would select the defaults of most agents, which is more than was asked for.
+    if not expanded and not configurable:
+        # An empty list would select the defaults of the other agents, which is more than was asked for.
         return tools
     seen: Set[str] = set()
     unique: List[Any] = []

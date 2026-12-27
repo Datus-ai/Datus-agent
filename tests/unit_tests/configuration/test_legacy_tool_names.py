@@ -85,8 +85,35 @@ def test_the_names_before_the_engines_own_tools(tools, expanded, warnings_logged
     assert len(warnings_logged) == 1
 
 
-def test_a_plugin_agents_tools_are_renamed():
-    assert AgentSpec(name="modeler", tools=["semantic_tools.validate_semantic"]).tools == ["semantic_tools.validate"]
+@pytest.mark.parametrize(
+    "tools, expanded",
+    [
+        (["semantic_tools.validate_semantic"], ["semantic_tools.validate"]),
+        # Such an agent may name a tool without its category.
+        (["validate_semantic"], ["semantic_tools.validate"]),
+        (
+            ["query_metrics", "attribution_analyze"],
+            ["query_metrics", "semantic_tools.attribute_metrics", "semantic_tools.attribute_dimensions"],
+        ),
+        (["query_metrics", "get_query_metrics_result"], ["query_metrics"]),
+        # It has no default tools: an empty list is one that selects nothing.
+        (["get_query_metrics_result"], []),
+        (["semantic_tools.get_query_metrics_result"], []),
+    ],
+)
+def test_the_tools_of_a_configurable_agent_are_renamed(tools, expanded, tmp_path):
+    config = AgentConfig(
+        nodes={},
+        models={},
+        home=str(tmp_path / "h"),
+        skip_init_dirs=True,
+        agentic_nodes={"modeler": {"node_class": "configurable", "tools": tools}},
+    )
+    for spec in (
+        AgentSpec(name="modeler", tools=tools),
+        AgentSpec.from_node_config("modeler", config.sub_agent_config("modeler")),
+    ):
+        assert spec.tools == expanded
 
 
 @pytest.mark.parametrize(

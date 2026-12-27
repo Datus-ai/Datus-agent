@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 from copy import copy
-from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, List, Literal, Optional
 
 from agents import Tool
 
@@ -36,6 +36,9 @@ from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS
 from datus.tools.registry.subagent_policy import ASK_METRICS_DEFAULT_TOOLS
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
+
+if TYPE_CHECKING:
+    from datus.agent.workflow import Workflow
 
 logger = get_logger(__name__)
 
@@ -550,6 +553,11 @@ class AskMetricsAgenticNode(AgenticNode):
     def _extra_prompt_context(self) -> Dict[str, Any]:
         """Template variables a specialised metric agent adds to the shared context."""
         return {}
+
+    def update_context(self, workflow: "Workflow") -> Dict:
+        """The answer is text. No later node may take the SQL of an earlier one for it."""
+        workflow.context.outdated_sql_contexts = len(workflow.context.sql_contexts)
+        return super().update_context(workflow)
 
     def _build_success_result(self, ctx: StreamRunContext) -> AskMetricsNodeResult:
         response_content = ctx.response_content

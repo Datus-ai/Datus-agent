@@ -224,3 +224,15 @@ class TestInlineMapping:
         [info] = runtime.ontology_info()
         assert info["name"] == "MiniFlights"
         assert info["mappings"] == ["mini_flights_mapping"]
+
+    @pytest.mark.parametrize("groups", [ONTOLOGY_GROUPS, ("browse", "query")], ids=["ontology", "metrics"])
+    def test_an_agent_asks_the_model_in_the_mapping(self, inline_tools, groups):
+        tools = _tools(inline_tools.agent_config, tool_groups=groups)
+        offered = {tool.name for tool in tools.available_tools()}
+        assert {"list_metrics", "query_metrics"} <= offered
+        assert ("describe_concept" in offered) == ("ontology" in groups)
+        answer = tools.engine_tools().call(
+            "query_metrics",
+            {"metrics": ["airport_average_departure_delay"], "group_by": ["Flight.departs_from.code"]},
+        )
+        assert {code: float(delay) for code, delay in _rows(answer)} == {"ATL": 16, "DCA": 20, "ORD": 30, "SFO": 32}

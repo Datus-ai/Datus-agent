@@ -78,6 +78,25 @@ async def test_a_configured_agent_has_the_tools_it_names(real_agent_config, scop
         await node.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools, expected",
+    [
+        (["query_metrics", "attribution_analyze"], {"query_metrics", "attribute_metrics", "attribute_dimensions"}),
+        (["get_query_metrics_result"], set()),
+    ],
+)
+async def test_a_configured_agent_starts_with_the_names_of_earlier_tools(real_agent_config, tools, expected):
+    datasource = {"datasource": real_agent_config.current_datasource}
+    node = build(real_agent_config, "reader", node_class="configurable", tools=tools, scoped_context=datasource)
+    node.input = create_node_input("What was the revenue?", node)
+    try:
+        await node._before_stream(SimpleNamespace(user_input=node.input))
+        assert {tool.name for tool in node.tools} == expected
+    finally:
+        await node.aclose()
+
+
 @pytest.fixture
 def scans(monkeypatch):
     """The threads that listed the engine's tools, which reads the files of the project."""

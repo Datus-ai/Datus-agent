@@ -1131,6 +1131,23 @@ class SemanticTools:
                 found.append((str(row["name"]).strip(), subject_path))
         return found
 
+    def metric_subject_path(
+        self, name: str, path: Optional[List[str]] = None, datasource: str = ""
+    ) -> Optional[List[str]]:
+        """Where the KB files a metric of a data source. ``path`` chooses between several of one name."""
+        host = self._for_datasource(datasource) if datasource else self
+        wanted = normalize_metric_name(name)
+        rows = host._metric_subject_rows()
+        found = sorted({tuple(subject) for metric, subject in rows if normalize_metric_name(metric) == wanted})
+        if len(found) <= 1:
+            return list(found[0]) if found else None
+        if tuple(path or ()) in found:
+            return list(path)
+        raise ValueError(
+            f"data source {host._query_datasource()!r} has several metrics named {name!r}: give the `path` of one, "
+            f"{', '.join(json.dumps(subject, ensure_ascii=False) for subject in found)}"
+        )
+
     def metric_record(self, name: str, path: Optional[List[str]] = None) -> FuncToolResult:
         """One metric as a structured record, for callers that store or check it
         (metric artifacts, insight snapshots) rather than an agent reading it:
@@ -1149,7 +1166,7 @@ class SemanticTools:
             return FuncToolResult(success=0, error=f"Failed to get metric detail: {str(e)}")
         record = {key: value for key, value in detail.items() if key not in ("measures", "explicit_measure")}
         try:
-            subject_path = self._metric_subject_paths().get(normalize_metric_name(name))
+            subject_path = self.metric_subject_path(name, path)
         except Exception as exc:
             logger.warning("metric_record could not read the KB subject path for %s: %s", name, exc)
             subject_path = None

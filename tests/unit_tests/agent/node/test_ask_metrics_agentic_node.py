@@ -207,8 +207,10 @@ class TestAskMetricsAgenticNode:
     def test_a_workflow_gets_no_rows_from_the_answer(self, real_agent_config, mock_llm_create, monkeypatch):
         """No query of the agent stands for its answer: a later node that needs rows is told so."""
         from datus.agent.node import ask_metrics_agentic_node as module
+        from datus.agent.node.output_node import OutputNode
         from datus.agent.workflow import Workflow
         from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeResult
+        from datus.schemas.node_models import SQLContext, SqlTask
         from datus.utils.exceptions import DatusException
 
         warnings = []
@@ -218,12 +220,18 @@ class TestAskMetricsAgenticNode:
 
         query = {"action_type": "query_metrics", "status": "success", "output": {"result": "rows: 1\n\nrevenue\n7"}}
         node.result = AskMetricsNodeResult(success=True, response="7", action_history=[query])
-        workflow = MagicMock(spec=Workflow)
-        workflow.context = MagicMock(sql_contexts=[])
-        assert node.update_context(workflow)["success"]
-        assert workflow.context.sql_contexts == []
-        with pytest.raises(DatusException, match="answers in text, such as ask_metrics, leaves no SQL and no rows"):
-            Workflow.get_last_sqlcontext(workflow)
+        task = SqlTask(id="1", task="What was the revenue?", database_name="db")
+        workflow = Workflow("answer", task, agent_config=real_agent_config)
+        output = OutputNode("output", "Output", "output", agent_config=real_agent_config)
+        for earlier in ([], [SQLContext(sql_query="SELECT 999", sql_return="n\n999", row_count=1)]):
+            workflow.context.sql_contexts = earlier
+            assert node.update_context(workflow)["success"]
+            assert workflow.context.sql_contexts == earlier
+            with pytest.raises(DatusException, match="answers in text, such as ask_metrics, leaves no SQL and no rows"):
+                output.setup_input(workflow)
+        workflow.context.sql_contexts.append(SQLContext(sql_query="SELECT 5", sql_return="n\n5", row_count=1))
+        output.setup_input(workflow)
+        assert (output.input.gen_sql, output.input.sql_result) == ("SELECT 5", "n\n5")
 
     def test_prompt_names_no_parameter_of_the_engines_tools(self, real_agent_config, mock_llm_create):
         node, _, _ = _make_node(real_agent_config, tree={"Sales": {"Orders": {"metrics": ["revenue"]}}})

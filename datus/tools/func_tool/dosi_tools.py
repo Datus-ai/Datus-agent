@@ -30,9 +30,12 @@ from datus.tools.registry.contracts import registered_function_tool
 from datus.tools.registry.dosi_catalog import DOSI_TOOL_FAMILY, DOSI_TOOL_GROUPS, DosiTool, dosi_tools
 from datus.tools.semantic_tools.dosi.engine import (
     engine_connection,
+    has_model_files,
     load_binding,
+    plan_ontologies,
     resolve_dosi_impersonation,
     resolve_model_files,
+    resolve_ontology_files,
 )
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.utils.exceptions import DatusException
@@ -152,8 +155,11 @@ class DosiTools:
         """The project's models as ``target`` reads them, over the connections of this agent."""
         config = target._dosi_config(target._runtime_db_context())
         options: dict[str, Any] = {}
-        if config.semantic_model_path:
-            models, folder = config.semantic_model_path, os.path.dirname(config.semantic_model_path)
+        model = config.semantic_model_path
+        if not model and len(self._visible_datasources(self._host)) == 1:
+            model = _inline_model(target, config)
+        if model:
+            models, folder = model, os.path.dirname(model)
             options["datasource"] = config.datasource
         else:
             models = folder = os.path.dirname(config.semantic_models_path)
@@ -298,6 +304,16 @@ def _only_metrics(tool: DosiTool, host: SemanticTools) -> Optional[list[str]]:
     if defined is None:
         raise SemanticCoreException(f"The metrics of data source {host._query_datasource()!r} cannot be read.")
     return sorted(defined)
+
+
+def _inline_model(host: SemanticTools, config: DosiConfig) -> Optional[str]:
+    """The mapping that carries the only model of a data source without model files."""
+    allowed = host._path_allowed
+    if not config.ontology_dir or has_model_files(config, path_allowed=allowed):
+        return None
+    files = [path for path in resolve_ontology_files(config) if allowed is None or allowed(Path(path).resolve())]
+    bindings, _ = plan_ontologies([], files, config.semantic_models_path, path_allowed=allowed)
+    return next(iter(bindings)) if len(bindings) == 1 else None
 
 
 def _unreadable(host: SemanticTools, config: DosiConfig) -> Optional[str]:

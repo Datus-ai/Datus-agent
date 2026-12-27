@@ -279,44 +279,50 @@ class TestPromptAndResult:
         assert result.response == "answer"
 
 
-@pytest.mark.parametrize(
-    "tools, reads_project",
-    [
-        (None, False),
-        ("semantic_tools.*,filesystem_tools.read_file", False),
-        ("semantic_tools.*,filesystem_tools.*", True),
-    ],
-)
-def test_read_file_opens_the_files_of_loaded_skills(real_agent_config, mock_llm_create, tmp_path, tools, reads_project):
-    """Only a configuration that grants more of the file tools lets the agent read the project."""
+@pytest.fixture
+def skilled_reader(real_agent_config, mock_llm_create, tmp_path):
+    """An agent with two skills, one of which holds a link out of its folder, in a project with a private file."""
     from datus.agent.node.node_factory import create_interactive_node
     from datus.tools.skill_tools.skill_config import SkillConfig
 
+    skills = tmp_path / "skills"
     for name in ("guidance", "other"):
-        directory = tmp_path / "skills" / name
-        (directory / "references").mkdir(parents=True)
-        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Guide\n---\nRead references/more.md.\n")
-        (directory / "references/more.md").write_text(f"more of {name}")
-    project = Path(real_agent_config.project_root)
-    (project / "private.csv").write_text("salary")
-    (tmp_path / "skills/guidance/references/link.md").symlink_to(project / "private.csv")
-    real_agent_config.skills_config = SkillConfig(directories=[str(tmp_path / "skills")])
-    config = {"node_class": "ontology_analyst", "skills": "guidance,other"}
-    real_agent_config.agentic_nodes["reader"] = {**config, "tools": tools} if tools else config
-    node = create_interactive_node("reader", real_agent_config, execution_mode="workflow")
-    reader = next(tool for tool in node.tools if tool.name == "read_file")
+        (skills / name / "references").mkdir(parents=True)
+        (skills / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Guide\n---\nRead more.md.\n")
+        (skills / name / "references/more.md").write_text(f"more of {name}")
+    private = Path(real_agent_config.project_root) / "private.csv"
+    private.write_text("salary")
+    (skills / "guidance/references/link.md").symlink_to(private)
+    real_agent_config.skills_config = SkillConfig(directories=[str(skills)])
 
-    def read(path):
-        return asyncio.run(reader.on_invoke_tool(None, json.dumps({"path": str(path)})))
+    def build(**tools):
+        config = {"node_class": "ontology_analyst", "skills": "guidance,other", **tools}
+        real_agent_config.agentic_nodes["reader"] = config
+        node = create_interactive_node("reader", real_agent_config, execution_mode="workflow")
+        reader = next(tool for tool in node.tools if tool.name == "read_file")
 
-    guide, other = (tmp_path / "skills" / name / "references/more.md" for name in ("guidance", "other"))
-    if not reads_project:
-        assert read(guide)["success"] == 0
+        def read(path):
+            return asyncio.run(reader.on_invoke_tool(None, json.dumps({"path": str(path)})))
+
+        return node, read
+
+    return build, skills, private
+
+
+@pytest.mark.parametrize("tools", [{}, {"tools": "semantic_tools.*,filesystem_tools.read_file"}])
+def test_read_file_opens_the_files_of_loaded_skills_only(skilled_reader, tools):
+    build, skills, private = skilled_reader
+    node, read = build(**tools)
+    guide = skills / "guidance/references/more.md"
+    assert "loaded skill" in read(guide)["error"]
     assert node.skill_func_tool.load_skill("guidance").success == 1
     assert read(guide)["result"] == "more of guidance"
-    for path in ("private.csv", project / "private.csv", tmp_path / "skills/guidance/references/link.md"):
+    for path in (private.name, private, skills / "guidance/references/link.md", skills / "other/references/more.md"):
         answer = read(path)
-        assert answer["success"] == int(reads_project), path
-        assert ("salary" in json.dumps(answer)) == reads_project
-    if not reads_project:
-        assert "loaded skill" in read(other)["error"]
+        assert "loaded skill" in answer["error"] and answer["result"] is None, path
+
+
+def test_a_configuration_that_grants_the_file_tools_grants_the_project(skilled_reader):
+    build, _, private = skilled_reader
+    _, read = build(tools="semantic_tools.*,filesystem_tools.*")
+    assert read(private.name)["result"] == "salary"

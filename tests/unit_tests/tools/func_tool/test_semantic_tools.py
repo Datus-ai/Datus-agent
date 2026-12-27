@@ -782,7 +782,7 @@ class TestMetricRecord:
 
         with (
             patch("datus.tools.func_tool.semantic_tools._run_async", side_effect=[detail, dimensions]),
-            patch.object(tool, "_metric_subject_paths", return_value={"revenue": ["Sales", "Orders"]}),
+            patch.object(tool, "_metric_subject_rows", return_value=[("revenue", ["Sales", "Orders"])]),
         ):
             result = tool.metric_record(name="revenue", path=["Sales", "Orders"])
 
@@ -801,7 +801,7 @@ class TestMetricRecord:
 
         with (
             patch("datus.tools.func_tool.semantic_tools._run_async", side_effect=[{"name": "revenue"}, []]),
-            patch.object(tool, "_metric_subject_paths", side_effect=RuntimeError("kb down")),
+            patch.object(tool, "_metric_subject_rows", side_effect=RuntimeError("kb down")),
         ):
             result = tool.metric_record(name="revenue")
 

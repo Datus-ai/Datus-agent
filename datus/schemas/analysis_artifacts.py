@@ -106,6 +106,15 @@ class SubjectAssetRef(BaseModel):
     )
 
 
+class NamedMetric(BaseModel):
+    """A metric as an agent names it. Where the subject library files it is looked up on save."""
+
+    name: str = Field(..., min_length=1, description="The metric's name.")
+    path: Optional[List[str]] = Field(
+        default=None, description="Subject-tree path. Only to choose between several metrics of one name."
+    )
+
+
 class SqlSourceSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: str = Field(min_length=1, max_length=2000)
