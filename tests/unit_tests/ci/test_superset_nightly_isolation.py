@@ -190,3 +190,36 @@ def test_cleanup_recognizes_each_superset_child_and_removes_only_its_project(tmp
         f"owned-superset-{suffix}|{compose}|down|-v|--remove-orphans"
         for suffix in ("bootstrap", "manifest", "shortcut")
     ]
+
+
+@pytest.mark.parametrize(
+    "tool,params,detail",
+    [
+        ("bash", {"command": "datus superset context export-dashboard --help"}, "command with help flag"),
+        ("bash", {"command": "datus superset context export-dashboard 42"}, "command without help flag"),
+        ("todo_write", {"text": "Avoid export-dashboard"}, "other parameters"),
+    ],
+)
+def test_manifest_gate_reports_export_references_without_dumping_arguments(tmp_path, tool, params, detail):
+    from tests.integration.plugins.test_dashboard_bootstrap_plugin import _assert_manifest_only
+
+    calls = [{"toolName": "bash", "toolParams": {"command": "datus superset context --help"}}]
+    _assert_manifest_only(calls, tmp_path)
+    calls.append({"toolName": tool, "toolParams": {**params, "token": "private-test-value"}})
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _assert_manifest_only(calls, tmp_path)
+    message = str(failure.value)
+    assert f"call #2 ({tool}, {detail})" in message
+    assert "private-test-value" not in message
+    assert "reference_sql=False, manifest.json=False" in message
+
+
+@pytest.mark.parametrize("output", ["reference_sql", "nested/manifest.json"])
+def test_manifest_gate_rejects_output_even_without_a_recorded_command(tmp_path, output):
+    from tests.integration.plugins.test_dashboard_bootstrap_plugin import _assert_manifest_only
+
+    path = tmp_path / output
+    path.parent.mkdir(exist_ok=True)
+    path.touch()
+    with pytest.raises(pytest.fail.Exception, match="unexpected output"):
+        _assert_manifest_only([], tmp_path)

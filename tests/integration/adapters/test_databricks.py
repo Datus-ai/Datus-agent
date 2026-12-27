@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.integration.adapters.databricks_session import connect_warehouse
 from tests.nightly_requirements import require_opt_in_env
 
 require_opt_in_env("ADAPTERS_DATABRICKS", "tests/integration/adapters/README.md")
@@ -36,16 +37,7 @@ def warehouse_config():
 def native_cursor(warehouse_config):
     from databricks import sql
 
-    with (
-        sql.connect(
-            server_hostname=warehouse_config.host,
-            http_path=warehouse_config.resolved_http_path(),
-            access_token=warehouse_config.access_token.get_secret_value(),
-            catalog=warehouse_config.catalog,
-            schema=warehouse_config.schema_name,
-        ) as conn,
-        conn.cursor() as cursor,
-    ):
+    with connect_warehouse(sql, warehouse_config) as conn, conn.cursor() as cursor:
         yield cursor
 
 

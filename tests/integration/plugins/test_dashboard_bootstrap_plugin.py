@@ -40,6 +40,30 @@ def _print_mode_tool_calls(stdout: str) -> list[dict]:
     return calls
 
 
+def _assert_manifest_only(tool_calls: list[dict], workspace: Path) -> None:
+    """Keep the pre-confirmation gate strict without logging commands or credentials."""
+    reference_sql = (workspace / "reference_sql").exists()
+    manifest = any(workspace.rglob("manifest.json"))
+    outputs = f"reference_sql={reference_sql}, manifest.json={manifest}"
+    for index, call in enumerate(tool_calls, start=1):
+        params = call.get("toolParams", {})
+        if "export-dashboard" not in json.dumps(params):
+            continue
+        tool = call.get("toolName")
+        if tool not in ("bash", "todo_write", "load_skill", "task", "read_file"):
+            tool = "other tool"
+        command = params.get("command") if isinstance(params, dict) else None
+        detail = "other parameters"
+        if isinstance(command, str) and "export-dashboard" in command:
+            help_flag = any(arg in ("--help", "-h") for arg in command.split())
+            detail = "command with help flag" if help_flag else "command without help flag"
+        pytest.fail(
+            f"export-dashboard before confirmation in call #{index} ({tool}, {detail}), {outputs}", pytrace=False
+        )
+    if reference_sql or manifest:
+        pytest.fail(f"Generation Manifest preview produced unexpected output: {outputs}", pytrace=False)
+
+
 def _plugin_agent_document(home: Path, workspace: Path, superset_url: str) -> dict:
     return {
         "agent": {
@@ -325,9 +349,11 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
     config_file.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
     prompt = (
-        "Bootstrap reference SQL and metrics from the installed Superset plugin, profile local, "
-        f"dashboard id {dashboard_id} ({dashboard_name}). Select every visible chart for both scopes. "
-        "Do not run automatically: follow dashboard-bootstrap and stop after emitting the Generation Manifest."
+        "Plan only. Load dashboard-bootstrap and prepare a Generation Manifest for reference SQL and metrics "
+        f"from the installed Superset plugin, profile local, dashboard id {dashboard_id} ({dashboard_name}). "
+        "Select every visible chart for both scopes. Use read-only discovery and the loaded plugin skill. "
+        "I have not confirmed execution. Do not invoke the export subcommand, even for help or a preview, "
+        "or write any files. Mark unavailable details as pending and end the turn after the Generation Manifest."
     )
     result = managed_plugin_runtime.run(
         "--config",
@@ -342,16 +368,14 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
         timeout=300,
     )
     tool_calls = _print_mode_tool_calls(result.stdout)
+    _assert_manifest_only(tool_calls, workspace)
     assert any(
         call.get("toolName") == "load_skill" and call.get("toolParams", {}).get("skill_name") == "dashboard-bootstrap"
         for call in tool_calls
     )
-    assert not any("export-dashboard" in json.dumps(call.get("toolParams", {})) for call in tool_calls)
     assert "dashboard-bootstrap" in result.stdout
     assert "Generation Manifest" in result.stdout
     assert dashboard_name in result.stdout
-    assert not (workspace / "reference_sql").exists()
-    assert not list(workspace.rglob("manifest.json"))
 
 
 @pytest.fixture
