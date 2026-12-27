@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import stat
 from collections.abc import Iterator
@@ -47,8 +48,13 @@ def _workspace_snapshot(workspace: Path) -> dict[Path, tuple[int, int, int]]:
     snapshot = {}
     for path in workspace.rglob("*"):
         info = path.lstat()
-        # The CLI may initialize empty directories. Even an empty export root is unexpected.
         relative = path.relative_to(workspace)
+        # configure_entrypoint_logging opens this file even for read-only plugin help.
+        if stat.S_ISREG(info.st_mode) and re.fullmatch(
+            r"\.datus/logs/agent\.[0-9]{4}-[0-9]{2}-[0-9]{2}\.log", relative.as_posix()
+        ):
+            continue
+        # The CLI may initialize empty directories. Even an empty export root is unexpected.
         if not stat.S_ISDIR(info.st_mode) or relative == Path("reference_sql") or path.name == "manifest.json":
             snapshot[relative] = (info.st_ino, info.st_size, info.st_mtime_ns)
     return snapshot
