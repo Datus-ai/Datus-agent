@@ -11,6 +11,8 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
@@ -40,11 +42,35 @@ def _print_mode_tool_calls(stdout: str) -> list[dict]:
     return calls
 
 
-def _assert_manifest_only(tool_calls: list[dict], workspace: Path) -> None:
+def _workspace_snapshot(workspace: Path) -> dict[Path, tuple[int, int, int]]:
+    """Track file changes without reading private contents or following symlinks."""
+    snapshot = {}
+    for path in workspace.rglob("*"):
+        info = path.lstat()
+        # The CLI may initialize empty directories. Even an empty export root is unexpected.
+        relative = path.relative_to(workspace)
+        if not stat.S_ISDIR(info.st_mode) or relative == Path("reference_sql") or path.name == "manifest.json":
+            snapshot[relative] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    return snapshot
+
+
+def _export_command_detail(command: str) -> str:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return "unparseable command"
+    return "command with help flag" if any(arg in ("--help", "-h") for arg in tokens) else "command without help flag"
+
+
+def _assert_manifest_only(tool_calls: list[dict], workspace: Path, before: dict[Path, tuple[int, int, int]]) -> None:
     """Keep the pre-confirmation gate strict without logging commands or credentials."""
-    reference_sql = (workspace / "reference_sql").exists()
-    manifest = any(workspace.rglob("manifest.json"))
-    outputs = f"reference_sql={reference_sql}, manifest.json={manifest}"
+    after = _workspace_snapshot(workspace)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    reference_sql = any(path.parts[0] == "reference_sql" for path in changed)
+    manifest = any(path.name == "manifest.json" for path in changed)
+    outputs = f"reference_sql={reference_sql}, manifest.json={manifest}, changed entries={len(changed)}"
     for index, call in enumerate(tool_calls, start=1):
         params = call.get("toolParams", {})
         if "export-dashboard" not in json.dumps(params):
@@ -55,12 +81,11 @@ def _assert_manifest_only(tool_calls: list[dict], workspace: Path) -> None:
         command = params.get("command") if isinstance(params, dict) else None
         detail = "other parameters"
         if isinstance(command, str) and "export-dashboard" in command:
-            help_flag = any(arg in ("--help", "-h") for arg in command.split())
-            detail = "command with help flag" if help_flag else "command without help flag"
+            detail = _export_command_detail(command)
         pytest.fail(
             f"export-dashboard before confirmation in call #{index} ({tool}, {detail}), {outputs}", pytrace=False
         )
-    if reference_sql or manifest:
+    if changed:
         pytest.fail(f"Generation Manifest preview produced unexpected output: {outputs}", pytrace=False)
 
 
@@ -355,6 +380,7 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
         "I have not confirmed execution. Do not invoke the export subcommand, even for help or a preview, "
         "or write any files. Mark unavailable details as pending and end the turn after the Generation Manifest."
     )
+    before = _workspace_snapshot(workspace)
     result = managed_plugin_runtime.run(
         "--config",
         str(config_file),
@@ -368,7 +394,7 @@ def test_dashboard_bootstrap_real_llm_loads_skill_and_stops_at_manifest(
         timeout=300,
     )
     tool_calls = _print_mode_tool_calls(result.stdout)
-    _assert_manifest_only(tool_calls, workspace)
+    _assert_manifest_only(tool_calls, workspace, before)
     assert any(
         call.get("toolName") == "load_skill" and call.get("toolParams", {}).get("skill_name") == "dashboard-bootstrap"
         for call in tool_calls

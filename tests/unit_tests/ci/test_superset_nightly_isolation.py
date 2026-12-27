@@ -195,8 +195,11 @@ def test_cleanup_recognizes_each_superset_child_and_removes_only_its_project(tmp
 @pytest.mark.parametrize(
     "tool,params,detail",
     [
-        ("bash", {"command": "datus superset context export-dashboard --help"}, "command with help flag"),
+        ("bash", {"command": "datus superset context export-dashboard --help;"}, "command with help flag"),
+        ("bash", {"command": "datus superset context export-dashboard '--help'"}, "command with help flag"),
+        ("bash", {"command": "datus superset context export-dashboard -h|cat"}, "command with help flag"),
         ("bash", {"command": "datus superset context export-dashboard 42"}, "command without help flag"),
+        ("bash", {"command": "datus superset context export-dashboard '42"}, "unparseable command"),
         ("todo_write", {"text": "Avoid export-dashboard"}, "other parameters"),
     ],
 )
@@ -204,17 +207,19 @@ def test_manifest_gate_reports_export_references_without_dumping_arguments(tmp_p
     from tests.integration.plugins.test_dashboard_bootstrap_plugin import _assert_manifest_only
 
     calls = [{"toolName": "bash", "toolParams": {"command": "datus superset context --help"}}]
-    _assert_manifest_only(calls, tmp_path)
+    _assert_manifest_only(calls, tmp_path, {})
+    if tool == "bash":
+        params = {"command": "PROFILE=private-test-value " + params["command"]}
     calls.append({"toolName": tool, "toolParams": {**params, "token": "private-test-value"}})
     with pytest.raises(pytest.fail.Exception) as failure:
-        _assert_manifest_only(calls, tmp_path)
+        _assert_manifest_only(calls, tmp_path, {})
     message = str(failure.value)
     assert f"call #2 ({tool}, {detail})" in message
     assert "private-test-value" not in message
     assert "reference_sql=False, manifest.json=False" in message
 
 
-@pytest.mark.parametrize("output", ["reference_sql", "nested/manifest.json"])
+@pytest.mark.parametrize("output", ["reference_sql", "nested/manifest.json", "notes.md", "nested/plan.sql"])
 def test_manifest_gate_rejects_output_even_without_a_recorded_command(tmp_path, output):
     from tests.integration.plugins.test_dashboard_bootstrap_plugin import _assert_manifest_only
 
@@ -222,4 +227,19 @@ def test_manifest_gate_rejects_output_even_without_a_recorded_command(tmp_path, 
     path.parent.mkdir(exist_ok=True)
     path.touch()
     with pytest.raises(pytest.fail.Exception, match="unexpected output"):
-        _assert_manifest_only([], tmp_path)
+        _assert_manifest_only([], tmp_path, {})
+
+
+def test_manifest_gate_allows_existing_files_but_rejects_changes(tmp_path):
+    from tests.integration.plugins.test_dashboard_bootstrap_plugin import _assert_manifest_only, _workspace_snapshot
+
+    existing = tmp_path / "manifest.json"
+    existing.write_text("{}")
+    before = _workspace_snapshot(tmp_path)
+    _assert_manifest_only([], tmp_path, before)
+    existing.write_text('{"changed": true}')
+    with pytest.raises(pytest.fail.Exception, match=r"manifest\.json=True"):
+        _assert_manifest_only([], tmp_path, before)
+    existing.unlink()
+    with pytest.raises(pytest.fail.Exception, match="unexpected output"):
+        _assert_manifest_only([], tmp_path, before)
