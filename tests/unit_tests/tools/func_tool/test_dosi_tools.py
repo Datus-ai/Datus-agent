@@ -262,8 +262,31 @@ def test_a_metric_scope_bounds_what_is_listed_and_asked(project, scope, enforced
         assert answer.success == 0 and answer.error.startswith("error metric_not_allowed\n"), metric
 
 
-def test_without_a_metric_scope_a_query_may_define_its_own_metrics(project):
-    assert tools_of(project(), metrics_only=True).call("query_metrics", SALARIES).result.splitlines()[-1] == "990"
+def test_an_agent_that_answers_from_metrics_reads_no_field_of_its_own_choice(project):
+    """No scope is configured: it may ask for every metric a model defines, and calculate with them."""
+    tools = tools_of(project(), "chat", metrics_only=True, groups=("browse", "query", "compile"))
+    assert tools.call("query_metrics", REVENUE).result.splitlines()[-1] == "17"
+    average = {"metrics": ["AGG(revenue) / AGG(Order_Count) AS average"]}
+    assert tools.call("query_metrics", average).result.splitlines()[-1] == "8.5"
+    other = {"datasource": "ledger_dw", "metrics": ["AGG(total_cost) * 2 AS x"]}
+    assert tools.call("query_metrics", other).result.splitlines()[-1] == "6"
+    for arguments in (SALARIES, {**other, "metrics": ["MAX(entries.cost) AS x"]}):
+        for name in ("query_metrics", "compile_metrics"):
+            answer = tools.call(name, arguments)
+            assert answer.success == 0 and answer.error.startswith("error metric_not_allowed\n"), name
+    grouping = tools.call("query_metrics", {"metrics": [], "group_by": ["payroll.salary"]})
+    assert grouping.success == 0 and grouping.result is None
+
+
+@pytest.mark.parametrize("create", [SemanticTools.create_static, SemanticTools.create_dynamic])
+def test_an_mcp_server_answers_from_metrics(project, create):
+    call = create(project()).engine_tools().call
+    assert call("query_metrics", REVENUE).result.splitlines()[-1] == "17"
+    assert call("query_metrics", SALARIES).error.startswith("error metric_not_allowed\n")
+
+
+def test_another_agent_without_a_metric_scope_may_define_metrics_in_a_query(project):
+    assert tools_of(project()).call("query_metrics", SALARIES).result.splitlines()[-1] == "990"
 
 
 @pytest.mark.parametrize("enforced", [True, False])
@@ -340,6 +363,22 @@ def test_the_tables_of_the_data_source_that_is_read_decide(project):
     ledger = {"datasource": "ledger_dw"}
     assert tools.call("query_metrics", {"metrics": ["total_cost"], **ledger}).result.splitlines()[-1] == "3"
     assert tools.call("query_metrics", {"metrics": ["MAX(entries.cost) AS x"], **ledger}).success == 0
+
+
+def test_a_tool_is_listed_where_one_of_the_data_sources_allows_it(project):
+    scope = tables(sales_dw="main.orders", ledger_dw="*")
+    scope["scoped_context"].update(
+        subjects_by_datasource={"sales_dw": [], "ledger_dw": []},
+        legacy_subjects_by_datasource={"sales_dw": "", "ledger_dw": ""},
+    )
+    tools = tools_of(project(chat=scope), "chat", groups=("query", "compile"))
+    assert set(BEYOND_METRICS) <= names(tools)
+    for name in BEYOND_METRICS:
+        tool = tools.function_tool(name)
+        entries = {"from": "entries", "fields": ["entries.cost"], "datasource": "ledger_dw"}
+        assert invoke(tool, entries)["success"] == 1, name
+        refused = invoke(tool, ROWS)
+        assert refused["success"] == 0 and "granted tables" in refused["error"], name
 
 
 def test_a_metric_added_to_the_model_can_be_asked_for_at_once(project, tmp_path):
@@ -577,9 +616,9 @@ def test_a_tool_no_policy_can_hold_is_withheld_where_one_is_required(coordinator
     config, _ = coordinator
     tool = replace(dosi_tools()["select_records"], user_policy=False)
     tools = tools_of(config())
-    assert tools._withheld(tool) is None
+    assert tools._withheld(tool, tools._host) is None
     policies(fails)
-    assert "requires a policy" in tools._withheld(tool)
+    assert "requires a policy" in tools._withheld(tool, tools._host)
 
 
 def decision(target, status="resolved"):

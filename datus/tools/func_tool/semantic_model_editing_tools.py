@@ -60,6 +60,7 @@ class SemanticModelEditingTools:
 
         Each object is a complete dataset as the model file writes it, with
         every key to retain; the ``dosi-modeling`` skill describes its keys.
+        Leave out ``metrics``: those a dataset has of its own are kept as they are.
         Supply create_model_name to initialize a new file with the first batch.
         An exact unwritten target already reserved by a plan can use its planned name.
         Existing datasets are replaced by ``name`` and new datasets are appended.
@@ -169,11 +170,19 @@ class SemanticModelEditingTools:
             updated: List[str] = []
             unchanged: List[str] = []
             for name, dataset in incoming_by_name.items():
+                kept = existing_datasets[dataset_indexes[name]] if name in dataset_indexes else {}
+                # This tool changes no metric, also none that a dataset has of its own.
+                if (dataset.pop("metrics", kept.get("metrics")) or []) != (kept.get("metrics") or []):
+                    return FuncToolResult(
+                        success=0,
+                        error=f"Dataset {name!r} was given other `metrics` than the model has, and this tool keeps "
+                        "them as they are. Leave the key out.\nNo datasets were written.",
+                        result={"written": False, "semantic_model_file": resolved.display},
+                    )
+                if "metrics" in kept:
+                    dataset["metrics"] = kept["metrics"]
                 if name in dataset_indexes:
                     index = dataset_indexes[name]
-                    # Dataset-scoped metrics are opaque to the dataset authoring tool.
-                    if "metrics" not in dataset and "metrics" in existing_datasets[index]:
-                        dataset["metrics"] = existing_datasets[index]["metrics"]
                     if existing_datasets[index] == dataset:
                         unchanged.append(name)
                     else:

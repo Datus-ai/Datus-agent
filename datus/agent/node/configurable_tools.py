@@ -16,6 +16,7 @@ from agents import FunctionTool
 
 from datus.agent.semantic_authoring_session import AUTHORING_MUTATION_TOOL_IDS
 from datus.cli.execution_state import InteractionCancelled
+from datus.configuration.legacy_tool_names import is_gone
 from datus.schemas.agent_spec import MCPToolSelection
 from datus.tools.func_tool.base import trans_to_function_tool
 from datus.tools.permission.permission_hooks import PermissionDeniedException
@@ -74,6 +75,8 @@ def resolve_native_tool_ids(selections: list[str]) -> list[str]:
     owners = _tool_owners()
     result = []
     for selection in selections:
+        if is_gone(selection):
+            continue
         matches = [tool_id for tool_id in owners if tool_id == selection or tool_id.split(".", 1)[1] == selection]
         if len(matches) != 1:
             qualifier = "ambiguous" if matches else "unknown or unavailable"
@@ -83,7 +86,7 @@ def resolve_native_tool_ids(selections: list[str]) -> list[str]:
             )
         if matches[0] not in result:
             result.append(matches[0])
-    if SEMANTIC_DELIVERY_TOOL_ID in result and not requests_semantic_authoring(result):
+    if SEMANTIC_DELIVERY_TOOL_ID in result and not requests_semantic_authoring(selections):
         raise DatusException(
             ErrorCode.COMMON_CONFIG_ERROR,
             message=f"{SEMANTIC_DELIVERY_TOOL_ID} requires selecting a semantic authoring tool.",

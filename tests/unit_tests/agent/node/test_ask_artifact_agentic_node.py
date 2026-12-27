@@ -40,6 +40,7 @@ import pytest
 
 from datus.agent.node.ask_dashboard_agentic_node import AskDashboardAgenticNode
 from datus.agent.node.ask_report_agentic_node import AskReportAgenticNode
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.tools.func_tool.memory_filesystem_tools import MemoryFilesystemFuncTool
 from datus.utils.exceptions import DatusException
 
@@ -2478,6 +2479,9 @@ async def test_skill_setup_uses_ask_node_identity(real_agent_config, mock_llm_cr
         assert [tool.name for tool in node.tools] == ["load_skill"]
     assert node.permission_manager.check_permission("skills", "business", name) == "allow"
     assert node.permission_manager.check_permission("skills", "business", "chat") == "deny"
+    prompt = node._get_system_prompt()
+    assert prompt.count(SKILL_CONTRACT) == 1
+    assert prompt.index(SKILL_CONTRACT) > prompt.index("</available_skills>")
     context = ToolContext(
         context=None,
         usage=Usage(),

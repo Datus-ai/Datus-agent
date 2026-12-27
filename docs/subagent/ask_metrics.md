@@ -86,7 +86,7 @@ Key behavior:
 - Direct subject-tree matches are preferred over search.
 - `search_metrics` is used only when the subject tree is missing, partial, or ambiguous.
 - Finding, querying, and reading metrics follow `dosi-query`, the skill that comes with Dosi. Its text is always in the agent's instructions.
-- `query_metrics` is the primary tool for metric values. A calculation over existing metrics that is not a metric itself, such as a ratio of two of them, can be written in the query; the answer says that the calculation is the query's own.
+- `query_metrics` is the primary tool for metric values. A calculation over existing metrics that is not a metric itself, such as a ratio of two of them, can be written in the query; the answer says that the calculation is the query's own. It is made of metrics only: a query that aggregates a field of a dataset directly is refused.
 - Change explanation and contribution questions load the `dosi-attribution` skill and use `attribute_metrics` and `attribute_dimensions`.
 - Raw SQL tools are not part of the default AskMetrics surface.
 

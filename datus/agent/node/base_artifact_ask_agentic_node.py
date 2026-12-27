@@ -66,6 +66,7 @@ from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.chat_agentic_node import ChatAgenticNode
 from datus.agent.node.gen_sql_agentic_node import prepare_template_context
 from datus.configuration.agent_config import AgentConfig
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.schemas.artifact_manifest import ARTIFACT_SLUG_RE
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -901,7 +902,7 @@ class BaseArtifactAskAgenticNode(ChatAgenticNode):
         if self.skill_func_tool:
             skills_xml = self._get_available_skills_context()
             if skills_xml:
-                base_prompt = base_prompt + "\n\n" + skills_xml
+                base_prompt = base_prompt + "\n\n" + skills_xml + "\n\n" + SKILL_CONTRACT
         return self._inject_response_language(base_prompt)
 
     def _render_artifact_context_block(self) -> str:

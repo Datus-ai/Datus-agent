@@ -404,9 +404,8 @@ async def test_ask_metrics_rechecks_startup_on_source_change(sales_reader, monke
     assert _revenue(reader) == 777
 
     reader.input = AskMetricsNodeInput(user_message="Revenue?", datasource="east")
-    await reader._before_stream(None)
     with pytest.raises(DatusException, match="east offline"):
-        reader._prepare_turn_tools()
+        await reader._before_stream(None)
 
 
 def test_ask_metrics_search_follows_pinned_turn_source(sales_reader):

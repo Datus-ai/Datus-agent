@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
-from datus.configuration.legacy_tool_names import expand_replaced_tools
+from datus.configuration.legacy_tool_names import expand_replaced_skills, expand_replaced_tools
 from datus.configuration.logging_config import LoggingConfig
 from datus.configuration.project_config import PluginActivation
 from datus.observability.config import ObservabilityConfig
@@ -1037,7 +1037,10 @@ class AgentConfig:
             if not raw_config.get("system_prompt"):
                 raw_config["system_prompt"] = name
             if "tools" in raw_config:
-                raw_config["tools"] = expand_replaced_tools(name, raw_config["tools"])
+                configurable = (raw_config.get("node_class") or raw_config.get("type")) == "configurable"
+                raw_config["tools"] = expand_replaced_tools(name, raw_config["tools"], configurable=configurable)
+            if "skills" in raw_config:
+                raw_config["skills"] = expand_replaced_skills(name, raw_config["skills"])
 
         self.benchmark_configs: Dict[str, BenchmarkConfig] = {}
         self.schema_linking_rate = kwargs.get("schema_linking_rate", "fast")

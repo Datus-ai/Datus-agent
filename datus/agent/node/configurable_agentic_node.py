@@ -46,6 +46,7 @@ from datus.plugins.agent_tools import bind_plugin_tools
 from datus.plugins.agents import RuntimePreparation
 from datus.plugins.registry import collect_plugin_agents, resolve_agent_runtime_factory
 from datus.plugins.semantic_authoring import SemanticAuthoringHost
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.schemas.action_history import ActionHistory
 from datus.schemas.configurable_agentic_node_models import ConfigurableNodeInput, ConfigurableNodeResult
 from datus.tools.db_tools.async_workers import DATABASE_CLEANUP
@@ -318,6 +319,8 @@ class ConfigurableAgenticNode(AgenticNode):
         prompt = self._inject_required_skills(self._inject_runtime_context(base_prompt))
         if self._active_skills:
             prompt += "\n\n" + self._get_available_skills_context()
+        if self._active_skills or self._host_injected_skills:
+            prompt += "\n\n" + SKILL_CONTRACT
         return self._inject_response_language(prompt)
 
     def _system_prompt_snapshot_meta(self, prompt_version: str | None) -> dict[str, str]:

@@ -235,6 +235,56 @@ async def test_metadata_is_checked_on_the_declaring_object(bound_editor):
         assert actual["extended_metadata"] == expected["extended_metadata"]
 
 
+OWN_METRICS = [
+    {
+        "name": "largest",
+        "expression": {"sql": "MAX(amount)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"uid": "tz4a98xxat96iws9zmbrgj3a"}}],
+    }
+]
+
+
+@pytest.mark.parametrize(
+    "given, written",
+    [
+        ({}, True),
+        ({"metrics": OWN_METRICS}, True),
+        ({"metrics": []}, False),
+        ({"metrics": None}, False),
+        ({"metrics": [{"name": "largest", "expression": {"sql": "MAX(amount)"}}]}, False),
+        ({"metrics": [*OWN_METRICS, {"name": "smallest", "expression": {"sql": "MIN(amount)"}}]}, False),
+    ],
+    ids=["left out", "the same", "none", "null", "without the uid", "one more"],
+)
+def test_a_dataset_edit_keeps_the_metrics_the_dataset_has_of_its_own(bound_editor, given, written):
+    editor, target, bind = bound_editor
+    document = yaml.safe_load(target.read_text())
+    document["datasets"][0]["metrics"] = OWN_METRICS
+    target.write_text(yaml.safe_dump(document))
+    bind()
+    original = target.read_bytes()
+
+    dataset = {key: value for key, value in document["datasets"][0].items() if key != "metrics"}
+    result = editor.upsert_osi_datasets(str(target), [{**dataset, "description": "Orders", **given}])
+
+    assert bool(result.success) == written, result.error
+    saved = yaml.safe_load(target.read_text())["datasets"][0]
+    assert saved["metrics"] == OWN_METRICS
+    assert saved.get("description") == ("Orders" if written else None)
+    assert (target.read_bytes() == original) != written
+    assert ("Leave the key out" in (result.error or "")) != written
+
+
+def test_a_new_dataset_is_written_without_metrics_of_its_own(bound_editor):
+    editor, target, _ = bound_editor
+    original = target.read_bytes()
+    dataset = {"name": "refunds", "source": "refunds", "fields": [{"name": "amount", "expression": {"sql": "amount"}}]}
+    assert editor.upsert_osi_datasets(str(target), [{**dataset, "metrics": OWN_METRICS}]).success == 0
+    assert target.read_bytes() == original
+    assert editor.upsert_osi_datasets(str(target), [{**dataset, "metrics": []}]).success == 1
+    assert "metrics" not in yaml.safe_load(target.read_text())["datasets"][1]
+
+
 def _expression(sql, dialect="ANSI_SQL"):
     return {"dialects": [{"dialect": dialect, "expression": sql}]}
 

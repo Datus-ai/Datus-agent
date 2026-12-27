@@ -465,6 +465,75 @@ metrics:
     assert target.read_text(encoding="utf-8") == original
 
 
+DATASET_METRICS = """version: 0.3.0.dev0
+name: orders_model
+datasets:
+- name: orders
+  source: orders
+  fields:
+  - {name: amount, expression: {sql: amount}}
+  metrics:
+  - name: largest
+    expression: {sql: MAX(amount)}
+    nonportable_extensions:
+    - vendor_name: DATUS
+      data: {v: "1.17", uid: tz4a98xxat96iws9zmbrgj3a}
+- name: refunds
+  source: refunds
+  fields:
+  - {name: amount, expression: {sql: amount}}
+"""
+
+
+@pytest.mark.parametrize(
+    "old, new, allowed",
+    [
+        ("source: refunds", "source: main.refunds", True),
+        ("MAX(amount)", "MIN(amount)", False),
+        ("uid: tz4a98xxat96iws9zmbrgj3a", "uid: a4a98xxat96iws9zmbrgj3tz", False),
+        (DATASET_METRICS[DATASET_METRICS.index("  metrics:") : DATASET_METRICS.index("- name: refunds")], "", False),
+        (
+            "- name: refunds\n",
+            "- name: refunds\n  metrics: [{name: refunded, expression: {sql: SUM(amount)}}]\n",
+            False,
+        ),
+    ],
+    ids=["a dataset", "an expression", "a uid", "a metric deleted", "a metric added"],
+)
+def test_datasets_only_scope_covers_the_metrics_a_dataset_has_of_its_own(
+    real_agent_config, mock_llm_create, old, new, allowed
+):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    model_dir = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    target = model_dir / "orders.yml"
+    target.write_text(DATASET_METRICS, encoding="utf-8")
+    node = SemanticModelingAgenticNode(
+        agent_config=real_agent_config, execution_mode="workflow", authoring_scope="datasets"
+    )
+    node.input = SemanticNodeInput(user_message="Point refunds at main", authoring_scope="datasets")
+    node.osi_target_state.select(
+        {
+            "semantic_model_name": "orders_model",
+            "semantic_model_file": f"subject/semantic_models/{real_agent_config.current_datasource}/orders.yml",
+            "absolute_path": str(target.resolve()),
+            "artifact_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        },
+        mode="bound",
+    )
+    edited = node.filesystem_func_tool.edit_file(str(target), old, new)
+    assert edited.success == 1, edited.error
+
+    if allowed:
+        node.authoring_session._enforce_authoring_scope()
+        assert target.read_text(encoding="utf-8") == DATASET_METRICS.replace(old, new)
+    else:
+        with pytest.raises(RuntimeError, match="Datasets-only semantic_modeling cannot"):
+            node.authoring_session._enforce_authoring_scope()
+        assert target.read_text(encoding="utf-8") == DATASET_METRICS
+
+
 def test_interactive_prompt_asks_only_about_genuine_ambiguities(real_agent_config, mock_llm_create):
     from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
 

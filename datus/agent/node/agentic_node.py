@@ -64,6 +64,7 @@ from datus.models.base import LLMBaseModel
 from datus.models.request_capacity import ContextCapacityError
 from datus.observability.compaction import compact_metrics, compact_started, observe_compaction
 from datus.prompts.prompt_manager import get_prompt_manager
+from datus.prompts.skill_contract import SKILL_CONTRACT
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.base import BaseInput, BaseResult
 from datus.schemas.database_context import DatabaseExecutionContext, resolve_execution_context
@@ -1671,6 +1672,8 @@ class AgenticNode(Node):
         skills_xml = self._skill_announcement()
         if skills_xml:
             base_prompt += "\n\n" + skills_xml
+        if skills_xml or getattr(self, "_host_injected_skills", None):
+            base_prompt += "\n\n" + SKILL_CONTRACT
 
         # Inject memory context for eligible nodes.
         base_prompt = self._inject_memory_context(base_prompt, override_node_name=memory_node_name_override)
@@ -1694,9 +1697,13 @@ class AgenticNode(Node):
         """The tools that follow what the project holds, such as its models, as they are now."""
         return []
 
-    def _mount_project_tools(self) -> List[Tool]:
-        """Mount ``_project_tools`` into a rebuilt list, and note how they were."""
-        tools = self._project_tools()
+    def _mount_project_tools(self, tools: Optional[List[Tool]] = None) -> List[Tool]:
+        """Mount ``_project_tools`` into a rebuilt list, and note how they were.
+
+        ``tools`` are those the caller has listed already: listing them reads the files of the project.
+        """
+        if tools is None:
+            tools = self._project_tools()
         self._project_tool_faces = {tool.name: self._tool_face(tool) for tool in tools}
         self._mount_missing_tools(tools)
         return tools

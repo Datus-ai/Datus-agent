@@ -8,7 +8,7 @@ import pytest
 
 from datus.configuration import legacy_tool_names
 from datus.configuration.agent_config import AgentConfig, NodeConfig
-from datus.configuration.legacy_tool_names import expand_replaced_tools
+from datus.configuration.legacy_tool_names import expand_replaced_skills, expand_replaced_tools
 from datus.schemas.agent_models import SubAgentConfig
 from datus.schemas.agent_spec import AgentSpec
 
@@ -99,10 +99,12 @@ def test_the_names_before_the_engines_own_tools(tools, expanded, warnings_logged
             ["query_metrics", "attribution_analyze"],
             ["query_metrics", "semantic_tools.attribute_metrics", "semantic_tools.attribute_dimensions"],
         ),
-        (["query_metrics", "get_query_metrics_result"], ["query_metrics"]),
-        # It has no default tools: an empty list is one that selects nothing.
-        (["get_query_metrics_result"], []),
-        (["semantic_tools.get_query_metrics_result"], []),
+        # The name of a tool that is gone stays, for the node to pass over: it says what the agent was.
+        (["query_metrics", "get_query_metrics_result"], ["query_metrics", "get_query_metrics_result"]),
+        (
+            ["semantic_tools.verify_semantic_outputs", "read_file"],
+            ["semantic_tools.verify_semantic_outputs", "read_file"],
+        ),
     ],
 )
 def test_the_tools_of_a_configurable_agent_are_renamed(tools, expanded, tmp_path):
@@ -118,6 +120,35 @@ def test_the_tools_of_a_configurable_agent_are_renamed(tools, expanded, tmp_path
         AgentSpec.from_node_config("modeler", config.sub_agent_config("modeler")),
     ):
         assert spec.tools == expanded
+
+
+@pytest.mark.parametrize("node_class", ["configurable", "semantic_modeling"])
+@pytest.mark.parametrize("skills", ["dosi-semantic-authoring, sales-*", ["dosi-semantic-authoring", "sales-*"]])
+def test_a_replaced_skill_is_renamed_as_a_tool_is(node_class, skills, tmp_path, warnings_logged):
+    config = AgentConfig(
+        nodes={},
+        models={},
+        home=str(tmp_path / "h"),
+        skip_init_dirs=True,
+        agentic_nodes={"modeler": {"node_class": node_class, "skills": skills}},
+    )
+    expected = "dosi-modeling, sales-*" if isinstance(skills, str) else ["dosi-modeling", "sales-*"]
+    assert config.sub_agent_config("modeler")["skills"] == expected
+    assert expand_replaced_skills("modeler", "dosi-query") == "dosi-query"
+    assert warnings_logged == [
+        "agentic_nodes.modeler.skills: `dosi-semantic-authoring` has been replaced by `dosi-modeling`; enabled for "
+        "this run. Rename it in agent.yml — the old name stops working in the next release."
+    ]
+
+
+@pytest.mark.parametrize("configurable, advice", [(True, "list_existing_osi_semantic_models"), (False, "Remove it.")])
+def test_the_warning_of_a_tool_that_made_an_agent_a_modeling_one_says_how_to_keep_that(
+    configurable, advice, warnings_logged
+):
+    expand_replaced_tools(
+        "modeler", ["semantic_tools.verify_semantic_outputs", "db_tools.*"], configurable=configurable
+    )
+    assert len(warnings_logged) == 1 and advice in warnings_logged[0]
 
 
 @pytest.mark.parametrize(
@@ -185,6 +216,9 @@ def test_a_rule_written_for_the_old_name_applies_to_its_successors(pattern):
         assert deny.matches("semantic_tools", successor)
     assert not deny.matches("semantic_tools", "query_metrics")
     assert not deny.matches("db_tools", "attribute_metrics")
+
+    skill = PermissionRule(tool="skills", pattern="dosi-semantic-*", permission=PermissionLevel.DENY)
+    assert skill.matches("skills", "dosi-modeling") and not skill.matches("skills", "dosi-query")
 
     config = PermissionConfig(
         default_permission=PermissionLevel.ALLOW,

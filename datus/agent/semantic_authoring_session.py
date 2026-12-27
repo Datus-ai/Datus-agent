@@ -80,8 +80,12 @@ AUTHORING_MUTATION_TOOL_IDS = frozenset(
 
 
 def requests_semantic_authoring(selections: list[str]) -> bool:
-    """Recognize explicit authoring tools, including unambiguous short names."""
-    return any(name.rsplit(".", 1)[-1] in AUTHORING_TOOL_NAMES for name in selections)
+    """Recognize explicit authoring tools, including unambiguous short names.
+
+    A name whose tool is gone counts as well: a saved agent keeps the checks it was written with.
+    """
+    names = {name.rsplit(".", 1)[-1] for name in selections}
+    return bool(names & AUTHORING_TOOL_NAMES) or "verify_semantic_outputs" in names
 
 
 def missing_semantic_target_guidance(available_tools: set[str], *, for_mutation: bool = False) -> str:
@@ -666,18 +670,20 @@ class SemanticAuthoringSession:
         return not state.artifact_snapshot_existed or content != state.artifact_snapshot_content
 
     @staticmethod
-    def _metric_definitions(content: bytes) -> list[Any]:
+    def _metric_definitions(content: bytes) -> dict[str, Any]:
+        """The model's own metrics under an empty name, and those a dataset has of its own under its name."""
         if not content:
-            return []
+            return {}
         try:
             document = yaml.safe_load(content.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError) as exc:
             raise RuntimeError(f"Cannot inspect semantic-model metrics for scope enforcement: {exc}") from exc
-        models = [document] if isinstance(document, dict) and "datasets" in document else None
-        if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
-            return []
-        metrics = models[0].get("metrics") or []
-        return metrics if isinstance(metrics, list) else []
+        if not isinstance(document, dict) or "datasets" not in document:
+            return {}
+        datasets = document["datasets"] if isinstance(document["datasets"], list) else []
+        owners = {str(item.get("name") or ""): item for item in datasets if isinstance(item, dict)}
+        owners[""] = document
+        return {name: owner["metrics"] for name, owner in owners.items() if owner.get("metrics")}
 
     def _enforce_authoring_scope(self) -> None:
         """Reject and roll back metric mutations made during a datasets-only run."""

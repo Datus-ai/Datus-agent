@@ -314,7 +314,7 @@ The MCP server registers these tools. Availability depends on the datasource and
 | **Platform Docs** | `get_document`, `list_document_nav`, `search_document` |
 | **Filesystem** | `glob`, `grep`, `read_file`, `read_image` |
 
-The semantic tools answer from metrics. `select_records` and `compile_select` read other data: a static server offers them only for a subagent whose `tools` name them and that is not limited to some metrics.
+The semantic tools answer from metrics: a query can calculate with them, but not aggregate a field of a dataset directly. `select_records` and `compile_select` read other data: a static server offers them only for a subagent whose `tools` name them and that is not limited to some metrics.
 
 ## Command Line Options
 

@@ -155,11 +155,17 @@ class AskMetricsAgenticNode(AgenticNode):
         return limit
 
     def setup_tools(self) -> None:
+        self._setup_readers()
+        self._mount_tools()
+
+    def _setup_readers(self) -> None:
+        """Create what the tools of the current data source and scope read with. They are mounted after it."""
         if not self.agent_config:
             return
 
         self._retire_db_func_tool(self.db_func_tool, getattr(self.reference_template_tools, "db_func_tool", None))
         self.tools = []
+        self._tools_mounted = False
         self._tool_transformers_applied = False
         self.startup_error = None
         self._metric_target, self._metric_sources, self._metric_scope = self._metric_context()
@@ -171,7 +177,6 @@ class AskMetricsAgenticNode(AgenticNode):
             self._set_subject_tree_prompt({}, [])
             return
         sub_agent_name = self.get_node_name()
-        tool_patterns = self._configured_tool_patterns()
 
         # KB readers bind to the configured default at construction. A turn can
         # pin a different connection without changing the session default.
@@ -200,10 +205,22 @@ class AskMetricsAgenticNode(AgenticNode):
         except Exception as exc:  # noqa: BLE001
             self.startup_error = f"Dosi runtime unavailable: {exc}"
             logger.warning("AskMetrics Dosi runtime setup failed: %s", exc)
-            return
 
-        for pattern in tool_patterns:
-            self._setup_tool_pattern(pattern)
+    def _mount_tools(self, project_tools: Optional[List[Tool]] = None) -> None:
+        """Mount the configured tools, the engine's at the place of the first of them.
+
+        ``project_tools`` are the engine's as listed for this turn; without them they are listed here, once.
+        """
+        self._tools_mounted = True
+        if self.semantic_tools is None:
+            return
+        engine_mounted = False
+        for pattern in self._configured_tool_patterns():
+            if pattern.partition(".")[0] != "semantic_tools":
+                self._setup_tool_pattern(pattern)
+            elif not engine_mounted:
+                self._mount_project_tools(project_tools)
+                engine_mounted = True
 
     def _project_tools(self) -> List[Tool]:
         return self.semantic_tools.selected_tools(self._configured_tool_patterns()) if self.semantic_tools else []
@@ -247,9 +264,6 @@ class AskMetricsAgenticNode(AgenticNode):
             else:
                 category, method_name = pattern.split(".", 1)
 
-            if category == "semantic_tools":
-                self._mount_project_tools()
-                return
             if method_name in {"", "*"}:
                 self._setup_tool_category(category)
             else:
@@ -365,11 +379,16 @@ class AskMetricsAgenticNode(AgenticNode):
         return target, sorted(sources.intersection(self.agent_config.services.datasources)), scope
 
     def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
-        if self._metric_context() == (self._metric_target, self._metric_sources, self._metric_scope):
+        listed = ctx.extras if ctx is not None else {}
+        if self._metric_context() != (self._metric_target, self._metric_sources, self._metric_scope):
+            # Those listed are of the scope before.
+            listed.pop("project_tools", None)
+            self._setup_readers()
+            self._check_startup()
+        if self._tools_mounted:
             super()._refresh_turn_tools(ctx)
             return
-        self.setup_tools()
-        self._check_startup()
+        self._mount_tools(listed.pop("project_tools", None))
         self._populate_tool_registry()
         if self.proxy_tool_patterns:
             from datus.tools.proxy.proxy_tool import apply_proxy_tools
@@ -484,9 +503,10 @@ class AskMetricsAgenticNode(AgenticNode):
             raise DatusException(
                 ErrorCode.COMMON_CONFIG_ERROR, message=f"Datasource '{target}' is outside the subject scope."
             )
-        # A changed context is checked after _refresh_turn_tools rebuilds its readers.
-        if (target, sources, scope) == (self._metric_target, self._metric_sources, self._metric_scope):
-            self._check_startup()
+        if (target, sources, scope) != (self._metric_target, self._metric_sources, self._metric_scope):
+            # The engine's tools are listed next, off the event loop, and _refresh_turn_tools mounts them all.
+            self._setup_readers()
+        self._check_startup()
 
     def _check_startup(self) -> None:
         if self.startup_error:

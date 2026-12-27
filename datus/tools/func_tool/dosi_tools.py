@@ -87,7 +87,8 @@ class DosiTools:
     """The engine's tools of some groups, for the agent that ``host`` serves.
 
     ``metrics_only`` marks an agent that answers from metrics even where no metric
-    scope is configured. It gets a tool that reads other data only by name.
+    scope is configured. It asks for the metrics its models define and calculations
+    over them, and gets a tool that reads other data only by name.
     """
 
     def __init__(self, host: SemanticTools, groups: Iterable[str], *, metrics_only: bool = False):
@@ -99,7 +100,12 @@ class DosiTools:
 
     def available_tools(self) -> list[FunctionTool]:
         """The tools of the agent's groups that the project has a use for now."""
-        return [self._function_tool(tool) for tool in self._offered(self.groups) if not self._withheld(tool)]
+        hosts = self._hosts()
+        return [
+            self._function_tool(tool)
+            for tool in self._offered(self.groups)
+            if self._withheld_everywhere(tool, hosts) is None
+        ]
 
     def selected_tools(self, selections: Iterable[str]) -> list[FunctionTool]:
         """The tools a configuration selects: ``semantic_tools.*`` for the agent's groups, or
@@ -107,11 +113,12 @@ class DosiTools:
         wanted = {selection.strip() for selection in selections}
         whole = bool(wanted & {DOSI_TOOL_FAMILY, f"{DOSI_TOOL_FAMILY}.*"})
         tools = []
+        hosts = self._hosts()
         for tool in self._offered(DOSI_TOOL_GROUPS):
             named = tool.tool_id in wanted
             if not named and not (whole and tool.group in self.groups):
                 continue
-            reason = self._withheld(tool, named=named)
+            reason = self._withheld_everywhere(tool, hosts, named=named)
             if reason is None:
                 tools.append(self._function_tool(tool, named=named))
             elif named:
@@ -130,9 +137,25 @@ class DosiTools:
             return []
         return [tool for tool in map(DosiTool.from_engine, tools) if tool.read_only]
 
-    def _withheld(self, tool: DosiTool, *, named: bool = False, host: Optional[SemanticTools] = None) -> Optional[str]:
-        """Why the agent may not use ``tool``, on the data source of ``host``."""
-        host = host or self._host
+    def _hosts(self) -> list[SemanticTools]:
+        """What the agent is granted on each data source it can see, the current one first."""
+        current = self._host._query_datasource()
+        visible = sorted(self._visible_datasources(self._host), key=lambda datasource: datasource != current)
+        return [self._host._for_datasource(datasource) for datasource in visible] or [self._host]
+
+    def _withheld_everywhere(self, tool: DosiTool, hosts: list[SemanticTools], *, named: bool = False) -> Optional[str]:
+        """Why the agent has no use for ``tool``: it may not use it on any data source. A call is
+        held to the data source it is for."""
+        reasons = []
+        for host in hosts:
+            reason = self._withheld(tool, host, named=named)
+            if reason is None:
+                return None
+            reasons.append(reason)
+        return reasons[0]
+
+    def _withheld(self, tool: DosiTool, host: SemanticTools, *, named: bool = False) -> Optional[str]:
+        """Why the agent may not use ``tool`` on the data source of ``host``."""
         if tool.exceeds_metrics:
             if host.limits_metrics():
                 return "this agent is granted metrics, and the tool reads other data"
@@ -244,7 +267,7 @@ class DosiTools:
             return _answer(route)
         target = host._for_datasource(route.datasource or session)
         config = target._dosi_config(target._runtime_db_context())
-        if reason := self._withheld(tool, named=named, host=target) or _unreadable(target, config):
+        if reason := self._withheld(tool, target, named=named) or _unreadable(target, config):
             return FuncToolResult(success=0, error=f"{tool.name} was not run: {reason}.")
 
         granted: dict[str, Any] = {}
@@ -261,7 +284,7 @@ class DosiTools:
         if tool.metric_scope:
             granted.update(default_limit=None, max_rows=_MAX_METRIC_ROWS)
         scope = target.read_scope(bound)
-        only_metrics = _only_metrics(tool, target)
+        only_metrics = self._only_metrics(tool, target)
         result = self._workspace(target).call_tool(
             tool.name,
             route.arguments,
@@ -277,7 +300,7 @@ class DosiTools:
             ),
         )
         now = target.read_scope(target._bind_dosi_read() if tool.writes_sql else None)
-        if now != scope or _only_metrics(tool, target) != only_metrics:
+        if now != scope or self._only_metrics(tool, target) != only_metrics:
             return FuncToolResult(
                 success=0, error="What this agent may read changed while the call was running. Call again."
             )
@@ -286,24 +309,25 @@ class DosiTools:
             answer.execution_context = target.execution_context(config)
         return answer
 
+    def _only_metrics(self, tool: DosiTool, host: SemanticTools) -> Optional[list[str]]:
+        """The metrics ``tool`` may be asked for; ``None`` for all, and for what a query defines itself."""
+        metrics = host.granted_metrics()
+        if metrics is not None or not tool.writes_sql:
+            return metrics
+        if not (host.limits_tables() or (self.metrics_only and tool.metric_scope)):
+            return None
+        # A metric that a query defines itself could read any field of any table.
+        defined = host.metric_datasets()
+        if defined is None:
+            raise SemanticCoreException(f"The metrics of data source {host._query_datasource()!r} cannot be read.")
+        return sorted(defined)
+
 
 def _answer(result: Any) -> FuncToolResult:
     """The engine's text, in the envelope by which the model adapters tell a failed call."""
     if result.is_error:
         return FuncToolResult(success=0, error=result.text)
     return FuncToolResult(result=result.text)
-
-
-def _only_metrics(tool: DosiTool, host: SemanticTools) -> Optional[list[str]]:
-    """The metrics ``tool`` may be asked for; ``None`` for all, and for what a query defines itself."""
-    metrics = host.granted_metrics()
-    if metrics is not None or not (tool.writes_sql and host.limits_tables()):
-        return metrics
-    # A metric that a query defines itself could read any field of any table.
-    defined = host.metric_datasets()
-    if defined is None:
-        raise SemanticCoreException(f"The metrics of data source {host._query_datasource()!r} cannot be read.")
-    return sorted(defined)
 
 
 def _inline_model(host: SemanticTools, config: DosiConfig) -> Optional[str]:

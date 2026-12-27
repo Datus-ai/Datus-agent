@@ -45,8 +45,8 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
         "filesystem_tools.read_file",
     )
 
-    def setup_tools(self) -> None:
-        """Set up the AskMetrics tools with ontologies enabled, then load the concept catalog.
+    def _setup_readers(self) -> None:
+        """Set up what AskMetrics reads with, ontologies enabled, then load the concept catalog.
 
         A missing or unloadable ontology is recorded as ``startup_error`` rather than raised.
         """
@@ -54,7 +54,7 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
         self.concept_catalog_mode: str = "none"
         self.concept_catalog_count: int = 0
         self.concept_catalog_prompt: str = ""
-        super().setup_tools()
+        super()._setup_readers()
         if not self.agent_config or self.startup_error or not self.semantic_tools:
             return
         self.startup_error = self._prepare_ontology()

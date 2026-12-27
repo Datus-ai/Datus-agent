@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationInfo, field_validator
 
-from datus.configuration.legacy_tool_names import expand_replaced_tools
+from datus.configuration.legacy_tool_names import expand_replaced_skills, expand_replaced_tools
 from datus.schemas.agent_models import ScopedContext
 
 
@@ -93,6 +93,11 @@ class AgentSpec(BaseModel):
     @classmethod
     def rename_replaced_tools(cls, value: list[str], info: ValidationInfo) -> list[str]:
         return expand_replaced_tools(str(info.data.get("name") or ""), value, configurable=True)
+
+    @field_validator("skills")
+    @classmethod
+    def rename_replaced_skills(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        return expand_replaced_skills(str(info.data.get("name") or ""), value)
 
     @field_validator("tools", "skills")
     @classmethod

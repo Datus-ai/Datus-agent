@@ -298,7 +298,7 @@ MCP 服务注册以下工具。实际可用情况取决于数据源和已配置�
 | **平台文档** | `get_document`, `list_document_nav`, `search_document` |
 | **文件系统** | `glob`, `grep`, `read_file`, `read_image` |
 
-语义工具只用指标回答问题。`select_records` 和 `compile_select` 读取指标以外的数据：只有静态模式下，子代理在 `tools` 里写出了工具名、并且没有限定指标范围时才会提供。
+语义工具只用指标回答问题：查询里可以用指标做计算，但不能直接聚合数据集的字段。`select_records` 和 `compile_select` 读取指标以外的数据：只有静态模式下，子代理在 `tools` 里写出了工具名、并且没有限定指标范围时才会提供。
 
 ## 命令行参数
 
