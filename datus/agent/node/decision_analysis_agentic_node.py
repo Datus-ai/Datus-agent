@@ -27,8 +27,8 @@ from datus.utils.resource_utils import package_data_path
 
 
 class DecisionToolSet(ConfigurableToolSet):
-    def select(self, selections: list[str]) -> list[FunctionTool]:
-        tools = super().select(selections)
+    def _build(self, owners: dict[str, type], engine_tools: dict[str, FunctionTool]) -> list[FunctionTool]:
+        tools = super()._build(owners, engine_tools)
         config = self.node.agent_config
         # A project path alone does not confer editor access. The host may deny this scope.
         factory = getattr(config, "decision_file_host", None)

@@ -5,12 +5,15 @@
 """Which of the Dosi engine's tools each agent has: those of its groups, less what it is not granted."""
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
+from datus.tools.func_tool.dosi_tools import DosiTools
 from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_names
+from tests.unit_tests.mock_llm_model import build_simple_response
 
 ALL = "semantic_tools.*"
 SCOPE = {"scoped_context": {"metrics": "Sales.revenue"}}
@@ -73,3 +76,54 @@ async def test_a_configured_agent_has_the_tools_it_names(real_agent_config, scop
         assert answer["success"] == 0 and answer["result"] is None
     finally:
         await node.aclose()
+
+
+@pytest.fixture
+def scans(monkeypatch):
+    """The threads that listed the engine's tools, which reads the files of the project."""
+    threads = []
+    offered = DosiTools._offered
+
+    def recorded(self, groups):
+        threads.append(threading.current_thread())
+        return offered(self, groups)
+
+    monkeypatch.setattr(DosiTools, "_offered", recorded)
+    return threads
+
+
+@pytest.mark.asyncio
+async def test_a_turn_of_a_configured_agent_lists_the_engines_tools_once_per_refresh(real_agent_config, scans):
+    node = build(
+        real_agent_config,
+        "reader",
+        node_class="configurable",
+        tools=["semantic_tools.query_metrics", "db_tools.list_tables", "semantic_tools.list_metrics"],
+        scoped_context={"datasource": real_agent_config.current_datasource},
+    )
+    node.input = create_node_input("What was the revenue?", node)
+    try:
+        for _ in range(2):
+            scans.clear()
+            await node._before_stream(SimpleNamespace(user_input=node.input))
+            assert [tool.name for tool in node.tools] == ["query_metrics", "list_tables", "list_metrics"]
+            # Before the runtime prepares the turn, and after it.
+            assert len(scans) == 2
+            assert threading.main_thread() not in scans
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [*AGENTS, "ask_metrics"])
+async def test_a_turn_lists_the_engines_tools_once_and_off_the_event_loop(
+    real_agent_config, mock_llm_create, scans, name
+):
+    mock_llm_create.reset(responses=[build_simple_response("done")])
+    node = build(real_agent_config, name, tools=f"{ALL},db_tools.*")
+    node.input = create_node_input("What was the revenue?", node)
+    scans.clear()
+    async for _ in node.execute_stream():
+        pass
+    assert len(scans) == 1
+    assert threading.main_thread() not in scans

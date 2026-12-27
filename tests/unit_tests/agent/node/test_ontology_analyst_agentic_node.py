@@ -2,7 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -275,3 +277,46 @@ class TestPromptAndResult:
         result = node._build_success_result(ctx)
         assert isinstance(result, OntologyAnalystNodeResult)
         assert result.response == "answer"
+
+
+@pytest.mark.parametrize(
+    "tools, reads_project",
+    [
+        (None, False),
+        ("semantic_tools.*,filesystem_tools.read_file", False),
+        ("semantic_tools.*,filesystem_tools.*", True),
+    ],
+)
+def test_read_file_opens_the_files_of_loaded_skills(real_agent_config, mock_llm_create, tmp_path, tools, reads_project):
+    """Only a configuration that grants more of the file tools lets the agent read the project."""
+    from datus.agent.node.node_factory import create_interactive_node
+    from datus.tools.skill_tools.skill_config import SkillConfig
+
+    for name in ("guidance", "other"):
+        directory = tmp_path / "skills" / name
+        (directory / "references").mkdir(parents=True)
+        (directory / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Guide\n---\nRead references/more.md.\n")
+        (directory / "references/more.md").write_text(f"more of {name}")
+    project = Path(real_agent_config.project_root)
+    (project / "private.csv").write_text("salary")
+    (tmp_path / "skills/guidance/references/link.md").symlink_to(project / "private.csv")
+    real_agent_config.skills_config = SkillConfig(directories=[str(tmp_path / "skills")])
+    config = {"node_class": "ontology_analyst", "skills": "guidance,other"}
+    real_agent_config.agentic_nodes["reader"] = {**config, "tools": tools} if tools else config
+    node = create_interactive_node("reader", real_agent_config, execution_mode="workflow")
+    reader = next(tool for tool in node.tools if tool.name == "read_file")
+
+    def read(path):
+        return asyncio.run(reader.on_invoke_tool(None, json.dumps({"path": str(path)})))
+
+    guide, other = (tmp_path / "skills" / name / "references/more.md" for name in ("guidance", "other"))
+    if not reads_project:
+        assert read(guide)["success"] == 0
+    assert node.skill_func_tool.load_skill("guidance").success == 1
+    assert read(guide)["result"] == "more of guidance"
+    for path in ("private.csv", project / "private.csv", tmp_path / "skills/guidance/references/link.md"):
+        answer = read(path)
+        assert answer["success"] == int(reads_project), path
+        assert ("salary" in json.dumps(answer)) == reads_project
+    if not reads_project:
+        assert "loaded skill" in read(other)["error"]

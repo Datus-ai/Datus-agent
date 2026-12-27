@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import threading
+import traceback
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
@@ -36,6 +37,7 @@ from datus.tools.semantic_tools.dosi.engine import (
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
+from datus.utils.text_utils import redact_connections
 
 if TYPE_CHECKING:
     from datus.tools.func_tool.semantic_tools import SemanticTools
@@ -51,6 +53,8 @@ _NO_ONTOLOGY = ".no-ontology"
 #: The rows a metric query may bring back. The engine shortens what does not fit
 #: the text and says how many rows there are.
 _MAX_METRIC_ROWS = 100_000
+
+_NOT_CHECKED = "The call was not answered: what this agent may read could not be checked. The log has the reason."
 
 _MAX_WORKSPACES = 128
 _workspaces: OrderedDict[str, Any] = OrderedDict()
@@ -119,7 +123,7 @@ class DosiTools:
         try:
             tools = self._workspace(self._host).tools(list(groups), self._visible_datasources(self._host))
         except (DatusException, SemanticCoreException, OSError, ValueError) as exc:
-            logger.warning("Dosi tools are not available: %s", exc)
+            logger.warning("Dosi tools are not available: %s", redact_connections(str(exc)))
             return []
         return [tool for tool in map(DosiTool.from_engine, tools) if tool.read_only]
 
@@ -129,6 +133,8 @@ class DosiTools:
         if tool.exceeds_metrics:
             if host.limits_metrics():
                 return "this agent is granted metrics, and the tool reads other data"
+            if host.limits_tables():
+                return "this agent is granted tables, and the engine cannot be held to them"
             if self.metrics_only and not named:
                 return "this agent answers from metrics; name the tool in its `tools` to allow it"
         if tool.writes_sql and not tool.user_policy and host.requires_bound_read():
@@ -165,7 +171,7 @@ class DosiTools:
                 connections[datasource] = engine_connection(config.db_config)
             except SemanticCoreException as exc:
                 # The others work without it. A call for this one says why it does not.
-                logger.warning("Data source %s has no usable connection: %s", datasource, exc)
+                logger.warning("Data source %s has no usable connection: %s", datasource, redact_connections(str(exc)))
         return connections
 
     # ==================== One call ====================
@@ -202,9 +208,15 @@ class DosiTools:
         """Answer one call, or refuse it before the engine is asked."""
         try:
             return self._call(dosi_tools()[name], arguments, named=named, cancellation=cancellation)
-        except Exception as exc:  # noqa: BLE001 - binding a policy can fail in any way, and then nothing is run
-            logger.warning("%s was refused: %s", name, exc)
-            return FuncToolResult(success=0, error=str(exc))
+        except (DatusException, SemanticCoreException) as exc:
+            reason = redact_connections(str(exc))
+            logger.warning("%s was refused: %s", name, reason)
+            return FuncToolResult(success=0, error=reason)
+        except Exception as exc:  # noqa: BLE001 - reading a grant can fail in any way, and then nothing is given
+            # Nobody wrote this text for an agent, and nobody knows what is in it.
+            details = redact_connections("".join(traceback.format_exception(exc)))
+            logger.warning("%s was refused: %s", name, details)
+            return FuncToolResult(success=0, error=_NOT_CHECKED)
 
     def _call(self, tool: DosiTool, arguments: dict[str, Any], *, named: bool, cancellation: Any) -> FuncToolResult:
         binding = load_binding()
@@ -243,6 +255,7 @@ class DosiTools:
         if tool.metric_scope:
             granted.update(default_limit=None, max_rows=_MAX_METRIC_ROWS)
         scope = target.read_scope(bound)
+        only_metrics = _only_metrics(tool, target)
         result = self._workspace(target).call_tool(
             tool.name,
             route.arguments,
@@ -251,13 +264,14 @@ class DosiTools:
                 visible_datasources=visible,
                 policy_required=bound is not None,
                 policy=bound,
-                only_metrics=target.granted_metrics(),
+                only_metrics=only_metrics,
                 timeout_secs=config.timeout_seconds,
                 cancellation=cancellation,
                 **granted,
             ),
         )
-        if target.read_scope(target._bind_dosi_read() if tool.writes_sql else None) != scope:
+        now = target.read_scope(target._bind_dosi_read() if tool.writes_sql else None)
+        if now != scope or _only_metrics(tool, target) != only_metrics:
             return FuncToolResult(
                 success=0, error="What this agent may read changed while the call was running. Call again."
             )
@@ -272,6 +286,18 @@ def _answer(result: Any) -> FuncToolResult:
     if result.is_error:
         return FuncToolResult(success=0, error=result.text)
     return FuncToolResult(result=result.text)
+
+
+def _only_metrics(tool: DosiTool, host: SemanticTools) -> Optional[list[str]]:
+    """The metrics ``tool`` may be asked for; ``None`` for all, and for what a query defines itself."""
+    metrics = host.granted_metrics()
+    if metrics is not None or not (tool.writes_sql and host.limits_tables()):
+        return metrics
+    # A metric that a query defines itself could read any field of any table.
+    defined = host.metric_datasets()
+    if defined is None:
+        raise SemanticCoreException(f"The metrics of data source {host._query_datasource()!r} cannot be read.")
+    return sorted(defined)
 
 
 def _unreadable(host: SemanticTools, config: DosiConfig) -> Optional[str]:

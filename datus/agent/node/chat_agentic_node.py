@@ -32,7 +32,7 @@ from datus.tools.func_tool.lineage_tools import LineageTools
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetTools
 from datus.tools.func_tool.reference_template_tools import ReferenceTemplateTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
-from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS
+from datus.tools.registry.dosi_catalog import DOSI_METRIC_GROUPS, dosi_tool_names
 from datus.tools.skill_tools.skill_func_tool import SkillFuncTool
 from datus.tools.skill_tools.skill_manager import SkillManager
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -706,7 +706,7 @@ class ChatAgenticNode(AgenticNode):
             ),
             has_parsing_tools=self._tool_group_exposed(self.date_parsing_tools, exposed),
             has_platform_doc_tools=has_platform_doc_tools,
-            has_semantic_tools=any(tool.name in exposed for tool in self._available_semantic_tools()),
+            has_semantic_tools=bool(exposed & {"list_existing_osi_semantic_models", *dosi_tool_names()}),
             agent_config=self.agent_config,
             workspace_root=self._resolve_workspace_root(),
         )

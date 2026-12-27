@@ -494,11 +494,16 @@ class SemanticTools:
         return routed
 
     def _has_metric_scope(self) -> bool:
+        """Whether the program's own queries are held to the configured metrics."""
+        if self._grouped_subjects() is None and not getattr(self, "_enforce_metric_scope", False):
+            return False
+        return self._read_metric_scope()
+
+    def _read_metric_scope(self) -> bool:
+        """Point ``metric_rag`` at the metrics configured for the current data source, if there are any."""
         config = self._subagent_scope_config()
         scope = config.scoped_context if config else None
         grouped = scope.subjects_by_datasource if scope else None
-        if grouped is None and not getattr(self, "_enforce_metric_scope", False):
-            return False
         metrics = scope.metrics if scope else None
         datasource = self._runtime_db_context().get("datasource") or self.agent_config.current_datasource
         if grouped is not None:
@@ -530,10 +535,24 @@ class SemanticTools:
         return bool(scope.metrics)
 
     def granted_metrics(self) -> Optional[List[str]]:
-        """The metrics a call may ask for, named as their models name them; ``None`` for all."""
-        if not self._has_metric_scope():
+        """The metrics this agent is granted, named as their models name them; ``None`` for all."""
+        if not self._read_metric_scope():
             return None
         return sorted({name for name, _ in self._metric_subject_rows()})
+
+    def limits_tables(self) -> bool:
+        """Whether this agent may read only some tables of the current data source, or none."""
+        config = self._subagent_scope_config()
+        scope = config.scoped_context if config else None
+        if scope is None:
+            return False
+        if scope.tables_by_datasource is not None:
+            tables = scope.tables_by_datasource.get(self._query_datasource(), "")
+        elif scope.tables:
+            tables = scope.tables
+        else:
+            return False
+        return "*" not in {token.strip() for token in tables.replace("\n", ",").split(",")}
 
     def readable_datasources(self) -> List[str]:
         """The data sources whose models this agent may see."""

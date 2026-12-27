@@ -50,30 +50,32 @@ class AnalyticsExplorerAgenticNode(ChatAgenticNode):
         supported = {pattern.split(".", 1)[0] for pattern in SUBAGENT_POLICIES[self.NODE_NAME].tools}
         return ((super()._selected_tool_families() or set()) & supported) | {"skills"}
 
-    def _available_context_search_tools(self) -> list:
-        # Availability can change between turns. Filter at discovery as well
-        # as rebuild so lazy prompt refresh cannot widen the host's selection.
-        tools = super()._available_context_search_tools()
-        definitions = [tool_definition(tool) for tool in tools]
-        allowed = set(
+    def _allowed_tool_ids(self, definitions: list) -> set:
+        return set(
             resolve_tools(
                 self.NODE_NAME,
                 (definition.tool_id for definition in definitions),
                 configured=self.node_config.get("tools") or "",
             )
         )
+
+    def _allowed_by_type(self, tools: list) -> list:
+        # Availability can change between turns. Filter at discovery as well
+        # as rebuild so lazy prompt refresh cannot widen the host's selection.
+        definitions = [tool_definition(tool) for tool in tools]
+        allowed = self._allowed_tool_ids(definitions)
         return [tool for tool, definition in zip(tools, definitions) if definition.tool_id in allowed]
+
+    def _available_context_search_tools(self) -> list:
+        return self._allowed_by_type(super()._available_context_search_tools())
+
+    def _available_semantic_tools(self) -> list:
+        return self._allowed_by_type(super()._available_semantic_tools())
 
     def _rebuild_tools(self):
         super()._rebuild_tools()
         definitions = [tool_definition(tool) for tool in self.tools]
-        allowed = set(
-            resolve_tools(
-                self.NODE_NAME,
-                (definition.tool_id for definition in definitions),
-                configured=self.node_config.get("tools") or "",
-            )
-        )
+        allowed = self._allowed_tool_ids(definitions)
         self.tools = [
             tool
             for tool, definition in zip(self.tools, definitions)

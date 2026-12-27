@@ -124,6 +124,27 @@ def test_analytics_defaults_and_wildcards_respect_type_policy(real_agent_config,
 
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"tools": "semantic_tools.*", "scoped_context": {"metrics": "Sales.revenue"}},
+        {"tools": "semantic_tools.query_metrics,semantic_tools.compile_select,semantic_tools.validate"},
+        {"tools": "semantic_tools.query_metrics,semantic_tools.list_existing_osi_semantic_models"},
+    ],
+    ids=["granted metrics", "named engine tools", "named model list"],
+)
+def test_a_turn_brings_back_no_tool_the_type_does_not_have(real_agent_config, mock_llm_create, kind, config):
+    real_agent_config.agentic_nodes = {"analyst": {"node_class": kind, "subagents": "", **config}}
+    node = create_interactive_node("analyst", real_agent_config, execution_mode="workflow")
+    before = {tool.name for tool in node.tools}
+    assert "query_metrics" in before
+    node._prepare_turn_tools()
+    after = {tool.name for tool in node.tools}
+    assert not after & {"list_existing_osi_semantic_models", "compile_select", "validate"}
+    assert before <= after
+
+
+@pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
 def test_analytics_mounts_select_records_only_scope(real_agent_config, mock_llm_create, kind):
     from datus.tools.registry.contracts import tool_definition
 

@@ -602,11 +602,11 @@ class ConfigurableAgenticNode(AgenticNode):
             self.semantic_tools = None
             self.filesystem_func_tool = None
             self._tool_set = self.tool_set_class(self)
-            self._native_tools = self._tool_set.select(self.spec.tools)
+            self._native_tools = await self._tool_set.refresh(self.spec.tools)
             self._native_scope_identity = identity
         elif self._tool_set is not None:
             # The engine's tools follow the models of the project, which may have changed.
-            self._native_tools = self._tool_set.select(self.spec.tools)
+            self._native_tools = await self._tool_set.refresh(self.spec.tools)
 
     async def _retire_database_tools(self, *, authoring_session: SemanticAuthoringSession | None = None) -> None:
         semantic_db = getattr(authoring_session or self._semantic_authoring_session, "db_func_tool", None)

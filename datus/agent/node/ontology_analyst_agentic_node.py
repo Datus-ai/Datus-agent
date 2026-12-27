@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 
 from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.schemas.ontology_analyst_agentic_node_models import OntologyAnalystNodeResult
+from datus.tools.func_tool.filesystem_tools import SkillFilesystemFuncTool
+from datus.tools.func_tool.fs_path_policy import PathAllowlist
 from datus.tools.registry.dosi_catalog import DOSI_ONTOLOGY_GROUPS, dosi_tool_ids
 from datus.tools.semantic_tools.dosi.engine import binding_supports_ontology
 from datus.utils.loggings import get_logger
@@ -57,6 +59,15 @@ class OntologyAnalystAgenticNode(AskMetricsAgenticNode):
         self.startup_error = self._prepare_ontology()
         if self.startup_error:
             logger.warning("OntologyAnalyst unavailable: %s", self.startup_error)
+
+    def _make_filesystem_tool(self, **kwargs):
+        """``read_file`` on its own is there for the reference files of skills. A
+        configuration that grants more of the file tools grants the project's files."""
+        granted = {pattern for pattern in self._configured_tool_patterns() if pattern.startswith("filesystem_tools")}
+        if granted == {"filesystem_tools.read_file"}:
+            # No root of the host's: the skills loaded so far are added to this list at each call.
+            kwargs.update(tool_cls=SkillFilesystemFuncTool, path_allowlist=PathAllowlist())
+        return super()._make_filesystem_tool(**kwargs)
 
     def _prepare_ontology(self) -> Optional[str]:
         """Load the ontology catalog; return why the node cannot run, or None."""

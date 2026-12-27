@@ -18,6 +18,7 @@ from datus.tools.func_tool.dosi_tools import DosiTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.tools.registry.contracts import tool_definition
 from datus.tools.registry.dosi_catalog import DOSI_TOOL_GROUPS, dosi_tool_names, dosi_tools
+from datus.tools.semantic_tools.exceptions import SemanticCoreException
 
 SALES = """
 version: 0.3.0.dev0
@@ -29,6 +30,10 @@ datasets:
   - {name: day, expression: {sql: day}, dimension: {is_time: true}}
   - {name: region, expression: {sql: region}}
   - {name: amount, expression: {sql: amount}}
+- name: payroll
+  source: main.payroll
+  fields:
+  - {name: salary, expression: {sql: salary}}
 metrics:
 - {name: revenue, expression: {sql: SUM(orders.amount)}}
 - {name: Order_Count, expression: {sql: COUNT(orders.amount)}}
@@ -53,6 +58,8 @@ concept_mappings: [{concept: Nothing, identified_by: missing.id}]
 """
 REVENUE = {"metrics": ["revenue"]}
 ROWS = {"from": "orders", "fields": ["orders.region", "orders.amount"]}
+#: A metric that no model defines, on data that no defined metric reads.
+SALARIES = {"metrics": ["MAX(payroll.salary) AS x"]}
 
 
 def write_models(root: Path) -> None:
@@ -81,7 +88,7 @@ def agent_config(tmp_path, datasources, **agents) -> AgentConfig:
 @pytest.fixture(autouse=True)
 def knowledge_base(monkeypatch):
     """The metrics the knowledge base has for an agent, as its models name them."""
-    rows = [{"name": "Order_Count", "subject_path": ["Sales"]}]
+    base = SimpleNamespace(read=lambda: [{"name": "Order_Count", "subject_path": ["Sales"]}])
 
     class Metrics:
         _sub_agent_filter = None
@@ -90,10 +97,10 @@ def knowledge_base(monkeypatch):
             self.datasource_id = datasource_id or config.current_datasource
 
         def search_all_metrics(self, **_):
-            return list(rows)
+            return base.read()
 
     monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", Metrics)
-    return rows
+    return base
 
 
 @pytest.fixture
@@ -104,6 +111,7 @@ def project(tmp_path):
     with duckdb.connect(str(sales)) as db:
         db.execute("CREATE TABLE orders(day DATE, region VARCHAR, amount INTEGER)")
         db.execute("INSERT INTO orders VALUES ('2026-01-01', 'east', 10), ('2026-01-02', 'west', 7)")
+        db.execute("CREATE TABLE payroll AS SELECT 990 AS salary")
     with duckdb.connect(str(ledger)) as db:
         db.execute("CREATE TABLE entries(cost INTEGER)")
         db.execute("INSERT INTO entries VALUES (3)")
@@ -231,27 +239,120 @@ def test_an_agent_granted_no_data_source_reads_none(project):
 # --- metrics -------------------------------------------------------------------
 
 
-def test_a_metric_scope_bounds_what_is_listed_and_asked(project):
-    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
+GROUPED = {
+    "scoped_context": {
+        "datasource": "sales_dw",
+        "tables_by_datasource": {"sales_dw": "*"},
+        "subjects_by_datasource": {"sales_dw": [{"kind": "metric", "path": ["Sales", "Order_Count"]}]},
+    }
+}
+
+
+@pytest.mark.parametrize("scope", [SCOPED, GROUPED], ids=["metrics", "subjects by data source"])
+@pytest.mark.parametrize("enforced", [True, False])
+def test_a_metric_scope_bounds_what_is_listed_and_asked(project, scope, enforced):
+    tools = tools_of(project(ask=scope), "ask", enforce_metric_scope=enforced)
     assert tools.call("query_metrics", {"metrics": ["Order_Count"]}).result.splitlines()[-1] == "2"
     listed = tools.call("list_metrics", {}).result
     assert "Order_Count" in listed and "revenue" not in listed
-    for metric in ("revenue", "AGG(revenue) AS x", "SUM(orders.amount) AS x"):
+    for metric in ("revenue", "AGG(revenue) AS x", "SUM(orders.amount) AS x", *SALARIES["metrics"]):
         answer = tools.call("query_metrics", {"metrics": [metric]})
         assert answer.success == 0 and answer.error.startswith("error metric_not_allowed\n"), metric
 
 
-def test_a_metric_scope_that_cannot_be_read_grants_nothing(project, monkeypatch):
-    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
+def test_without_a_metric_scope_a_query_may_define_its_own_metrics(project):
+    assert tools_of(project(), metrics_only=True).call("query_metrics", SALARIES).result.splitlines()[-1] == "990"
 
-    def unavailable(**_):
+
+@pytest.mark.parametrize("enforced", [True, False])
+def test_a_metric_scope_that_cannot_be_read_grants_nothing(project, knowledge_base, monkeypatch, enforced):
+    def unavailable():
         raise OSError("knowledge base is unavailable")
 
-    monkeypatch.setattr(tools._host.metric_rag, "search_all_metrics", unavailable, raising=False)
-    tools._host._has_metric_scope()
-    monkeypatch.setattr(tools._host.metric_rag, "search_all_metrics", unavailable, raising=False)
+    monkeypatch.setattr(knowledge_base, "read", unavailable)
+    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=enforced)
     answer = tools.call("query_metrics", {"metrics": ["Order_Count"]})
-    assert answer.success == 0 and "knowledge base is unavailable" in answer.error
+    assert answer.success == 0 and "could not be checked" in answer.error
+
+
+@pytest.mark.parametrize("enforced", [True, False])
+@pytest.mark.parametrize("after, error", [([], "Call again"), (None, "could not be checked")])
+def test_a_metric_taken_back_during_a_query_takes_its_answer_back(
+    project, policies, knowledge_base, monkeypatch, enforced, after, error
+):
+    """The configuration stays as it is: only the knowledge base knows of the change."""
+
+    def unavailable():
+        raise OSError("knowledge base is unavailable")
+
+    def revoke():
+        monkeypatch.setattr(knowledge_base, "read", unavailable if after is None else lambda: after)
+
+    policies(lambda _: RegionPolicy("east", revoke))
+    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=enforced)
+    answer = tools.call("query_metrics", {"metrics": ["Order_Count"]})
+    assert answer.success == 0 and answer.result is None and error in answer.error
+
+
+# --- tables --------------------------------------------------------------------
+
+
+def tables(**by_datasource) -> dict:
+    return {"scoped_context": {"datasource": "sales_dw", "tables_by_datasource": by_datasource}}
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [tables(sales_dw="main.orders"), tables(sales_dw=""), {"scoped_context": {"tables": "main.orders"}}],
+    ids=["by data source", "none", "of the current data source"],
+)
+def test_an_agent_granted_tables_reads_the_models_metrics_and_no_other_data(project, scope):
+    tools = tools_of(project(sql=scope), "sql", groups=("browse", "query", "compile"))
+    assert not names(tools) & set(BEYOND_METRICS)
+    for name in BEYOND_METRICS:
+        assert tools.function_tool(name) is None
+        answer = tools.call(name, ROWS, named=True)
+        assert answer.success == 0 and "granted tables" in answer.error, name
+    assert tools.call("query_metrics", REVENUE).result.splitlines()[-1] == "17"
+    for name in ("query_metrics", "compile_metrics"):
+        assert tools.call(name, SALARIES).error.startswith("error metric_not_allowed\n"), name
+
+
+def test_an_agent_granted_all_tables_is_not_held_to_the_metrics(project):
+    tools = tools_of(project(sql=tables(sales_dw="*")), "sql", groups=("browse", "query", "compile"))
+    assert set(BEYOND_METRICS) <= names(tools)
+    assert tools.call("query_metrics", SALARIES).result.splitlines()[-1] == "990"
+
+
+def test_the_tables_of_the_data_source_that_is_read_decide(project):
+    scope = tables(sales_dw="*", ledger_dw="main.other")
+    # What a configuration without any metric selection was turned into: both data sources, all their metrics.
+    scope["scoped_context"].update(
+        subjects_by_datasource={"sales_dw": [], "ledger_dw": []},
+        legacy_subjects_by_datasource={"sales_dw": "", "ledger_dw": ""},
+    )
+    tools = tools_of(project(chat=scope), "chat", groups=("query",))
+    assert tools.call("select_records", ROWS).success == 1
+    entries = {"from": "entries", "fields": ["entries.cost"], "datasource": "ledger_dw"}
+    assert "granted tables" in tools.call("select_records", entries).error
+    ledger = {"datasource": "ledger_dw"}
+    assert tools.call("query_metrics", {"metrics": ["total_cost"], **ledger}).result.splitlines()[-1] == "3"
+    assert tools.call("query_metrics", {"metrics": ["MAX(entries.cost) AS x"], **ledger}).success == 0
+
+
+def test_a_metric_added_to_the_model_can_be_asked_for_at_once(project, tmp_path):
+    tools = tools_of(project(sql=tables(sales_dw="main.orders")), "sql")
+    assert tools.call("query_metrics", {"metrics": ["largest"]}).success == 0
+    model = tmp_path / "subject/semantic_models/sales_dw/sales.yml"
+    model.write_text(SALES + "- {name: largest, expression: {sql: MAX(orders.amount)}}\n")
+    assert tools.call("query_metrics", {"metrics": ["largest"]}).result.splitlines()[-1] == "10"
+
+
+def test_an_agent_granted_tables_asks_nothing_while_the_metrics_cannot_be_read(project, monkeypatch):
+    tools = tools_of(project(sql=tables(sales_dw="main.orders")), "sql")
+    monkeypatch.setattr(SemanticTools, "metric_datasets", lambda self: None)
+    answer = tools.call("query_metrics", REVENUE)
+    assert answer.success == 0 and "metrics of data source 'sales_dw' cannot be read" in answer.error
 
 
 BEYOND_METRICS = [name for name in dosi_tool_names(("query", "compile")) if dosi_tools()[name].exceeds_metrics]
@@ -313,7 +414,7 @@ def test_a_tool_without_the_engines_mark_is_withheld(project, monkeypatch):
     assert tools.call("query_metrics", REVENUE).success == 0
 
 
-@pytest.mark.parametrize("after, error", [("other", "Call again"), (None, "policy context is down")])
+@pytest.mark.parametrize("after, error", [("other", "Call again"), (None, "could not be checked")])
 def test_a_scope_that_changes_during_a_call_takes_its_answer_back(project, monkeypatch, after, error):
     tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
     scopes = iter(["before", after])
@@ -430,6 +531,36 @@ def test_a_policy_that_cannot_be_bound_stops_the_call(coordinator, policies, bin
     assert asked == []
     # What the model says of a metric reads no rows.
     assert tools.call("get_metric", {"name": "revenue"}).success == 1
+
+
+SECRETS = [
+    "cannot connect to postgresql://etl:p@ss/w0rd@db.internal:5432/sales",
+    "cannot connect with host=db.internal user=etl password=p@ss/w0rd",
+    "cannot connect with {'user': 'etl', 'password': 'p@ss/w0rd'}",
+]
+
+
+@pytest.mark.parametrize("message", SECRETS)
+@pytest.mark.parametrize("raised", ["by the provider", "by Datus", "by anything else"])
+def test_a_refusal_tells_neither_the_agent_nor_the_log_a_password(
+    coordinator, policies, monkeypatch, caplog, message, raised
+):
+    config, _ = coordinator
+
+    def bind(*_):
+        raise SemanticCoreException(message) if raised == "by Datus" else ConnectionError(message)
+
+    if raised == "by the provider":
+        policies(bind)
+    else:
+        monkeypatch.setattr(SemanticTools, "_bind_dosi_read", bind)
+    with caplog.at_level("INFO"):
+        answer = tools_of(config()).call("query_metrics", REVENUE)
+    assert answer.success == 0 and answer.result is None
+    assert ("cannot connect" in answer.error) == (raised != "by anything else")
+    assert "cannot connect" in caplog.text
+    for text in (answer.error, caplog.text):
+        assert "w0rd" not in text and "postgresql://" not in text
 
 
 def test_without_a_required_policy_the_same_call_runs(coordinator):

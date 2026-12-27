@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from pathlib import Path
@@ -177,12 +178,16 @@ class ConfigurableToolSet:
 
     def select(self, selections: list[str]) -> list[FunctionTool]:
         """Build only declared methods, once per owning tool class and execution instance."""
-        from datus.tools.func_tool.database import DBFuncTool
-        from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
-        from datus.tools.func_tool.semantic_tools import SemanticTools
+        owners = self._create_owners(selections)
+        return self._build(owners, self._engine_tools())
 
+    async def refresh(self, selections: list[str]) -> list[FunctionTool]:
+        """``select`` without holding up the event loop while the files of the project are read."""
+        owners = self._create_owners(selections)
+        return self._build(owners, await asyncio.to_thread(self._engine_tools))
+
+    def _create_owners(self, selections: list[str]) -> dict[str, type]:
         owners = _tool_owners()
-        tools = []
         self.selected = resolve_native_tool_ids(selections)
         for tool_id in self.selected:
             self.node.execution_scope.require_tool_scope(tool_id, {})
@@ -190,11 +195,29 @@ class ConfigurableToolSet:
             if cls not in self.groups:
                 with self.node.execution_scope.activate():
                     self.groups[cls] = self._create(cls)
-            instance = self.groups[cls]
+        return owners
+
+    def _engine_tools(self) -> dict[str, FunctionTool]:
+        """The selected ones of the engine's tools that the project has a use for and this agent may have."""
+        from datus.tools.func_tool.semantic_tools import SemanticTools
+
+        instance = self.groups.get(SemanticTools)
+        if instance is None:
+            return {}
+        return {tool_definition(tool).tool_id: tool for tool in instance.selected_tools(self.selected)}
+
+    def _build(self, owners: dict[str, type], engine_tools: dict[str, FunctionTool]) -> list[FunctionTool]:
+        from datus.tools.func_tool.database import DBFuncTool
+        from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
+        from datus.tools.func_tool.semantic_tools import SemanticTools
+
+        tools = []
+        for tool_id in self.selected:
+            instance = self.groups[owners[tool_id]]
             method_name = tool_id.split(".", 1)[1]
             method = getattr(instance, method_name, None)
             if isinstance(instance, SemanticTools):
-                tool = instance.function_tool(method_name)
+                tool = engine_tools.get(tool_id)
                 if tool is None:
                     # The project has no use for it now, or the agent may not have it.
                     continue

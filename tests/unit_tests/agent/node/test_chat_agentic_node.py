@@ -599,7 +599,7 @@ class TestChatMetricTools:
         ):
             denied = await tools[tool_name].on_invoke_tool(None, json.dumps(arguments))
             assert denied["success"] == 0
-            assert "scope" in denied["error"]
+            assert "could not be checked" in denied["error"]
         assert tree.rename(["ArchivedFinance"], ["Finance"]) is True
         assert "expr:" in await invoke("get_metric", {"name": "net"})
         real_agent_config.agentic_nodes["chat"].pop("scoped_context")

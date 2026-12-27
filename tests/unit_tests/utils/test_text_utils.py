@@ -7,6 +7,7 @@ from datus.utils.text_utils import (
     LITELLM_EMPTY_PLACEHOLDER,
     LitellmPlaceholderStreamFilter,
     clean_text,
+    redact_connections,
     redact_uri,
     strip_litellm_placeholder,
 )
@@ -232,3 +233,18 @@ class TestRedactUri:
         # parts.port raises ValueError; we must not propagate, and the port
         # is dropped from the redacted netloc rather than crashing.
         assert redact_uri("http://u:p@example.com:bad/path") == "http://u:***@example.com/path"
+
+
+class TestRedactConnections:
+    @pytest.mark.parametrize(
+        "text, redacted",
+        [
+            ("no route to mysql://etl:p@ss/w0rd@db:3306/sales now", "no route to [connection] now"),
+            ("host=db password=p@ss user=etl", "host=db password=*** user=etl"),
+            ("DB_PASSWORD: 'two words', user: etl", "DB_PASSWORD: ***, user: etl"),
+            ('{"apiKey": "k1", "port": 1}', '{"apiKey": ***, "port": 1}'),
+            ("Datasource 'sales' has no connection.", "Datasource 'sales' has no connection."),
+        ],
+    )
+    def test_connections_and_passwords_are_taken_out(self, text, redacted):
+        assert redact_connections(text) == redacted

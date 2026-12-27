@@ -1708,7 +1708,9 @@ class AgenticNode(Node):
 
     def _refresh_turn_tools(self, ctx: Optional[StreamRunContext]) -> None:
         """Mount again those of ``_project_tools`` that changed since the last turn."""
-        tools = self._project_tools()
+        tools = ctx.extras.pop("project_tools", None) if ctx is not None else None
+        if tools is None:
+            tools = self._project_tools()
         faces = {tool.name: self._tool_face(tool) for tool in tools}
         previous = getattr(self, "_project_tool_faces", {})
         changed = {name for name, face in previous.items() if faces.get(name) != face}
@@ -4043,6 +4045,8 @@ class AgenticNode(Node):
 
         try:
             await self._before_stream(ctx)
+            # Listing them reads the files of the project.
+            ctx.extras["project_tools"] = await asyncio.to_thread(self._project_tools)
             self._prepare_turn_tools(ctx)
             # Explore and AskMetrics can replace the connector during turn setup.
             self._apply_turn_db_context()
