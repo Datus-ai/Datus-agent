@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/compact/">
       
       
         <link rel="prev" href="../agent/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/compact/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/compact/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/compact/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5146,7 +5140,7 @@
 <li>Because it only archives (never summarizes), nothing is lost and no LLM call is spent. It is cheap and fast, and runs often.</li>
 </ul>
 <h2 id="major-compact">Major compact<a class="headerlink" href="#major-compact" title="Permanent link">&para;</a></h2>
-<p><strong>What triggers it</strong> — Before each request, Datus estimates its input size and reserves room for the reply. When that budget reaches <code>major.token_threshold</code> of the context window (default <code>0.9</code>), Datus first tries any eligible archive pass, then summarizes if needed. With a fresh per-call measurement, the estimate adds newly appended messages to that measurement. Otherwise it estimates the full messages, system instruction and tool definitions. <code>/compact</code> triggers summarization manually regardless of the estimate.</p>
+<p><strong>What triggers it</strong> — Before each request, Datus works out its input size and reserves room for the reply. When that budget reaches <code>major.token_threshold</code> of the context window (default <code>0.9</code>), Datus first tries any eligible archive pass, then summarizes if needed. The size is the input and output the provider reported for the previous call, also one of an earlier turn, plus an estimate of what was added since. Without such a report, as in a new session, after a compaction or after a switch of model, the full messages, system instruction and tool definitions are estimated. <code>/compact</code> triggers summarization manually regardless of the estimate.</p>
 <p><strong>What it keeps</strong> — Both automatic compaction and manual <code>/compact</code> keep recent user text in chronological order before the summary. Datus selects whole messages from newest to oldest and stops when the next one would exceed <code>major.user_message_max_chars</code> (default 10,000 characters). Tool results, injected context and synthetic resume instructions are excluded. During a running turn, the original request and any live updates are kept in full outside this limit.</p>
 <p>Datus saves the pre-compaction history as JSONL and appends its path and any available pagination references to the summary. The agent continues from the summary and user messages, using the original tool for further pages. It should retrieve only relevant excerpts from the archive when a specific missing detail blocks progress.</p>
 <p><strong>Resulting behavior</strong></p>
@@ -5284,7 +5278,7 @@
 <li>Displayed context usage is the latest model response's input-token count, including cached input. <code>context_usage_ratio</code> is that count divided by the model's current context window. Cumulative input/output consumption is separate and is not reduced by compaction.</li>
 <li>A rewrite invalidates the old measurement in memory and durable session state. Resume also shows zero until another model response supplies a measurement. Request-size estimates are internal to the automatic check and are never displayed or stored as measured occupancy.</li>
 <li>The compact API returns <code>null</code> for <code>new_token_count</code>, <code>tokens_saved</code> and <code>compression_ratio</code>: a summary's output-token count does not measure the rewritten request. The summary panel's token count describes only the summarization output.</li>
-<li>Input estimation currently uses approximately four characters per token; it is a heuristic, not a guarantee against context overflow. It includes system instructions, tool definitions and output headroom. If a request still cannot fit, provider error handling remains applicable.</li>
+<li>The estimate counts one token for each Chinese, Japanese or Korean character, digit and symbol, and one for every three letters or spaces, for every model. It is meant to be high, and is no guarantee against context overflow. If a request still cannot fit, provider error handling remains applicable.</li>
 <li>Rewriting a cached prefix can reduce cache reuse on the next request. This is why the archive stage waits for 75% rather than running continuously.</li>
 <li>Models whose context window is unknown skip token-based triggers. First-request history archiving and manual <code>/compact</code> remain available.</li>
 <li>Minor compact reads its turn-start eligibility from the session's user-turn count, so it keeps working correctly after a resume.</li>

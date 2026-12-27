@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/agent/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5676,7 +5670,7 @@
 </div>
 <h3 id="context-capacity-and-large-tool-results">Context capacity and large tool results<a class="headerlink" href="#context-capacity-and-large-tool-results" title="Permanent link">&para;</a></h3>
 <p>Each model request reserves its maximum output and a safety margin of
-<code>max(2048, ceil(context_length * 0.05))</code>. All three settings below are optional;
+<code>max(2048, ceil(context_length * 0.05))</code>. Both settings below are optional;
 existing configurations do not need new fields:</p>
 <table>
 <thead>
@@ -5693,10 +5687,6 @@ existing configurations do not need new fields:</p>
 <tr>
 <td><code>max_tokens</code></td>
 <td>Retain the known output default, or use <code>384000</code> if unknown, matching the bundled DeepSeek V4 Flash budget. Defaults leave room for input and the safety margin, so small windows may get a lower output budget</td>
-</tr>
-<tr>
-<td><code>tokenizer_ref</code></td>
-<td>Use LiteLLM counting for known OpenAI models; otherwise reserve UTF-8 bytes, including for private aliases, without downloading a tokenizer</td>
 </tr>
 </tbody>
 </table>
@@ -5721,9 +5711,9 @@ budget: known defaults are retained, and newly discovered models keep the
 Public catalog limits describe the catalog's serving provider. On custom endpoints,
 these limits are planning hints and cannot reject explicitly configured output limits.</p>
 <p>The fallback window is a local budget assumption, not automatic detection of
-server capacity. Private deployments can override any of these settings. Set
-the actual limit for a smaller window; a larger configured window or a matching
-tokenizer can improve capacity utilization:
+server capacity. Private deployments can override either setting. Set the actual
+limit for a smaller window; a larger configured window improves capacity
+utilization:
 <div class="language-yaml highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">agent</span><span class="p">:</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">  </span><span class="nt">models</span><span class="p">:</span>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">    </span><span class="nt">warehouse_llm</span><span class="p">:</span>
@@ -5733,31 +5723,22 @@ tokenizer can improve capacity utilization:
 </span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="w">      </span><span class="nt">model</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">warehouse-model</span>
 </span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="w">      </span><span class="nt">context_length</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">262144</span>
 </span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a><span class="w">      </span><span class="nt">max_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8192</span>
-</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a><span class="w">      </span><span class="nt">tokenizer_ref</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/opt/model/tokenizer.json</span>
 </span></code></pre></div></p>
 <p><code>context_length</code> and <code>max_tokens</code> must be positive integers. A per-call output
-limit overrides the configured default. <code>tokenizer_ref</code> accepts a local Hugging
-Face tokenizer JSON, a Hugging Face tokenizer reference, or <code>tiktoken:&lt;encoding&gt;</code>
-when that encoding matches the deployment. Local files must be readable by the
-Datus process. Omitted settings use defaults; explicitly invalid numeric settings
-still produce an error. An unavailable tokenizer falls back to an available model
-counter or UTF-8 byte estimation, recording the fallback reason in logs.
-Failed tokenizer initialization is remembered for up to five minutes across
-capacity checks, then retried, so repeated planning checks do not repeat the same download failure.
-Local counting includes serialized messages, instructions, tools and output
-schemas, plus framing allowance; a deployment with different templates or
-routing limits can still reject a request and should be configured accordingly.
-UTF-8 byte estimates can trigger compaction earlier and are not measured provider
-token usage. Custom endpoints and models without catalog metadata can send requests
-above an estimated planning budget. Trusted counts are retained separately: if the
-trusted portion alone exceeds an explicit deployment limit, adding unmeasurable
-media does not disable that limit. Known standard provider endpoints retain their
-existing context checks and catalog output ceilings.
-Images use an available image counter, or a 4096-token estimate per image. Remote
-image references and opaque files also receive a 4096-token estimate per item when
-their content cannot be counted. Binary data is excluded from text estimation, and
-the original request content and references are preserved. These estimates do not
-require model registration and are not assertions about the server's actual limits.</p>
+limit overrides the configured default. Omitted settings use defaults; explicitly
+invalid numeric settings still produce an error.</p>
+<p>The size of a request is the usage the provider reported for the previous call,
+input and output, plus an estimate of what was added since: tool results and new
+user messages. The whole request is estimated only when no usage applies to it: in
+a new session, after the history was compacted, or after a switch of model.</p>
+<p>The estimate is the same for every model and needs no tokenizer: one token for each
+Chinese, Japanese or Korean character, digit and symbol, one for every three letters
+or spaces, and 4096 for each image or file. Encrypted reasoning is not counted. It is
+meant to be high rather than low, and is not provider token usage.</p>
+<p>An estimate decides when to compact and never refuses a request: what is still
+large after compaction is sent, and the provider decides. A request is stopped
+locally only when the output reservation and the safety margin leave no room for
+input. Known provider endpoints also keep their output ceilings.</p>
 <p>In the OpenAI-compatible and native OpenAI Responses paths, an explicit output-limit
 termination is reported as a failure. Tool runs retain received assistant text
 and usage in the failed result and session; reasoning is not returned as the answer,
@@ -5778,10 +5759,9 @@ complete catalog/graph or compressed query preview. <code>execute_sql</code> and
 <p>There is no <code>read_tool_result</code> tool or generic result projection. Historical
 archive references are recovered into files readable through <code>read_file</code> in
 line ranges. Source truncation and analysis completeness are independent of
-pagination. Disabling <code>agent.compact</code> does not disable the final capacity check;
-an input that still cannot fit is stopped before sending it to the provider.
+pagination.
 Page sizes count whole records, not tokens or bytes, and are not automatically
-reduced. A page of very wide records can therefore still hit the capacity check.</p>
+reduced. A page of very wide records can therefore still exceed the context window.</p>
 <p>The Codex subscription transport has no output-limit field in its wire protocol.
 It retains that protocol and reserves the known model output ceiling, including
 provider catalogue metadata, rather than pretending a smaller requested cap is
