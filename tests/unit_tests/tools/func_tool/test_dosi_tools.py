@@ -1,0 +1,537 @@
+"""The Dosi engine's agent tools as an agent gets them: the installed engine, real models and databases."""
+
+import asyncio
+import json
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Barrier, Event, Thread
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+
+from datus.configuration.agent_config import AgentConfig
+from datus.tools.db_impersonation import db_impersonation_scope
+from datus.tools.func_tool import dosi_tools as loader
+from datus.tools.func_tool.dosi_tools import DosiTools
+from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.contracts import tool_definition
+from datus.tools.registry.dosi_catalog import DOSI_TOOL_GROUPS, dosi_tool_names, dosi_tools
+
+SALES = """
+version: 0.3.0.dev0
+name: sales
+datasets:
+- name: orders
+  source: main.orders
+  fields:
+  - {name: day, expression: {sql: day}, dimension: {is_time: true}}
+  - {name: region, expression: {sql: region}}
+  - {name: amount, expression: {sql: amount}}
+metrics:
+- {name: revenue, expression: {sql: SUM(orders.amount)}}
+- {name: Order_Count, expression: {sql: COUNT(orders.amount)}}
+"""
+LEDGER = """
+version: 0.3.0.dev0
+name: ledger
+datasets:
+- name: entries
+  source: main.entries
+  fields:
+  - {name: cost, expression: {sql: cost}}
+metrics:
+- {name: total_cost, expression: {sql: SUM(entries.cost)}}
+"""
+BROKEN_MAPPING = """
+version: 0.3.0.dev0
+name: broken
+ontology_ref: {name: nothing}
+semantic_model_ref: {iri: ../semantic_models/sales_dw/sales.yml}
+concept_mappings: [{concept: Nothing, identified_by: missing.id}]
+"""
+REVENUE = {"metrics": ["revenue"]}
+ROWS = {"from": "orders", "fields": ["orders.region", "orders.amount"]}
+
+
+def write_models(root: Path) -> None:
+    for name, text in (("sales_dw/sales.yml", SALES), ("ledger_dw/ledger.yml", LEDGER)):
+        file = root / "subject/semantic_models" / name
+        file.parent.mkdir(parents=True)
+        file.write_text(text)
+
+
+def agent_config(tmp_path, datasources, **agents) -> AgentConfig:
+    config = AgentConfig(
+        nodes={},
+        models={},
+        services={"datasources": datasources},
+        home=str(tmp_path / "home"),
+        project_root=str(tmp_path),
+        project_name="dosi_tools",
+        skip_init_dirs=True,
+        agentic_nodes=agents,
+        channels={},
+    )
+    config.current_datasource = "sales_dw"
+    return config
+
+
+@pytest.fixture(autouse=True)
+def knowledge_base(monkeypatch):
+    """The metrics the knowledge base has for an agent, as its models name them."""
+    rows = [{"name": "Order_Count", "subject_path": ["Sales"]}]
+
+    class Metrics:
+        _sub_agent_filter = None
+
+        def __init__(self, config, name=None, datasource_id=None):
+            self.datasource_id = datasource_id or config.current_datasource
+
+        def search_all_metrics(self, **_):
+            return list(rows)
+
+    monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", Metrics)
+    return rows
+
+
+@pytest.fixture
+def project(tmp_path):
+    """Two data sources, each with a model and a database of its own."""
+    write_models(tmp_path)
+    sales, ledger = tmp_path / "sales.duckdb", tmp_path / "ledger.duckdb"
+    with duckdb.connect(str(sales)) as db:
+        db.execute("CREATE TABLE orders(day DATE, region VARCHAR, amount INTEGER)")
+        db.execute("INSERT INTO orders VALUES ('2026-01-01', 'east', 10), ('2026-01-02', 'west', 7)")
+    with duckdb.connect(str(ledger)) as db:
+        db.execute("CREATE TABLE entries(cost INTEGER)")
+        db.execute("INSERT INTO entries VALUES (3)")
+    datasources = {
+        "sales_dw": {"type": "duckdb", "uri": str(sales)},
+        "ledger_dw": {"type": "duckdb", "uri": str(ledger)},
+    }
+    return lambda **agents: agent_config(tmp_path, datasources, **agents)
+
+
+def tools_of(config, name=None, groups=("browse", "query", "attribution"), metrics_only=False, **options) -> DosiTools:
+    host = SemanticTools(config, sub_agent_name=name, initialize_runtime=False, **options)
+    return DosiTools(host, groups, metrics_only=metrics_only)
+
+
+def names(tools) -> set[str]:
+    return {tool.name for tool in tools.available_tools()}
+
+
+def invoke(tool, arguments) -> dict:
+    return asyncio.run(tool.on_invoke_tool(SimpleNamespace(tool_call_id="1"), json.dumps(arguments)))
+
+
+SCOPED = {"scoped_context": {"metrics": "Sales.Order_Count"}}
+
+
+# --- which tools an agent gets -------------------------------------------------
+
+
+@pytest.mark.parametrize("group", [group for group in DOSI_TOOL_GROUPS if group not in ("ontology", "materialization")])
+def test_an_agent_gets_the_tools_of_its_groups(project, group):
+    assert names(tools_of(project(), groups=[group])) == set(dosi_tool_names([group])) - {"list_models"}
+
+
+def test_a_tool_is_the_engines_own_with_its_contract(project):
+    tools = tools_of(project()).available_tools()
+    for tool in tools:
+        engine = dosi_tools()[tool.name]
+        assert tool.description == engine.description
+        assert tool_definition(tool) == engine.definition
+        assert not tool.strict_json_schema
+    assert tools
+
+
+def test_the_loader_knows_no_tool_by_name():
+    source = Path(loader.__file__).read_text()
+    assert [name for name in dosi_tools() if name in source] == []
+
+
+def test_ontology_tools_appear_only_with_an_ontology(project):
+    assert names(tools_of(project(), groups=["ontology"], ontology_enabled=True)) == set()
+
+
+def test_the_data_source_is_a_parameter_only_where_there_is_a_choice(project):
+    def asks(tools):
+        return ["datasource" in tool.params_json_schema["properties"] for tool in tools.available_tools()]
+
+    assert not any(asks(tools_of(project(ask={}), "ask")))
+    assert any(asks(tools_of(project(), "chat")))
+
+
+# --- the answer ----------------------------------------------------------------
+
+
+def test_the_agent_reads_the_engines_text(project):
+    tool = tools_of(project()).function_tool("query_metrics")
+    answer = invoke(tool, REVENUE)
+    assert answer["success"] == 1 and answer["error"] is None
+    assert answer["result"].splitlines()[-2:] == ["revenue", "17"]
+    assert answer["execution_context"]["datasource"] == "sales_dw"
+
+
+def test_a_failure_is_the_engines_text_as_it_is(project):
+    tools = tools_of(project())
+    answer = invoke(tools.function_tool("query_metrics"), {"metrics": ["revenu"]})
+    engine = tools._workspace(tools._host).call_tool(
+        "query_metrics",
+        {"metrics": ["revenu"]},
+        context=loader.load_binding().ToolContext(policy_required=False, datasource="sales_dw"),
+    )
+    assert engine.is_error
+    assert answer == {"success": 0, "error": engine.text, "result": None}
+
+
+def test_an_unknown_argument_is_refused(project):
+    answer = invoke(tools_of(project()).function_tool("query_metrics"), {**REVENUE, "where": "orders.amount > 8"})
+    assert answer["success"] == 0 and answer["error"].startswith("error invalid_arguments\n")
+
+
+def test_a_broken_ontology_does_not_reach_an_agent_that_reads_none(project, tmp_path):
+    ontology = tmp_path / "subject/ontology/broken.yml"
+    ontology.parent.mkdir()
+    ontology.write_text(BROKEN_MAPPING)
+    assert tools_of(project()).call("query_metrics", REVENUE).success == 1
+    assert tools_of(project(), ontology_enabled=True).call("query_metrics", REVENUE).success == 0
+
+
+# --- data sources --------------------------------------------------------------
+
+
+def test_a_call_reads_the_data_source_it_names(project):
+    tools = tools_of(project(), "chat")
+    answer = tools.call("query_metrics", {"metrics": ["total_cost"], "datasource": "ledger_dw"})
+    assert answer.result.splitlines()[-1] == "3"
+    assert answer.execution_context["datasource"] == "ledger_dw"
+
+
+@pytest.mark.parametrize(
+    "arguments", [{"metrics": ["total_cost"], "datasource": "ledger_dw"}, {"metrics": ["total_cost"]}]
+)
+def test_a_data_source_outside_the_agents_is_refused(project, arguments):
+    answer = tools_of(project(ask={}), "ask").call("query_metrics", arguments)
+    assert answer.success == 0
+    assert "ledger_dw" not in answer.error
+
+
+# --- metrics -------------------------------------------------------------------
+
+
+def test_a_metric_scope_bounds_what_is_listed_and_asked(project):
+    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
+    assert tools.call("query_metrics", {"metrics": ["Order_Count"]}).result.splitlines()[-1] == "2"
+    listed = tools.call("list_metrics", {}).result
+    assert "Order_Count" in listed and "revenue" not in listed
+    for metric in ("revenue", "AGG(revenue) AS x", "SUM(orders.amount) AS x"):
+        answer = tools.call("query_metrics", {"metrics": [metric]})
+        assert answer.success == 0 and answer.error.startswith("error metric_not_allowed\n"), metric
+
+
+def test_a_metric_scope_that_cannot_be_read_grants_nothing(project, monkeypatch):
+    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
+
+    def unavailable(**_):
+        raise OSError("knowledge base is unavailable")
+
+    monkeypatch.setattr(tools._host.metric_rag, "search_all_metrics", unavailable, raising=False)
+    tools._host._has_metric_scope()
+    monkeypatch.setattr(tools._host.metric_rag, "search_all_metrics", unavailable, raising=False)
+    answer = tools.call("query_metrics", {"metrics": ["Order_Count"]})
+    assert answer.success == 0 and "knowledge base is unavailable" in answer.error
+
+
+BEYOND_METRICS = [name for name in dosi_tool_names(("query", "compile")) if dosi_tools()[name].exceeds_metrics]
+
+
+@pytest.mark.parametrize("enforced", [True, False])
+def test_an_agent_granted_metrics_gets_no_tool_that_reads_other_data(project, enforced):
+    assert BEYOND_METRICS, "the engine marks no tool that reads other data"
+    tools = tools_of(project(ask=SCOPED), "ask", groups=("query", "compile"), enforce_metric_scope=enforced)
+    assert not names(tools) & set(BEYOND_METRICS)
+    assert names(tools)
+    for name in BEYOND_METRICS:
+        assert tools.function_tool(name) is None
+        for named in (True, False):
+            answer = tools.call(name, ROWS, named=named)
+            assert answer.success == 0 and "granted metrics" in answer.error
+
+
+def test_an_agent_that_answers_from_metrics_gets_such_a_tool_only_by_name(project):
+    tools = tools_of(project(ask={}), "ask", groups=("query", "compile"), metrics_only=True)
+    assert not names(tools) & set(BEYOND_METRICS)
+    assert tools.call("select_records", ROWS).success == 0
+    assert "east,10" in invoke(tools.function_tool("select_records"), ROWS)["result"]
+
+
+def test_a_tool_outside_the_agents_groups_is_given_only_by_name(project):
+    tools = tools_of(project(), groups=["browse"])
+    assert tools.call("query_metrics", REVENUE).success == 0
+    assert invoke(tools.function_tool("query_metrics"), REVENUE)["success"] == 1
+
+
+@pytest.mark.parametrize("name", [name for name, tool in dosi_tools().items() if tool.group == "decision"])
+def test_no_agent_gets_a_tool_that_runs_or_shows_decisions(project, name):
+    tools = tools_of(project(), groups=DOSI_TOOL_GROUPS)
+    assert tools.function_tool(name) is None
+    assert "does not have the tool" in tools.call(name, {}, named=True).error
+
+
+def test_a_tool_without_the_engines_mark_is_withheld(project, monkeypatch):
+    """The engine may add a tool before anybody here has read of it."""
+    from dataclasses import replace
+
+    unmarked = {name: replace(tool, metric_scope=False) for name, tool in dosi_tools().items()}
+    tools = tools_of(project(ask={}), "ask", metrics_only=True)
+    monkeypatch.setattr(loader, "dosi_tools", lambda: unmarked)
+    monkeypatch.setattr(loader.DosiTool, "from_engine", lambda tool: unmarked[tool["name"]])
+    assert "query_metrics" not in names(tools)
+    assert tools.call("query_metrics", REVENUE).success == 0
+
+
+def test_a_scope_that_changes_during_a_call_takes_its_answer_back(project, knowledge_base, monkeypatch):
+    tools = tools_of(project(ask=SCOPED), "ask", enforce_metric_scope=True)
+    scopes = iter(["before", "after"])
+    monkeypatch.setattr(SemanticTools, "read_scope", lambda self, bound: next(scopes))
+    answer = tools.call("query_metrics", {"metrics": ["Order_Count"]})
+    assert answer.success == 0 and answer.result is None and "Call again" in answer.error
+
+
+def test_an_agent_that_may_read_some_model_files_is_refused_with_the_reason(project, tmp_path):
+    other = tmp_path / "subject/semantic_models/sales_dw/other.yml"
+    other.write_text(LEDGER)
+    config = project()
+    assert tools_of(config, path_allowed=lambda path: True).call("query_metrics", REVENUE).success == 1
+    answer = tools_of(config, path_allowed=lambda path: Path(path).name != "other.yml").call("query_metrics", REVENUE)
+    assert answer.success == 0 and "only some of the model files" in answer.error
+    assert "other.yml" not in answer.error
+
+
+# --- policies and identities ---------------------------------------------------
+
+
+@pytest.fixture
+def coordinator(tmp_path):
+    """A project on a Trino that answers every statement with one row, and keeps the statements."""
+    asked = []
+
+    class Coordinator(BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            body = {"columns": [{"name": "revenue", "type": "double"}], "data": [[17.0]]}
+            body = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    write_models(tmp_path)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Coordinator) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        source = {"type": "trino", "uri": f"http://127.0.0.1:{server.server_port}", "username": "etl"}
+        yield lambda **more: agent_config(tmp_path, {"sales_dw": {**source, **more}}), asked
+        server.shutdown()
+
+
+class RegionPolicy:
+    """Lets the orders of one region be read."""
+
+    api_version = 1
+    context_json = json.dumps({"datasource": "sales_dw"})
+
+    def __init__(self, region, meet=lambda: None):
+        self.region = region
+        self.meet = meet
+        self.snapshot_json = json.dumps({"version": region, "policies": {}})
+
+    def verify_context(self):
+        pass
+
+    def protect_reads(self, tables_json, *_):
+        self.meet()
+        columns = [{"name": name, "is_text": name == "region"} for name in ("day", "region", "amount")]
+        rows = [{"column": "region", "values": [self.region]}]
+        allow = {"rows": rows, "columns": {}, "all_columns": columns}
+        tables = json.loads(tables_json)
+        return json.dumps([{"allow": {**allow, "source": {"bind": {"reference": table}}}} for table in tables])
+
+
+@pytest.fixture
+def policies(monkeypatch):
+    """Install a policy provider that binds what ``bind`` returns for the caller's context."""
+
+    def install(bind):
+        provider = SimpleNamespace(
+            validate_context=lambda context: SimpleNamespace(allowed=True),
+            requires_bound_read=lambda context: True,
+        )
+        if bind is not None:
+            provider.bind_read = lambda *, read_context, policy_context: bind(policy_context)
+        monkeypatch.setattr(
+            "datus.tools.policy_runtime.collect_plugin_policy_runtime_factories",
+            lambda _: {"sql-policy": lambda profile: provider},
+        )
+        manager = SimpleNamespace(get_conn=lambda *a, **k: SimpleNamespace(dialect="trino"))
+        monkeypatch.setattr("datus.tools.db_tools.db_manager.db_manager_instance", lambda configs: manager)
+
+    return install
+
+
+def fails(_):
+    raise ValueError("the policy service does not answer")
+
+
+SQL_TOOLS = [("query_metrics", REVENUE), ("select_records", ROWS), ("compile_metrics", REVENUE)]
+
+
+@pytest.mark.parametrize("bind", [None, lambda _: None, fails], ids=["no provider", "nothing bound", "binding fails"])
+def test_a_policy_that_cannot_be_bound_stops_the_call(coordinator, policies, bind):
+    config, asked = coordinator
+    policies(bind)
+    tools = tools_of(config(), groups=("browse", "query", "compile"))
+    for name, arguments in SQL_TOOLS:
+        answer = tools.call(name, arguments)
+        assert answer.success == 0 and answer.result is None, name
+    assert asked == []
+    # What the model says of a metric reads no rows.
+    assert tools.call("get_metric", {"name": "revenue"}).success == 1
+
+
+def test_without_a_required_policy_the_same_call_runs(coordinator):
+    config, asked = coordinator
+    assert tools_of(config()).call("query_metrics", REVENUE).success == 1
+    assert len(asked) == 1
+
+
+def test_a_tool_no_policy_can_hold_is_withheld_where_one_is_required(coordinator, policies):
+    from dataclasses import replace
+
+    config, _ = coordinator
+    tool = replace(dosi_tools()["select_records"], user_policy=False)
+    tools = tools_of(config())
+    assert tools._withheld(tool) is None
+    policies(fails)
+    assert "requires a policy" in tools._withheld(tool)
+
+
+def decision(target, status="resolved"):
+    entry = {
+        "datasourceId": "ds1",
+        "datasourceName": "sales_dw",
+        "dialect": "trino",
+        "mode": "user",
+        "status": status,
+        "target": target,
+    }
+    return {"version": 1, "datasources": {"ds1": entry}}
+
+
+@pytest.mark.parametrize("payload", [None, {"version": 1, "datasources": {}}, decision("ann", status="denied")])
+def test_a_required_identity_that_is_missing_stops_the_call(coordinator, payload):
+    config, asked = coordinator
+    tools = tools_of(config(datasource_id="ds1", impersonation_required=True), groups=("query", "compile"))
+    with db_impersonation_scope(payload):
+        for name, arguments in SQL_TOOLS:
+            answer = tools.call(name, arguments)
+            assert answer.success == 0 and "impersonation refused" in answer.error, name
+    assert asked == []
+
+
+@pytest.fixture
+def grants(monkeypatch):
+    """What the engine is told of the caller, call by call."""
+    binding = loader.load_binding()
+    told = []
+
+    def context(**granted):
+        told.append(granted)
+        return binding.ToolContext(**granted)
+
+    recorded = SimpleNamespace(ToolContext=context, ToolResult=binding.ToolResult, Workspace=binding.Workspace)
+    monkeypatch.setattr(loader, "load_binding", lambda: recorded)
+    return told
+
+
+def test_the_engine_is_told_which_user_made_the_call(coordinator, grants):
+    config, _ = coordinator
+    tools = tools_of(config(datasource_id="ds1", impersonation_required=True))
+
+    def ask(user):
+        with db_impersonation_scope(decision(user)):
+            tools.call("query_metrics", REVENUE)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(ask, ["ann", "bob"] * 4))
+    identities = [granted["impersonation"] for granted in grants if "impersonation" in granted]
+    assert sorted(identity["target"] for identity in identities) == ["ann"] * 4 + ["bob"] * 4
+    assert {identity["mode"] for identity in identities} == {"user"}
+
+
+def test_the_engine_is_told_that_a_policy_is_required(project, policies, grants):
+    policies(lambda _: RegionPolicy("east"))
+    assert tools_of(project()).call("query_metrics", REVENUE).result.splitlines()[-1] == "10"
+    assert [granted["policy_required"] for granted in grants if "policy" in granted] == [True]
+
+
+def test_two_users_at_a_time_read_their_own_rows(project, policies):
+    together = Barrier(2, timeout=20)
+
+    def bind(context):
+        return RegionPolicy(context["region"], together.wait)
+
+    policies(bind)
+    config = project()
+
+    def ask(region):
+        tools = tools_of(config, policy_context_provider=lambda: {"region": region})
+        return tools.call("query_metrics", REVENUE)
+
+    with ThreadPoolExecutor(2) as pool:
+        east, west = pool.map(ask, ["east", "west"])
+    assert (east.error, west.error) == (None, None)
+    assert (east.result.splitlines()[-1], west.result.splitlines()[-1]) == ("10", "7")
+
+
+# --- cancelling ----------------------------------------------------------------
+
+
+def test_a_cancelled_call_stops_and_no_other(project, policies):
+    started, release = Event(), Event()
+
+    def meet():
+        started.set()
+        release.wait(20)
+
+    policies(lambda context: RegionPolicy("east", meet if context.get("slow") else lambda: None))
+    config = project()
+    slow = tools_of(config, policy_context_provider=lambda: {"slow": True})
+    other = tools_of(config, policy_context_provider=lambda: {})
+    answers = []
+    call = slow.call
+
+    def recorded(*args, **options):
+        answers.append(call(*args, **options))
+        return answers[-1]
+
+    slow.call = recorded
+
+    async def scenario():
+        tool = slow.function_tool("query_metrics")
+        running = asyncio.create_task(tool.on_invoke_tool(SimpleNamespace(tool_call_id="1"), json.dumps(REVENUE)))
+        await asyncio.to_thread(started.wait, 20)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        release.set()
+        return await asyncio.to_thread(other.call, "query_metrics", REVENUE)
+
+    assert asyncio.run(scenario()).success == 1
+    assert [answer.success for answer in answers] == [0]

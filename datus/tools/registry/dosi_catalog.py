@@ -41,6 +41,8 @@ class DosiTool:
     group: str
     reads: str
     read_only: bool
+    #: Whether the engine can hold the SQL it runs or writes to a user's policy.
+    user_policy: bool
     #: Whether what it reads can be bounded to the metrics a caller is granted.
     metric_scope: bool
 
@@ -54,6 +56,7 @@ class DosiTool:
             group=meta["group"],
             reads=meta["reads"],
             read_only=tool["annotations"].get("readOnlyHint") is True,
+            user_policy=meta.get("user_policy") is True,
             metric_scope=meta.get("metric_scope") is True,
         )
 

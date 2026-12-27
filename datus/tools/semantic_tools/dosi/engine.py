@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -510,6 +511,48 @@ def call_dosi(method, *args, identity, **kwargs):
     return method(*args, **kwargs)
 
 
+def engine_connection(db_config: Mapping[str, Any]) -> dict[str, Any]:
+    """A datasource of agent.yml as a connection of the engine.
+
+    The engine's connections vocabulary IS the agent.yml datasource vocabulary, so
+    fields pass through verbatim. Datasource aliases are normalized where the native
+    executor uses a narrower vocabulary, and so is ``type``, which the engine derives
+    the dialect from.
+    """
+    entry = dict(db_config)
+    entry.pop("datasource_id", None)
+    if not entry.get("impersonation_required"):
+        entry.pop("impersonation_required", None)
+    db_type = str(entry.get("type") or "").strip().lower()
+    if db_type == "oracle":
+        # datus-oracle calls the PDB/service target `service_name` and
+        # accepts `database` as a compatibility alias. The native Dosi
+        # executor uses the shared Connection.database field exclusively,
+        # so preserve the Datus spelling and materialize its native alias.
+        # Match datus-oracle precedence when both aliases are present:
+        # the recommended service_name wins over database.
+        service_name = entry.get("service_name")
+        if service_name:
+            entry["database"] = service_name
+    if db_type == "sqlite":
+        source = entry.get("uri") or entry.get("path")
+        if not source:
+            raise SemanticCoreException(
+                "SQLite datasource config has no `uri`/`path`; cannot configure the engine's SQLite storage connector"
+            )
+        # `path` is a Datus compatibility alias; the native connections
+        # vocabulary uses `uri`. URI spelling itself passes through so the
+        # engine owns the file-path contract.
+        entry["uri"] = source
+        entry.pop("path", None)
+    if db_type == "spark" and getattr(load_binding(), "POLICY_EXECUTION_HOST_VERSION", 0) >= 1:
+        entry["server_type"] = "spark"
+    dialect = normalize_dialect(entry.get("type"))
+    if dialect:
+        entry["type"] = dialect
+    return entry
+
+
 class _ImpersonationEngine:
     """Enforce the request identity on native calls made through an engine handle."""
 
@@ -781,49 +824,10 @@ class EngineHandle:
             raise SemanticCoreException(f"Dosi failed to load model {model_file!r}: {exc}") from exc
 
     def _runtime_connections(self, config: DosiConfig) -> Optional[dict[str, dict[str, Any]]]:
-        """Normalize ``db_config`` into the engine's in-memory mapping.
-
-        The engine's connections vocabulary IS the agent.yml datasource
-        vocabulary, so fields pass through verbatim. Datasource aliases
-        are normalized where the native executor uses a narrower vocabulary;
-        the `type` alias is normalized (the engine derives the dialect from it)
-        and the entry is marked default so connection-less execution lands on
-        it.
-        """
+        """The one connection of the engine, marked default so that execution without a name lands on it."""
         if not config.db_config:
             return None
-        entry = dict(config.db_config or {})
-        entry.pop("datasource_id", None)
-        if not entry.get("impersonation_required"):
-            entry.pop("impersonation_required", None)
-        db_type = str(entry.get("type") or "").strip().lower()
-        if db_type == "oracle":
-            # datus-oracle calls the PDB/service target `service_name` and
-            # accepts `database` as a compatibility alias. The native Dosi
-            # executor uses the shared Connection.database field exclusively,
-            # so preserve the Datus spelling and materialize its native alias.
-            # Match datus-oracle precedence when both aliases are present:
-            # the recommended service_name wins over database.
-            service_name = entry.get("service_name")
-            if service_name:
-                entry["database"] = service_name
-        if db_type == "sqlite":
-            source = entry.get("uri") or entry.get("path")
-            if not source:
-                raise SemanticCoreException(
-                    "SQLite datasource config has no `uri`/`path`; cannot "
-                    "configure the engine's SQLite storage connector"
-                )
-            # `path` is a Datus compatibility alias; the native connections
-            # vocabulary uses `uri`. URI spelling itself passes through so the
-            # engine owns the file-path contract.
-            entry["uri"] = source
-            entry.pop("path", None)
-        if db_type == "spark" and getattr(load_binding(), "POLICY_EXECUTION_HOST_VERSION", 0) >= 1:
-            entry["server_type"] = "spark"
-        dialect = normalize_dialect(entry.get("type"))
-        if dialect:
-            entry["type"] = dialect
+        entry = engine_connection(config.db_config)
         entry.setdefault("default", True)
         return {self.profile_name or "default": entry}
 

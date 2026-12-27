@@ -32,7 +32,7 @@ from datus.configuration.agent_config import (
     _db_config_to_dosi_profile,
 )
 from datus.storage.metric.store import MetricRAG, normalize_metric_name
-from datus.storage.rag_scope import validate_subject_datasource
+from datus.storage.rag_scope import subject_datasources, validate_subject_datasource
 from datus.tools.db_impersonation import (
     configured_datasource,
     current_db_impersonation,
@@ -938,6 +938,28 @@ class SemanticTools:
             # The tool call reports scope verification failures through its normal error path.
             return None
 
+    def limits_metrics(self) -> bool:
+        """Whether this agent is granted some metrics and no more, enforced per query or not."""
+        config = self._subagent_scope_config()
+        scope = config.scoped_context if config else None
+        if scope is None:
+            return False
+        if scope.subjects_by_datasource is not None:
+            # A historical empty selection stands for the whole data source.
+            return (scope.legacy_subjects_by_datasource or {}).get(self._query_datasource()) != ""
+        return bool(scope.metrics)
+
+    def granted_metrics(self) -> Optional[List[str]]:
+        """The metrics a call may ask for, named as their models name them; ``None`` for all."""
+        if not self._has_metric_scope():
+            return None
+        return sorted({name for name, _ in self._metric_subject_rows(None, include_hidden=True)})
+
+    def readable_datasources(self) -> List[str]:
+        """The data sources whose models this agent may see."""
+        sources, _ = subject_datasources(self.agent_config, self.sub_agent_name, self._query_datasource())
+        return sorted(sources)
+
     def _check_metric_scope(self, names: List[str]) -> Optional[FuncToolResult]:
         try:
             if not self._has_metric_scope():
@@ -1014,10 +1036,17 @@ class SemanticTools:
     def _policy_cache_scope(self) -> str:
         if getattr(self, "agent_config", None) is None:
             return "unprotected"
-        bound = self._bind_dosi_read()
+        return self._policy_scope(self._bind_dosi_read())
+
+    @staticmethod
+    def _policy_scope(bound: Any) -> str:
         if bound is None:
             return "unprotected"
         return hashlib.sha256((bound.snapshot_json + bound.context_json).encode()).hexdigest()
+
+    def read_scope(self, bound: Any) -> Optional[str]:
+        """Identify what a call may read now, under the policy ``bound`` to its connection."""
+        return self._query_cache_scope(self._policy_scope(bound))
 
     def _query_cache_scope(self, native_scope: Optional[str], *, metric_result: bool = True) -> Optional[str]:
         """Bind chat's cached rows to the current policy, routing and metric scope."""
@@ -1541,9 +1570,12 @@ class SemanticTools:
 
     def _query_execution_context(self, runtime) -> Dict[str, str]:
         """Capture the configuration of the runtime executing this query."""
+        return self.execution_context(getattr(runtime, "config", None))
+
+    def execution_context(self, config: Optional[DosiConfig]) -> Dict[str, str]:
+        """The database a query of ``config`` runs on, without its secrets."""
         from datus.schemas.database_context import DatabaseExecutionContext
 
-        config = getattr(runtime, "config", None)
         profile = getattr(config, "db_config", None)
         if isinstance(profile, Mapping):
             datasource = getattr(config, "datasource", None) or getattr(config, "connection", None)
@@ -1624,22 +1656,36 @@ class SemanticTools:
             self._runtime_context_key = None
         return self._runtime
 
-    def _bind_dosi_read(self):
-        from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector
-        from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
-        from datus.tools.policy_runtime import PolicyRuntime
-
-        runtime = PolicyRuntime(self.agent_config)
+    def _policy_context(self) -> Dict[str, Any]:
         context = (
             self._policy_context_provider()
             if self._policy_context_provider is not None
             else getattr(self.agent_config, "policy_context", None)
         )
         if context is None:
-            context = {}
-        elif not isinstance(context, Mapping):
+            return {}
+        if not isinstance(context, Mapping):
             raise DatusException(ErrorCode.POLICY_DENIED, message="Policy context must be a mapping")
-        context = dict(context)
+        return dict(context)
+
+    def requires_bound_read(self) -> bool:
+        """Whether reads of the current data source have to be held to a policy."""
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        return bool(
+            PolicyRuntime(self.agent_config).requires_bound_read(
+                self._policy_context(), datasource=self._query_datasource()
+            )
+        )
+
+    def _bind_dosi_read(self):
+        """The policy bound to the current connection; ``None`` only where none is required."""
+        from datus.tools.db_tools.connection_scope import ImpersonatedMetadataConnector
+        from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        runtime = PolicyRuntime(self.agent_config)
+        context = self._policy_context()
         current = self._runtime_db_context()
         datasource = current.get("datasource") or self.agent_config.current_datasource
         if not runtime.requires_bound_read(context, datasource=datasource):
@@ -2071,6 +2117,13 @@ class SemanticTools:
 
     def _metric_subject_paths(self, path: Optional[List[str]], *, include_hidden: bool = False) -> Dict[str, List[str]]:
         """Return datasource-scoped KB subject paths keyed by normalized metric name."""
+        rows = self._metric_subject_rows(path, include_hidden=include_hidden)
+        return {normalize_metric_name(name): subject_path for name, subject_path in rows}
+
+    def _metric_subject_rows(
+        self, path: Optional[List[str]], *, include_hidden: bool = False
+    ) -> List[Tuple[str, List[str]]]:
+        """The metrics this agent may see in the KB, each as its model names it with its subject path."""
         datasource = self._query_datasource()
         reader = self.metric_rag
         if reader.datasource_id != datasource:
@@ -2084,14 +2137,14 @@ class SemanticTools:
         if verify_owner and rows:
             runtime = self.runtime
             if runtime is None:
-                return {}
+                return []
             # The runtime may load a draft copy of a model. KB paths name the live project.
             for name, file in runtime.metric_artifact_paths().items():
                 owner = Path(file).resolve()
                 if self._artifact_live_path is not None:
                     owner = self._artifact_live_path(owner).resolve()
                 owners[normalize_metric_name(name)] = owner
-        paths: Dict[str, List[str]] = {}
+        found: List[Tuple[str, List[str]]] = []
         for row in rows:
             name = normalize_metric_name(row.get("name"))
             raw_path = row.get("subject_path")
@@ -2108,8 +2161,8 @@ class SemanticTools:
                     continue
             subject_path = _normalize_name_list(raw_path)
             if subject_path and (not path or subject_path[: len(path)] == path):
-                paths[name] = subject_path
-        return paths
+                found.append((str(row["name"]).strip(), subject_path))
+        return found
 
     def _runtime_metrics_for_names(self, runtime: DosiRuntime, names: set[str]) -> List[Any]:
         """Read unfiltered runtime pages until every KB candidate is found or the catalog ends."""
