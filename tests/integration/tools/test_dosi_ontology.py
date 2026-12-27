@@ -139,13 +139,26 @@ def runtime_lineage(runtime):
 
 @requires_ontology_binding
 class TestOntologyAnswers:
-    def test_the_concepts_and_their_closed_value_sets(self, ontology_tools):
+    def test_catalog_names_the_concepts(self, ontology_tools):
         catalog = _ask(ontology_tools, "describe_concept")
         assert catalog.success == 1, catalog.error
         names = {line.split(":", 1)[0] for line in catalog.result.splitlines()}
         assert {"Airport", "Flight", "FlightAlert", "Delay"} <= names
+
+    def test_concept_detail_carries_closed_value_sets(self, ontology_tools):
         alert = _ask(ontology_tools, "describe_concept", name="FlightAlert")
-        assert "- FlightAlert.status: OPEN, RESOLVED" in alert.result.splitlines()
+        assert alert.success == 1, alert.error
+        lines = alert.result.splitlines()
+        assert "- FlightAlert.status: OPEN, RESOLVED" in lines
+        assert "- FlightAlert.priority: P0, P1, P2, P3" in lines
+
+    def test_unknown_concept_is_a_structured_rejection(self, ontology_tools):
+        unknown = _ask(ontology_tools, "describe_concept", name="FlightAlerts")
+        assert unknown.success == 0
+        code, message, fix = unknown.error.splitlines()
+        assert code == "error unknown_concept"
+        assert "FlightAlerts" in message
+        assert fix == "fix: use one of: Flight, FlightAlert"
 
     def test_four_paths_to_an_airport_are_two_meanings(self, ontology_tools):
         lines = _ask(ontology_tools, "find_concept_paths", **{"from": "Flight", "to": "Airport"}).result.splitlines()

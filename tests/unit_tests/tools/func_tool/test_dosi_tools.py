@@ -285,6 +285,15 @@ def test_an_mcp_server_answers_from_metrics(project, create):
     assert call("query_metrics", SALARIES).error.startswith("error metric_not_allowed\n")
 
 
+def test_without_a_model_the_engine_says_so(project, tmp_path):
+    config = project()
+    (tmp_path / "subject/semantic_models/sales_dw/sales.yml").unlink()
+    call = SemanticTools.create_dynamic(config).engine_tools().call
+    answers = {call(tool, arguments).error for tool, arguments in (("list_metrics", {}), ("query_metrics", REVENUE))}
+    assert len(answers) == 1
+    assert answers.pop().startswith("error no_model\n")
+
+
 def test_another_agent_without_a_metric_scope_may_define_metrics_in_a_query(project):
     assert tools_of(project()).call("query_metrics", SALARIES).result.splitlines()[-1] == "990"
 

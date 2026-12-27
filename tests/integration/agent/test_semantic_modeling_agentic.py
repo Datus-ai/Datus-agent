@@ -294,7 +294,9 @@ async def test_interactive_semantic_delivery_publishes_model_and_syncs_kb(
 
 @pytest.mark.acceptance
 @pytest.mark.asyncio
-async def test_repeated_refusal_stops_openai_compatible_model_stream(tmp_path, monkeypatch, restore_storage_defaults):
+async def test_repeated_missing_target_stops_openai_compatible_model_stream(
+    tmp_path, monkeypatch, restore_storage_defaults
+):
     """Stop a real SDK run at the tool failure cap and release its model stream."""
     with isolated_connectors(), ModelServer().running() as server:
         config = _deterministic_dosi_config(tmp_path, monkeypatch, base_url=server.url)

@@ -37,7 +37,7 @@ from datus.tools.semantic_tools.dosi.engine import (
     resolve_model_files,
     resolve_ontology_files,
 )
-from datus.tools.semantic_tools.exceptions import SemanticCoreException
+from datus.tools.semantic_tools.exceptions import NoSemanticModelFilesError, SemanticCoreException
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
 from datus.utils.text_utils import redact_connections
@@ -317,7 +317,10 @@ class DosiTools:
         if not (host.limits_tables() or (self.metrics_only and tool.metric_scope)):
             return None
         # A metric that a query defines itself could read any field of any table.
-        defined = host.metric_datasets()
+        try:
+            defined = host.metric_datasets()
+        except NoSemanticModelFilesError:
+            return []  # The engine says that there is no model.
         if defined is None:
             raise SemanticCoreException(f"The metrics of data source {host._query_datasource()!r} cannot be read.")
         return sorted(defined)

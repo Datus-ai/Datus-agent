@@ -19,6 +19,7 @@ from datus.storage.metric.store import MetricRAG
 from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.tools.func_tool.context_search import ContextSearchTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.registry.subagent_policy import tool_reference
 from datus.utils.exceptions import DatusException
 from datus.utils.path_manager import reset_path_manager
 from tests.helpers.product_acceptance import ModelServer, answer, isolated_connectors, product_config, tool_call
@@ -412,6 +413,13 @@ def test_ask_metrics_search_follows_pinned_turn_source(sales_reader):
     reader = sales_reader
     reader.agent_config.set_runtime_db_context(datasource="west")
     reader._prepare_turn_tools()
+    # The turn mounts what the agent type is documented to have: the engine's own tools for metrics.
+    supported = tool_reference("ask_metrics")
+    mounted = [tool.name for tool in reader.tools]
+    metric_tools = {name for name in mounted if reader.tool_registry.get(name) == "semantic_tools"}
+    assert metric_tools == set(supported["tool_types"]["semantic_tools"]["tools"])
+    assert {f"semantic_tools.{name}" for name in metric_tools} <= set(supported["default_tools"])
+    assert _revenue(reader) == 777
     result = reader.context_search_tools.search_metrics("revenue")
     assert result.success == 1, result.error
     assert [row["subject_path"] for row in result.result] == [["west", "orders"]]

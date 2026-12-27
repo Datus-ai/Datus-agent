@@ -2,11 +2,13 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""The program's own metric queries against the real Dosi binding: where a filter applies,
-and the queries that reports and dashboards save."""
+"""Metric queries against the real Dosi binding: where a filter applies, what a modeling agent
+compares, and the queries that reports and dashboards save."""
 
 from __future__ import annotations
 
+import csv
+import io
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +29,9 @@ SEED_PATH = FIXTURE_DIR / "seed.sql"
 
 PRODUCT_ITEM = ["scores.product", "scores.item"]
 RANKING = ["item_rank", "items_in_product"]
+
+# What an agent that writes the models compares its results with.
+COMPARING_GROUPS = ("query", "materialization")
 
 
 @pytest.fixture
@@ -83,6 +88,106 @@ def _rows(result) -> list[dict[str, str]]:
 
 def _by_item(rows: list[dict[str, str]]) -> dict[tuple[str, str], dict[str, str]]:
     return {(row["product"], row["item"]): row for row in rows}
+
+
+def _modeling_call(query_tool: SemanticTools):
+    """The engine's tools as an agent that writes the models calls them."""
+    return SemanticTools(agent_config=query_tool.agent_config, tool_groups=COMPARING_GROUPS).engine_tools().call
+
+
+def _table(answer) -> list[list[str]]:
+    """The header and the sorted rows of an answer to an agent, below its notes."""
+    assert answer.success == 1, answer.error
+    header, *rows = csv.reader(io.StringIO(answer.result.split("\n\n", 1)[1]))
+    return [header, *sorted(rows)]
+
+
+def _reference(db: DBFuncTool, sql: str) -> list[list[str]]:
+    """The same for a reference SELECT."""
+    answer = db.read_query(sql, compress=False)
+    assert answer.success == 1, answer.error
+    header = list(answer.result[0])
+    return [header, *sorted([str(row[name]) for name in header] for row in answer.result)]
+
+
+def test_business_verification_compares_explicit_window_queries_without_changing_scope(query_tool, tmp_path):
+    """A ranking agrees with its reference SELECT where both rank the same rows, and
+    ``materialize_verify`` tells a stored ranking of all items from one of the selected items."""
+    import yaml
+
+    config = query_tool.agent_config
+    ranks = "SELECT product, item, RANK() OVER (PARTITION BY product ORDER BY SUM(score) DESC) AS item_rank"
+    population = f"{ranks} FROM main.activity_scores GROUP BY product, item"
+    selected = "item IN ('b', 'i')"
+    with duckdb.connect(str(tmp_path / "window_filters.duckdb")) as connection:
+        connection.execute(f"CREATE TABLE main.ranks AS {population}")
+        connection.execute(
+            f"CREATE TABLE main.other_ranks AS {population.replace(' GROUP', f' WHERE {selected} GROUP')}"
+        )
+    model = Path(config.project_root) / "subject/semantic_models/window_filters/model.yaml"
+    document = yaml.safe_load(model.read_text(encoding="utf-8"))
+    ranking = {"metrics": ["item_rank"], "group_by": PRODUCT_ITEM}
+    for table in ("ranks", "other_ranks"):
+        derived = {"v": "1.17", "requires": ["derived"], "derived": {"query": ranking}}
+        document["datasets"].append(
+            {
+                "name": table,
+                "source": f"main.{table}",
+                "primary_key": ["product", "item"],
+                "fields": [],
+                "nonportable_extensions": [{"vendor_name": "DATUS", "data": derived}],
+            }
+        )
+    model.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    call = _modeling_call(query_tool)
+    db = DBFuncTool(agent_config=config, read_only=True)
+    shown = _table(call("query_metrics", {**ranking, "having": f"scores.{selected}"}))
+    assert shown == _reference(db, f"SELECT * FROM ({population}) WHERE {selected}")
+    among_selected = _table(call("query_metrics", {**ranking, "where_sql": f"scores.{selected}"}))
+    assert among_selected == _reference(db, "SELECT * FROM main.other_ranks")
+    assert shown != among_selected
+
+    verified = call("materialize_verify", {"full": True})
+    assert verified.success == 1, verified.error
+    lines = verified.result.splitlines()
+    assert dict(line.split(" | ")[:2] for line in lines if " rows " in line and " | " in line) == {
+        "ranks (main.ranks)": "passed",
+        "other_ranks (main.other_ranks)": "failed materialization_mismatch",
+    }
+    assert "  item=b, product=p1 | definition 3 | table 1" in lines
+    assert db.execute_sql("DELETE FROM main.ranks").success == 0
+    assert _reference(db, "SELECT COUNT(*) AS n FROM main.ranks") == [["n"], ["10"]]
+
+
+@pytest.mark.parametrize(
+    "dimension,grain,mapping",
+    [
+        ("metric_time", None, "metric_time"),
+        ("metric_time", "month", "metric_time"),
+        ("scores.day", None, "scores.day"),
+        ("scores.day", "month", "scores.day"),
+        ("scores.day", "month", "day__month"),
+    ],
+)
+def test_business_verification_normalizes_native_time_dimensions(query_tool, dimension, grain, mapping):
+    """A query names its time column as the reference does, and both sides give the same dates:
+    at a grain, the first day of the period."""
+    period = f"DATE_TRUNC('{grain}', {{}})" if grain else "{}"
+    column = mapping.rpartition(".")[2]
+    query = {
+        "metrics": ["score_total"],
+        "group_by": [f"{period.format(dimension)} AS {column}"],
+        "where_sql": "scores.product = 'p1'",
+    }
+    reference = (
+        f"SELECT CAST({period.format('day')} AS DATE) AS {column}, SUM(score) AS score_total "
+        "FROM main.activity_scores WHERE product = 'p1' GROUP BY 1"
+    )
+    answer = _table(_modeling_call(query_tool)("query_metrics", query))
+    assert answer == _reference(DBFuncTool(agent_config=query_tool.agent_config, read_only=True), reference)
+    assert answer[0] == [column, "score_total"] and answer[1][0] == "2025-06-01"
+    assert len(answer) == (2 if grain else 6)
 
 
 def test_where_keeps_the_whole_population_ranks_and_context_filter_rescopes_them(query_tool):

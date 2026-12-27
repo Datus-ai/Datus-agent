@@ -2,15 +2,82 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""A metric that does not compile, as the metric preview reads it from the bundled engine."""
+"""What the bundled Dosi engine publishes on a metric or dataset reaches the agent: its own
+``get_metric`` and ``get_dataset`` answers through the agent's tools, and the preview of a
+metric that does not compile."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from datus.configuration.agent_config import AgentConfig, NodeConfig
+from datus.tools.func_tool.semantic_tools import SemanticTools
+from datus.tools.semantic_tools.dosi.engine import load_binding
+
 pytestmark = [pytest.mark.acceptance, pytest.mark.nightly]
+
+MODELS = Path(__file__).parents[2] / "data" / "semantic_models"
+MODEL_PATHS = [MODELS / "window_filters" / "model.yaml", MODELS / "attribution" / "model.yaml"]
+
+
+def _engine_and_agent(model_path: Path, root: Path):
+    """The model in the engine, and the tools of an agent whose data source has it."""
+    text = model_path.read_text(encoding="utf-8")
+    config = AgentConfig(
+        nodes={"semantic": NodeConfig(model="mock", input=None)},
+        home=str(root / "home"),
+        project_name="dosi_catalog_alignment",
+        project_root=str(root / "workspace"),
+        target="mock",
+        models={"mock": {"type": "openai", "api_key": "unused", "model": "unused", "base_url": "http://127.0.0.1:1"}},
+        services={"datasources": {"shop": {"type": "duckdb", "uri": str(root / "shop.duckdb"), "default": True}}},
+    )
+    config.current_datasource = "shop"
+    models = Path(config.path_manager.semantic_model_path("shop"))
+    models.mkdir(parents=True, exist_ok=True)
+    (models / "model.yaml").write_text(text, encoding="utf-8")
+    return load_binding().Engine(model_text=text, mode="datus"), SemanticTools(agent_config=config).engine_tools()
+
+
+@pytest.mark.parametrize("model_path", MODEL_PATHS, ids=lambda p: p.parent.name)
+def test_every_metric_key_is_classified_and_rendered(model_path, tmp_path):
+    engine, agent = _engine_and_agent(model_path, tmp_path)
+    assert agent.call("list_metrics", {}).success == 1
+
+    for row in engine.metrics():
+        detail = engine.metric(row["name"])
+        answer = agent.call("get_metric", {"name": row["name"]})
+        assert answer.success == 1, answer.error
+        lines = answer.result.splitlines()
+        assert f"expr: {' '.join(detail['expr'].split())}" in lines, answer.result
+        assert f"datasets: {', '.join(detail['datasets'])}" in lines, answer.result
+        params = [line for line in lines if line.startswith("- ")]
+        assert params == [
+            f"- {param['name']} {param['type']} = {param['default']} {param['allowed']}"
+            for param in detail["params"] or []
+        ]
+        required = [line for line in lines if line.startswith("required: ")]
+        expected = detail["required_dimensions"]
+        assert required == ([f"required: {', '.join(expected)}"] if expected else []), answer.result
+        excluded = ((detail["window"] or {}).get("partition") or {}).get("exclude", [])
+        compared = [line for line in lines if line.startswith("compares_across: ")]
+        assert compared == ([f"compares_across: {', '.join(excluded)}"] if excluded else []), answer.result
+
+
+@pytest.mark.parametrize("model_path", MODEL_PATHS, ids=lambda p: p.parent.name)
+def test_every_dataset_key_is_classified_and_rendered(model_path, tmp_path):
+    engine, agent = _engine_and_agent(model_path, tmp_path)
+
+    for row in engine.datasets():
+        detail = engine.dataset(row["name"])
+        answer = agent.call("get_dataset", {"name": row["name"]})
+        assert answer.success == 1, answer.error
+        head, *fields = answer.result.splitlines()
+        assert f"source: {detail['source']}" in head and f"time: {detail['primary_time_dimension']}" in head
+        assert fields == [f"- {field['name']}{' [time]' if field.get('is_time') else ''}" for field in detail["fields"]]
 
 
 @pytest.mark.asyncio
