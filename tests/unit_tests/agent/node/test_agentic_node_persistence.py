@@ -275,7 +275,7 @@ class TestContextStatePersistence:
         node = _make_chat_node(real_agent_config, session_id="chat_session_ctxlegacy")
         _write_legacy_plan_mode(_state_path(node, "chat_session_ctxlegacy"), plan_mode_active=False)
 
-        node._responses_in_request = 3
+        node._responses_in_request, node._request_model = 3, "gpt-4o"
         node.persist_context_state(52_499, 310)
 
         data = json.loads(_state_path(node, "chat_session_ctxlegacy").read_text(encoding="utf-8"))
@@ -283,17 +283,18 @@ class TestContextStatePersistence:
             "last_call_input_tokens": 52_499,
             "last_call_output_tokens": 310,
             "last_call_response_index": 3,
+            "last_call_model": "gpt-4o",
         }
 
     def test_rebuilt_node_restores_context_state(self, chdir_tmp, real_agent_config):
         node = _make_chat_node(real_agent_config, session_id="chat_session_ctx2")
         _materialize_session(node)
-        node._responses_in_request = 3
+        node._responses_in_request, node._request_model = 3, "gpt-4o"
         node.persist_context_state(12_004, 310)
 
         rebuilt = _make_chat_node(real_agent_config, session_id="chat_session_ctx2")
         assert rebuilt._restored_context_used == 12_004
-        assert rebuilt.get_context_usage() == ContextState(12_004, 310, 3)
+        assert rebuilt.get_context_usage() == ContextState(12_004, 310, 3, "gpt-4o")
 
     def test_fresh_session_restores_zero(self, chdir_tmp, real_agent_config):
         node = _make_chat_node(real_agent_config, session_id="chat_session_ctx_fresh")

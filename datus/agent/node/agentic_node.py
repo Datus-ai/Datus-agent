@@ -122,9 +122,10 @@ class AgenticNode(Node):
     # Set by a rendering host on an individual node before streaming.
     supports_mermaid: bool = False
 
-    # Model responses already present in the request being sent; set by the
-    # context rewriter and stored with the usage of that request.
+    # Model responses already present in the request being sent, and the model
+    # it goes to; set by the context rewriter and stored with its usage.
     _responses_in_request: int = 0
+    _request_model: str = ""
 
     # Default skill patterns injected into ``<available_skills>`` when the user's
     # ``agent.yml`` does not override ``skills:`` for this node. Subclasses declare
@@ -847,7 +848,10 @@ class AgenticNode(Node):
         from datus.storage.session_state import ContextState
 
         state = ContextState(
-            int(last_call_input_tokens or 0), int(last_call_output_tokens or 0), self._responses_in_request
+            int(last_call_input_tokens or 0),
+            int(last_call_output_tokens or 0),
+            self._responses_in_request,
+            self._request_model,
         )
         self._context_state = state
         self._restored_context_used = state.last_call_input_tokens

@@ -1148,6 +1148,45 @@ class TestMeasuredContextContracts:
         assert node.get_context_usage().last_call_output_tokens == 0
         node._session.close()
 
+    @pytest.mark.asyncio
+    async def test_usage_reported_by_another_model_is_not_reused(self, tmp_path):
+        """A switched model counts the same text differently, so its first request is estimated."""
+        from datus.agent.node.context_rewriter import MidTurnCompactor
+        from datus.agent.node.token_usage_hook import TokenUsageHook
+        from datus.configuration.agent_config import ModelConfig
+        from datus.models.base import LLMBaseModel
+
+        gpt, claude = (
+            LLMBaseModel.from_config(ModelConfig(type=kind, model=name, api_key="test", context_length=self.WINDOW))
+            for kind, name in (("openai", "gpt-6.3-astra"), ("claude", "claude-sonnet-4-5"))
+        )
+        node = self._node(tmp_path)
+        node.running_turn_usage = None
+        node.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
+
+        async def turn(model, question, usage):
+            """Run one turn in a reopened session; return ``base_tokens`` and the items still estimated."""
+            node._pinned_model = model
+            node.restore_context_state()
+            asked = {"role": "user", "content": question}
+            request = [*await node._session.get_items(), asked]
+            await MidTurnCompactor(node).rewrite_sdk_input(request)
+            await node._session.add_items([asked, {"role": "assistant", "content": "answer"}])
+            shown = node.get_context_usage().last_call_input_tokens
+            TokenUsageHook(node)._publish(
+                {"requests": 1, "last_call_input_tokens": usage[0], "last_call_output_tokens": usage[1]}
+            )
+            kwargs = node.compact_mid_turn.await_args.kwargs
+            whole = kwargs["base_tokens"] >= estimate_tokens(request) and kwargs["tail_start"] == len(request)
+            return shown, "estimated" if whole else kwargs["base_tokens"]
+
+        assert await turn(gpt, "first " * 100, (5, 20)) == (0, "estimated")
+        assert await turn(gpt, "second", (60, 8)) == (5, 25)
+        # The displayed occupancy stays; only the decision ignores the old count.
+        assert await turn(claude, "third", (90, 9)) == (60, "estimated")
+        assert await turn(claude, "fourth", (110, 9)) == (90, 99)
+        node._session.close()
+
 
 @pytest.mark.asyncio
 async def test_cancelled_rewrite_finishes_bookkeeping_before_esc_rollback(tmp_path):

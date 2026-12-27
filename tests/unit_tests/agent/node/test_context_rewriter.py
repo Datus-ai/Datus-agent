@@ -295,6 +295,7 @@ class _FakeNode:
         self.context_length = context_length
         self._context_state = ContextState()
         self._responses_in_request = 0
+        self._request_model = ""
         self._compact_cfg = CompactConfig()
         self._output_reserve = output_reserve
         self.compact_mid_turn = AsyncMock(return_value={"mode": "noop", "success": True})
@@ -304,7 +305,7 @@ class _FakeNode:
 
     def report_usage(self, input_tokens: int, output_tokens: int) -> None:
         """Record the usage of the request just prepared, like ``TokenUsageHook`` does."""
-        self._context_state = ContextState(input_tokens, output_tokens, self._responses_in_request)
+        self._context_state = ContextState(input_tokens, output_tokens, self._responses_in_request, self._request_model)
 
     def script_major(self, summary: str = "SUMMARY") -> None:
         """Make ``compact_mid_turn`` rebuild the view like the real node does."""

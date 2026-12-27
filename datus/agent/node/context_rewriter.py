@@ -423,6 +423,8 @@ class MidTurnCompactor(AgentHooks):
         capacity = self._capacity()
         if capacity is not None:
             capacity.require_input_room(self._output_tokens)
+        config = getattr(getattr(self._node, "model", None), "model_config", None)
+        self._node._request_model = getattr(config, "model", "")
         try:
             rewritten = await self._maybe_compact(projected, item_format=item_format)
         except ContextCapacityError:
@@ -556,12 +558,17 @@ class MidTurnCompactor(AgentHooks):
         items after that response are estimated. The response is found by its
         position among the model responses, because text no usage covers can
         follow it: an interrupted reply, or the marker that closes a stopped
-        run. Without a measurement the whole request is estimated.
+        run. Without a measurement by the current model the whole request is
+        estimated.
         """
         state = read_context_state(self._node)
         ends = response_ends(view)
         measured = state.last_call_input_tokens and state.last_call_output_tokens
-        if measured and state.last_call_response_index < len(ends):
+        if (
+            measured
+            and state.last_call_model == self._node._request_model
+            and state.last_call_response_index < len(ends)
+        ):
             used = state.last_call_input_tokens + state.last_call_output_tokens
             return used, ends[state.last_call_response_index]
         return estimate_tokens(view) + self._overhead_tokens(), len(view)

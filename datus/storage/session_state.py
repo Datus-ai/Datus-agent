@@ -28,7 +28,7 @@ exercise round-trip behaviour without spinning up the agents-library DB.
 """
 
 import json
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -165,6 +165,9 @@ class PlanModeState:
         return cls.from_dict(data) if isinstance(data, dict) else None
 
 
+_USAGE_COUNTS = ("last_call_input_tokens", "last_call_output_tokens", "last_call_response_index")
+
+
 @dataclass
 class ContextState:
     """Context-window occupancy measured on the last model call.
@@ -183,7 +186,8 @@ class ContextState:
     request also carries the response to that call, whose reported size is
     ``last_call_output_tokens``. ``last_call_response_index`` is the position
     of that response among the model responses in the history, so everything
-    after it is known to be unmeasured.
+    after it is known to be unmeasured. ``last_call_model`` is the configured
+    name of the model that reported the usage; another model counts differently.
 
     The denominator is not stored — ``AgenticNode.context_length`` resolves the
     active model's window on every access.
@@ -192,6 +196,7 @@ class ContextState:
     last_call_input_tokens: int = 0
     last_call_output_tokens: int = 0
     last_call_response_index: int = 0
+    last_call_model: str = ""
 
     def __post_init__(self) -> None:
         """Keep a negative occupancy unrepresentable.
@@ -201,8 +206,8 @@ class ContextState:
         occupancy in the status bar and a negative ratio in the compaction
         gate. Clamping here means no call site has to remember to.
         """
-        for field in fields(self):
-            setattr(self, field.name, max(0, getattr(self, field.name)))
+        for name in _USAGE_COUNTS:
+            setattr(self, name, max(0, getattr(self, name)))
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ContextState":
@@ -217,12 +222,12 @@ class ContextState:
             return cls()
         if data.get("valid") is False:
             return cls()
-        values = [data.get(field.name, 0) for field in fields(cls)]
+        values = [data.get(name, 0) for name in _USAGE_COUNTS]
         # ``bool`` is an ``int`` subclass but is never a valid token count;
         # reject it (and any non-int) so corrupted payloads fall back to 0.
         if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
             return cls()
-        return cls(*values)
+        return cls(*values, str(data.get("last_call_model") or ""))
 
     @classmethod
     def load(cls, path: Path) -> "ContextState":
