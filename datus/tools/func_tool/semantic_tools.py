@@ -70,6 +70,7 @@ from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.query_result_text import omitted_rows_line
 from datus.utils.result_pagination import native_pagination, validate_page
 from datus.utils.sql_utils import table_name_field_order
+from datus.utils.token_estimate import estimate_tokens
 
 logger = get_logger(__name__)
 
@@ -835,7 +836,7 @@ class SemanticTools:
         self.metric_rag = MetricRAG(agent_config, sub_agent_name)
         self._metric_scope_key = None
         # The token budget of an executed result's preview, and of a dry run's data.
-        self._compressor: Optional[DataCompressor] = None
+        self.compressor = DataCompressor(token_threshold=METRIC_RESULT_TOKEN_BUDGET)
         self._query_metrics_result_cache: OrderedDict[str, dict] = OrderedDict()
         self._evicted_query_metrics_scopes: OrderedDict[str, dict] = OrderedDict()
 
@@ -958,16 +959,6 @@ class SemanticTools:
                 error="Configured metric scope could not be verified.",
                 result=self._catalog_error(exc, runtime),
             )
-
-    @property
-    def compressor(self) -> DataCompressor:
-        """Artifact compilation does not need an LLM-sized result preview."""
-        if self._compressor is None:
-            self._compressor = DataCompressor(
-                model_name=self.agent_config.active_model().model,
-                token_threshold=METRIC_RESULT_TOKEN_BUDGET,
-            )
-        return self._compressor
 
     @staticmethod
     def _query_data_row_count(data: Any) -> int:
@@ -1322,11 +1313,11 @@ class SemanticTools:
                 continue  # every row again: the same text
             shown = edge
             text = self._edge_rows_csv(columns, data, total, edge)
-            if self.compressor.count_tokens(text) <= budget:
+            if estimate_tokens(text) <= budget:
                 return text, None
         for max_chars in self._PREVIEW_CELL_CHARS:
             text = self._edge_rows_csv(columns, data, total, shown, max_chars)
-            if self.compressor.count_tokens(text) <= budget:
+            if estimate_tokens(text) <= budget:
                 break
         return text, max_chars
 

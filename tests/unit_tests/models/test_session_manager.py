@@ -2959,6 +2959,17 @@ class TestContextStatePersistence:
         """Materialise ``session_meta`` through the public writer."""
         sm_custom.save_context_state(session_id, ContextState(500))
 
+    def test_every_field_of_the_last_call_is_stored_and_rolled_back_together(self, sm_custom):
+        session = sm_custom.get_session("state_round_trip")
+        asyncio.run(session.add_items([{"role": "user", "content": "first"}]))
+        checkpoint = sm_custom.checkpoint_turn("state_round_trip")
+        measured = ContextState(142_986, 6_751, 50)
+        sm_custom.save_context_state("state_round_trip", measured)
+        assert sm_custom.load_context_state("state_round_trip") == measured
+
+        sm_custom.rollback_turn("state_round_trip", checkpoint)
+        assert sm_custom.load_context_state("state_round_trip") == ContextState()
+
     def test_writing_a_state_never_creates_the_session_database(self, sm_custom):
         """No occupancy write may invent a session that ``list_sessions`` reports.
 

@@ -83,7 +83,6 @@ def test_codex_direct_requests_and_auth_retry_keep_each_raw_id(native_exporter, 
         model="test-model",
         context_length=262144,
         max_tokens=8192,
-        tokenizer_ref="tiktoken:o200k_base",
     )
     model._get_client = lambda: client
     model._refresh_client_token = lambda: None
@@ -111,7 +110,6 @@ def _claude(client, async_client=None):
         model="claude-test",
         context_length=32768,
         max_tokens=100,
-        tokenizer_ref="tiktoken:o200k_base",
         use_native_api=True,
     )
     with patch.object(ClaudeModel, "_init_anthropic_client"):

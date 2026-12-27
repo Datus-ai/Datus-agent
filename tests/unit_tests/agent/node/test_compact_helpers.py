@@ -20,11 +20,11 @@ import pytest
 
 from datus.agent.node.agentic_node import AgenticNode
 from datus.agent.node.compact_archive import ToolArchive
-from datus.agent.node.context_rewriter import estimate_items_tokens
 from datus.configuration.agent_config import CompactConfig
 from datus.models.request_capacity import RequestCapacity
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.token_usage import TokenUsage
+from datus.utils.token_estimate import estimate_tokens
 
 
 class _Node(AgenticNode):
@@ -35,6 +35,10 @@ class _Node(AgenticNode):
 
     def get_node_name(self) -> str:
         return "test_chat"
+
+
+def _anth_text(role, text):
+    return {"role": role, "content": [{"type": "text", "text": text}]}
 
 
 def _build_node(tmp_path):
@@ -616,12 +620,12 @@ class TestCompactMidTurn:
 
     @pytest.mark.asyncio
     async def test_output_reserve_and_tail_estimate_count_towards_the_ratio(self, tmp_path):
-        """base 500 + reserve 100 = 0.38 of a 1600 window (noop); with the
-        ~670-token tail of appended tool rounds it lands in the archive band.
+        """base 500 + reserve 100 = 0.3 of a 2000 window (noop); with the
+        ~1050-token tail of appended tool rounds it lands in the archive band.
         After archiving, the ratio is the measured total minus what the markers
         saved (not a fresh estimate of the items alone), so it drops but stays
         well above zero and below the major threshold."""
-        node = self._node(tmp_path, keep_recent=10, context_length=1600)
+        node = self._node(tmp_path, keep_recent=10, context_length=2000)
         items = self._items(2)
         noop = await node.compact_mid_turn(items, item_format="responses", base_tokens=500, tail_start=len(items))
         assert noop["mode"] == "noop"
@@ -661,15 +665,15 @@ class TestCompactMidTurn:
     @pytest.mark.asyncio
     async def test_major_stage_summarizes_the_archived_view(self, tmp_path):
         node = self._node(tmp_path)
-        # The measured input (2400 of 1000) is far over the window; archiving the two
-        # oldest 3000-char outputs saves ~1400 tokens, which still leaves it over.
-        node.running_turn_usage = TokenUsage(requests=1, session_total_tokens=2400, context_length=1000)
+        # The measured input (4000 of 1000) is far over the window; archiving the two
+        # oldest 3000-char outputs saves ~2300 tokens, which still leaves it over.
+        node.running_turn_usage = TokenUsage(requests=1, session_total_tokens=4000, context_length=1000)
         items = self._items(4, size=3000)
         request = items[0]
         result = await node.compact_mid_turn(
             items,
             item_format="responses",
-            base_tokens=2400,
+            base_tokens=4000,
             tail_start=len(items),
             instruction="SYS",
             turn_request=request,
@@ -718,11 +722,10 @@ class TestCompactMidTurn:
         node = self._node(tmp_path)
         node._pinned_model.summarize_items = AsyncMock(side_effect=RuntimeError("llm down"))
         items = self._items(4, size=3000)
-        result = await node.compact_mid_turn(items, item_format="responses", base_tokens=2400, tail_start=len(items))
+        result = await node.compact_mid_turn(items, item_format="responses", base_tokens=4000, tail_start=len(items))
 
         assert result["mode"] == "minor" and result["success"] is True
         assert result["major_error"] == "llm down"
-        assert result["major_error_reason"] == "RuntimeError"
         assert result["archived_count"] == 2
         node._session.replace_items.assert_awaited_once_with(result["items"])
         assert not any(it.get("role") == "assistant" for it in result["items"])
@@ -740,9 +743,7 @@ class TestCompactMidTurn:
 
         assert result["mode"] == "noop" and result["success"] is True
         assert result["major_error"] == "llm down"
-        assert result["major_error_reason"] == "RuntimeError"
         assert result["items"] is items
-        node._session.replace_items.assert_not_awaited()
         node._session.replace_items.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -989,6 +990,8 @@ class TestOccupancyAfterSessionRewrite:
 
 
 class TestMeasuredContextContracts:
+    WINDOW = TestOccupancyAfterSessionRewrite.WINDOW
+
     @staticmethod
     def _node(tmp_path):
         from datus.models.session_manager import SessionManager
@@ -1083,8 +1086,66 @@ class TestMeasuredContextContracts:
         await node._session.add_items(items)
         rewriter = MidTurnCompactor(node)
         view = await rewriter.rewrite_sdk_input(items)
-        assert estimate_items_tokens(view) < estimate_items_tokens(items)
+        assert estimate_tokens(view) < estimate_tokens(items)
         assert any(item.get("content") == "current request" for item in view)
+        node._session.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "provider,name",
+        [("claude", "claude-sonnet-4-5"), ("deepseek", "deepseek-v4-flash"), ("openai", "gpt-6.3-astra")],
+    )
+    async def test_reported_usage_decides_and_a_large_estimate_does_not(self, tmp_path, provider, name):
+        """Text the estimate puts far over the window stays while the model reports little usage."""
+        from datus.agent.node.context_rewriter import MidTurnCompactor
+        from datus.agent.node.token_usage_hook import TokenUsageHook
+        from datus.configuration.agent_config import ModelConfig
+        from datus.models.base import LLMBaseModel
+
+        def turn(user, reply):
+            if provider == "claude":
+                return [_anth_text("user", user), _anth_text("assistant", reply)]
+            return [{"role": "user", "content": user}, {"role": "assistant", "content": reply}]
+
+        node = self._node(tmp_path)
+        node._context_state = None
+        node.running_turn_usage = None
+        node._compact_cfg.minor.enabled = False
+        summarize = node._pinned_model.summarize_items
+        node._pinned_model = LLMBaseModel.from_config(
+            ModelConfig(type=provider, model=name, api_key="test", context_length=self.WINDOW, max_tokens=2000)
+        )
+        node._pinned_model.summarize_items = summarize
+        hook = TokenUsageHook(node)
+
+        async def prepare(question):
+            """Send the stored history plus one question, as the first call of a new turn."""
+            request = [*await node._session.get_items(), turn(question, "")[0]]
+            rewriter = MidTurnCompactor(node)
+            rewrite = rewriter.rewrite_native_messages if provider == "claude" else rewriter.rewrite_sdk_input
+            sent = await rewrite(list(request))
+            return rewriter.compactions, request if sent is None else sent, request
+
+        compactions, _, _ = await prepare("first question")
+        assert compactions == 0
+        await node._session.add_items(turn("first question", "x" * 400_000))
+        hook._publish({"requests": 1, "last_call_input_tokens": 20_000, "last_call_output_tokens": 30_000})
+        node.restore_context_state()  # the session is reopened by another process
+
+        compactions, sent, request = await prepare("second question")
+        assert estimate_tokens(request) > self.WINDOW
+        assert (compactions, sent) == (0, request)
+        summarize.assert_not_awaited()
+
+        await node._session.add_items(turn("second question", "short answer"))
+        hook._publish({"requests": 1, "last_call_input_tokens": 50_100, "last_call_output_tokens": 37_800})
+        compactions, sent, request = await prepare("third question")
+        assert compactions == 0, "87,900 measured + the question + 2,000 reserved is still below 90%"
+
+        compactions, sent, request = await prepare("third question " + "y" * 2_000)
+        assert compactions == 1
+        assert estimate_tokens(sent) < self.WINDOW // 10
+        assert node.get_context_usage().last_call_output_tokens == 0
         node._session.close()
 
 

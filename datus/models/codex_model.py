@@ -1046,9 +1046,11 @@ class CodexModel(LLMBaseModel):
             reasoning_tokens = _int(getattr(usage.output_tokens_details, "reasoning_tokens", 0))
 
         last_call_input_tokens = 0
+        last_call_output_tokens = 0
         try:
             if hasattr(usage, "request_usage_entries") and usage.request_usage_entries:
                 last_call_input_tokens = _int(getattr(usage.request_usage_entries[-1], "input_tokens", 0))
+                last_call_output_tokens = _int(getattr(usage.request_usage_entries[-1], "output_tokens", 0))
         except (IndexError, TypeError):
             pass
 
@@ -1070,11 +1072,8 @@ class CodexModel(LLMBaseModel):
             "cache_hit_rate": cache_hit_rate,
             "context_usage_ratio": context_usage_ratio,
             "last_call_input_tokens": last_call_input_tokens,
+            "last_call_output_tokens": last_call_output_tokens,
         }
-
-    def token_count(self, prompt: str) -> int:
-        """Estimate token count using a simple heuristic."""
-        return len(prompt) // 4
 
     def _lookup_spec(self, field: str) -> Optional[int]:
         """Look up ``field`` in providers.yml ``model_specs``.

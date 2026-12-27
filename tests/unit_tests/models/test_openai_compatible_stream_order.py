@@ -205,7 +205,6 @@ async def _collect_actions(events_list, final_output="") -> List[ActionHistory]:
     mock_config.model = "test-model"
     mock_config.context_length = 262144
     mock_config.max_tokens = 8192
-    mock_config.tokenizer_ref = "tiktoken:o200k_base"
     model.model_config = mock_config
     model.default_headers = None
     model.base_url = None

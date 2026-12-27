@@ -323,7 +323,7 @@ class TestCodexModelUtils:
         mock_oauth_cls.return_value = MagicMock()
         model = CodexModel(model_config=model_config)
         # Simple heuristic: len / 4
-        assert model.token_count("Hello World!") == 3
+        assert model.token_count("Hello World!") == 5
 
     @patch("datus.models.codex_model.OAuthManager")
     def test_context_length_known_model(self, mock_oauth_cls, model_config):
@@ -1721,6 +1721,7 @@ class TestCodexUsageExtraction:
         assert info["cache_write_tokens"] == 15
         assert info["cached_tokens"] == 20
         assert info["last_call_input_tokens"] == 60
+        assert info["last_call_output_tokens"] == 20
 
     def test_ignores_cache_write_tokens_from_custom_endpoint(self, mock_oauth):
         from agents import Usage

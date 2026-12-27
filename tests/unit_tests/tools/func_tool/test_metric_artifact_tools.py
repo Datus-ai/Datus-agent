@@ -1128,10 +1128,8 @@ def test_metric_tool_initializes_without_model_selection(monkeypatch):
     config = SimpleNamespace(active_model=MagicMock(side_effect=DatusException(ErrorCode.MODEL_NOT_SELECTED)))
     monkeypatch.setattr("datus.tools.func_tool.semantic_tools.MetricRAG", lambda *args: None)
     tool = SemanticTools(config)
+    assert tool.compressor.compress([{"revenue": 8}])["compressed_data"]
     config.active_model.assert_not_called()
-    with pytest.raises(DatusException) as error:
-        _ = tool.compressor
-    assert error.value.code == ErrorCode.MODEL_NOT_SELECTED
 
 
 @pytest.mark.parametrize("kind", ["report", "dashboard"])

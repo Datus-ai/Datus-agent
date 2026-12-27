@@ -54,7 +54,6 @@ class _StubModel(LLMBaseModel):
 def test_summary_capacity_supports_models_without_output_spec_lookup():
     model = _StubModel(lambda *_args, **_kwargs: "ok")
     model.model_config.context_length = 128000
-    model.model_config.tokenizer_ref = "tiktoken:cl100k_base"
     # Some model implementations only expose config + context_length. An
     # explicit summary output limit must work without a vendor max_tokens API.
     capacity = model.request_capacity()
@@ -66,7 +65,6 @@ def test_model_without_spec_lookup_or_capacity_settings_uses_default_budget():
     capacity = model.request_capacity()
     assert capacity.context_length == 1048576
     assert capacity.default_output == 384000
-    assert capacity.counter_source == "utf8_byte_upper_bound"
     assert model.check_request({"messages": [{"role": "user", "content": "hello"}]})["max_tokens"] == 384000
 
 
@@ -608,12 +606,13 @@ class _CompactingFakeNode:
         pending_user_turns=0,
         output_tokens=None,
     ):
-        from datus.agent.node.context_rewriter import build_mid_turn_view, estimate_items_tokens
+        from datus.agent.node.context_rewriter import build_mid_turn_view
+        from datus.utils.token_estimate import estimate_tokens
 
         self.calls.append({"items": list(items), "base_tokens": base_tokens, "tail_start": tail_start})
         if self._results:
             return self._results.pop(0)
-        if self._done or base_tokens + estimate_items_tokens(items[tail_start:]) < self._budget:
+        if self._done or base_tokens + estimate_tokens(items[tail_start:]) < self._budget:
             return {"mode": "noop", "success": True, "items": items}
         view = build_mid_turn_view(items, self._summary, item_format=item_format, turn_request=turn_request)
         if self._session is not None:
@@ -712,20 +711,19 @@ class TestBuildRunConfigCompactsMidRun:
     async def test_tail_estimate_pushes_the_decision_over_the_line(self, scripted_agents_model):
         """Usage reported by the last call is stale by the time the tool output
         lands; the estimate of the new items must count."""
-        from datus.schemas.token_usage import TokenUsage
+        from datus.storage.session_state import ContextState
 
         model = scripted_agents_model(["tool", "tool", "final"])
         node = _CompactingFakeNode(budget_tokens=150)
-        # Last call's input alone is under budget; with the ~100-token tool
-        # output appended it is over.
-        node.running_turn_usage = TokenUsage(requests=1, session_total_tokens=120, context_length=1000)
+        # Last call's input and output are under budget; with the ~160-token
+        # tool output appended it is over.
+        node._context_state = ContextState(90, 30)
         await self._run(model, self._rewriter(node))
 
         assert node.calls[1]["base_tokens"] == 120
-        # The tail boundary of the *second* request is what the reported usage
-        # buys: everything up to the previous view is already counted in the
-        # 120 input tokens, so only what was appended after it is estimated.
-        assert node.calls[1]["tail_start"] == 1
+        # The reported usage covers the prompt and the tool call the model made,
+        # so only the tool output after them is estimated.
+        assert node.calls[1]["tail_start"] == 2
         assert "call_1" not in self._call_ids(model.inputs[1])
 
     @pytest.mark.asyncio
@@ -792,6 +790,41 @@ class TestBuildRunConfigCompactsMidRun:
         assert not model.saw_on_turn(0, "STOP_AND_CHECK")
         assert model.saw_on_turn(1, "STOP_AND_CHECK")
         assert model.saw_on_turn(2, "STOP_AND_CHECK")
+
+    @pytest.mark.asyncio
+    async def test_only_items_the_last_usage_missed_are_estimated_across_turns(self, scripted_agents_model, tmp_path):
+        """Parallel tool results, a queued insert and the next turn's prompt are
+        new; the model's own output is already in the reported usage."""
+        from datus.cli.execution_state import PendingInputQueue
+        from datus.models.sqlite_session import DatusSQLiteSession
+        from datus.storage.session_state import ContextState
+
+        node = _CompactingFakeNode(budget_tokens=1_000_000)
+
+        async def run(script, queue=None, tool_pushes=None):
+            model = scripted_agents_model(script, tool_calls=[("probe_tool", "{}")] * 2)
+            rewriter = self._rewriter(node)
+
+            async def report_usage(context, agent, response):
+                node._context_state = ContextState(1000 * model.turn, 10, node._responses_in_request)
+
+            rewriter.on_llm_end = report_usage
+            session = DatusSQLiteSession(session_id="s", db_path=str(tmp_path / "s.db"), create_tables=True)
+            first = len(node.calls)
+            await self._run(model, rewriter, queue=queue, session=session, tool_pushes=tool_pushes)
+            session.close()
+            return [
+                (c["base_tokens"], [i.get("type", i.get("role")) for i in c["items"][c["tail_start"] :]])
+                for c in node.calls[first:]
+            ]
+
+        results = ["function_call_output"] * 2
+        queue = PendingInputQueue()
+        first_turn = await run(["tool", "tool", "final"], queue=queue, tool_pushes="STOP_AND_CHECK")
+        # Each of the two parallel calls queues one insert.
+        assert first_turn[1:] == [(1010, [*results, "message", "message"]), (2010, [*results, "message", "message"])]
+        assert first_turn[0][1] == []  # a new session has no measurement: estimated whole
+        assert await run(["tool", "final"]) == [(3010, ["user"]), (1010, results)]
 
     @pytest.mark.asyncio
     async def test_failures_trip_the_breaker_and_never_abort_the_run(self, scripted_agents_model):

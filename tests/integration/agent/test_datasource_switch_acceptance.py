@@ -510,6 +510,8 @@ def test_ask_metrics_turn_source_drives_catalog_metrics_and_sql(sales_reader, pi
     assert sql.success == 1, sql.error
     assert sql.execution_context["datasource"] == "west"
     assert float(next(csv.DictReader(io.StringIO(sql.result["compressed_data"])))["total"]) == 777
+    # A small result fits the preview budget, which no longer depends on the model.
+    assert (sql.result["is_compressed"], sql.result["removed_columns"]) == (False, [])
     execute = reader.reference_template_tools.execute_reference_template
     result = execute(["Sales"], "revenue", "{}")
     assert result.success == 1, result.error

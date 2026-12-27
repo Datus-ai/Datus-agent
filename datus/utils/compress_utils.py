@@ -6,9 +6,10 @@ import re
 from io import StringIO
 from typing import Dict, List, Literal, Optional, Tuple, Union
 
-import litellm
 import pandas as pd
 import pyarrow as pa
+
+from datus.utils.token_estimate import estimate_tokens
 
 DEFAULT_ROW_COMPRESSION_THRESHOLD = 20
 
@@ -233,7 +234,6 @@ class DataCompressor:
 
     def __init__(
         self,
-        model_name: str = "gpt-3.5-turbo",
         token_threshold: int = 1024,
         tolerance_ratio: float = 0.1,
         output_format: Literal["table", "csv"] = "csv",
@@ -242,30 +242,14 @@ class DataCompressor:
         Initialize data compressor
 
         Args:
-            model_name: Model name for token calculation. Supports all models via LiteLLM:
-                - OpenAI: "gpt-4", "gpt-3.5-turbo", "gpt-4o", "o1", "o3", etc.
-                - Anthropic: "anthropic/claude-3-sonnet", "anthropic/claude-sonnet-4", etc.
-                - DeepSeek: "deepseek/deepseek-chat", "deepseek/deepseek-r1", etc.
-                - Moonshot: "moonshot/kimi-k2.6", etc.
-                - Gemini: "gemini/gemini-2.5-flash", "gemini/gemini-3-pro", etc.
             token_threshold: Token threshold
             tolerance_ratio: Tolerance ratio, no compression if exceeding within this ratio
             output_format: Output format, "csv" or "table"
         """
-        self.model_name = model_name
         self.token_threshold = token_threshold
         self.tolerance_ratio = tolerance_ratio
         self.max_tolerable_tokens = int(token_threshold * (1 + tolerance_ratio))
         self.output_format = output_format
-
-    def count_tokens(self, text: str) -> int:
-        """Calculate the number of tokens in text using LiteLLM"""
-        try:
-            # Use LiteLLM's unified token counter (supports 100+ models)
-            return litellm.token_counter(model=self.model_name, text=text)
-        except Exception:
-            # Fallback: rough estimation (1 token ≈ 4 characters for English text)
-            return len(text) // 4
 
     def _drop_order(self, compressible_columns: List[str], column_priority: Optional[List[str]]) -> List[str]:
         """Order in which compressible columns are given up.
@@ -341,7 +325,7 @@ class DataCompressor:
             else:
                 current_text = _format_as_table(compressed_df, compressed_indices)
 
-            if self.count_tokens(current_text) <= max_tolerable_tokens:
+            if estimate_tokens(current_text) <= max_tolerable_tokens:
                 break
 
             if col_to_remove in compressed_df.columns:
@@ -414,7 +398,7 @@ class DataCompressor:
                                 df.isetitem(index, column.astype(object).where(present, float("nan")))
                 text = _format_as_table(df)
 
-            tokens = self.count_tokens(text)
+            tokens = estimate_tokens(text)
 
             if tokens <= max_tolerable_tokens:
                 compressed_data = text
@@ -492,7 +476,7 @@ class DataCompressor:
             else:
                 text = _format_as_table(df, compressed_indices)
 
-            tokens = self.count_tokens(text)
+            tokens = estimate_tokens(text)
 
             # If still exceeding threshold too much, compress columns
             if tokens > max_tolerable_tokens:
@@ -522,7 +506,6 @@ class DataCompressor:
     def quick_compress(
         cls,
         data: Union[List[Dict], pd.DataFrame, pa.Table],
-        model_name: str = "gpt-3.5-turbo",
         token_threshold: int = 1024,
         output_format: Literal["table", "csv"] = "csv",
     ) -> str:
@@ -531,13 +514,12 @@ class DataCompressor:
 
         Args:
             data: Input data
-            model_name: Model name for token calculation
             token_threshold: Token threshold
             output_format: Output format, "csv" or "table"
 
         Returns:
             str: Compressed data string
         """
-        compressor = cls(model_name=model_name, token_threshold=token_threshold, output_format=output_format)
+        compressor = cls(token_threshold=token_threshold, output_format=output_format)
         result = compressor.compress(data)
         return result["compressed_data"]

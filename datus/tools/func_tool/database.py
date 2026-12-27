@@ -360,8 +360,7 @@ class DBFuncTool(BulkQueryTools):
             if connector_datasource and connector_datasource.strip():
                 self._track_connector(connector_or_manager, connector_datasource)
 
-        self._compressor: Optional[DataCompressor] = None
-        self._compressor_config = agent_config
+        self.compressor = DataCompressor()
         self.agent_config = agent_config
         self.sub_agent_name = sub_agent_name
         # Backing field for the ``read_only`` property: this instance's own
@@ -418,14 +417,6 @@ class DBFuncTool(BulkQueryTools):
 
     # Capability consumed by trusted hosts before enabling model-free exports.
     MODEL_FREE_READS_VERSION = 1
-
-    @property
-    def compressor(self) -> DataCompressor:
-        """Resolve a model only when an agent asks for a token-budgeted preview."""
-        if self._compressor is None:
-            model_name = self._compressor_config.active_model().model if self._compressor_config else "gpt-3.5-turbo"
-            self._compressor = DataCompressor(model_name=model_name)
-        return self._compressor
 
     @property
     def policy_context(self) -> Dict[str, Any]:

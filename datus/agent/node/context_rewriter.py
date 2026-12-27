@@ -35,15 +35,16 @@ archive and persistence errors stop preparation before an unsafe model call.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from agents import AgentHooks
 
 from datus.agent.node.compact_prompts import build_mid_turn_resume_message, is_mid_turn_resume_text
 from datus.models.request_capacity import ContextCapacityError, RequestCapacity
+from datus.storage.session_state import read_context_state
 from datus.utils.loggings import get_logger
 from datus.utils.message_utils import extract_user_input
+from datus.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from datus.agent.node.agentic_node import AgenticNode
@@ -89,25 +90,24 @@ _ANTHROPIC_BLOCK_TYPES = frozenset(
 # ---------------------------------------------------------------------------
 
 
-def estimate_items_tokens(items: List[Any]) -> int:
-    """Rough text estimate plus a bounded allowance per image.
+def _is_model_output(item: Any) -> bool:
+    """Whether a history item was produced by the model, not by the user or a tool."""
+    if not isinstance(item, dict):
+        return False
+    if item.get("role"):
+        return item["role"] == "assistant"
+    kind = item.get("type")
+    return isinstance(kind, str) and not kind.endswith("_output")
 
-    Used only for internal capacity checks, never as measured usage.
-    Unserializable items fall back to ``str()``.
+
+def response_ends(items: List[Any]) -> List[int]:
+    """End index of every run of consecutive model-produced items.
+
+    One model response is one run, whether it holds reasoning, text or
+    parallel tool calls, in both item formats.
     """
-    from datus.utils.image_content import count_images, replace_images
-
-    image_tokens = count_images(items) * 4096
-    # read_image normalizes to at most 2048 pixels per side. Use a fixed
-    # allowance until the provider supplies measured usage, never tokenize base64.
-    total = 0
-    items = replace_images(items)
-    for item in items:
-        try:
-            total += len(json.dumps(item, ensure_ascii=False, default=str))
-        except Exception:  # noqa: BLE001 — estimation must never break the run loop
-            total += len(str(item))
-    return total // 4 + image_tokens
+    produced = [_is_model_output(item) for item in items] + [False]
+    return [i + 1 for i in range(len(items)) if produced[i] and not produced[i + 1]]
 
 
 def detect_item_format(items: List[Any]) -> ItemFormat:
@@ -341,8 +341,6 @@ class MidTurnCompactor(AgentHooks):
         self.pending_user_turns = 0
         self.history_pending: Optional[List[Dict[str, Any]]] = None
         self._output_tokens: Optional[int] = None
-        self._capacity_pressure: Optional[int] = None
-        self._major_error_reason: Optional[str] = None
         self._max_failures = max(1, int(max_failures))
         self._warned_no_context_length = False
         self.reset()
@@ -367,12 +365,10 @@ class MidTurnCompactor(AgentHooks):
         self._replacement: List[Dict[str, Any]] = []
         self._boundary_item: Any = None
         self._pins: List[Tuple[int, Dict[str, Any]]] = []
-        self._prev_view_len = 0
         self._calls = 0
         self._compactions = 0
         self._failures = 0
         self._disabled = False
-        self._requests_fence: Optional[int] = None
         self._turn_request: Optional[Dict[str, Any]] = None
 
     async def on_start(self, context: Any, agent: Any) -> None:  # noqa: D401
@@ -422,47 +418,23 @@ class MidTurnCompactor(AgentHooks):
         capacity = model.request_capacity() if isinstance(model, LLMBaseModel) else None
         return capacity if isinstance(capacity, RequestCapacity) else None
 
-    def _check(self, view: List[Any]) -> Optional[int]:
-        capacity = self._capacity()
-        if capacity is not None:
-            return capacity.check(
-                {"instructions": self._system_instruction, "input": view, "tools": self._request_tools},
-                self._output_tokens,
-            )
-        return None
-
     async def _prepare(self, view: List[Any], item_format: ItemFormat) -> Optional[List[Any]]:
         projected = self._prepare_tool_results(view)
         capacity = self._capacity()
-        available = capacity.input_limit(self._output_tokens) if capacity is not None else None
-        self._capacity_pressure = None
-        self._major_error_reason = None
-        try:
-            measured = self._check(projected)
-            if measured is not None and available is not None and measured > available:
-                self._capacity_pressure = measured
-        except ContextCapacityError as exc:
-            if exc.reason != "CONTEXT_LIMIT_EXCEEDED":
-                raise
-            self._capacity_pressure = exc.budget.get("input_tokens")
+        if capacity is not None:
+            capacity.require_input_room(self._output_tokens)
         try:
             rewritten = await self._maybe_compact(projected, item_format=item_format)
         except ContextCapacityError:
             raise
         except Exception:
-            logger.exception("Soft compaction failed; checking the preserved result view.")
+            logger.exception("Soft compaction failed; keeping the preserved result view.")
             self._record_failure()
             rewritten = None
-        finally:
-            self._capacity_pressure = None
         final = rewritten if rewritten is not None else projected
-        # Independent of the soft compactor's switches and failure breaker.
-        try:
-            self._check(final)
-        except ContextCapacityError as exc:
-            if self._major_error_reason:
-                exc.add_note(f"Major compaction failed before the final capacity check: {self._major_error_reason}")
-            raise
+        # The usage of the coming response is stored with its position, so a
+        # later request can tell which items that usage already covers.
+        self._node._responses_in_request = len(response_ends(final))
         return final if final is not view else None
 
     def anchor_turn(self, items: List[Any]) -> None:
@@ -470,7 +442,7 @@ class MidTurnCompactor(AgentHooks):
             self._turn_request = find_turn_request(items)
 
     def _overhead_tokens(self) -> int:
-        return estimate_items_tokens([{"instructions": self._system_instruction, "tools": self._request_tools}])
+        return estimate_tokens({"instructions": self._system_instruction, "tools": self._request_tools})
 
     @property
     def compactions(self) -> int:
@@ -531,7 +503,6 @@ class MidTurnCompactor(AgentHooks):
                 self._boundary_item = raw[-1] if raw else None
                 self._pins = []
                 view = list(new_view)
-            self._prev_view_len = len(view)
             self._calls += 1
             return view
         except ContextCapacityError:
@@ -555,7 +526,6 @@ class MidTurnCompactor(AgentHooks):
         except Exception:  # noqa: BLE001 — never break the native loop
             logger.exception("Mid-turn compaction failed on the native path; keeping messages.")
             self._record_failure()
-        self._prev_view_len = len(new_view) if new_view is not None else len(messages)
         self._calls += 1
         # Hand the loop its own list: it appends the next rounds in place.
         return list(new_view) if new_view is not None else None
@@ -582,26 +552,19 @@ class MidTurnCompactor(AgentHooks):
     def _base_tokens(self, view: List[Any]) -> Tuple[int, int]:
         """``(base_tokens, tail_start)`` for the occupancy estimate.
 
-        Uses the last model call's real input tokens when the usage snapshot
-        is newer than the last rewrite, plus everything appended since that
-        call (``view[tail_start:]``). Otherwise estimates the whole view.
+        The last measured call covers its request and its response, so only the
+        items after that response are estimated. The response is found by its
+        position among the model responses, because text no usage covers can
+        follow it: an interrupted reply, or the marker that closes a stopped
+        run. Without a measurement the whole request is estimated.
         """
-        if self._capacity_pressure is not None:
-            return self._capacity_pressure, len(view)
-        running = getattr(self._node, "running_turn_usage", None)
-        requests = int(getattr(running, "requests", 0) or 0) if running is not None else 0
-        fresh = (
-            self._prev_view_len > 0
-            and running is not None
-            and getattr(running, "context_usage_valid", False)
-            and (self._requests_fence is None or requests > self._requests_fence)
-        )
-        tokens = 0
-        if running is not None:
-            tokens = int(getattr(running, "session_total_tokens", 0) or 0)
-        if fresh and tokens > 0:
-            return tokens, min(self._prev_view_len, len(view))
-        return estimate_items_tokens(view) + self._overhead_tokens(), len(view)
+        state = read_context_state(self._node)
+        ends = response_ends(view)
+        measured = state.last_call_input_tokens and state.last_call_output_tokens
+        if measured and state.last_call_response_index < len(ends):
+            used = state.last_call_input_tokens + state.last_call_output_tokens
+            return used, ends[state.last_call_response_index]
+        return estimate_tokens(view) + self._overhead_tokens(), len(view)
 
     async def _maybe_compact(self, view: List[Any], *, item_format: ItemFormat) -> Optional[List[Any]]:
         if self._disabled:
@@ -640,7 +603,6 @@ class MidTurnCompactor(AgentHooks):
             return None
         mode = result.get("mode", "noop")
         success = bool(result.get("success", False))
-        self._major_error_reason = result.get("major_error_reason")
         failed = (not success) or bool(result.get("major_error"))
         if failed:
             self._record_failure()
@@ -653,8 +615,6 @@ class MidTurnCompactor(AgentHooks):
         if not isinstance(new_items, list) or new_items is view:
             return None
 
-        running = getattr(self._node, "running_turn_usage", None)
-        self._requests_fence = int(getattr(running, "requests", 0) or 0) if running is not None else None
         self._compactions += 1
         if mode == "major" and self._refresh_instruction is not None:
             try:
@@ -666,7 +626,7 @@ class MidTurnCompactor(AgentHooks):
         threshold = float(getattr(getattr(self._node._compact_cfg, "major", None), "token_threshold", 0.9) or 0.9)
         if (
             context_length > 0
-            and (estimate_items_tokens(new_items) + self._overhead_tokens() + self._node._mid_turn_output_reserve())
+            and (estimate_tokens(new_items) + self._overhead_tokens() + self._node._mid_turn_output_reserve())
             / context_length
             >= threshold
         ):

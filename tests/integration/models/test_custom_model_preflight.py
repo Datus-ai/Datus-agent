@@ -245,7 +245,7 @@ def test_direct_generation_keeps_surviving_metadata_in_http_request(endpoint, mo
 
 
 @pytest.mark.asyncio
-async def test_trusted_oversized_text_with_image_stops_before_http(endpoint, tmp_path):
+async def test_oversized_text_with_image_is_left_to_the_endpoint(endpoint):
     url, requests = endpoint
     output = io.BytesIO()
     Image.new("RGB", (32, 32), "red").save(output, format="PNG")
@@ -258,7 +258,6 @@ async def test_trusted_oversized_text_with_image_stops_before_http(endpoint, tmp
             base_url=url,
             context_length=8192,
             max_tokens=1024,
-            tokenizer_ref="tiktoken:cl100k_base",
         )
     )
     prompt = [
@@ -270,9 +269,9 @@ async def test_trusted_oversized_text_with_image_stops_before_http(endpoint, tmp
             ],
         }
     ]
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        await model.generate_with_tools(prompt, max_turns=1)
-    assert requests == []
+    result = await model.generate_with_tools(prompt, max_turns=1)
+    assert result["content"] == "image reached endpoint"
+    assert len(requests) == 1
 
 
 @pytest.mark.nightly

@@ -8,6 +8,7 @@ import pytest
 
 from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
+from datus.utils.token_estimate import estimate_tokens
 from datus.utils.tool_archive import ToolArchive
 from datus.utils.tool_result_store import ACTIVE_RESULT_STORE, ToolResultStore, json_text
 from datus.utils.tool_result_view import restore_legacy_tool_results
@@ -192,7 +193,7 @@ def test_recovery_prefers_latest_native_offset_and_preserves_query_ids(store):
         }
     )
     assert store.recovery_references(items)[0]["offset"] == 200
-    assert store.counter(store.recovery_references(items, max_tokens=500)) <= 500
+    assert estimate_tokens(store.recovery_references(items, max_tokens=500)) <= 500
     metric = (
         "result_id: query_metrics:abc\nrows: 250\npage: "
         + json_text({"has_more": True, "offset": 0, "next_offset": 100})
