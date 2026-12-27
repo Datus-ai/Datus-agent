@@ -26,6 +26,7 @@ from datus.cli.chat_commands import ChatCommands
 from datus.cli.init_commands import InitCommands
 from datus.configuration.agent_config import AgentConfig
 from datus.utils.path_manager import reset_path_manager
+from datus.utils.token_estimate import estimate_tokens
 from tests.unit_tests.cli.test_chat_commands import MinimalCLI
 
 
@@ -187,6 +188,9 @@ def test_scoped_init_supplements_existing_documents(tmp_path, monkeypatch, reque
     assert "knowledge/crm" in (run.workspace / "AGENTS.md").read_text()
     assert not (run.workspace / ".datus/init").exists()
     assert getattr(run.chat.current_node, "_init_context", None) is None
+    # No local count refuses a request, so what the provider measured must fit.
+    checked_calls = [c for c in run.report["model_calls"] if "capacity_input_limit" in c]
+    assert checked_calls and all(c["input_tokens"] <= c["capacity_input_limit"] for c in checked_calls)
 
 
 @pytest.mark.nightly
@@ -203,7 +207,8 @@ def test_init_large_catalog_in_one_loop(tmp_path, monkeypatch, request):
     model_calls = run.report["model_calls"]
     checked_calls = [c for c in model_calls if "capacity_input_tokens" in c]
     assert checked_calls, "Capture actual request capacity evidence"
-    assert all(c["capacity_input_tokens"] <= c["capacity_input_limit"] for c in checked_calls)
+    # The local estimate leans high; the provider's own count is what must fit.
+    assert all(c["input_tokens"] <= c["capacity_input_limit"] for c in checked_calls)
     assert not any(c.get("error_type") for c in model_calls), "No provider or local model-call errors"
 
 
@@ -286,7 +291,6 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
                 "base_url": "https://api.deepseek.com",
                 "context_length": 65536,
                 "max_tokens": 8192,
-                "tokenizer_ref": "tiktoken:cl100k_base",
                 "enable_thinking": False,
                 "max_retry": 1,
                 "temperature": 0,
@@ -398,7 +402,7 @@ def _run_deepseek_init(tmp_path, monkeypatch, request, *, scale=False):
                         "session": node.session_id,
                         "sections": {"items": len(payload)} if isinstance(payload, list) else {},
                         "bytes": path.stat().st_size,
-                        "tokens": node.model.request_capacity().count({"input": json.dumps(payload)}),
+                        "tokens": estimate_tokens(json.dumps(payload)),
                     }
                 )
     report = {

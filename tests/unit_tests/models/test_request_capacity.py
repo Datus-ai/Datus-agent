@@ -1,7 +1,3 @@
-import base64
-import copy
-import io
-import json
 from itertools import product
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -11,7 +7,6 @@ import openai
 import pytest
 from agents import ModelSettings
 from agents.models.interface import ModelTracing
-from PIL import Image
 
 from datus.configuration.agent_config import ModelConfig, load_model_config
 from datus.models.openai_model import OpenAIModel
@@ -25,78 +20,43 @@ from datus.models.request_capacity import (
 )
 from datus.observability.model_call import ModelCall
 from datus.tools.registry.contracts import tool_contract
+from datus.utils.token_estimate import estimate_tokens
 
 pytestmark = pytest.mark.component
 
 
-@pytest.mark.parametrize(
-    "attachment",
-    [
-        {"type": "image_url", "image_url": {"url": "https://example.invalid/chart.png"}},
-        {"type": "input_image", "file_id": "file-image"},
-        {"type": "input_file", "file_id": "file-report"},
-    ],
-)
-def test_estimated_attachment_does_not_disable_trusted_text_limit(attachment):
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="private-vision",
-            api_key="test",
-            base_url="https://private.example/v1",
-            context_length=8192,
-            max_tokens=1024,
-            tokenizer_ref="tiktoken:cl100k_base",
-        )
-    )
-    text = {"type": "input_text", "text": "word " * 12000}
-    payload = {"input": [{"role": "user", "content": [text, attachment]}]}
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        model.check_request(payload)
-
-
-def test_estimated_media_can_exceed_budget_when_trusted_text_fits():
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="private-vision",
-            api_key="test",
-            base_url="https://private.example/v1",
-            context_length=4096,
-            max_tokens=1024,
-            tokenizer_ref="tiktoken:cl100k_base",
-        )
-    )
-    payload = {
-        "input": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "Read this image"},
-                    {"type": "input_image", "file_id": "file-image"},
-                ],
-            }
-        ]
-    }
-    capacity = model.request_capacity()
-    assert capacity.check(payload) > capacity.input_limit()
-
-
-def test_budget_uses_actual_output_and_complete_request():
+def test_budget_uses_actual_output():
     capacity = RequestCapacity("gpt-4o", 262144, 8192)
     assert capacity.input_limit() == 240844
     assert capacity.input_limit(4000) == 245036
-    small = {"messages": [{"role": "user", "content": "hello"}]}
-    assert capacity.count({**small, "tools": [{"description": "x " * 10000}]}) > capacity.count(small)
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED") as error:
-        RequestCapacity("gpt-4o", 4096, 1024).check({"messages": [{"role": "user", "content": "word " * 10000}]})
-    assert error.value.budget["max_output_tokens"] == 1024
 
 
-def test_unresolved_capacity_and_unknown_tokenizers_have_defaults():
+@pytest.mark.parametrize("custom", [False, True], ids=["official", "private"])
+@pytest.mark.parametrize(
+    "provider,name", [("claude", "claude-sonnet-4-5"), ("deepseek", "deepseek-v4-flash"), ("openai", "gpt-6.3-astra")]
+)
+def test_an_estimate_over_the_window_never_refuses_a_request(provider, name, custom):
+    from datus.models.base import LLMBaseModel
+
+    official = {"claude": "https://api.anthropic.com", "deepseek": "https://api.deepseek.com", "openai": None}
+    model = LLMBaseModel.from_config(
+        ModelConfig(
+            type=provider,
+            model=name,
+            api_key="test",
+            context_length=8192,
+            max_tokens=1024,
+            base_url="https://private.example/v1" if custom else official[provider],
+        )
+    )
+    payload = {"messages": [{"role": "user", "content": "word " * 20000}]}
+    assert model.request_capacity().check(payload) > model.request_capacity().input_limit()
+    assert model.check_request(payload)["messages"] == payload["messages"]
+
+
+def test_unresolved_capacity_has_defaults():
     assert RequestCapacity("unknown", None, 100).check({"input": "hello"}) > 0
     assert RequestCapacity("unknown-proxy-name", 262144, 100).check({"input": "hello"}) > 0
-    assert RequestCapacity("unknown-proxy-name", 262144, 100, "tiktoken:o200k_base").check({"input": "hello"}) > 0
 
 
 def test_custom_model_keeps_fallback_output_reservation_off_wire():
@@ -136,28 +96,24 @@ def test_native_anthropic_keeps_required_output_parameter():
     assert model.check_request({"messages": [{"role": "user", "content": "hello"}]})["max_tokens"] > 0
 
 
-@pytest.mark.parametrize("context,output,tokenizer", product([None, 4096], [None, 512], [None, "tiktoken:o200k_base"]))
-def test_custom_model_capacity_settings_are_independently_optional(context, output, tokenizer):
+@pytest.mark.parametrize("context,output", product([None, 4096], [None, 512]))
+def test_custom_model_capacity_settings_are_independently_optional(context, output):
     config = {
         "type": "openai",
         "model": "private-deployment",
         "api_key": "test",
         "base_url": "https://proxy.example/v1",
     }
-    config.update(
-        {k: v for k, v in {"context_length": context, "max_tokens": output, "tokenizer_ref": tokenizer}.items() if v}
-    )
+    config.update({k: v for k, v in {"context_length": context, "max_tokens": output}.items() if v})
     model = OpenAIModel(load_model_config(config))
     capacity = model.request_capacity()
     expected_context = context or DEFAULT_CONTEXT_LENGTH
     expected_output = output or (1024 if context == 4096 else DEFAULT_MAX_TOKENS)
     assert model.context_length() == capacity.context_length == expected_context
     assert model.max_tokens() == capacity.default_output == expected_output
-    assert capacity.counter_source == (tokenizer or "utf8_byte_upper_bound")
     # Resolving defaults must not persist them as explicit user overrides.
     assert model.model_config.context_length == context
     assert model.model_config.max_tokens == output
-    assert model.model_config.tokenizer_ref == tokenizer
     request = {"messages": [{"role": "user", "content": "Describe the order schema"}]}
     assert model.check_request(request).get("max_tokens") == output
     assert model._build_agent("Follow the task", str, False, {}, []).model_settings.max_tokens == output
@@ -183,52 +139,18 @@ def test_catalogue_specs_precede_defaults_for_both_sdk_and_request_budget(
     model.check_request({"messages": [{"role": "user", "content": "hello"}]})
 
 
-def test_unknown_model_counts_complete_utf8_request_without_guessing_a_tokenizer():
+def test_check_records_the_estimate_of_the_complete_request():
     capacity = RequestCapacity("private-deployment", 128000, 8192)
     payload = {
         "instructions": "Verify the order schema",
-        "messages": [{"role": "user", "content": "SELECT amount FROM orders WHERE currency = '\N{EURO SIGN}'"}],
+        "messages": [{"role": "user", "content": "SELECT amount FROM orders"}],
         "tools": [{"name": "describe_table", "description": "Read the table schema"}],
     }
-    with patch("litellm.token_counter", side_effect=AssertionError("must not guess an alias tokenizer")):
-        serialized_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        assert capacity.count(payload) == serialized_bytes + 64 + 256
-
-
-def test_tool_schema_with_type_parameter_is_counted_as_text():
-    capacity = RequestCapacity("deepseek/deepseek-v4-flash", 262144, 8192)
-    request = {
-        "messages": [{"role": "user", "content": "hello"}],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "search",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "type": {"type": "string", "description": "kind of result"},
-                            "example": {"type": "image_url", "image_url": {"url": "https://example.com/example.png"}},
-                        },
-                    },
-                },
-            }
-        ],
-    }
-    assert capacity.check(request) > capacity.check({"messages": request["messages"]})
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        RequestCapacity("deepseek/deepseek-v4-flash", 262144, 8192, allow_estimated_overflow=False).check(
-            {**request, "tools": request["tools"] * 10000}
-        )
-
-
-def test_explicit_broken_tokenizer_falls_back_with_provenance():
-    capacity = RequestCapacity("private-deployment", 128000, 8192, "/missing/tokenizer.json")
-    with patch("datus.models.request_capacity._tokenizer", side_effect=OSError("Cannot read tokenizer")):
-        estimate = capacity.estimate({"input": "hello"})
-        assert estimate.tokens > 0
-        assert estimate.estimated
-        assert estimate.fallback_reasons == ("tokenizer unavailable (OSError)",)
+    with ModelCall(model=capacity.model, model_impl="litellm", protocol="chat") as call:
+        assert capacity.check(payload) == estimate_tokens(payload)
+    assert call.fields["capacity_input_tokens"] == estimate_tokens(payload)
+    assert call.fields["capacity_input_limit"] == capacity.input_limit()
+    assert call.fields["capacity_over_budget"] is False
 
 
 @pytest.mark.asyncio
@@ -280,106 +202,6 @@ async def test_real_tool_with_type_parameter_reaches_transport():
     assert send.await_args.kwargs["tools"][0]["function"]["parameters"]["properties"]["type"]["type"] == "string"
 
 
-def test_catalogued_non_openai_model_uses_explicit_conservative_count():
-    capacity = RequestCapacity("claude-sonnet-4-5", 200000, 8192)
-    assert capacity.counter_source == "utf8_byte_upper_bound"
-    with patch("litellm.token_counter", side_effect=AssertionError("must not select a fallback tokenizer")):
-        assert capacity.count({"input": "\N{EURO SIGN}" * 200}) >= 600
-
-
-@pytest.mark.parametrize(
-    "model,field,kind,detail",
-    [
-        ("gpt-4o", "messages", "image_url", "auto"),
-        ("gpt-4o", "messages", "image_url", "low"),
-        ("gpt-4o", "messages", "image_url", "high"),
-        ("gpt-4o", "input", "input_image", "auto"),
-        ("gpt-4o", "input", "input_image", "low"),
-        ("gpt-4o", "input", "input_image", "high"),
-        ("claude-sonnet-4-5", "messages", "image", "auto"),
-    ],
-)
-def test_inline_image_budget_depends_on_pixels_not_base64_size(model, field, kind, detail):
-    import litellm
-    from PIL import Image
-
-    from datus.utils.image_content import IMAGE_OMITTED
-
-    capacity = RequestCapacity(model, 8192, 1024, allow_estimated_overflow=False)
-    screenshot = Image.new("RGB", (512, 512), "blue")
-
-    def request(compression):
-        buffer = io.BytesIO()
-        screenshot.save(buffer, format="PNG", compress_level=compression)
-        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-        url = f"data:image/png;base64,{encoded}"
-        blocks = {
-            "image_url": {"type": "image_url", "image_url": {"url": url, "detail": detail}},
-            "input_image": {"type": "input_image", "image_url": url, "detail": detail},
-            "image": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}},
-        }
-        payload = {
-            "instructions": "Inspect the chart",
-            field: [{"role": "user", "content": [{"type": "text", "text": "Explain"}, blocks[kind]]}],
-            "tools": [{"name": "describe_table", "description": "Read structure"}],
-        }
-        return payload, url
-
-    compressed, compressed_url = request(9)
-    uncompressed, _ = request(0)
-    original = copy.deepcopy(uncompressed)
-    assert len(str(uncompressed)) > 100 * len(str(compressed))
-    # Identical pixels have identical image cost even with a much larger encoding.
-    with patch("litellm.token_counter", wraps=litellm.token_counter) as counter:
-        measured = capacity.check(uncompressed)
-    counted_images = [call.kwargs["messages"] for call in counter.call_args_list if "messages" in call.kwargs]
-    assert len(counted_images) == 1
-    assert counted_images[0][0]["content"][0]["image_url"].get("detail", "auto") == detail
-    assert measured == capacity.count(compressed)
-    assert uncompressed == original
-    text_only = copy.deepcopy(uncompressed)
-    text_only[field][0]["content"][1] = {
-        "type": "input_text" if kind == "input_image" else "text",
-        "text": IMAGE_OMITTED,
-    }
-    image_cost = litellm.token_counter(
-        model=model,
-        messages=[
-            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": compressed_url, "detail": detail}}]}
-        ],
-        use_default_image_token_count=False,
-    )
-    assert image_cost > 0
-    assert measured == capacity.count(text_only) + image_cost
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        capacity.check({**uncompressed, "instructions": "large instructions " * 10000})
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        capacity.check({**uncompressed, "tools": [{"name": "large_tool", "description": "schema " * 10000}]})
-
-
-@pytest.mark.parametrize("kind", ["function_call_output", "tool_result"])
-def test_image_in_tool_result_is_counted(kind):
-    from PIL import Image
-
-    from datus.utils.image_content import IMAGE_OMITTED
-
-    buffer = io.BytesIO()
-    Image.new("RGB", (32, 32), "blue").save(buffer, format="PNG")
-    url = f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}"
-    image = {"type": "image_url", "image_url": {"url": url}}
-    if kind == "function_call_output":
-        item = {"type": kind, "call_id": "call-1", "output": [image]}
-        text_item = {**item, "output": [{"type": "text", "text": IMAGE_OMITTED}]}
-    else:
-        item = {"role": "user", "content": [{"type": kind, "tool_use_id": "call-1", "content": [image]}]}
-        text_item = {
-            "role": "user",
-            "content": [{"type": kind, "tool_use_id": "call-1", "content": [{"type": "text", "text": IMAGE_OMITTED}]}],
-        }
-    capacity = RequestCapacity("gpt-4o", 8192, 1024)
-    assert capacity.count({"input": [item]}) > capacity.count({"input": [text_item]})
-
-
 def test_small_context_default_reserves_both_margin_and_input():
     model = OpenAIModel(ModelConfig(type="openai", model="gpt-4o", api_key="test", context_length=4096))
     capacity = model.request_capacity()
@@ -405,19 +227,6 @@ def test_known_output_ceiling_is_not_silently_clamped():
     assert capacity.output_limit(4000) == 4000
 
 
-@pytest.mark.parametrize(
-    "block",
-    [
-        {"type": "input_file", "file_id": "file-123"},
-        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "abc"}},
-        {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}},
-        {"type": "input_image", "file_id": "file-123"},
-    ],
-)
-def test_opaque_media_is_not_counted_as_a_short_identifier(block):
-    assert RequestCapacity("gpt-4o", 8192, 1024).check({"input": [{"role": "user", "content": [block]}]}) >= 4096
-
-
 @pytest.mark.parametrize("sdk", [openai, anthropic], ids=["openai", "anthropic"])
 def test_effective_request_merges_sdk_overrides(sdk):
     payload = {
@@ -436,7 +245,7 @@ def test_guard_ignores_omitted_responses_fields():
     payload = {"input": "hello"}
     omitted = dict.fromkeys(("max_output_tokens", "prompt", "text", "tool_choice"), openai.Omit())
     with ModelCall(model=capacity.model, model_impl="openai_responses", protocol="responses") as call:
-        assert guard_request(capacity, {**payload, **omitted}) == capacity.count(payload)
+        assert guard_request(capacity, {**payload, **omitted}) == estimate_tokens(payload)
     assert call.fields["capacity_max_output_tokens"] == 1024
 
 
@@ -457,7 +266,7 @@ def test_extra_body_effective_output_is_counted(base, extra_body, reason):
     content = {"messages": [{"role": "user", "content": "hello"}]}
     payload = {**content, "max_tokens": base, "extra_body": extra_body}
     if reason is None:
-        assert guard_request(capacity, payload) == capacity.count(content)
+        assert guard_request(capacity, payload) == estimate_tokens(content)
     else:
         with pytest.raises(ContextCapacityError, match=reason):
             guard_request(capacity, payload)
@@ -476,10 +285,16 @@ def test_capacity_config_round_trips():
             "model": "proxy",
             "context_length": 262144,
             "max_tokens": 8192,
-            "tokenizer_ref": "tiktoken:o200k_base",
         }
     )
     assert load_model_config(model.to_dict()) == model
+
+
+@pytest.mark.parametrize("value", ["tiktoken:o200k_base", "/missing/tokenizer.json", "", 5])
+def test_a_leftover_tokenizer_setting_is_ignored(value):
+    """Contract: a removed YAML key must not stop an existing configuration from loading."""
+    config = {"type": "openai", "model": "gpt-4o", "api_key": "test", "context_length": 262144}
+    assert load_model_config({**config, "tokenizer_ref": value}) == load_model_config(config)
 
 
 @pytest.fixture
@@ -492,15 +307,15 @@ def model():
             base_url="https://proxy.example/v1",
             context_length=8192,
             max_tokens=1024,
-            tokenizer_ref="tiktoken:o200k_base",
         )
     )
 
 
 def test_direct_generation_is_blocked_before_http(model):
+    model.model_config.max_tokens = 8192
     with patch("datus.models.openai_compatible.litellm.completion") as send:
-        with pytest.raises(ContextCapacityError):
-            model.generate("word " * 20000)
+        with pytest.raises(ContextCapacityError, match="leaves no room for input"):
+            model.generate("hello")
     send.assert_not_called()
 
 
@@ -527,11 +342,11 @@ def test_rewriter_reserves_subscription_ceiling_instead_of_smaller_request(model
 async def test_sdk_transport_blocks_before_http_for_both_modes(model, stream):
     agent = model._build_agent("", str, True, {}, [])
     with patch("litellm.acompletion", new_callable=AsyncMock) as send:
-        with pytest.raises(ContextCapacityError):
+        with pytest.raises(ContextCapacityError, match="leaves no room for input"):
             await agent.model._fetch_response(
                 "system",
-                [{"role": "user", "content": "word " * 20000}],
-                ModelSettings(max_tokens=1024),
+                [{"role": "user", "content": "hello"}],
+                ModelSettings(max_tokens=8192),
                 [],
                 None,
                 [],
@@ -573,9 +388,9 @@ def test_native_transport_blocks_before_create():
     )
     native = ClaudeModel(cfg)
     with patch.object(native, "_raw_anthropic_messages_create") as send:
-        with pytest.raises(ContextCapacityError):
+        with pytest.raises(ContextCapacityError, match="leaves no room for input"):
             native._anthropic_messages_create(
-                model=cfg.model, messages=[{"role": "user", "content": "word " * 20000}], max_tokens=1024
+                model=cfg.model, messages=[{"role": "user", "content": "hello"}], max_tokens=8192
             )
     send.assert_not_called()
 
@@ -621,7 +436,7 @@ async def test_summary_chunks_fit_the_real_sdk_transport(model):
     with patch("litellm.acompletion", new_callable=AsyncMock, return_value=response) as send:
         summary, _ = await bounded_summary(
             model,
-            [{"role": "assistant", "content": "catalog entry " * 3500}],
+            [{"role": "assistant", "content": "catalog entry " * 2000}],
             instruction="Retain project decisions.",
             prompt="Summarize progress.",
             item_format="responses",
@@ -643,7 +458,7 @@ async def test_summary_planning_supports_official_responses_transport():
     ) as summarize:
         text, _ = await bounded_summary(
             model,
-            [{"role": "assistant", "content": "catalog entry " * 3500}],
+            [{"role": "assistant", "content": "catalog entry " * 2000}],
             instruction="Retain project decisions.",
             prompt="Summarize progress.",
             item_format="responses",
@@ -709,7 +524,7 @@ def test_subscription_capacity_failure_keeps_diagnostics_without_retry(structure
 
 
 @pytest.mark.asyncio
-async def test_final_guard_survives_soft_compaction_failure(model):
+async def test_a_request_over_the_estimate_is_sent_when_compaction_fails(model):
     from types import SimpleNamespace
 
     from datus.agent.node.context_rewriter import MidTurnCompactor
@@ -722,8 +537,23 @@ async def test_final_guard_survives_soft_compaction_failure(model):
     )
     rewriter = MidTurnCompactor(node)
     rewriter.set_request_context("system", [], 1024)
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        await rewriter.rewrite_sdk_input([{"role": "user", "content": "word " * 20000}])
+    items = [{"role": "user", "content": "word " * 20000}]
+    assert await rewriter.rewrite_sdk_input(items) == items
+    node.compact_mid_turn.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_no_room_for_input_stops_before_compaction(model):
+    from types import SimpleNamespace
+
+    from datus.agent.node.context_rewriter import MidTurnCompactor
+
+    node = SimpleNamespace(model=model, compact_mid_turn=AsyncMock(), context_length=8192, running_turn_usage=None)
+    rewriter = MidTurnCompactor(node)
+    rewriter.set_request_context("system", [], 8192)
+    with pytest.raises(ContextCapacityError, match="leaves no room for input"):
+        await rewriter.rewrite_sdk_input([{"role": "user", "content": "hello"}])
+    node.compact_mid_turn.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -749,7 +579,7 @@ async def test_real_sdk_receives_native_page_without_reader(model, tmp_path, two
         rid = SnapshotStore().save("list_tables", tables, {}, {})
         return FuncToolResult(result=list_page(tables, rid, page_size, 0))
 
-    store = ToolResultStore(ToolArchive("p", "s", base_dir=tmp_path), model.request_capacity().count)
+    store = ToolResultStore(ToolArchive("p", "s", base_dir=tmp_path))
     node = SimpleNamespace(
         model=model,
         context_length=8192,
@@ -774,56 +604,6 @@ async def test_real_sdk_receives_native_page_without_reader(model, tmp_path, two
     )
     assert raw_event.output == page
     assert len(tables) == 30000
-
-
-def _provider_model(provider, custom):
-    from datus.models.claude_model import ClaudeModel
-    from datus.models.deepseek_model import DeepSeekModel
-
-    model_class, model_name, official_url = (
-        (ClaudeModel, "claude-sonnet-4-5", "https://api.anthropic.com")
-        if provider == "claude"
-        else (DeepSeekModel, "deepseek-v4-flash", "https://api.deepseek.com")
-    )
-    return model_class(
-        ModelConfig(
-            type=provider,
-            model=model_name,
-            api_key="test",
-            context_length=8192,
-            max_tokens=1024,
-            base_url="https://private.example/v1" if custom else official_url,
-        )
-    )
-
-
-@pytest.mark.parametrize("provider", ["claude", "deepseek"])
-def test_known_provider_preserves_standard_context_guard(provider):
-    model = _provider_model(provider, custom=False)
-    payload = {"messages": [{"role": "user", "content": "word " * 20000}]}
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        model.check_request(payload)
-
-
-@pytest.mark.parametrize("provider", ["claude", "deepseek"])
-def test_known_provider_private_endpoint_allows_estimated_overflow(provider):
-    model = _provider_model(provider, custom=True)
-    payload = {"messages": [{"role": "user", "content": "word " * 20000}]}
-    assert model.request_capacity().check(payload) > model.request_capacity().input_limit()
-
-
-def test_unknown_model_keeps_estimation_fallback_with_explicit_window():
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="unpublished-deployment",
-            api_key="test",
-            context_length=8192,
-            max_tokens=1024,
-        )
-    )
-    payload = {"messages": [{"role": "user", "content": "word " * 20000}]}
-    assert model.request_capacity().check(payload) > model.request_capacity().input_limit()
 
 
 @pytest.mark.parametrize(
@@ -858,167 +638,6 @@ def test_inferred_custom_window_does_not_reject_explicit_output_reservation(name
     assert model.check_request({"input": "hello"})["max_tokens"] == 2000000
 
 
-@pytest.fixture
-def image_url():
-    output = io.BytesIO()
-    Image.new("RGB", (32, 32), "red").save(output, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
-
-
-@pytest.mark.parametrize("kind", ["image_url", "input_image", "image"])
-def test_unregistered_vision_alias_keeps_image_input(image_url, kind):
-    block = {
-        "image_url": {"type": "image_url", "image_url": {"url": image_url}},
-        "input_image": {"type": "input_image", "image_url": image_url},
-        "image": {
-            "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": image_url.split(",", 1)[1]},
-        },
-    }[kind]
-    payload = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Read this"}, block]}]}
-    original = copy.deepcopy(payload)
-    capacity = RequestCapacity("openai/private-vision", 262144, 8192)
-
-    assert capacity.check(payload) >= 4096
-    assert payload == original
-
-
-@pytest.mark.parametrize(
-    "block",
-    [
-        {"type": "image_url", "image_url": {"url": "https://images.example/chart.png"}},
-        {"type": "input_image", "file_id": "file-image"},
-        {"type": "image", "source": {"type": "url", "url": "https://images.example/chart.png"}},
-        {"type": "input_file", "file_id": "file-report"},
-        {"type": "input_file", "filename": "report.pdf", "file_data": "data:application/pdf;base64," + "A" * 50000},
-        {"type": "file", "file": {"file_data": "A" * 50000, "filename": "report.pdf"}},
-        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 50000}},
-    ],
-)
-def test_unmeasurable_attachments_are_estimated_without_changing_payload(block):
-    capacity = RequestCapacity("gpt-4o", 8192, 1024)
-    payload = {"messages": [{"role": "user", "content": [block]}]}
-    original = copy.deepcopy(payload)
-
-    assert 4096 <= capacity.check(payload) < 8192
-    assert payload == original
-
-
-def test_tokenizer_failure_uses_available_counter_then_byte_estimate(monkeypatch):
-    monkeypatch.setattr("datus.models.request_capacity._tokenizer", Mock(side_effect=OSError("unavailable")))
-    payload = {"input": "Explain the orders table"}
-    for model in ("gpt-4o", "openai/private-deployment"):
-        capacity = RequestCapacity(model, 8192, 1024, tokenizer_ref="/missing/tokenizer.json")
-        assert capacity.check(payload) > 0
-
-    monkeypatch.setattr(litellm, "token_counter", Mock(side_effect=ValueError("counter unavailable")))
-    assert RequestCapacity("gpt-4o", 8192, 1024).check(payload) > 0
-
-
-def test_failed_tokenizer_load_is_reused_across_capacity_instances(monkeypatch):
-    from datus.models import request_capacity
-
-    loader = Mock(side_effect=OSError("Hub unavailable"))
-    monkeypatch.setattr(request_capacity, "_tokenizer", loader)
-    monkeypatch.setattr(request_capacity, "monotonic", lambda: 1000.0, raising=False)
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="private-deployment",
-            api_key="test",
-            tokenizer_ref="tests/unavailable-tokenizer-reuse",
-        )
-    )
-    for _ in range(10):
-        assert model.check_request({"input": "hello"})["max_tokens"] > 0
-    loader.assert_called_once()
-
-
-def test_failed_tokenizer_can_recover_after_failure_cache_expires(monkeypatch):
-    from datus.models import request_capacity
-
-    tokenizer = Mock()
-    tokenizer.encode.return_value = [1, 2, 3]
-    loader = Mock(side_effect=[OSError("Hub unavailable"), tokenizer])
-    now = [1000.0]
-    monkeypatch.setattr(request_capacity, "_tokenizer", loader)
-    monkeypatch.setattr(request_capacity, "monotonic", lambda: now[0], raising=False)
-    capacity = RequestCapacity("private-deployment", 8192, 1024, tokenizer_ref="tests/unavailable-tokenizer-recover")
-    assert capacity.estimate({"input": "hello"}).estimated
-    assert capacity.estimate({"input": "hello"}).estimated
-    loader.assert_called_once()
-    now[0] += 3600
-    estimate = capacity.estimate({"input": "hello"})
-    assert not estimate.estimated
-    assert estimate.source == capacity.tokenizer_ref
-    assert loader.call_count == 2
-
-
-def test_failed_tokenizer_does_not_block_other_references(monkeypatch):
-    from datus.models import request_capacity
-
-    tokenizer = Mock()
-    tokenizer.encode.return_value = [1, 2, 3]
-    monkeypatch.setattr(request_capacity, "_tokenizer", Mock(side_effect=[OSError("Hub unavailable"), tokenizer]))
-    failed = RequestCapacity("private-deployment", 8192, 1024, tokenizer_ref="tests/unavailable-tokenizer-isolated")
-    available = RequestCapacity("private-deployment", 8192, 1024, tokenizer_ref="tests/available-tokenizer")
-    assert failed.estimate({"input": "hello"}).estimated
-    assert not available.estimate({"input": "hello"}).estimated
-
-
-@pytest.mark.parametrize("name", ["gpt-4o", "private-deployment"])
-def test_empty_tokenizer_encoding_uses_estimates_and_preserves_endpoint_policy(monkeypatch, name):
-    tokenizer = Mock()
-    tokenizer.encode.return_value = []
-    monkeypatch.setattr("datus.models.request_capacity._tokenizer", Mock(return_value=tokenizer))
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model=name,
-            api_key="test",
-            context_length=8192,
-            max_tokens=1024,
-            tokenizer_ref="tests/empty-tokenizer-encoding",
-        )
-    )
-    payload = {"input": "word " * 20000}
-    capacity = model.request_capacity()
-    estimate = capacity.estimate(payload)
-    assert estimate.estimated
-    assert estimate.trusted_tokens == 0
-    assert estimate.tokens > capacity.input_limit()
-    if name == "gpt-4o":
-        assert estimate.source == "litellm_serialized_request"
-        with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-            model.check_request(payload)
-    else:
-        assert estimate.source == "utf8_byte_upper_bound"
-        assert model.check_request(payload)["max_tokens"] == 1024
-
-
-def test_failed_image_counter_keeps_successful_text_count(monkeypatch, image_url):
-    def counter(*, text=None, **kwargs):
-        if text is not None:
-            return 123
-        raise ValueError("vision metadata unavailable")
-
-    monkeypatch.setattr(litellm, "token_counter", counter)
-    capacity = RequestCapacity("gpt-4o", 8192, 1024)
-    payload = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url}}]}]}
-
-    assert capacity.check(payload) == 123 + 4096 + 64 + 256
-
-
-def test_estimated_text_over_budget_is_allowed_but_known_count_is_enforced():
-    payload = {"input": "\N{CJK UNIFIED IDEOGRAPH-8868}" * 5000}
-    estimated = RequestCapacity("openai/private-deployment", 8192, 1024)
-    assert estimated.check(payload) > estimated.input_limit()
-
-    precise = RequestCapacity("gpt-4o", 8192, 1024, tokenizer_ref="tiktoken:cl100k_base")
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        precise.check({"input": "word " * 20000})
-
-
 @pytest.mark.parametrize("name", ["gpt-4o", "gpt-4o-selfhost"])
 def test_custom_endpoint_explicit_output_overrides_catalog_ceiling(name):
     model = OpenAIModel(
@@ -1027,20 +646,6 @@ def test_custom_endpoint_explicit_output_overrides_catalog_ceiling(name):
     request = model.check_request({"messages": [{"role": "user", "content": "hello"}]})
     assert request["max_tokens"] == 32768
     assert model._build_agent("", str, False, {}, []).model_settings.max_tokens == 32768
-
-
-def test_custom_catalog_window_is_a_hint_even_with_configured_tokenizer():
-    model = OpenAIModel(
-        ModelConfig(
-            type="openai",
-            model="gpt-4o",
-            api_key="test",
-            base_url="https://private.example/v1",
-            tokenizer_ref="tiktoken:cl100k_base",
-        )
-    )
-    payload = {"input": "word " * 140000}
-    assert model.request_capacity().check(payload) > model.request_capacity().input_limit()
 
 
 def test_missing_limits_use_flash_budget_and_leave_room_for_input():
@@ -1071,38 +676,10 @@ def test_metadata_lookup_failure_uses_defaults(monkeypatch):
     assert model.context_length() == 1048576
 
 
-@pytest.mark.parametrize("result", [None, 0, -1, True, "unknown"])
-def test_invalid_counter_result_falls_back_without_invalidating_request(monkeypatch, result):
-    monkeypatch.setattr(litellm, "token_counter", lambda **kwargs: result)
-    capacity = RequestCapacity("gpt-4o", 8192, 1024)
-    estimate = capacity.estimate({"input": "hello"})
-    assert estimate.tokens > 0
-    assert estimate.estimated
-    assert estimate.source == "utf8_byte_upper_bound"
-
-
-def test_disabled_litellm_counter_estimates_text_and_images(monkeypatch, image_url):
-    monkeypatch.setattr(litellm, "disable_token_counter", True)
-    capacity = RequestCapacity("gpt-4o", 8192, 1024)
-    payload = {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": image_url}]}]}
-    estimate = capacity.estimate(payload)
-    assert estimate.estimated
-    assert estimate.source == "utf8_byte_upper_bound"
-    assert estimate.tokens >= 4096
-    assert estimate.trusted_tokens == 0
-
-
-def test_file_estimation_preserves_tool_schemas_and_business_data():
-    capacity = RequestCapacity("private-deployment", 8192, 1024)
-    business = {"type": "input_file", "file_data": "A" * 10000}
-    payload = {"messages": [{"role": "tool", "content": business}], "tools": [{"parameters": business}]}
-    assert capacity.count(payload) > 20000
-
-
 def test_live_capacity_fixture_fits_serialized_chat_budget():
     from tests.integration.models.test_deepseek_capacity_live import near_limit_messages
 
-    capacity = RequestCapacity("deepseek/deepseek-v4-flash", 32768, 8192, tokenizer_ref="tiktoken:cl100k_base")
+    capacity = RequestCapacity("deepseek/deepseek-v4-flash", 32768, 8192)
     records = [f'Catalog record "{number}": tenant archive ledger event.' for number in range(4000)]
     messages, tokens = near_limit_messages(
         capacity, records, "Maintain project notes.", "Return the marker.", "A73", 8192

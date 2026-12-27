@@ -46,7 +46,7 @@ async def test_event_loop_capacity_uses_cache_after_threaded_refresh(monkeypatch
 def test_empty_home_fetches_both_limits_without_opening_model_picker(monkeypatch):
     fetch = Mock(return_value=_glm_details())
     monkeypatch.setattr(catalog, "fetch_openrouter_models", fetch)
-    model = _model(tokenizer_ref="tiktoken:cl100k_base")
+    model = _model()
     capacity = model.request_capacity()
     assert capacity.context_length == 1048576
     assert capacity.default_output == 131072
@@ -144,7 +144,7 @@ def test_output_only_metadata_keeps_local_context_fallback(monkeypatch):
 
 def test_large_gateway_output_ceiling_does_not_expand_default_budget(monkeypatch):
     monkeypatch.setattr(catalog, "fetch_openrouter_models", Mock(return_value=_glm_details(output=943718)))
-    model = _model(tokenizer_ref="tiktoken:cl100k_base")
+    model = _model()
     capacity = model.request_capacity()
     assert capacity.context_length == 1048576
     assert capacity.default_output == DEFAULT_MAX_TOKENS

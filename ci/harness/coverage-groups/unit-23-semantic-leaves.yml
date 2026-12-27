@@ -57,6 +57,7 @@ execution:
         - tests/unit_tests/tools/proxy/
         - tests/unit_tests/tools/registry/
         - tests/unit_tests/tools/semantic_tools/
+        - tests/unit_tests/utils/test_compress_utils.py
         - tests/unit_tests/utils/test_metric_artifact_models.py
       rationale: Retain all nodes, Dosi/OSI tools, authoring/reconcile stores, MCP/registry, API services, bootstrap
         and permission/review callers.

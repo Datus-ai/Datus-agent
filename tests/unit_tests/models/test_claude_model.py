@@ -87,7 +87,6 @@ def _make_model_config(
     cfg.auth_type = auth_type
     cfg.context_length = None
     cfg.max_tokens = None
-    cfg.tokenizer_ref = None
     return cfg
 
 
@@ -1357,6 +1356,7 @@ class TestGenerateWithMcpStream:
         assert usage["cache_hit_rate"] == round(12003 / 24007, 3)
         # last call's real context window = 1 + 12003 + 0 = 12004
         assert usage["last_call_input_tokens"] == 12004
+        assert usage["last_call_output_tokens"] == 80
 
     @pytest.mark.asyncio
     async def test_tool_failure_yields_failed_action(self):
@@ -2265,6 +2265,7 @@ class TestNativeLoopHooks:
         assert info["output_tokens"] == 30
         assert info["cached_tokens"] == 20
         assert info["last_call_input_tokens"] == 140
+        assert info["last_call_output_tokens"] == 30
         assert info["requests"] == 1
 
     @pytest.mark.asyncio
@@ -2366,6 +2367,7 @@ class TestStoreNativeTurnUsage:
             cache_read_tokens=37747,
             cache_write_tokens=4096,
             last_call_input_tokens=18000,
+            last_call_output_tokens=640,
             last_call_cache_read_tokens=12000,
             last_call_cache_write_tokens=2048,
         )
@@ -2379,6 +2381,8 @@ class TestStoreNativeTurnUsage:
         assert stored_usage.input_tokens_details.cached_tokens == 37747
         assert stored_usage.input_tokens_details.cache_write_tokens == 4096
         assert stored_usage.request_usage_entries[-1].input_tokens_details.cache_write_tokens == 2048
+        extracted = model._extract_usage_info(stored_usage)
+        assert (extracted["last_call_input_tokens"], extracted["last_call_output_tokens"]) == (18000, 640)
 
     @pytest.mark.asyncio
     async def test_custom_endpoint_does_not_persist_cache_write_tokens(self):
@@ -2402,6 +2406,7 @@ class TestStoreNativeTurnUsage:
             cache_read_tokens=2000,
             cache_write_tokens=1000,
             last_call_input_tokens=5000,
+            last_call_output_tokens=100,
             last_call_cache_read_tokens=2000,
             last_call_cache_write_tokens=1000,
         )

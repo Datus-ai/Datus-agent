@@ -128,19 +128,24 @@ class TokenUsageHook(RunHooks):
         self._last_cumulative = dict(cumulative)
         context_length = self._resolve_context_length()
         last_call_input_tokens = int(cumulative.get("last_call_input_tokens", 0) or 0)
+        last_call_output_tokens = int(cumulative.get("last_call_output_tokens", 0) or 0)
         # A delta is a per-call measurement only if exactly one request arrived.
         if not last_call_input_tokens and delta["requests"] == 1:
             last_call_input_tokens = delta["input_tokens"]
+            last_call_output_tokens = delta["output_tokens"]
         cumulative = {
             **cumulative,
             "last_call_input_tokens": last_call_input_tokens,
+            "last_call_output_tokens": last_call_output_tokens,
             "context_usage_ratio": round(last_call_input_tokens / context_length, 3) if context_length else 0.0,
         }
 
         self._update_node_snapshot(cumulative, context_length, last_call_input_tokens, delta)
         persist = getattr(self._node, "persist_context_state", None)
-        if callable(persist):
-            persist(last_call_input_tokens)
+        # A response without usage leaves the last reading at the response it
+        # measured, so everything after that one is still counted as new.
+        if callable(persist) and delta["input_tokens"]:
+            persist(last_call_input_tokens, last_call_output_tokens)
         snapshot = {**cumulative, "_run_id": usage_run_id} if isinstance(usage_run_id, str) else cumulative
         self._persist_snapshot(snapshot, context_length)
         self._enqueue_action(cumulative, delta, context_length, last_call_input_tokens)

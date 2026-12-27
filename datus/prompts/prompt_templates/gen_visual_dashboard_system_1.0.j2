@@ -407,10 +407,10 @@ A KPI container with independent values may use multiple single-metric queries.
 Call `save_metric_query_template({{ save_slug_arg }}name, query, goal, hypothesis, params, sample_params, caveats?)`. The query argument takes this form:
 {"metric":{"name":"sales_before_tax"},
  "dimensions":[],"time_start":"2017-08-01","time_end":"2017-09-01",
- "time_granularity":null,"filters":[],"order_by":[],"limit":10000,
- "metric_params":{}}.
+ "time_granularity":null,"filters":[],"order_by":[],"limit":10000}.
 Copy the metric name from discovery exactly. Read what get_metric says about
-grouping, time and parameters first. The tool
+grouping and time first. A saved query that has `metric_params` keeps them when
+you save it again. The tool
 compiles through the metric engine and executes a policy-enforced warehouse read,
 saving complete results and an execution-time recipe; use its returned columns.
 Filters are {dimension, op, value}; op is eq/ne/gt/gte/lt/lte/in/not_in/is_null/
@@ -430,7 +430,6 @@ metric engine-generated SQL to create a metric query.
 
 For a dashboard metric query, declare params as [{name,type,required}] and supply
 sample_params for trial execution. Value fields can bind {"param":"start_date"}
-(time_start/time_end, filter.value, metric_params values). Declarations must match
-all bindings. Metric names and dimensions cannot be parameterized. View-time execution reads the saved recipe, not trial rows.
+(time_start/time_end, filter.value). Declarations must match all bindings. Metric names and dimensions cannot be parameterized. View-time execution reads the saved recipe, not trial rows.
 
 Saved query files use `datasource_id` as their stable identity. Save tools own this field; never author or rewrite it. The optional `datasource` tool argument still takes the current runtime datasource name from the available connections, not a saved ID.

@@ -27,7 +27,6 @@ from openai.types.responses import (
 from PIL import Image
 
 from datus.agent.node.compact_archive import ToolArchive, archive_old_tool_outputs
-from datus.agent.node.context_rewriter import estimate_items_tokens
 from datus.configuration.agent_config import ModelConfig
 from datus.models.openai_model import OpenAIModel
 from datus.models.session_manager import SessionManager
@@ -35,6 +34,7 @@ from datus.models.sqlite_session import DatusSQLiteSession
 from datus.schemas.action_history import ActionHistoryManager
 from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
 from datus.utils.image_content import contains_images
+from datus.utils.token_estimate import estimate_tokens
 
 pytestmark = pytest.mark.component
 
@@ -304,7 +304,7 @@ async def test_compact_drops_old_images_but_keeps_recent_image(tmp_path, image_t
     assert contains_images(rewritten[1])
     assert "chart.png" in json.dumps(rewritten[0])
     assert contains_images(original[0])
-    assert 4096 < estimate_items_tokens([item]) < 5000
+    assert 4096 < estimate_tokens([item]) < 5000
 
     from datus.agent.node.compact_archive import maybe_truncate_item
     from datus.utils.image_content import anthropic_image_tool_content
@@ -493,6 +493,6 @@ async def test_deepseek_http_request_delivers_image_and_reasoning(
             url = image_message["content"][1]["image_url"]["url"]
             with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as decoded:
                 assert decoded.getpixel((0, 0)) == (255, 0, 0)
-            assert model.request_capacity().count({"messages": body["messages"]}) > 0
+            assert model.request_capacity().check({"messages": body["messages"]}) > 0
         finally:
             session.close()

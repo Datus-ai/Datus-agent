@@ -147,14 +147,13 @@ agent:
 ### Context capacity and large tool results
 
 Each model request reserves its maximum output and a safety margin of
-`max(2048, ceil(context_length * 0.05))`. All three settings below are optional;
+`max(2048, ceil(context_length * 0.05))`. Both settings below are optional;
 existing configurations do not need new fields:
 
 | Setting | When omitted |
 | --- | --- |
 | `context_length` | Use existing model specifications or the provider catalogue; fall back to a `1048576` (1M) token budget if unknown |
 | `max_tokens` | Retain the known output default, or use `384000` if unknown, matching the bundled DeepSeek V4 Flash budget. Defaults leave room for input and the safety margin, so small windows may get a lower output budget |
-| `tokenizer_ref` | Use LiteLLM counting for known OpenAI models; otherwise reserve UTF-8 bytes, including for private aliases, without downloading a tokenizer |
 
 For an unknown model on a custom OpenAI endpoint, `384000` remains a local
 reservation. When no output limit is configured or known, Datus omits the output
@@ -179,9 +178,9 @@ Public catalog limits describe the catalog's serving provider. On custom endpoin
 these limits are planning hints and cannot reject explicitly configured output limits.
 
 The fallback window is a local budget assumption, not automatic detection of
-server capacity. Private deployments can override any of these settings. Set
-the actual limit for a smaller window; a larger configured window or a matching
-tokenizer can improve capacity utilization:
+server capacity. Private deployments can override either setting. Set the actual
+limit for a smaller window; a larger configured window improves capacity
+utilization:
 ```yaml
 agent:
   models:
@@ -192,32 +191,26 @@ agent:
       model: warehouse-model
       context_length: 262144
       max_tokens: 8192
-      tokenizer_ref: /opt/model/tokenizer.json
 ```
 
 `context_length` and `max_tokens` must be positive integers. A per-call output
-limit overrides the configured default. `tokenizer_ref` accepts a local Hugging
-Face tokenizer JSON, a Hugging Face tokenizer reference, or `tiktoken:<encoding>`
-when that encoding matches the deployment. Local files must be readable by the
-Datus process. Omitted settings use defaults; explicitly invalid numeric settings
-still produce an error. An unavailable tokenizer falls back to an available model
-counter or UTF-8 byte estimation, recording the fallback reason in logs.
-Failed tokenizer initialization is remembered for up to five minutes across
-capacity checks, then retried, so repeated planning checks do not repeat the same download failure.
-Local counting includes serialized messages, instructions, tools and output
-schemas, plus framing allowance; a deployment with different templates or
-routing limits can still reject a request and should be configured accordingly.
-UTF-8 byte estimates can trigger compaction earlier and are not measured provider
-token usage. Custom endpoints and models without catalog metadata can send requests
-above an estimated planning budget. Trusted counts are retained separately: if the
-trusted portion alone exceeds an explicit deployment limit, adding unmeasurable
-media does not disable that limit. Known standard provider endpoints retain their
-existing context checks and catalog output ceilings.
-Images use an available image counter, or a 4096-token estimate per image. Remote
-image references and opaque files also receive a 4096-token estimate per item when
-their content cannot be counted. Binary data is excluded from text estimation, and
-the original request content and references are preserved. These estimates do not
-require model registration and are not assertions about the server's actual limits.
+limit overrides the configured default. Omitted settings use defaults; explicitly
+invalid numeric settings still produce an error.
+
+The size of a request is the usage the provider reported for the previous call,
+input and output, plus an estimate of what was added since: tool results and new
+user messages. The whole request is estimated only when no usage applies to it: in
+a new session, after the history was compacted, or after a switch of model.
+
+The estimate is the same for every model and needs no tokenizer: one token for each
+Chinese, Japanese or Korean character, digit and symbol, one for every three letters
+or spaces, and 4096 for each image or file. Encrypted reasoning is not counted. It is
+meant to be high rather than low, and is not provider token usage.
+
+An estimate decides when to compact and never refuses a request: what is still
+large after compaction is sent, and the provider decides. A request is stopped
+locally only when the output reservation and the safety margin leave no room for
+input. Known provider endpoints also keep their output ceilings.
 
 In the OpenAI-compatible and native OpenAI Responses paths, an explicit output-limit
 termination is reported as a failure. Tool runs retain received assistant text
@@ -241,10 +234,9 @@ complete catalog/graph. `execute_sql` and
 There is no `read_tool_result` tool or generic result projection. Historical
 archive references are recovered into files readable through `read_file` in
 line ranges. Source truncation and analysis completeness are independent of
-pagination. Disabling `agent.compact` does not disable the final capacity check;
-an input that still cannot fit is stopped before sending it to the provider.
+pagination.
 Page sizes count whole records, not tokens or bytes, and are not automatically
-reduced. A page of very wide records can therefore still hit the capacity check.
+reduced. A page of very wide records can therefore still exceed the context window.
 
 The Codex subscription transport has no output-limit field in its wire protocol.
 It retains that protocol and reserves the known model output ceiling, including

@@ -1954,10 +1954,13 @@ class OpenAICompatibleModel(LLMBaseModel):
 
         cache_hit_rate = round(cached_tokens / input_tokens, 3) if input_tokens > 0 else 0
 
-        # Last model call's input_tokens = real context window usage
+        # Last model call's input_tokens = real context window usage; its
+        # output joins the context of the next call.
         last_call_input_tokens = 0
+        last_call_output_tokens = 0
         if hasattr(usage, "request_usage_entries") and usage.request_usage_entries:
             last_call_input_tokens = getattr(usage.request_usage_entries[-1], "input_tokens", 0)
+            last_call_output_tokens = getattr(usage.request_usage_entries[-1], "output_tokens", 0)
 
         context_usage_ratio = 0
         max_context = self.context_length()
@@ -1975,6 +1978,7 @@ class OpenAICompatibleModel(LLMBaseModel):
             "cache_hit_rate": cache_hit_rate,
             "context_usage_ratio": context_usage_ratio,
             "last_call_input_tokens": last_call_input_tokens,
+            "last_call_output_tokens": last_call_output_tokens,
         }
 
     async def _extract_and_distribute_token_usage(self, result, action_history_manager: ActionHistoryManager) -> None:
@@ -2101,19 +2105,6 @@ class OpenAICompatibleModel(LLMBaseModel):
             logger.debug("Context metadata unavailable for %s: %s", self.model_name, type(exc).__name__)
             limit = None
         return limit or self._lookup_litellm_spec("context_length") or DEFAULT_CONTEXT_LENGTH
-
-    def token_count(self, prompt: str) -> int:
-        """
-        Count tokens in prompt using LiteLLM's token counter.
-        Supports automatic tokenizer selection for different model providers.
-        """
-        try:
-            # Use LiteLLM's unified token counter
-            return litellm.token_counter(model=self.litellm_adapter.litellm_model_name, text=str(prompt))
-        except Exception as e:
-            # Fallback to character approximation if token counting fails
-            logger.debug(f"Token counting failed for {self.model_name}, using approximation: {e}")
-            return len(str(prompt)) // 4
 
     def _save_llm_trace(self, prompt: Any, response_content: str, reasoning_content: Any = None):
         """Save LLM input/output trace to YAML file if tracing is enabled.

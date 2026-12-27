@@ -470,7 +470,6 @@ class ModelConfig:
     ssl_verify: Optional[Union[bool, str]] = None
     context_length: Optional[int] = None
     max_tokens: Optional[int] = None
-    tokenizer_ref: Optional[str] = None
     supports_image_input: Optional[bool] = None
     # Catalog identity is independent of the wire protocol (e.g. several providers use "claude").
     provider_name: Optional[str] = None
@@ -482,8 +481,6 @@ class ModelConfig:
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
                 raise ValueError(f"{name} must be a positive integer")
-        if self.tokenizer_ref is not None and (not isinstance(self.tokenizer_ref, str) or not self.tokenizer_ref):
-            raise ValueError("tokenizer_ref must be a non-empty tokenizer path or reference")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -2867,7 +2864,6 @@ def load_model_config(data: dict) -> ModelConfig:
         ssl_verify=_load_ssl_verify(data),
         context_length=data.get("context_length"),
         max_tokens=data.get("max_tokens"),
-        tokenizer_ref=data.get("tokenizer_ref"),
         supports_image_input=data.get("supports_image_input"),
     )
 

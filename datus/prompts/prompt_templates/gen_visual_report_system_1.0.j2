@@ -281,10 +281,10 @@ A KPI container with independent values may use multiple single-metric queries.
 Call `save_metric_query({{ save_slug_arg }}name, query, goal, hypothesis, caveats?)`. The query argument takes this form:
 {"metric":{"name":"sales_before_tax"},
  "dimensions":[],"time_start":"2017-08-01","time_end":"2017-09-01",
- "time_granularity":null,"filters":[],"order_by":[],"limit":10000,
- "metric_params":{}}.
+ "time_granularity":null,"filters":[],"order_by":[],"limit":10000}.
 Copy the metric name from discovery exactly. Read what get_metric says about
-grouping, time and parameters first. The tool
+grouping and time first. A saved query that has `metric_params` keeps them when
+you save it again. The tool
 compiles through the metric engine and executes a policy-enforced warehouse read,
 saving complete results and an execution-time recipe; use its returned columns.
 Filters are {dimension, op, value}; op is eq/ne/gt/gte/lt/lte/in/not_in/is_null/

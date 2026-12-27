@@ -61,7 +61,6 @@ def _make_model_config(
     cfg.save_llm_trace = save_llm_trace
     cfg.context_length = None
     cfg.max_tokens = None
-    cfg.tokenizer_ref = None
     return cfg
 
 
@@ -110,14 +109,12 @@ def catalog_unavailable_model(monkeypatch):
 def test_catalog_failure_preserves_available_context_metadata(catalog_unavailable_model, monkeypatch):
     import litellm
 
-    from datus.models.request_capacity import ContextCapacityError
-
     model = catalog_unavailable_model
     monkeypatch.setattr(litellm, "model_cost", {"gpt-4o": {"max_input_tokens": 8192, "max_output_tokens": 1024}})
     model.model_config.max_tokens = 1024
-    with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
-        model.check_request({"input": "word " * 20000})
+    assert model.check_request({"input": "word " * 20000})["max_tokens"] == 1024
     assert model.request_capacity().context_length == 8192
+    assert model.request_capacity().input_limit() == 8192 - 1024 - 2048
 
 
 def test_catalog_failure_keeps_automatic_output_within_known_ceiling(catalog_unavailable_model):
@@ -1376,7 +1373,6 @@ class TestModelSpecsAndTokenLimits:
         from datus.models.request_capacity import ContextCapacityError
 
         cfg = _make_model_config(model=name)
-        cfg.tokenizer_ref = "tiktoken:cl100k_base"
         model = _make_model(cfg)
         request = {"messages": [{"role": "user", "content": "hello"}]}
         capacity = model.request_capacity()
@@ -1521,19 +1517,9 @@ class TestModelSpecsOpenRouterCacheMerge:
 # ---------------------------------------------------------------------------
 
 
-class TestTokenCount:
-    def test_returns_litellm_count(self):
-        model = _make_model()
-        with patch("datus.models.openai_compatible.litellm.token_counter", return_value=42):
-            count = model.token_count("hello world")
-        assert count == 42
-
-    def test_falls_back_to_approximation_on_error(self):
-        model = _make_model()
-        with patch("datus.models.openai_compatible.litellm.token_counter", side_effect=Exception("fail")):
-            count = model.token_count("hello world")
-        # Fallback: len(text) // 4 = 11 // 4 = 2
-        assert count == 2
+@pytest.mark.parametrize("name", ["gpt-4o", "claude-sonnet-4-5", "private-deployment"])
+def test_token_count_is_the_same_estimate_for_every_model(name):
+    assert _make_model(_make_model_config(model=name)).token_count("hello world") == 4
 
 
 # ---------------------------------------------------------------------------
@@ -2194,8 +2180,8 @@ class TestExtractUsageInfo:
 
         assert info["context_usage_ratio"] == 0
 
-    def test_last_call_input_tokens_from_request_usage_entries(self):
-        """last_call_input_tokens should come from the last request_usage_entry."""
+    def test_last_call_tokens_from_request_usage_entries(self):
+        """The last call's input and output come from the last request_usage_entry."""
         model = _make_model()
         usage = MagicMock()
         usage.requests = 3
@@ -2212,12 +2198,14 @@ class TestExtractUsageInfo:
         entry2.input_tokens = 1000
         entry3 = MagicMock()
         entry3.input_tokens = 1200  # Last call = real context window usage
+        entry3.output_tokens = 90
         usage.request_usage_entries = [entry1, entry2, entry3]
 
         with patch.object(model, "context_length", return_value=128000):
             info = model._extract_usage_info(usage)
 
         assert info["last_call_input_tokens"] == 1200
+        assert info["last_call_output_tokens"] == 90
         assert info["input_tokens"] == 3000  # Cumulative is unchanged
 
     def test_last_call_input_tokens_empty_entries(self):

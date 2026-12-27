@@ -618,8 +618,7 @@ class SemanticTools:
             identity.extend((self._metric_scope_key, build_where(condition) if condition is not None else ""))
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
-    # ==================== For the program ====================
-
+    # ==================== For the program =============
     def metric_datasets(self) -> Optional[Dict[str, List[str]]]:
         """Metric name -> datasets it reads, for the tool-transformer context.
 

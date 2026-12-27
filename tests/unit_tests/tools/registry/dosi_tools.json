@@ -12,7 +12,6 @@
       "group_by",
       "having",
       "metric",
-      "params",
       "top_groups",
       "where_sql"
     ]
@@ -29,7 +28,6 @@
       "group_by",
       "having",
       "metric",
-      "params",
       "where_sql"
     ]
   },
@@ -63,7 +61,6 @@
       "limit",
       "metrics",
       "order_by",
-      "params",
       "plan",
       "time_range",
       "where_sql"
@@ -85,7 +82,6 @@
       "limit",
       "model",
       "order_by",
-      "params",
       "plan",
       "time_range",
       "where_sql"
@@ -249,7 +245,6 @@
       "limit",
       "metrics",
       "order_by",
-      "params",
       "time_range",
       "where_sql"
     ]
@@ -290,7 +285,6 @@
       "limit",
       "model",
       "order_by",
-      "params",
       "time_range",
       "where_sql"
     ]

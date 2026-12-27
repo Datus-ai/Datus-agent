@@ -402,8 +402,8 @@ class MetricArtifactToolsMixin:
         """Save a report using ONE existing metric, never authored SQL.
 
         query: metric {name}, dimensions, time_start/time_end,
-        time_granularity, filters [{dimension, op, value}], order_by, limit,
-        metric_params. Use get_metric to inspect capabilities first.
+        time_granularity, filters [{dimension, op, value}], order_by, limit.
+        Use get_metric to inspect capabilities first.
         Returns complete-result data_ref, columns and a small row preview.
         """
         return self._save_metric_artifact(name, query, goal, hypothesis, caveats, None, None, report_slug)

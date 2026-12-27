@@ -22,6 +22,7 @@ from datus.observability.model_call import observe_model_phase
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager
 from datus.utils.constants import LLMProvider
 from datus.utils.loggings import get_logger
+from datus.utils.token_estimate import estimate_tokens
 
 logger = get_logger(__name__)
 
@@ -73,9 +74,9 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
     # Module-level LRU cache for instantiated models. Keyed on the
     # configuration fingerprint so ``/model`` can flip ``active_model()``
     # between ``(openai, gpt-4.1)`` and ``(kimi, kimi-k2.6)`` without
-    # repeatedly paying the client-construction cost (LiteLLM + tokenizer
-    # download). Size is intentionally tiny — users seldom juggle more
-    # than a handful of models — so stale entries are evicted quickly.
+    # repeatedly paying the client-construction cost. Size is intentionally
+    # tiny — users seldom juggle more than a handful of models — so stale
+    # entries are evicted quickly.
     _MODEL_CACHE_MAXSIZE: ClassVar[int] = 4
     _MODEL_CACHE: ClassVar["OrderedDict[Tuple, LLMBaseModel]"] = OrderedDict()
     _MODEL_CACHE_LOCK: ClassVar[threading.Lock] = threading.Lock()
@@ -132,7 +133,6 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             target_config.reasoning_effort or "",
             target_config.context_length,
             target_config.max_tokens,
-            target_config.tokenizer_ref,
         )
 
         with cls._MODEL_CACHE_LOCK:
@@ -227,15 +227,12 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             model=name,
             context_length=context_length,
             default_output=default_output,
-            tokenizer_ref=config.tokenizer_ref,
             supports_output_limit=supports_limit,
             output_ceiling=output_ceiling,
             provider_output_limit=self._provider_output_limit,
             context_source="config" if config.context_length else "catalog" if catalog_context else "default",
             output_source="config" if config.max_tokens else "catalog" if catalog_output else "default",
             enforce_catalog_limits=not custom_endpoint,
-            allow_estimated_overflow=custom_endpoint
-            or not bool(spec_context or info_context or spec_output or info_output),
             send_default_output=not (
                 custom_endpoint and name.startswith("openai/") and not config.max_tokens and not catalog_output
             ),
@@ -466,7 +463,7 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
     def summary_capacity_checker(
         self, instruction: str, prompt: str, item_format: str, output_tokens: int
     ) -> Callable[[List[Any]], int]:
-        """Build a local capacity check for a single tool-less summary call."""
+        """Build a local size estimate for a single tool-less summary call."""
         from datus.models.summary_chunks import summary_payload
 
         capacity = self.request_capacity()
@@ -648,9 +645,9 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
         """
         return False
 
-    @abstractmethod
     def token_count(self, prompt: str) -> int:
-        pass
+        """Estimate the tokens of a prompt; the same for every model."""
+        return estimate_tokens(prompt)
 
     def max_tokens(self) -> Optional[int]:
         """Return the configured output limit when a model has no spec lookup."""
