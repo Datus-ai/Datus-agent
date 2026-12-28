@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from datus.tools.semantic_tools.osi_document import load_osi_document
+from datus.tools.semantic_tools.osi_document import _load_osi_yaml, load_osi_document
 from datus.utils.exceptions import DatusException
 
 
@@ -96,6 +96,52 @@ metrics:
     assert document.metrics[0].display_name == (engine.metrics()[0].get("display_name") or "") == expected
     assert document.metrics[0].is_hidden is False
     assert document.metrics[0].ai_context == {"examples": [True]}
+
+
+@pytest.mark.parametrize("extensions", ["nonportable_extensions", "custom_extensions"])
+def test_only_semantic_labels_keep_scalar_spelling_across_yaml_aliases(tmp_path, extensions):
+    model = tmp_path / "sales.yml"
+    model.write_text(
+        """
+name: sales
+datasets:
+  - name: orders
+    fields: &fields
+      - name: amount
+        display_name: 001
+    EXTENSIONS:
+      - vendor_name: dAtUs
+        data: &label {display_name: ON}
+      - vendor_name: ACME
+        data: {display_name: false}
+      - vendor_name: OTHER
+        data: *label
+metrics:
+  - name: revenue
+    display_name: ON
+    ai_context:
+      examples: [{display_name: false, count: 1}]
+      fields: *fields
+relationships:
+  - name: linked
+    display_name: false
+""".replace("EXTENSIONS", extensions)
+    )
+
+    document = _load_osi_yaml(model)
+    metric = document["metrics"][0]
+    dataset = document["datasets"][0]
+    datus, acme, other = dataset[extensions]
+    assert metric["display_name"] == "ON"
+    assert dataset["fields"][0]["display_name"] == "001"
+    assert datus["data"]["display_name"] == "ON"
+    example = metric["ai_context"]["examples"][0]
+    assert example["display_name"] is False
+    assert example["count"] == 1
+    assert acme["data"]["display_name"] is False
+    assert document["relationships"][0]["display_name"] is False
+    assert other["data"]["display_name"] is True
+    assert metric["ai_context"]["fields"][0]["display_name"] == 1
 
 
 def test_dataset_display_name_uses_first_datus_extension_like_dosi(tmp_path):

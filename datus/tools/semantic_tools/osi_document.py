@@ -13,16 +13,17 @@ from __future__ import annotations
 
 import json
 import re
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from datus.tools.semantic_tools.dosi.model import datus_payload, iter_semantic_models
+from datus.tools.semantic_tools.dosi.model import DATUS_VENDOR, datus_payload, iter_semantic_models
 from datus.tools.semantic_tools.metric_identity import validate_metric_uid, validate_unique_metric_uids
 from datus.utils.exceptions import DatusException, ErrorCode
-from datus.utils.ossie_format import dialect_entries, extension_entries
+from datus.utils.ossie_format import EXTENSIONS, LEGACY_EXTENSIONS, dialect_entries, extension_entries
 
 _TEMPORAL_DATATYPES = frozenset({"Date", "Time", "DateTime", "DateTimeTz"})
 
@@ -118,18 +119,37 @@ def normalize_display_name(value: Any) -> str:
 
 
 class _OsiSafeLoader(yaml.SafeLoader):
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        # Dosi reads labels as strings. Replace only this reference so an
-        # anchored scalar still has its normal YAML type everywhere else.
-        self.flatten_mapping(node)
-        for index, (key, value) in enumerate(node.value):
-            if (
-                key.value == "display_name"
-                and isinstance(value, yaml.ScalarNode)
-                and value.tag != "tag:yaml.org,2002:null"
-            ):
-                node.value[index] = (key, yaml.ScalarNode("tag:yaml.org,2002:str", value.value))
-        return super().construct_mapping(node, deep=deep)
+    _collections = {"model": ("metrics", "datasets"), "datasets": ("fields", EXTENSIONS, LEGACY_EXTENSIONS)}
+
+    def construct_document(self, node: yaml.Node) -> Any:
+        # The document is composed but SafeLoader has not converted scalars yet.
+        return super().construct_document(self._preserve_labels(node, "model"))
+
+    def _preserve_labels(self, node: yaml.Node, section: str) -> yaml.Node:
+        if not isinstance(node, yaml.MappingNode):
+            return node
+
+        # Aliases share nodes. Copy each container on the semantic path so
+        # references in free-form metadata retain their original YAML types.
+        result = copy(node)
+        result.value = node.value.copy()
+        self.flatten_mapping(result)
+        if section in (EXTENSIONS, LEGACY_EXTENSIONS):
+            vendor = next((v for k, v in reversed(result.value) if k.value == "vendor_name"), None)
+            if not isinstance(vendor, yaml.ScalarNode) or vendor.value.upper() != DATUS_VENDOR:
+                return node
+
+        for index, (key, value) in enumerate(result.value):
+            if key.value in self._collections.get(section, ()) and isinstance(value, yaml.SequenceNode):
+                sequence = copy(value)
+                sequence.value = [self._preserve_labels(item, key.value) for item in value.value]
+                result.value[index] = (key, sequence)
+            elif section in (EXTENSIONS, LEGACY_EXTENSIONS) and key.value == "data":
+                result.value[index] = (key, self._preserve_labels(value, "data"))
+            elif section in ("metrics", "fields", "data") and key.value == "display_name":
+                if isinstance(value, yaml.ScalarNode) and value.tag != "tag:yaml.org,2002:null":
+                    result.value[index] = (key, yaml.ScalarNode("tag:yaml.org,2002:str", value.value))
+        return result
 
 
 def _load_osi_yaml(path: Path, *, multiple: bool = False) -> Any:
