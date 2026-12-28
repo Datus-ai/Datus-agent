@@ -49,7 +49,8 @@ class SkillValidateTool:
         """Validate a SKILL.md file and report any issues.
 
         Args:
-            skill_path: Absolute path to the SKILL.md file to validate.
+            skill_path: Workspace-relative or absolute path to the SKILL.md file to validate.
+                The path must be readable under the current filesystem policy.
 
         Returns:
             FuncToolResult with validation results: list of errors, warnings, and overall status.

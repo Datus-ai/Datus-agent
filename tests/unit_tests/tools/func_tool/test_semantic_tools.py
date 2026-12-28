@@ -2245,6 +2245,31 @@ class TestGetMetric:
 class TestMetricRecord:
     """The structured record metric artifacts and insight snapshots store."""
 
+    @pytest.mark.parametrize(
+        "lookup_error, expected",
+        [
+            (None, "Requested metric is outside this agent's configured metric scope."),
+            (RuntimeError("private catalog unavailable"), "Configured metric scope could not be verified."),
+        ],
+    )
+    def test_rejects_before_describing_a_metric_outside_verified_scope(
+        self, semantic_tools_with_runtime, lookup_error, expected
+    ):
+        tool, runtime = semantic_tools_with_runtime
+        runtime.describe_metric = AsyncMock(return_value={"name": "order_volume", "description": "Private"})
+        runtime.get_dimensions = AsyncMock(return_value=[])
+        with (
+            patch.object(tool, "_has_metric_scope", return_value=True),
+            patch.object(tool, "_metric_subject_paths", return_value={"revenue": ["Sales"]}, side_effect=lookup_error),
+        ):
+            result = tool.metric_record(name="order_volume", path=["Sales"])
+
+        assert result.success == 0
+        assert result.error == expected
+        assert result.result == (None if lookup_error else {"code": "metric_outside_scope"})
+        runtime.describe_metric.assert_not_called()
+        runtime.get_dimensions.assert_not_called()
+
     def test_keeps_the_description_path_and_dimensions(self, semantic_tools_with_runtime):
         from datus.tools.semantic_tools.models import DimensionInfo
 

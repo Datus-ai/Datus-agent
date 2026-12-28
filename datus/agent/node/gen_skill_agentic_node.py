@@ -40,6 +40,7 @@ class SkillCreatorAgenticNode(AgenticNode):
     ALLOW_MEMORY_TOOLS: ClassVar[bool] = True
     ALLOW_ASK_USER_TOOL: ClassVar[bool] = True
     ALLOW_PLAN_MODE: ClassVar[bool] = False
+    DB_READ_ONLY: ClassVar[bool] = True
 
     # Canonical class identifier. ``get_node_class_name()`` returns this even
     # when a custom alias (e.g. ``my_skill_editor: { node_class: gen_skill }``)
@@ -180,6 +181,7 @@ class SkillCreatorAgenticNode(AgenticNode):
                 filesystem_root=self._resolve_workspace_root(),
                 agent_config=self.agent_config,
                 sub_agent_name=self.get_node_name(),
+                read_only=type(self).DB_READ_ONLY,
             )
             self.tools.extend(self.db_func_tool.available_tools())
         except Exception as e:

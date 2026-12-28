@@ -294,6 +294,22 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
     import json
 
     ref = {"path": ["Scores"], "name": "score_total"}
+    tools = ReportArtifactTools(
+        agent_config=query_tool.agent_config,
+        db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
+        semantic_tools=query_tool,
+    )
+    assert tools.start_new_report("metric_engine", "Scores", "Native metric integration").success == 1
+
+    def assert_rejected(metric, diagnostic):
+        result = tools.save_metric_query(
+            name="scores", query={"metric": metric}, goal="Scores by item", hypothesis="Only selected items appear"
+        )
+        assert result.success == 0
+        assert diagnostic in result.error
+        assert list(tools.queries_dir.glob("*.json")) == []
+
+    assert_rejected(ref, "knowledge-base subject path")
     monkeypatch.setattr(
         query_tool,
         "metric_record",
@@ -302,12 +318,8 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
             result={**ref, "dimensions": [{"name": item} for item in PRODUCT_ITEM]},
         ),
     )
-    tools = ReportArtifactTools(
-        agent_config=query_tool.agent_config,
-        db_func_tool=DBFuncTool(agent_config=query_tool.agent_config),
-        semantic_tools=query_tool,
-    )
-    assert tools.start_new_report("metric_engine", "Scores", "Native metric integration").success
+    assert_rejected({**ref, "path": ["Wrong"]}, "does not match")
+
     saved = tools.save_metric_query(
         name="scores",
         query={
@@ -532,14 +544,33 @@ def test_published_dashboard_keeps_distinct_native_models(query_tool, monkeypatc
     model["metrics"][0]["expression"] = {"sql": "2 * SUM(scores.score)"}
     second_path = model_path.with_name("double.yaml")
     second_path.write_text(yaml.safe_dump(second), encoding="utf-8")
-    monkeypatch.setattr(
-        query_tool, "metric_record", lambda name, path: FuncToolResult(success=1, result={"name": name, "path": path})
-    )
     db_tool = DBFuncTool(agent_config=query_tool.agent_config)
     tools = DashboardArtifactTools(
         agent_config=query_tool.agent_config, db_func_tool=db_tool, semantic_tools=query_tool
     )
     assert tools.start_new_dashboard("two_models", "Scores", "Distinct models").success == 1
+
+    def assert_rejected(path, diagnostic):
+        result = tools.save_metric_query_template(
+            name="score_total",
+            query={"metric": {"path": path, "name": "score_total"}},
+            goal="score_total",
+            hypothesis="Each model retains its calculation",
+            params=[],
+            sample_params={},
+        )
+        assert result.success == 0
+        assert diagnostic in result.error
+        assert list(tools.queries_dir.glob("*.metric.json")) == []
+
+    assert_rejected(["Scores"], "knowledge-base subject path")
+    monkeypatch.setattr(
+        query_tool,
+        "metric_record",
+        lambda name, path: FuncToolResult(success=1, result={"name": name, "path": ["Scores"]}),
+    )
+    assert_rejected(["Wrong"], "does not match")
+
     for metric in ("score_total", "score_double"):
         result = tools.save_metric_query_template(
             name=metric,

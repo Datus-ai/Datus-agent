@@ -213,21 +213,44 @@ class TestSkillCreatorAgenticNodeTools:
         assert "glob" in tool_names
         assert "grep" in tool_names
 
-    def test_has_db_tools(self, real_agent_config, mock_llm_create):
-        """Node should have database tools."""
+    def test_has_db_tools(self, mutable_real_agent_config, mock_llm_create, tmp_path):
+        """Skill authoring can inspect and query a writable database but cannot modify it."""
         from datus.agent.node.gen_skill_agentic_node import SkillCreatorAgenticNode
+        from datus.configuration.agent_config import DbConfig
 
+        # A DuckDB datasource makes import_database_file eligible on writable nodes.
+        mutable_real_agent_config.services.datasources["warehouse"] = DbConfig(
+            type="duckdb", uri=str(tmp_path / "warehouse.duckdb")
+        )
         node = SkillCreatorAgenticNode(
             node_id="test_skill_creator_tools_3",
             description="Test gen_skill node",
             node_type=NodeType.TYPE_GEN_SKILL,
-            agent_config=real_agent_config,
+            agent_config=mutable_real_agent_config,
             node_name="gen_skill",
         )
         assert isinstance(node.db_func_tool, DBFuncTool)
-        tool_names = [t.name for t in node.tools]
-        assert "list_tables" in tool_names
-        assert "describe_table" in tool_names
+        db = node.db_func_tool
+        initial_tools = {tool.name for tool in node.tools}
+        assert "plan_datasource" in initial_tools
+        assert "import_database_file" not in initial_tools
+        assert db.read_only is True
+        node._prepare_turn_tools()
+        tool_names = {tool.name for tool in node.tools}
+        assert {
+            "list_tables",
+            "describe_table",
+            "execute_sql",
+            "bash",
+            "write_file",
+            "edit_file",
+            "validate_skill",
+        } <= tool_names
+        assert "import_database_file" not in tool_names
+        assert db.execute_sql("SELECT COUNT(*) FROM schools").success == 1
+        refused = db.execute_sql("CREATE TABLE skill_probe (id INTEGER)")
+        assert refused.success == 0
+        assert "read-only" in refused.error
 
     def test_tool_registry_splits_filesystem_db_and_skills(self, real_agent_config, mock_llm_create):
         """Filesystem, db, and skill-loading tools must each land in their own
