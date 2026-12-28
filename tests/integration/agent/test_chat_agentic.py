@@ -4,9 +4,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from datus.cli.repl import DatusCLI
+from datus.schemas.action_history import ActionHistory
+from datus.storage.schema_metadata import create_metadata_rag
+from datus.storage.schema_metadata.local_init import init_local_schema
+from datus.tools.func_tool.database import DBFuncTool
+from datus.utils.exceptions import ErrorCode
 from tests.integration.conftest import wait_for_agent
+
+
+def _assert_no_policy_denials(actions: list[ActionHistory]) -> None:
+    # A successful final answer can mask an earlier rejected tool call.
+    denial = re.compile(
+        rf"error_code={ErrorCode.POLICY_DENIED.code}|policy denied|metadata access denied|"
+        r"object inspection is unavailable|unable to determine metadata visibility",
+        re.IGNORECASE,
+    )
+    assert not [action.action_id for action in actions if denial.search(str(action.output))]
 
 
 def _fresno_average_reading_scores(uri: str) -> list[float]:
@@ -133,6 +149,29 @@ class TestChatAgentic:
         assert _states_average(answer, expected), (
             f"Answer should state one of the data-backed averages {expected}: {answer!r}"
         )
+        _assert_no_policy_denials(actions)
+
+        tool = DBFuncTool(agent_config=cli.agent_config, read_only=True)
+        try:
+            first = tool.list_tables(page_size=2)
+            assert first.success == 1, first.error
+            assert first.result["total"] == 3
+            assert len(first.result["items"]) == 2
+            assert first.result["has_more"] is True
+            page = first.result["extra"]
+            assert page["snapshot_id"] and page["next_offset"] == 2
+            last = tool.list_tables(page_size=2, offset=page["next_offset"], snapshot_id=page["snapshot_id"])
+            assert last.success == 1, last.error
+            assert last.result["has_more"] is False
+            assert last.result["extra"]["snapshot_id"] == page["snapshot_id"]
+            items = first.result["items"] + last.result["items"]
+            assert sorted(item["qualified_name"].split(".")[-1] for item in items) == ["frpm", "satscores", "schools"]
+
+            schema = tool.describe_table("schools")
+            assert schema.success == 1, schema.error
+            assert {"CDSCode", "County", "School"} <= {col["name"] for col in schema.result["columns"]}
+        finally:
+            tool.close()
 
     @pytest.mark.asyncio
     async def test_streaming_response(self, mock_args):
@@ -165,9 +204,18 @@ class TestChatAgentic:
         assert session_info.get("session_id"), "Should have a valid session ID"
         assert session_info.get("action_count", 0) > 0, "Session should have recorded actions"
 
-    def test_single_turn_chat(self, mock_args):
+    def test_single_turn_chat(self, mock_args, tmp_path):
         """N5-01: Basic single-turn chat generates SQL and returns result."""
         question = "List 5 schools in Fresno county using a SQL query"
+
+        # Build a private index from the same SQLite datasource without relying on a warm embedding cache.
+        config = yaml.safe_load(Path(mock_args.config).read_text())
+        config["agent"]["home"] = str(tmp_path)
+        config["agent"]["autocomplete"] = {"background_sync_on_startup": False}
+        config["agent"]["kb"] = {"search": {"mode": "fts"}}
+        config_path = tmp_path / "agent.yml"
+        config_path.write_text(yaml.safe_dump(config))
+        mock_args.config = str(config_path)
 
         with patch("datus.cli.repl.PromptSession.prompt") as mock_prompt:
             mock_prompt.side_effect = [question, EOFError]
@@ -203,3 +251,16 @@ class TestChatAgentic:
         assert "fresno" in response_text, (
             f"Response should reference 'Fresno' (the filter from the question), got response: {response_text[:500]}"
         )
+        _assert_no_policy_denials(actions)
+
+        init_local_schema(create_metadata_rag(cli.agent_config), cli.agent_config, cli.db_manager)
+        tool = DBFuncTool(agent_config=cli.agent_config, read_only=True)
+        try:
+            search = tool.search_table("schools")
+            assert search.success == 1, search.error
+            schools = [row for row in search.result["metadata"] if row["table_name"].split(".")[-1] == "schools"]
+            assert len(schools) == 1
+            sample = str(schools[0]["sample_rows"][0])
+            assert "CDSCode" in sample and "NCESDist" in sample and "School" in sample
+        finally:
+            tool.close()
