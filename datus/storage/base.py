@@ -215,7 +215,12 @@ class BaseEmbeddingStore(StorageBase):
         if not exprs:
             return
         try:
-            ensure_columns(exprs)
+            ensure_nullable = getattr(self.table, "ensure_columns_with_nullability", None)
+            if ensure_nullable is not None and self._schema is not None:
+                nullable = [field.name for field in self._schema if field.nullable and field.name in exprs]
+                ensure_nullable(exprs, nullable)
+            else:
+                ensure_columns(exprs)
         except Exception as exc:
             raise DatusException(
                 ErrorCode.STORAGE_TABLE_OPERATION_FAILED,

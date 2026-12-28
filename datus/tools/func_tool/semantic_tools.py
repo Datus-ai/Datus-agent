@@ -58,6 +58,7 @@ from datus.tools.semantic_tools.dosi.engine import (
 from datus.tools.semantic_tools.dosi.runtime import native_filters
 from datus.tools.semantic_tools.exceptions import AmbiguousSemanticCatalogError, NoSemanticModelFilesError
 from datus.tools.semantic_tools.models import MetricDefinition, ValidationIssue
+from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_MAX_PAGES,
     METRIC_CATALOG_PAGE_SIZE,
@@ -164,6 +165,8 @@ def _metric_list_row(metric: Any, subject_path: Optional[List[str]] = None) -> d
     ``unit``/``format`` stay when set: nothing else shows them.
     """
     row = {"name": getattr(metric, "name", None), "description": getattr(metric, "description", None)}
+    if display_name := normalize_display_name(getattr(metric, "display_name", None)):
+        row["display_name"] = display_name
     for key in ("unit", "format"):
         value = getattr(metric, key, None)
         if value is not None:
@@ -173,11 +176,16 @@ def _metric_list_row(metric: Any, subject_path: Optional[List[str]] = None) -> d
     return row
 
 
+def metric_list_item_name(line: str) -> str:
+    """Read the logical name before the optional label, description and unit marks."""
+    return line.removeprefix("- ").partition(" -- ")[0].partition(" (")[0].partition(" [")[0]
+
+
 def render_metric_list(
     rows: List[Mapping[str, Any]], *, total: Optional[int], has_more: Optional[bool], next_offset: Optional[int]
 ) -> str:
     """A list_metrics page as text: metrics grouped under their subject path,
-    ``- name -- description`` each, and how to fetch the rest when there is more."""
+    with distinct business labels and a continuation offset when available."""
     if not rows:
         return "no metrics"
     groups: Dict[str, List[Mapping[str, Any]]] = {}
@@ -188,9 +196,14 @@ def render_metric_list(
         if path:
             lines.append(f"{path}:")
         for row in members:
-            text = f"- {row.get('name')}"
-            if row.get("description"):
-                text += f" -- {_one_line(row['description'])}"
+            name = row.get("name")
+            text = f"- {name}"
+            display_name = normalize_display_name(row.get("display_name"))
+            description = _one_line(row.get("description") or "")
+            if display_name and display_name != name and display_name not in description:
+                text += f" ({display_name})"
+            if description:
+                text += f" -- {description}"
             marks = [f"{key} {row[key]}" for key in ("unit", "format") if row.get(key) is not None]
             if marks:
                 text += f" [{'; '.join(marks)}]"
@@ -1984,10 +1997,12 @@ class SemanticTools:
         List executable metrics, using the knowledge base for subject paths.
 
         The reply is text: metrics grouped under their subject path, one line
-        each, ``- name -- description``, enough to choose metrics. How a metric
-        is computed, which datasets it reads and its time axis are in get_metric;
-        read it for every metric you query. When the page is not the whole
-        list, a last ``more:`` line gives the offset to call again with.
+        each, ``- name (display_name) -- description``. The label is omitted
+        when absent, identical to the name or already in the description.
+        Use logical names in tool calls and prefer ``display_name`` for users.
+        Read get_metric for each metric you query to learn how it is computed,
+        which datasets it reads and its time axis. For partial pages, the final ``more:`` line
+        gives the offset to call again with.
 
         Args:
             path: Optional subject tree path filter (e.g., ["Finance", "Revenue"])
@@ -2179,8 +2194,9 @@ class SemanticTools:
 
         The reply is text, one ``key: value`` per line, and leaves out what the
         metric does not have:
-        - ``display_name`` is the business label. ``desired_direction`` helps interpret
-          whether a change is favorable and never changes the query or sort order.
+        - ``display_name`` is the preferred label for users. Use the logical name in tool calls.
+          ``desired_direction`` helps interpret whether a change is favorable
+          and never changes the query or sort order.
           ``ai_context`` gives usage guidance, aliases and examples.
         - ``expr``: how the metric is computed from other metrics or fields —
           an aggregate (``COUNT(DISTINCT t.customer_id)``), a filter
@@ -2314,7 +2330,8 @@ class SemanticTools:
         each once before the first query_metrics. Read descriptions and
         ``ai_context`` on datasets, fields and relationships for query conventions
         (a snapshot's version day, code values or join direction), aliases and
-        examples. A ``display_name`` is a business label. Use logical names in queries.
+        examples. Prefer dataset and field ``display_name`` labels for users.
+        Use logical names in tool calls.
 
         The reply is text. The first line, when there is one, has the
         dataset's description, ``source``, ``time`` (the field ``metric_time``

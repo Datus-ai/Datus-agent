@@ -20,7 +20,7 @@
 {% if "query_metrics" in tools %}
 ## Period-Over-Period Metric Queries
 
-- For period-over-period questions such as previous period, day-over-day, week-over-week, month-over-month, quarter-over-quarter, or year-over-year, first look for a dedicated catalog metric whose name, description, or metadata already matches the requested fixed comparison.
+- For period-over-period questions such as previous period, day-over-day, week-over-week, month-over-month, quarter-over-quarter, or year-over-year, first look for a dedicated catalog metric whose name, `display_name`, description, or metadata already matches the requested fixed comparison.
 - Query the dedicated period-over-period metric directly.
 - Treat the comparison grain and calculation as fixed metric semantics. For example, a monthly YoY metric is not interchangeable with a weekly YoY metric; use the exact dedicated metric that matches the user's requested comparison.
 - If the question asks for the base value and one or more fixed period-over-period values for the same current periods, query all requested catalog metrics together in one `query_metrics` call with the same metric-time dimension and business dimensions.

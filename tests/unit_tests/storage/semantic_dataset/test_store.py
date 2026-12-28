@@ -409,6 +409,27 @@ def _dataset_row(source_table: str, *, database_name: str = "") -> dict:
     }
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_legacy_lance_display_name_migration(real_agent_config, _init_storage_backends, interrupted):
+    if _init_storage_backends.vector_type != "lance":
+        pytest.skip("LanceDB schema migration")
+    rag = SemanticDatasetRAG(real_agent_config)
+    rag.upsert_batch([_dataset_row("orders")])
+    storage = rag.storage
+    table = storage.table._table
+    table.drop_columns(["display_name"])
+    if interrupted:
+        table.add_columns({"display_name": "''"})
+    assert [f.nullable for f in table.schema if f.name == "display_name"] == ([False] if interrupted else [])
+    storage.table = None
+    (old,) = rag.list_datasets(table_name="orders")
+    assert old["display_name"] == ""
+    assert storage.table._table.schema.field("display_name").nullable
+    rag.upsert_batch([{**_dataset_row("orders"), "display_name": "Purchases", "search_text": "Purchases"}])
+    (hit,) = rag.list_objects("Purchases", kinds=["dataset"])
+    assert (hit["name"], hit["display_name"]) == ("orders", "Purchases")
+
+
 class TestSubAgentTableScope:
     """A sub-agent scoped to tables must still see the datasets bound to them.
 

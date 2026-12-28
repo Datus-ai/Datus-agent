@@ -122,7 +122,7 @@ metrics:
     generation_tools.metric_rag.list_artifact_rows.return_value = []
     for extra, hidden in [
         (
-            "    extended_metadata: {hidden: true}\n    ai_context: {examples: [2026-03-01, 2026-03-01T11:22:33]}\n",
+            "    display_name: Orders\n    extended_metadata: {hidden: true}\n    ai_context: {examples: [2026-03-01, 2026-03-01T11:22:33]}\n",
             True,
         ),
         ("", False),
@@ -134,6 +134,7 @@ metrics:
         assert result["success"], result
         (row,) = generation_tools.metric_rag.upsert_batch.call_args.args[0]
         assert row["is_hidden"] is hidden
+        assert row["display_name"] == ("Orders" if hidden else "")
         if hidden:
             assert json.loads(row["ai_context_json"]) == {"examples": ["2026-03-01", "2026-03-01T11:22:33"]}
         else:
@@ -928,7 +929,7 @@ class TestOsiSync:
     def test_preserve_existing_metric_sql_keeps_only_compatible_sql(self, generation_tools):
         metric_objects = [
             {"name": "revenue", "measure_expr": "SUM(revenue)", "sql": "SELECT fresh"},
-            {"name": "order_count", "measure_expr": "COUNT(*)", "sql": ""},
+            {"name": "order_count", "display_name": "New count", "measure_expr": "COUNT(*)", "sql": ""},
             {"name": "customer_count", "measure_expr": "COUNT(DISTINCT customer_id)", "sql": ""},
         ]
 
@@ -936,14 +937,19 @@ class TestOsiSync:
             metric_objects,
             [
                 {"name": "Revenue", "measure_expr": "SUM(revenue)", "sql": "SELECT stale"},
-                {"name": "ORDER_COUNT", "measure_expr": "COUNT(*)", "sql": "SELECT preserved"},
+                {
+                    "name": "ORDER_COUNT",
+                    "display_name": "Old count",
+                    "measure_expr": "COUNT(*)",
+                    "sql": "SELECT preserved",
+                },
                 {"name": "customer_count", "measure_expr": "COUNT(*)", "sql": "SELECT obsolete"},
             ],
         )
 
         assert metric_objects == [
             {"name": "revenue", "measure_expr": "SUM(revenue)", "sql": "SELECT fresh"},
-            {"name": "order_count", "measure_expr": "COUNT(*)", "sql": "SELECT preserved"},
+            {"name": "order_count", "display_name": "New count", "measure_expr": "COUNT(*)", "sql": "SELECT preserved"},
             {"name": "customer_count", "measure_expr": "COUNT(DISTINCT customer_id)", "sql": ""},
         ]
 
@@ -1549,6 +1555,8 @@ metrics:
         assert fields["customer_segment"]["is_dimension"] is True
         assert fields["amount"]["is_dimension"] is False
         assert fields["order_id"]["is_primary_key"] is True
+        assert fields["order_id"]["description"] == "Primary key"
+        assert fields["order_date"]["time_granularity"] == "day"
 
         relationship = by_kind["relationship"][0]
         assert '["customer_id", "store_id"]' in relationship["from_columns_json"]
@@ -2123,6 +2131,37 @@ class TestOsiDatasetColumnRoles:
             name=name, expr=name, type=type_, granularity=granularity, description="", ai_context=None
         )
 
+    def test_primary_time_key_projects_one_authored_field_and_one_synthetic_key(self):
+        from datus.tools.func_tool.generation_tools import GenerationTools
+
+        key = self._field("day", "time")
+        key.expr = "business_date"
+        key.display_name = "Business day"
+        key.description = "Local date"
+        key.ai_context = {"synonyms": ["Trading day"]}
+        dataset = self._dataset([key], time_dimension=self._field("day", "time", "day"))
+        dataset.primary_key = ["day", "tenant_id"]
+        dataset.display_name = "Daily orders"
+        rows = GenerationTools._osi_dataset_rows(
+            doc=SimpleNamespace(name="sales"),
+            dataset=dataset,
+            source_table="orders",
+            source_query="",
+            db_parts={},
+            yaml_path="sales.yml",
+        )
+        assert len(rows) == 3
+        model, day, tenant = rows
+        assert model["display_name"] == "Daily orders" and "Daily orders" in model["search_text"]
+        assert day["id"] == "field:sales:orders.day"
+        assert day["is_time"] is True and day["is_primary_key"] is True
+        assert day["expr"] == "business_date" and day["time_granularity"] == "day"
+        assert day["description"] == "Local date"
+        assert json.loads(day["ai_context_json"]) == key.ai_context
+        assert day["display_name"] == "Business day" and "Business day" in day["search_text"]
+        assert tenant["name"] == "tenant_id" and tenant["description"] == "Primary key"
+        assert tenant["is_primary_key"] is True and tenant["is_time"] is False
+
     def test_every_time_field_keeps_its_temporal_role(self):
         """A dataset has one primary time axis but any number of time
         dimensions. Reading only `time_dimension` demoted the others to plain
@@ -2138,6 +2177,17 @@ class TestOsiDatasetColumnRoles:
         assert columns["start_date"]["role"] == "time_dimension"
         assert columns["end_date"]["role"] == "time_dimension"
         assert columns["end_date"]["granularity"] == "day"
+
+    def test_missing_fields_falls_back_to_dimensions_and_separate_time_axis(self):
+        from datus.tools.func_tool.generation_tools import GenerationTools
+
+        region = self._field("region")
+        region.display_name = "Sales region"
+        dataset = self._dataset(None, dimensions=[region], time_dimension=self._field("day", "time", "day"))
+        columns = GenerationTools._osi_dataset_columns(dataset)
+        assert [(col["name"], col["role"]) for col in columns] == [("region", "dimension"), ("day", "time_dimension")]
+        assert columns[0]["display_name"] == "Sales region"
+        assert columns[1]["granularity"] == "day"
 
     def test_a_non_temporal_field_is_not_promoted(self):
         from datus.tools.func_tool.generation_tools import GenerationTools

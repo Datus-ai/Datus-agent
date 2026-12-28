@@ -76,6 +76,18 @@ def test_embedding_request_policy_survives_table_reopen(tmp_path, monkeypatch, n
 class TestLanceVectorTableWriteOps:
     """Tests for table-level write operations."""
 
+    def test_concurrent_legacy_handles_reuse_the_migrated_schema(self, tmp_path):
+        first = lancedb.connect(tmp_path).create_table("metrics", data=[{"name": "orders"}])
+        second = lancedb.connect(tmp_path).open_table("metrics")
+        assert second.schema.names == ["name"]
+        migration = {"display_name": "''"}
+        LanceVectorTable(first).ensure_columns_with_nullability(migration, ["display_name"])
+        version = first.version
+        LanceVectorTable(second).ensure_columns_with_nullability(migration, ["display_name"])
+        assert second.version == version
+        assert second.schema.field("display_name").nullable
+        assert second.to_arrow().to_pylist() == [{"name": "orders", "display_name": ""}]
+
     def test_add(self):
         """add() delegates to underlying table."""
         raw_table = MagicMock()

@@ -18,7 +18,7 @@ import yaml
 
 from datus.storage.embedding_models import get_metric_embedding_model
 from datus.storage.metric.store import MetricStorage, metric_definition_conflict
-from datus.storage.vector.metric_lookup import create_postgres_metric_indexes
+from datus.storage.vector.metric_lookup import create_postgres_display_name_index, create_postgres_metric_indexes
 
 
 def test_postgres_base_measure_names_match_native_catalog_only_for_the_same_dependencies():
@@ -91,11 +91,11 @@ class TestMetricStorageSchema:
             connection.execute("INSERT INTO proj.metrics (id) VALUES ('original')")
             metric_storage.db = db
             table = metric_storage._open_existing_table_for_read()
-            assert {"ai_context_json", "is_hidden"} <= set(table.column_names)
+            assert {"display_name", "ai_context_json", "is_hidden"} <= set(table.column_names)
             connection.execute("INSERT INTO proj.metrics (id, is_hidden) VALUES ('legacy', NULL), ('helper', TRUE)")
             assert connection.execute(
-                "SELECT id, ai_context_json, is_hidden FROM proj.metrics WHERE is_hidden IS NOT TRUE ORDER BY id"
-            ).fetchall() == [("legacy", None, None), ("original", "", False)]
+                "SELECT id, display_name, ai_context_json, is_hidden FROM proj.metrics WHERE is_hidden IS NOT TRUE ORDER BY id"
+            ).fetchall() == [("legacy", None, None, None), ("original", "", "", False)]
 
     def test_postgres_lookup_index_names_fit_long_table_prefixes(self):
         connection = Mock()
@@ -104,10 +104,14 @@ class TestMetricStorageSchema:
         for suffix in ("a", "b"):
             table = SimpleNamespace(table_name=f"public.{prefix}{suffix}metrics", _pool=pool)
             create_postgres_metric_indexes(table, 120)
+            create_postgres_display_name_index(table)
 
-        names = [call.args[0].split('"', 2)[1] for call in connection.execute.call_args_list]
+        statements = [call.args[0] for call in connection.execute.call_args_list]
+        ddl = [s if isinstance(s, str) else s.as_string(None) for s in statements]
+        assert sum("USING hash (display_name)" in s for s in ddl) == 2
+        names = [s.split('"', 2)[1] for s in ddl if s.startswith("CREATE INDEX")]
         # PostgreSQL compares at most the first 63 bytes of these identifiers.
-        assert len({name.encode()[:63] for name in names}) == 4
+        assert len({name.encode()[:63] for name in names}) == 6
         assert all(len(name.encode()) <= 63 for name in names)
 
     @pytest.mark.parametrize("count", [0, 1, 3])
@@ -155,6 +159,7 @@ class TestMetricStorageSchema:
             "name",
             "semantic_model_name",
             "description",
+            "display_name",
             "ai_context_json",
             "is_hidden",
             "vector",
@@ -861,6 +866,7 @@ class TestMetricRAGSearch:
 
         rag = MetricRAG.__new__(MetricRAG)
         rag.storage = Mock()
+        rag.storage.search_metrics_by_display_name.return_value = []
         rag.datasource_id = ""
         rag.agent_config = None
         rag.sub_agent_name = None
@@ -974,11 +980,15 @@ class TestMetricRAGSearch:
         real_agent_config.kb_search.metric_exact_index = True
 
         candidate_counts = []
+        empty_limits = []
         search_all = table.search_all
 
         def observe_candidate_count(*args, **kwargs):
             result = search_all(*args, **kwargs)
-            candidate_counts.append(len(result))
+            if len(result):
+                candidate_counts.append(len(result))
+            else:
+                empty_limits.append(kwargs["limit"])
             return result
 
         monkeypatch.setattr(table, "search_all", observe_candidate_count)
@@ -988,6 +998,8 @@ class TestMetricRAGSearch:
         assert all("name_lookup_key" not in row and "id_lookup_key" not in row for row in results)
         # A tie may use the original scan to retain its ordering. Hits and
         # misses must never materialize unrelated rows after backfill.
+        # Neither label lookup matches. Both are bounded in the database.
+        assert empty_limits == [5, 1]
         if expected_candidates == 2:
             assert 2 in candidate_counts
         else:
@@ -1059,17 +1071,17 @@ class TestMetricRAGSearch:
 
         monkeypatch.setattr(table, "search_all", observe_candidates)
         assert [row["name"] for row in rag.search_metrics("test_metric_1")] == ["test_metric_1"]
-        assert indexed_reads == [1]
+        assert indexed_reads == [1, 0]
 
         rag.upsert_batch([{**metric, "description": "Updated metric description"} for metric in metrics])
         indexed_reads.clear()
         assert [row["description"] for row in rag.search_metrics("test_metric_1")] == ["Updated metric description"]
-        assert indexed_reads == [1]
+        assert indexed_reads == [1, 0]
         rag.create_indices()
 
         table = rag.storage.table
         if _init_storage_backends.vector_type == "lance":
-            for name in ("name_lookup_key_idx", "id_lookup_key_idx"):
+            for name in ("name_lookup_key_idx", "id_lookup_key_idx", "display_name_idx"):
                 stats = table._table.index_stats(name)
                 assert (stats.num_indexed_rows, stats.num_unindexed_rows) == (3, 0)
         else:
@@ -1078,14 +1090,78 @@ class TestMetricRAGSearch:
                     "SELECT count(*) AS n FROM pg_indexes WHERE tablename = %s AND indexname LIKE %s",
                     (table.table_name.rsplit(".", 1)[-1], "%_lookup_key_btree"),
                 ).fetchone()
+                labels = connection.execute(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s AND indexdef LIKE %s",
+                    (*table.table_name.split("."), "%(display_name)%"),
+                ).fetchall()
             assert lookup_indexes["n"] == 2
+            assert len(labels) == 1
+            assert "USING hash (display_name)" in labels[0]["indexdef"]
+
+    def test_long_display_name_does_not_block_upsert_after_index_creation(self, real_agent_config):
+        from hashlib import shake_256
+
+        from datus.storage.metric.store import MetricRAG
+
+        real_agent_config.kb_search.metric_exact_index = False
+        rag = MetricRAG(real_agent_config)
+        rag.upsert_batch([_make_metric(1)])
+        rag.create_indices()
+        # Repeated characters compress too well to exercise PostgreSQL's B-tree item limit.
+        label = shake_256(b"business label").hexdigest(3000)
+        rag.upsert_batch([{**_make_metric(1), "display_name": label}])
+        (updated,) = rag.search_all_metrics()
+        assert updated["display_name"] == label
+
+    def test_display_name_matches_precede_unrelated_vectors_and_follow_logical_names(
+        self, real_agent_config, monkeypatch
+    ):
+        from datus.storage.metric.store import MetricRAG
+
+        rag = MetricRAG(real_agent_config)
+        revenue = {**_make_metric(1), "name": "net_rev_usd", "display_name": "净营收"}
+        other = {
+            **_make_metric(2, ["Europe"]),
+            "name": "net_rev_eur",
+            "display_name": "净营收",
+            "semantic_model_name": "europe",
+        }
+        vector = _make_metric(3)
+        rag.store_batch([dict(revenue), dict(other), vector])
+        # Keep both exact lookups on real storage even when the vector misses.
+        monkeypatch.setattr(rag.storage, "search_metrics", lambda **kwargs: [vector])
+        assert [r["name"] for r in rag.search_metrics(" 净营收 ", subject_path=["Finance"])] == [
+            "net_rev_usd",
+            vector["name"],
+        ]
+        hits = rag.search_metrics("净营收", top_n=2)
+        assert {r["name"] for r in hits} == {"net_rev_usd", "net_rev_eur"}
+        (eur,) = rag.storage.search_metrics_by_display_name("净营收", semantic_model_names=["europe"])
+        assert eur["subject_path"] == ["Europe"]
+        assert rag.storage.search_metrics_by_display_name("  ") == []
+        assert rag.storage.search_metrics_by_display_name("x" * 121) == []
+
+        rag.upsert_batch([{**revenue, "display_name": "Net revenue"}, {**other, "display_name": "net_rev_usd"}])
+        assert rag.search_metrics("净营收") == [vector]
+        assert rag.search_metrics("Net revenue", top_n=1)[0]["name"] == "net_rev_usd"
+        assert [r["name"] for r in rag.search_metrics("net_rev_usd", top_n=2)] == ["net_rev_usd", "net_rev_eur"]
+        rag.upsert_batch([{**revenue, "display_name": ""}])
+        assert rag.search_metrics("Net revenue") == [vector]
+        assert rag.search_metrics("net_rev_usd", top_n=1)[0]["name"] == "net_rev_usd"
 
     def test_search_metrics_does_not_scan_for_natural_language_queries(self):
         rag = self._rag()
         vector_metric = {"id": "metric:order_count", "name": "order_count"}
         rag.storage.search_metrics.return_value = [vector_metric]
 
-        result = rag.search_metrics("show order count by month", top_n=2)
+        rag.storage.search_metrics_by_display_name.side_effect = RuntimeError("label lookup unavailable")
+        result = rag.search_metrics("show  order count\nby month", top_n=2)
+        rag.storage.search_metrics_by_display_name.assert_called_once_with(
+            "show order count by month",
+            subject_path=None,
+            top_n=2,
+            extra_conditions=rag.storage.search_metrics.call_args.kwargs["extra_conditions"],
+        )
 
         assert result == [vector_metric]
         rag.storage.search_all_metrics.assert_not_called()
@@ -1098,6 +1174,8 @@ class TestMetricRAGSearch:
         rag.storage.search_metrics.return_value = [metric]
 
         assert rag.search_metrics("order_count") == [metric]
+        rag.storage.search_metrics_by_display_name.assert_called_once()
+        assert rag._sub_agent_conditions.call_count == 2
         rag.storage.search_all_metrics.assert_not_called()
         rag.storage.search_metrics.assert_called_once()
 
@@ -1106,6 +1184,7 @@ class TestMetricRAGSearch:
         rag.storage.search_metrics.return_value = [{"id": "metric:order_count", "name": "order_count"}]
 
         result = rag.search_metrics("x" * 121)
+        rag.storage.search_metrics_by_display_name.assert_not_called()
 
         assert result == [{"id": "metric:order_count", "name": "order_count"}]
         rag.storage.search_all_metrics.assert_not_called()
@@ -1228,7 +1307,8 @@ class TestMetricRAGArtifactDelete:
 
 
 class TestMetricRAGScopeReads:
-    def test_legacy_lance_metric_projection(self, real_agent_config, _init_storage_backends):
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_legacy_lance_metric_projection(self, real_agent_config, _init_storage_backends, interrupted):
         from datus.storage.datasource_scope import build_storage_key
         from datus.storage.metric.store import MetricRAG, metric_definition_conflict
 
@@ -1238,11 +1318,18 @@ class TestMetricRAGScopeReads:
         row = {**_make_metric(1, yaml_path="sales.yml"), "uid": "tz4a98xxat96iws9zmbrgj"}
         rag.store_batch([row])
         storage = rag.storage
-        storage.table._table.drop_columns(["ai_context_json", "is_hidden"])
+        storage.table._table.drop_columns(["display_name", "ai_context_json", "is_hidden"])
         legacy = storage.table._table.to_arrow().to_pandas()
+        if interrupted:
+            storage.table._table.add_columns({"display_name": "''", "ai_context_json": "''", "is_hidden": "false"})
+        assert [f.nullable for f in storage.table._table.schema if f.name == "display_name"] == (
+            [False] if interrupted else []
+        )
         storage.table = None
         (upgraded,) = rag.search_all_metrics()
-        assert (upgraded["ai_context_json"], upgraded["is_hidden"]) == ("", False)
+        assert (upgraded["display_name"], upgraded["ai_context_json"], upgraded["is_hidden"]) == ("", "", False)
+        for name in ("display_name", "ai_context_json", "is_hidden"):
+            assert storage.table._table.schema.field(name).nullable
         other = MetricRAG(real_agent_config, datasource_id="other")
         other.store_batch([{**row, "description": "Other sales"}])
         hidden = {**row, "description": "Internal", "is_hidden": True, "ai_context_json": '"Use monthly"'}
@@ -1256,13 +1343,18 @@ class TestMetricRAGScopeReads:
         (visible,) = rag.search_all_metrics()
         assert (visible["uid"], visible["sql"], visible["ai_context_json"]) == (row["uid"], row["sql"], "")
 
-        # A pre-upgrade writer supplies neither new column to merge_insert.
+        # A pre-upgrade writer omits the new columns in merge_insert.
         legacy["id"] = "metric:legacy"
         legacy["name"] = "legacy"
         legacy["storage_key"] = build_storage_key(rag.datasource_id, "metric:legacy")
         storage.table.merge_insert(legacy, "storage_key")
         hit = rag.search_metrics("legacy", top_n=1)[0]
-        assert (hit["name"], hit["is_hidden"], hit["ai_context_json"]) == ("legacy", None, None)
+        assert (hit["name"], hit["is_hidden"], hit["ai_context_json"], hit["display_name"]) == (
+            "legacy",
+            None,
+            None,
+            None,
+        )
 
     @pytest.mark.parametrize("indexed", [False, True])
     def test_hidden_metrics_excluded_before_ranking_and_tree_assembly(self, real_agent_config, indexed):
@@ -1272,7 +1364,7 @@ class TestMetricRAGScopeReads:
         rag = MetricRAG(real_agent_config)
         rag.store_batch(
             [
-                {**_make_metric(1, ["Sales"]), "is_hidden": True},
+                {**_make_metric(1, ["Sales"]), "is_hidden": True, "display_name": "Internal total"},
                 {**_make_metric(2, ["Sales"]), "is_hidden": None, "ai_context_json": None},
             ]
         )
@@ -1280,6 +1372,7 @@ class TestMetricRAGScopeReads:
             rag.storage.prepare_exact_lookup()
             real_agent_config.kb_search.metric_exact_index = True
         assert rag.get_metrics_size() == 1
+        assert rag.storage.search_metrics_by_display_name("Internal total") == []
         assert [r["name"] for r in rag.storage.search_metrics("test_metric_1")] == ["test_metric_2"]
         assert [r["name"] for r in rag.search_metrics("test_metric_1", top_n=1)] == ["test_metric_2"]
         assert [r["name"] for r in rag.search_metrics("Test metric number 1 for measuring things")] == ["test_metric_2"]
@@ -1309,7 +1402,12 @@ class TestMetricRAGScopeReads:
         from datus.storage.metric.store import MetricRAG
 
         writer = MetricRAG(config)
-        writer.store_batch([_make_metric(1, ["Finance", "Allowed"]), _make_metric(2, ["Private", "Other"])])
+        writer.store_batch(
+            [
+                _make_metric(1, ["Finance", "Allowed"]),
+                {**_make_metric(2, ["Private", "Other"]), "display_name": "Private total"},
+            ]
+        )
         config.agentic_nodes["metric_reader"] = {
             "tools": "context_search_tools.*",
             "scoped_context": {"metrics": "Finance.Allowed"},
@@ -1326,6 +1424,7 @@ class TestMetricRAGScopeReads:
             real_agent_config.kb_search.metric_exact_index = True
         context = ContextSearchTools(real_agent_config, sub_agent_name="metric_reader")
         assert [row["name"] for row in rag.search_all_metrics()] == ["test_metric_1"]
+        assert [r["name"] for r in rag.search_metrics("Private total")] == ["test_metric_1"]
         result = context.search_metrics("test_metric_2")
         assert result.success == 1
         assert {row["name"] for row in result.result} <= {"test_metric_1"}

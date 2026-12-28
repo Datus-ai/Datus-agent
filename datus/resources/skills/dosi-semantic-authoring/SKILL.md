@@ -64,9 +64,11 @@ relationships:
 ## Business meaning and query guidance
 
 - Use `description` to say what an object represents and summarize its grain or calculation. Use `ai_context` for guidance a caller needs beyond that summary. Preserve existing context, including unfamiliar keys, when replacing an object unless the requested change affects it.
-- Write short text or a structured object. Use `synonyms` for business aliases, `instructions` for query conventions, pitfalls and which time axis to use, and `examples` for typical filter values or questions. Quote strings that look like codes, dates or booleans in YAML (e.g. `"001"`, `"2026-01-01"`, `"yes"`). Qualify logical fields as `dataset.field`. Name both datasets in directional relationship guidance so it reads correctly from either end.
+- Write short text or a structured object. Use `ai_context.synonyms` for aliases, abbreviations and colloquial names, `instructions` for query conventions, pitfalls and which time axis to use, and `examples` for typical filter values or questions. Quote strings that look like codes, dates or booleans in YAML (e.g. `"001"`, `"2026-01-01"`, `"yes"`). Qualify logical fields as `dataset.field`. Name both datasets in directional relationship guidance so it reads correctly from either end.
 - Encode every fixed calculation condition in an executable expression or governed filter. A note in `ai_context` alone cannot enforce a condition.
-- Use `display_name` on fields and metrics for business labels while keeping logical names stable. Metric `extended_metadata.desired_direction` (`higher_is_better`, `lower_is_better` or `neutral`) guides interpretation only. It changes neither the query nor its sort order.
+- Keep `name` stable as the logical identifier. Use `display_name` for one official business label in the project's established language and confirmed terminology. Preserve it on edits. When only the business wording changes, update `display_name` alone. Do not switch languages for a single question, combine aliases, mechanically translate or copy `name`. Omit the label when no reliable business term is available.
+- Set `display_name` directly on fields and metrics. For a dataset, merge `data.display_name` into its `vendor_name: DATUS` entry in `nonportable_extensions` (D-DISPLAY), preserving other extension data.
+- Metric `extended_metadata.desired_direction` (`higher_is_better`, `lower_is_better` or `neutral`) guides interpretation only. It changes neither the query nor its sort order.
 - Follow Dosi's catalog rules for helper metrics. Metric `extended_metadata.hidden: true` omits a metric from default discovery while authorized callers can still query it by name. It provides no access control. Do not rely on field `hidden` to suppress fields.
 
 ## Metric definitions
@@ -159,6 +161,9 @@ name: sales
 datasets:
   - name: orders
     source: analytics.orders
+    nonportable_extensions:
+      - vendor_name: DATUS
+        data: {"v":"<datus_extension_version>","display_name":"Sales orders"}
     fields:
       - name: amount
         display_name: Order amount

@@ -40,18 +40,46 @@ def metric_lookup_expression(field: str, max_query_length: int, *, postgres: boo
     return f"left({key}, {max_query_length + 1})"
 
 
+def _postgres_index_name(table_name: str, suffix: str) -> str:
+    token = table_name.rsplit(".", 1)[-1]
+    index = f"idx_{token}_{suffix}"
+    if len(index.encode()) > _POSTGRES_IDENTIFIER_MAX_BYTES:
+        digest = sha256(token.encode()).hexdigest()[:16]
+        return f"idx_{digest}_{suffix}"
+    return index
+
+
+def create_postgres_display_name_index(table: "PgVectorTable") -> None:
+    """Hash equality keys so unbounded business labels cannot exceed the B-tree item limit."""
+    from psycopg import sql
+
+    index = _postgres_index_name(table.table_name, "display_name_hash")
+    build = getattr(table, "_build_index_concurrently", None)
+    statement = sql.SQL("CREATE INDEX {}IF NOT EXISTS {} ON {} USING hash (display_name)").format(
+        sql.SQL("CONCURRENTLY " if build else ""),
+        sql.Identifier(index),
+        sql.Identifier(*table.table_name.split(".")),
+    )
+    if build:
+        # The adapter serializes concurrent builds and repairs invalid indexes.
+        build(index, statement)
+        return
+
+    # Older adapters lack the concurrent builder. Serialize same-index DDL
+    # within the transaction because IF NOT EXISTS alone can race.
+    with table._pool.connection() as connection:
+        connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{table.table_name}:{index}",))
+        connection.execute(statement)
+        connection.commit()
+
+
 def create_postgres_metric_indexes(table: "PgVectorTable", max_query_length: int) -> None:
     # Use the vector handle's pool and qualified table name so the DDL targets
     # the same physical table that the adapter searches, including any prefix.
     table_name = table.table_name
-    table_token = table_name.rsplit(".", 1)[-1]
     with table._pool.connection() as connection:
         for field in ("name", "id"):
-            index = f"idx_{table_token}_{field}_lookup_key_btree"
-            if len(index.encode()) > _POSTGRES_IDENTIFIER_MAX_BYTES:
-                digest = sha256(table_token.encode()).hexdigest()[:16]
-                index = f"idx_{digest}_{field}_lookup_key_btree"
-            index = index.replace('"', '""')
+            index = _postgres_index_name(table_name, f"{field}_lookup_key_btree").replace('"', '""')
             expression = metric_lookup_expression(field, max_query_length, postgres=True)
             connection.execute(f'CREATE INDEX IF NOT EXISTS "{index}" ON {table_name} (({expression}))')
         connection.commit()

@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from datus.tools.semantic_tools.dosi.model import iter_semantic_models
+from datus.tools.semantic_tools.dosi.model import datus_payload, iter_semantic_models
 from datus.tools.semantic_tools.metric_identity import validate_metric_uid, validate_unique_metric_uids
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.ossie_format import dialect_entries, extension_entries
@@ -42,6 +42,7 @@ class OsiDimension:
     granularity: str | None = None
     description: str = ""
     ai_context: Any = None
+    display_name: str = ""
 
 
 @dataclass
@@ -59,6 +60,7 @@ class OsiDataset:
     # shift every positional argument after it. Each entry is one key, which
     # may span several columns.
     unique_keys: list[list[str]] = field(default_factory=list)
+    display_name: str = ""
 
 
 @dataclass
@@ -99,6 +101,7 @@ class OsiMetric:
     ai_context: Any = None
     uid: str = ""
     is_hidden: bool = False
+    display_name: str = ""
 
 
 @dataclass
@@ -107,6 +110,34 @@ class OsiDocument:
     datasets: list[OsiDataset]
     relationships: list[OsiRelationship]
     metrics: list[OsiMetric]
+
+
+def normalize_display_name(value: Any) -> str:
+    """Use the same single-line label in stored rows, catalog text and exact lookups."""
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+class _OsiSafeLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        # Dosi reads labels as strings. Replace only this reference so an
+        # anchored scalar still has its normal YAML type everywhere else.
+        self.flatten_mapping(node)
+        for index, (key, value) in enumerate(node.value):
+            if (
+                key.value == "display_name"
+                and isinstance(value, yaml.ScalarNode)
+                and value.tag != "tag:yaml.org,2002:null"
+            ):
+                node.value[index] = (key, yaml.ScalarNode("tag:yaml.org,2002:str", value.value))
+        return super().construct_mapping(node, deep=deep)
+
+
+def _load_osi_yaml(path: Path, *, multiple: bool = False) -> Any:
+    """Preserve the caller's single-document or publication-stream boundary."""
+    with path.open(encoding="utf-8") as handle:
+        if multiple:
+            return list(yaml.load_all(handle, Loader=_OsiSafeLoader))
+        return yaml.load(handle, Loader=_OsiSafeLoader)
 
 
 def _extension_payload(node: dict[str, Any]) -> dict[str, Any]:
@@ -199,6 +230,7 @@ def _dimension(field_node: dict[str, Any]) -> OsiDimension:
         granularity=str(payload.get("time_granularity") or payload.get("granularity") or "") or None,
         description=str(field_node.get("description") or ""),
         ai_context=field_node.get("ai_context"),
+        display_name=normalize_display_name(field_node.get("display_name")),
     )
 
 
@@ -249,6 +281,7 @@ def _dataset(node: dict[str, Any]) -> OsiDataset:
         name=str(node.get("name") or ""),
         source=_source(node.get("source"), payload.get("source_type")),
         primary_key=primary_keys,
+        display_name=normalize_display_name(datus_payload(node).get("display_name")),
         unique_keys=unique_keys,
         time_dimension=primary_time,
         dimensions=dimensions,
@@ -321,7 +354,8 @@ def _metric(node: dict[str, Any], dataset_names: list[str]) -> OsiMetric:
         format=str(payload.get("format") or "") or None,
         ai_context=node.get("ai_context"),
         is_hidden=bool((node.get("extended_metadata") or {}).get("hidden")),
-        uid=validate_metric_uid(payload.get("uid"), str(node.get("name") or "")),
+        uid=payload.get("uid", ""),
+        display_name=normalize_display_name(node.get("display_name")),
     )
 
 
@@ -341,8 +375,7 @@ def load_osi_document(path: str, semantic_model_name: str) -> OsiDocument:
     matches: list[dict[str, Any]] = []
     available: set[str] = set()
     try:
-        with model_file.open(encoding="utf-8") as handle:
-            documents = list(yaml.safe_load_all(handle))
+        documents = _load_osi_yaml(model_file, multiple=True)
     except (OSError, yaml.YAMLError) as exc:
         raise DatusException(
             ErrorCode.TOOL_INVALID_INPUT,
@@ -373,15 +406,22 @@ def load_osi_document(path: str, semantic_model_name: str) -> OsiDocument:
             ),
         )
 
-    model = matches[0]
+    document = _parse_osi_metadata(matches[0])
+    for metric in document.metrics:
+        metric.uid = validate_metric_uid(metric.uid, metric.name)
+    validate_unique_metric_uids((metric.name, metric.uid) for metric in document.metrics)
+    return document
+
+
+def _parse_osi_metadata(model: dict[str, Any]) -> OsiDocument:
+    """Project one OSI model without enforcing publication-time UID constraints."""
     datasets_raw = [item for item in model.get("datasets") or [] if isinstance(item, dict)]
     relationships_raw = [item for item in model.get("relationships") or [] if isinstance(item, dict)]
     metrics_raw = [item for item in model.get("metrics") or [] if isinstance(item, dict)]
     dataset_names = [str(item.get("name") or "") for item in datasets_raw]
     metrics = [_metric(item, dataset_names) for item in metrics_raw]
-    validate_unique_metric_uids((metric.name, metric.uid) for metric in metrics)
     return OsiDocument(
-        name=semantic_model_name,
+        name=str(model.get("name") or ""),
         datasets=[_dataset(item) for item in datasets_raw],
         relationships=[_relationship(item) for item in relationships_raw],
         metrics=metrics,

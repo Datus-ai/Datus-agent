@@ -83,6 +83,7 @@ class MetricDefinition(BaseModel):
     """Metadata about a specific metric."""
 
     name: str = Field(..., description="Metric name")
+    display_name: Optional[str] = Field(None, description="Human-readable business display name")
     description: Optional[str] = Field(None, description="Metric description")
     type: Optional[str] = Field(None, description="Metric type (simple, ratio, derived, etc.)")
     dimensions: List[str] = Field(default_factory=list, description="Available dimensions for this metric")

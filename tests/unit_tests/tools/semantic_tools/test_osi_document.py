@@ -19,8 +19,12 @@ datasets:
   - name: orders
     source: analytics.orders
     primary_key: [order_id]
+    nonportable_extensions:
+      - vendor_name: DATUS
+        data: '{"display_name":"  Sales orders  "}'
     fields:
       - name: order_id
+        display_name: " Order number "
         expression: {dialects: [{dialect: ANSI_SQL, expression: order_id}]}
       - name: order_date
         expression: {dialects: [{dialect: ANSI_SQL, expression: order_date}]}
@@ -33,6 +37,7 @@ datasets:
         dimension: {}
 metrics:
   - name: running_revenue
+    display_name: " Running sales "
     expression:
       dialects: [{dialect: ANSI_SQL, expression: 'SUM(orders.amount)'}]
     nonportable_extensions:
@@ -45,6 +50,9 @@ metrics:
     document = load_osi_document(str(model), "orders_model")
 
     assert document.name == "orders_model"
+    assert document.datasets[0].display_name == "Sales orders"
+    assert [f.display_name for f in document.datasets[0].fields] == ["Order number", "", ""]
+    assert document.metrics[0].display_name == "Running sales"
     assert document.datasets[0].source.table == "analytics.orders"
     assert document.datasets[0].time_dimension.name == "order_date"
     assert document.datasets[0].time_dimension.granularity == "day"
@@ -57,6 +65,58 @@ metrics:
     assert document.metrics[0].subject_path == ["sales", "revenue"]
     assert document.metrics[0].window == {"type": "cumulative", "function": "sum"}
     assert document.metrics[0].uid == "tz4a98xxat96iws9zmbrgj3a"
+
+
+@pytest.mark.parametrize(("scalar", "expected"), [("ON", "ON"), ("001", "001"), ("null", "")])
+def test_unquoted_display_names_match_dosi_without_changing_other_scalars(tmp_path, scalar, expected):
+    import dosi_engine
+
+    model = tmp_path / "sales.yml"
+    text = f"""version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        display_name: {scalar}
+        expression: {{sql: amount}}
+metrics:
+  - name: revenue
+    display_name: {scalar}
+    extended_metadata: {{hidden: false}}
+    ai_context: {{examples: [ON]}}
+    expression: {{sql: SUM(orders.amount)}}
+"""
+    model.write_text(text)
+    engine = dosi_engine.Engine(model_text=text)
+    document = load_osi_document(str(model), "sales")
+    field = engine.dataset("orders")["fields"][0]
+    assert document.datasets[0].fields[0].display_name == (field.get("display_name") or "") == expected
+    assert document.metrics[0].display_name == (engine.metrics()[0].get("display_name") or "") == expected
+    assert document.metrics[0].is_hidden is False
+    assert document.metrics[0].ai_context == {"examples": [True]}
+
+
+def test_dataset_display_name_uses_first_datus_extension_like_dosi(tmp_path):
+    import dosi_engine
+
+    model = tmp_path / "orders.yml"
+    text = """version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    nonportable_extensions:
+      - vendor_name: DATUS
+        data: {display_name: Purchases}
+      - vendor_name: DATUS
+        data: {display_name: Other}
+"""
+    model.write_text(text)
+    engine = dosi_engine.Engine(model_text=text)
+    document = load_osi_document(str(model), "sales")
+    assert document.datasets[0].display_name == engine.dataset("orders")["display_name"] == "Purchases"
 
 
 def test_load_osi_document_does_not_scan_sibling_artifacts(tmp_path):

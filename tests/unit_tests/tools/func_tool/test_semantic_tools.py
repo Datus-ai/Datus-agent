@@ -1335,7 +1335,10 @@ class TestAvailableTools:
 
     def test_list_metrics_points_to_the_datasets_read_by_a_metric(self, semantic_tools):
         tools = {tool.name: tool for tool in semantic_tools.available_tools()}
-        assert "which datasets it reads" in tools["list_metrics"].description
+        description = tools["list_metrics"].description
+        assert "which datasets it reads" in description
+        assert "- name (display_name) -- description" in description
+        assert "logical names in tool calls" in description
 
     def test_dosi_runtime_does_not_load_during_tool_registration(self):
         with (
@@ -1799,7 +1802,7 @@ metrics:
             {"name": "flight_count", "subject_path": ["Metrics", "flights"]},
             {"name": "stale_metric", "subject_path": ["Metrics", "flights"]},
         ]
-        metric = SimpleNamespace(name="flight_count", description="Flights", path=None)
+        metric = SimpleNamespace(name="flight_count", display_name=" Departures ", description="Flights", path=None)
 
         with (
             patch("datus.tools.func_tool.semantic_tools._run_async", side_effect=[[metric], []]),
@@ -1808,7 +1811,7 @@ metrics:
             result = tool.list_metrics(path=["Metrics", "flights"])
 
         assert result.success == 1
-        assert result.result == "Metrics / flights:\n- flight_count -- Flights"
+        assert result.result == "Metrics / flights:\n- flight_count (Departures) -- Flights"
 
     @pytest.mark.parametrize("extra_page,expected_success", [([], 1), ([SimpleNamespace(name="m2")], 0)])
     def test_path_query_handles_catalog_page_cap(self, semantic_tools_with_runtime, extra_page, expected_success):
@@ -1895,9 +1898,15 @@ metrics:
 
 def test_render_metric_list_puts_each_metric_on_one_line():
     rows = [
-        {"name": "revenue", "description": "Net revenue,\n  after refunds", "unit": "USD", "path": ["Sales"]},
-        {"name": "orders", "description": "Orders", "path": ["Sales"]},
-        {"name": "margin", "path": ["Finance"]},
+        {
+            "name": "revenue",
+            "display_name": " Net revenue ",
+            "description": "Net revenue,\n  after refunds",
+            "unit": "USD",
+            "path": ["Sales"],
+        },
+        {"name": "orders", "display_name": "orders", "description": "Orders", "path": ["Sales"]},
+        {"name": "margin", "display_name": " Gross\n margin ", "path": ["Finance"]},
     ]
     # A runtime page has no total, only the offset to call again with.
     assert render_metric_list(rows, total=None, has_more=True, next_offset=3) == (
@@ -1905,7 +1914,7 @@ def test_render_metric_list_puts_each_metric_on_one_line():
         "- revenue -- Net revenue, after refunds [unit USD]\n"
         "- orders -- Orders\n"
         "Finance:\n"
-        "- margin\n"
+        "- margin (Gross margin)\n"
         "more: 3 metrics shown; call again with offset=3"
     )
     assert render_metric_list([], total=0, has_more=False, next_offset=None) == "no metrics"
