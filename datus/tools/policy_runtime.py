@@ -515,7 +515,6 @@ class PolicyRuntime:
     ) -> SqlReadDecision:
         context = self._normalize_context(policy_context)
         validation = self.validate_context(context, datasource=datasource)
-        self._check_metadata_support(context, datasource=datasource)
         if not validation.allowed:
             return SqlReadDecision(allowed=False, reason=validation.reason)
         current_sql = sql

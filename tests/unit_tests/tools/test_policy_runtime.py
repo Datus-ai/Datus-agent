@@ -346,20 +346,23 @@ def test_bound_policy_rewrites_metadata_and_query_bodies(monkeypatch, sql, capab
 @pytest.mark.parametrize("source", ["profile", "row_filters", "row_selectors"])
 def test_legacy_metadata_rejects_mapping_before_binding(monkeypatch, source):
     provider = FakeRuntime()
-    provider.bind_read = Mock(
-        return_value=SimpleNamespace(target="sqlite", rewrite_sql=lambda sql, _: sql, verify_context=Mock())
+    bound = SimpleNamespace(
+        target="sqlite", rewrite_sql=Mock(return_value="SELECT 1 FROM orders"), verify_context=Mock()
     )
+    provider.bind_read = Mock(return_value=bound)
     profile = {"policies": [{"condition": {"operator": " IN_MAPPING "}}]} if source == "profile" else {}
     snapshot = {"policies": {source: [{"mapping": {"table": {"table": "grants"}}}]}}
     runtime = runtime_with(provider, monkeypatch, profile)
     context = {} if profile else {"sql_policy": snapshot}
     kwargs = dict(connector=connector(), datasource="warehouse", policy_context=context)
-    with pytest.raises(DatusException) as sql:
-        runtime.before_sql_read("SHOW TABLES", dialect="sqlite", **kwargs)
     with pytest.raises(DatusException) as metadata:
         runtime.bind_metadata_filter(**kwargs)
-    assert sql.value.code is metadata.value.code is ErrorCode.POLICY_DENIED
+    assert metadata.value.code is ErrorCode.POLICY_DENIED
     provider.bind_read.assert_not_called()
+
+    decision = runtime.before_sql_read("SELECT * FROM orders", dialect="sqlite", **kwargs)
+    bound.rewrite_sql.assert_called_once_with("SELECT * FROM orders", bound.target)
+    assert decision.allowed and decision.sql == "SELECT 1 FROM orders"
 
 
 @pytest.mark.parametrize("snapshot_kind", [None, "row_filters", "row_selectors"])
@@ -379,16 +382,16 @@ def test_legacy_mapping_follows_effective_datasource(monkeypatch, snapshot_kind)
     kwargs = dict(connector=connector(), policy_context=context)
     for source in (protected, None, ""):
         with pytest.raises(DatusException) as denied:
-            runtime.before_sql_read("SELECT 1", dialect="sqlite", datasource=source, **kwargs)
-        assert denied.value.code is ErrorCode.POLICY_DENIED
-        with pytest.raises(DatusException) as denied:
             runtime.bind_metadata_filter(datasource=source, **kwargs)
         assert denied.value.code is ErrorCode.POLICY_DENIED
-    provider.bind_read.assert_not_called()
-    decision = runtime.before_sql_read("SELECT 1", dialect="sqlite", datasource=unrestricted, **kwargs)
-    assert decision.allowed and decision.sql == "SELECT 1"
-    bound.rewrite_sql.assert_called_once_with("SELECT 1", "sqlite")
     assert runtime.bind_metadata_filter(datasource=unrestricted, **kwargs) is None
+    provider.bind_read.assert_not_called()
+
+    for source in (protected, unrestricted):
+        bound.rewrite_sql.reset_mock()
+        decision = runtime.before_sql_read("SELECT 1", dialect="sqlite", datasource=source, **kwargs)
+        assert decision.allowed and decision.sql == "SELECT 1"
+        bound.rewrite_sql.assert_called_once_with("SELECT 1", bound.target)
 
 
 def test_metadata_fast_path_validates_without_binding(monkeypatch):
