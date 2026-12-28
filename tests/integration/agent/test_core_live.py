@@ -141,6 +141,15 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
     from datus.tools.skill_tools.skill_manager import SkillManager
 
     node = create_interactive_node("gen_skill", live_product, execution_mode="workflow")
+    assert node.db_func_tool.read_only is True
+    assert "import_database_file" not in {tool.name for tool in node.tools}
+    with sqlite3.connect(Path(live_product.project_root).parent / "sales.sqlite") as db:
+        orders = db.execute("SELECT * FROM orders ORDER BY id").fetchall()
+        refused = node.db_func_tool.execute_sql("DELETE FROM orders")
+        assert refused.success == 0
+        assert "read-only" in refused.error
+        assert db.execute("SELECT * FROM orders ORDER BY id").fetchall() == orders
+
     node.input = SkillCreatorNodeInput(
         storage_location="project",
         user_message=(
@@ -153,6 +162,8 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
     assert node.result.success is True, node.result.error
     assert any(action.action_type == "validate_skill" and action.status == "success" for action in actions)
     assert (live_product.path_manager.project_skills_dir / "order-check" / "SKILL.md").is_file()
+    validation = node.skill_validate_tool.validate_skill(".datus/skills/order-check/SKILL.md")
+    assert validation.success == 1, validation.error
     loaded, message, content = SkillManager(agent_config=live_product).load_skill("order-check", "chat")
     assert loaded, message
     assert "select sum(amount) from orders" in content.lower()
