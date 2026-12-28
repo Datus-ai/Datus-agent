@@ -3,7 +3,7 @@
 import gc
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,7 +91,7 @@ def child_tool_calls(data):
 
 
 @contextmanager
-def _track_sqlite_connections(monkeypatch, *, authorizer=None):
+def _track_sqlite_connections(monkeypatch, *, authorizer=None, opened=None):
     connect = sqlite3.connect
     open_connections = set()
 
@@ -103,6 +103,8 @@ def _track_sqlite_connections(monkeypatch, *, authorizer=None):
     def tracked_connect(*args, **kwargs):
         conn = connect(*args, **kwargs, factory=TrackingConnection)
         open_connections.add(conn)
+        if opened is not None:
+            opened.append(conn)
         if authorizer is not None:
             conn.set_authorizer(authorizer)
         return conn
@@ -1294,3 +1296,59 @@ async def test_latest_page_checks_only_requested_records_of_the_same_archive(his
     assert questions(latest) == ["question 2"]
     with pytest.raises(HistoryArchiveReadError):
         get_history_page(service, session_id, "alice", 1, latest.next_cursor)
+
+
+def test_page_uses_one_parent_database_snapshot(history, monkeypatch):
+    service, write = history
+    write("chat_snapshot", turn(1) + turn(2))
+    opened = []
+
+    with _track_sqlite_connections(monkeypatch, opened=opened) as connections:
+        page = get_history_page(service, "chat_snapshot", "alice", 1, None)
+        assert questions(page) == ["question 2"]
+        assert page.has_more
+        assert not connections
+        assert len(opened) == 1
+
+
+@pytest.mark.parametrize("title", ["Saved title", None])
+def test_session_list_reads_only_needed_prompts(history, monkeypatch, title):
+    service, write = history
+    path = write("chat_title", turn(1) + turn(2))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE agent_sessions(session_id TEXT, created_at TEXT, updated_at TEXT)")
+        if title:
+            conn.execute("CREATE TABLE session_meta(session_id TEXT, key TEXT, value TEXT)")
+            conn.execute("INSERT INTO session_meta VALUES ('chat_title', 'title', ?)", (title,))
+
+    def deny_body_read(action, table, column, database, source):
+        if title and action == sqlite3.SQLITE_READ and table == "agent_messages" and column == "message_data":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with _track_sqlite_connections(monkeypatch, authorizer=deny_body_read):
+        result = service.list_sessions(user_id="alice")
+    assert result.success is True
+    (item,) = result.data.sessions
+    assert item.user_query == (title or "question 1")
+    assert item.total_turns == 4
+
+
+def test_page_anchors_and_replay_agree_during_rewrite(history, monkeypatch):
+    service, write = history
+    path = write("chat_rewrite", turn(1))
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+
+    replay = service.get_history
+
+    def rewrite_then_replay(*args, **kwargs):
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("UPDATE agent_messages SET message_data=? WHERE id=1", (json.dumps(turn(2)[0]),))
+        return replay(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "get_history", rewrite_then_replay)
+        page = get_history_page(service, "chat_rewrite", "alice", 1, None)
+    assert questions(page) == [page.turns[0].text] == ["question 1"]
+    assert questions(get_history_page(service, "chat_rewrite", "alice", 1, None)) == ["question 2"]

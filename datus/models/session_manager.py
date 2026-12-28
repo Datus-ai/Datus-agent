@@ -41,6 +41,7 @@ from datus.utils.message_utils import (
     is_compact_resume_text,
     merge_assistant_response,
 )
+from datus.utils.session_read_timing import read_stage
 from datus.utils.time_utils import to_utc_iso
 
 logger = get_logger(__name__)
@@ -51,6 +52,28 @@ def _open_sqlite(db_path: str | Path, *, timeout: float = 5.0) -> Iterator[sqlit
     """Finish the transaction before closing a short-lived SQLite connection."""
     with closing(sqlite3.connect(db_path, timeout=timeout)) as conn, conn:  # noqa: TID251
         yield conn
+
+
+@contextmanager
+def session_read_snapshot(
+    path: Path | str, read_conn: sqlite3.Connection | None = None
+) -> Iterator[sqlite3.Connection]:
+    """Borrow the caller's transaction, or own one read-only SQLite snapshot."""
+    if read_conn is not None:
+        yield read_conn
+        return
+
+    read_stage("sqlite_open")
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:  # noqa: TID251
+        conn.execute("PRAGMA query_only = ON")
+        with conn:
+            conn.execute("BEGIN")
+            read_stage("sqlite_query")
+            try:
+                yield conn
+            finally:
+                read_stage("sqlite_close")
 
 
 async def close_in_worker_thread(close: Callable[[], Any]) -> Any:
@@ -984,12 +1007,13 @@ class SessionManager:
             logger.debug(f"Error checking session existence for {session_id}: {e}")
             return False
 
-    def get_session_info(self, session_id: str) -> Dict[str, Any]:
+    def get_session_info(self, session_id: str, *, summary_only: bool = False) -> Dict[str, Any]:
         """
         Get information about a session.
 
         Args:
             session_id: Session ID to get info for
+            summary_only: Omit the latest prompt and prompt timestamps for the session list.
 
         Returns:
             Dictionary with session information including timestamps, file size, etc.
@@ -997,26 +1021,21 @@ class SessionManager:
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
 
-        # Check if database file exists first
-        if not os.path.exists(db_path):
+        try:
+            stat = os.stat(db_path)
+        except OSError:
             return {"exists": False}
 
-        # Get basic file information
-        file_info = {}
-        try:
-            if os.path.exists(db_path):
-                stat = os.stat(db_path)
-                file_info = {
-                    "file_size": stat.st_size,
-                    "file_modified": stat.st_mtime,
-                    "file_modified_iso": to_utc_iso(stat.st_mtime),
-                }
-        except Exception as e:
-            logger.debug(f"Could not get file info for {db_path}: {e}")
+        file_info = {
+            "file_size": stat.st_size,
+            "file_modified": stat.st_mtime,
+            "file_modified_iso": to_utc_iso(stat.st_mtime),
+        }
 
         # Get all session data from database in efficient queries
         try:
-            with _open_sqlite(db_path) as conn:
+            with session_read_snapshot(db_path) as conn:
+                read_stage("summary_sql")
                 cursor = conn.cursor()
 
                 # Get session metadata
@@ -1067,71 +1086,7 @@ class SessionManager:
                         }
                     )
 
-                # Get latest user message (need to check all messages to find the most recent user message)
-                # ``id DESC`` is not cosmetic: SQLite's CURRENT_TIMESTAMP has
-                # one-second resolution and a whole turn lands inside one
-                # second, so ordering on the timestamp alone leaves the rows
-                # tied and the reversed() scan below walks them forwards —
-                # swapping the first and latest user message.
-                cursor.execute(
-                    """
-                    SELECT message_data, created_at
-                    FROM agent_messages
-                    WHERE session_id = ?
-                    ORDER BY created_at DESC, id DESC
-                    """,
-                    (session_id,),
-                )
-                all_messages = cursor.fetchall()
-
-                latest_user_message = None
-                latest_user_message_at = None
-
-                # Find the latest user message by scanning through all messages
-                for message_data, created_at in all_messages:
-                    try:
-                        message_json = json.loads(message_data)
-                        role = message_json.get("role", "")
-
-                        # Find latest user message (extract original user input from structured content)
-                        if role == "user" and latest_user_message is None:
-                            content = extract_user_input(message_json.get("content", ""))
-                            latest_user_message = content
-                            latest_user_message_at = created_at
-                            break  # Found the latest user message, no need to continue
-
-                    except (json.JSONDecodeError, TypeError):
-                        # Skip malformed messages
-                        continue
-
-                # Find the first user message (by ASC order)
-                first_user_message = None
-                first_user_message_at = None
-                for message_data, created_at in reversed(all_messages):
-                    try:
-                        message_json = json.loads(message_data)
-                        role = message_json.get("role", "")
-                        if role == "user":
-                            content = extract_user_input(message_json.get("content", ""))
-                            # Same cap as the stored title, so a session does
-                            # not render at a different length depending on
-                            # which of the two sources answered.
-                            first_user_message = (content or "")[:MAX_SESSION_TITLE_CHARS]
-                            first_user_message_at = created_at
-                            break
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-
-                session_metadata.update(
-                    {
-                        "latest_user_message": latest_user_message,
-                        "latest_user_message_at": latest_user_message_at,
-                        "first_user_message": first_user_message,
-                        "first_user_message_at": first_user_message_at,
-                    }
-                )
-
-                # A major compact clears the history the scan above walks, so
+                # A major compact clears the history the message scan walks, so
                 # on a compacted session it finds either no user rows at all or
                 # a mid-conversation one that would silently retitle the chat.
                 # The recorded title predates every rewrite and wins. Sessions
@@ -1146,6 +1101,9 @@ class SessionManager:
                 except sqlite3.Error as exc:
                     logger.debug("Could not read the title of session %s: %s", session_id, exc)
                     recorded_title = None
+
+                if not summary_only or not recorded_title:
+                    session_metadata.update(self._user_message_details(conn, session_id, summary_only))
                 if recorded_title:
                     session_metadata["first_user_message"] = recorded_title
 
@@ -1172,6 +1130,36 @@ class SessionManager:
             **file_info,
             **session_metadata,
         }
+
+    @staticmethod
+    def _user_message_details(conn: sqlite3.Connection, session_id: str, summary_only: bool) -> dict:
+        # SQLite timestamps can tie within a turn. Sort small keys, not tool
+        # bodies, and fetch only until the first user prompt from each end.
+        rows = conn.execute(
+            "SELECT id, created_at FROM agent_messages WHERE session_id=? ORDER BY created_at, id",
+            (session_id,),
+        )
+
+        def prompt(entries: Iterator[tuple[int, str]]) -> tuple[str | None, str | None]:
+            for row_id, created_at in entries:
+                (raw,) = conn.execute(
+                    "SELECT message_data FROM agent_messages WHERE session_id=? AND id=?", (session_id, row_id)
+                ).fetchone()
+                try:
+                    message = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(message, dict) and message.get("role") == "user":
+                    return extract_user_input(message.get("content", "")), created_at
+            return None, None
+
+        keys = None if summary_only else rows.fetchall()
+        first, first_at = prompt(rows if keys is None else iter(keys))
+        details = {"first_user_message": first[:MAX_SESSION_TITLE_CHARS] if first is not None else None}
+        if keys is not None:
+            latest, latest_at = prompt(reversed(keys))
+            details.update(first_user_message_at=first_at, latest_user_message=latest, latest_user_message_at=latest_at)
+        return details
 
     def _read_session_labels(self, conn: sqlite3.Connection, session_id: str) -> dict[str, str]:
         """Read both labels in the same connection and query when listing a page."""
@@ -1269,14 +1257,16 @@ class SessionManager:
         except sqlite3.Error as exc:
             logger.warning("Failed to save session meta %r for %s: %s", key, session_id, exc)
 
-    def load_session_meta(self, session_id: str, key: str) -> Optional[str]:
+    def load_session_meta(
+        self, session_id: str, key: str, *, read_conn: sqlite3.Connection | None = None
+    ) -> Optional[str]:
         """Read one metadata value, or ``None`` when it was never written."""
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
-        if not os.path.exists(db_path):
+        if read_conn is None and not os.path.exists(db_path):
             return None
         try:
-            with _open_sqlite(db_path) as conn:
+            with session_read_snapshot(db_path, read_conn) as conn:
                 if not self._table_exists(conn, "session_meta"):
                     return None
                 row = conn.execute(
@@ -1702,15 +1692,15 @@ class SessionManager:
         min_id: Optional[int] = None,
         max_id: Optional[int] = None,
         key_field: str = "callToolId",
+        read_conn: sqlite3.Connection | None = None,
     ) -> Dict[str, dict]:
         """Only replay display content whose owning model message still exists."""
         self._validate_session_id(session_id)
         db_path = os.path.join(self.session_dir, f"{session_id}.db")
-        if not os.path.isfile(db_path):
+        if read_conn is None and not os.path.isfile(db_path):
             return {}
-        with _open_sqlite(db_path) as conn:
+        with session_read_snapshot(db_path, read_conn) as conn:
             try:
-                conn.execute("BEGIN")
                 archive = HistoryArchive(conn, Path(db_path), session_id)
                 if archive.hidden_through:
                     first, last = min_id or 1, max_id if max_id is not None else archive.snapshot()
@@ -1929,6 +1919,7 @@ class SessionManager:
         min_id: Optional[int] = None,
         max_id: Optional[int] = None,
         include_archive: bool = False,
+        read_conn: sqlite3.Connection | None = None,
     ) -> List[Dict]:
         """
         Read session messages, aggregating consecutive assistant messages.
@@ -1960,13 +1951,12 @@ class SessionManager:
             logger.warning(f"Session path outside of sessions directory (path traversal attempt): {db_path}")
             return messages
 
-        if not db_path.exists():
+        if read_conn is None and not db_path.exists():
             logger.warning(f"Session database not found: {db_path}")
             return messages
 
         try:
-            with _open_sqlite(db_path) as conn:
-                conn.execute("BEGIN")
+            with session_read_snapshot(db_path, read_conn) as conn:
                 archive = HistoryArchive(conn, db_path, session_id) if include_archive else None
                 indexed_children: dict[tuple[int, str], str] = {}
                 if archive and archive.hidden_through:
@@ -1997,6 +1987,7 @@ class SessionManager:
                 context_map = self._read_user_message_context(conn, session_id)
                 content_map = self._read_message_contents(conn, session_id, min_id=min_id, max_id=max_id)
 
+                read_stage("parse")
                 # Aggregate consecutive assistant messages
                 current_assistant_group = None
                 assistant_progress = []

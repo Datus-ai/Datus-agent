@@ -58,6 +58,7 @@ from datus.tools.policy_runtime import PolicyRuntime
 from datus.utils.exceptions import DatusException
 from datus.utils.feedback_prompt import build_reaction_feedback_prompt
 from datus.utils.loggings import get_logger
+from datus.utils.session_read_timing import run_session_read
 from datus.utils.time_utils import now_utc_iso
 
 logger = get_logger(__name__)
@@ -360,9 +361,9 @@ async def list_sessions(
     ),
 ) -> Result[ChatSessionData]:
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                svc.chat.list_sessions,
+        return await run_session_read(
+            "sessions",
+            lambda: svc.chat.list_sessions(
                 user_id=ctx.user_id,
                 subagent_id=subagent_id,
                 offset=offset,
@@ -451,8 +452,9 @@ async def get_chat_history_page(
     from datus.api.services.history_pagination import HistoryChangedError, get_history_page
 
     try:
-        data = await asyncio.wait_for(
-            asyncio.to_thread(get_history_page, svc.chat, session_id, ctx.user_id, limit, cursor, turn, inline_chars),
+        data = await run_session_read(
+            "history",
+            lambda: get_history_page(svc.chat, session_id, ctx.user_id, limit, cursor, turn, inline_chars),
             timeout=_FUSE_IO_TIMEOUT,
         )
         return Result(success=True, data=data)
