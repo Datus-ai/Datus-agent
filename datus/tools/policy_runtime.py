@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import math
+import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Optional
 
@@ -24,6 +26,75 @@ from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
+
+
+def _has_mapping_rules(config: Any, *, datasource: Optional[str]) -> bool:
+    """Only a confirmed, unrelated datasource can skip a legacy mapping guard."""
+    if not isinstance(config, dict):
+        return False
+    rules = config.get("policies", [])
+    confirmed = bool(datasource and datasource.strip())
+    if isinstance(rules, dict):
+        for kind in ("row_filters", "row_selectors"):
+            for rule in rules.get(kind) or []:
+                target = rule.get("target", {}).get("datasource")
+                if ("mapping" in rule or rule.get("operator") == "in_mapping") and (
+                    not confirmed or not target or target == datasource
+                ):
+                    return True
+        return False
+    if not isinstance(rules, (list, tuple)):
+        return False
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        sources = rule.get("applies_to", {}).get("datasources", [])
+        if confirmed and sources and datasource not in sources:
+            continue
+        condition = rule.get("condition", rule)
+        if isinstance(condition, dict) and (
+            "mapping" in condition or str(condition.get("operator")).strip().lower() == "in_mapping"
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class MetadataFilter:
+    """A metadata decision belongs to one validated, connection-bound read."""
+
+    fingerprint: str
+    _bound: Any = field(repr=False)
+
+    def filter_visible(self, candidates: list[str | dict[str, str | None]]) -> list[bool]:
+        try:
+            flags = self._bound.metadata_visibility(candidates)
+            if (
+                not isinstance(flags, list)
+                or len(flags) != len(candidates)
+                or not all(isinstance(v, bool) for v in flags)
+            ):
+                raise ValueError("Invalid metadata visibility decisions")
+            return flags
+        except Exception as exc:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Unable to determine metadata visibility") from exc
+
+    def resolve_object(self, name: str) -> dict[str, str | None]:
+        """Resolve an incomplete DDL target on the same binding that authorized it."""
+        try:
+            resolved = json.loads(self._bound.resolve_source(name, self._bound.context_json))["object"]
+            if not isinstance(resolved, dict):
+                raise ValueError("Invalid resolved object")
+            return resolved
+        except Exception as exc:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Object inspection is unavailable") from exc
+
+    def check_inspection(self, name: str) -> None:
+        try:
+            if self._bound.check_metadata_inspection(name) is not None:
+                raise ValueError("Invalid metadata inspection decision")
+        except Exception as exc:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Object inspection is unavailable") from exc
 
 
 def _datasource_kwargs(hook: Callable[..., Any], datasource: Optional[str]) -> dict[str, Any]:
@@ -132,6 +203,7 @@ class PolicyRuntime:
 
     def __init__(self, agent_config: Any) -> None:
         self._runtimes: list[tuple[str, Any]] = []
+        self._legacy_profiles: list[dict[str, Any]] = []
         if agent_config is None:
             return
         try:
@@ -156,6 +228,10 @@ class PolicyRuntime:
                 ):
                     raise TypeError("factory returned an object without policy lifecycle hooks")
                 self._runtimes.append((plugin_name, runtime))
+                if getattr(runtime, "supports_metadata_visibility", False) is not True or not callable(
+                    getattr(runtime, "bind_read", None)
+                ):
+                    self._legacy_profiles.append(profile)
             configured = getattr(agent_config, "get_plugin_profile", None)
             expected = (
                 configured("sql-policy")
@@ -379,6 +455,55 @@ class PolicyRuntime:
             )
         return bound
 
+    def _check_metadata_support(self, context: dict[str, Any], *, datasource: Optional[str]) -> None:
+        if "sql_policy" in context:
+            # An effective request snapshot replaces all profile rules.
+            if any(
+                getattr(runtime, "supports_metadata_visibility", False) is True
+                and callable(getattr(runtime, "bind_read", None))
+                for _, runtime in self._runtimes
+            ):
+                return
+            profiles = [context["sql_policy"]]
+        else:
+            profiles = self._legacy_profiles
+        if any(_has_mapping_rules(profile, datasource=datasource) for profile in profiles):
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Mapping rules require metadata visibility support")
+
+    def bind_metadata_filter(
+        self,
+        *,
+        connector: Any,
+        datasource: Optional[str],
+        policy_context: Optional[Dict[str, Any]],
+        resolve_connector: Callable[[], Any] | None = None,
+    ) -> MetadataFilter | None:
+        """Validate even cache hits, but only capture live metadata for active mappings."""
+        try:
+            context = self._normalize_context(policy_context)
+            validation = self.validate_context(context, datasource=datasource)
+            if not validation.allowed or (self._runtimes and not (datasource or "").strip()):
+                raise ValueError("Invalid metadata policy context or datasource")
+            self._check_metadata_support(context, datasource=datasource)
+            for _, runtime in self._runtimes:
+                if getattr(runtime, "supports_metadata_visibility", False) is not True:
+                    continue
+                required = runtime.requires_metadata_filtering(context, datasource=datasource)
+                if required is False:
+                    continue
+                if required is not True or not callable(getattr(runtime, "bind_read", None)):
+                    raise ValueError("Invalid metadata provider")
+                if resolve_connector is not None:
+                    connector = resolve_connector()
+                bound = self.bind_read(connector=connector, datasource=datasource, policy_context=context)
+                fingerprint = bound.metadata_fingerprint
+                if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", fingerprint):
+                    raise ValueError("Invalid metadata fingerprint")
+                return MetadataFilter(fingerprint, bound)
+            return None
+        except Exception as exc:
+            raise DatusException(ErrorCode.POLICY_DENIED, message="Metadata access denied by policy") from exc
+
     def before_sql_read(
         self,
         sql: str,
@@ -390,6 +515,7 @@ class PolicyRuntime:
     ) -> SqlReadDecision:
         context = self._normalize_context(policy_context)
         validation = self.validate_context(context, datasource=datasource)
+        self._check_metadata_support(context, datasource=datasource)
         if not validation.allowed:
             return SqlReadDecision(allowed=False, reason=validation.reason)
         current_sql = sql

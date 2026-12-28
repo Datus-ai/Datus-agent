@@ -4915,6 +4915,352 @@ def test_read_validation_returns_scope_failures_before_explain(scope_failure):
     connector.execute_query.assert_not_called()
 
 
+class TestMetadataVisibility:
+    @pytest.fixture
+    def protected(self, monkeypatch):
+        connector = Mock(dialect="duckdb", database_name="warehouse", schema_name="main", catalog_name="")
+        connector.get_current_context.return_value = {}
+        connector.quote_identifier.side_effect = lambda part: '"' + part.replace('"', '""') + '"'
+        connector.get_tables.return_value = ["warehouse.main.grants", "warehouse.main.orders"]
+        connector.get_views.return_value = ["warehouse.main.sales"]
+        connector.get_materialized_views.return_value = ["warehouse.main.daily"]
+
+        def visible(candidates):
+            return [
+                bool(row["table"]) and (row["table"] != "grants" or row["database"] == "other") for row in candidates
+            ]
+
+        bound = SimpleNamespace(
+            metadata_fingerprint="a" * 64,
+            metadata_visibility=Mock(side_effect=visible),
+            check_metadata_inspection=Mock(return_value=None),
+        )
+        provider = SimpleNamespace(
+            supports_metadata_visibility=True,
+            validate_context=lambda context: SimpleNamespace(allowed=True),
+            requires_metadata_filtering=Mock(return_value=True),
+            bind_read=Mock(return_value=bound),
+        )
+        monkeypatch.setattr(
+            "datus.tools.policy_runtime.collect_plugin_policy_runtime_factories",
+            lambda active: {"sql-policy": lambda profile: provider},
+        )
+        tool = DBFuncTool(
+            connector, agent_config=_mock_agent_config(), default_datasource="sales", initialize_metadata=False
+        )
+        return tool, connector, bound, provider
+
+    def test_resume_binds_the_original_secondary_datasource(self, protected):
+        original, connector, _, provider = protected
+        config = original.agent_config
+        config.current_db_configs.return_value = {"primary": DbConfig(type="sqlite"), "sales": DbConfig(type="duckdb")}
+        manager = Mock(spec=DBManager)
+        primary = Mock(dialect="sqlite")
+        manager.get_conn.side_effect = lambda source, *args, **kwargs: connector if source == "sales" else primary
+        tool = DBFuncTool(manager, agent_config=config, default_datasource="primary", initialize_metadata=False)
+        first = tool.list_tables(datasource="sales", page_size=1)
+        assert first.success == 1, first.error
+        provider.bind_read.reset_mock()
+        tail = tool.list_tables(snapshot_id=first.result["extra"]["snapshot_id"], offset=1)
+        assert tail.success == 1, tail.error
+        provider.bind_read.assert_called_once()
+        context = provider.bind_read.call_args.kwargs["read_context"]
+        assert context.connector is connector and context.datasource == "sales"
+
+    def test_sqlite_file_label_is_not_an_attachment(self, protected):
+        from datus.tools.db_tools.config import SQLiteConfig
+
+        tool, connector, bound, _ = protected
+        connector.dialect = "sqlite"
+        connector.config = SQLiteConfig(db_path="warehouse.db")
+        connector.get_tables.return_value = ["grants", "sales.orders"]
+        result = tool.list_tables(database="warehouse", include_views=False)
+        assert result.result == [{"type": "table", "qualified_name": "sales.orders"}]
+        candidates = bound.metadata_visibility.call_args.args[0]
+        assert [(item["database"], item["table"]) for item in candidates] == [
+            ("main", "grants"),
+            ("main", "sales.orders"),
+        ]
+
+    def test_unfiltered_snapshot_still_validates_and_only_binds_when_policy_activates(self, protected):
+        tool, connector, _, provider = protected
+        provider.requires_metadata_filtering.return_value = False
+        first = tool.list_tables(page_size=1)
+        snapshot = first.result["extra"]["snapshot_id"]
+        with patch.object(tool, "_get_connector", side_effect=AssertionError("unexpected live connection")):
+            page = tool.list_tables(snapshot_id=snapshot, offset=1)
+            assert page.success == 1 and page.result["total"] == 4
+        provider.bind_read.assert_not_called()
+        provider.requires_metadata_filtering.return_value = True
+        assert tool.list_tables(snapshot_id=snapshot).success == 0
+        connector.get_tables.assert_called_once()
+
+    def test_filters_all_types_before_paging_and_revalidates_on_resume(self, protected):
+        tool, connector, bound, provider = protected
+        connector.get_views.return_value.append("warehouse.main.grants")
+        connector.get_materialized_views.return_value.append("warehouse.main.grants")
+        first = tool.list_tables(page_size=1)
+        assert first.success == 1, first.error
+        page = first.result
+        assert page["total"] == 3
+        snapshot = page["extra"]["snapshot_id"]
+        tail = tool.list_tables(snapshot_id=snapshot, offset=1)
+        assert tail.success == 1, tail.error
+        assert [row["qualified_name"] for row in page["items"] + tail.result["items"]] == [
+            "warehouse.main.daily",
+            "warehouse.main.orders",
+            "warehouse.main.sales",
+        ]
+        bound.metadata_fingerprint = "b" * 64
+        assert tool.list_tables(snapshot_id=snapshot, offset=1).success == 0
+        bound.metadata_fingerprint = "a" * 64
+        provider.requires_metadata_filtering.side_effect = ValueError("invalid context")
+        assert tool.list_tables(snapshot_id=snapshot).success == 0
+        connector.get_tables.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "dialect, database, schema, names, expected",
+        [
+            ("duckdb", "", "main", ["warehouse.grants", "other.grants"], [("warehouse", "main"), ("other", "main")]),
+            ("duckdb", "warehouse", "", ["main.grants"], [("warehouse", "main")]),
+            ("sqlite", "", "", ["main.grants", "other.grants"], [("main", ""), ("other", "")]),
+        ],
+    )
+    def test_listing_coordinates(self, protected, dialect, database, schema, names, expected):
+        tool, connector, bound, _ = protected
+        connector.dialect = dialect
+        connector.get_tables.return_value = names
+        result = tool.list_tables(database=database, schema_name=schema, include_views=False)
+        assert result.success == 1, result.error
+        candidates = bound.metadata_visibility.call_args.args[0]
+        assert [(c["database"], c["schema"], c["table"]) for c in candidates] == [
+            (db, sch, "grants") for db, sch in expected
+        ]
+        assert [row["qualified_name"] for row in result.result] == [n for n in names if n.startswith("other.")]
+
+    @pytest.mark.parametrize(
+        "dialect, levels, pin, prefix, expected",
+        [
+            ("postgresql", {"database", "schema"}, {"schema_name": "public"}, "warehouse", ("", "warehouse", "public")),
+            ("snowflake", {"database", "schema"}, {"schema_name": "public"}, "warehouse", ("", "warehouse", "public")),
+            ("starrocks", {"catalog", "database"}, {"catalog": "lake"}, "sales", ("lake", "sales", "")),
+            ("doris", {"catalog", "database"}, {}, "sales", ("", "sales", "")),
+            ("trino", {"catalog", "schema"}, {"schema_name": "public"}, "lake", ("lake", "", "public")),
+            ("databricks", {"catalog", "schema"}, {"schema_name": "public"}, "lake.public", ("lake", "", "public")),
+            ("mssql", {"database", "schema"}, {"schema_name": "dbo"}, "warehouse.dbo", ("", "warehouse", "dbo")),
+        ],
+    )
+    def test_listing_respects_pinned_levels_and_physical_case(self, protected, dialect, levels, pin, prefix, expected):
+        tool, connector, bound, _ = protected
+        connector.dialect = dialect
+        connector.get_effective_capabilities.return_value = levels
+        connector.get_tables.return_value = [f"{prefix}.grants", f"{prefix}.Orders"]
+        catalog, database, schema = expected
+        hidden = dict(catalog=catalog, database=database, schema=schema, table="grants")
+        bound.metadata_visibility.side_effect = lambda rows: [row != hidden for row in rows]
+        result = tool.list_tables(**pin, include_views=False)
+        assert result.result == [{"type": "table", "qualified_name": f"{prefix}.Orders"}]
+        bound.metadata_visibility.assert_called_once_with([hidden, {**hidden, "table": "Orders"}])
+
+    def test_ddl_refuses_ambiguous_attached_duckdb_tables(self, protected):
+        from datus.tools.db_tools.config import DuckDBConfig
+        from datus.tools.db_tools.duckdb_connector import DuckdbConnector
+
+        original, _, bound, _ = protected
+        connector = DuckdbConnector(DuckDBConfig(db_path=":memory:"))
+        try:
+            connector.connect()
+            connector.connection.execute("CREATE TABLE grants (business_id INT)")
+            connector.connection.execute("ATTACH ':memory:' AS audit")
+            connector.connection.execute("CREATE TABLE audit.grants (private_principal VARCHAR)")
+            tool = DBFuncTool(
+                connector, agent_config=original.agent_config, default_datasource="sales", initialize_metadata=False
+            )
+            result = tool.get_table_ddl("grants")
+            assert result.success == 0 and not result.result
+            assert "private_principal" not in result.error
+            allowed = tool.get_table_ddl("memory.main.grants")
+            assert allowed.success == 1 and "business_id" in allowed.result["definition"]
+            bound.check_metadata_inspection.assert_called_with('"memory"."main"."grants"')
+        finally:
+            connector.close()
+
+    def test_ddl_uses_provider_identity_for_an_implicit_database(self, protected):
+        tool, connector, bound, _ = protected
+        connector.database_name = ""
+        row = {"database_name": "memory", "schema_name": "main", "table_name": "Orders", "definition": "business"}
+        connector.get_tables_with_ddl.return_value = [row]
+        bound.context_json = "{}"
+
+        def resolve(name, context):
+            database = "audit" if name.startswith('"audit".') else "memory"
+            return json.dumps({"object": {"database": database, "schema": "main", "table": "orders"}})
+
+        bound.resolve_source = resolve
+        assert tool.get_table_ddl("Orders").result == row
+        connector.get_tables_with_ddl.return_value = [{**row, "database_name": "audit", "definition": "private"}]
+        denied = tool.get_table_ddl("Orders")
+        assert denied.success == 0 and not denied.result
+
+    @pytest.mark.parametrize("returned", [{"database_name": "audit"}, {"table_name": "grants"}, {"schema_name": ""}])
+    def test_ddl_rejects_a_single_mismatched_object(self, protected, returned):
+        tool, connector, _, _ = protected
+        connector.get_tables_with_ddl.return_value = [
+            {
+                "database_name": "warehouse",
+                "schema_name": "main",
+                "table_name": "orders",
+                "definition": "private",
+                **returned,
+            }
+        ]
+        result = tool.get_table_ddl("warehouse.main.orders")
+        assert result.success == 0 and not result.result and "private" not in result.error
+
+    @pytest.mark.parametrize("method", ["describe_table", "get_table_ddl"])
+    def test_inspection_precedes_connector_and_semantic_reads(self, protected, method):
+        tool, connector, bound, _ = protected
+        tool._get_table_semantic_projection = Mock(return_value={})
+        connector.get_schema.return_value = [{"name": "id", "type": "int"}]
+        connector.get_tables_with_ddl.return_value = [
+            {
+                "database_name": "warehouse",
+                "schema_name": "main",
+                "table_name": "orders",
+                "definition": "CREATE TABLE orders(id INT)",
+            }
+        ]
+        inspect = getattr(tool, method)
+        bound.check_metadata_inspection.side_effect = ValueError("private mapping schema")
+        for table, quoted in (("grants", '"grants"'), ('"grant.view"', '"grant.view"')):
+            result = inspect(table, schema_name="Sales")
+            assert result.success == 0 and not result.result
+            assert "private" not in result.error and table not in result.error
+            bound.check_metadata_inspection.assert_called_with(f'"warehouse"."Sales".{quoted}')
+        connector.get_schema.assert_not_called()
+        connector.get_tables_with_ddl.assert_not_called()
+        tool._get_table_semantic_projection.assert_not_called()
+        bound.check_metadata_inspection.side_effect = None
+        result = inspect("orders")
+        assert result.success == 1, result.error
+        bound.check_metadata_inspection.assert_called_with('"warehouse"."main"."orders"')
+
+    def test_search_cannot_route_a_protected_index_through_an_unrestricted_source(self, protected, monkeypatch):
+        import pyarrow as pa
+
+        original, connector, _, provider = protected
+        config = original.agent_config
+        config.current_db_configs.return_value = {name: DbConfig(type="duckdb") for name in ("A", "B")}
+        manager = Mock(spec=DBManager)
+        other = Mock(dialect="duckdb", database_name="warehouse")
+        manager.get_conn.side_effect = lambda source, *args, **kwargs: connector if source == "A" else other
+        tool = DBFuncTool(manager, agent_config=config, default_datasource="A", initialize_metadata=False)
+        provider.requires_metadata_filtering.side_effect = lambda context, datasource: datasource == "A"
+        monkeypatch.setattr("datus.tools.func_tool.database.metadata_fts_enabled", lambda _: False)
+        tool.has_schema = True
+        tool.schema_rag = Mock(datasource_id="A")
+        row = dict(
+            catalog_name="", database_name="warehouse", schema_name="main", table_name="grants", table_type="table"
+        )
+        tool.schema_rag.search_similar.return_value = (
+            pa.Table.from_pylist([row]),
+            pa.Table.from_pylist([{**row, "sample_rows": '["private"]'}]),
+        )
+        denied = tool.search_table("sales", database="warehouse", datasource="B")
+        assert denied.success == 0 and not denied.result
+        tool.schema_rag.search_similar.assert_not_called()
+        assert tool.search_table("sales", database="warehouse", datasource="A").result == {"metadata": []}
+
+    @pytest.mark.parametrize("fts", [True, False])
+    def test_search_redacts_cached_samples_except_for_known_tables(self, protected, monkeypatch, fts):
+        import pyarrow as pa
+
+        tool, _, _, _ = protected
+        monkeypatch.setattr("datus.tools.func_tool.database.metadata_fts_enabled", lambda _: fts)
+        tool.has_schema = True
+        tool.schema_rag = Mock(datasource_id="sales")
+        rows = [
+            dict(catalog_name="", database_name="warehouse", schema_name="main", table_name=name, table_type=kind)
+            for name, kind in [
+                ("grant_view", "view"),
+                ("rollup", "materialized_view"),
+                ("legacy", ""),
+                ("orders", "table"),
+            ]
+        ]
+        metadata = pa.Table.from_pylist(rows)
+        samples = pa.Table.from_pylist(
+            [{**row, "sample_rows": '["private"]' if row["table_name"] != "orders" else "[1]"} for row in rows]
+            # An unknown sample type must not shadow an actual table's sample.
+            + [
+                {**rows[-1], "table_type": "", "sample_rows": '["private"]'},
+                {**rows[-2], "table_type": "table", "sample_rows": '["private"]'},
+            ]
+        )
+        tool.schema_rag.search_table.return_value = metadata
+        tool.schema_rag.sample_rows_for_search_results.return_value = samples
+        tool.schema_rag.search_similar.return_value = metadata, samples
+        result = tool.search_table("sales")
+        assert result.result["metadata"] == [
+            {"table_name": "warehouse.main.grant_view"},
+            {"table_name": "warehouse.main.rollup"},
+            {"table_name": "warehouse.main.legacy"},
+            {"table_name": "warehouse.main.orders", "sample_rows": [1]},
+        ]
+
+    @pytest.mark.parametrize("fts", [True, False])
+    @pytest.mark.parametrize(
+        "dialect, db_name, business", [("duckdb", "sales-west", "orders"), ("postgresql", "warehouse", "Orders")]
+    )
+    def test_search_excludes_hidden_and_ambiguous_rows_before_enrichment(
+        self, protected, monkeypatch, fts, dialect, db_name, business
+    ):
+        import pyarrow as pa
+
+        tool, connector, bound, _ = protected
+        connector.dialect = dialect
+        monkeypatch.setattr("datus.tools.func_tool.database.metadata_fts_enabled", lambda _: fts)
+        tool.has_schema = True
+        tool.schema_rag = Mock()
+        tool._semantic_description_for_row = Mock(side_effect=lambda row: row["table_name"] + " details")
+        rows = [
+            dict(
+                catalog_name="",
+                database_name=db,
+                schema_name=schema,
+                table_name=name,
+                table_type="table",
+                identifier=".".join(part for part in (db, schema, name) if part),
+            )
+            for db, schema, name in [
+                ("warehouse", "main", "grants"),
+                ("", "", "grants"),
+                (db_name, "main", business),
+                (db_name, "main", ""),
+            ]
+        ]
+        metadata = pa.Table.from_pylist(rows)
+        samples = pa.Table.from_pylist([{**row, "sample_rows": json.dumps([row["table_name"]])} for row in rows])
+        tool.schema_rag.search_table.return_value = metadata
+        tool.schema_rag.sample_rows_for_search_results.return_value = samples
+        tool.schema_rag.search_similar.return_value = metadata, samples
+        result = tool.search_table("sales")
+        assert result.success == 1, result.error
+        assert result.result["metadata"] == [
+            {
+                "table_name": f"{db_name}.main.{business}",
+                "description": business + " details",
+                "sample_rows": [business],
+            }
+        ]
+        candidates = bound.metadata_visibility.call_args.args[0]
+        assert candidates[2] == dict(catalog="", database=db_name, schema="main", table=business)
+        assert not candidates[1]["database"] and not candidates[1]["schema"]
+        tool._semantic_description_for_row.assert_called_once()
+        requests = tool.schema_rag.sample_rows_for_search_results.call_args_list
+        assert [call.args[0].column("table_name").to_pylist() for call in requests] == ([[business]] if fts else [])
+
+
 class TestNativeCatalogPagination:
     @pytest.fixture
     def catalog(self):
