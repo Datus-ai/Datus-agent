@@ -58,7 +58,15 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     history = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
     assert "350" in json.dumps(history), history
     sessions = (await chat_client.get("/api/v1/chat/sessions")).json()
-    assert sid in json.dumps(sessions)
+    item = next(row for row in sessions["data"]["sessions"] if row["session_id"] == sid)
+    assert item["user_query"] == "What is the total order amount?"
+
+    page = (await chat_client.get("/api/v1/chat/history/page", params={"session_id": sid, "limit": 1})).json()
+    assert page["success"] is True
+    assert page["data"]["has_more"] is True
+    assert [turn["text"] for turn in page["data"]["turns"]] == ["What was the previous total?"]
+    assert "350 USD" in json.dumps(page["data"]["messages"])
+
     deleted = await chat_client.delete(f"/api/v1/chat/sessions/{sid}")
     assert deleted.json()["success"], deleted.text
     assert sid not in json.dumps((await chat_client.get("/api/v1/chat/sessions")).json())
