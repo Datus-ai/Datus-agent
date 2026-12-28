@@ -1802,6 +1802,7 @@ class AgenticNode(Node):
         from datus.tools.func_tool.fs_path_policy import PathZone
 
         names = self._visible_tool_names()
+        proxied = set(getattr(self, "proxied_tool_names", None) or ())
         readers = [name for name in ("read_file", "glob", "grep", "read_image") if name in names]
         reader_list = ", ".join(f"`{name}`" for name in readers)
         can_write = bool(names & {"write_file", "edit_file"})
@@ -1810,11 +1811,12 @@ class AgenticNode(Node):
         bash = getattr(self, "bash_tool", None)
         sandbox = getattr(bash, "sandbox_settings", None)
         sandbox_line = ""
-        if "bash" in names and getattr(sandbox, "enabled", False):
+        if "bash" in names and "bash" not in proxied and getattr(sandbox, "enabled", False):
             cwd = "." if vscode else bash.workspace_root
             sandbox_line = f"- Bash sandbox ({sandbox.mode}), writable working directory: `{cwd}`."
-            if readers:
-                sandbox_line += f" Use {reader_list} for session archives and skill references."
+            local_readers = [name for name in readers if name not in proxied]
+            if local_readers and not vscode:
+                sandbox_line += f" Use {', '.join(f'`{name}`' for name in local_readers)} for session archives and skill references."
 
         filesystem = getattr(self, "filesystem_func_tool", None)
         if not isinstance(filesystem, FilesystemFuncTool) or not (readers or can_write):

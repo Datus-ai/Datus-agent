@@ -248,6 +248,35 @@ class TestGetSessionSystemPrompt:
         assert "Bash sandbox" not in node._get_session_system_prompt()
         assert node.build_count == 4
 
+    @pytest.mark.parametrize(
+        "client, proxied, expected_guidance",
+        [
+            ("web", {"bash"}, None),
+            ("vscode", set(), ""),
+            ("web", {"glob", "grep"}, ""),
+            ("web", {"glob"}, " Use `grep` for session archives and skill references."),
+        ],
+        ids=["proxied-bash", "vscode", "proxied-readers", "mixed-readers"],
+    )
+    def test_bash_sandbox_describes_only_local_tools(
+        self, session_manager, tmp_path, client, proxied, expected_guidance
+    ):
+        node = _FinalizedSnapshotNode(session_manager, _agent_config())
+        node.agent_config._client_source = client
+        node.proxied_tool_names = proxied
+        node.tools = [SimpleNamespace(name=name) for name in ("bash", "glob", "grep")]
+        node.bash_tool = SimpleNamespace(
+            workspace_root=tmp_path, sandbox_settings=SimpleNamespace(enabled=True, mode="normal")
+        )
+
+        prompt = node._inject_filesystem_runtime_context("BASE")
+        lines = [line for line in prompt.splitlines() if "Bash sandbox" in line]
+        if expected_guidance is None:
+            assert lines == []
+        else:
+            cwd = "." if client == "vscode" else tmp_path
+            assert lines == [f"- Bash sandbox (normal), writable working directory: `{cwd}`.{expected_guidance}"]
+
     def test_first_turn_builds_and_persists(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())
         prompt = node._get_session_system_prompt(prompt_version="1.2")
