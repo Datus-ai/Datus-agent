@@ -103,6 +103,20 @@ class TestGenVisualReportInit:
         from datus.agent.node.node_factory import create_interactive_node
         from datus.storage.metric import MetricRAG
 
+        model_dir = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "sales.yml").write_text("""version: 0.2.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        expression: {dialects: [{dialect: ANSI_SQL, expression: amount}]}
+metrics:
+  - name: order_volume
+    expression: {dialects: [{dialect: ANSI_SQL, expression: 'COUNT(orders.amount)'}]}
+""")
         MetricRAG(real_agent_config).store_batch(
             [
                 {"name": name, "semantic_model_name": "sales", "subject_path": ["Sales"], "description": name}
@@ -111,13 +125,27 @@ class TestGenVisualReportInit:
         )
         real_agent_config.agentic_nodes["sales_attribution"] = {
             "node_class": "gen_visual_report",
-            "tools": tools,
+            "tools": f"{tools}, db_tools.*",
             "scoped_context": {"metrics": "@Metrics Sales.revenue"},
         }
         node = create_interactive_node("sales_attribution", real_agent_config)
         result = node.semantic_tools.query_metrics(metrics=["order_volume"])
         assert result.success == 0
         assert "outside this agent's configured metric scope" in result.error
+
+        node._prepare_artifacts(GenVisualReportNodeInput(user_message="Analyze sales"))
+        artifacts = node.report_artifact_tools
+        assert artifacts.start_new_report("sales", "Sales", "Sales analysis").success == 1
+        for name in ("unknown_metric", "order_volume"):
+            saved = artifacts.save_metric_query(
+                name="volume",
+                query={"metric": {"name": name, "path": ["Sales"]}},
+                goal="Measure volume",
+                hypothesis="Volume increased",
+            )
+            assert saved.success == 0
+            assert "order_volume" not in saved.error
+            assert "outside this agent's configured metric scope" in saved.error
 
     @pytest.mark.parametrize("kind", ["gen_visual_report", "gen_visual_dashboard"])
     @pytest.mark.parametrize("isolated_output", [False, True])

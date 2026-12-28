@@ -2283,6 +2283,9 @@ class SemanticTools:
         Not an agent tool — ``get_metric`` is.
         """
         name = str(normalize_null(name) or "").strip()
+        scope_error = self._check_metric_scope([name])
+        if scope_error is not None:
+            return scope_error
         runtime, error = self._require_runtime("get_metric")
         if error:
             return error

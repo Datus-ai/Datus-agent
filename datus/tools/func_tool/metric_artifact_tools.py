@@ -126,10 +126,6 @@ def execute_metric_artifact_query(
     runtime = semantic_tools.runtime
     if runtime is None:
         raise ValueError("metric runtime unavailable")
-    binding = runtime.artifact_metric_binding(query.metric.name)
-    model_path = Path(binding["model_path"]).resolve()
-    # Absolute Studio paths are never persisted or accepted from a viewer.
-    relative_path = model_path.relative_to(project_root.resolve()).as_posix()
     if saved:
         # The caller selects the project runtime for previews or a frozen
         # runtime for published queries. Reuse the captured subject identity;
@@ -137,14 +133,28 @@ def execute_metric_artifact_query(
         detail = saved.metric_detail
     else:
         detail_result = semantic_tools.metric_record(name=query.metric.name, path=query.metric.path)
+        if not detail_result.success:
+            raise ValueError(detail_result.error or "failed to resolve metric record")
         detail = detail_result.result
-        if (
-            not detail_result.success
-            or not isinstance(detail, dict)
-            or detail.get("name") != query.metric.name
-            or detail.get("path") != query.metric.path
-        ):
-            raise ValueError("metric subject identity could not be resolved unambiguously")
+        if not isinstance(detail, dict) or detail.get("name") != query.metric.name:
+            raise ValueError("metric identity could not be resolved")
+        if not detail.get("path"):
+            raise ValueError(
+                "metric has no available knowledge-base subject path; saving a metric query requires an indexed "
+                "subject identity — verify knowledge-base sync and metric access "
+                "(changing metric.path cannot resolve this)"
+            )
+        if detail.get("path") != query.metric.path:
+            raise ValueError(
+                "metric subject path does not match the indexed identity; inspect the metric with get_metric "
+                "to verify its subject path"
+            )
+    # Binding errors can list catalog candidates, so new saves must verify scope and identity first.
+    binding = runtime.artifact_metric_binding(query.metric.name)
+    model_path = Path(binding["model_path"]).resolve()
+    # Absolute Studio paths are never persisted or accepted from a viewer.
+    relative_path = model_path.relative_to(project_root.resolve()).as_posix()
+    if not saved:
         allowed_dimensions = {item.get("name") for item in detail.get("dimensions", []) if isinstance(item, dict)}
         if any(item.dimension not in allowed_dimensions for item in query.filters):
             raise ValueError("filter dimension is not queryable for this metric")
@@ -403,7 +413,8 @@ class MetricArtifactToolsMixin:
 
         query: metric {path, name}, dimensions, time_start/time_end,
         time_granularity, filters [{dimension, op, value}], order_by, limit,
-        metric_params. Use get_metric to inspect capabilities first.
+        metric_params. The metric {path, name} must match the indexed knowledge-base
+        subject identity from list_metrics or get_metric. Use get_metric to inspect capabilities first.
         Returns complete-result data_ref, columns and a small row preview.
         """
         return self._save_metric_artifact(name, query, goal, hypothesis, caveats, None, None, report_slug)
@@ -425,6 +436,8 @@ class MetricArtifactToolsMixin:
         Same query fields as save_metric_query. Bind value fields with
         {"param": "start_date"}; params declares name/type/required; sample_params
         supplies typed trial values. Metric names and dimensions cannot be bound.
+        The metric {path, name} must match the indexed knowledge-base subject
+        identity from list_metrics or get_metric.
         """
         return self._save_metric_artifact(name, query, goal, hypothesis, caveats, params, sample_params, dashboard_slug)
 

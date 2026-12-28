@@ -14,6 +14,7 @@ import pytest
 from datus.api.services.dashboard_service import DashboardService, _load_local_template_pair
 from datus.schemas.metric_artifact_query import MetricQueryFile, MetricQueryRequest
 from datus.tools.func_tool import DashboardArtifactTools, DBFuncTool, ReportArtifactTools
+from datus.tools.func_tool.base import FuncToolResult
 from datus.tools.func_tool.metric_artifact_tools import execute_metric_artifact_query, metric_query_arguments
 from datus.tools.semantic_tools.models import QueryResult
 from datus.utils.artifact_insight import build_artifact_insight
@@ -109,6 +110,42 @@ def _save(env, kind="report", query=None, **kwargs):
         **kwargs,
     )
     return tools, saved
+
+
+@pytest.mark.parametrize("kind", ["report", "dashboard"])
+@pytest.mark.parametrize(
+    "record, expected",
+    [
+        (FuncToolResult(success=0, error="scope unavailable"), "scope unavailable"),
+        (FuncToolResult(success=0), "failed to resolve metric record"),
+        (FuncToolResult(result=[]), "metric identity could not be resolved"),
+        (FuncToolResult(result={**REF, "name": "profit"}), "metric identity could not be resolved"),
+        (
+            FuncToolResult(result={"name": REF["name"]}),
+            "metric has no available knowledge-base subject path; saving a metric query requires an indexed subject "
+            "identity — verify knowledge-base sync and metric access (changing metric.path cannot resolve this)",
+        ),
+        (
+            FuncToolResult(result={**REF, "path": ["Private"]}),
+            "metric subject path does not match the indexed identity; inspect the metric with get_metric to verify "
+            "its subject path",
+        ),
+    ],
+)
+def test_save_rejects_invalid_metric_identity_before_binding(environment, kind, record, expected):
+    env = environment
+    env.semantic.metric_record = MagicMock(return_value=record)
+    env.runtime.artifact_metric_binding = MagicMock(wraps=env.runtime.artifact_metric_binding)
+    options = {"params": [], "sample_params": {}} if kind == "dashboard" else {}
+    tools, saved = _save(env, kind, **options)
+
+    assert saved.success == 0
+    assert saved.error == f"Metric query was not saved: {expected}"
+    env.semantic.metric_record.assert_called_once_with(**REF)
+    env.runtime.artifact_metric_binding.assert_not_called()
+    env.db.execute_read_enforced.assert_not_called()
+    for directory in (tools.queries_dir, tools.queries_dir.parent / "models"):
+        assert not any(directory.rglob("*"))
 
 
 @pytest.mark.parametrize("cleanup_operation", ["exists", "unlink"])
