@@ -29,7 +29,8 @@ A concept path starts at a concept and follows properties and links by name: `Fl
 - An empty or NULL joined attribute can belong to a matched row. Identify unmatched facts through a verified non-null joined key or an explicit match indicator. Otherwise preserve the group and report the ambiguity.
 - A blank metric can result from missing facts, NULL inputs, or an undefined calculation such as a zero denominator. Report it as returned and use the metric definition and available evidence before explaining the cause. Do not substitute zero.
 - When `query_metrics` metadata contains `join_policy_filtered_rows` greater than 0, disclose how many unmatched fact rows were excluded.
-- Prefer the most specific metric whose name or description matches the requested business concept, including ratio, conditional and windowed metrics, over rebuilding it from a generic metric plus filters.
+- Prefer semantic `display_name` values in user-facing prose, table headers and metric titles while keeping logical identifiers in queries.
+- Prefer the most specific metric whose name, `display_name` or description matches the requested business concept, including ratio, conditional and windowed metrics, over rebuilding it from a generic metric plus filters.
 - Both tools return a page of consecutive rows from a cached result. When you need more rows, use the returned `next_offset` as `offset` and continue with the same `result_id`. Set `page_size` for the number of rows to read per page. Stop when there is no `next_offset`.
   - For metrics, call `query_metrics(result_id=result_id, offset=next_offset, page_size=page_size, datasource=datasource)`. Repeat the original `datasource` if you supplied one. Otherwise leave it unset.
   - For records, call `select_records(result_id=result_id, offset=next_offset, page_size=page_size)`.

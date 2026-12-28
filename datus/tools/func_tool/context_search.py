@@ -16,6 +16,7 @@ from datus.storage.reference_template.store import ReferenceTemplateRAG
 from datus.storage.semantic_dataset.store import MetricKindNotHere, SemanticDatasetRAG
 from datus.tools.func_tool.base import FuncToolResult, normalize_null, trans_to_function_tool
 from datus.tools.registry.contracts import tool_contract
+from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.reference_paths import format_scope_reference
@@ -347,7 +348,8 @@ class ContextSearchTools:
         datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """
-        Search for business metrics and KPIs using natural language queries.
+        Search for business metrics and KPIs by logical name, display_name or natural language.
+        Prefer display_name for users and use logical names in tool calls.
 
         Args:
             query_text: Natural language description of the metric (e.g., "revenue metrics", "conversion rates")
@@ -374,7 +376,7 @@ class ContextSearchTools:
             logger.debug(f"result of search_metrics: {metrics}")
             results = []
             for metric in metrics:
-                row = dict(metric)
+                row = _semantic_result_row(metric)
                 raw = row.pop("ai_context_json", None)
                 if raw:
                     try:
@@ -484,7 +486,8 @@ class ContextSearchTools:
         top_n: int = 5,
     ) -> FuncToolResult:
         """
-        Search modelled datasets, fields and relationships by description.
+        Search modelled datasets, fields and relationships by description or display_name.
+        Prefer display_name for users and use logical names in tool calls.
 
         Args:
             query_text: Natural language query describing what you're looking for
@@ -515,7 +518,14 @@ class ContextSearchTools:
             return FuncToolResult(success=0, error=str(e))
 
         logger.debug(f"search_semantic_objects returned {len(results)} object(s)")
-        return FuncToolResult(success=1, error=None, result=results)
+        return FuncToolResult(success=1, error=None, result=[_semantic_result_row(row) for row in results])
+
+
+def _semantic_result_row(source: Dict[str, Any]) -> Dict[str, Any]:
+    row = dict(source)
+    if display_name := normalize_display_name(row.pop("display_name", None)):
+        row["display_name"] = display_name
+    return row
 
 
 def _fill_subject_tree(

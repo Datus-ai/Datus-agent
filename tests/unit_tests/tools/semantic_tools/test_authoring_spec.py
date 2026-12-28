@@ -75,6 +75,18 @@ def test_complete_skill_patterns_compile_with_native_engine(dialect):
             assert row["revenue_score"] == (90 if i <= 3 else 0 if i >= 6 else 40)
 
 
+def test_minimal_skill_model_compiles_with_business_labels():
+    example = next(text for text in _skill_examples() if yaml.safe_load(text).get("name") == "sales")
+    model = example.replace("<datus_extension_version>", engine.datus_extension_version())
+    binding = engine.load_binding()
+    validated = binding.validate(model, mode="datus")
+    assert validated["valid"], validated
+    native = binding.Engine(model_text=model)
+    assert native.datasets()[0]["display_name"] == "Sales orders"
+    assert native.metrics()[0]["display_name"] == "Order revenue"
+    assert "sql" in native.compile({"metrics": ["revenue"]}, dialect="DUCKDB")
+
+
 def test_native_authoring_errors_explain_complete_object_repairs():
     from datus.tools.semantic_tools.dosi.authoring import (
         DosiAuthoringError,

@@ -32,7 +32,8 @@
 - When `query_metrics` result metadata contains `join_policy_filtered_rows` greater than 0, disclose in the answer that this many unmatched fact rows were excluded.
 - A blank metric can result from missing facts, NULL inputs, or an undefined calculation such as a zero denominator. Report it as returned and use the metric definition and available evidence before explaining the cause. Do not infer missing facts from the blank alone or substitute zero yourself; filling behavior belongs to the semantic model.
 - When the user asks for multiple metric values over the same time range, grouping dimensions, and filters, request those metrics in one `query_metrics(metrics=[...])` call. Split queries when the metrics require incompatible dimensions or filters, or belong to different semantic models.
-- Prefer the most specific metric whose name or description directly matches the requested business concept. Do not rebuild a specific metric by querying a generic base metric plus filters when a matching specific metric is available.
+- Prefer semantic `display_name` values in user-facing prose, table headers and metric titles while keeping logical identifiers in queries.
+- Prefer the most specific metric whose name, `display_name` or description directly matches the requested business concept. Do not rebuild a specific metric by querying a generic base metric plus filters when a matching specific metric is available.
 - For ratio, rate, conditional count, and compound-condition metrics, use the dedicated metric directly when available. Do not approximate it with numerator/base metrics or ad hoc `where` filters unless no dedicated metric exists.
 - For cumulative, running, rolling, moving, grain-to-date, or other windowed concepts, use the dedicated window metric when one exists. Do not reinterpret a windowed question as a simple period total over the base metric.
 {% endif %}

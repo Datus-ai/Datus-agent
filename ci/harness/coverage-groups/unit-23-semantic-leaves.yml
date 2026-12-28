@@ -24,6 +24,7 @@ execution:
         - tests/unit_tests/api/services/test_database_service.py
         - tests/unit_tests/api/services/test_explorer_service.py
         - tests/unit_tests/api/services/test_semantic_model_diff.py
+        - tests/unit_tests/cli/action_display/test_tool_content.py
         - tests/unit_tests/cli/test_bootstrap_app.py
         - tests/unit_tests/cli/test_bootstrap_bi_commands.py
         - tests/unit_tests/cli/test_bootstrap_bi_subagents.py

@@ -26,6 +26,7 @@ from datus.storage.embedding_models import EmbeddingModel
 from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+from datus.tools.func_tool.semantic_tools import metric_list_item_name
 from datus.tools.permission.profiles import get_profile
 from datus.utils.path_manager import DatusPathManager
 from datus.utils.query_result_text import parse_query_result_text
@@ -36,8 +37,8 @@ pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
 
 
 def _catalog_names(page: str) -> set[str]:
-    """Metric names on a ``list_metrics`` page: one ``- name -- description`` line each."""
-    return {line[2:].split(" -- ", 1)[0] for line in page.splitlines() if line.startswith("- ")}
+    """Metric names on a ``list_metrics`` page: one ``- name (display_name) -- description`` line each."""
+    return {metric_list_item_name(line) for line in page.splitlines() if line.startswith("- ")}
 
 
 def _use_dosi(agent_config, project_root):
@@ -188,7 +189,8 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(
         target, json.dumps([_orders_dataset()]), create_model_name="orders_model"
     )
-    metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(target, json.dumps([_revenue_metric()]))
+    metric = {**_revenue_metric(), "display_name": "Gross sales"}
+    metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(target, json.dumps([metric]))
     assert dataset_result.success == 1, dataset_result.error
     assert metric_result.success == 1, metric_result.error
 
@@ -198,6 +200,7 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
 
     catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
     assert catalog.success == 1, catalog.error
+    assert "- revenue (Gross sales) -- Total order revenue" in catalog.result
     assert _catalog_names(catalog.result) == {"revenue"}
 
     dry_run = node.semantic_tools.query_metrics(metrics=["revenue"], dry_run=True)

@@ -18,6 +18,7 @@ from datus.storage.fts import FtsField, FtsSpec
 from datus.storage.knowledge_provenance import enrich_metric_results, is_knowledge_provenance_enabled
 from datus.storage.subject_tree.store import BaseSubjectEmbeddingStore, base_schema_columns
 from datus.storage.vector.metric_lookup import (
+    create_postgres_display_name_index,
     create_postgres_metric_indexes,
     metric_lookup_expression,
     postgres_metric_lookup_ids,
@@ -33,6 +34,14 @@ _METRIC_LOOKUP_MAX_QUERY_LENGTH = 120
 _METRIC_EXACT_QUERY_PATTERN = re.compile(r"^[0-9A-Za-z_.:/-]+$")
 _METRIC_LOOKUP_TOKEN_PATTERN = re.compile(r"[^0-9a-zA-Z]+")
 _METRIC_LOOKUP_COLUMNS = {"name": "name_lookup_key", "id": "id_lookup_key"}
+
+
+def _display_name_query(value: Any) -> str:
+    # The OSI reader imports metric identity helpers from this store.
+    from datus.tools.semantic_tools.osi_document import normalize_display_name
+
+    text = normalize_display_name(value)
+    return text if len(text) <= _METRIC_LOOKUP_MAX_QUERY_LENGTH else ""
 
 
 def _visible_metrics() -> WhereExpr:
@@ -142,6 +151,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
                     pa.field("description", pa.string()),  # For LLM reading (RAG) and vector search
                     pa.field("vector", pa.list_(pa.float32(), list_size=embedding_model.dim_size)),
                     # -- Metric metadata projected from Dosi for retrieval --
+                    pa.field("display_name", pa.string()),
                     pa.field("ai_context_json", pa.string()),
                     pa.field("is_hidden", pa.bool_()),
                     pa.field("metric_type", pa.string()),  # "simple" | "derived" | "ratio" | "cumulative"
@@ -169,19 +179,27 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             **kwargs,
         )
 
+        self._default_values.setdefault("display_name", "")
         self._default_values.setdefault("ai_context_json", "")
         self._default_values.setdefault("is_hidden", False)
 
     def create_indices(self, *, metric_exact_index: bool = False):
         """Create scalar and FTS indices for better search performance."""
         self._ensure_table_ready()
-        pg_table = postgres_vector_table(self.table) if metric_exact_index else None
+        pg_table = postgres_vector_table(self.table)
         if metric_exact_index and getattr(self.table, "update_column_expressions", None) is not None:
             # Datasource wrappers share a physical Lance table and can open it
             # before a different wrapper adds the lookup columns or indexes.
             self.table = self.db.refresh_table(self.table_name)
 
         self._create_scalar_index("semantic_model_name")
+        if pg_table is None:
+            self._create_scalar_index("display_name")
+        else:
+            try:
+                create_postgres_display_name_index(pg_table)
+            except Exception as exc:
+                logger.warning("Failed to create display_name hash index for %s: %s", self.table_name, exc)
         self._create_scalar_index("id")
         self._create_scalar_index("catalog_name")
         self._create_scalar_index("database_name")
@@ -283,10 +301,7 @@ class MetricStorage(BaseSubjectEmbeddingStore):
         return result
 
     def _ensure_persisted_scope_columns(self) -> None:
-        from datus.storage.vector.lance_backend import LanceVectorTable, lance_write_lock
-
-        table = self.table
-        pg_table = postgres_vector_table(table)
+        pg_table = postgres_vector_table(self.table)
         if pg_table is not None and "is_hidden" not in pg_table.column_names:
             # The PostgreSQL adapter's ensure_columns adds TEXT only. Use its
             # validated, qualified table name and reload the cached column list.
@@ -301,27 +316,14 @@ class MetricStorage(BaseSubjectEmbeddingStore):
                 vector_column=pg_table.vector_column,
                 source_column=pg_table.source_column,
             )
-        if not isinstance(table, LanceVectorTable):
-            return super()._ensure_persisted_scope_columns()
-
-        # Lance infers NOT NULL for literal defaults. Allow older writers to
-        # omit both columns, including after an interrupted migration.
-        with lance_write_lock(table._lock_dir):
-            super()._ensure_persisted_scope_columns()
-            schema = table._table.schema
-            changes = [
-                {"path": column, "nullable": True}
-                for column in ("ai_context_json", "is_hidden")
-                if not schema.field(column).nullable
-            ]
-            if changes:
-                table._table.alter_columns(*changes)
+        super()._ensure_persisted_scope_columns()
 
     def _scope_column_migration_exprs(self) -> Dict[str, str]:
         # Existing rows stay visible until their YAML is projected again.
         return {
             **super()._scope_column_migration_exprs(),
             "uid": "''",
+            "display_name": "''",
             "ai_context_json": "''",
             "is_hidden": "false",
         }
@@ -538,6 +540,27 @@ class MetricStorage(BaseSubjectEmbeddingStore):
             extra_conditions=extra_conditions,
             row_filter=row_filter,
         )
+
+    def search_metrics_by_display_name(
+        self,
+        display_name: str,
+        *,
+        semantic_model_names: Optional[List[str]] = None,
+        subject_path: Optional[List[str]] = None,
+        top_n: int = 5,
+        extra_conditions: Optional[List] = None,
+    ) -> List[Dict[str, Any]]:
+        """Look up a business label within the visible metric scope."""
+        text = _display_name_query(display_name)
+        if not text:
+            return []
+        conditions = [eq("display_name", text), *(extra_conditions or []), _visible_metrics()]
+        if semantic_model_names:
+            conditions.append(in_("semantic_model_name", semantic_model_names))
+        results = []
+        for where in self._subject_search_conditions(subject_path, "name", conditions):
+            results.extend(self._search_all(where=where, limit=top_n).to_pylist())
+        return self._enrich_with_subject_path(results[:top_n])
 
     def search_metrics(
         self,
@@ -1027,14 +1050,25 @@ class MetricRAG:
         self, query_text: str, subject_path: Optional[List[str]] = None, top_n: int = 5
     ) -> List[Dict[str, Any]]:
         """Search metrics by query text with optional subject path filtering."""
-        exact_results = self._search_exact_metric_matches(query_text, subject_path)
+        exact_name_results = self._search_exact_metric_matches(query_text, subject_path)
+        # Resolve outside the optional label lookup so a scope failure cannot broaden either read.
+        conditions = self._sub_agent_conditions()
+        exact_display_results = []
+        text = _display_name_query(query_text)
+        if text:
+            try:
+                exact_display_results = self.storage.search_metrics_by_display_name(
+                    text, subject_path=subject_path, top_n=top_n, extra_conditions=conditions
+                )
+            except Exception as exc:
+                logger.debug("Unable to look up metric display name: %s", exc)
         vector_results = self.storage.search_metrics(
             query_text=query_text,
             subject_path=subject_path,
             top_n=top_n,
-            extra_conditions=self._sub_agent_conditions(),
+            extra_conditions=conditions,
         )
-        results = self._merge_search_results(exact_results, vector_results, top_n)
+        results = self._merge_search_results([*exact_name_results, *exact_display_results], vector_results, top_n)
         enriched = self._enrich_metric_results(results)
         self._emit_retrieval(query_text, enriched)
         return enriched

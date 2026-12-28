@@ -35,6 +35,7 @@ from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi.model import document_model_names
+from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
@@ -781,60 +782,40 @@ class GenerationTools:
         primary_keys = getattr(dataset, "primary_key", None) or []
         if isinstance(primary_keys, str):
             primary_keys = [primary_keys]
-        for key in primary_keys:
-            key_name = str(key)
-            if not key_name:
-                continue
-            columns.append(
-                {
-                    "name": key_name,
-                    "expr": key_name,
-                    "role": "primary_key",
-                    "type": "identifier",
-                    "description": "Primary key",
-                }
-            )
-
         time_dimension = getattr(dataset, "time_dimension", None)
-        if time_dimension and getattr(time_dimension, "name", None):
-            time_name = str(time_dimension.name)
-            columns.append(
-                {
-                    "name": time_name,
-                    "expr": getattr(time_dimension, "expr", None) or time_name,
-                    "role": "time_dimension",
-                    "type": "time",
-                    "granularity": getattr(time_dimension, "granularity", "") or "",
-                    "description": getattr(time_dimension, "description", "") or "",
-                    "ai_context": getattr(time_dimension, "ai_context", None),
-                }
-            )
-
-        dimension_names = {
-            str(getattr(dimension, "name", "") or "") for dimension in getattr(dataset, "dimensions", []) or []
-        }
+        time_name = str(getattr(time_dimension, "name", "") or "")
+        dimensions = getattr(dataset, "dimensions", None) or []
+        dimension_names = {str(getattr(dimension, "name", "") or "") for dimension in dimensions}
         fields = getattr(dataset, "fields", None)
-        for field in fields if fields is not None else getattr(dataset, "dimensions", []):
-            field_name = str(getattr(field, "name", "") or "")
-            if not field_name or field_name in {column["name"] for column in columns}:
-                continue
+        declared: Dict[str, Any] = {}
+        for field in fields if fields is not None else dimensions:
+            if name := str(getattr(field, "name", "") or ""):
+                declared.setdefault(name, field)
+        # Legacy projections can declare time or key fields separately.
+        if time_name:
+            declared.setdefault(time_name, time_dimension)
+        for key in primary_keys:
+            if key:
+                declared.setdefault(str(key), None)
+
+        for name, field in declared.items():
+            is_primary_key = name in primary_keys
+            field_type = getattr(field, "type", "") or ""
+            is_time = name == time_name or field_type == "time"
+            granularity = getattr(field, "granularity", None)
+            if name == time_name and not granularity:
+                granularity = getattr(time_dimension, "granularity", None)
             columns.append(
                 {
-                    "name": field_name,
-                    "expr": getattr(field, "expr", None) or field_name,
-                    # A dataset carries one primary time axis, but any number of
-                    # time dimensions. The loader keeps the temporal type on
-                    # every one of them; reading only `time_dimension` would
-                    # drop the rest back to plain fields.
-                    "role": (
-                        "time_dimension"
-                        if str(getattr(field, "type", "") or "") == "time"
-                        else ("dimension" if field_name in dimension_names else "field")
-                    ),
-                    "type": str(getattr(field, "type", "") or ""),
-                    "granularity": getattr(field, "granularity", "") or "",
-                    "description": getattr(field, "description", "") or "",
+                    "name": name,
+                    "expr": getattr(field, "expr", None) or name,
+                    "role": "time_dimension" if is_time else ("dimension" if name in dimension_names else "field"),
+                    "is_primary_key": is_primary_key,
+                    "type": "time" if is_time else (field_type or ("identifier" if is_primary_key else "")),
+                    "granularity": granularity,
+                    "description": getattr(field, "description", "") or ("Primary key" if is_primary_key else ""),
                     "ai_context": getattr(field, "ai_context", None),
+                    "display_name": normalize_display_name(getattr(field, "display_name", None)),
                 }
             )
         return [{key: value for key, value in item.items() if value not in (None, "", [], {})} for item in columns]
@@ -868,6 +849,7 @@ class GenerationTools:
         """Project one dataset into its own row plus one row per field."""
         semantic_model_name = str(getattr(doc, "name", "") or "")
         dataset_name = str(getattr(dataset, "name", "") or source_table)
+        display_name = normalize_display_name(getattr(dataset, "display_name", None))
         description = getattr(dataset, "description", "") or ""
         ai_context = getattr(dataset, "ai_context", None)
         stamped_at = datetime.now().replace(microsecond=0)
@@ -879,6 +861,7 @@ class GenerationTools:
                 "semantic_model_name": semantic_model_name,
                 "dataset_name": dataset_name,
                 "name": dataset_name,
+                "display_name": display_name,
                 "source_table": source_table,
                 "source_query": source_query,
                 "description": description,
@@ -887,7 +870,7 @@ class GenerationTools:
                 # transcribe. Kept whole because a key may span columns.
                 "unique_keys_json": cls._json_dumps(getattr(dataset, "unique_keys", []) or []),
                 "search_text": cls._profile_search_text(
-                    semantic_model_name, dataset_name, source_table, description, ai_context
+                    semantic_model_name, dataset_name, display_name, source_table, description, ai_context
                 ),
                 "yaml_path": yaml_path,
                 "updated_at": stamped_at,
@@ -907,12 +890,13 @@ class GenerationTools:
                     "semantic_model_name": semantic_model_name,
                     "dataset_name": dataset_name,
                     "name": field_name,
+                    "display_name": column.get("display_name", ""),
                     # Carried from the dataset so a lookup can narrow fields to
                     # one physical table without resolving the dataset first.
                     "source_table": source_table,
                     "expr": str(column.get("expr") or field_name),
                     "field_type": str(column.get("type") or ""),
-                    "is_primary_key": role == "primary_key",
+                    "is_primary_key": column["is_primary_key"],
                     "is_time": role == "time_dimension",
                     "is_dimension": role in ("dimension", "time_dimension"),
                     "time_granularity": str(column.get("granularity") or ""),
@@ -921,6 +905,7 @@ class GenerationTools:
                     "search_text": cls._profile_search_text(
                         dataset_name,
                         field_name,
+                        column.get("display_name"),
                         column.get("expr"),
                         column.get("description"),
                         column.get("ai_context"),
@@ -1382,6 +1367,7 @@ class GenerationTools:
                     "semantic_model_name": semantic_model_name,
                     "id": build_metric_id(subject_path, metric_name),
                     "uid": getattr(metric, "uid", "") or "",
+                    "display_name": normalize_display_name(getattr(metric, "display_name", None)),
                     "description": getattr(metric, "description", "") or "",
                     "ai_context_json": self._json_dumps(getattr(metric, "ai_context", None)),
                     "is_hidden": getattr(metric, "is_hidden", False),

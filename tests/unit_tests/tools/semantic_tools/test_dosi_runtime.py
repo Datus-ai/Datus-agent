@@ -249,7 +249,9 @@ async def test_attribution_unknown_metric_is_refused_before_the_engine(make_runt
 
 
 @pytest.mark.asyncio
-async def test_list_metrics_maps_rows_and_slices(make_runtime):
+async def test_list_metrics_maps_rows_and_slices(make_runtime, monkeypatch):
+    rows = [dict(row, display_name=label) for row, label in zip(METRIC_ROWS, (" Orders ", "  ", 42))]
+    monkeypatch.setattr(FakeEngine, "metrics", lambda self: rows)
     runtime = make_runtime()
     metrics = await runtime.list_metrics()
     assert [m.name for m in metrics] == [
@@ -257,6 +259,7 @@ async def test_list_metrics_maps_rows_and_slices(make_runtime):
         "revenue",
         "running_revenue",
     ]
+    assert [m.display_name for m in metrics] == ["Orders", None, None]
     assert metrics[0].type == "aggregate"
     assert metrics[0].measures == ["order_count"]
     assert metrics[0].metadata == {

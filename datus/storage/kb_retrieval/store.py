@@ -87,6 +87,7 @@ def _normalize_row_text(value: Any) -> str:
 
 _SEMANTIC_ROW_TEXT_FIELDS = (
     "name",
+    "display_name",
     "expr",
     "description",
     "ai_context_json",
@@ -1012,6 +1013,8 @@ class MetadataFtsRAG:
         if fact.get("sample_rows"):
             search_parts.append(f"sample_rows {fact.get('sample_rows')}")
         if profile:
+            if profile.get("display_name"):
+                search_parts.append(f"display_name {profile['display_name']}")
             search_parts.extend(
                 [
                     f"semantic_model {profile.get('semantic_model_name', '')}",
@@ -1051,7 +1054,7 @@ class MetadataFtsRAG:
             try:
                 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
 
-                self._semantic_datasets = SemanticDatasetRAG(self.agent_config)
+                self._semantic_datasets = SemanticDatasetRAG(self.agent_config, datasource_id=self.datasource_id)
             except Exception as exc:
                 logger.debug("Semantic dataset storage unavailable for metadata docs: %s", exc)
                 self._semantic_datasets = False

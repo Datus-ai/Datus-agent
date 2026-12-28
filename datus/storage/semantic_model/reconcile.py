@@ -33,6 +33,7 @@ from datus.utils.loggings import get_logger
 
 if TYPE_CHECKING:
     from datus.configuration.agent_config import AgentConfig
+    from datus.tools.semantic_tools.osi_document import OsiDocument
 
 logger = get_logger(__name__)
 
@@ -132,31 +133,45 @@ class _DatasourceStores:
         return sorted(pruned), node_ids
 
     def projection_matches(self, yaml_path: str) -> bool:
-        """Check metric names, declared metadata and dataset presence before recording a baseline.
+        """Check declared presentation metadata before trusting a digest-free baseline."""
+        from datus.storage.semantic_dataset.store import dataset_row_id, field_row_id
+        from datus.tools.func_tool.generation_tools import GenerationTools
+        from datus.tools.semantic_tools.osi_document import normalize_display_name
 
-        Cheap enough to run on every file of a first reconcile; catches metrics
-        added or removed behind the save path, not an expression edited in place.
-        """
         declared = _declared_objects(yaml_path)
         if declared is None:
             return True  # Unreadable: a sync would only fail the same way.
-        metrics, declares_datasets = declared
+        metrics = {metric.name.strip(): metric for metric in declared.metrics if metric.name.strip()}
         projected = set()
         for row in self.metric_rag.list_artifact_rows(yaml_path):
             name = str(row.get("name") or "").strip()
             if not name:
                 continue
-            if name not in metrics:
+            metric = metrics.get(name)
+            if metric is None or bool(row.get("is_hidden")) != metric.is_hidden:
                 return False
-            hidden, expected_context_json = metrics[name]
-            if bool(row.get("is_hidden")) != hidden:
+            if str(row.get("ai_context_json") or "") != GenerationTools._json_dumps(metric.ai_context):
                 return False
-            if str(row.get("ai_context_json") or "") != expected_context_json:
+            if normalize_display_name(row.get("display_name")) != metric.display_name:
                 return False
             projected.add(name)
         if projected != metrics.keys():
             return False
-        return not declares_datasets or bool(self.dataset_rag.list_artifact_rows(yaml_path))
+        if not declared.datasets:
+            return True
+
+        labels = {
+            row.get("id"): normalize_display_name(row.get("display_name"))
+            for row in self.dataset_rag.list_artifact_rows(yaml_path)
+        }
+        for dataset in declared.datasets:
+            if labels.get(dataset_row_id(declared.name, dataset.name)) != dataset.display_name:
+                return False
+            # Synthetic primary keys have no authored field metadata.
+            for column in dataset.fields:
+                if labels.get(field_row_id(declared.name, dataset.name, column.name)) != column.display_name:
+                    return False
+        return True
 
     def remove_emptied_nodes(self, node_ids: Iterable[int]) -> List[List[str]]:
         removed: List[List[str]] = []
@@ -393,34 +408,23 @@ def _files_to_sync(
     return {datasource: sorted(files) for datasource, files in found.items()}
 
 
-def _declared_objects(yaml_path: str) -> Optional[tuple[Dict[str, tuple[bool, str]], bool]]:
-    """Return (hidden, expected_context_json) by metric name and dataset presence, or None if unreadable."""
+def _declared_objects(yaml_path: str) -> Optional[OsiDocument]:
+    """Read a single flat model without applying publication-time UID checks."""
     import yaml
 
-    from datus.tools.func_tool.generation_tools import GenerationTools
+    from datus.tools.semantic_tools.dosi.files import file_engine
+    from datus.tools.semantic_tools.dosi.model import iter_semantic_models
+    from datus.tools.semantic_tools.exceptions import SemanticCoreException
+    from datus.tools.semantic_tools.osi_document import _load_osi_yaml, _parse_osi_metadata
 
+    file_engine(yaml_path, allow_invalid=True)
     try:
-        from datus.tools.semantic_tools.dosi.files import file_engine
-
-        file_engine(yaml_path, allow_invalid=True)
-        doc = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return None
-    models = [doc] if isinstance(doc, dict) and "datasets" in doc else None
-    if not isinstance(models, list):
-        return None
-    metrics = {}
-    datasets = False
-    for model in models:
-        if not isinstance(model, dict):
-            continue
-        datasets = datasets or bool(model.get("datasets"))
-        for metric in model.get("metrics") or []:
-            if isinstance(metric, dict) and str(metric.get("name") or "").strip():
-                hidden = (metric.get("extended_metadata") or {}).get("hidden") is True
-                expected_context_json = GenerationTools._json_dumps(metric.get("ai_context"))
-                metrics[str(metric["name"]).strip()] = (hidden, expected_context_json)
-    return metrics, datasets
+        doc = _load_osi_yaml(Path(yaml_path))
+        model = next(iter_semantic_models(doc), None)
+        return _parse_osi_metadata(model) if model is not None else None
+    except (yaml.YAMLError, ValueError, TypeError, AttributeError) as exc:
+        # Keep a malformed file out of the baseline and continue with its siblings.
+        raise SemanticCoreException(f"Cannot read semantic metadata for {yaml_path!r}: {exc}") from exc
 
 
 def _config_for(agent_config: "AgentConfig", datasource: str) -> "AgentConfig":
