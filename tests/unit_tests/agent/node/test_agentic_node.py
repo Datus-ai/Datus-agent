@@ -231,6 +231,34 @@ class TestSessionArchiveFilesystem:
         assert old_manager._sessions == {}
         assert node._session_manager is not old_manager
 
+    def test_private_tmp_follows_effective_session(self, real_agent_config, tmp_path, monkeypatch):
+        from datus.tools.func_tool import bash_sandbox
+        from datus.tools.func_tool.fs_path_policy import PathZone
+
+        root = tmp_path / "local"
+        monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+        monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: "bwrap")
+        real_agent_config.session_dir = str(tmp_path / "remote")
+        real_agent_config.bash_sandbox.enabled = True
+        parent = _make_node(real_agent_config, session_id="parent", _archive=None)
+        child = _make_node(real_agent_config, session_id="child", _archive=None)
+        monkeypatch.setattr(type(child), "ALLOW_BASH_TOOL", True)
+        child.permission_manager = MagicMock()
+        child._setup_bash_tool()
+        fs = child._make_filesystem_tool(strict=True)
+        policy = child._make_filesystem_policy()
+        assert not root.exists()
+        assert fs.write_file("/tmp/test", "child").success == 1
+        old = child.bash_tool.session_tmp_dir_provider()
+        assert old.parent == root and (old / "test").read_text() == "child"
+        assert parent._make_filesystem_tool(strict=True).read_file("/tmp/test").success == 0
+        child.relocate_session(scope="tenant", session_subdir="parent")
+        new = child.bash_tool.session_tmp_dir_provider()
+        assert new != old and policy.session_tmp_dir_provider() == new
+        assert fs.read_file("/tmp/test").success == 0
+        real_agent_config.bash_sandbox.enabled = False
+        assert fs.classify_path_policy("/tmp/test").zone == PathZone.EXTERNAL
+
     def test_relocation_refreshes_mounted_archive_read_permissions(self, real_agent_config, tmp_path):
         """Moving a subagent revokes the old anchor and grants only its new archive."""
         from pathlib import Path

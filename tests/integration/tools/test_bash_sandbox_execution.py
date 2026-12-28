@@ -163,6 +163,24 @@ class TestBashToolFullChain:
         assert result.success == 1, result.error
         assert "scratch" in result.result
 
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+
+        scratch = workspace.parent / "session"
+        scratch.mkdir(mode=0o700)
+        shell = BashTool(
+            str(workspace),
+            ["*"],
+            sandbox_settings=SandboxSettings(enabled=True, mode="strict"),
+            session_tmp_dir_provider=lambda: scratch,
+        )
+        files = FilesystemFuncTool(root_path=str(workspace), strict=True, session_tmp_dir_provider=lambda: scratch)
+        written = shell.bash('echo from-shell > "$TMPDIR/note" && echo "$TMPDIR/note"')
+        assert written.success == 1, written.error
+        logical = written.result.strip()
+        assert files.read_file(logical).result == "from-shell\n"
+        assert files.edit_file(logical, "from-shell", "from-files").success == 1
+        assert shell.bash('cat "$TMPDIR/note"').result.strip() == "from-files"
+
 
 @pytest.fixture
 def loopback_server():

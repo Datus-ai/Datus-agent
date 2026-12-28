@@ -71,6 +71,10 @@ class SemanticModelFilesystemTools(FilesystemFuncTool):
                 return ResolvedPath(path, project_path, zone, path, read_only=True)
 
         resolved = self.classify_path_policy(path)
+        if resolved.zone == PathZone.SESSION_TMP:
+            # Model editors and their sidecar locks require a managed model path.
+            # Only generic file tools can safely mutate scratch via directory fds.
+            return replace(resolved, read_only=True)
         if (
             writer is not None
             and writer.project_root != self._root_resolved

@@ -114,6 +114,7 @@ class BashTool:
         sandbox_settings: Optional[bash_sandbox.SandboxSettings] = None,
         sandbox_read_dirs: Optional[List[str]] = None,
         execution_context_provider: Optional[Callable[[str], Optional[BashExecutionContext]]] = None,
+        session_tmp_dir_provider: Optional[Callable[[], Optional[Path]]] = None,
     ):
         """Initialize the bash tool.
 
@@ -134,6 +135,8 @@ class BashTool:
                 returns ``None``), output is captured in memory and truncated
                 at :data:`MAX_OUTPUT_SIZE` — the general-purpose fallback used
                 by MCP / standalone callers and tests.
+            session_tmp_dir_provider: Resolve the current session's private local
+                scratch directory at invocation time, only for sandboxed calls.
             sandbox_settings: Optional OS-sandbox settings SHARED with
                 ``AgentConfig`` — ``enabled`` is re-read on every call so
                 ``/sandbox on|off`` takes effect immediately. ``None`` means
@@ -152,6 +155,7 @@ class BashTool:
         self.extra_env = dict(extra_env) if extra_env else {}
         self.identity = identity
         self._output_dir_provider = output_dir_provider
+        self.session_tmp_dir_provider = session_tmp_dir_provider
         self.sandbox_settings = sandbox_settings
         self.sandbox_read_dirs = list(sandbox_read_dirs) if sandbox_read_dirs else []
         self.execution_context_provider = execution_context_provider
@@ -263,16 +267,21 @@ class BashTool:
         logger.debug("Executing command (identity=%s, timeout=%ss): %s", self.identity, effective_timeout, command)
         output_dir = self._resolve_output_dir()
         if sandbox_active:
-            policy = bash_sandbox.build_policy(
-                self.sandbox_settings,
-                workspace_root=self.workspace_root,
-                dynamic_write_dirs=[output_dir] if output_dir else [],
-                extra_read_dirs=self.sandbox_read_dirs,
-                runtime_read_dirs=runtime_read_dirs,
-            )
             try:
+                scratch = self.session_tmp_dir_provider() if self.session_tmp_dir_provider else None
+                policy = bash_sandbox.build_policy(
+                    self.sandbox_settings,
+                    workspace_root=self.workspace_root,
+                    dynamic_write_dirs=[output_dir] if output_dir else [],
+                    extra_read_dirs=self.sandbox_read_dirs,
+                    runtime_read_dirs=runtime_read_dirs,
+                    session_tmp_dir=scratch,
+                )
+                if policy.session_tmp_dir:
+                    virtual = bash_sandbox.detect_mechanism() == bash_sandbox.MECHANISM_BWRAP
+                    invocation_env = {**(invocation_env or {}), "TMPDIR": "/tmp" if virtual else policy.session_tmp_dir}
                 argv = bash_sandbox.wrap_argv(argv, policy)
-            except bash_sandbox.SandboxUnavailableError as e:
+            except (bash_sandbox.SandboxUnavailableError, OSError) as e:
                 return FuncToolResult(success=0, error=f"Sandbox wrapping failed; command NOT executed: {e}")
         try:
             if output_dir is not None:
@@ -340,6 +349,8 @@ class BashTool:
         py = sys.executable or shutil.which("python3")
         if py:
             parts.append(f'python() {{ {shlex.quote(py)} "$@"; }}')
+        if self._sandbox_active() and (cli := bash_sandbox.trusted_datus_cli()):
+            parts.append(f'datus() {{ {shlex.quote(str(cli))} "$@"; }}')
         return "; ".join(parts) + "; "
 
     def _build_spawn_argv(self, command: str) -> List[str]:

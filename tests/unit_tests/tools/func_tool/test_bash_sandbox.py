@@ -504,3 +504,90 @@ class TestPolicyImmutability:
         policy = make_policy(workspace)
         with pytest.raises(AttributeError):
             policy.cwd = "/elsewhere"
+
+
+def test_session_tmp_precedes_workspace_mount(monkeypatch, workspace, tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
+    policy = build_policy(SandboxSettings(mode="strict"), workspace, session_tmp_dir=scratch)
+    argv = build_bwrap_prefix(policy)
+    mounts = [argv[i : i + 3] for i, arg in enumerate(argv) if arg == "--bind"]
+    assert mounts.index(["--bind", str(scratch), "/tmp"]) < mounts.index(["--bind", str(workspace), str(workspace)])
+    assert ["--bind", str(scratch), str(scratch)] not in mounts
+    assert argv[argv.index("/var/tmp") - 1] == "--tmpfs"
+    assert os.path.realpath("/tmp") not in policy.writable_roots
+
+
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+def test_builtin_skills_granted_read_only(workspace, mode):
+    from datus.tools.func_tool.fs_path_policy import _builtin_skills_root
+
+    skills = _builtin_skills_root()
+    assert skills.is_dir()
+    policy = build_policy(SandboxSettings(mode=mode), workspace)
+    assert any(skills.is_relative_to(root) for root in policy.readable_roots)
+    assert str(skills) not in policy.writable_roots
+
+
+@pytest.mark.parametrize("under_workspace", [True, False])
+def test_explicit_nested_read_grant_fails_closed(tmp_path, workspace, under_workspace):
+    writable = workspace if under_workspace else tmp_path / "shared"
+    nested = writable / "readonly"
+    nested.mkdir(parents=True)
+    with pytest.raises(SandboxUnavailableError, match="read-only"):
+        build_policy(
+            SandboxSettings(allow_read=[str(nested)], allow_write=[] if under_workspace else [str(writable)]), workspace
+        )
+
+
+def test_scratch_is_private_and_cleanup_never_follows_links(tmp_path, monkeypatch):
+    import time
+
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    stale = root / ("a" * 64)
+    stale.mkdir(mode=0o700)
+    outside = tmp_path / "keep"
+    outside.mkdir()
+    (outside / "data").write_text("keep")
+    (stale / "link").symlink_to(outside)
+    (root / ("b" * 64)).symlink_to(outside)
+    old = time.time() - 90000
+    os.utime(stale, (old, old))
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+    assert scratch.parent == root
+    assert scratch.stat().st_mode & 0o777 == 0o700
+    assert not stale.exists()
+    assert (outside / "data").read_text() == "keep"
+    assert scratch == bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+    assert scratch != bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "two")
+    scratch.rmdir()
+    scratch.symlink_to(outside)
+    with pytest.raises(OSError):
+        bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+
+
+def test_private_tmp_mount_with_bounded_var_tmp(monkeypatch):
+    monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
+    monkeypatch.setattr(bash_sandbox, "_supports_tmpfs_size", lambda exe: True)
+    workspace = "/tmp/pytest/project"
+    scratch = "/tmp/local/session"
+    policy = SandboxPolicy(
+        cwd=workspace, writable_roots=(workspace, scratch), readable_roots=(), session_tmp_dir=scratch
+    )
+    args = build_bwrap_prefix(policy)
+    start = args.index(scratch) - 1
+    assert args[start : start + 10] == [
+        "--bind",
+        scratch,
+        "/tmp",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/var/tmp",
+        "--bind",
+        workspace,
+        workspace,
+    ]

@@ -519,3 +519,43 @@ class TestBuiltinSkillBundle:
         resolved = classify_path(str(target), root_path=tmp_path, datus_home=tmp_path / "nohome")
 
         assert resolved.zone is PathZone.EXTERNAL
+
+
+def test_virtual_tmp_respects_existing_mounts(project, tmp_path):
+    scratch = tmp_path / "scratch"
+    archive = tmp_path / "archive"
+    shared = tmp_path / "shared"
+    kwargs = dict(
+        root_path=project,
+        session_tmp_dir=scratch,
+        session_data_dir=archive,
+        allowlist=PathAllowlist(read=(shared,)),
+        map_virtual_tmp=True,
+    )
+    mapped = classify_path("/tmp/data", **kwargs)
+    assert (mapped.zone, mapped.resolved, mapped.display) == (PathZone.SESSION_TMP, scratch / "data", "/tmp/data")
+    assert classify_path("/tmp", **kwargs).resolved == scratch
+    assert classify_path("/tmp2/file", **kwargs).zone == PathZone.EXTERNAL
+    assert classify_path("/tmp/../etc/passwd", **kwargs).zone == PathZone.HIDDEN
+    assert classify_path(str(project / "file"), **kwargs).zone == PathZone.INTERNAL
+    for anchor in (archive, shared):
+        result = classify_path(str(anchor / "file"), **kwargs)
+        assert result.zone == PathZone.WHITELIST and result.read_only
+    kwargs["map_virtual_tmp"] = False
+    assert classify_path("/tmp/data", **kwargs).zone == PathZone.EXTERNAL
+    assert classify_path(str(scratch / "data"), **kwargs).zone == PathZone.SESSION_TMP
+
+
+def test_real_mounts_under_virtual_tmp_keep_their_own_zones(tmp_path):
+    base = Path("/tmp/datus-mount-test")
+    kwargs = dict(
+        root_path=base / "project",
+        session_data_dir=base / "archive",
+        session_tmp_dir=tmp_path / "private",
+        allowlist=PathAllowlist.from_dict({"allow_write": str(base / "shared")}),
+        map_virtual_tmp=True,
+    )
+    assert classify_path(str(base / "project/out"), **kwargs).zone == PathZone.INTERNAL
+    assert classify_path(str(base / "archive/out"), **kwargs).read_only
+    assert classify_path(str(base / "shared/out"), **kwargs).zone == PathZone.WHITELIST
+    assert classify_path(str(base / "project-other/out"), **kwargs).zone == PathZone.SESSION_TMP

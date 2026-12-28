@@ -3590,6 +3590,7 @@ class AgenticNode(Node):
                 # at execute time. Returns None until a session id exists → the
                 # tool falls back to in-memory truncation.
                 output_dir_provider=self._bash_output_dir,
+                session_tmp_dir_provider=self._session_tmp_dir,
                 # Shared mutable settings: /sandbox on|off flips ``enabled`` on
                 # the AgentConfig object and this tool sees it next call.
                 sandbox_settings=getattr(self.agent_config, "bash_sandbox", None),
@@ -3600,6 +3601,19 @@ class AgenticNode(Node):
         except Exception as e:
             logger.error(f"Failed to setup bash tool: {e}")
             self.bash_tool = None
+
+    def _session_tmp_dir(self) -> Optional[Path]:
+        """Resolve at use time so relocation, child identities and sandbox toggles take effect."""
+        from datus.tools.func_tool import bash_sandbox
+
+        settings = getattr(self.agent_config, "bash_sandbox", None)
+        if not getattr(self, "session_id", None) or getattr(settings, "enabled", False) is not True:
+            return None
+        if not bash_sandbox.is_available():
+            return None
+        return bash_sandbox.session_tmp_dir(
+            Path(self.agent_config.project_root), Path(self.session_manager.session_dir), self.session_id
+        )
 
     def _bash_output_dir(self) -> Optional[Path]:
         """Session data dir for bash output offload, or None if unavailable.
@@ -4749,6 +4763,7 @@ class AgenticNode(Node):
             path_allowlist = self._configured_filesystem_allowlist()
         kwargs.setdefault("report_search_paths", getattr(self.agent_config, "_client_source", None) != "vscode")
         kwargs.setdefault("read_only", type(self).FILESYSTEM_READ_ONLY)
+        kwargs.setdefault("session_tmp_dir_provider", self._session_tmp_dir)
         kwargs.setdefault("path_allowlist_provider", lambda: self._with_loaded_skill_roots(path_allowlist))
         return (tool_cls or FilesystemFuncTool)(
             root_path=root_path,
@@ -4839,6 +4854,7 @@ class AgenticNode(Node):
                 datus_home=_Path(path_manager.datus_home),
                 strict=self._resolve_filesystem_strict(),
                 session_data_dir=session_data_dir,
+                session_tmp_dir_provider=self._session_tmp_dir,
                 allowlist=self._resolve_filesystem_allowlist(),
                 allowlist_provider=self._resolve_filesystem_allowlist,
             )

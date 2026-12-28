@@ -509,8 +509,11 @@ def test_prepare_reports_malformed_shell_syntax(monkeypatch, command, message):
 @pytest.mark.parametrize(
     "command,message",
     [
-        ("datus hello run | datus hello inspect", "only one plugin CLI"),
-        ("datus hello run; datus hello inspect", "only one plugin CLI"),
+        ("datus hello run | datus world inspect", "same plugin"),
+        ("datus hello run; datus hello --config other.yml inspect", "--config"),
+        ("command datus hello run", "directly"),
+        ("command -p datus hello run", "directly"),
+        ("env datus hello run", "directly"),
         ("echo $(datus hello run)", "command substitution"),
         ('echo "$(datus hello run)"', "command substitution"),
         ("echo `datus hello run`", "command substitution"),
@@ -558,7 +561,13 @@ def test_prepare_non_datus_command_is_ignored():
 
 
 @pytest.mark.parametrize(
-    ("program", "args"), [("ls", "-d 'site packages/datus'"), ("grep", "-rl weekday 'site packages/datus'")]
+    ("program", "args"),
+    [
+        ("ls", "-d 'site packages/datus'"),
+        ("grep", "-rl weekday 'site packages/datus'"),
+        ("file", "'site packages/datus'"),
+        ("stat", "'site packages/datus'"),
+    ],
 )
 def test_directory_operands_use_only_the_standard_utility(tmp_path, program, args):
     directory = tmp_path / "site packages" / "datus"
@@ -675,11 +684,11 @@ def test_bash_command_list_scopes_context_to_plugin_command(monkeypatch, tmp_pat
     sibling = 'python -c \'import os; print("sibling=" + str(bool(os.environ.get("DATUS_PLUGIN_RUNTIME_CONTEXT"))))\''
     (workspace / "packages" / "datus").mkdir(parents=True)
     result = tool.bash(
-        f"cd 'packages/datus' && datus hello run > plugin.txt && {sibling} && cd ../.. && grep -r plugin packages/datus"
+        f"cd 'packages/datus' && datus hello run > plugin.txt && {sibling} && datus hello inspect && cd ../.. && grep -r plugin packages/datus"
     )
 
     assert result.success == 1
-    assert "plugin=True" in result.result
+    assert result.result.count("plugin=True") == 2
     assert "sibling=False" in result.result
 
 
@@ -788,3 +797,44 @@ def test_invalid_managed_logging_has_a_payload_free_error(settings):
     with pytest.raises(runtime_context.PluginRuntimeContextError, match="logging settings are invalid") as error:
         runtime_context.PluginRuntimeContext.decode(encoded)
     assert "private-value" not in str(error.value)
+
+
+@pytest.mark.parametrize("separator", [" | ", "; ", " && ", "\n"])
+def test_managed_chain_prefixes_only_plugin_commands(monkeypatch, tmp_path, separator):
+    monkeypatch.setattr(runtime_context, "_resolve_plugin_path", lambda config, name: tmp_path)
+    cmd = f"datus -h; datus hello datasets -h{separator}datus hello databases -h; datus --help"
+    prepared = runtime_context.prepare_plugin_invocation(cmd, _Config())
+    prefix = f'{_CTX}="${{V}}" '
+    assert _normalized_command(prepared) == _expected(
+        f"datus -h; {prefix}datus hello datasets -h{separator}{prefix}datus hello databases -h; datus --help"
+    )
+    assert prepared.sandbox_read_dirs == [str(tmp_path)]
+
+
+def test_managed_chain_rejects_different_profiles(monkeypatch):
+    monkeypatch.setattr(runtime_context, "_resolve_plugin_path", lambda config, name: None)
+
+    class Config(_Config):
+        def get_plugin_profile(self, name, profile=None):
+            return {"name": profile}
+
+    with pytest.raises(runtime_context.PluginRuntimeContextError, match="same plugin"):
+        runtime_context.prepare_plugin_invocation(
+            "datus hello --profile dev list; datus hello --profile prod list", Config()
+        )
+
+
+@pytest.mark.parametrize("lookup", ["which", "type", "command -v", "command -V"])
+def test_managed_lookup_uses_real_utility(tmp_path, lookup):
+    exe = tmp_path / "datus"
+    exe.write_text("#!/bin/sh\necho unexpected")
+    exe.chmod(0o755)
+    tool = BashTool(
+        str(tmp_path),
+        ["*"],
+        extra_env={"PATH": f"{os.defpath}:{tmp_path}"},
+        execution_context_provider=lambda cmd: runtime_context.prepare_plugin_invocation(cmd, _Config()),
+    )
+    result = tool.bash(f"{lookup} datus")
+    assert result.success == 1
+    assert str(exe) in result.result

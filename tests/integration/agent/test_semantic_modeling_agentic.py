@@ -184,6 +184,18 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     config = _deterministic_dosi_config(tmp_path, monkeypatch)
     node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
 
+    # Temporary input can inform authoring but must not become a model or a lock target.
+    scratch = tmp_path / "session-input"
+    scratch.mkdir()
+    (scratch / "input.yml").write_text("name: orders")
+    files = node._make_filesystem_tool(session_tmp_dir_provider=lambda: scratch, strict=True)
+    reference = str(scratch / "input.yml")
+    assert files.read_file(reference).result == "name: orders"
+    refused = files.edit_file(reference, "orders", "rewritten")
+    assert refused.success == 0 and "Read-only" in refused.error
+    assert list(scratch.iterdir()) == [scratch / "input.yml"]
+    assert (scratch / "input.yml").read_text() == "name: orders"
+
     target = "subject/semantic_models/orders/orders_model.yml"
     dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(
         target, json.dumps([_orders_dataset()]), create_model_name="orders_model"

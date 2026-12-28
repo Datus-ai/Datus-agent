@@ -1117,3 +1117,89 @@ class TestConcurrentMutationsDoNotLoseUpdates:
         with path_mutation_lock(target):
             gc.collect()
             assert str(target.resolve()) in artifact_file._ARTIFACT_LOCKS
+
+
+@pytest.fixture
+def scratch_tool(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return FilesystemFuncTool(
+        root_path=str(workspace), strict=True, session_tmp_dir=scratch, map_virtual_tmp=True
+    ), scratch
+
+
+def test_session_tmp_round_trip(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch.parent / ".gitignore").write_text("*.txt\n")
+    path = "/tmp/sub/file.txt"
+    assert tool.write_file(path, "needle").success == 1
+    assert (scratch / "sub/file.txt").read_text() == "needle"
+    assert tool.read_file(path).result == "needle"
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == [path]
+    assert tool.grep("needle", "/tmp/sub").result["matches"] == [{"file": path, "line": 1, "content": "needle"}]
+    assert tool.grep("needle", path).result["matches"][0]["file"] == path
+    assert tool.edit_file(path, "needle", "changed").success == 1
+    assert tool.read_file(path, limit=1).result == "1: changed"
+    assert tool.delete_file(path).success == 1
+    assert not (scratch / "sub/file.txt").exists()
+    assert tool.glob("*.txt", "/tmp").result["searched_path"] == "/tmp"
+    error = tool.grep("needle", path).error
+    assert path in error and str(scratch) not in error
+
+
+@pytest.mark.parametrize("kind", ["passwd", "workspace", "parent", "fifo", "inside"])
+def test_scratch_links_and_special_files_rejected(scratch_tool, kind):
+    import os
+
+    tool, scratch = scratch_tool
+    private = tool.workspace_root / "private"
+    private.write_text("secret")
+    link = scratch / "leak"
+    if kind == "fifo":
+        os.mkfifo(link)
+    elif kind == "inside":
+        (scratch / "own").write_text("local")
+        link.symlink_to(scratch / "own")
+    else:
+        link.symlink_to({"passwd": Path("/etc/passwd"), "workspace": private, "parent": private.parent}[kind])
+    suffix = "leak/private" if kind == "parent" else "leak"
+    for path in ("/tmp/" + suffix, str(scratch / suffix)):
+        results = [tool.read_file(path), tool.read_image(path), tool.grep(".", path), tool.glob("*", path)]
+        if kind != "passwd":
+            results.extend(
+                [tool.write_file(path, "bad"), tool.edit_file(path, "secret", "bad"), tool.delete_file(path)]
+            )
+        for result in results:
+            assert result.success == 0 and "/tmp/" + suffix in result.error
+            assert str(scratch) not in result.error
+    assert private.read_text() == "secret"
+    assert not any("leak" in name for name in tool.glob("**/*", "/tmp").result["files"])
+    assert tool.grep("secret", "/tmp").result["matches"] == []
+
+
+def test_session_tmp_respects_read_only_nodes(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "test").write_text("original")
+    tool.read_only = True
+    assert tool.read_file("/tmp/test").result == "original"
+    assert tool.write_file("/tmp/test", "new").success == 0
+    assert tool.edit_file("/tmp/test", "original", "new").success == 0
+    assert tool.delete_file("/tmp/test").success == 0
+    assert (scratch / "test").read_text() == "original"
+
+
+def test_scratch_walk_uses_only_local_regular_ignore_files(scratch_tool):
+    tool, scratch = scratch_tool
+    folder = scratch / "a/b/c"
+    folder.mkdir(parents=True)
+    (folder / "found.txt").write_text("hit")
+    (folder / "ignore.txt").write_text("hit")
+    (scratch / ".gitignore").write_text("ignore.txt\n")
+    (scratch.parent / ".gitignore").write_text("*.txt\n")
+    (folder / ".gitignore").symlink_to(scratch.parent / ".gitignore")
+    assert tool.glob("*.txt", "/tmp/a/b/c").result["files"] == ["/tmp/a/b/c/found.txt"]
+    assert tool.grep("hit", "/tmp", include="*.txt").result["matches"] == [
+        {"file": "/tmp/a/b/c/found.txt", "line": 1, "content": "hit"}
+    ]

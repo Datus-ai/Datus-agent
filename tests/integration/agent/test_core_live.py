@@ -167,6 +167,12 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
     loaded, message, content = SkillManager(agent_config=live_product).load_skill("order-check", "chat")
     assert loaded, message
     assert "select sum(amount) from orders" in content.lower()
+    # The same session must be able to inspect the skill from the shell and the file tool.
+    skill = ".datus/skills/order-check/SKILL.md"
+    inspected = node.bash_tool.bash(f"command -v python && grep -i 'SELECT SUM(amount) FROM orders' {skill}")
+    assert inspected.success == 1, inspected.error
+    assert "select sum(amount) from orders" in inspected.result.lower()
+    assert node.filesystem_func_tool.read_file(skill).result == Path(skill).read_text()
 
 
 @pytest.mark.asyncio

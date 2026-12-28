@@ -906,3 +906,33 @@ class TestBashToolStrictEnv:
         result = tool.bash('echo "[${DATUS_TEST_SECRET:-absent}]"')
         assert result.success == 1
         assert "[sk-still-here]" in result.result
+
+
+@pytest.mark.parametrize("mechanism", ["bwrap", "seatbelt"])
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+def test_sandbox_uses_sibling_cli_and_private_tmp(tmp_path, temp_workspace, monkeypatch, mechanism, mode):
+    bin_dir = tmp_path / "trusted bin"
+    bin_dir.mkdir()
+    exe = bin_dir / "datus"
+    exe.write_text('#!/bin/sh\nprintf "trusted %s %s" "$1" "$TMPDIR"')
+    exe.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: mechanism)
+
+    def wrap(argv, policy):
+        assert str(scratch) in policy.writable_roots
+        assert str(bin_dir) not in policy.readable_roots
+        return argv
+
+    monkeypatch.setattr(bash_sandbox, "wrap_argv", wrap)
+    tool = BashTool(
+        str(temp_workspace),
+        ["*"],
+        sandbox_settings=bash_sandbox.SandboxSettings(enabled=True, mode=mode),
+        session_tmp_dir_provider=lambda: scratch,
+    )
+    result = tool.bash("datus --help")
+    assert result.success == 1
+    assert result.result.strip() == f"trusted --help {'/tmp' if mechanism == 'bwrap' else scratch}"
