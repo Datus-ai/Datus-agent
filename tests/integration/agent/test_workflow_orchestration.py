@@ -30,6 +30,7 @@ import pytest
 from datus.agent.workflow_runner import WorkflowRunner
 from datus.schemas.action_history import ActionHistoryManager, ActionStatus
 from datus.schemas.node_models import SqlTask
+from datus.tools.func_tool.database import DBFuncTool
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -135,3 +136,14 @@ class TestWorkflowOrchestrationRealLLM:
         assert final_completion.output.get("workflow_saved") is True, (
             f"Completed workflow should be persisted, output: {final_completion.output}"
         )
+
+        tool = DBFuncTool(agent_config=nightly_agent_config, read_only=True)
+        try:
+            ddl = tool.get_table_ddl("schools")
+            assert ddl.success == 1, ddl.error
+            assert ddl.result["table_name"] == "schools"
+            definition = ddl.result["definition"].strip()
+            assert definition.startswith("CREATE TABLE schools")
+            assert "CDSCode" in definition and "County" in definition
+        finally:
+            tool.close()
