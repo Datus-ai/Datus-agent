@@ -84,7 +84,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "Read-only exploration of the project's existing data sources, available knowledge indexes, "
         "and workspace files within the agent's configured scope. It has no separate hidden knowledge store, "
         "no semantic-layer metric execution tools (list_metrics, get_metric, query_metrics), "
-        "and no tools to run Bash or Python or write files.\n"
+        "and no built-in tools to run Bash or Python or write files.\n"
         "  Follow explicit workflow and delegation instructions, including those in plan mode and skill workflows. "
         "Use Explore for a focused, bounded investigation across multiple tables, domains, or directories, "
         "or for a fresh read-only lookup after new knowledge has been indexed. "

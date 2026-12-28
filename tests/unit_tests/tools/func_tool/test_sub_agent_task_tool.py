@@ -786,7 +786,7 @@ class TestBuildTaskDescription:
         assert "File" in desc
         assert "no separate hidden knowledge store" in desc
         assert "no semantic-layer metric execution tools (list_metrics, get_metric, query_metrics)" in desc
-        assert "no tools to run Bash or Python or write files" in desc
+        assert "no built-in tools to run Bash or Python or write files" in desc
         assert "Ordinary data questions and focused lookups can stay in the current agent" in desc
         assert "Returns JSON with {response, tokens_used}." in desc
 
