@@ -6,6 +6,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -450,3 +451,36 @@ def test_model_only_publication_cannot_skip_an_unavailable_mapping(draft):
         assert foreign.read_bytes() == original
     finally:
         coordinated.close()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_bundle_diagnostics_only_show_project_paths(draft, monkeypatch, failure):
+    from datus.tools.semantic_tools.dosi.engine import EngineHandle
+
+    get = EngineHandle.get
+
+    def diagnostic(handle):
+        path = handle._config.semantic_model_path
+        if failure:
+            raise ValueError(f"Cannot load {path}")
+        native = get(handle)
+        return SimpleNamespace(warnings=[f"Check {path}"], describe=native.describe)
+
+    monkeypatch.setattr(EngineHandle, "get", diagnostic)
+    mapping = "subject/ontology/Sales.mapping.json"
+    if failure:
+        with pytest.raises(ValueError, match="Cannot load subject/semantic_models/warehouse/sales.yaml"):
+            draft.inspect(_files(), mapping)
+    else:
+        result = draft.inspect(_files(), mapping)
+        assert result["warnings"] == ["Check subject/semantic_models/warehouse/sales.yaml"]
+        assert "datus-bundle-validation-" not in json.dumps(result)
+
+
+def test_missing_draft_input_reports_the_logical_filename(draft):
+    name = "subject/semantic_models/warehouse/sales.yaml"
+    (draft.root / name).unlink()
+    with pytest.raises(OSError) as failure:
+        draft.inspect(_files(), "subject/ontology/Sales.mapping.json")
+    assert name in str(failure.value)
+    assert str(draft.root) not in str(failure.value)

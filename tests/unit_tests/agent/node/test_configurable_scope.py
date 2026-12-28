@@ -460,3 +460,80 @@ def test_runtime_subject_filter_reaches_real_rag_reads_inside_a_parent_override(
         with scope.activate():
             assert {row["name"] for row in search()} == {"Allowed"}
         assert {row["name"] for row in search()} == {"Allowed", "Private"}
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_reference_search_stays_in_one_read_only_root(real_agent_config, tmp_path, semantic):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    scope = _scope(real_agent_config, {"datasource": real_agent_config.current_datasource})
+    skill, other = tmp_path / "selected", tmp_path / "other"
+    skill.mkdir()
+    other.mkdir()
+    scope.host_read_roots = (skill, other)
+    rule = skill / "rule.md"
+    rule.write_text("fiscal quarter")
+    (other / "private.md").write_text("private quarter")
+    (skill / "escape").symlink_to(other, target_is_directory=True)
+    draft = SemanticAuthoringDraft(scope) if semantic else None
+    try:
+        fs = (
+            ScopedSemanticFilesystem(
+                execution_scope=draft.filesystem_scope, reference_scope=scope, root_path=str(draft.root), strict=True
+            )
+            if draft
+            else _filesystem(scope)
+        )
+        for method in ("glob", "grep"):
+            scope.require_tool_scope(f"filesystem_tools.{method}", {"path": str(skill)})
+        assert fs.glob("**/*.md", str(skill)).result["files"] == [str(rule)]
+        assert [row["file"] for row in fs.grep("quarter", str(skill)).result["matches"]] == [str(rule)]
+        assert fs.read_file(str(rule)).result == "fiscal quarter"
+        assert not fs.read_file(str(skill / "escape/private.md")).success
+        assert not scope.allows_file(rule)
+        scope.prepare(ScopedContext(project_files=[]))
+        assert fs.glob("**/*.md", str(skill)).result["files"] == [str(rule)]
+        for tool, key in (
+            ("filesystem_tools.edit_file", "path"),
+            ("db_tools.load_file_as_table", "file_path"),
+            ("db_tools.export_query", "output_file"),
+            ("semantic_tools.upsert_osi_metrics", "path"),
+        ):
+            with pytest.raises(DatusException, match="100006"):
+                scope.require_tool_scope(tool, {key: str(rule)})
+        assert not fs.write_file(str(rule), "modified").success
+        assert rule.read_text() == "fiscal quarter"
+    finally:
+        if draft:
+            draft.close()
+
+
+@pytest.mark.parametrize("method", ["glob", "grep"])
+def test_draft_search_feedback_uses_logical_paths(real_agent_config, method):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    scope = _scope(
+        real_agent_config, {"datasource": real_agent_config.current_datasource, "project_files": ["subject/**"]}
+    )
+    draft = SemanticAuthoringDraft(scope)
+    try:
+        fs = ScopedSemanticFilesystem(
+            execution_scope=draft.filesystem_scope, reference_scope=scope, root_path=str(draft.root), strict=True
+        )
+        search = getattr(fs, method)
+        failed = search("missing", "subject/missing")
+        assert not failed.success
+        assert "subject/missing" in failed.error
+        assert str(draft.root) not in failed.error
+        (draft.root / "subject").mkdir(exist_ok=True)
+        assert search("absent", "subject").result["searched_path"] == "subject"
+        for tool, field in (
+            ("filesystem_tools.read_file", "path"),
+            ("filesystem_tools.edit_file", "path"),
+            ("semantic_tools.upsert_osi_metrics", "path"),
+            ("semantic_tools.validate_semantic", "semantic_model_file"),
+        ):
+            with pytest.raises(DatusException, match="100006"):
+                scope.require_tool_scope(tool, {field: str(draft.root / "subject/model.yml")})
+    finally:
+        draft.close()

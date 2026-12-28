@@ -63,6 +63,7 @@ from datus.tools.semantic_tools.paging import (
     METRIC_CATALOG_PAGE_SIZE,
     metric_catalog_paging,
 )
+from datus.tools.semantic_tools.public_paths import SemanticPaths
 from datus.utils.compress_utils import DataCompressor
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -819,6 +820,7 @@ class SemanticTools:
         self._path_allowed = path_allowed
         self._artifact_live_path = artifact_live_path
         self._live_project_root = live_project_root
+        self._paths = SemanticPaths(getattr(agent_config, "project_root", None), live_project_root)
         self._target_revision_provider = target_revision_provider
         self._authoring_precondition = authoring_precondition
         self._warehouse_dry_run_provider = warehouse_dry_run_provider
@@ -1610,7 +1612,7 @@ class SemanticTools:
             logger.info("Loaded Dosi runtime for datasource %s", datasource)
         except Exception as e:
             logger.warning("Failed to load Dosi runtime: %s", e)
-            self._runtime_load_error = str(e)
+            self._runtime_load_error = self._paths.diagnostic(str(e))
             self._runtime = None
             self._runtime_context_key = None
         return self._runtime
@@ -1789,21 +1791,22 @@ class SemanticTools:
             return {"code": "ambiguous_semantic_catalog"}
         return None
 
-    @staticmethod
-    def _semantic_failure(tool_name: str, exc: Exception) -> FuncToolResult:
+    def _semantic_failure(self, tool_name: str, exc: Exception) -> FuncToolResult:
         """A failed tool call that keeps the engine's structured retry payload."""
         payload = getattr(exc, "payload", None)
         if payload is not None and getattr(payload, "error_type", None) == "semantic_validation_error":
-            data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+            data = self._paths.diagnostics(payload.model_dump() if hasattr(payload, "model_dump") else dict(payload))
             return FuncToolResult(
                 success=0,
-                error=getattr(payload, "message", "") or f"{tool_name} validation failed",
+                error=data.get("message") or f"{tool_name} validation failed",
                 result=data,
             )
         logger.warning(f"{tool_name} failed: {exc}")
         info = getattr(exc, "execution_info", None)
         return FuncToolResult(
-            success=0, error=f"{tool_name} failed: {exc}", result={"execution_info": info} if info else None
+            success=0,
+            error=f"{tool_name} failed: {self._paths.diagnostic(str(exc))}",
+            result={"execution_info": info} if info else None,
         )
 
     @tool_contract(access="read", direct_call=True)
@@ -2056,7 +2059,7 @@ class SemanticTools:
             logger.error(f"Error listing metrics: {e}")
             return FuncToolResult(
                 success=0,
-                error=f"Failed to list metrics: {str(e)}",
+                error=f"Failed to list metrics: {self._paths.diagnostic(str(e))}",
                 result=self._catalog_error(e),
             )
 
@@ -2253,7 +2256,9 @@ class SemanticTools:
                 )
             logger.error(f"Error describing metric {name}: {e}")
             return FuncToolResult(
-                success=0, error=f"Failed to get metric detail: {str(e)}", result=self._catalog_error(e, runtime)
+                success=0,
+                error=f"Failed to get metric detail: {self._paths.diagnostic(str(e))}",
+                result=self._catalog_error(e, runtime),
             )
 
         try:
@@ -2284,7 +2289,7 @@ class SemanticTools:
             detail = _run_async(runtime.describe_metric(name))
             dimensions = _run_async(runtime.get_dimensions(metric_name=name, path=path))
         except Exception as e:
-            return FuncToolResult(success=0, error=f"Failed to get metric detail: {str(e)}")
+            return FuncToolResult(success=0, error=f"Failed to get metric detail: {self._paths.diagnostic(str(e))}")
         record = {key: value for key, value in detail.items() if key not in ("measures", "explicit_measure")}
         try:
             subject_path = self._metric_subject_paths(None, include_hidden=True).get(normalize_metric_name(name))
@@ -2362,7 +2367,7 @@ class SemanticTools:
             message = getattr(payload, "message", None) or str(e)
             if getattr(payload, "code", None) != "unknown_dataset":
                 logger.error(f"Error describing dataset {name}: {e}")
-            return FuncToolResult(success=0, error=message)
+            return FuncToolResult(success=0, error=self._paths.diagnostic(message))
         return FuncToolResult(success=1, result=render_dataset_detail(detail))
 
     @staticmethod
@@ -2779,13 +2784,15 @@ class SemanticTools:
             # Duck-typed so the tool layer stays decoupled from any specific runtime.
             payload = getattr(e, "payload", None)
             if payload is not None and getattr(payload, "error_type", None) == "semantic_validation_error":
-                data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+                data = self._paths.diagnostics(
+                    payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+                )
                 # Only where_needs_context says which condition and where it can go.
                 for key in ("condition", "parts"):
                     if not data.get(key):
                         data.pop(key, None)
                 logger.debug(f"query_metrics validation rejection: code={data.get('code')}")
-                message = getattr(payload, "message", "") or "query_metrics validation failed"
+                message = data.get("message") or "query_metrics validation failed"
                 if data.get("code") == "no_primary_time_dimension":
                     message = self._no_time_axis_message(runtime, metrics, data.get("metrics") or [])
                     data["message"] = message
@@ -2796,7 +2803,7 @@ class SemanticTools:
             logger.error(f"Error querying metrics: {e}")
             return FuncToolResult(
                 success=0,
-                error=f"Failed to query metrics: {str(e)}",
+                error=f"Failed to query metrics: {self._paths.diagnostic(str(e))}",
                 result={"execution_info": e.execution_info}
                 if getattr(e, "execution_info", None)
                 else self._catalog_error(e, runtime),
@@ -2989,7 +2996,9 @@ class SemanticTools:
             validation_metadata = getattr(validation_result, "metadata", None)
 
             # Serialize ValidationIssue objects to dicts
-            issues_data = [_serialize_validation_issue(issue) for issue in validation_result.issues]
+            issues_data = [
+                self._paths.diagnostics(_serialize_validation_issue(issue)) for issue in validation_result.issues
+            ]
 
             ignored_issues = []
             effective_issues = issues_data
@@ -3058,13 +3067,18 @@ class SemanticTools:
                         validation_metadata,
                         metric_names=validation_metric_names,
                     )
+            # Evidence above reads and hashes the actual artifact. Only the public
+            # result uses a path the caller can submit again through the live scope.
+            if path := result_payload.get("semantic_model_file"):
+                public = {**result_payload, "semantic_model_file": self._paths.public_path(path)}
+                return tool_result.model_copy(update={"result": public})
             return tool_result
 
         except Exception as e:
             logger.error(f"Error validating semantic config: {e}", exc_info=True)
             return FuncToolResult(
                 success=0,
-                error=f"Failed to validate semantic config: {str(e)}",
+                error=f"Failed to validate semantic config: {self._paths.diagnostic(str(e))}",
                 result=None,
             )
 
@@ -3312,18 +3326,20 @@ class SemanticTools:
         except Exception as e:  # noqa: BLE001 - reported to the model below
             payload = getattr(e, "payload", None)
             if payload is not None and getattr(payload, "error_type", None) == "semantic_validation_error":
-                data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+                data = self._paths.diagnostics(
+                    payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+                )
                 logger.debug("%s rejected the request: code=%s", tool_name, data.get("code"))
                 return FuncToolResult(
                     success=0,
-                    error=f"{data.get('code')}: {getattr(payload, 'message', '') or 'invalid request'}",
+                    error=f"{data.get('code')}: {data.get('message') or 'invalid request'}",
                     result=data,
                 )
             logger.error(f"{tool_name} failed: {e}")
             info = getattr(e, "execution_info", None)
             return FuncToolResult(
                 success=0,
-                error=f"{tool_name} failed: {e}",
+                error=f"{tool_name} failed: {self._paths.diagnostic(str(e))}",
                 result={"execution_info": info} if info else None,
             )
         # As query_metrics: a scope the host narrowed while the call ran wins,
