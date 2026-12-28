@@ -294,6 +294,8 @@ async def test_read_only_refuses_a_write_without_changing_data(product):
 @pytest.mark.asyncio
 async def test_large_tool_result_is_bounded_and_archived(product):
     config, server = product
+    config.bash_sandbox.enabled = True
+    config.bash_sandbox.mode = "strict"
     # Native catalog paging is visible at the real SDK/provider boundary.
     extra_table_count = 201  # Exceed the default 200-item page without a large catalog fixture.
     with sqlite3.connect(Path(config.project_root).parent / "sales.sqlite") as db:
@@ -305,6 +307,9 @@ async def test_large_tool_result_is_bounded_and_archived(product):
         )
     server.enqueue(tool_call("list_tables", {}), answer("The first catalog page was read."))
     node, _ = await run_chat(config, "Inspect the catalog.")
+    instructions = server.requests[0]["messages"][0]["content"]
+    assert f"Current session archive (read-only): `{node.filesystem_func_tool.session_data_dir}`" in instructions
+    assert "Bash sandbox (strict)" in instructions
     messages = [m for m in server.requests[-1]["messages"] if m.get("role") == "tool"]
     page = ast.literal_eval(messages[-1]["content"])["result"]
     assert len(page["items"]) == 200 and page["total"] >= extra_table_count and page["has_more"]

@@ -1801,27 +1801,38 @@ class AgenticNode(Node):
         from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
         from datus.tools.func_tool.fs_path_policy import PathZone
 
-        filesystem = getattr(self, "filesystem_func_tool", None)
-        if not isinstance(filesystem, FilesystemFuncTool):
-            return base_prompt
         names = self._visible_tool_names()
         readers = [name for name in ("read_file", "glob", "grep", "read_image") if name in names]
+        reader_list = ", ".join(f"`{name}`" for name in readers)
         can_write = bool(names & {"write_file", "edit_file"})
-        if not readers and not can_write:
-            return base_prompt
-
         agent_config = getattr(self, "agent_config", None)
+        vscode = getattr(agent_config, "_client_source", None) == "vscode"
+        bash = getattr(self, "bash_tool", None)
+        sandbox = getattr(bash, "sandbox_settings", None)
+        sandbox_line = ""
+        if "bash" in names and getattr(sandbox, "enabled", False):
+            cwd = "." if vscode else bash.workspace_root
+            sandbox_line = f"- Bash sandbox ({sandbox.mode}), writable working directory: `{cwd}`."
+            if readers:
+                sandbox_line += f" Use {reader_list} for session archives and skill references."
+
+        filesystem = getattr(self, "filesystem_func_tool", None)
+        if not isinstance(filesystem, FilesystemFuncTool) or not (readers or can_write):
+            return f"{base_prompt}\n\nFilesystem context:\n{sandbox_line}" if sandbox_line else base_prompt
+
         label = "Working directory (`.`, writable)" if can_write else "Working directory (`.`)"
         header = f"Filesystem context:\n- {label}"
         relative_paths = "Relative file paths start here."
-        if getattr(agent_config, "_client_source", None) == "vscode":
-            return f"{base_prompt}\n\n{header}. {relative_paths}"
+        if vscode:
+            return f"{base_prompt}\n\n{header}. {relative_paths}" + (f"\n{sandbox_line}" if sandbox_line else "")
 
         root = filesystem.workspace_root
         archive = filesystem.session_data_dir
         configured = self._configured_filesystem_allowlist()
         mounted = filesystem.configured_path_allowlist
         lines = [f"{header}: `{root}`. {relative_paths}"]
+        if sandbox_line:
+            lines.append(sandbox_line)
 
         listed = {root}
         project_root = getattr(agent_config, "project_root", None)
@@ -1841,10 +1852,10 @@ class AgenticNode(Node):
                     listed.add(project)
 
         if readers and archive is not None:
-            reader_list = ", ".join(f"`{name}`" for name in readers)
             lines.append(
                 f"- Current session archive (read-only): `{archive}`. "
-                f"Use {reader_list} to read it. Do not rely on `bash` to access it."
+                "Stores oversized tool inputs and outputs and compacted conversation history for this session. "
+                f"Use {reader_list} to read referenced archive files when needed. Do not rely on `bash` to access it."
             )
             listed.add(archive)
 
