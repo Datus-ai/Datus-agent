@@ -48,6 +48,8 @@ def _validate_title(question: str, output: str) -> str | None:
     title = unicodedata.normalize("NFC", output).strip().strip("\"'“”").strip()
     if not title or len(title) > 64 or len(title.splitlines()) != 1 or "\x00" in title:
         return None
+    if any(marker in title for marker in "*_`#"):
+        return None
 
     # Requiring source vocabulary also catches translations between languages
     # sharing a script. Keep non-Latin prose even when identifiers dominate.
