@@ -35,6 +35,8 @@ def test_title_preserves_question_language(question, title):
     "question,title",
     [
         ("用 SQL 分析 GMV", "GMV SQL"),
+        ("请解释订单转化率的计算公式", "订单转化率 = 已完成订单数 ÷ 访客数 × 100%"),
+        ("先月の売上を調べて", "先月の売上は増加しました"),
         ("分析销售趋势", "Sales trends"),
         ("分析销售趋势", "销售 Sales trends"),
         ("Show sales trends", "销售趋势"),

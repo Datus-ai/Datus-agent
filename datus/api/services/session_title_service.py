@@ -4,6 +4,7 @@
 """Best-effort, single-call labels for new HTTP conversations."""
 
 import asyncio
+import json
 import re
 import unicodedata
 from dataclasses import replace
@@ -56,8 +57,10 @@ def _validate_title(question: str, output: str) -> str | None:
     if not used or not used <= scripts or (scripts - {"LATIN"} and not used - {"LATIN"}):
         return None
     # A CJK title can join non-adjacent phrases without word separators.
-    # Check its script above, and check space-delimited vocabulary below.
+    # Reject invented content even when an answer uses the same script.
     if used & {"CJK", "HIRAGANA", "KATAKANA", "THAI", "KHMER", "MYANMAR", "LAO"}:
+        if any(ch.isalnum() and ch not in source for ch in title.casefold()):
+            return None
         words = re.findall(r"[a-z]+", title.casefold())
     else:
         words = re.findall(r"[^\W_]+", title.casefold())
@@ -89,7 +92,10 @@ async def generate_session_title(
                 ),
             )
             result = await model.generate_with_tools(
-                prompt=question,
+                prompt=(
+                    f"Question: {json.dumps(question, ensure_ascii=False)}\n"
+                    "Write only a short title copied from the question in its original language. Do not answer it."
+                ),
                 instruction=_INSTRUCTION,
                 tools=[],
                 max_turns=1,
