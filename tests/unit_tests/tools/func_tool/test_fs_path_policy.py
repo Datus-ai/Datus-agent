@@ -546,6 +546,17 @@ def test_virtual_tmp_respects_existing_mounts(project, tmp_path):
     assert classify_path(str(scratch / "data"), **kwargs).zone == PathZone.SESSION_TMP
 
 
+def test_scratch_in_read_only_allowlist_stays_read_only(project, tmp_path):
+    shared = tmp_path / "shared"
+    scratch = shared / "session"
+    allowlist = PathAllowlist(read=(shared,))
+    for path in (str(scratch / "note"), "/tmp/note"):
+        result = classify_path(
+            path, root_path=project, session_tmp_dir=scratch, map_virtual_tmp=True, allowlist=allowlist
+        )
+        assert result.resolved == scratch / "note" and result.read_only
+
+
 def test_real_mounts_under_virtual_tmp_keep_their_own_zones(tmp_path):
     base = Path("/tmp/datus-mount-test")
     kwargs = dict(

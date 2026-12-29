@@ -317,7 +317,7 @@ def classify_path(
         # follow unrelated host symlinks, or dereference a link planted by Bash.
         scratch = Path(session_tmp_dir)
         virtual = Path("/tmp")
-        anchors = [root_resolved, home_resolved / "skills", session_data_dir, builtin_skills]
+        anchors = [scratch, root_resolved, home_resolved / "skills", session_data_dir, builtin_skills]
         if allowlist:
             anchors.extend(allowlist.anchors())
         direct = expanded.is_relative_to(scratch)
@@ -330,9 +330,8 @@ def classify_path(
                 display = str(alias or scratch / rel)
                 if ".." in rel.parts:
                     return ResolvedPath(raw, expanded, PathZone.HIDDEN, display)
-                return ResolvedPath(
-                    raw, scratch / rel, PathZone.SESSION_TMP, display, session_tmp_dir=scratch, tmp_anchors=tmp_anchors
-                )
+                read_only = allowlist is not None and any(scratch.is_relative_to(a) for a in allowlist.read)
+                return ResolvedPath(raw, scratch / rel, PathZone.SESSION_TMP, display, read_only, scratch, tmp_anchors)
 
     resolved = expanded.resolve(strict=False)
 

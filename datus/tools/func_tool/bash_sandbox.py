@@ -328,7 +328,8 @@ def _under_system_read_root(path: Path) -> bool:
 def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> Path:
     """The session store contributes identity only. Never place scratch files there."""
     override = os.environ.get("DATUS_SESSION_SCRATCH_ROOT")
-    root = Path(override) if override else Path(tempfile.gettempdir()) / "datus-session-tmp"
+    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+    root = Path(override) if override else Path(tempfile.gettempdir()) / f"datus-session-tmp-{uid}"
     if not root.is_absolute():
         raise PermissionError("Session scratch root must be absolute")
     root = root.parent.resolve() / root.name
@@ -439,12 +440,13 @@ def build_policy(
     # Exact duplicates are intentional (e.g. Airflow DAG folders). A writable
     # ancestor would silently override a narrower explicit read-only grant.
     # Check missing paths too: a command could create them under the writable ancestor.
+    write_grants = set(writable) | {os.path.realpath(os.path.expanduser(str(p))) for p in settings.allow_write if p}
     explicit_reads = []
     for raw in settings.allow_read:
         if not raw:
             continue
         root = os.path.realpath(os.path.expanduser(str(raw)))
-        if root not in writable and any(Path(root).is_relative_to(parent) for parent in writable):
+        if root not in write_grants and any(Path(root).is_relative_to(parent) for parent in writable):
             raise SandboxUnavailableError(f"Explicit read-only root nested under a writable root: {root}")
         explicit_reads.append(root)
     runtime = [sys.prefix, sys.base_prefix]

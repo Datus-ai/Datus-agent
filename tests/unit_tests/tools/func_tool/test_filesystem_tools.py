@@ -1300,6 +1300,22 @@ def test_scratch_glob_non_directory_prefix_returns_no_matches(scratch_tool):
         assert result.success == 1 and result.result["files"] == []
 
 
+def test_scratch_results_round_trip_when_alias_hits_scratch_root(tmp_path):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s-") as directory:
+        scratch = Path(directory)
+        nested = scratch / scratch.name / "note.txt"
+        nested.parent.mkdir()
+        (scratch / "note.txt").write_text("outer note")
+        nested.write_text("inner note")
+        tool = FilesystemFuncTool(root_path=str(tmp_path), session_tmp_dir=scratch, map_virtual_tmp=True)
+        expected = {"/tmp/note.txt": "outer note", str(nested): "inner note"}
+        files = tool.glob("**/*.txt", "/tmp").result["files"]
+        assert {path: tool.read_file(path).result for path in files} == expected
+        assert {m["file"]: m["content"] for m in tool.grep("note", "/tmp").result["matches"]} == expected
+
+
 def test_scratch_results_round_trip_under_shadowed_mount(tmp_path):
     scratch = tmp_path / "scratch"
     scratch.mkdir()

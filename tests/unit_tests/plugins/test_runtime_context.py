@@ -832,7 +832,7 @@ def test_managed_lookup_uses_real_utility(tmp_path, lookup):
     tool = BashTool(
         str(tmp_path),
         ["*"],
-        extra_env={"PATH": f"{os.defpath}:{tmp_path}"},
+        extra_env={"PATH": f"{tmp_path}{os.pathsep}{os.defpath}"},
         execution_context_provider=lambda cmd: runtime_context.prepare_plugin_invocation(cmd, _Config()),
     )
     result = tool.bash(f"{lookup} datus")

@@ -150,8 +150,9 @@ class TestBuildPolicy:
         assert str(real_dir.resolve()) in policy.writable_roots
         assert str(link) not in policy.writable_roots
 
-    def test_missing_dirs_filtered_out(self, tmp_path, workspace):
-        missing = tmp_path / "does_not_exist"
+    @pytest.mark.parametrize("under_workspace", [False, True])
+    def test_missing_dirs_filtered_out(self, tmp_path, workspace, under_workspace):
+        missing = (workspace if under_workspace else tmp_path) / "dags"
         scratch = tmp_path / "scratch"
         scratch.mkdir()
         policy = build_policy(
@@ -620,6 +621,14 @@ def test_explicit_nested_read_grant_fails_closed(tmp_path, workspace, under_work
         build_policy(
             SandboxSettings(allow_read=[str(nested)], allow_write=[] if under_workspace else [str(writable)]), workspace
         )
+
+
+def test_default_scratch_root_uses_effective_uid(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATUS_SESSION_SCRATCH_ROOT", raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(os, "geteuid", lambda: 1234)
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert scratch.parent == tmp_path / "datus-session-tmp-1234"
 
 
 def test_scratch_is_private_and_cleanup_never_follows_links(tmp_path, monkeypatch):
