@@ -29,6 +29,7 @@ execution:
         - tests/unit_tests/cli/
         - tests/unit_tests/configuration/
         - tests/unit_tests/models/
+        - tests/unit_tests/observability/test_native_model_calls.py
         - tests/unit_tests/test_main.py
         - tests/unit_tests/tools/
         - tests/unit_tests/utils/
