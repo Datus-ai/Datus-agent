@@ -264,6 +264,22 @@ class TestExploreAgenticNodeTools:
         assert "Start with `list_subject_tree()`" not in prompt
         assert "call this first" not in prompt
 
+    def test_output_format_limits_knowledge_and_file_lookups(self, real_agent_config, mock_llm_create):
+        from datus.agent.node.explore_agentic_node import ExploreAgenticNode
+
+        node = ExploreAgenticNode(
+            node_id="test_explore_output",
+            description="Test Explore node",
+            node_type=NodeType.TYPE_EXPLORE,
+            agent_config=real_agent_config,
+            node_name="explore",
+        )
+        output = node._get_system_prompt().partition("## Output Format")[2]
+        assert "Return only the sections relevant to the assigned investigation" in output
+        assert "For a knowledge-only or file-only lookup, report matching references" in output
+        assert "or state that no matching evidence was found" in output
+        assert "without probing unrelated database tables" in output
+
 
 @pytest.mark.component
 @pytest.mark.llm_harness
