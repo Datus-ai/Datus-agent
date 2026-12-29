@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import uuid
@@ -502,7 +503,8 @@ async def test_mid_publication_collision_preserves_competing_file(tmp_path, monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("blocks", [False, True])
-async def test_turn_fork_preserves_only_referenced_pagination_snapshots(tmp_path, compact, blocks):
+@pytest.mark.parametrize("archived", [False, True])
+async def test_turn_fork_preserves_only_referenced_pagination_snapshots(tmp_path, compact, blocks, archived):
     manager = SessionManager(session_dir=str(tmp_path))
     root = Path(manager.session_dir)
     session = manager.get_session("source")
@@ -515,6 +517,9 @@ async def test_turn_fork_preserves_only_referenced_pagination_snapshots(tmp_path
         later = store.save("list_tables", ["future"], scope, {})
         first = list_page(rows, kept, 1, 0)
         output = json.dumps({"success": 1, "result": first})
+        if archived:
+            archive = ToolArchive("test", "source", base_dir=root / "source" / "data")
+            output = archive.archive(output, 1, "output")
         call = {"type": "function_call", "name": "list_tables", "call_id": "a", "arguments": "{}"}
         result = {"type": "function_call_output", "call_id": "a", "output": output}
         if blocks:
@@ -560,6 +565,92 @@ async def test_turn_fork_preserves_only_referenced_pagination_snapshots(tmp_path
             copied.read(kept, "list_tables", {"policy": "other"}, {})
     finally:
         ACTIVE_RESULT_STORE.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_turn_fork_keeps_legacy_result_and_only_retained_dump_rows(tmp_path):
+    manager = SessionManager(session_dir=str(tmp_path))
+    session = manager.get_session("source")
+    data = tmp_path / "source" / "data"
+    store = ToolResultStore(ToolArchive("test", "source", base_dir=data))
+    store.root.mkdir()
+    wire = json.dumps({"items": ["kept"]})
+    rid = hashlib.sha256(wire.encode()).hexdigest()
+    (store.root / f"{rid}.json").write_text(json.dumps({"sha256": rid}))
+    (store.root / f"{rid}.raw").write_text(wire)
+    legacy = {"result": {"extra": {"read_with": "read_tool_result", "result_id": rid}}}
+    await session.add_items(
+        [
+            turn(1)[0],
+            {"type": "function_call", "call_id": "a", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": legacy},
+            turn(1)[1],
+        ]
+    )
+    first = await session.get_items()
+    dump = data / "history_kept.jsonl"
+    dump.write_text("".join(json.dumps(row) + "\n" for row in first + turn(3)))
+    (data / "history_other.jsonl").write_text(json.dumps(turn(3)[0]))
+    await session.add_items(
+        [
+            turn(2)[0],
+            {
+                "type": "function_call",
+                "call_id": "b",
+                "name": "read_file",
+                "arguments": json.dumps({"path": str(dump)}),
+            },
+            {"type": "function_call_output", "call_id": "b", "output": "kept"},
+            turn(2)[1],
+            *turn(3),
+        ]
+    )
+    point = ForkPoint(2, str(uuid.uuid5(uuid.NAMESPACE_URL, "source:5")))
+    fork_session(manager, "source", "copy", "copy", fork_point=point)
+    manager.close_all_sessions()
+    manager.delete_session("source")
+
+    copied = tmp_path / "copy" / "data"
+    assert [json.loads(line) for line in (copied / dump.name).read_text().splitlines()] == first
+    assert not (copied / "history_other.jsonl").exists()
+    restored = ToolResultStore(SimpleNamespace(dir=copied)).recover_legacy(legacy)
+    assert json.loads(Path(restored["result"]["archive_path"]).read_text())["text"] == wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_child_fork_counts_runs_not_inserts_or_rejected_resumes(tmp_path, rejected):
+    manager = SessionManager(session_dir=str(tmp_path))
+    child = SessionManager(session_dir=str(tmp_path / "source"))
+    run = turn(1)
+    if not rejected:
+        run[1:1] = [
+            {"type": "function_call", "call_id": "t", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "t", "output": "ok"},
+            {"role": "user", "content": [{"type": "text", "text": "also include totals"}]},
+        ]
+    await child.get_session("nested").add_items(run + turn(2))
+    child.close_all_sessions()
+    calls = [
+        {"type": "function_call", "name": "task", "call_id": "a", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": {"success": 1, "result": {"session_id": "nested"}}},
+    ]
+    if rejected:
+        failure = {"session_id": "nested", "blocker_code": "table_target_unverified"}
+        calls.extend(
+            [
+                {"type": "function_call", "name": "task", "call_id": "b", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "b", "output": {"success": 0, "result": failure}},
+            ]
+        )
+    await manager.get_session("source").add_items([turn(1)[0], *calls, turn(1)[1], *turn(2)])
+    point = ForkPoint(1, str(uuid.uuid5(uuid.NAMESPACE_URL, "source:1")))
+    fork_session(manager, "source", "copy", "copy", fork_point=point)
+    manager.close_all_sessions()
+
+    copied = SessionManager(session_dir=str(tmp_path / "copy"))
+    assert await copied.get_session("nested").get_items() == run
+    copied.close_all_sessions()
 
 
 @pytest.mark.asyncio

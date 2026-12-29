@@ -4,6 +4,7 @@
 
 """Materialize a standalone, idle conversation, including pre-compaction history."""
 
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,6 @@ import shutil
 import sqlite3
 import stat
 import uuid
-from collections import Counter
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -22,8 +22,8 @@ from typing import Any
 from datus.models.history_archive import (
     HISTORY_REWRITE_KEY,
     HISTORY_VERSION_KEY,
-    TASK_CHILD_UNAVAILABLE,
     HistoryArchive,
+    _archived_task_output,
     _starts_implicit_run,
     _tool_events,
     task_child_session_id,
@@ -32,8 +32,10 @@ from datus.models.history_archive import (
 from datus.models.session_manager import SESSION_DISPLAY_NAME_KEY, SessionManager, _open_sqlite
 from datus.models.sqlite_session import SESSION_META_TABLE, SESSION_TITLE_KEY, DatusSQLiteSession
 from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY
+from datus.utils.image_content import replace_images
 from datus.utils.result_pagination import SnapshotStore
-from datus.utils.tool_result_store import parse_result
+from datus.utils.tool_archive import is_archived_output
+from datus.utils.tool_result_store import _RESULT_ID, parse_result
 
 
 class SessionNotReady(ValueError):
@@ -49,27 +51,56 @@ class ForkPoint:
     before: bool = False
 
 
-def _retain_snapshots(output: Any, data_dir: Path, retained: set[Path]) -> None:
-    """Only tool results in the retained prefix can reference native pagination files."""
+def _retain_tool_result(
+    output: Any, data_dir: Path, retained: set[Path], *, task_runs: dict[str, list[bool]] | None = None
+) -> None:
+    """Resolve continuation IDs only from tool results inside the retained prefix."""
     parsed = parse_result(output)
     if isinstance(parsed, list):
-        for block in parsed:
-            if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text"):
-                _retain_snapshots(block.get("text"), data_dir, retained)
-        return
-    if not isinstance(parsed, dict):
+        if task_runs is None:
+            for block in parsed:
+                if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text"):
+                    _retain_tool_result(block.get("text"), data_dir, retained)
+            return
+        parsed = parse_result("\n".join(str(b.get("text", "")) for b in parsed if isinstance(b, dict)))
+
+    body = parse_result(parsed.get("result", parsed)) if isinstance(parsed, dict) else parsed
+    if is_archived_output(body):
+        # Check the session directory and digest before reading a marker. Never follow nested markers.
+        archived = _archived_task_output(body, data_dir)
+        if archived is None and task_runs is not None:
+            raise SessionNotReady("Task history unavailable")
+        parsed = parse_result(archived)
+        body = parse_result(parsed.get("result", parsed)) if isinstance(parsed, dict) else parsed
+    if not isinstance(body, dict):
         return
 
-    body = parse_result(parsed.get("result", parsed))
-    extra = body.get("extra") if isinstance(body, dict) else None
-    snapshot_id = extra.get("snapshot_id") if isinstance(extra, dict) else None
+    # gen_table rejects an unverified resume before starting the child stream.
+    if task_runs is not None and body.get("blocker_code") != "table_target_unverified":
+        child = task_child_session_id({"result": body}, archive_dir=data_dir)
+        if child:
+            task_runs.setdefault(child, []).append(bool(parsed.get("success", True)))
+
+    extra = body.get("extra")
+    if not isinstance(extra, dict):
+        return
+
+    snapshot_id = extra.get("snapshot_id")
     if isinstance(snapshot_id, str):
         retained.add(SnapshotStore.path_for(data_dir, snapshot_id))
 
+    rid = extra.get("result_id")
+    if extra.get("read_with") == "read_tool_result" and isinstance(rid, str) and _RESULT_ID.fullmatch(rid):
+        retained.update(data_dir / "tool_results" / f"{rid}.{suffix}" for suffix in ("json", "raw"))
+
 
 def _restore_prefix(
-    archive: HistoryArchive, db: sqlite3.Connection, tables: set[str], point: ForkPoint | int, retained: set[Path]
-) -> Counter[str]:
+    archive: HistoryArchive,
+    db: sqlite3.Connection,
+    tables: set[str],
+    point: ForkPoint | list[bool],
+    retained: set[Path],
+) -> dict[str, list[bool]]:
     """Replay original rows only. A compact summary can span both sides of the cut.
 
     A child can be reused across task calls. Keep only the runs referenced by
@@ -78,7 +109,8 @@ def _restore_prefix(
     sid = archive.session_id
     data_dir = archive.directory.parent / "data"
     anchor = point if isinstance(point, ForkPoint) else None
-    count = point if isinstance(point, int) else point.turn_index - int(point.before)
+    completed = point if isinstance(point, list) else []
+    count = anchor.turn_index - int(anchor.before) if anchor else len(completed)
     if count < 0 or (anchor and anchor.turn_index < 1):
         raise SessionNotReady("Invalid turn")
 
@@ -89,7 +121,8 @@ def _restore_prefix(
             db.execute(f"DELETE FROM {table}")
     db.execute("DELETE FROM session_meta WHERE key IN (?,?)", (HISTORY_REWRITE_KEY, EXECUTION_CONTEXT_META_KEY))
 
-    children = Counter()
+    children: dict[str, list[bool]] = {}
+    replied = False
     calls = {}
     current = last_turn = 0
     matched = False
@@ -97,7 +130,10 @@ def _restore_prefix(
         for seq, (row_id, raw, stamp, turn) in enumerate(archive.rows(1, archive.snapshot()), 1):
             item = json.loads(raw)
             if user_prompt(item) is not None:
-                current += 1
+                # Queued input can add user rows before a child answers. Failed
+                # runs may have no final assistant row before the next resume.
+                if anchor or not current or replied or not completed[current - 1]:
+                    current += 1
                 if anchor and current == anchor.turn_index:
                     matched = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{sid}:{row_id}")) == anchor.message_id
                 if current > count:
@@ -113,14 +149,10 @@ def _restore_prefix(
                     calls[call] = name
                     continue
 
-                _retain_snapshots(output, data_dir, retained)
-                if calls.pop(call, None) == "task":
-                    child = task_child_session_id(output, archive_dir=data_dir)
-                    if child == TASK_CHILD_UNAVAILABLE:
-                        raise SessionNotReady("Task history unavailable")
-                    if child:
-                        children[child] += 1
+                task_runs = children if calls.pop(call, None) == "task" else None
+                _retain_tool_result(output, data_dir, retained, task_runs=task_runs)
 
+            replied = item.get("role") == "assistant" and not calls
             last_turn = turn if turn is not None else current
             db.execute(
                 "INSERT INTO agent_messages(id,session_id,message_data,created_at) VALUES(?,?,?,?)",
@@ -278,8 +310,17 @@ def _relocate(raw: str, roots: tuple[Path, ...], destination: Path, retained: se
     return raw if updated == item else json.dumps(updated, ensure_ascii=False)
 
 
+def _dump_digest(item: Any) -> bytes:
+    return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).digest()
+
+
 def _copy_data(
-    source: Path, dest: Path, roots: tuple[Path, ...], destination: Path, retained: set[Path] | None = None
+    source: Path,
+    dest: Path,
+    roots: tuple[Path, ...],
+    destination: Path,
+    retained: set[Path] | None = None,
+    dump_rows: set[bytes] | None = None,
 ) -> None:
     # Never follow a link out of the user's session tree. Keep content-addressed
     # tool output bytes intact; only compact dumps contain managed references.
@@ -293,9 +334,9 @@ def _copy_data(
         if path.is_symlink():
             raise ValueError("Unsafe session data")
         if path.is_dir():
-            _copy_data(path, target, roots, destination, retained)
+            _copy_data(path, target, roots, destination, retained, dump_rows)
         elif path.is_file():
-            if retained is not None and (path not in retained or path.match("history_*.jsonl")):
+            if retained is not None and path not in retained:
                 continue
             # Apply the source's owner bits at creation, before the first byte
             # is written. Never grant group/other access, even with umask 022.
@@ -307,7 +348,9 @@ def _copy_data(
                 if path.match("history_*.jsonl"):
                     for line in reader:
                         raw = line.decode("utf-8").rstrip("\r\n")
-                        writer.write((_relocate(raw, roots, destination) + "\n").encode())
+                        relocated = _relocate(raw, roots, destination)
+                        if dump_rows is None or _dump_digest(json.loads(relocated)) in dump_rows:
+                            writer.write((relocated + "\n").encode())
                 else:
                     shutil.copyfileobj(reader, writer)
 
@@ -318,7 +361,7 @@ def _copy_database(
     roots: tuple[Path, ...],
     destination: Path,
     title: str | None,
-    point: ForkPoint | int | None = None,
+    point: ForkPoint | list[bool] | None = None,
 ) -> None:
     sid, tid = source.stem, target.stem
     src_dir, dst_dir = source.with_suffix(""), target.with_suffix("")
@@ -414,7 +457,16 @@ def _copy_database(
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise SessionNotReady("Broken message references")
 
-        _copy_data(src_dir / "data", dst_dir / "data", roots, destination, retained)
+            # A referenced compact dump can span the cut. Only publish rows
+            # that also exist in the relocated replay, with images omitted.
+            dump_rows = None
+            if retained and any(path.match("history_*.jsonl") for path in retained):
+                dump_rows = {
+                    _dump_digest(replace_images(json.loads(raw)))
+                    for (raw,) in db.execute("SELECT message_data FROM agent_messages")
+                }
+
+        _copy_data(src_dir / "data", dst_dir / "data", roots, destination, retained, dump_rows)
         # Child IDs are local to the parent directory, including nested tasks.
         for child in src_dir.glob("*.db"):
             if children is not None and child.stem not in children:
