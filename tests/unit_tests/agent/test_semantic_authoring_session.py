@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import pytest_asyncio
 import yaml
 
 from datus.agent import semantic_authoring_session
@@ -1663,3 +1664,110 @@ def test_explicit_model_creation_rejects_legacy_wrapper_duplicate(
     assert result.error == "The model name conflicts with another artifact in this datasource"
     assert not target.exists()
     assert (model.read_bytes(), model.stat().st_mtime_ns) == (content, original_mtime)
+
+
+@pytest_asyncio.fixture
+async def active_draft(real_agent_config, authoring_read_model, mock_llm_create):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    node = _authoring_read_node(real_agent_config, "configurable", "interactive")
+    relative = authoring_read_model.relative_to(real_agent_config.project_root).as_posix()
+    draft = node._semantic_draft = SemanticAuthoringDraft(node.execution_scope)
+    try:
+        model = draft.root / relative
+        model.write_text(model.read_text() + "description: Draft only\n")
+        yield node._get_semantic_authoring_session(), draft, model, relative
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_draft_validation_returns_public_path_but_binds_private_bytes(active_draft, authoring_read_model):
+    session, draft, model, relative = active_draft
+    result = session.semantic_tools.validate_semantic(semantic_model_file=relative, semantic_model_name="schools")
+    assert result.success == 1, result.error
+    evidence = session.generation_evidence
+    assert evidence.semantic_artifact_validation_passed("schools", model, required_scope="all")
+    assert not evidence.semantic_artifact_validation_passed("schools", authoring_read_model)
+    revision = hashlib.sha256(model.read_bytes()).hexdigest()
+    assert result.result["semantic_model_file_sha256"] == revision
+    assert result.result["semantic_model_file"] == relative
+    assert str(draft.root) not in result.model_dump_json()
+    draft.publish({}, relative, revision)
+    assert authoring_read_model.read_bytes() == model.read_bytes()
+    draft.rollback()
+    assert authoring_read_model.read_bytes() == draft.baseline[relative]
+    model.write_text(model.read_text() + "# changed\n")
+    assert not evidence.semantic_artifact_validation_passed("schools", model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", ["model", "metric"])
+async def test_draft_catalog_conflict_names_only_public_files(active_draft, duplicate):
+    session, draft, model, relative = active_draft
+    content = model.read_text()
+    if duplicate == "metric":
+        content = content.replace("name: schools", "name: duplicate", 1)
+    model.with_name("duplicate.yml").write_text(content)
+    result = session.semantic_tools.list_metrics()
+    assert result.success == 0
+    assert result.result["code"] == "ambiguous_semantic_catalog"
+    assert relative in result.error
+    assert "duplicate.yml" in result.error
+    assert str(draft.root) not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_draft_validation_projects_paths_before_truncation(active_draft, monkeypatch):
+    from datus.tools.semantic_tools.dosi import runtime
+
+    session, draft, _, relative = active_draft
+
+    def unreadable(path, *args, **kwargs):
+        raise PermissionError(f"Cannot open {path}")
+
+    monkeypatch.setattr(runtime, "open", unreadable, raising=False)
+    result = session.semantic_tools.validate_semantic(semantic_model_file=relative, semantic_model_name="schools")
+    assert result.success == 0
+    assert relative in result.error
+    assert f"Cannot open {relative}" in result.result["issues"][0]["message"]
+    assert str(draft.root) not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_draft_model_load_error_uses_public_keys(active_draft):
+    session, draft, model, relative = active_draft
+    model.write_text(model.read_text().replace("version: 0.3.0.dev0", "version: invalid"))
+    result = session.semantic_tools.query_metrics(metrics=["school_count"])
+    assert result.success == 0
+    assert result.result["code"] == "model_load_error"
+    assert list(result.result["detail"]["model_errors"]) == [relative]
+    assert str(draft.root) not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_draft_query_diagnostics_leave_sql_intact(active_draft, monkeypatch):
+    from datus.tools.semantic_tools.dosi.errors import SemanticValidationException
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+    from datus.tools.semantic_tools.models import SemanticValidationError
+
+    session, draft, model, relative = active_draft
+    condition = "label = '/tmp/datus-semantic-draft-unrelated/subject/test'"
+
+    async def reject(*args, **kwargs):
+        raise SemanticValidationException(
+            SemanticValidationError(
+                code="invalid_metric",
+                message=f"{model}: cannot compile",
+                detail={"model_path": str(model)},
+                condition=condition,
+            )
+        )
+
+    monkeypatch.setattr(DosiRuntime, "query_metrics", reject)
+    result = session.semantic_tools.query_metrics(metrics=["school_count"])
+    assert result.success == 0
+    assert result.result["detail"]["model_path"] == relative
+    assert result.result["condition"] == condition
+    assert result.error == f"{relative}: cannot compile"
+    assert str(draft.root) not in result.model_dump_json()

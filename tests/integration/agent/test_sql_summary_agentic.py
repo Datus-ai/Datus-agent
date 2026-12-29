@@ -85,13 +85,26 @@ class TestSqlSummaryAgentic:
         logger.info(f"Template context keys: {list(context.keys())}")
 
     @pytest.mark.asyncio
-    async def test_execute_stream_produces_actions(self, nightly_agent_config):
+    async def test_execute_stream_produces_actions(self, nightly_agent_config, tmp_path):
         """N9-04: execute_stream produces valid action sequence with real LLM."""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
         node = SqlSummaryAgenticNode(
             node_name="gen_sql_summary",
             agent_config=nightly_agent_config,
             execution_mode="workflow",
         )
+
+        fs = node.filesystem_func_tool
+        with TemporaryDirectory(dir=fs.root_path) as directory:
+            seed = Path(directory)
+            (seed / "local.sql").touch()
+            (tmp_path / "external.sql").touch()
+            (seed / "escape.sql").symlink_to(tmp_path / "external.sql")
+            matches = fs.glob("**/*.sql", path=seed.name)
+            assert matches.success == 1, matches.error
+            assert matches.result["files"] == [str(Path(seed.name) / "local.sql")]
 
         node.input = SqlSummaryNodeInput(
             user_message="Summarize the following SQL query and classify it.",

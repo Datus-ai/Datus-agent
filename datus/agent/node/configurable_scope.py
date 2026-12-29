@@ -56,6 +56,7 @@ class ConfigurableScope:
     def __init__(self, spec: AgentSpec, caller_config: Any):
         self.name = spec.name
         self.host_read_roots: tuple[Path, ...] = ()
+        self.session_data_dir_provider: Callable[[], str | None] | None = None
         self.declared = (spec.scoped_context or ScopedContext()).model_copy(deep=True)
         self.root = Path(caller_config.project_root).resolve()
         self.config = copy(caller_config)
@@ -362,31 +363,83 @@ class ConfigurableScope:
     def allows_host_read(self, path: Path) -> bool:
         """Read-only host-authored specifications, separate from business resources."""
         resolved = path.resolve()
-        return any(resolved.is_relative_to(root.resolve()) for root in self.host_read_roots)
+        # An alias into a skill inherits its read-only policy. An alias inside
+        # a skill must stay within that same bundle.
+        for root in self.host_read_roots:
+            if path.is_relative_to(root):
+                return resolved.is_relative_to(root)
+        return any(resolved.is_relative_to(root) for root in self.host_read_roots)
 
-    def _argument_path(self, name: str, value: Any) -> Path:
+    def _archive_grants(self, scope: ScopedContext) -> dict[str, Any]:
+        """Ignore selection order while preserving datasource boundaries and subject path order."""
+        grants = scope.model_dump()
+        grants.pop("datasource", None)
+        grants["datasources"] = set(self._sources(scope))
+        for field in ("tables", "metrics", "sqls"):
+            grants[field] = set(self._tokens(grants[field]))
+        for field in ("tables_by_datasource", "legacy_subjects_by_datasource"):
+            if grants[field] is not None:
+                grants[field] = {source: set(self._tokens(value)) for source, value in grants[field].items()}
+        if scope.subjects_by_datasource is not None:
+            grants["subjects_by_datasource"] = {
+                source: {(item.kind, tuple(item.path), item.include_descendants) for item in items}
+                for source, items in scope.subjects_by_datasource.items()
+            }
+        grants["project_files"] = set(scope.project_files or [])
+        return grants
+
+    def allows_read_reference(self, path: Path) -> bool:
+        """Allow host references and the current node's own archive at its original scope."""
+        if self.allows_host_read(path):
+            return True
+        if self.session_data_dir_provider is None:
+            return False
+        # Older entries have no per-file scope metadata. A narrower turn must
+        # not recover results produced under the original resource grants.
+        if self._archive_grants(self.effective) != self._archive_grants(self._base):
+            return False
+        directory = self.session_data_dir_provider()
+        if not directory:
+            return False
+        archive = Path(directory)
+        if archive.is_symlink() or archive.parent.is_symlink():
+            return False
+        return path.resolve().is_relative_to(archive.resolve())
+
+    def allows_search_seed(self, path: Path) -> bool:
+        return self.allows_read_reference(path) or (
+            bool(self.effective.project_files) and path.resolve().is_relative_to(self.root)
+        )
+
+    def _argument_path(self, name: str, value: Any, *, expand: bool = False) -> Path:
         if not isinstance(value, str) or "\x00" in value:
             raise InvalidToolArgument(name, "a path string without null bytes")
-        return self.root / value
+        return self.root / (Path(value.strip()).expanduser() if expand else value)
 
     def require_tool_scope(self, tool_id: str, arguments: dict[str, Any]) -> None:
         """Check per-turn restrictions before existing tool-level table/policy checks."""
         category, method = tool_id.split(".", 1)
+        selector = arguments.get("semantic_model_file")
+        if category == "semantic_tools" and isinstance(selector, str) and selector.strip():
+            target = Path(selector.strip()).expanduser()
+            if target.is_absolute() and not self.allows_file(target):
+                raise ToolScopeDenied("Semantic model is outside scoped_context.project_files.")
         if arguments and tool_id in AUTHORING_MUTATION_TOOL_IDS:
             value = arguments.get("path")
             if not isinstance(value, str) or not value.strip():
                 raise InvalidToolArgument("path", "an explicit file path")
-            path = self._argument_path("path", str(Path(value.strip()).expanduser()))
-            if not self.allows_file(path):
+            path = self._argument_path("path", value, expand=True)
+            if not self.allows_file(path) or self.allows_read_reference(path):
                 raise ToolScopeDenied("File operation is outside scoped_context.project_files.")
         elif arguments and category == "filesystem_tools":
-            path = self._argument_path("path", arguments.get("path", ".")).resolve()
+            path = self._argument_path("path", arguments.get("path", "."), expand=True)
             if method in {"glob", "grep"}:
-                if not path.is_relative_to(self.root) or not self.effective.project_files:
+                if not self.allows_search_seed(path):
                     raise ToolScopeDenied("File search is outside scoped_context.project_files.")
-            elif not self.allows_file(path) and not (
-                method in {"read_file", "read_image"} and self.allows_host_read(path)
-            ):
+            elif self.allows_read_reference(path):
+                if method not in {"read_file", "read_image"}:
+                    raise ToolScopeDenied("Read-only references cannot be modified.")
+            elif not self.allows_file(path):
                 raise ToolScopeDenied("File operation is outside scoped_context.project_files.")
         if category in {"db_tools", "context_search_tools", "semantic_tools", "reference_template_tools"}:
             allowed = set(self.datasources)
@@ -418,9 +471,11 @@ class ConfigurableScope:
                 raise ToolScopeDenied("SQL file is outside scoped_context.project_files.")
         if arguments and category == "db_tools" and method == "export_query":
             output = arguments.get("output_file")
-            if not output or not self.allows_file(self._argument_path("output_file", output)):
+            target = self._argument_path("output_file", output) if output else None
+            if not target or not self.allows_file(target) or self.allows_read_reference(target):
                 raise ToolScopeDenied("Exports require an explicit output_file within scoped_context.project_files.")
-            if not self.allows_file(self.root / f"{output}.meta.json"):
+            metadata = self.root / f"{output}.meta.json"
+            if not self.allows_file(metadata) or self.allows_read_reference(metadata):
                 raise ToolScopeDenied("The export metadata file is outside scoped_context.project_files.")
 
 
@@ -431,27 +486,43 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
         self.execution_scope = execution_scope
         super().__init__(**kwargs)
 
-    def _classify(self, path: str):
-        resolved = classify_path(
-            path,
-            root_path=self._root_resolved,
-            current_node=self._current_node,
-            datus_home=self._datus_home,
-            session_data_dir=self._session_data_dir,
-            allowlist=self.path_allowlist,
-        )
-        if self.execution_scope.allows_host_read(resolved.resolved):
+    def _classify(self, path: str) -> ResolvedPath:
+        resolved = self.classify_path_policy(path)
+        candidate = self._root_resolved / Path(path.strip()).expanduser()
+        if self.execution_scope.allows_read_reference(candidate):
             return replace(resolved, zone=PathZone.WHITELIST, read_only=True)
-        if resolved.resolved.is_dir() and resolved.resolved.is_relative_to(self.execution_scope.root):
+        if resolved.zone == PathZone.HIDDEN:
+            return resolved
+        if self._session_data_dir and resolved.resolved.is_relative_to(self._session_data_dir):
+            return replace(resolved, zone=PathZone.HIDDEN)
+        if resolved.resolved.is_dir() and self.execution_scope.allows_search_seed(candidate):
             return resolved
         if not self.execution_scope.allows_file(resolved.resolved):
             return replace(resolved, zone=PathZone.HIDDEN)
-        # Classifying a reference must leave the selected artifact revision intact.
         return resolved
 
-    def _walk_files(self, seed, include_pattern: str = ""):
+    def _rescope_path_pattern_glob(self, pattern: str, path: str) -> tuple[str, str]:
+        # A reference-relative pattern must not fall back to a project directory.
+        if self.execution_scope.allows_read_reference(self._root_resolved / Path(path.strip()).expanduser()):
+            return pattern, path
+        return super()._rescope_path_pattern_glob(pattern, path)
+
+    def _walk_item_zone(self, seed: ResolvedPath, item: Path) -> PathZone:
+        zone = super()._walk_item_zone(seed, item)
+        if self._session_data_dir and item.is_relative_to(self._session_data_dir) and not seed.read_only:
+            return PathZone.EXTERNAL
+        if seed.read_only and self.execution_scope.allows_read_reference(seed.resolved):
+            if not item.is_relative_to(seed.resolved):
+                return PathZone.EXTERNAL
+            if zone in {PathZone.EXTERNAL, PathZone.HIDDEN} and self.execution_scope.allows_read_reference(item):
+                return PathZone.WHITELIST
+        return zone
+
+    def _walk_files(self, seed: ResolvedPath, include_pattern: str = "") -> Iterator[Path]:
+        scope = self.execution_scope
+        allowed = scope.allows_read_reference if scope.allows_read_reference(seed.resolved) else scope.allows_file
         for path in super()._walk_files(seed, include_pattern):
-            if self.execution_scope.allows_file(path):
+            if allowed(path):
                 yield path
 
 
@@ -612,21 +683,40 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
             return self._references.read_image(self._reference_path(path))
         return super().read_image(path)
 
-    @staticmethod
-    def _merge_search(draft: FuncToolResult, reference: FuncToolResult, key: str, limit: int) -> FuncToolResult:
+    def _search_path_error(self, message: str, seed: ResolvedPath) -> FuncToolResult:
+        if self._references is not None:
+            return FuncToolResult(success=0, error=f"{message}: {seed.display}")
+        return super()._search_path_error(message, seed)
+
+    def _is_reference_seed(self, path: str) -> bool:
+        if self._references is None:
+            return False
+        scope = self._references.execution_scope
+        return scope.allows_read_reference(scope.root / Path(self._reference_path(path).strip()).expanduser())
+
+    def _merge_search(self, draft: FuncToolResult, reference: FuncToolResult, key: str, limit: int) -> FuncToolResult:
+        workspace = self.execution_scope.draft
         if not draft.success and not reference.success:
-            return draft
+            return FuncToolResult(success=0, error=workspace.paths.diagnostic(draft.error or reference.error or ""))
         values = []
         truncated = False
         for result in (draft, reference):
             if result.success:
                 values.extend(result.result[key])
                 truncated |= result.result.get("truncated", False)
-        return FuncToolResult(result={key: values[:limit], "truncated": truncated or len(values) > limit})
+        merged = {key: values[:limit], "truncated": truncated or len(values) > limit}
+        if not values:
+            for result in (draft, reference):
+                if result.success and (searched := result.result.get("searched_path")):
+                    merged["searched_path"] = workspace.public_path(searched)
+                    break
+        return FuncToolResult(result=merged)
 
     @tool_contract(access="read", direct_call=True)
     def glob(self, pattern: str, path: str = ".") -> FuncToolResult:
         """Search draft models and authorized references with the existing result limit."""
+        if self._is_reference_seed(path):
+            return self._references.glob(pattern, self._reference_path(path))
         result = super().glob(pattern, path)
         if self._references is None:
             return result
@@ -636,6 +726,8 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
     @tool_contract(access="read", direct_call=True)
     def grep(self, pattern: str, path: str = ".", include: str = "", case_sensitive: bool = True) -> FuncToolResult:
         """Search draft contents and authorized live references without duplicate models."""
+        if self._is_reference_seed(path):
+            return self._references.grep(pattern, self._reference_path(path), include, case_sensitive)
         result = super().grep(pattern, path, include, case_sensitive)
         if self._references is None:
             return result
