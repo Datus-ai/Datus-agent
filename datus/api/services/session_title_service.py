@@ -79,7 +79,14 @@ async def generate_session_title(
             model_config = await asyncio.to_thread(config.resolve_model_ref, settings.get("title_model"))
             model = await asyncio.to_thread(
                 LLMBaseModel.from_config,
-                replace(model_config, enable_thinking=False, reasoning_effort="off", max_retry=1, save_llm_trace=False),
+                replace(
+                    model_config,
+                    enable_thinking=False,
+                    # DeepSeek defaults to thinking when "off" omits the wire setting.
+                    reasoning_effort="none" if model_config.type == "deepseek" else "off",
+                    max_retry=1,
+                    save_llm_trace=False,
+                ),
             )
             result = await model.generate_with_tools(
                 prompt=question,

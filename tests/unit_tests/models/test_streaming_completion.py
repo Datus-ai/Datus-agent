@@ -78,7 +78,7 @@ async def provider_http(monkeypatch):
         if body.get("stream") is False:
             if behavior.get("fail_once") and len(requests) == 1:
                 return httpx.Response(500, json={"error": {"message": "temporary"}})
-            message = {"role": "assistant", "content": '{"summary":"ok"}'}
+            message = {"role": "assistant", "content": behavior.get("content", '{"summary":"ok"}')}
             if body.get("tools") and len(requests) % 2:
                 message = {
                     "role": "assistant",
@@ -293,6 +293,31 @@ async def test_existing_chat_stream_delivers_text_and_actual_usage(provider_http
     assert body.get("stream") is (None if kind == "gemini" else True)
     assert not body.get("tools")
     assert "client" not in body and "ssl_verify" not in body
+
+
+@pytest.mark.asyncio
+async def test_deepseek_session_title_disables_default_thinking(provider_http, real_agent_config, monkeypatch):
+    """A reasoning response can exhaust the short title budget before emitting any text."""
+    from datus.api.services.session_title_service import generate_session_title
+    from datus.models.session_manager import SessionManager
+
+    requests, _, _, behavior = provider_http
+    behavior["content"] = "Monthly sales"
+    config = ModelConfig(type="deepseek", model="deepseek-v4-pro", api_key="dummy", reasoning_effort="high")
+    monkeypatch.setattr(real_agent_config, "resolve_model_ref", lambda ref: config)
+    manager = SessionManager(real_agent_config.session_dir)
+    session = manager.get_session("title")
+    question = "Show monthly sales by region"
+    await session.add_items([{"role": "user", "content": question}])
+    persisted = asyncio.Event()
+    persisted.set()
+
+    title = await generate_session_title(real_agent_config, manager, "title", question, persisted)
+
+    [(_, body)] = requests
+    assert body.get("thinking") == {"type": "disabled"}
+    assert title == "Monthly sales"
+    assert config.reasoning_effort == "high"
 
 
 @pytest.mark.asyncio
