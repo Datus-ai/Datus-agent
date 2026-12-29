@@ -100,7 +100,9 @@ class TestRefreshTokens:
         loaded = manager.token_storage.load()
         assert loaded["access_token"] == "new_tok"
 
-    @pytest.mark.parametrize("rotation", [{}, {"refresh_token": None}, {"refresh_token": ""}])
+    @pytest.mark.parametrize(
+        "rotation", [{}, {"refresh_token": None}, {"refresh_token": ""}, {"refresh_token": "  "}, {"refresh_token": 42}]
+    )
     @patch("datus.auth.oauth_manager.httpx.post")
     def test_preserves_refresh_token_when_not_rotated(self, mock_post, manager, rotation):
         manager.token_storage.save({"access_token": "old", "refresh_token": "rt_original"})

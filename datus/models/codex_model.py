@@ -209,7 +209,8 @@ class CodexModel(LLMBaseModel):
         self.model_name = model_config.model
         self._base_url = model_config.base_url or CODEX_API_BASE_URL
         model_extra = model_extra or {}
-        self._token_provider = resolve_codex_token_provider(model_config, model_extra)
+        with _provider_errors():
+            self._token_provider = resolve_codex_token_provider(model_config, model_extra)
         self._config_api_key = self._resolve_config_api_key(model_config.api_key)
         self.oauth_manager = None
         if self._token_provider is not None:

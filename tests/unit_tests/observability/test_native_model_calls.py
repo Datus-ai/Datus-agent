@@ -101,9 +101,10 @@ def test_codex_direct_requests_and_auth_retry_keep_each_raw_id(native_exporter, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("static", [True, False])
-async def test_codex_terminal_401_keeps_http_failure_metadata(exported_calls, static):
+async def test_codex_terminal_401_keeps_http_failure_metadata(exported_calls, static, monkeypatch):
     from openai import AsyncOpenAI
 
+    monkeypatch.setattr("datus.cli.provider_model_catalog.resolve_model_details", lambda *, refresh=True: {})
     exporter, _, _ = exported_calls
     attempts = []
 

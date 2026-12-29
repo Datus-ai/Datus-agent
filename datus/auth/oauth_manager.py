@@ -226,8 +226,8 @@ class OAuthManager:
                 ErrorCode.OAUTH_AUTH_FAILED, message_args={"error_detail": "Token refresh returned no access token"}
             )
 
-        # A missing or empty refresh token means the server did not rotate it.
-        if not new_tokens.get("refresh_token"):
+        response_refresh_token = new_tokens.get("refresh_token")
+        if not isinstance(response_refresh_token, str) or not response_refresh_token.strip():
             new_tokens["refresh_token"] = refresh_token
 
         self.token_storage.save(new_tokens)

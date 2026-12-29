@@ -96,6 +96,26 @@ class TestCodexModelInit:
 
 
 class TestCodexExternalProvider:
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("factory unavailable"), DatusException(ErrorCode.OAUTH_AUTH_FAILED), asyncio.CancelledError()],
+    )
+    def test_factory_error_handling(self, model_config, error):
+        from datus.models.codex_model import CodexModel
+
+        register_codex_token_provider_factory(MagicMock(side_effect=error))
+        try:
+            with pytest.raises((DatusException, asyncio.CancelledError)) as exc:
+                CodexModel(model_config, model_extra={"llm_connection_id": "remote"})
+        finally:
+            clear_codex_token_provider_factory()
+
+        if isinstance(error, RuntimeError):
+            assert exc.value.code == ErrorCode.MODEL_REQUEST_FAILED
+            assert exc.value.__cause__ is error
+        else:
+            assert exc.value is error
+
     def test_connection_cache_and_serialization(self, external_provider, tmp_path, model_config):
         from datus.models.base import LLMBaseModel
 
