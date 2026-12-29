@@ -204,8 +204,8 @@ def _dosi_file_lock(lock_path: Path) -> Iterator[None]:
         lock.close()
 
 
-def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int] = None) -> None:
-    """Create or replace ``target_path`` atomically while preserving its mode."""
+def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int] = None, replace: bool = True) -> None:
+    """Publish bytes atomically, raising FileExistsError on collision when replace is false."""
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=target_path.parent)
@@ -221,7 +221,11 @@ def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int]
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, target_path)
+        if replace:
+            os.replace(temp_path, target_path)
+        else:
+            os.link(temp_path, target_path)
+            temp_path.unlink(missing_ok=True)
     except BaseException:
         if fd >= 0:
             os.close(fd)

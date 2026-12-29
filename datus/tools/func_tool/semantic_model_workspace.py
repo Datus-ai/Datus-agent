@@ -114,29 +114,38 @@ class SemanticModelWorkspace:
 
         target_path = Path(state.artifact_snapshot_path)
         original_content = state.artifact_snapshot_content
+        recreation_error = "The deleted semantic model was recreated concurrently. Its replacement was preserved."
         if state.artifact_deleted and (target_path.is_symlink() or target_path.resolve() != target_path):
             state.clear_artifact_snapshot()
-            raise RuntimeError("The deleted semantic model was recreated concurrently. Its replacement was preserved.")
+            raise RuntimeError(recreation_error)
         with semantic_artifact_lock(target_path, load_before_lock=False):
             try:
                 if state.artifact_deleted and (
                     target_path.is_symlink() or target_path.resolve() != target_path or target_path.exists()
                 ):
                     state.clear_artifact_snapshot()
-                    raise RuntimeError(
-                        "The deleted semantic model was recreated concurrently. Its replacement was preserved."
-                    )
+                    raise RuntimeError(recreation_error)
                 current = target_path.read_bytes() if target_path.is_file() else None
                 current_revision = hashlib.sha256(current).hexdigest() if current is not None else ""
                 if state.artifact_sha256 and current_revision != state.artifact_sha256:
                     state.clear_artifact_snapshot()
                     raise RuntimeError("The semantic model changed concurrently. Its newer contents were preserved.")
                 if state.artifact_snapshot_existed:
-                    atomic_write_bytes(target_path, original_content, mode=state.artifact_snapshot_mode)
+                    atomic_write_bytes(
+                        target_path,
+                        original_content,
+                        mode=state.artifact_snapshot_mode,
+                        replace=not state.artifact_deleted,
+                    )
                     rollback_content: bytes | None = original_content
                 else:
                     target_path.unlink(missing_ok=True)
                     rollback_content = None
+            except FileExistsError as exc:
+                if not state.artifact_deleted:
+                    return False
+                state.clear_artifact_snapshot()
+                raise RuntimeError(recreation_error) from exc
             except OSError:
                 return False
             if state.artifact_deleted:

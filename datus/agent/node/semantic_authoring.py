@@ -199,7 +199,9 @@ def find_semantic_model_references(
             kind = document_kind(doc)
             if sibling:
                 referenced = kind == "ontology"
-            elif "ontology" in doc and not isinstance(doc["ontology"], list):
+            elif "ontology" in doc and (
+                not isinstance(doc["ontology"], list) or not all(isinstance(item, dict) for item in doc["ontology"])
+            ):
                 raise ValueError("Malformed ontology")
             elif doc.keys() & {"semantic_model_ref", "concept_mappings", "ontology_ref"}:
                 referenced = _mapping_references_model(path, doc, target, model_name, models_root, path_allowed)

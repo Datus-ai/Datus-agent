@@ -535,6 +535,8 @@ def test_model_deletion_requires_authorized_foreign_model(deletion_inventory, mo
         [],
         {"other": 1},
         {"ontology": {}},
+        {"ontology": [None]},
+        {"ontology": ["bad"]},
         {"concept_mappings": []},
         {"ontology_ref": {}},
         {"semantic_model_ref": {"name": "other"}},
