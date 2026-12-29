@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/API/chat/">
       
       
         <link rel="prev" href="../deployment/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/API/chat/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/API/chat/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/API/chat/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/API/chat/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -6209,6 +6203,11 @@ created_at, last_updated, total_turns, token_count, last_sql_queries, is_active 
 <td><code>SessionData</code></td>
 </tr>
 <tr>
+<td><code>title</code></td>
+<td>Once a generated name has been saved for a new conversation</td>
+<td><code>{session_id, title}</code></td>
+</tr>
+<tr>
 <td><code>message</code></td>
 <td>Repeatedly, for every action produced by the agent</td>
 <td><code>MessageData</code></td>
@@ -6235,6 +6234,16 @@ created_at, last_updated, total_turns, token_count, last_sql_queries, is_active 
 </tr>
 </tbody>
 </table>
+<p>For a new Chat or Subagent session, the service can name the conversation from the opening
+question. The title follows the user's language independently of the response language.
+Set <code>agent.api.title_model</code> to a model reference for this one auxiliary call. By default it
+uses the selected model. The call has no tools or conversation history. If the resolved
+title model cannot enforce the 256-token output limit (e.g. Codex), the service skips
+the call and leaves the opening question as the label.</p>
+<p>Render <code>display_name</code> when available and keep <code>user_query</code> as the fallback. Apply a
+replayed <code>title</code> only if there is no name yet. Manual names take precedence. When
+<code>end.title_pending</code> is true, title generation may finish after the stream closes.
+Refresh the session list once after the five-second generation window.</p>
 <h4 id="sessiondata"><code>SessionData</code><a class="headerlink" href="#sessiondata" title="Permanent link">&para;</a></h4>
 <div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="nt">"session_id"</span><span class="p">:</span><span class="w">     </span><span class="s2">"chat_session_a1b2c3d4"</span><span class="p">,</span>
