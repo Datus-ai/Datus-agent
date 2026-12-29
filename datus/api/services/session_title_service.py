@@ -19,6 +19,16 @@ from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
+# Mask delimited SQL. Without a terminator, stop at the recognizable SELECT
+# expression so prose on the same line is still available for matching.
+_SQL_SPAN = re.compile(
+    r"```sql\b.*?```|`select\b[^`]*`"
+    r"|\bselect\s+[\w.]+\s+from\s+[\w.]+\s*;"
+    r"|\bselect\s+(?=\*|\w+\s*\(|[\w.]+\s*,)[^;`\n]*;"
+    r"|\bselect\s+(?:\*|\w+\s*\([^();`\n]*\))(?:\s+from\s+[\w.]+)?",
+    re.DOTALL,
+)
+
 _INSTRUCTION = """Write a short chat title that tells the user what they wanted to accomplish.
 Match the language and writing system of the user's prose, regardless of the language of SQL, code or identifiers.
 Summarize naturally in that language. You may rephrase, but retain a key verb or subject from the user's prose.
@@ -85,7 +95,7 @@ def _validate_title(question: str, output: str) -> str | None:
         phrases = re.findall(r"(?=([^\W\d_a-z]{2}))", folded)
     else:
         # SQL keywords in a pasted query are not evidence that the user wrote in English.
-        prose = re.split(r"\bselect\b", source, maxsplit=1)[0].strip()
+        prose = _SQL_SPAN.sub(" ", source).strip()
         source = prose or source
         phrases = [word[:4] for word in re.findall(r"[^\W\d_]{3,}", folded) if word != "sql"]
     return title if any(phrase in source for phrase in phrases) else None
