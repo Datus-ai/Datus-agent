@@ -440,6 +440,7 @@ class ChatAgenticNode(AgenticNode):
             skills_config = getattr(self.agent_config, "skills_config", None) if self.agent_config else None
             self.skill_manager = SkillManager(
                 config=skills_config,
+                supports_visualizations=lambda: self.supports_visualizations,
                 permission_manager=self.permission_manager,
                 config_mutable=self._resolve_config_mutable(),
                 agent_config=self.agent_config,

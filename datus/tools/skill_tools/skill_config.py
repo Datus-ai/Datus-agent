@@ -389,6 +389,7 @@ class SkillMetadata(BaseModel):
         default=False,
         description="If true, hidden/refused when the agent config is read-only (API mode)",
     )
+    requires_visualizations: bool = Field(default=False, description="Requires a host that renders inline visuals")
     # Subagent execution
     context: Optional[str] = Field(default=None, description="'fork' to run in isolated subagent")
     agent: Optional[str] = Field(default=None, description="Subagent type when context=fork")
@@ -486,6 +487,7 @@ class SkillMetadata(BaseModel):
             disable_model_invocation=frontmatter.get("disable_model_invocation", False),
             user_invocable=frontmatter.get("user_invocable", True),
             allowed_agents=frontmatter.get("allowed_agents", []),
+            requires_visualizations=frontmatter.get("requires_visualizations", False),
             requires_mutable_config=bool(frontmatter.get("requires_mutable_config", False)),
             context=frontmatter.get("context"),
             agent=frontmatter.get("agent"),
@@ -558,6 +560,7 @@ class SkillMetadata(BaseModel):
             "disable_model_invocation": self.disable_model_invocation,
             "user_invocable": self.user_invocable,
             "allowed_agents": self.allowed_agents,
+            "requires_visualizations": self.requires_visualizations,
             "requires_mutable_config": self.requires_mutable_config,
             "context": self.context,
             "agent": self.agent,

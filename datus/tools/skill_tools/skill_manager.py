@@ -13,7 +13,7 @@ import filecmp
 import fnmatch
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
@@ -66,6 +66,7 @@ class SkillManager:
         registry: Optional[SkillRegistry] = None,
         config_mutable: bool = True,
         agent_config: Optional["AgentConfig"] = None,
+        supports_visualizations: Optional[Callable[[], bool]] = None,
     ):
         """Initialize the skill manager.
 
@@ -85,12 +86,19 @@ class SkillManager:
         self.permission_manager = permission_manager
         self.registry = registry or SkillRegistry(config=self.config, agent_config=agent_config)
         self.config_mutable = bool(config_mutable)
+        # The host resolves presentation capabilities after node construction.
+        self._supports_visualizations = supports_visualizations
         self.loaded_skill_roots: set[Path] = set()
 
         # Scan directories on initialization
         self.registry.scan_directories()
 
         logger.debug(f"SkillManager initialized with {self.registry.get_skill_count()} skills")
+
+    def _can_render(self, skill: SkillMetadata) -> bool:
+        return not skill.requires_visualizations or (
+            self._supports_visualizations is not None and self._supports_visualizations()
+        )
 
     def get_available_skills(
         self,
@@ -130,7 +138,7 @@ class SkillManager:
             all_skills = self.permission_manager.filter_available_skills(all_skills, node_name)
 
         # Filter by model invocation (respect disable_model_invocation)
-        all_skills = [s for s in all_skills if s.is_model_invocable()]
+        all_skills = [s for s in all_skills if s.is_model_invocable() and self._can_render(s)]
 
         # Filter by agent scoping (respect allowed_agents whitelist). Match
         # against both the alias and the canonical class name so custom
@@ -188,6 +196,9 @@ class SkillManager:
         skill = self.registry.get_skill(skill_name)
         if not skill:
             return False, f"Skill '{skill_name}' not found", None
+
+        if not self._can_render(skill):
+            return False, f"Skill '{skill_name}' requires inline visualization support", None
 
         # Validator skills are driven exclusively by ``ValidationHook`` and
         # must never be resolved through the main SkillFuncTool path. If a

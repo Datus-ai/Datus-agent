@@ -235,7 +235,8 @@ class TestAPIChatN9:
     @pytest.mark.asyncio
     async def test_stream_and_session_lifecycle(self, chat_client):
         """stream → verify SSE events → list sessions → history → delete."""
-        resp = await chat_client.post("/api/v1/chat/stream", json={"message": "How many schools are there in total?"})
+        question = "Please run the following SQL: SELECT COUNT(*) FROM schools;"
+        resp = await chat_client.post("/api/v1/chat/stream", json={"message": question})
         assert resp.status_code == 200
         assert "text/event-stream" in resp.headers.get("content-type", "")
 
@@ -252,7 +253,9 @@ class TestAPIChatN9:
         # A generated name is optional, but must be durable before it is announced.
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
         row = next(s for s in body["data"]["sessions"] if s["session_id"] == sid)
-        assert row["user_query"] == "How many schools are there in total?"
+        assert row["user_query"] == question
+        name = row.get("display_name")
+        assert name is None or (name.strip() and len(name) <= 64 and len(name.splitlines()) == 1)
         for title in find_events(events, "title"):
             assert title["data"] == {"session_id": sid, "title": row["display_name"]}
             assert session_ev["id"] < title["id"] < end_ev["id"]
