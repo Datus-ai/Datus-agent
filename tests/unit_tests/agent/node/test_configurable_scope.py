@@ -18,6 +18,7 @@ from datus.schemas.agent_spec import AgentSpec
 from datus.storage.metric.store import MetricRAG
 from datus.storage.reference_sql.store import ReferenceSqlRAG
 from datus.tools.func_tool.database import DBFuncTool
+from datus.tools.func_tool.fs_path_policy import PathZone
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 from datus.utils.exceptions import DatusException
 
@@ -460,6 +461,51 @@ def test_runtime_subject_filter_reaches_real_rag_reads_inside_a_parent_override(
         with scope.activate():
             assert {row["name"] for row in search()} == {"Allowed"}
         assert {row["name"] for row in search()} == {"Allowed", "Private"}
+
+
+def test_archive_reads_allow_reordered_grants_but_deny_narrower_turns(real_agent_config, tmp_path):
+    scope = _scope(
+        real_agent_config,
+        {
+            "datasource": real_agent_config.current_datasource,
+            "tables": "schools,satscores",
+            "metrics": "Sales,Finance",
+            "sqls": "Daily,Monthly",
+            "project_files": ["reports/**", "public/**"],
+        },
+    )
+    scope.session_data_dir_provider = lambda: str(tmp_path)
+    entry = tmp_path / "result.txt"
+    entry.write_text("quarterly report")
+    fs = _filesystem(scope)
+    scope.prepare(
+        ScopedContext(
+            tables=" satscores, schools ",
+            metrics="Finance\nSales",
+            sqls="Monthly, Daily",
+            project_files=["public/**", "reports/**"],
+        )
+    )
+    assert fs.read_file(str(entry)).result == "quarterly report"
+    scope.prepare(ScopedContext(tables="schools"))
+    assert not fs.read_file(str(entry)).success
+
+
+def test_hidden_skill_reference_is_read_only_and_does_not_expose_other_paths(real_agent_config):
+    scope = _scope(real_agent_config, {"project_files": [".datus/**"]})
+    skill = scope.root / ".datus/team-skills"
+    skill.mkdir(parents=True)
+    (skill / "rule.md").write_text("fiscal quarter")
+    scope.host_read_roots = (skill,)
+    fs = _filesystem(scope)
+    assert fs.read_file(".datus/team-skills/rule.md").result == "fiscal quarter"
+    assert not fs.write_file(".datus/team-skills/rule.md", "changed").success
+    for path in (".datus/memory/MEMORY.md", ".datus/other/private.md", ".env"):
+        private = scope.root / path
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.write_text("private")
+        assert fs._classify(path).zone == PathZone.HIDDEN
+        assert not fs.read_file(path).success
 
 
 @pytest.mark.parametrize("semantic", [False, True])

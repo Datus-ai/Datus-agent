@@ -370,13 +370,31 @@ class ConfigurableScope:
                 return resolved.is_relative_to(root)
         return any(resolved.is_relative_to(root) for root in self.host_read_roots)
 
+    def _archive_grants(self, scope: ScopedContext) -> dict[str, Any]:
+        """Ignore selection order while preserving datasource boundaries and subject path order."""
+        grants = scope.model_dump()
+        for field in ("tables", "metrics", "sqls"):
+            grants[field] = set(self._tokens(grants[field]))
+        for field in ("tables_by_datasource", "legacy_subjects_by_datasource"):
+            if grants[field] is not None:
+                grants[field] = {source: set(self._tokens(value)) for source, value in grants[field].items()}
+        if scope.subjects_by_datasource is not None:
+            grants["subjects_by_datasource"] = {
+                source: {(item.kind, tuple(item.path), item.include_descendants) for item in items}
+                for source, items in scope.subjects_by_datasource.items()
+            }
+        grants["project_files"] = set(scope.project_files or [])
+        return grants
+
     def allows_read_reference(self, path: Path) -> bool:
         """Allow host references and the current node's own archive at its original scope."""
         if self.allows_host_read(path):
             return True
+        if self.session_data_dir_provider is None:
+            return False
         # Older entries have no per-file scope metadata. A narrower turn must
         # not recover results produced under the original resource grants.
-        if self.effective != self._base or self.session_data_dir_provider is None:
+        if self._archive_grants(self.effective) != self._archive_grants(self._base):
             return False
         directory = self.session_data_dir_provider()
         if not directory:
@@ -468,11 +486,11 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
 
     def _classify(self, path: str) -> ResolvedPath:
         resolved = self.classify_path_policy(path)
-        if resolved.zone == PathZone.HIDDEN:
-            return resolved
         candidate = self._root_resolved / Path(path.strip()).expanduser()
         if self.execution_scope.allows_read_reference(candidate):
             return replace(resolved, zone=PathZone.WHITELIST, read_only=True)
+        if resolved.zone == PathZone.HIDDEN:
+            return resolved
         if self._session_data_dir and resolved.resolved.is_relative_to(self._session_data_dir):
             return replace(resolved, zone=PathZone.HIDDEN)
         if resolved.resolved.is_dir() and self.execution_scope.allows_search_seed(candidate):
