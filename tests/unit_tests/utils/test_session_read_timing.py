@@ -14,6 +14,7 @@ async def test_read_reports_active_stage_and_late_completion():
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()
+    timeouts = []
 
     def blocked_read():
         read_stage("sqlite_open")
@@ -22,6 +23,7 @@ async def test_read_reports_active_stage_and_late_completion():
         return "private response"
 
     async def expire_after_start(awaitable, timeout):
+        timeouts.append(timeout)
         task = asyncio.create_task(awaitable)
         assert await asyncio.to_thread(entered.wait, 3)
         task.cancel()
@@ -34,7 +36,8 @@ async def test_read_reports_active_stage_and_late_completion():
         with patch("asyncio.wait_for", side_effect=expire_after_start):
             try:
                 with pytest.raises(TimeoutError):
-                    await run_session_read("sessions", blocked_read, timeout=15)
+                    await run_session_read("sessions", blocked_read, timeout=2.5)
+                assert timeouts == [2.5]
                 assert "stage=sqlite_open" in log.warning.call_args.args[0]
             finally:
                 release.set()

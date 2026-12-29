@@ -10,6 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import Counter
+from contextlib import ExitStack
 from itertools import chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -327,17 +328,23 @@ def get_history_page(
     inline_limit = inline_chars
     manager = SessionManager(session_dir=service._session_dir, scope=session_user_scope(service.agent_config, user_id))
     read_stage("stat")
-    try:
-        path = _db_path(manager, session_id)
-    except FileNotFoundError:
-        return ChatHistoryPageData()
+    # Keep the snapshot alive for replay, but handle missing files only during page selection.
+    with ExitStack() as stack:
+        try:
+            path = _db_path(manager, session_id)
+            conn = stack.enter_context(session_read_snapshot(path))
+            read_stage("window")
+            window, has_more, next_cursor, total_turns, turns = _window(
+                manager, session_id, page_size, cursor, turn, read_conn=conn
+            )
+        except FileNotFoundError:
+            return ChatHistoryPageData()
+        except sqlite3.OperationalError as exc:
+            # A read-only open after unlink reports CANTOPEN instead of FileNotFoundError.
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CANTOPEN and not path.exists():
+                return ChatHistoryPageData()
+            raise
 
-    # Keep the anchors and their replay on the same snapshot, even during a concurrent rewrite.
-    with session_read_snapshot(path) as conn:
-        read_stage("window")
-        window, has_more, next_cursor, total_turns, turns = _window(
-            manager, session_id, page_size, cursor, turn, read_conn=conn
-        )
         if not window:
             return ChatHistoryPageData()
         result = service.get_history(session_id, user_id, window=window, read_conn=conn)

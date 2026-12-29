@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from datus.api.models.cli_models import ChatHistoryPageData
+from datus.api.services import history_pagination
 from datus.api.services.chat_service import ChatService
 from datus.api.services.history_pagination import (
     HistoryChangedError,
@@ -1296,6 +1298,39 @@ async def test_latest_page_checks_only_requested_records_of_the_same_archive(his
     assert questions(latest) == ["question 2"]
     with pytest.raises(HistoryArchiveReadError):
         get_history_page(service, session_id, "alice", 1, latest.next_cursor)
+
+
+@pytest.mark.parametrize("before_open", [True, False], ids=["snapshot", "window"])
+def test_page_returns_empty_when_session_disappears(history, monkeypatch, before_open):
+    service, write = history
+    path = write("chat_deleted", turn(1))
+    snapshot = history_pagination.session_read_snapshot
+
+    @contextmanager
+    def delete_during_setup(database, *args):
+        if before_open:
+            path.unlink()
+        with snapshot(database, *args) as conn:
+            if not before_open:
+                path.unlink()
+            yield conn
+
+    monkeypatch.setattr(history_pagination, "session_read_snapshot", delete_during_setup)
+    assert get_history_page(service, "chat_deleted", "alice", 1, None) == ChatHistoryPageData()
+
+
+def test_page_propagates_open_failure_for_existing_session(history, monkeypatch):
+    service, write = history
+    write("chat_unreadable", turn(1))
+
+    def fail_open(*args, **kwargs):
+        error = sqlite3.OperationalError("cannot open session")
+        error.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+        raise error
+
+    monkeypatch.setattr(sqlite3, "connect", fail_open)
+    with pytest.raises(sqlite3.OperationalError, match="cannot open session"):
+        get_history_page(service, "chat_unreadable", "alice", 1, None)
 
 
 def test_page_uses_one_parent_database_snapshot(history, monkeypatch):
