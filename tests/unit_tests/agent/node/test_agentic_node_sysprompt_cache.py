@@ -175,18 +175,20 @@ async def test_visualization_guidance_is_a_per_node_suffix_outside_the_session_s
 async def test_visualization_skill_follows_the_rendering_host(real_agent_config, tmp_path):
     from datus.agent.node.node_factory import create_interactive_node
 
-    root = tmp_path / "charts"
+    root = tmp_path / "chat-visualization"
     root.mkdir()
     (root / "SKILL.md").write_text(
-        "---\nname: charts\ndescription: Chart guide\nrequires_visualizations: true\n---\nUse verified values."
+        "---\nname: chat-visualization\ndescription: Chart guide\nrequires_visualizations: true\n---\nUse verified values."
     )
     real_agent_config.skills_config = SkillConfig(directories=[str(tmp_path)])
     node = create_interactive_node(None, real_agent_config, session_id="chat_session_charts")
     try:
         for enabled in (False, True, False):
             node.supports_visualizations = enabled
-            assert ('<skill name="charts">' in node._get_available_skills_context()) is enabled
-            result = node.skill_func_tool.load_skill("charts")
+            assert ('<skill name="chat-visualization">' in node._get_available_skills_context()) is enabled
+            prompt = node._build_turn_system_prompt(None, None)
+            assert ('load_skill(skill_name="chat-visualization")' in prompt) is enabled
+            result = node.skill_func_tool.load_skill("chat-visualization")
             assert bool(result.success) is enabled
             assert ("Use verified values" in (result.result or "")) is enabled
     finally:

@@ -94,10 +94,12 @@ logger = get_logger(__name__)
 _DATABASE_CLOSE_TIMEOUT = 5.0
 
 _VISUALIZATION_GUIDANCE = (
-    "For final chat answers, lead with verified findings in words. When a visual helps, use a fenced code block: "
+    "For final chat answers, lead with verified findings in words. Skip visuals and visualization skills for simple "
+    "or plain-text answers. After analysis, if a visual helps and chat-visualization is listed in <available_skills>, "
+    'call load_skill(skill_name="chat-visualization") and follow its guidance before choosing or drawing the chart. '
+    "Read only the references and examples needed for this visual. Use a fenced code block: "
     "mermaid for lineage and dependencies, static svg for join grain or mix comparisons, or strict echarts JSON "
     "for trends, distributions and signed contributions. Preserve units, missing values and evidence limits. "
-    "Use available visualization guidance after analysis. Skip visuals for simple or plain-text answers. "
     "Respect configured output formats. No HTML, directives, front matter, scripts, links or external resources."
 )
 
