@@ -936,3 +936,22 @@ def test_sandbox_uses_sibling_cli_and_private_tmp(tmp_path, temp_workspace, monk
     result = tool.bash("datus --help")
     assert result.success == 1
     assert result.result.strip() == f"trusted --help {'/tmp' if mechanism == 'bwrap' else scratch}"
+
+
+@pytest.mark.parametrize("mechanism", ["bwrap", "seatbelt"])
+def test_bash_description_tracks_session_scratch(temp_workspace, monkeypatch, mechanism):
+    monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: mechanism)
+    settings = bash_sandbox.SandboxSettings(enabled=True)
+    tool = BashTool(str(temp_workspace), ["*"], sandbox_settings=settings, session_tmp_dir_provider=lambda: None)
+    warning = "Do not rely on ``/tmp``"
+    assert warning in tool.available_tools()[0].description
+    tool.session_tmp_dir_provider = lambda: temp_workspace
+    description = tool.available_tools()[0].description
+    assert warning not in description
+    location = "/tmp" if mechanism == "bwrap" else "$TMPDIR"
+    assert f"``{location}`` persist" in description
+    assert "same session" in description
+    assert all(name in description.split("same session")[-1] for name in ("read_file", "glob", "grep"))
+    assert ("Host ``/tmp``" in description) == (mechanism == "seatbelt")
+    settings.enabled = False
+    assert warning in tool.available_tools()[0].description

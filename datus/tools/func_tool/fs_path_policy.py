@@ -67,6 +67,18 @@ class ResolvedPath:
     read_only: bool = False
     # Scratch paths are lexical: host access must use no-follow directory descriptors.
     session_tmp_dir: Optional[Path] = None
+    # Search descendants can be shadowed even when the seed itself is visible.
+    tmp_anchors: Tuple[Path, ...] = ()
+
+
+def virtual_tmp_alias(relative: Path, anchors: Tuple[Path, ...]) -> Optional[Path]:
+    """Check mount names without resolving any user-controlled suffix."""
+    virtual = Path("/tmp")
+    alias = virtual / relative
+    host_path = virtual.resolve() / relative
+    if any(alias.is_relative_to(anchor) or host_path.is_relative_to(anchor) for anchor in anchors):
+        return None
+    return alias
 
 
 def _normalize_allow_roots(raw: Any) -> Tuple[Path, ...]:
@@ -310,17 +322,17 @@ def classify_path(
             anchors.extend(allowlist.anchors())
         direct = expanded.is_relative_to(scratch)
         mapped = map_virtual_tmp and Path(candidate_input).is_relative_to(virtual)
-        if mapped:
-            # Compare mount names without resolving any user-controlled suffix.
-            host_path = virtual.resolve() / expanded.relative_to(virtual)
-            if any(a and (expanded.is_relative_to(a) or host_path.is_relative_to(a)) for a in anchors):
-                mapped = False
         if direct or mapped:
             rel = expanded.relative_to(scratch if direct else virtual)
-            display = str((virtual if map_virtual_tmp else scratch) / rel)
-            if ".." in rel.parts:
-                return ResolvedPath(raw, expanded, PathZone.HIDDEN, display)
-            return ResolvedPath(raw, scratch / rel, PathZone.SESSION_TMP, display, session_tmp_dir=scratch)
+            tmp_anchors = tuple(a for a in anchors if a is not None)
+            alias = virtual_tmp_alias(rel, tmp_anchors) if map_virtual_tmp else None
+            if direct or alias is not None:
+                display = str(alias or scratch / rel)
+                if ".." in rel.parts:
+                    return ResolvedPath(raw, expanded, PathZone.HIDDEN, display)
+                return ResolvedPath(
+                    raw, scratch / rel, PathZone.SESSION_TMP, display, session_tmp_dir=scratch, tmp_anchors=tmp_anchors
+                )
 
     resolved = expanded.resolve(strict=False)
 

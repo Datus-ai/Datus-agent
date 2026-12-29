@@ -5,7 +5,6 @@ import inspect
 import os
 import re
 import stat
-import threading
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import IO, Any, Callable, Iterator, List, Optional
@@ -13,7 +12,7 @@ from typing import IO, Any, Callable, Iterator, List, Optional
 from agents import Tool
 from wcmatch import glob as wc_glob
 
-from datus.storage.semantic_model.artifact_file import path_mutation_lock
+from datus.storage.semantic_model.artifact_file import _thread_mutation_lock, path_mutation_lock
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
 from datus.tools.func_tool._visual_artifact_helpers import artifact_write_lock, is_intent_file
@@ -23,6 +22,7 @@ from datus.tools.func_tool.fs_path_policy import (
     ResolvedPath,
     classify_path,
     strict_mode_rejection_message,
+    virtual_tmp_alias,
     whitelist_anchors,
 )
 from datus.tools.registry.contracts import tool_contract
@@ -50,6 +50,10 @@ _TABULAR_BINARY_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xls", ".parquet"})
 _UNREADABLE_TABULAR_EXTENSIONS = frozenset({".xlsb", ".ods"})
 
 
+class _FileTooLargeError(ValueError):
+    """A file exceeded the byte limit at stat or during a scratch read."""
+
+
 class _ScratchFile:
     """Access an untrusted scratch entry without ever reopening a checked pathname."""
 
@@ -59,8 +63,10 @@ class _ScratchFile:
         self.root = seed.session_tmp_dir
         self.path = path or seed.resolved
         self.relative = self.path.relative_to(self.root)
-        display_root = self.root if seed.display == str(seed.resolved) else Path("/tmp")
-        self.display = str(display_root / self.relative)
+        self.display = seed.display
+        if self.path != seed.resolved:
+            alias = virtual_tmp_alias(self.relative, seed.tmp_anchors) if seed.display != str(seed.resolved) else None
+            self.display = str(alias or self.path)
         if ".." in self.relative.parts:
             raise PermissionError(self.display)
 
@@ -122,9 +128,12 @@ class _ScratchFile:
                 os.close(fd)
                 raise
 
-    def read_text(self, encoding: str) -> str:
-        with self.open("r", encoding) as stream:
-            return stream.read()
+    def read_text(self, encoding: str, max_bytes: Optional[int] = None) -> str:
+        with self.open("rb") as stream:
+            data = stream.read(max_bytes + 1 if max_bytes is not None else -1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise _FileTooLargeError(self.display)
+        return data.decode(encoding)
 
     def unlink(self) -> None:
         with self.directory(parent=True) as parent:
@@ -288,7 +297,6 @@ class FilesystemFuncTool(BaseTool):
         self._root_resolved = Path(self.root_path).expanduser().resolve(strict=False)
         self._strict = strict
         self._session_data_dir = Path(session_data_dir).expanduser().resolve(strict=False) if session_data_dir else None
-        self._scratch_lock = threading.Lock()
         self._session_tmp_dir = session_tmp_dir
         self._map_virtual_tmp = map_virtual_tmp
         self._session_tmp_dir_provider = session_tmp_dir_provider
@@ -595,15 +603,20 @@ class FilesystemFuncTool(BaseTool):
                     return FuncToolResult(result=result)
 
                 if info.st_size > max_bytes:
-                    return FuncToolResult(
-                        success=0,
-                        error=(
-                            f"File too large: {resolved.display} "
-                            f"(limit={max_bytes} bytes; use 'offset'/'limit' to read in chunks)"
-                        ),
-                    )
-                content = target_path.read_text(encoding="utf-8")
+                    raise _FileTooLargeError(resolved.display)
+                if isinstance(target_path, _ScratchFile):
+                    content = target_path.read_text(encoding="utf-8", max_bytes=max_bytes)
+                else:
+                    content = target_path.read_text(encoding="utf-8")
                 return FuncToolResult(result=content)
+            except _FileTooLargeError:
+                return FuncToolResult(
+                    success=0,
+                    error=(
+                        f"File too large: {resolved.display} "
+                        f"(limit={max_bytes} bytes; use 'offset'/'limit' to read in chunks)"
+                    ),
+                )
             except UnicodeDecodeError:
                 return FuncToolResult(success=0, error=f"Cannot read binary file: {resolved.display}")
             except PermissionError:
@@ -644,7 +657,11 @@ class FilesystemFuncTool(BaseTool):
             target_path = resolved.resolved
             try:
                 if resolved.zone == PathZone.SESSION_TMP:
-                    with self._scratch_lock, _ScratchFile(resolved).open("w", encoding="utf-8") as output:
+                    # Use only the shared thread lock. Artifact locks may open sidecars outside the descriptor walk.
+                    with (
+                        _thread_mutation_lock(target_path),
+                        _ScratchFile(resolved).open("w", encoding="utf-8") as output,
+                    ):
                         output.write(content)
                 else:
                     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -697,7 +714,7 @@ class FilesystemFuncTool(BaseTool):
                 return guard_error
             try:
                 if resolved.zone == PathZone.SESSION_TMP:
-                    with self._scratch_lock:
+                    with _thread_mutation_lock(target_path):
                         _ScratchFile(resolved).unlink()
                     self._notify_mutation(target_path)
                     return FuncToolResult(result=f"File deleted successfully: {resolved.display}")
@@ -757,7 +774,10 @@ class FilesystemFuncTool(BaseTool):
             target_path = resolved.resolved
             try:
                 if resolved.zone == PathZone.SESSION_TMP:
-                    with self._scratch_lock, _ScratchFile(resolved).open("r+", encoding="utf-8") as stream:
+                    with (
+                        _thread_mutation_lock(target_path),
+                        _ScratchFile(resolved).open("r+", encoding="utf-8") as stream,
+                    ):
                         updated, error = apply_single_replacement(stream.read(), old_string, new_string)
                         if error is not None:
                             return FuncToolResult(success=0, error=error)
@@ -926,22 +946,26 @@ class FilesystemFuncTool(BaseTool):
             pending = [target_path]
             while pending:
                 directory = pending.pop()
-                with _ScratchFile(seed, directory).directory() as fd, os.scandir(fd) as entries:
-                    for entry in entries:
-                        path = directory / entry.name
-                        if should_gitignore_exclude(path):
-                            continue
-                        with suppress(OSError):
-                            info = entry.stat(follow_symlinks=False)
-                            if stat.S_ISDIR(info.st_mode):
-                                pending.append(path)
-                            elif _ScratchFile._regular(info) and (
-                                not include_pattern
-                                or wc_glob.globmatch(
-                                    entry.name, include_pattern, flags=wc_glob.DOTGLOB | wc_glob.GLOBSTAR
-                                )
-                            ):
-                                yield path
+                try:
+                    with _ScratchFile(seed, directory).directory() as fd, os.scandir(fd) as entries:
+                        for entry in entries:
+                            path = directory / entry.name
+                            if should_gitignore_exclude(path):
+                                continue
+                            with suppress(OSError):
+                                info = entry.stat(follow_symlinks=False)
+                                if stat.S_ISDIR(info.st_mode):
+                                    pending.append(path)
+                                elif _ScratchFile._regular(info) and (
+                                    not include_pattern
+                                    or wc_glob.globmatch(
+                                        entry.name, include_pattern, flags=wc_glob.DOTGLOB | wc_glob.GLOBSTAR
+                                    )
+                                ):
+                                    yield path
+                except OSError:
+                    if directory == target_path:
+                        raise
             return
 
         def walk_recursive(current_path: Path):
@@ -1050,7 +1074,11 @@ class FilesystemFuncTool(BaseTool):
             if resolved.zone == PathZone.HIDDEN:
                 continue
             if resolved.zone == PathZone.SESSION_TMP:
-                return remainder, candidate
+                try:
+                    with _ScratchFile(resolved).directory():
+                        return remainder, candidate
+                except OSError:
+                    return pattern, path
             if resolved.resolved.is_dir():
                 return remainder, candidate
         return pattern, path
@@ -1116,7 +1144,7 @@ class FilesystemFuncTool(BaseTool):
                     continue
 
                 if seed.zone == PathZone.SESSION_TMP:
-                    reported = str(Path(seed.display) / match_rel)
+                    reported = _ScratchFile(seed, file_path).display
                 elif report_relative_to is not None:
                     try:
                         reported = str(file_path.relative_to(report_relative_to))
@@ -1201,8 +1229,11 @@ class FilesystemFuncTool(BaseTool):
                 except OSError:
                     return []
                 try:
-                    content = source.read_text(encoding="utf-8")
-                except (UnicodeDecodeError, PermissionError, OSError):
+                    if isinstance(source, _ScratchFile):
+                        content = source.read_text(encoding="utf-8", max_bytes=self.config.max_file_size)
+                    else:
+                        content = source.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, _FileTooLargeError, OSError):
                     return []
                 found = []
                 for line_num, line in enumerate(content.split("\n"), start=1):

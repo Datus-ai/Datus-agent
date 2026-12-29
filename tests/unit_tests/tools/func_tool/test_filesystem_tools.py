@@ -1203,3 +1203,90 @@ def test_scratch_walk_uses_only_local_regular_ignore_files(scratch_tool):
     assert tool.grep("hit", "/tmp", include="*.txt").result["matches"] == [
         {"file": "/tmp/a/b/c/found.txt", "line": 1, "content": "hit"}
     ]
+
+
+def test_scratch_read_and_grep_bound_growth_after_stat(scratch_tool, monkeypatch):
+    from contextlib import contextmanager
+
+    from datus.tools.func_tool.filesystem_tools import _ScratchFile
+
+    tool, scratch = scratch_tool
+    tool.config.max_file_size = 3
+    target = scratch / "file.txt"
+    target.write_text("hit")
+    assert tool.read_file("/tmp/file.txt").result == "hit"
+    original_open = _ScratchFile.open
+    bytes_read = []
+
+    @contextmanager
+    def grow_before_open(self, *args, **kwargs):
+        target.write_text("hit" * 100)
+        with original_open(self, *args, **kwargs) as stream:
+            yield stream
+            bytes_read.append(stream.tell())
+
+    monkeypatch.setattr(_ScratchFile, "open", grow_before_open)
+    result = tool.read_file("/tmp/file.txt")
+    assert result.success == 0 and "File too large" in result.error
+    target.write_text("hit")
+    assert tool.grep("hit", "/tmp").result["matches"] == []
+    assert bytes_read == [4, 4]
+
+
+@pytest.mark.parametrize("method,args", [("write_file", ("new",)), ("edit_file", ("old", "new")), ("delete_file", ())])
+def test_scratch_mutations_wait_for_shared_path_lock(scratch_tool, method, args):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from datus.storage.semantic_model.artifact_file import path_mutation_lock
+
+    tool, scratch = scratch_tool
+    target = scratch / "file.txt"
+    target.write_text("old")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with path_mutation_lock(target):
+            pending = pool.submit(getattr(tool, method), "/tmp/file.txt", *args)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.2)
+            assert target.read_text() == "old"
+        assert pending.result(timeout=5).success == 1
+
+
+def test_scratch_walk_skips_unreadable_descendants_only(scratch_tool, monkeypatch):
+    import os
+
+    tool, scratch = scratch_tool
+    (scratch / "blocked").mkdir()
+    (scratch / "readable").mkdir()
+    (scratch / "readable/hit.txt").write_text("hit")
+    original_open = os.open
+
+    def deny_blocked(path, flags, *args, **kwargs):
+        if path == "blocked":
+            raise PermissionError(path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_blocked)
+    result = tool.glob("**/*.txt", "/tmp")
+    assert result.success == 1 and result.result["files"] == ["/tmp/readable/hit.txt"]
+    assert tool.grep("hit", "/tmp").result["matches"][0]["file"] == "/tmp/readable/hit.txt"
+    assert tool.glob("*.txt", "/tmp/blocked").success == 0
+    assert tool.grep("hit", "/tmp/blocked").success == 0
+
+
+def test_scratch_glob_non_directory_prefix_returns_no_matches(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "file").write_text("text")
+    for prefix in ("missing", "file"):
+        result = tool.glob(f"{prefix}/*.txt", "/tmp")
+        assert result.success == 1 and result.result["files"] == []
+
+
+def test_scratch_results_round_trip_under_shadowed_mount(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    tool = FilesystemFuncTool(root_path="/tmp/datus-mount-test", session_tmp_dir=scratch, map_virtual_tmp=True)
+    host = str(scratch / "datus-mount-test/note.txt")
+    assert tool.write_file(host, "needle").result == f"File written successfully: {host}"
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == [host]
+    assert tool.grep("needle", "/tmp").result["matches"] == [{"file": host, "line": 1, "content": "needle"}]
+    assert tool.read_file(host).result == "needle"

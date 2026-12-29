@@ -37,13 +37,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 logger = get_logger(__name__)
 
@@ -252,22 +258,48 @@ class SandboxPolicy:
 _last_cleanup: Dict[Path, float] = {}
 
 
+@contextmanager
+def _session_lock(root: Path, *, cleanup: bool = False) -> Iterator[bool]:
+    """Allow concurrent activations, but only sweep when no activation is in flight."""
+    if fcntl is None:
+        yield not cleanup
+        return
+    fd = os.open(root / ".cleanup.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise PermissionError("Unsafe session scratch lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
+        except BlockingIOError:
+            if not cleanup:
+                raise
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def _clean_stale_sessions(root: Path, active: Path) -> None:
     """Only sweep our own directory names, at most once per hour per process."""
     now = time.monotonic()
     if now - _last_cleanup.get(root, -3600) < 3600 or not shutil.rmtree.avoids_symlink_attacks:
         return
-    _last_cleanup[root] = now
-    cutoff = time.time() - 86400
-    for child in root.iterdir():
-        if child == active or not re.fullmatch("[0-9a-f]{64}", child.name):
-            continue
-        try:
-            info = child.lstat()
-            if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
-                shutil.rmtree(child)
-        except OSError as exc:
-            logger.debug("Skipping stale session scratch directory: %s", exc)
+    with _session_lock(root, cleanup=True) as acquired:
+        if not acquired:
+            return
+        _last_cleanup[root] = now
+        cutoff = time.time() - 86400
+        for child in root.iterdir():
+            if child == active or not re.fullmatch("[0-9a-f]{64}", child.name):
+                continue
+            try:
+                info = child.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                    shutil.rmtree(child)
+            except OSError as exc:
+                logger.debug("Skipping stale session scratch directory: %s", exc)
 
 
 def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> Path:
@@ -277,11 +309,13 @@ def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> P
     if not root.is_absolute():
         raise PermissionError("Session scratch root must be absolute")
     root = root.parent.resolve() / root.name
-    if root.is_relative_to(session_dir.absolute()):
+    session_dir = session_dir.expanduser().resolve(strict=False)
+    if root.is_relative_to(session_dir):
         raise PermissionError("Session scratch must be outside session storage")
-    key = "\0".join((str(project_root.expanduser().resolve()), str(session_dir.absolute()), session_id))
+    key = "\0".join((str(project_root.expanduser().resolve()), str(session_dir), session_id))
     scratch = root / hashlib.sha256(key.encode()).hexdigest()
-    for directory in (root, scratch):
+
+    def ensure_directory(directory: Path) -> None:
         try:
             directory.mkdir(mode=0o700)
         except FileExistsError:
@@ -293,8 +327,12 @@ def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> P
             or info.st_mode & (0o077 if directory == scratch else 0o022)
         ):
             raise PermissionError("Unsafe session scratch directory")
-    # Directory activity cannot be redirected via a user-created marker symlink.
-    os.utime(scratch, follow_symlinks=False)
+
+    ensure_directory(root)
+    with _session_lock(root):
+        ensure_directory(scratch)
+        # Directory activity cannot be redirected via a user-created marker symlink.
+        os.utime(scratch, follow_symlinks=False)
     _clean_stale_sessions(root, scratch)
     return scratch
 

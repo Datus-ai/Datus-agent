@@ -192,10 +192,6 @@ class BashTool:
         stdin (it is closed), so interactive prompts / ``read`` return EOF
         immediately rather than hanging.
 
-        Do not rely on ``/tmp`` to preserve files between calls or make them
-        accessible to ``read_file``. Save intermediate files you need again
-        in the current writable working directory.
-
         Use ``python`` for Python checks: it uses the same interpreter as Datus,
         including its installed packages. ``python3`` resolves through PATH and
         may use a different environment.
@@ -676,6 +672,31 @@ class BashTool:
             env.update(invocation_env)
         return env
 
+    def _temporary_file_guidance(self) -> str:
+        warning = (
+            "Do not rely on ``/tmp`` to preserve files between calls or make them accessible to ``read_file``. "
+            "Save intermediate files you need again in the current writable working directory."
+        )
+        if not self._sandbox_active() or self.session_tmp_dir_provider is None:
+            return warning
+        mechanism = bash_sandbox.detect_mechanism()
+        if mechanism not in (bash_sandbox.MECHANISM_BWRAP, bash_sandbox.MECHANISM_SEATBELT):
+            return warning
+        try:
+            if self.session_tmp_dir_provider() is None:
+                return warning
+        except OSError:
+            return warning
+        seatbelt = mechanism == bash_sandbox.MECHANISM_SEATBELT
+        location = "$TMPDIR" if seatbelt else "/tmp"
+        guidance = (
+            f"Files in ``{location}`` persist across bash calls in the same session and are accessible "
+            "via ``read_file``, ``glob``, and ``grep``."
+        )
+        if seatbelt:
+            guidance += " Host ``/tmp`` is separate. Use the expanded ``$TMPDIR`` path with file tools."
+        return guidance
+
     def available_tools(self) -> List[Tool]:
         """Return the tools provided by this class.
 
@@ -689,6 +710,7 @@ class BashTool:
         if not self.allowed_patterns:
             return []
         tool = trans_to_function_tool(self.bash)
+        tool.description += f"\n\n{self._temporary_file_guidance()}"
         if "*" not in self.allowed_patterns:
             tool.description = (
                 f"{tool.description}\n\nRestricted mode: only commands matching these patterns "

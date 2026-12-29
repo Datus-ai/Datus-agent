@@ -569,6 +569,49 @@ def test_scratch_is_private_and_cleanup_never_follows_links(tmp_path, monkeypatc
         bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
 
 
+def test_scratch_cleanup_skips_activation(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    root = tmp_path / "local"
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    utime = os.utime
+
+    def activate(path, **kwargs):
+        utime(path, (1, 1))
+        bash_sandbox._clean_stale_sessions(root, root / "other")
+        assert path.is_dir()
+        utime(path, **kwargs)
+
+    monkeypatch.setattr(os, "utime", activate)
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert scratch.is_dir()
+    assert (root / ".cleanup.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_scratch_uses_canonical_session_storage(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(storage)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(tmp_path / "local"))
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, storage, "one")
+    assert bash_sandbox.session_tmp_dir(tmp_path, alias, "one") == scratch
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(storage / "local"))
+    with pytest.raises(PermissionError, match="outside session storage"):
+        bash_sandbox.session_tmp_dir(tmp_path, alias, "one")
+
+
+def test_scratch_rejects_symlink_cleanup_lock(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    outside = tmp_path / "outside"
+    (root / ".cleanup.lock").symlink_to(outside)
+    with pytest.raises(OSError):
+        bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert not outside.exists()
+
+
 def test_private_tmp_mount_with_bounded_var_tmp(monkeypatch):
     monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
     monkeypatch.setattr(bash_sandbox, "_supports_tmpfs_size", lambda exe: True)

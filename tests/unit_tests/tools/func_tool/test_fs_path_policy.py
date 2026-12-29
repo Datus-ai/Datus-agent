@@ -559,3 +559,8 @@ def test_real_mounts_under_virtual_tmp_keep_their_own_zones(tmp_path):
     assert classify_path(str(base / "archive/out"), **kwargs).read_only
     assert classify_path(str(base / "shared/out"), **kwargs).zone == PathZone.WHITELIST
     assert classify_path(str(base / "project-other/out"), **kwargs).zone == PathZone.SESSION_TMP
+    for mount in ("project", "archive", "shared"):
+        host = kwargs["session_tmp_dir"] / base.name / mount / "out"
+        direct = classify_path(str(host), **kwargs)
+        assert direct.display == str(host)
+        assert classify_path(direct.display, **kwargs).resolved == host
