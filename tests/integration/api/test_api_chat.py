@@ -254,7 +254,8 @@ class TestAPIChatN9:
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
         row = next(s for s in body["data"]["sessions"] if s["session_id"] == sid)
         assert row["user_query"] == question
-        assert not row.get("display_name") or "schools" in row["display_name"].casefold()
+        name = (row.get("display_name") or "").casefold()
+        assert not name or ("schools" in name and "count" in name)
         for title in find_events(events, "title"):
             assert title["data"] == {"session_id": sid, "title": row["display_name"]}
             assert session_ev["id"] < title["id"] < end_ev["id"]
