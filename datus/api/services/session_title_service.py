@@ -99,7 +99,7 @@ async def generate_session_title(
                 instruction=_INSTRUCTION,
                 tools=[],
                 max_turns=1,
-                max_tokens=64,
+                max_tokens=256,
                 agent_name="session_title",
             )
         usage = result.get("usage") or {}

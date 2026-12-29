@@ -316,6 +316,7 @@ async def test_deepseek_session_title_disables_default_thinking(provider_http, r
 
     [(_, body)] = requests
     assert body.get("thinking") == {"type": "disabled"}
+    assert body["max_tokens"] == 256
     assert title == "Monthly sales"
     assert config.reasoning_effort == "high"
 
