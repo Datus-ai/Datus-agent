@@ -592,6 +592,13 @@ class SSESessionData(BaseModel):
     execution_context: Optional[Dict[str, str]] = Field(None, description="Resolved non-secret execution coordinates")
 
 
+class SSETitleData(BaseModel):
+    """Newly persisted conversation name, independent of the transcript."""
+
+    session_id: str
+    title: str
+
+
 class SSEFinalAnswerData(BaseModel):
     """Ordered final text blocks for consumers that do not render the transcript."""
 
@@ -605,6 +612,7 @@ class SSEEndData(BaseModel):
 
     session_id: str = Field(..., description="Service session ID")
     llm_session_id: Optional[str] = Field(None, description="LLM session ID")
+    title_pending: bool = Field(False, description="A title may be saved after the stream closes")
     total_events: int = Field(..., description="Total events sent")
     action_count: int = Field(..., description="Total actions performed")
     duration: float = Field(..., description="Duration in seconds")
@@ -674,7 +682,14 @@ class SSEUsageData(BaseModel):
 
 # Union type for SSE event data
 SSEEventData = Union[
-    SSEMessageData, SSEFinalAnswerData, SSESessionData, SSEEndData, SSEPingData, SSEErrorData, SSEUsageData
+    SSEMessageData,
+    SSEFinalAnswerData,
+    SSESessionData,
+    SSETitleData,
+    SSEEndData,
+    SSEPingData,
+    SSEErrorData,
+    SSEUsageData,
 ]
 
 

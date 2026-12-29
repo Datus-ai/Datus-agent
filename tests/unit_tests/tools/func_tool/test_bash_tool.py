@@ -10,11 +10,17 @@ timeout, output limits, and the ``allowed_patterns`` semantics that decide
 whether the tool is exposed.
 """
 
+import errno
 import json
 import os
+import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -22,6 +28,8 @@ import pytest
 
 from datus.tools.func_tool import bash_sandbox
 from datus.tools.func_tool.bash_tool import BashTool
+from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.utils.tool_archive import build_archived_marker
 
 
 @pytest.fixture
@@ -374,7 +382,7 @@ class TestBashToolOutputOffload:
 
     @pytest.fixture
     def offload_dir(self, tmp_path):
-        return tmp_path / "session_data"
+        return tmp_path / "session" / "session_data"
 
     @pytest.fixture
     def offload_tool(self, temp_workspace, offload_dir):
@@ -384,22 +392,167 @@ class TestBashToolOutputOffload:
             output_dir_provider=lambda: offload_dir,
         )
 
-    def test_small_output_returned_inline_and_no_residual_file(self, offload_tool, offload_dir):
-        result = offload_tool.bash("python -c \"print('hi')\"")
-        assert result.success == 1
-        assert result.result.strip() == "hi"
-        # Small output is read back and the temp file deleted — nothing lingers.
-        assert list(offload_dir.glob("*")) == []
+    @pytest.mark.parametrize("size", [0, 8000, 8001])
+    def test_archive_threshold_in_bytes(self, offload_tool, offload_dir, size):
+        # Multi-byte text distinguishes a byte limit from a character limit.
+        payload = "é" * (size // 2) + "x" * (size % 2)
+        command = f"python -c \"import sys; sys.stdout.buffer.write(('é' * {size // 2} + 'x' * {size % 2}).encode())\""
+        result = offload_tool.bash(command)
+        assert result.success == 1, result.error
+        if size <= 8000:
+            assert result.result == payload
+            assert not offload_dir.parent.exists()
+        else:
+            (archive,) = offload_dir.iterdir()
+            assert result.result == build_archived_marker(archive, payload[:1000])
+            assert archive.read_bytes() == payload.encode()
+            assert stat.S_IMODE(archive.stat().st_mode) == 0o600
 
-    def test_empty_output_leaves_no_file(self, offload_tool, offload_dir):
-        result = offload_tool.bash('python -c "pass"')
-        assert result.success == 1
-        assert (result.result or "") == ""
-        assert list(offload_dir.glob("*")) == []
+    @pytest.mark.parametrize("size", [0, 17, 9000])
+    def test_glob_only_sees_completed_archives(self, offload_tool, offload_dir, temp_workspace, size):
+        offload_dir.mkdir(parents=True)
+        files = FilesystemFuncTool(root_path=str(temp_workspace), session_data_dir=str(offload_dir), strict=True)
+
+        def visible():
+            listing = files.glob("**/*", path=str(offload_dir))
+            assert listing.success == 1, listing.error
+            return listing.result["files"]
+
+        # The child connects only after flushing and waits for EOF. Release the
+        # second identical command first, without relying on scheduler timing.
+        (temp_workspace / "emit.py").write_text(
+            """import socket, sys
+from pathlib import Path
+sys.stdout.write(Path("tag").read_text() * int(sys.argv[1]))
+sys.stdout.flush()
+with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=10) as ready:
+    ready.recv(1)
+"""
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool, socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(10)
+            command = f"python emit.py {size} {listener.getsockname()[1]}"
+            (temp_workspace / "tag").write_text("a")
+            first = pool.submit(offload_tool.bash, command)
+            with listener.accept()[0]:
+                (temp_workspace / "tag").write_text("b")
+                second = pool.submit(offload_tool.bash, command)
+                with listener.accept()[0]:
+                    assert visible() == []
+                later = second.result(timeout=5)
+                assert later.success == 1, later.error
+                if size > 8000:
+                    (published,) = visible()
+                    assert Path(published).name.startswith("000001_")
+                    assert Path(published).read_bytes() == b"b" * size
+                else:
+                    assert visible() == []
+            earlier = first.result(timeout=5)
+            assert earlier.success == 1, earlier.error
+
+        if size <= 8000:
+            assert visible() == []
+            assert (earlier.result, later.result) == ("a" * size, "b" * size)
+        else:
+            paths = sorted(map(Path, visible()))
+            assert len(paths) == 2
+            assert paths[0].name[6:] == paths[1].name[6:]
+            for seq, (path, result, tag) in enumerate(zip(paths, (earlier, later), "ab", strict=True)):
+                assert path.name.startswith(f"{seq:06d}_")
+                assert result.result == build_archived_marker(path, tag * 1000)
+                assert path.read_bytes() == tag.encode() * size
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    @pytest.mark.parametrize("failure", [None, "replace", "fsync"])
+    @pytest.mark.parametrize("read_only_parent", [False, True])
+    def test_cross_device_publication(
+        self, offload_tool, offload_dir, monkeypatch, tmp_path, failure, read_only_parent
+    ):
+        local = tmp_path / "local"
+        local.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(local))
+        offload_dir.mkdir(parents=True)
+        create_temp = tempfile.NamedTemporaryFile
+
+        def create_on_mount(**kwargs):
+            if read_only_parent and kwargs["dir"] == offload_dir.parent:
+                raise OSError(errno.EROFS, "read-only parent")
+            return create_temp(**kwargs)
+
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", create_on_mount)
+        replace = os.replace
+        attempts = []
+        payload = b"y" * 200000
+
+        def cross_device(source, target):
+            source = Path(source)
+            assert not Path(target).exists()
+            assert stat.S_IMODE(source.stat().st_mode) == 0o600
+            attempts.append(source)
+            assert stat.S_IMODE(attempts[0].parent.lstat().st_mode) == 0o700
+            if len(attempts) == 1:
+                raise OSError(errno.EXDEV, "different devices")
+            assert source.parent == (offload_dir if read_only_parent else offload_dir.parent)
+            assert source.read_bytes() == payload
+            if failure == "replace":
+                raise OSError("replace failed")
+            replace(source, target)
+
+        monkeypatch.setattr(os, "replace", cross_device)
+        copy = MagicMock(wraps=shutil.copyfileobj)
+        monkeypatch.setattr(shutil, "copyfileobj", copy)
+        if failure == "fsync":
+            monkeypatch.setattr(os, "fsync", MagicMock(side_effect=OSError("fsync failed")))
+        result = offload_tool.bash("python -c \"import sys; sys.stdout.write('y' * 200000); sys.exit(3)\"")
+        assert result.success == 0
+        assert "exited with code 3" in result.error
+        assert local in attempts[0].parents
+        assert copy.call_count == 1
+        assert 0 < copy.call_args.kwargs["length"] <= 65536
+        assert list(local.iterdir()) == []
+        assert list(offload_dir.parent.iterdir()) == [offload_dir]
+        if failure:
+            assert f"{failure} failed" in result.error
+            assert result.result is None
+            assert list(offload_dir.iterdir()) == []
+        else:
+            (archive,) = offload_dir.iterdir()
+            assert result.result == build_archived_marker(archive, "y" * 1000)
+            assert archive.read_bytes() == payload
+            assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+
+    @pytest.mark.parametrize("fail_stat", [True, False])
+    def test_timeout_preserves_partial_output_or_io_error(
+        self, offload_tool, offload_dir, monkeypatch, tmp_path, fail_stat
+    ):
+        local = tmp_path / "local"
+        local.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(local))
+        original_stat = Path.stat
+
+        def stat_output(path, **kwargs):
+            if local in path.parents and path.suffix == ".tmp":
+                raise OSError("output stat failed")
+            return original_stat(path, **kwargs)
+
+        if fail_stat:
+            monkeypatch.setattr(Path, "stat", stat_output)
+        result = offload_tool.bash("printf '%09000d' 0; sleep 30", timeout=1)
+        assert result.success == 0
+        assert "timed out" in result.error
+        assert list(local.iterdir()) == []
+        if fail_stat:
+            assert "output stat failed" in result.error
+            assert result.result is None
+            assert not offload_dir.exists()
+        else:
+            (archive,) = offload_dir.iterdir()
+            assert result.result == build_archived_marker(archive, "0" * 1000)
+            assert archive.read_bytes() == b"0" * 9000
 
     def test_large_output_archived_to_file_with_marker(self, offload_tool, offload_dir, monkeypatch):
         from datus.tools.func_tool import bash_tool as bash_tool_module
-        from datus.utils.tool_archive import build_archived_marker, parse_archived_marker
+        from datus.utils.tool_archive import parse_archived_marker
 
         monkeypatch.setattr(bash_tool_module, "BASH_ARCHIVE_THRESHOLD", 100)
         result = offload_tool.bash("python -c \"print('Y' * 5000)\"")
@@ -759,9 +912,88 @@ class TestBashToolSandbox:
         assert "NOT executed" in result.error
         popen_spy.assert_not_called()
 
+    @pytest.mark.parametrize("offload", [False, True])
+    @pytest.mark.parametrize(
+        "mechanism, diagnostic, code, hint",
+        [
+            ("seatbelt", "cat: /private/data: Operation not permitted", 1, True),
+            ("seatbelt", "cat: /private/data: Operation not permitted", 0, True),
+            ("seatbelt", "PermissionError: [Errno 1] Operation not permitted: '/hidden/file'", 1, True),
+            ("seatbelt", "cat: /private/data: No such file or directory", 1, False),
+            ("seatbelt", "documentation mentions Operation not permitted", 0, False),
+            ("bwrap", "ls: cannot access '/hidden/a b': No such file or directory", 2, True),
+            ("bwrap", "cat: /hidden/file: No such file or directory", 1, True),
+            ("bwrap", "FileNotFoundError: [Errno 2] No such file or directory: '/hidden/file'", 1, True),
+            ("bwrap", "cat: /hidden/file: No such file or directory", 0, False),
+            ("bwrap", "cat: {cwd}/missing: No such file or directory", 1, False),
+            ("bwrap", "cat: /usr/local/missing: No such file or directory", 1, False),
+            ("bwrap", "cat: /tmp/missing: No such file or directory", 1, False),
+            ("bwrap", "cat: //proc/missing: No such file or directory", 1, False),
+            ("bwrap", "cat: /usr2/missing: No such file or directory", 1, True),
+            ("bwrap", "trying /hidden/file", 1, False),
+            ("bwrap", "cat: /usr/../hidden/file: No such file or directory", 1, True),
+            ("bwrap", "trying /hidden/file\\ncat: relative: No such file or directory", 1, False),
+        ],
+    )
+    def test_sandbox_diagnostics(
+        self, temp_workspace, enabled_settings, monkeypatch, offload, mechanism, diagnostic, code, hint
+    ):
+        monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: mechanism)
+        monkeypatch.setattr(bash_sandbox, "wrap_argv", lambda argv, policy: argv)
+        message = diagnostic.format(cwd=temp_workspace)
+        tool = BashTool(
+            str(temp_workspace),
+            ["*"],
+            sandbox_settings=enabled_settings,
+            output_dir_provider=(lambda: temp_workspace / "archive") if offload else None,
+            extra_env={"DIAGNOSTIC": message},
+        )
+        command = 'echo "$DIAGNOSTIC" >&2'
+        result = tool.bash(f"{command}; exit {code}" if code else f"{command} | head")
+        assert result.success == int(code == 0)
+        assert message in result.result
+        if hint:
+            assert "may be outside the bash sandbox" in result.result
+            assert str(temp_workspace.resolve()) in result.result
+            assert "read_file" in result.result and "glob" in result.result
+        else:
+            prefix = "" if offload else "\n[stderr]\n"
+            assert result.result == f"{prefix}{message}\n"
+
+    def test_sandbox_diagnostic_keeps_exact_marker(self, temp_workspace, enabled_settings, monkeypatch):
+        monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: "seatbelt")
+        monkeypatch.setattr(bash_sandbox, "wrap_argv", lambda argv, policy: argv)
+        archive = temp_workspace / "archive"
+        tool = BashTool(
+            str(temp_workspace), ["*"], sandbox_settings=enabled_settings, output_dir_provider=lambda: archive
+        )
+        diagnostic = "cat: /data: Operation not permitted"
+        result = tool.bash(f"echo '{diagnostic}' >&2; printf '%9000s' ''; exit 1")
+        assert result.success == 0
+        (path,) = archive.iterdir()
+        assert result.result == build_archived_marker(path, diagnostic)
+
+    def test_strict_env_survives_mid_call_toggle(self, temp_workspace, enabled_settings, monkeypatch):
+        enabled_settings.mode = "strict"
+        monkeypatch.setenv("DATUS_TEST_SECRET", "private")
+        monkeypatch.setattr(bash_sandbox, "is_available", lambda: True)
+
+        def toggle(argv, policy):
+            enabled_settings.enabled = False
+            enabled_settings.mode = "normal"
+            return argv
+
+        monkeypatch.setattr(bash_sandbox, "wrap_argv", toggle)
+        tool = BashTool(str(temp_workspace), ["*"], sandbox_settings=enabled_settings)
+        command = 'echo "${DATUS_TEST_SECRET:-absent}"'
+        assert tool.bash(command).result == "absent\n"
+        assert tool.bash(command).result == "private\n"
+
     def test_wraps_argv_when_enabled(self, temp_workspace, enabled_settings, monkeypatch):
         monkeypatch.setattr(bash_sandbox, "is_available", lambda: True)
         captured = {}
+        archive = temp_workspace.parent / "archive"
+        archive.mkdir()
 
         def fake_wrap(argv, policy):
             captured["argv"] = argv
@@ -774,11 +1006,13 @@ class TestBashToolSandbox:
             allowed_patterns=["*"],
             sandbox_settings=enabled_settings,
             sandbox_read_dirs=[str(temp_workspace / "scripts")],
+            output_dir_provider=lambda: archive,
         )
         result = tool.bash("echo sandboxed")
         assert result.success == 1
         assert "sandboxed" in result.result
         assert captured["argv"][0].endswith("bash")
+        assert str(archive.resolve()) not in captured["policy"].writable_roots
         assert str(temp_workspace.resolve()) in captured["policy"].writable_roots
         assert str((temp_workspace / "scripts").resolve()) in captured["policy"].readable_roots
 
@@ -906,3 +1140,52 @@ class TestBashToolStrictEnv:
         result = tool.bash('echo "[${DATUS_TEST_SECRET:-absent}]"')
         assert result.success == 1
         assert "[sk-still-here]" in result.result
+
+
+@pytest.mark.parametrize("mechanism", ["bwrap", "seatbelt"])
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+def test_sandbox_uses_sibling_cli_and_private_tmp(tmp_path, temp_workspace, monkeypatch, mechanism, mode):
+    bin_dir = tmp_path / "trusted bin"
+    bin_dir.mkdir()
+    exe = bin_dir / "datus"
+    exe.write_text('#!/bin/sh\nprintf "trusted %s %s" "$1" "$TMPDIR"')
+    exe.chmod(0o755)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: mechanism)
+
+    def wrap(argv, policy):
+        assert str(scratch) in policy.writable_roots
+        assert str(bin_dir) not in policy.readable_roots
+        return argv
+
+    monkeypatch.setattr(bash_sandbox, "wrap_argv", wrap)
+    tool = BashTool(
+        str(temp_workspace),
+        ["*"],
+        sandbox_settings=bash_sandbox.SandboxSettings(enabled=True, mode=mode),
+        session_tmp_dir_provider=lambda: scratch,
+    )
+    result = tool.bash("datus --help")
+    assert result.success == 1
+    assert result.result.strip() == f"trusted --help {'/tmp' if mechanism == 'bwrap' else scratch}"
+
+
+@pytest.mark.parametrize("mechanism", ["bwrap", "seatbelt"])
+def test_bash_description_tracks_session_scratch(temp_workspace, monkeypatch, mechanism):
+    monkeypatch.setattr(bash_sandbox, "detect_mechanism", lambda: mechanism)
+    settings = bash_sandbox.SandboxSettings(enabled=True)
+    tool = BashTool(str(temp_workspace), ["*"], sandbox_settings=settings, session_tmp_dir_provider=lambda: None)
+    warning = "Do not rely on ``/tmp``"
+    assert warning in tool.available_tools()[0].description
+    tool.session_tmp_dir_provider = lambda: temp_workspace
+    description = tool.available_tools()[0].description
+    assert warning not in description
+    location = "/tmp" if mechanism == "bwrap" else "$TMPDIR"
+    assert f"``{location}`` persist" in description
+    assert "same session" in description
+    assert all(name in description.split("same session")[-1] for name in ("read_file", "glob", "grep"))
+    assert ("Host ``/tmp``" in description) == (mechanism == "seatbelt")
+    settings.enabled = False
+    assert warning in tool.available_tools()[0].description

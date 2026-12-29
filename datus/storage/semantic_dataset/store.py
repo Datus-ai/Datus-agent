@@ -166,6 +166,7 @@ class SemanticDatasetStorage(BaseEmbeddingStore):
                     # groups rather than a flag on each field row.
                     pa.field("unique_keys_json", pa.string()),
                     # -- Content --
+                    pa.field("display_name", pa.string()),
                     pa.field("description", pa.string()),
                     pa.field("ai_context_json", pa.string()),
                     pa.field("search_text", pa.string()),
@@ -198,6 +199,11 @@ class SemanticDatasetStorage(BaseEmbeddingStore):
             datasource_scoped=True,
             **kwargs,
         )
+
+        self._default_values.setdefault("display_name", "")
+
+    def _scope_column_migration_exprs(self) -> Dict[str, str]:
+        return {**super()._scope_column_migration_exprs(), "display_name": "''"}
 
     def create_indices(self) -> None:
         self._ensure_table_ready()

@@ -323,6 +323,7 @@ metrics:
     assert first.synced_files == [str(path)], first.failures
     rag = MetricRAG(config)
     assert rag.search_metrics("school_count") == []
+    assert rag.search_metrics("Schools") == []
     assert json.loads(rag.list_artifact_rows(str(path))[0]["ai_context_json"]) == "Count registered schools"
     config.agentic_nodes["reader"] = {"scoped_context": {"metrics": "Education.Schools"}}
     tool = SemanticTools(config, sub_agent_name="reader", enforce_metric_scope=True)
@@ -357,11 +358,16 @@ metrics:
         doc = yaml.safe_load(path.read_text())
         metric = doc["metrics"][0]
         metric["extended_metadata"]["hidden"] = hidden
+        metric["display_name"] = "Registered schools"
         metric.pop("ai_context", None)
         path.write_text(yaml.safe_dump(doc))
         synced = reconcile_semantic_artifacts(config)
         assert synced.synced_files == [str(path)], synced.failures
         (row,) = rag.list_artifact_rows(str(path))
+        assert row["display_name"] == "Registered schools"
+        listing = tool.list_metrics()
+        assert listing.success == 1
+        assert ("- school_count (Registered schools)" in listing.result) is (not hidden)
         assert (row["is_hidden"], row["uid"], row["sql"], row["ai_context_json"]) == (
             hidden,
             "tz4a98xxat96iws9zmbrgj",
@@ -377,30 +383,45 @@ metrics:
     assert _node(config, ["Education", "Schools"]) is None
 
 
-def test_unversioned_digest_reprojects_context_once(project):
+@pytest.mark.parametrize("prefix", ["", "v2:"])
+def test_legacy_digest_reprojects_context_and_display_names_once(project, prefix):
     config, root = project
     path = (root / DATASOURCE / "orders.yml").resolve()
     doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
     metric = doc["metrics"][0]
     metric["ai_context"] = {"synonyms": ["Purchases"]}
+    metric["display_name"] = "Order count"
+    doc["datasets"][0].update(
+        nonportable_extensions=[{"vendor_name": "DATUS", "data": {"display_name": "Purchases"}}],
+        fields=[{"name": "id", "expression": {"sql": "id"}, "display_name": "Order number"}],
+    )
     metric["expression"] = {"sql": "COUNT(*)"}
     path.write_text(yaml.safe_dump(doc))
     _fake_sync(config)(str(path))
     raw = hashlib.sha256(path.read_bytes()).hexdigest()
-    record_digests(config, DATASOURCE, {str(path): raw})
+    record_digests(config, DATASOURCE, {str(path): prefix + raw})
 
     result = reconcile_semantic_artifacts(config)
     assert result.synced_files == [str(path)], result.failures
-    assert load_digests(config, DATASOURCE) == {str(path): f"v2:{raw}"}
+    assert load_digests(config, DATASOURCE) == {str(path): f"v3:{raw}"}
     rag = MetricRAG(config)
     (row,) = rag.list_artifact_rows(str(path))
     assert json.loads(row["ai_context_json"]) == metric["ai_context"]
+    assert row["display_name"] == "Order count"
+    rows = SemanticDatasetRAG(config).list_artifact_rows(str(path))
+    assert {r["id"]: r["display_name"] for r in rows} == {
+        "dataset:orders:orders": "Purchases",
+        "field:orders:orders.id": "Order number",
+    }
     assert reconcile_semantic_artifacts(config).synced_files == []
 
 
 @pytest.mark.parametrize(
     "previous,metadata",
     [
+        pytest.param({}, {"display_name": "Orders"}, id="added-label"),
+        pytest.param({"display_name": "Orders"}, {"display_name": "Purchases"}, id="changed-label"),
+        pytest.param({"display_name": "Orders"}, {}, id="removed-label"),
         pytest.param({}, {"ai_context": {"synonyms": ["Purchases"]}}, id="missing-context"),
         pytest.param({}, {"extended_metadata": {"hidden": True}}, id="missing-hidden"),
         pytest.param({"extended_metadata": {"hidden": True}}, {}, id="omitted-hidden"),
@@ -433,6 +454,7 @@ def test_missing_state_reprojects_stale_metric_metadata(project, previous, metad
     assert result.synced_files == [str(path)], result.failures
     (row,) = MetricRAG(config).list_artifact_rows(str(path))
     assert json.loads(row["ai_context_json"] or "null") == metadata.get("ai_context")
+    assert row["display_name"] == metadata.get("display_name", "")
     assert row["is_hidden"] is metadata.get("extended_metadata", {}).get("hidden", False)
     assert load_digests(config, DATASOURCE) == {str(path): file_digest(path)}
 
@@ -440,6 +462,103 @@ def test_missing_state_reprojects_stale_metric_metadata(project, previous, metad
     repeated = reconcile_semantic_artifacts(config)
     assert not repeated.failures
     assert repeated.synced_files == []
+
+
+@pytest.mark.parametrize("kind", ["dataset", "field"])
+def test_missing_state_checks_labels_by_dataset_and_field_identity(project, kind):
+    config, root = project
+    path = (root / DATASOURCE / "shop.yml").resolve()
+    orders, returns = [
+        {"name": name, "source": name, "fields": [{"name": "id", "expression": {"sql": "id"}}]}
+        for name in ("orders", "returns")
+    ]
+    returns["fields"][0]["display_name"] = "Return number"
+    orders["nonportable_extensions"] = [{"vendor_name": "DATUS", "data": {"source_type": "table"}}]
+    target = orders["nonportable_extensions"][0]["data"] if kind == "dataset" else orders["fields"][0]
+    doc = {"version": "0.3.0.dev0", "name": "shop", "datasets": [orders, returns]}
+    path.write_text(yaml.safe_dump(doc))
+    initial = reconcile_semantic_artifacts(config)
+    assert initial.synced_files == [str(path)], initial.failures
+    key = "dataset:shop:orders" if kind == "dataset" else "field:shop:orders.id"
+    for label in ("Orders", "Purchases", ""):
+        if label:
+            target["display_name"] = label
+        else:
+            target.pop("display_name")
+        path.write_text(yaml.safe_dump(doc))
+        _state_file(config).unlink()
+        result = reconcile_semantic_artifacts(config)
+        assert result.synced_files == [str(path)], result.failures
+        rows = SemanticDatasetRAG(config).list_artifact_rows(str(path))
+        labels = {r["id"]: r["display_name"] for r in rows}
+        assert labels[key] == label
+        assert labels["field:shop:returns.id"] == "Return number"
+        _state_file(config).unlink()
+        baseline = reconcile_semantic_artifacts(config)
+        assert not baseline.failures and baseline.synced_files == []
+
+
+def test_unquoted_labels_round_trip_from_catalog_to_exact_search_and_baseline(project, monkeypatch):
+    from datus.tools.func_tool.semantic_tools import SemanticTools
+
+    config, root = project
+    path = (root / DATASOURCE / "orders.yml").resolve()
+    path.write_text("""version: 0.3.0.dev0
+name: sales
+datasets:
+  - name: orders
+    source: orders
+    fields:
+      - name: amount
+        display_name: 001
+        expression: {sql: amount}
+metrics:
+  - name: margin
+    display_name: |-
+      Gross
+         margin
+    expression: {sql: SUM(orders.amount)}
+  - name: orders_count
+    display_name: ON
+    expression: {sql: COUNT(orders.amount)}
+""")
+    result = reconcile_semantic_artifacts(config)
+    assert result.synced_files == [str(path)], result.failures
+    rag = MetricRAG(config)
+    labels = {row["name"]: row["display_name"] for row in rag.list_artifact_rows(str(path))}
+    assert labels == {"margin": "Gross margin", "orders_count": "ON"}
+    (field,) = SemanticDatasetRAG(config).list_fields("sales", "orders")
+    assert field["display_name"] == "001"
+    page = SemanticTools(config).list_metrics()
+    assert page.success == 1, page.error
+    line = next(line for line in page.result.splitlines() if line.startswith("- margin "))
+    label = line.partition("(")[2].partition(")")[0]
+    assert label == "Gross margin"
+    monkeypatch.setattr(rag.storage, "search", lambda **kwargs: rag.storage._empty_result())
+    for query in (label, " Gross  \n  margin "):
+        assert [row["name"] for row in rag.search_metrics(query)] == ["margin"]
+        assert [row["name"] for row in rag.storage.search_metrics_by_display_name(query)] == ["margin"]
+    _state_file(config).unlink()
+    baseline = reconcile_semantic_artifacts(config)
+    assert not baseline.failures and baseline.synced_files == []
+
+
+def test_metadata_baseline_skips_uid_validation_and_isolates_bad_yaml(project):
+    config, root = project
+    orders = (root / DATASOURCE / "orders.yml").resolve()
+    doc = yaml.safe_load(_model("orders", {"order_count": ["sales"]}))
+    doc["metrics"][0]["nonportable_extensions"][0]["data"]["uid"] = "bad"
+    orders.write_text(yaml.safe_dump(doc))
+    _fake_sync(config)(str(orders))
+    _state_file(config).unlink()
+    broken = (root / DATASOURCE / "broken.yml").resolve()
+    broken.write_text("datasets: [")
+    valid = (root / DATASOURCE / "sales.yml").resolve()
+    valid.write_text(_model("sales", {"sales_count": ["sales"]}))
+    result = _reconcile(config)
+    assert set(result.failures) == {str(broken)}
+    assert result.synced_files == [str(valid)]
+    assert load_digests(config, DATASOURCE) == {str(p): file_digest(p) for p in (orders, valid)}
 
 
 def test_an_untouched_file_is_not_re_projected(project):

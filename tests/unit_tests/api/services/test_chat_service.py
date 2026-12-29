@@ -286,7 +286,7 @@ class TestChatServiceListSessionsPagination:
     def _fake_session_manager(ids):
         fake = MagicMock()
         fake.list_sessions.return_value = list(ids)
-        fake.get_session_info.side_effect = lambda sid: {
+        fake.get_session_info.side_effect = lambda sid, *, summary_only: {
             "exists": True,
             "created_at": "2026-01-01 00:00:00",
             "updated_at": "2026-01-01 00:00:00",
@@ -555,7 +555,7 @@ class TestChatServiceGetHistory:
         monkeypatch.setattr(chat_svc.agent_config.datasource_configs[source], "type", dialect)
         coordinates = {"datasource": source, "catalog": "samples"}
         with self._patch_messages(raw) as session_manager:
-            session_manager.return_value.load_session_meta.side_effect = lambda sid, key: (
+            session_manager.return_value.load_session_meta.side_effect = lambda sid, key, *, read_conn: (
                 json.dumps(coordinates) if key == "execution_context" else None
             )
             result = chat_svc.get_history("sid")

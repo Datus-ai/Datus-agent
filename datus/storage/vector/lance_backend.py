@@ -388,10 +388,25 @@ class LanceVectorTable(VectorTable):
     def ensure_columns(self, expressions: Dict[str, str]) -> None:
         """Add missing columns using Lance SQL expressions."""
 
+        self.ensure_columns_with_nullability(expressions, [])
+
+    def ensure_columns_with_nullability(self, expressions: Dict[str, str], nullable: List[str]) -> None:
+        """Add columns and restore declared nullability under one write lock."""
         with lance_write_lock(self._lock_dir):
-            missing = {name: expr for name, expr in expressions.items() if name not in self._table.schema.names}
+            # Another handle may have migrated the table while this one waited for the lock.
+            checkout_latest = getattr(self._table, "checkout_latest", None)
+            if checkout_latest is not None:
+                checkout_latest()
+            names = self._table.schema.names
+            missing = {name: expr for name, expr in expressions.items() if name not in names}
             if missing:
                 self._table.add_columns(missing)
+            # Literal defaults infer NOT NULL. Also repair interrupted migrations.
+            if nullable:
+                schema = self._table.schema
+                changes = [{"path": name, "nullable": True} for name in nullable if not schema.field(name).nullable]
+                if changes:
+                    self._table.alter_columns(*changes)
 
     def update_column_expressions(self, where: WhereExpr, expressions: Dict[str, str]) -> None:
         """Update derived values in one scoped table mutation."""

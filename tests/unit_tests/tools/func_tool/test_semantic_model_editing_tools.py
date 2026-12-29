@@ -199,7 +199,12 @@ async def test_metadata_is_checked_on_the_declaring_object(bound_editor):
             "group_labels": ["Money"],
         },
     }
-    dataset = {"name": "orders", "source": "orders", "fields": [field]}
+    dataset = {
+        "name": "orders",
+        "source": "orders",
+        "fields": [field],
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"display_name": "Sales orders"}}],
+    }
     metric = {
         "name": "revenue",
         "expression": {"sql": "SUM(orders.amount)"},
@@ -237,7 +242,9 @@ async def test_metadata_is_checked_on_the_declaring_object(bound_editor):
         # Both bindings must accept the SDK arguments. Only the new native parser can persist these keys.
         if "include_hidden" in inspect.signature(load_binding().Engine.metrics).parameters:
             assert result["success"] == 1, result
-            saved = yaml.safe_load(target.read_text())[kind][0]
+            document = yaml.safe_load(target.read_text())
+            assert document["datasets"][0]["nonportable_extensions"][0]["data"]["display_name"] == "Sales orders"
+            saved = document[kind][0]
             actual, expected = (saved["fields"][0], field) if kind == "datasets" else (saved, metric)
             assert actual["display_name"] == expected["display_name"]
             assert actual["extended_metadata"] == expected["extended_metadata"]

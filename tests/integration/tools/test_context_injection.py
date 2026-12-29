@@ -55,6 +55,7 @@ def _metric_items():
             "subject_path": SUBJECT_PATH,
             "semantic_model_name": "nightly_injection_school",
             "name": name,
+            "display_name": "California School Count",
             "description": (
                 "Total number of schools / campuses in the California schools dataset, "
                 "supporting county-level campus counting and enrollment analysis."
@@ -94,6 +95,7 @@ def _semantic_objects():
     """A dataset row shaped exactly as the projection writes it, so the search
     path is exercised against the producer's real output."""
     table_name = "schools"
+    display_name = "California Schools"
     semantic_model = "nightly_injection_school"
     description = (
         "California schools catalog table holding one row per school / campus, including County and Charter attributes."
@@ -105,13 +107,14 @@ def _semantic_objects():
             "semantic_model_name": semantic_model,
             "dataset_name": table_name,
             "name": table_name,
+            "display_name": display_name,
             "source_table": table_name,
             "source_query": "",
             "catalog_name": "",
             "database_name": "california_schools",
             "schema_name": "public",
             "description": description,
-            "search_text": f"{semantic_model}\n{table_name}\n{description}",
+            "search_text": f"{semantic_model}\n{table_name}\n{display_name}\n{description}",
             "yaml_path": "",
             "updated_at": Timestamp.now().floor("ms"),
         }
@@ -182,6 +185,12 @@ class TestContextRetrievalInjection:
         names = [m.get("name") for m in result.result]
         assert "school_count" in names, f"Fuzzy 'campus count' query should surface 'school_count', got: {names}"
 
+        display_name = "California School Count"
+        by_label = ctx_tools.search_metrics(display_name)
+        assert by_label.success == 1, by_label.error
+        for rows in (result.result, by_label.result):
+            assert ("school_count", display_name) in [(m["name"], m.get("display_name")) for m in rows]
+
     def test_fuzzy_reference_sql_search_surfaces_seed(self, ctx_tools):
         """Fuzzy search: a related query surfaces the seeded Fresno charter reference SQL."""
         assert ctx_tools.has_reference_sql is True, "Seeded reference SQL should be detected"
@@ -209,6 +218,14 @@ class TestContextRetrievalInjection:
 
         names = [obj.get("name") for obj in result.result]
         assert "schools" in names, f"Seeded table 'schools' should be surfaced, got: {names}"
+
+        display_name = "California Schools"
+        by_label = ctx_tools.search_semantic_objects(display_name)
+        assert by_label.success == 1, by_label.error
+        for rows in (result.result, by_label.result):
+            assert (KIND_DATASET, "schools", display_name) in [
+                (obj["kind"], obj["name"], obj.get("display_name")) for obj in rows
+            ]
 
 
 @pytest.mark.nightly

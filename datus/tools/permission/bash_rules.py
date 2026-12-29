@@ -782,7 +782,8 @@ def _evaluate_single_command(command: str, rules: BashCommandRules) -> BashRuleD
             bucket=session_bucket_for(argv, None),
             safety_forced=True,
         )
-    if argv[0] in _WRAPPER_COMMANDS:
+    lookup = len(argv) >= 3 and argv[0] == "command" and argv[1] in ("-v", "-V")
+    if argv[0] in _WRAPPER_COMMANDS and not lookup:
         return BashRuleDecision(
             level=PermissionLevel.ASK,
             source=BashDecisionSource.SAFETY,

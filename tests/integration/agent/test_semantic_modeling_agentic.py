@@ -26,6 +26,7 @@ from datus.storage.embedding_models import EmbeddingModel
 from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+from datus.tools.func_tool.semantic_tools import metric_list_item_name
 from datus.tools.permission.profiles import get_profile
 from datus.utils.path_manager import DatusPathManager
 from datus.utils.query_result_text import parse_query_result_text
@@ -36,8 +37,8 @@ pytestmark = [pytest.mark.nightly, pytest.mark.product_e2e]
 
 
 def _catalog_names(page: str) -> set[str]:
-    """Metric names on a ``list_metrics`` page: one ``- name -- description`` line each."""
-    return {line[2:].split(" -- ", 1)[0] for line in page.splitlines() if line.startswith("- ")}
+    """Metric names on a ``list_metrics`` page: one ``- name (display_name) -- description`` line each."""
+    return {metric_list_item_name(line) for line in page.splitlines() if line.startswith("- ")}
 
 
 def _use_dosi(agent_config, project_root):
@@ -184,11 +185,24 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
     config = _deterministic_dosi_config(tmp_path, monkeypatch)
     node = SemanticModelingAgenticNode(agent_config=config, execution_mode="workflow")
 
+    # Temporary input can inform authoring but must not become a model or a lock target.
+    scratch = tmp_path / "session-input"
+    scratch.mkdir()
+    (scratch / "input.yml").write_text("name: orders")
+    files = node._make_filesystem_tool(session_tmp_dir_provider=lambda: scratch, strict=True)
+    reference = str(scratch / "input.yml")
+    assert files.read_file(reference).result == "name: orders"
+    refused = files.edit_file(reference, "orders", "rewritten")
+    assert refused.success == 0 and "Read-only" in refused.error
+    assert list(scratch.iterdir()) == [scratch / "input.yml"]
+    assert (scratch / "input.yml").read_text() == "name: orders"
+
     target = "subject/semantic_models/orders/orders_model.yml"
     dataset_result = node.semantic_model_editing_tools.upsert_osi_datasets(
         target, json.dumps([_orders_dataset()]), create_model_name="orders_model"
     )
-    metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(target, json.dumps([_revenue_metric()]))
+    metric = {**_revenue_metric(), "display_name": "Gross sales"}
+    metric_result = node.semantic_model_editing_tools.upsert_osi_metrics(target, json.dumps([metric]))
     assert dataset_result.success == 1, dataset_result.error
     assert metric_result.success == 1, metric_result.error
 
@@ -198,6 +212,7 @@ def test_dosi_authoring_validates_reconciles_and_queries_without_llm(
 
     catalog = node.semantic_tools.list_metrics(limit=20, offset=0)
     assert catalog.success == 1, catalog.error
+    assert "- revenue (Gross sales) -- Total order revenue" in catalog.result
     assert _catalog_names(catalog.result) == {"revenue"}
 
     dry_run = node.semantic_tools.query_metrics(metrics=["revenue"], dry_run=True)
@@ -383,6 +398,9 @@ async def test_semantic_modeling_authors_one_queryable_dosi_model_with_real_llm(
 
     model_path = config.path_manager.project_root / actions[-1].output["semantic_models"][0]
     assert model_path.is_file()
+    found = node.filesystem_func_tool.glob(model_path.name, str(model_path.parent))
+    assert found.success == 1, found.error
+    assert found.result["files"] == actions[-1].output["semantic_models"]
     metric_catalog = node.semantic_tools.list_metrics(limit=50, offset=0)
     assert metric_catalog.success == 1, metric_catalog.error
     assert "school_count" in _catalog_names(metric_catalog.result)
@@ -430,7 +448,20 @@ agents:
 class Runtime:
     def __init__(self, host):
         self.host = host
+    async def prepare_turn(self, context):
+        await self.host.semantic_authoring.begin_draft()
     async def finalize(self, result, context):
+        snapshot = await self.host.semantic_authoring.prepare()
+        checked = await self.host.call_tool(
+            "semantic_tools.validate_semantic", {"semantic_model_name": snapshot["semantic_model_name"]}
+        )
+        if not checked["success"]:
+            raise ValueError(checked["error"])
+        path = checked["result"]["semantic_model_file"]
+        read = await self.host.call_tool("filesystem_tools.read_file", {"path": path})
+        if not read["success"] or path != snapshot["semantic_model_file"]:
+            raise ValueError("The validated draft must be readable at its project-relative path")
+        await self.host.semantic_authoring.publish({}, expected_revision=snapshot["artifact_sha256"])
         await self.host.semantic_authoring.reconcile()
         completed = await self.host.semantic_authoring.complete()
         return {"semantic_models": [completed["semantic_model_file"]], "status": "generated"}
@@ -452,6 +483,7 @@ def create_runtime(config, host):
             "semantic_tools.upsert_osi_metrics",
             "semantic_tools.validate_semantic",
             "filesystem_tools.read_file",
+            "filesystem_tools.glob",
             "db_tools.execute_sql",
             "db_tools.describe_table",
         ],
@@ -474,6 +506,13 @@ def create_runtime(config, host):
         assert actions[-1].output["status"] == "generated"
         target = config.path_manager.project_root / actions[-1].output["semantic_models"][0]
         assert target.is_file()
+        references = node.filesystem_func_tool.session_data_dir / "semantic_authoring"
+        found = await node._host.call_tool(
+            "filesystem_tools.glob", {"path": str(references), "pattern": "**/osi-core.yaml"}
+        )
+        assert found["success"] == 1, found["error"]
+        assert found["result"]["files"] == [str(path) for path in references.rglob("osi-core.yaml")]
+        assert len(found["result"]["files"]) == 1
         queried = node.semantic_tools.query_metrics(metrics=["school_count"])
         assert queried.success == 1, queried.error
         cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)

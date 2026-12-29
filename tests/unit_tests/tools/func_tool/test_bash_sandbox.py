@@ -13,6 +13,7 @@ spawn a real sandbox.
 
 import os
 import sys
+import tempfile
 
 import pytest
 
@@ -149,15 +150,25 @@ class TestBuildPolicy:
         assert str(real_dir.resolve()) in policy.writable_roots
         assert str(link) not in policy.writable_roots
 
-    def test_missing_dirs_filtered_out(self, tmp_path, workspace):
-        missing = tmp_path / "does_not_exist"
+    @pytest.mark.parametrize("under_workspace", [False, True])
+    def test_missing_dirs_filtered_out(self, tmp_path, workspace, under_workspace):
+        missing = (workspace if under_workspace else tmp_path) / "dags"
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
         policy = build_policy(
             SandboxSettings(allow_read=[str(missing)], allow_write=[str(missing)]),
             workspace,
             dynamic_write_dirs=[missing],
+            session_tmp_dir=scratch,
         )
         assert str(missing) not in policy.writable_roots
         assert str(missing) not in policy.readable_roots
+
+    def test_missing_read_only_root_under_workspace_fails_closed(self, workspace):
+        missing = workspace / "missing-ref"
+        assert not missing.exists()
+        with pytest.raises(SandboxUnavailableError, match="read-only.*missing-ref"):
+            build_policy(SandboxSettings(allow_read=[str(missing)]), workspace)
 
     def test_dynamic_write_dirs_and_extra_read_dirs_merged(self, tmp_path, workspace):
         output_dir = tmp_path / "session_out"
@@ -195,7 +206,9 @@ class TestBuildPolicy:
         home = tmp_path / "home"
         (home / "extra").mkdir(parents=True)
         monkeypatch.setenv("HOME", str(home))
-        policy = build_policy(SandboxSettings(allow_read=["~/extra"]), workspace)
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        policy = build_policy(SandboxSettings(allow_read=["~/extra"]), workspace, session_tmp_dir=scratch)
         assert str((home / "extra").resolve()) in policy.readable_roots
 
     def test_python_prefixes_readable(self, workspace):
@@ -237,6 +250,8 @@ class TestBuildPolicyStrict:
         shared_read.mkdir()
         shared_write = tmp_path / "shared_write"
         shared_write.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
         policy = build_policy(
             SandboxSettings(
                 mode=bash_sandbox.MODE_STRICT,
@@ -244,6 +259,7 @@ class TestBuildPolicyStrict:
                 allow_write=[str(shared_write)],
             ),
             workspace,
+            session_tmp_dir=scratch,
         )
         assert str(shared_read.resolve()) in policy.readable_roots
         assert str(shared_write.resolve()) in policy.writable_roots
@@ -356,6 +372,16 @@ class TestBwrapPrefix:
         args = build_bwrap_prefix(make_policy(workspace, writable_extra=("/tmp", "/var/tmp")))
         bind_targets = [args[i + 1] for i, a in enumerate(args) if a == "--bind"]
         assert bind_targets == [str(workspace)]
+
+    def test_direct_policy_cannot_remount_host_tmp_over_session(self, workspace):
+        with pytest.raises(SandboxUnavailableError, match="/tmp"):
+            policy = SandboxPolicy(
+                cwd=str(workspace),
+                writable_roots=(str(workspace),),
+                readable_roots=("/tmp",),
+                session_tmp_dir="/pool/a",
+            )
+            build_bwrap_prefix(policy)
 
     def test_readonly_binds_before_writable_binds(self, tmp_path, workspace):
         readable = tmp_path / "ro_root"
@@ -504,3 +530,197 @@ class TestPolicyImmutability:
         policy = make_policy(workspace)
         with pytest.raises(AttributeError):
             policy.cwd = "/elsewhere"
+
+
+def test_session_tmp_precedes_workspace_mount(monkeypatch, workspace, tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
+    policy = build_policy(SandboxSettings(mode="strict"), workspace, session_tmp_dir=scratch)
+    argv = build_bwrap_prefix(policy)
+    mounts = [argv[i : i + 3] for i, arg in enumerate(argv) if arg == "--bind"]
+    assert mounts.index(["--bind", str(scratch), "/tmp"]) < mounts.index(["--bind", str(workspace), str(workspace)])
+    assert ["--bind", str(scratch), str(scratch)] not in mounts
+    assert argv[argv.index("/var/tmp") - 1] == "--tmpfs"
+    assert os.path.realpath("/tmp") not in policy.writable_roots
+
+
+@pytest.mark.parametrize(
+    "platform,roots", [("darwin", "_MACOS_SYSTEM_READ_ROOTS"), ("linux", "_LINUX_SYSTEM_READ_DIRS")]
+)
+def test_scratch_rejects_system_read_roots(tmp_path, workspace, monkeypatch, platform, roots):
+    system = tmp_path / "system"
+    system.mkdir()
+    alias = tmp_path / "opt"
+    alias.symlink_to(system)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(bash_sandbox, roots, (str(alias),))
+    root = system / "sessions"
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    with pytest.raises(PermissionError, match="system read"):
+        bash_sandbox.session_tmp_dir(workspace, tmp_path / "storage", "one")
+    assert not root.exists()
+    root.mkdir()
+    with pytest.raises(SandboxUnavailableError, match="system read"):
+        build_policy(SandboxSettings(), workspace, session_tmp_dir=root)
+
+
+@pytest.mark.parametrize("grant", ["allow_read", "extra_read_dirs", "runtime_read_dirs"])
+def test_scratch_rejects_shared_read_grants(tmp_path, workspace, grant):
+    scratch = tmp_path / "sessions" / "one"
+    scratch.mkdir(parents=True)
+    reads = [str(scratch.parent)]
+    settings = SandboxSettings(allow_read=reads if grant == "allow_read" else [])
+    kwargs = {} if grant == "allow_read" else {grant: reads}
+    with pytest.raises(SandboxUnavailableError, match="shared readable"):
+        build_policy(settings, workspace, session_tmp_dir=scratch, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+def test_explicit_read_under_tmp_requires_session_scratch(tmp_path, workspace, mode, monkeypatch):
+    monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ref-") as ref:
+        settings = SandboxSettings(mode=mode, allow_read=[ref])
+        with pytest.raises(SandboxUnavailableError, match="read-only"):
+            build_policy(settings, workspace)
+        policy = build_policy(settings, workspace, session_tmp_dir=scratch)
+        argv = build_bwrap_prefix(policy)
+        mounts = [argv[i : i + 3] for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind")]
+        real_ref = os.path.realpath(ref)
+        assert mounts.index(["--bind", str(scratch), "/tmp"]) < mounts.index(["--ro-bind", real_ref, real_ref])
+        assert ["--ro-bind", "/tmp", "/tmp"] not in mounts
+
+
+@pytest.mark.parametrize("root", ["/tmp", "/"])
+def test_session_tmp_rejects_covering_read_mount(tmp_path, workspace, root):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with pytest.raises(SandboxUnavailableError, match="/tmp"):
+        build_policy(SandboxSettings(allow_read=[root]), workspace, session_tmp_dir=scratch)
+
+
+@pytest.mark.parametrize("mode", ["normal", "strict"])
+def test_builtin_skills_granted_read_only(workspace, mode):
+    from datus.tools.func_tool.fs_path_policy import _builtin_skills_root
+
+    skills = _builtin_skills_root()
+    assert skills.is_dir()
+    policy = build_policy(SandboxSettings(mode=mode), workspace)
+    assert any(skills.is_relative_to(root) for root in policy.readable_roots)
+    assert str(skills) not in policy.writable_roots
+
+
+@pytest.mark.parametrize("under_workspace", [True, False])
+def test_explicit_nested_read_grant_fails_closed(tmp_path, workspace, under_workspace):
+    writable = workspace if under_workspace else tmp_path / "shared"
+    nested = writable / "readonly"
+    nested.mkdir(parents=True)
+    with pytest.raises(SandboxUnavailableError, match="read-only"):
+        build_policy(
+            SandboxSettings(allow_read=[str(nested)], allow_write=[] if under_workspace else [str(writable)]), workspace
+        )
+
+
+def test_default_scratch_root_uses_effective_uid(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATUS_SESSION_SCRATCH_ROOT", raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(os, "geteuid", lambda: 1234)
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert scratch.parent == tmp_path / "datus-session-tmp-1234"
+
+
+def test_scratch_is_private_and_cleanup_never_follows_links(tmp_path, monkeypatch):
+    import time
+
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    stale = root / ("a" * 64)
+    stale.mkdir(mode=0o700)
+    outside = tmp_path / "keep"
+    outside.mkdir()
+    (outside / "data").write_text("keep")
+    (stale / "link").symlink_to(outside)
+    (root / ("b" * 64)).symlink_to(outside)
+    old = time.time() - 90000
+    os.utime(stale, (old, old))
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+    assert scratch.parent == root
+    assert scratch.stat().st_mode & 0o777 == 0o700
+    assert not stale.exists()
+    assert (outside / "data").read_text() == "keep"
+    assert scratch == bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+    assert scratch != bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "two")
+    scratch.rmdir()
+    scratch.symlink_to(outside)
+    with pytest.raises(OSError):
+        bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "remote", "one")
+
+
+def test_scratch_cleanup_skips_activation(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    root = tmp_path / "local"
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    utime = os.utime
+
+    def activate(path, **kwargs):
+        utime(path, (1, 1))
+        bash_sandbox._clean_stale_sessions(root, root / "other")
+        assert path.is_dir()
+        utime(path, **kwargs)
+
+    monkeypatch.setattr(os, "utime", activate)
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert scratch.is_dir()
+    assert (root / ".cleanup.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_scratch_uses_canonical_session_storage(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(storage)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(tmp_path / "local"))
+    scratch = bash_sandbox.session_tmp_dir(tmp_path, storage, "one")
+    assert bash_sandbox.session_tmp_dir(tmp_path, alias, "one") == scratch
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(storage / "local"))
+    with pytest.raises(PermissionError, match="outside session storage"):
+        bash_sandbox.session_tmp_dir(tmp_path, alias, "one")
+
+
+def test_scratch_rejects_symlink_cleanup_lock(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    root = tmp_path / "local"
+    root.mkdir(mode=0o700)
+    monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+    outside = tmp_path / "outside"
+    (root / ".cleanup.lock").symlink_to(outside)
+    with pytest.raises(OSError):
+        bash_sandbox.session_tmp_dir(tmp_path, tmp_path / "storage", "one")
+    assert not outside.exists()
+
+
+def test_private_tmp_mount_with_bounded_var_tmp(monkeypatch):
+    monkeypatch.setattr(bash_sandbox, "_find_bwrap", lambda: "/usr/bin/bwrap")
+    monkeypatch.setattr(bash_sandbox, "_supports_tmpfs_size", lambda exe: True)
+    workspace = "/tmp/pytest/project"
+    scratch = "/tmp/local/session"
+    policy = SandboxPolicy(
+        cwd=workspace, writable_roots=(workspace, scratch), readable_roots=(), session_tmp_dir=scratch
+    )
+    args = build_bwrap_prefix(policy)
+    start = args.index(scratch) - 1
+    assert args[start : start + 10] == [
+        "--bind",
+        scratch,
+        "/tmp",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/var/tmp",
+        "--bind",
+        workspace,
+        workspace,
+    ]

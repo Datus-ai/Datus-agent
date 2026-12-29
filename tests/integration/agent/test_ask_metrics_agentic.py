@@ -24,6 +24,7 @@ from datus.agent.node.ask_metrics_agentic_node import AskMetricsAgenticNode
 from datus.configuration.node_type import NodeType
 from datus.schemas.action_history import ActionHistoryManager, ActionRole, ActionStatus
 from datus.schemas.ask_metrics_agentic_node_models import AskMetricsNodeInput
+from datus.tools.func_tool.semantic_tools import metric_list_item_name
 from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.reported_numbers import reported_numbers
@@ -58,9 +59,9 @@ class TestAskMetricsAgentic:
 
         result = node.semantic_tools.list_metrics(limit=50, offset=0)
         assert result.success == 1, f"list_metrics failed: {getattr(result, 'error', None)}"
-        # The catalog page is text: one ``- name -- description`` line per metric.
+        # The catalog page is text: one ``- name (display_name) -- description`` line per metric.
         metric_names = {
-            line[2:].split(" -- ", 1)[0] for line in str(result.result or "").splitlines() if line.startswith("- ")
+            metric_list_item_name(line) for line in str(result.result or "").splitlines() if line.startswith("- ")
         }
         assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
 

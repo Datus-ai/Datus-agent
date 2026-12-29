@@ -920,6 +920,52 @@ class TestMetadataFtsRAG:
         assert rag.last_search_info["index_status"] == "missing"
         assert "run bootstrap-kb" in rag.last_search_info["error_reason"]
 
+    def test_metadata_fts_uses_display_names_from_the_matching_datasource(self, real_agent_config):
+        from datus.storage.kb_retrieval import MetadataFtsRAG
+        from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+
+        self._enable_fts(real_agent_config)
+        sources = [
+            (real_agent_config.current_datasource, "销售订单", "应收金额"),
+            ("warehouse", "采购明细", "进货成本"),
+        ]
+        for source, label, field_label in sources:
+            dataset = {
+                "semantic_model_name": "shop",
+                "dataset_name": "orders",
+                "source_table": "orders",
+                "database_name": "db",
+                "schema_name": "public",
+                "catalog_name": "",
+                "search_text": "orders",
+            }
+            SemanticDatasetRAG(real_agent_config, datasource_id=source).upsert_batch(
+                [
+                    {
+                        **dataset,
+                        "kind": "dataset",
+                        "name": "orders",
+                        "id": "dataset:shop:orders",
+                        "display_name": label,
+                    },
+                    {
+                        **dataset,
+                        "kind": "field",
+                        "name": "amount",
+                        "id": "field:shop:orders.amount",
+                        "display_name": field_label,
+                    },
+                ]
+            )
+
+        rag = MetadataFtsRAG(real_agent_config, datasource_id="warehouse")
+        rag.store_batch([self._make_schema_row("orders", definition="CREATE TABLE orders (amount INT)")], [])
+        rag.after_init()
+        for text in ("采购明细", "进货成本"):
+            assert rag.search_table(text, top_n=5, table_type="full")["table_name"].to_pylist() == ["orders"]
+        for text in ("销售订单", "应收金额"):
+            assert rag.search_table(text, top_n=5, table_type="full").num_rows == 0
+
     def test_refresh_profiles_adds_semantic_text_to_metadata_document(self, real_agent_config):
         from datus.storage.kb_retrieval import MetadataFtsRAG
 

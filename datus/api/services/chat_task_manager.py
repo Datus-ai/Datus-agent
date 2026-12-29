@@ -34,6 +34,7 @@ from datus.api.models.cli_models import (
     SSEMessagePayload,
     SSEPingData,
     SSESessionData,
+    SSETitleData,
     SSEUsageData,
     StreamChatInput,
 )
@@ -48,6 +49,7 @@ from datus.api.services.action_sse_converter import (
 from datus.api.services.background_drain import track_background_task
 from datus.api.services.chat_extensions import ChatNodeFactory, ChatToolBinder
 from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
+from datus.api.services.session_title_service import generate_session_title
 from datus.api.services.turn_stats import TurnStatsCollector, resolve_subagent
 from datus.cli.autocomplete import AtReferenceCompleter
 from datus.cli.execution_state import PendingInputQueue
@@ -618,6 +620,7 @@ class ChatTask:
         # Settles the turn with the host (billing) once it is over — completed,
         # failed or cancelled. Set by the route; see TurnEndCallback.
         self.on_turn_end: Optional[TurnEndCallback] = None
+        self.title_question = ""
         self.turn_id: Optional[str] = None
         # Guards on_turn_end to exactly once per turn (see _settle_turn).
         self.settled: bool = False
@@ -731,6 +734,7 @@ class ChatTaskManager:
         on_turn_end: Optional["TurnEndCallback"] = None,
         *,
         tool_binder: ChatToolBinder | None = None,
+        title_question: str = "",
     ) -> ChatTask:
         """Create a background task for the agentic loop.
             :param sub_agent_id: builtin name or custom sub-agent DB ID
@@ -908,6 +912,7 @@ class ChatTaskManager:
         )
         task.stats_context = dict(stats_context or {})
         task.on_turn_end = on_turn_end
+        task.title_question = title_question
         task.turn_id = uuid.uuid4().hex
         self._tasks[session_id] = task
 
@@ -1101,6 +1106,23 @@ class ChatTaskManager:
         semantic_snapshot = None
         semantic_paths: set[str] = set()
         semantic_diff_task: Optional[asyncio.Task[None]] = None
+
+        title_task: asyncio.Task[str | None] | None = None
+        persisted = asyncio.Event()
+
+        async def emit_ready_title() -> None:
+            # The action loop is the sole event-id allocator. Never let a
+            # background model race a message or append after the terminal frame.
+            nonlocal event_id, title_task
+            if title_task is None or not title_task.done():
+                return
+            finished, title_task = title_task, None
+            if finished.cancelled() or not (title := finished.result()):
+                return
+            await self._push_event(
+                task, SSEEvent(id=event_id, event="title", data=SSETitleData(session_id=session_id, title=title))
+            )
+            event_id += 1
 
         async def publish_semantic_diff() -> None:
             """Compare settled YAML snapshots and append a live-only SSE message."""
@@ -1365,6 +1387,19 @@ class ChatTaskManager:
             elif effective_source:
                 logger.warning("Unsupported source '%s'; skipping proxy shortcut", effective_source)
 
+            if task.title_question and pre_turn_number == 0 and task.previous_message_id == 0:
+                title_task = asyncio.create_task(
+                    generate_session_title(
+                        agent_config,
+                        self._session_manager(agent_config, user_id),
+                        node.session_id,
+                        task.title_question,
+                        persisted,
+                    ),
+                    name=f"session-title:{session_id}",
+                )
+                track_background_task(title_task)
+
             # 6. Execute streaming
             action_history = ActionHistoryManager()
             action_count = 0
@@ -1392,6 +1427,8 @@ class ChatTaskManager:
                 response_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 deferred_sources: dict[tuple[int, Optional[str]], tuple[str, str]] = {}
                 async for action in node.execute_stream_with_interactions(action_history):
+                    if title_task is not None:
+                        await emit_ready_title()
                     action_count += 1
                     if semantic_snapshot is not None:
                         semantic_paths.update(semantic_model_paths(action, semantic_snapshot.project_root))
@@ -1664,6 +1701,8 @@ class ChatTaskManager:
 
             await self._persist_message_contents(task, agent_config, node.session_id, user_id)
 
+            persisted.set()
+
             # Compare only after every pass, host finalization and rollback has finished.
             await emit_semantic_diff()
 
@@ -1687,7 +1726,9 @@ class ChatTaskManager:
             except Exception:
                 logger.debug("Failed to extract turn token usage for end event", exc_info=True)
 
+            await emit_ready_title()
             end_data = SSEEndData(
+                title_pending=title_task is not None,
                 session_id=session_id,
                 llm_session_id=node.session_id,
                 total_events=event_id,
@@ -1734,6 +1775,8 @@ class ChatTaskManager:
             event_id += 1
 
         finally:
+            if task.status != "completed" and title_task is not None:
+                title_task.cancel()
             if task.status != "completed" and task.node is not None:
                 await self._drain_cleanup(
                     self._persist_message_contents(task, agent_config, task.node.session_id, user_id)
@@ -1784,6 +1827,7 @@ class ChatTaskManager:
                 except Exception:
                     logger.exception("Failed to release chat node for %s", task.session_id)
         task.node = None
+        task.title_question = ""
         task.message_contents.clear()
         task.tool_result_contents.clear()
         task.content_events.clear()

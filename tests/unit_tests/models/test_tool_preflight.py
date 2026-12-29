@@ -158,7 +158,9 @@ async def test_sdk_rejects_mcp_call_before_rpc_and_preserves_batch(scripted_agen
 
 
 @pytest.mark.asyncio
-async def test_sdk_scope_rejection_keeps_authorized_host_read(real_agent_config, scripted_agents_model, monkeypatch):
+async def test_sdk_scope_rejection_keeps_authorized_host_read(
+    real_agent_config, scripted_agents_model, monkeypatch, tmp_path
+):
     real_agent_config.agentic_nodes["reader"] = {
         "node_class": "configurable",
         "tools": ["filesystem_tools.grep", "filesystem_tools.read_file"],
@@ -173,9 +175,11 @@ async def test_sdk_scope_rejection_keeps_authorized_host_read(real_agent_config,
         ref = host_dir / "reference.md"
         ref.write_text("Host specification", encoding="utf-8")
         node.execution_scope.host_read_roots = (host_dir,)
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
         model = scripted_agents_model(
             tool_calls=[
-                ("grep", json.dumps({"pattern": "Host specification", "path": str(host_dir)})),
+                ("grep", json.dumps({"pattern": "Host specification", "path": str(outside_dir)})),
                 ("read_file", json.dumps({"path": str(ref)})),
             ]
         )

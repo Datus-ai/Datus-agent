@@ -4,13 +4,15 @@
 import inspect
 import os
 import re
+import stat
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional
+from typing import IO, Any, Callable, Iterator, List, Optional
 
 from agents import Tool
 from wcmatch import glob as wc_glob
 
-from datus.storage.semantic_model.artifact_file import path_mutation_lock
+from datus.storage.semantic_model.artifact_file import _thread_mutation_lock, path_mutation_lock
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
 from datus.tools.func_tool._visual_artifact_helpers import artifact_write_lock, is_intent_file
@@ -20,6 +22,7 @@ from datus.tools.func_tool.fs_path_policy import (
     ResolvedPath,
     classify_path,
     strict_mode_rejection_message,
+    virtual_tmp_alias,
     whitelist_anchors,
 )
 from datus.tools.registry.contracts import tool_contract
@@ -45,6 +48,103 @@ _TABULAR_BINARY_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xls", ".parquet"})
 #: to ``load_file_as_table`` would cost a round trip to learn what can be said
 #: here in one: re-save as .xlsx or .csv.
 _UNREADABLE_TABULAR_EXTENSIONS = frozenset({".xlsb", ".ods"})
+
+
+class _FileTooLargeError(ValueError):
+    """A file exceeded the byte limit at stat or during a scratch read."""
+
+
+class _ScratchFile:
+    """Access an untrusted scratch entry without ever reopening a checked pathname."""
+
+    def __init__(self, seed: ResolvedPath, path: Optional[Path] = None):
+        if seed.session_tmp_dir is None:
+            raise PermissionError("Missing session scratch root")
+        self.root = seed.session_tmp_dir
+        self.path = path or seed.resolved
+        self.relative = self.path.relative_to(self.root)
+        self.display = seed.display
+        if self.path != seed.resolved:
+            alias = virtual_tmp_alias(self.relative, seed.tmp_anchors) if seed.display != str(seed.resolved) else None
+            self.display = str(alias or self.path)
+        if ".." in self.relative.parts:
+            raise PermissionError(self.display)
+
+    @contextmanager
+    def directory(self, *, parent: bool = False, create: bool = False) -> Iterator[int]:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parts = self.relative.parts
+        try:
+            fd = os.open(self.root, flags)
+            try:
+                for part in parts[:-1] if parent else parts:
+                    if create:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, mode=0o700, dir_fd=fd)
+                    child = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                yield fd
+            finally:
+                os.close(fd)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"File not found: {self.display}") from exc
+        except OSError as exc:
+            raise PermissionError(f"Cannot access session file: {self.display}") from exc
+
+    def stat(self) -> os.stat_result:
+        with self.directory(parent=True) as fd:
+            info = os.stat(self.relative.name or ".", dir_fd=fd, follow_symlinks=False)
+            if not (stat.S_ISDIR(info.st_mode) or self._regular(info)):
+                raise PermissionError(self.display)
+            return info
+
+    @staticmethod
+    def _regular(info: os.stat_result) -> bool:
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+    def open(self, mode: str, encoding: Optional[str] = None) -> IO:
+        create = mode == "w"
+        with self.directory(parent=True, create=create) as parent:
+            name = self.relative.name or "."
+            try:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                if not create:
+                    raise
+            else:
+                if not self._regular(info):
+                    raise PermissionError(self.display)
+            flags = {"r": os.O_RDONLY, "rb": os.O_RDONLY, "r+": os.O_RDWR, "w": os.O_WRONLY | os.O_CREAT}
+            fd = os.open(name, flags[mode] | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+            try:
+                # Recheck the actual descriptor before truncating or consuming bytes.
+                if not self._regular(os.fstat(fd)):
+                    raise PermissionError(self.display)
+                if create:
+                    os.ftruncate(fd, 0)
+                return os.fdopen(fd, mode, encoding=encoding)
+            except BaseException:
+                os.close(fd)
+                raise
+
+    def read_text(self, encoding: str, max_bytes: Optional[int] = None) -> str:
+        with self.open("rb") as stream:
+            data = stream.read(max_bytes + 1 if max_bytes is not None else -1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise _FileTooLargeError(self.display)
+        return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+
+    def unlink(self) -> None:
+        with self.directory(parent=True) as parent:
+            name = self.relative.name or "."
+            if not self._regular(os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise PermissionError(self.display)
+            os.unlink(name, dir_fd=parent)
+
+
+def _file_access(seed: ResolvedPath, path: Optional[Path] = None) -> Path | _ScratchFile:
+    return _ScratchFile(seed, path) if seed.zone == PathZone.SESSION_TMP else path or seed.resolved
 
 
 class FilesystemConfig:
@@ -152,6 +252,9 @@ class FilesystemFuncTool(BaseTool):
         strict: bool = False,
         read_only: bool = False,
         session_data_dir: Optional[str] = None,
+        session_tmp_dir: Optional[Path] = None,
+        map_virtual_tmp: bool = False,
+        session_tmp_dir_provider: Optional[Callable[[], Optional[Path]]] = None,
         path_allowlist: Optional[PathAllowlist] = None,
         path_allowlist_provider: Optional[Callable[[], Optional[PathAllowlist]]] = None,
         report_search_paths: bool = True,
@@ -194,6 +297,9 @@ class FilesystemFuncTool(BaseTool):
         self._root_resolved = Path(self.root_path).expanduser().resolve(strict=False)
         self._strict = strict
         self._session_data_dir = Path(session_data_dir).expanduser().resolve(strict=False) if session_data_dir else None
+        self._session_tmp_dir = session_tmp_dir
+        self._map_virtual_tmp = map_virtual_tmp
+        self._session_tmp_dir_provider = session_tmp_dir_provider
         self._path_allowlist = path_allowlist
         self._path_allowlist_provider = path_allowlist_provider
         self._report_search_paths = report_search_paths
@@ -280,8 +386,14 @@ class FilesystemFuncTool(BaseTool):
 
     def classify_path_policy(self, path: str) -> ResolvedPath:
         """Classify access without opening the target file."""
+        from datus.tools.func_tool import bash_sandbox
+
+        provider = self._session_tmp_dir_provider
+        scratch = provider() if provider else self._session_tmp_dir
         return classify_path(
             path,
+            session_tmp_dir=scratch,
+            map_virtual_tmp=bash_sandbox.maps_virtual_tmp(scratch) if provider else self._map_virtual_tmp,
             root_path=self._root_resolved,
             current_node=self._current_node,
             datus_home=self._datus_home,
@@ -358,7 +470,7 @@ class FilesystemFuncTool(BaseTool):
         semantics used by a handful of callers outside this class.
         """
         resolved = self._classify(path)
-        if resolved.zone in (PathZone.HIDDEN, PathZone.EXTERNAL):
+        if resolved.zone in (PathZone.HIDDEN, PathZone.EXTERNAL, PathZone.SESSION_TMP):
             return None
         return resolved.resolved
 
@@ -385,9 +497,14 @@ class FilesystemFuncTool(BaseTool):
                 return self._not_found(resolved)
             if self._strict and resolved.zone == PathZone.EXTERNAL:
                 return self._strict_reject(resolved)
-            if not resolved.resolved.is_file():
+            source = _file_access(resolved)
+            try:
+                is_file = stat.S_ISREG(source.stat().st_mode)
+            except FileNotFoundError:
+                is_file = False
+            if not is_file:
                 return FuncToolResult(success=0, error=f"Image file not found: {resolved.display}")
-            return read_image_output(resolved.resolved, resolved.display)
+            return read_image_output(source, resolved.display)
         except DatusException as exc:
             return FuncToolResult(success=0, error=exc.detail)
         except OSError as exc:
@@ -424,14 +541,15 @@ class FilesystemFuncTool(BaseTool):
             if self._strict and resolved.zone == PathZone.EXTERNAL:
                 return self._strict_reject(resolved)
 
-            target_path = resolved.resolved
-            if not target_path.exists():
-                return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
-
-            if not target_path.is_file():
+            target_path = _file_access(resolved)
+            try:
+                info = target_path.stat()
+            except FileNotFoundError:
+                return self._not_found(resolved)
+            if not stat.S_ISREG(info.st_mode):
                 return FuncToolResult(success=0, error=f"Path is not a file: {resolved.display}")
 
-            suffix = target_path.suffix.lower()
+            suffix = resolved.resolved.suffix.lower()
             if suffix in IMAGE_EXTENSIONS:
                 return FuncToolResult(
                     success=0,
@@ -484,16 +602,21 @@ class FilesystemFuncTool(BaseTool):
                         )
                     return FuncToolResult(result=result)
 
-                if target_path.stat().st_size > max_bytes:
-                    return FuncToolResult(
-                        success=0,
-                        error=(
-                            f"File too large: {resolved.display} "
-                            f"(limit={max_bytes} bytes; use 'offset'/'limit' to read in chunks)"
-                        ),
-                    )
-                content = target_path.read_text(encoding="utf-8")
+                if info.st_size > max_bytes:
+                    raise _FileTooLargeError(resolved.display)
+                if isinstance(target_path, _ScratchFile):
+                    content = target_path.read_text(encoding="utf-8", max_bytes=max_bytes)
+                else:
+                    content = target_path.read_text(encoding="utf-8")
                 return FuncToolResult(result=content)
+            except _FileTooLargeError:
+                return FuncToolResult(
+                    success=0,
+                    error=(
+                        f"File too large: {resolved.display} "
+                        f"(limit={max_bytes} bytes; use 'offset'/'limit' to read in chunks)"
+                    ),
+                )
             except UnicodeDecodeError:
                 return FuncToolResult(success=0, error=f"Cannot read binary file: {resolved.display}")
             except PermissionError:
@@ -533,9 +656,17 @@ class FilesystemFuncTool(BaseTool):
                 return error
             target_path = resolved.resolved
             try:
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                with _file_mutation_lock(target_path):
-                    target_path.write_text(content, encoding="utf-8")
+                if resolved.zone == PathZone.SESSION_TMP:
+                    # Use only the shared thread lock. Artifact locks may open sidecars outside the descriptor walk.
+                    with (
+                        _thread_mutation_lock(target_path),
+                        _ScratchFile(resolved).open("w", encoding="utf-8") as output,
+                    ):
+                        output.write(content)
+                else:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    with _file_mutation_lock(target_path):
+                        target_path.write_text(content, encoding="utf-8")
                 self._notify_mutation(target_path)
                 return FuncToolResult(result=f"File written successfully: {resolved.display}")
             except PermissionError:
@@ -582,6 +713,11 @@ class FilesystemFuncTool(BaseTool):
             if guard_error is not None:
                 return guard_error
             try:
+                if resolved.zone == PathZone.SESSION_TMP:
+                    with _thread_mutation_lock(target_path):
+                        _ScratchFile(resolved).unlink()
+                    self._notify_mutation(target_path)
+                    return FuncToolResult(result=f"File deleted successfully: {resolved.display}")
                 if not target_path.parent.is_dir():
                     return FuncToolResult(success=0, error=f"File not found: {resolved.display}")
                 with _file_mutation_lock(target_path):
@@ -637,6 +773,19 @@ class FilesystemFuncTool(BaseTool):
                 return error
             target_path = resolved.resolved
             try:
+                if resolved.zone == PathZone.SESSION_TMP:
+                    with (
+                        _thread_mutation_lock(target_path),
+                        _ScratchFile(resolved).open("r+", encoding="utf-8") as stream,
+                    ):
+                        updated, error = apply_single_replacement(stream.read(), old_string, new_string)
+                        if error is not None:
+                            return FuncToolResult(success=0, error=error)
+                        stream.seek(0)
+                        stream.write(updated)
+                        stream.truncate()
+                    self._notify_mutation(target_path)
+                    return FuncToolResult(result=f"File edited successfully: {resolved.display}")
                 # read -> replace -> write is one critical section. The agent framework dispatches
                 # tool calls with ``asyncio.gather``, so two edits of the same file can interleave:
                 # both read the original, the second write wins, and BOTH return "edited
@@ -673,7 +822,7 @@ class FilesystemFuncTool(BaseTool):
     # Minimal fallback excludes when no .gitignore is found
     _FALLBACK_EXCLUDE_DIRS = {".git", "__pycache__", "node_modules"}
 
-    def _load_gitignore_patterns(self, search_root: Path) -> List[str]:
+    def _load_gitignore_patterns(self, search_root: Path, scratch: Optional[ResolvedPath] = None) -> List[str]:
         """Load exclude patterns from .gitignore in the search root or its ancestors.
 
         Walks up from search_root to self.config.root_path looking for .gitignore.
@@ -682,12 +831,18 @@ class FilesystemFuncTool(BaseTool):
         """
         patterns = [".git", ".git/**", "**/.git/**"]
 
-        root_resolved = Path(self.config.root_path).resolve(strict=False)
-        current = search_root.resolve(strict=False)
+        root_resolved = scratch.session_tmp_dir if scratch else self._root_resolved
+        current = search_root if scratch else search_root.resolve(strict=False)
         gitignore_path = None
         while True:
             candidate = current / ".gitignore"
-            if candidate.is_file():
+            if scratch:
+                source = _ScratchFile(scratch, candidate)
+                with suppress(OSError):
+                    if stat.S_ISREG(source.stat().st_mode):
+                        gitignore_path = source
+                        break
+            elif candidate.is_file():
                 gitignore_path = candidate
                 break
             if current == root_resolved or current == current.parent:
@@ -700,7 +855,7 @@ class FilesystemFuncTool(BaseTool):
             return patterns
 
         try:
-            with open(gitignore_path, "r", encoding="utf-8") as f:
+            with gitignore_path.open("r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line or line.startswith("#"):
@@ -722,6 +877,18 @@ class FilesystemFuncTool(BaseTool):
 
         return patterns
 
+    def _walk_item_zone(self, seed: ResolvedPath, item: Path) -> PathZone:
+        """Check resolved children before following directory links or opening files."""
+        # These are host paths. Only a scratch seed may enter the descriptor-based /tmp walk.
+        return classify_path(
+            str(item),
+            root_path=self._root_resolved,
+            current_node=self._current_node,
+            datus_home=self._datus_home,
+            session_data_dir=self._session_data_dir,
+            allowlist=self.path_allowlist,
+        ).zone
+
     def _walk_files(self, seed: ResolvedPath, include_pattern: str = "") -> Iterator[Path]:
         """Walk a directory tree yielding files.
 
@@ -737,11 +904,12 @@ class FilesystemFuncTool(BaseTool):
           even if the LLM happens to search from project root.
         """
         target_path = seed.resolved
-        if seed.zone == PathZone.HIDDEN or not target_path.exists() or not target_path.is_dir():
+        scratch = seed if seed.zone == PathZone.SESSION_TMP else None
+        if seed.zone == PathZone.HIDDEN or (not scratch and not target_path.is_dir()):
             return
 
         seed_is_project_relative = seed.zone in (PathZone.INTERNAL, PathZone.WHITELIST)
-        exclude_patterns = self._load_gitignore_patterns(target_path)
+        exclude_patterns = self._load_gitignore_patterns(target_path, scratch)
         visited_inodes = set()
         anchors = whitelist_anchors(
             root_path=self._root_resolved,
@@ -784,6 +952,34 @@ class FilesystemFuncTool(BaseTool):
                     continue
             return False
 
+        if scratch:
+            # Even metadata probes must not follow a symlink. Reopen descendants
+            # through the root descriptor so renames cannot redirect a read.
+            pending = [target_path]
+            while pending:
+                directory = pending.pop()
+                try:
+                    with _ScratchFile(seed, directory).directory() as fd, os.scandir(fd) as entries:
+                        for entry in entries:
+                            path = directory / entry.name
+                            if should_gitignore_exclude(path):
+                                continue
+                            with suppress(OSError):
+                                info = entry.stat(follow_symlinks=False)
+                                if stat.S_ISDIR(info.st_mode):
+                                    pending.append(path)
+                                elif _ScratchFile._regular(info) and (
+                                    not include_pattern
+                                    or wc_glob.globmatch(
+                                        entry.name, include_pattern, flags=wc_glob.DOTGLOB | wc_glob.GLOBSTAR
+                                    )
+                                ):
+                                    yield path
+                except OSError:
+                    if directory == target_path:
+                        raise
+            return
+
         def walk_recursive(current_path: Path):
             try:
                 try:
@@ -809,14 +1005,7 @@ class FilesystemFuncTool(BaseTool):
                         # level itself).
                         item_is_hidden = False
                         if seed_is_project_relative:
-                            item_zone = classify_path(
-                                str(item_resolved),
-                                root_path=self._root_resolved,
-                                current_node=self._current_node,
-                                datus_home=self._datus_home,
-                                session_data_dir=self._session_data_dir,
-                                allowlist=self.path_allowlist,
-                            ).zone
+                            item_zone = self._walk_item_zone(seed, item_resolved)
                             if item_zone == PathZone.EXTERNAL:
                                 # Symlink escape from project tree; skip.
                                 continue
@@ -882,19 +1071,26 @@ class FilesystemFuncTool(BaseTool):
         candidates = []
         if path not in ("", ".", "./"):
             candidates.append(os.path.join(path, fixed_prefix))
-        candidates.append(fixed_prefix)
+        if not candidates or self._classify(path).zone != PathZone.SESSION_TMP:
+            candidates.append(fixed_prefix)
 
         for candidate in candidates:
             resolved = self._classify(candidate)
             if resolved.zone == PathZone.HIDDEN:
                 continue
-            if resolved.resolved.exists() and resolved.resolved.is_dir():
+            if resolved.zone == PathZone.SESSION_TMP:
+                try:
+                    with _ScratchFile(resolved).directory():
+                        return remainder, candidate
+                except OSError:
+                    return pattern, path
+            if resolved.resolved.is_dir():
                 return remainder, candidate
         return pattern, path
 
     def _search_path_error(self, message: str, seed: ResolvedPath) -> FuncToolResult:
         error = f"{message}: {seed.display}"
-        if self._report_search_paths and seed.display != str(seed.resolved):
+        if self._report_search_paths and seed.zone != PathZone.SESSION_TMP and seed.display != str(seed.resolved):
             error += f" (resolved: {seed.resolved})"
         return FuncToolResult(success=0, error=error)
 
@@ -926,9 +1122,11 @@ class FilesystemFuncTool(BaseTool):
                 return self._strict_reject(seed)
 
             target_path = seed.resolved
-            if not target_path.exists():
+            try:
+                mode = _file_access(seed).stat().st_mode
+            except FileNotFoundError:
                 return self._search_path_error("Directory not found", seed)
-            if not target_path.is_dir():
+            if not stat.S_ISDIR(mode):
                 return self._search_path_error("Path is not a directory", seed)
 
             report_relative_to: Optional[Path] = None
@@ -950,7 +1148,9 @@ class FilesystemFuncTool(BaseTool):
                 if not matched:
                     continue
 
-                if report_relative_to is not None:
+                if seed.zone == PathZone.SESSION_TMP:
+                    reported = _ScratchFile(seed, file_path).display
+                elif report_relative_to is not None:
                     try:
                         reported = str(file_path.relative_to(report_relative_to))
                     except ValueError:
@@ -967,7 +1167,7 @@ class FilesystemFuncTool(BaseTool):
                 "truncated": truncated,
             }
             if not matches and self._report_search_paths:
-                result_data["searched_path"] = str(target_path)
+                result_data["searched_path"] = seed.display if seed.zone == PathZone.SESSION_TMP else str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             if truncated:
@@ -1007,7 +1207,9 @@ class FilesystemFuncTool(BaseTool):
                 return self._strict_reject(seed)
 
             target_path = seed.resolved
-            if not target_path.exists():
+            try:
+                mode = _file_access(seed).stat().st_mode
+            except FileNotFoundError:
                 return self._search_path_error("Path not found", seed)
 
             flags = 0 if case_sensitive else re.IGNORECASE
@@ -1021,15 +1223,22 @@ class FilesystemFuncTool(BaseTool):
                 report_relative_to = self._root_resolved
 
             def _search_file(file_path: Path, reported_file: str) -> List[dict]:
-                self._classify(str(file_path))
+                source = _file_access(seed, file_path)
+                if isinstance(source, _ScratchFile):
+                    reported_file = source.display
+                else:
+                    self._classify(str(file_path))
                 try:
-                    if file_path.stat().st_size > self.config.max_file_size:
+                    if source.stat().st_size > self.config.max_file_size:
                         return []
                 except OSError:
                     return []
                 try:
-                    content = file_path.read_text(encoding="utf-8")
-                except (UnicodeDecodeError, PermissionError, OSError):
+                    if isinstance(source, _ScratchFile):
+                        content = source.read_text(encoding="utf-8", max_bytes=self.config.max_file_size)
+                    else:
+                        content = source.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, _FileTooLargeError, OSError):
                     return []
                 found = []
                 for line_num, line in enumerate(content.split("\n"), start=1):
@@ -1039,7 +1248,7 @@ class FilesystemFuncTool(BaseTool):
 
             matches: List[dict] = []
 
-            if target_path.is_file():
+            if stat.S_ISREG(mode):
                 if report_relative_to is not None:
                     try:
                         reported_file = str(target_path.relative_to(report_relative_to))
@@ -1048,7 +1257,7 @@ class FilesystemFuncTool(BaseTool):
                 else:
                     reported_file = str(target_path)
                 matches = _search_file(target_path, reported_file)[:max_matches]
-            elif target_path.is_dir():
+            elif stat.S_ISDIR(mode):
                 for file_path in self._walk_files(seed, include_pattern=include):
                     if report_relative_to is not None:
                         try:
@@ -1073,7 +1282,7 @@ class FilesystemFuncTool(BaseTool):
                 "truncated": truncated,
             }
             if not matches and self._report_search_paths:
-                result_data["searched_path"] = str(target_path)
+                result_data["searched_path"] = seed.display if seed.zone == PathZone.SESSION_TMP else str(target_path)
             if seed.zone == PathZone.EXTERNAL:
                 result_data["external"] = True
             return FuncToolResult(result=result_data)

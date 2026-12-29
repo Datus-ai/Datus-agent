@@ -229,6 +229,11 @@ _NORMAL_BASH_ALLOW = [
     "date",
     "date:+*",
     "which:*",
+    "command -v:*",
+    "command -V:*",
+    # Plugin help executes plugin code. Only the exact core forms are safe.
+    "datus --help",
+    "datus -h",
     "type:*",
     "printenv:*",
     "locale:*",

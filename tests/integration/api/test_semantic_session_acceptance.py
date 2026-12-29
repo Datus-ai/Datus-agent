@@ -9,6 +9,8 @@ import sqlite3
 
 import pytest
 
+from datus.tools.func_tool.fs_path_policy import PathZone
+from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import answer, tool_call
@@ -52,6 +54,9 @@ async def test_http_semantic_generation_finishes_and_releases_session(
             "upsert_osi_datasets",
             {"path": target, "datasets_json": json.dumps([dataset]), "create_model_name": "a09_revenue"},
             "a09_dataset",
+        ),
+        tool_call(
+            "validate_semantic", {"scope": "semantic_model", "semantic_model_name": "a09_revenue"}, "a09_validate"
         ),
         tool_call(
             "upsert_osi_metrics", {"path": target, "metrics_json": json.dumps([_revenue_metric()])}, "a09_metric"
@@ -98,7 +103,9 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         for message in model_server.requests[offset:][-1]["messages"]
         if message["role"] == "tool"
     ]
-    dataset_reply, metric_reply, delivery_reply = replies
+    dataset_reply, validation_reply, metric_reply, delivery_reply = replies
+    assert validation_reply["success"] == 1, validation_reply
+    assert validation_reply["result"]["semantic_model_file"] == target
     assert dataset_reply["success"] == metric_reply["success"] == delivery_reply["success"] == 1, replies
     assert dataset_reply["result"]["semantic_model_file"] == metric_reply["result"]["semantic_model_file"] == target
     assert delivery_reply["result"]["status"] == "generated"
@@ -133,3 +140,16 @@ async def test_http_semantic_generation_finishes_and_releases_session(
     assert next_task.status == "completed"
     assert next_task.node is None
     assert not manager.has_active_tasks()
+
+    scratch = resource_project.root / sid
+    scratch.mkdir()
+    reference = scratch / "input.yml"
+    reference.write_text("name: orders")
+    files = SemanticModelFilesystemTools(
+        root_path=str(config.path_manager.project_root), session_tmp_dir=scratch, strict=True
+    )
+    resolved = files.workspace.resolve_path(str(reference))
+    assert resolved.zone == PathZone.SESSION_TMP and resolved.read_only is True
+    refused = files.edit_file(str(reference), "orders", "rewritten")
+    assert refused.success == 0 and "Read-only" in refused.error
+    assert files.read_file(str(reference)).result == "name: orders"

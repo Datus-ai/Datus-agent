@@ -196,6 +196,22 @@ async def test_same_session_switches_source_before_querying_and_authoring_metric
             assert other_page.success == 1, other_page.error
             assert other_page.result["csv"] == page.result["csv"]
             assert config.current_datasource == "source_a"
+
+            from datus.tools.func_tool.fs_path_policy import PathZone
+            from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
+
+            scratch = tmp_path / "semantic_scratch"
+            scratch.mkdir()
+            reference = scratch / "input.yml"
+            reference.write_text("name: orders")
+            files = SemanticModelFilesystemTools(
+                root_path=str(config.path_manager.project_root), session_tmp_dir=scratch, strict=True
+            )
+            resolved = files.workspace.resolve_path(str(reference))
+            assert resolved.zone == PathZone.SESSION_TMP and resolved.read_only is True
+            refused = files.edit_file(str(reference), "orders", "rewritten")
+            assert refused.success == 0 and "Read-only" in refused.error
+            assert files.read_file(str(reference)).result == "name: orders"
     finally:
         reset_path_manager()
 

@@ -10,7 +10,7 @@ import json
 import sqlite3
 import uuid
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack
 from itertools import chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Optional
@@ -25,8 +25,14 @@ from datus.models.history_archive import (
     prompt_anchor,
     task_child_session_id,
 )
-from datus.models.session_manager import SessionManager, extract_user_input, is_compact_resume_text
+from datus.models.session_manager import (
+    SessionManager,
+    extract_user_input,
+    is_compact_resume_text,
+    session_read_snapshot,
+)
 from datus.utils.artifact_output import session_user_scope
+from datus.utils.session_read_timing import read_stage
 
 if TYPE_CHECKING:
     from datus.api.services.chat_service import ChatService
@@ -61,19 +67,12 @@ def _db_path(manager: SessionManager, session_id: str) -> Path:
     return path
 
 
-@contextmanager
-def _connect(path: Path) -> Iterator[sqlite3.Connection]:
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:  # noqa: TID251
-        conn.execute("PRAGMA query_only = ON")
-        with conn:
-            yield conn
-
-
-def subagent_run_offsets(manager: SessionManager, session_id: str, start_id: int) -> dict[str, int] | None:
+def subagent_run_offsets(
+    manager: SessionManager, session_id: str, start_id: int, *, read_conn: sqlite3.Connection | None = None
+) -> dict[str, int] | None:
     """Count earlier child runs, or return None if an earlier result cannot be attributed."""
     path = _db_path(manager, session_id)
-    with _connect(path) as conn:
-        conn.execute("BEGIN")
+    with session_read_snapshot(path, read_conn) as conn:
         archive = HistoryArchive(conn, path, session_id)
         counts: Counter[str] = Counter()
         indexed_events = ""
@@ -180,8 +179,7 @@ def _turn_anchors(archive: HistoryArchive, snapshot: int) -> Iterator[Anchor]:
 def subagent_run_window(manager: SessionManager, session_id: str, skip: int, count: int) -> Optional[tuple[int, int]]:
     """Resolve prompt boundaries without fetching off-page tool bodies."""
     path = _db_path(manager, session_id)
-    with _connect(path) as conn:
-        conn.execute("BEGIN")
+    with session_read_snapshot(path) as conn:
         archive = HistoryArchive(conn, path, session_id)
         snapshot = archive.snapshot()
         anchors = _turn_anchors(archive, snapshot)
@@ -198,10 +196,17 @@ def subagent_run_window(manager: SessionManager, session_id: str, skip: int, cou
         return markers[0], markers[count] - 1 if len(markers) > count else snapshot
 
 
-def _window(manager: SessionManager, session_id: str, limit: int, cursor: Optional[str], turn: Optional[int]):
+def _window(
+    manager: SessionManager,
+    session_id: str,
+    limit: int,
+    cursor: Optional[str],
+    turn: Optional[int],
+    *,
+    read_conn: sqlite3.Connection | None = None,
+):
     path = _db_path(manager, session_id)
-    with _connect(path) as conn:
-        conn.execute("BEGIN")
+    with session_read_snapshot(path, read_conn) as conn:
         archive = HistoryArchive(conn, path, session_id)
         snapshot = archive.snapshot()
         before = snapshot + 1
@@ -322,13 +327,29 @@ def get_history_page(
     page_size = limit if limit is not None else 10
     inline_limit = inline_chars
     manager = SessionManager(session_dir=service._session_dir, scope=session_user_scope(service.agent_config, user_id))
-    try:
-        window, has_more, next_cursor, total_turns, turns = _window(manager, session_id, page_size, cursor, turn)
-    except FileNotFoundError:
-        return ChatHistoryPageData()
-    if not window:
-        return ChatHistoryPageData()
-    result = service.get_history(session_id, user_id, window=window)
+    read_stage("stat")
+    # Keep the snapshot alive for replay, but handle missing files only during page selection.
+    with ExitStack() as stack:
+        try:
+            path = _db_path(manager, session_id)
+            conn = stack.enter_context(session_read_snapshot(path))
+            read_stage("window")
+            window, has_more, next_cursor, total_turns, turns = _window(
+                manager, session_id, page_size, cursor, turn, read_conn=conn
+            )
+        except FileNotFoundError:
+            return ChatHistoryPageData()
+        except sqlite3.OperationalError as exc:
+            # A read-only open after unlink reports CANTOPEN instead of FileNotFoundError.
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_CANTOPEN and not path.exists():
+                return ChatHistoryPageData()
+            raise
+
+        if not window:
+            return ChatHistoryPageData()
+        result = service.get_history(session_id, user_id, window=window, read_conn=conn)
+
+    read_stage("preview")
     if not result.success or result.data is None:
         raise ValueError(result.errorMessage or "Unable to read history")
     messages = result.data.messages

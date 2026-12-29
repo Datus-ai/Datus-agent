@@ -37,7 +37,7 @@ from typing import Optional
 
 import pytest
 
-from datus.agent.node.agentic_node import _MERMAID_GUIDANCE, AgenticNode
+from datus.agent.node.agentic_node import _VISUALIZATION_GUIDANCE, AgenticNode
 from datus.models.session_manager import SessionManager
 from datus.tools.db_tools import ConnectorRegistry
 from datus.tools.db_tools.config import DuckDBConfig, SQLiteConfig
@@ -136,37 +136,63 @@ class _FinalizedSnapshotNode(_SnapshotNode):
 
 
 @pytest.mark.asyncio
-async def test_mermaid_is_a_per_node_suffix_outside_the_session_snapshot(real_agent_config, mock_llm_create):
+async def test_visualization_guidance_is_a_per_node_suffix_outside_the_session_snapshot(
+    real_agent_config, mock_llm_create
+):
     from datus.agent.node.node_factory import create_interactive_node, create_node_input
 
     async def send(message, *, enable=False):
         node = create_interactive_node(None, real_agent_config, session_id="chat_session_resume")
         try:
             if enable:
-                node.supports_mermaid = True
+                node.supports_visualizations = True
             node.input = create_node_input(message, node)
             async for _ in node.execute_stream():
                 pass
 
             call = mock_llm_create.call_history[-1]
             assert message in call["prompt"]
-            assert _MERMAID_GUIDANCE not in call["prompt"]
+            assert _VISUALIZATION_GUIDANCE not in call["prompt"]
             snapshot = node.session_manager.load_system_prompt_snapshot(node.session_id)
-            assert _MERMAID_GUIDANCE not in snapshot["prompt"]
+            assert _VISUALIZATION_GUIDANCE not in snapshot["prompt"]
             return call["instruction"]
         finally:
             await node.aclose()
 
     base = await send("Start without a renderer")
-    first = await send("Explain the workflow", enable=True)
-    assert first == base + "\n\n" + _MERMAID_GUIDANCE
+    first = await send("Trace order revenue to its source", enable=True)
+    assert first == base + "\n\n" + _VISUALIZATION_GUIDANCE
     assert await send("One sentence only", enable=True) == first
     assert await send("Resume in the CLI") == base
 
     real_agent_config.language = "zh-CN"
-    translated = await send("Explain the branches", enable=True)
+    translated = await send("Compare weekly store contributions", enable=True)
     assert translated != first
-    assert translated == await send("Resume without a renderer") + "\n\n" + _MERMAID_GUIDANCE
+    assert translated == await send("Resume without a renderer") + "\n\n" + _VISUALIZATION_GUIDANCE
+
+
+@pytest.mark.asyncio
+async def test_visualization_skill_follows_the_rendering_host(real_agent_config, tmp_path):
+    from datus.agent.node.node_factory import create_interactive_node
+
+    root = tmp_path / "chat-visualization"
+    root.mkdir()
+    (root / "SKILL.md").write_text(
+        "---\nname: chat-visualization\ndescription: Chart guide\nrequires_visualizations: true\n---\nUse verified values."
+    )
+    real_agent_config.skills_config = SkillConfig(directories=[str(tmp_path)])
+    node = create_interactive_node(None, real_agent_config, session_id="chat_session_charts")
+    try:
+        for enabled in (False, True, False):
+            node.supports_visualizations = enabled
+            assert ('<skill name="chat-visualization">' in node._get_available_skills_context()) is enabled
+            prompt = node._build_turn_system_prompt(None, None)
+            assert ('load_skill(skill_name="chat-visualization")' in prompt) is enabled
+            result = node.skill_func_tool.load_skill("chat-visualization")
+            assert bool(result.success) is enabled
+            assert ("Use verified values" in (result.result or "")) is enabled
+    finally:
+        await node.aclose()
 
 
 class TestGetSessionSystemPrompt:
@@ -196,7 +222,8 @@ class TestGetSessionSystemPrompt:
         before = node._get_session_system_prompt()
         assert f"Project resources (read-only): `{project}`" in before
         assert f"Current session archive (read-only): `{archive}`" in before
-        assert "Use `grep` to read" in before
+        assert "Stores oversized tool inputs and outputs and compacted conversation history" in before
+        assert "Use `grep` to read referenced archive files" in before
         assert "writable" not in before
         assert node._get_session_system_prompt() == before
 
@@ -216,6 +243,65 @@ class TestGetSessionSystemPrompt:
         assert str(tmp_path) not in vscode
         assert node._get_session_system_prompt() == vscode
         assert node.build_count == 4
+
+    @pytest.mark.parametrize("with_files", [False, True])
+    def test_bash_sandbox_toggles_rebuild_snapshot(self, session_manager, tmp_path, with_files):
+        from datus.tools.func_tool.bash_sandbox import SandboxSettings
+        from datus.tools.func_tool.bash_tool import BashTool
+
+        config = _agent_config()
+        node = _FinalizedSnapshotNode(session_manager, config)
+        settings = SandboxSettings()
+        node.bash_tool = BashTool(str(tmp_path), ["*"], sandbox_settings=settings)
+        node.tools = node.bash_tool.available_tools()
+        if with_files:
+            files = FilesystemFuncTool(root_path=str(tmp_path))
+            node.filesystem_func_tool = files
+            node.tools.extend(tool for tool in files.available_tools() if tool.name == "glob")
+
+        assert "Bash sandbox" not in node._get_session_system_prompt()
+        settings.enabled = True
+        normal = node._get_session_system_prompt()
+        assert "Bash sandbox (normal)" in normal
+        assert f"writable working directory: `{tmp_path.resolve()}`" in normal
+        line = next(line for line in normal.splitlines() if "Bash sandbox" in line)
+        assert ("`glob`" in line) == with_files
+        assert "`read_file`" not in line
+        assert node._get_session_system_prompt() == normal
+        settings.mode = "strict"
+        assert "Bash sandbox (strict)" in node._get_session_system_prompt()
+        settings.enabled = False
+        assert "Bash sandbox" not in node._get_session_system_prompt()
+        assert node.build_count == 4
+
+    @pytest.mark.parametrize(
+        "client, proxied, expected_guidance",
+        [
+            ("web", {"bash"}, None),
+            ("vscode", set(), ""),
+            ("web", {"glob", "grep"}, ""),
+            ("web", {"glob"}, " Use `grep` for session archives and skill references."),
+        ],
+        ids=["proxied-bash", "vscode", "proxied-readers", "mixed-readers"],
+    )
+    def test_bash_sandbox_describes_only_local_tools(
+        self, session_manager, tmp_path, client, proxied, expected_guidance
+    ):
+        node = _FinalizedSnapshotNode(session_manager, _agent_config())
+        node.agent_config._client_source = client
+        node.proxied_tool_names = proxied
+        node.tools = [SimpleNamespace(name=name) for name in ("bash", "glob", "grep")]
+        node.bash_tool = SimpleNamespace(
+            workspace_root=tmp_path, sandbox_settings=SimpleNamespace(enabled=True, mode="normal")
+        )
+
+        prompt = node._inject_filesystem_runtime_context("BASE")
+        lines = [line for line in prompt.splitlines() if "Bash sandbox" in line]
+        if expected_guidance is None:
+            assert lines == []
+        else:
+            cwd = "." if client == "vscode" else tmp_path
+            assert lines == [f"- Bash sandbox (normal), writable working directory: `{cwd}`.{expected_guidance}"]
 
     def test_first_turn_builds_and_persists(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())

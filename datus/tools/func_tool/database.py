@@ -13,12 +13,13 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Union
 
 from agents import FunctionTool, Tool
 from datus_db_core import BaseSqlConnector, connector_registry
@@ -43,6 +44,7 @@ from datus.tools.db_tools.capabilities import (
     get_effective_capabilities,
     supports_namespace,
 )
+from datus.tools.db_tools.config import SQLiteConfig
 from datus.tools.db_tools.connection_scope import (
     adapter_impersonation_scope,
     borrow_connector,
@@ -80,6 +82,9 @@ from datus.utils.loggings import get_logger
 from datus.utils.mcp_decorators import mcp_tool, mcp_tool_class
 from datus.utils.result_pagination import SnapshotStore, list_page, native_pagination, validate_page
 from datus.utils.sql_utils import METADATA_TABLE_FIELDS, metadata_table_key, parse_dialect, parse_table_name_parts
+
+if TYPE_CHECKING:
+    from datus.tools.policy_runtime import MetadataFilter
 
 logger = get_logger(__name__)
 
@@ -595,7 +600,9 @@ class DBFuncTool(BulkQueryTools):
         return [text]
 
     @classmethod
-    def _sample_rows_by_table(cls, sample_values: Any) -> Dict[tuple[str, ...], list[Any]]:
+    def _sample_rows_by_table(
+        cls, sample_values: Any, *, tables_only: bool = False
+    ) -> Dict[tuple[str, ...], list[Any]]:
         if sample_values is None:
             return {}
         if getattr(sample_values, "num_rows", None) == 0:
@@ -607,7 +614,8 @@ class DBFuncTool(BulkQueryTools):
         rows = sample_values.select(selected_fields).to_pylist()
         result: Dict[tuple[str, ...], list[Any]] = {}
         for row in rows:
-            if not row.get("table_name"):
+            # metadata_table_key defaults a missing type to "table" for legacy rows.
+            if not row.get("table_name") or (tables_only and row.get("table_type") != "table"):
                 continue
             sample_rows = cls._format_sample_rows(row.get("sample_rows"))
             if sample_rows:
@@ -1395,6 +1403,124 @@ class DBFuncTool(BulkQueryTools):
                 setattr(coordinate, field, self._normalize_identifier_part(parsed[parsed_field]))
         return coordinate
 
+    @contextmanager
+    def _metadata_access(
+        self, datasource: Optional[str], connector: BaseSqlConnector
+    ) -> Iterator["MetadataFilter | None"]:
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        runtime = PolicyRuntime(self.agent_config)
+        source = self._resolve_policy_datasource(datasource, connector=connector)
+        identity = self._resolve_impersonation(datasource, connector)
+        with adapter_impersonation_scope(connector, identity, sql_policy="sql-policy" in runtime.runtime_names):
+            yield runtime.bind_metadata_filter(
+                connector=connector, datasource=source, policy_context=self.policy_context
+            )
+
+    @staticmethod
+    def _listing_candidate(
+        name: str, catalog: str, database: str, schema: str, connector: BaseSqlConnector, levels: Sequence[str]
+    ) -> dict[str, str]:
+        dialect = connector.dialect
+        if dialect == DBType.SQLITE and isinstance(connector.config, SQLiteConfig):
+            # sqlite_master always returns literal names in main, even for a routed file.
+            return vars(TableCoordinate(database="main", table=name))
+        if dialect == "trino":
+            schema, database = schema or database, ""
+
+        # Most adapters join only the unpinned levels. Never right-align a
+        # display prefix over a caller-supplied coordinate.
+        candidate = vars(TableCoordinate(catalog=catalog, database=database, schema=schema, table=name))
+        missing = [field for field in levels if not candidate[field]]
+        repeats_levels = dialect == "databricks" or (dialect == "mssql" and bool(missing))
+        if repeats_levels:
+            # These adapters can repeat pinned levels and escape dotted components.
+            parsed = parse_table_name_parts(name, dialect)
+            parts = [
+                parsed[field]
+                for field in ("catalog_name", "database_name", "schema_name", "table_name")
+                if parsed[field]
+            ]
+        elif missing:
+            parts = name.split(".")
+        else:
+            return candidate
+        if not parts or len(parts) > len(levels) + 1:
+            return vars(TableCoordinate())
+        candidate["table"] = parts.pop()
+        if not parts:
+            return candidate
+        if len(parts) == len(levels) and repeats_levels:
+            missing = levels
+        if len(parts) > len(missing):
+            return vars(TableCoordinate())
+        # StarRocks and Doris omit the catalog even for an unscoped listing.
+        for field, value in zip(missing[-len(parts) :], parts):
+            if candidate[field] and candidate[field] != value:
+                return vars(TableCoordinate())
+            candidate[field] = value
+        return candidate
+
+    @staticmethod
+    def _cached_candidate(row: dict, connector: BaseSqlConnector) -> dict[str, str | None]:
+        # Storage identifiers are display keys, not SQL references.
+        database = row.get("database_name")
+        if connector.dialect == DBType.SQLITE and database and database == connector.database_name:
+            database = "main"
+        return {
+            "catalog": row.get("catalog_name"),
+            "database": database,
+            "schema": row.get("schema_name"),
+            "table": row.get("table_name"),
+        }
+
+    @contextmanager
+    def _metadata_inspection(
+        self, datasource: Optional[str], connector: BaseSqlConnector, coordinate: TableCoordinate
+    ) -> Iterator["MetadataFilter | None"]:
+        with self._metadata_access(datasource, connector) as policy:
+            if policy:
+                parts = [coordinate.catalog, coordinate.database, coordinate.schema, coordinate.table]
+                if connector.dialect == DBType.SQLITE and isinstance(connector.config, SQLiteConfig):
+                    # Authorize the requested attachment and the actual SQLite adapter
+                    # targets (unqualified PRAGMA and main.sqlite_master).
+                    if coordinate.database and coordinate.database not in ("main", connector.database_name):
+                        policy.check_inspection(".".join(connector.quote_identifier(p) for p in parts if p))
+                    policy.check_inspection(connector.quote_identifier(coordinate.table))
+                    parts = ["main", coordinate.table]
+                policy.check_inspection(".".join(connector.quote_identifier(part) for part in parts if part))
+            yield policy
+
+    def _check_ddl_result(
+        self, policy: "MetadataFilter", connector: BaseSqlConnector, coordinate: TableCoordinate, rows: list[dict]
+    ) -> None:
+        """A DDL lookup can fan out across attached databases even for a single name."""
+        denial = "Object inspection is unavailable"
+        if len(rows) != 1:
+            raise DatusException(ErrorCode.POLICY_DENIED, message=denial)
+        fields = self._determine_field_order(connector)
+        expected = vars(coordinate)
+        actual = self._cached_candidate(rows[0], connector)
+        if len(fields) == 1:
+            fields = [key for key in expected if expected[key] or actual[key]]
+        if (
+            connector.dialect == DBType.SQLITE
+            and isinstance(connector.config, SQLiteConfig)
+            and coordinate.database in ("", connector.database_name)
+        ):
+            expected = {**expected, "database": "main"}
+        if not all(actual[field] for field in fields):
+            raise DatusException(ErrorCode.POLICY_DENIED, message=denial)
+        if not all(expected[field] for field in fields):
+            # A partial name can resolve through a search path. Compare both
+            # identities in the provider's namespace and identifier case rules.
+            requested = ".".join(connector.quote_identifier(expected[field]) for field in fields if expected[field])
+            returned = ".".join(connector.quote_identifier(actual[field]) for field in fields)
+            expected = policy.resolve_object(requested)
+            actual = policy.resolve_object(returned)
+        if any(not actual.get(field) or actual[field] != expected.get(field) for field in fields):
+            raise DatusException(ErrorCode.POLICY_DENIED, message=denial)
+
     def _table_scope_groups(self, connector: Optional[BaseSqlConnector]) -> tuple[List[ScopedTablePattern], ...]:
         return self._patterns_for_connector(connector), getattr(self, "_additional_scoped_patterns", [])
 
@@ -1961,6 +2087,13 @@ class DBFuncTool(BulkQueryTools):
             return FuncToolResult(success=0, error="Table search is unavailable because schema storage is not ready.")
 
         try:
+            # Both metadata backends own a single index selected at construction.
+            owner = getattr(self.schema_rag, "datasource_id", None)
+            if not isinstance(owner, str) or not owner:
+                owner = self._default_datasource
+            route = self._resolve_policy_datasource(datasource)
+            if owner and ((datasource and datasource != owner) or (route and route != owner)):
+                return FuncToolResult(success=0, error="Requested datasource does not match the metadata index.")
             catalog, database, schema_name = self._normalize_namespace_args(
                 catalog,
                 database,
@@ -1969,10 +2102,12 @@ class DBFuncTool(BulkQueryTools):
             )
             result_dict: Dict[str, Any] = {"metadata": []}
             self._resolve_impersonation(datasource)
+            policy, connector = self._cached_metadata_filter(datasource, database, self.policy_context)
             redact_samples = self._uses_impersonation(datasource) or self._uses_impersonation(None)
             rag_database = database or self._reset_database_for_rag(datasource)
 
-            if metadata_fts_enabled(self.agent_config) and hasattr(self.schema_rag, "search_table"):
+            fts = metadata_fts_enabled(self.agent_config) and hasattr(self.schema_rag, "search_table")
+            if fts:
                 metadata = self.schema_rag.search_table(
                     query_text,
                     catalog_name=catalog,
@@ -1981,14 +2116,7 @@ class DBFuncTool(BulkQueryTools):
                     table_type="full",
                     top_n=top_n,
                 )
-                sample_rows_for_search_results = getattr(self.schema_rag, "sample_rows_for_search_results", None)
-                sample_values = (
-                    sample_rows_for_search_results(
-                        metadata, require_verified_samples=bool(self._additional_scoped_patterns)
-                    )
-                    if not redact_samples and callable(sample_rows_for_search_results)
-                    else None
-                )
+                sample_values = None
             else:
                 metadata, sample_values = self.schema_rag.search_similar(
                     query_text,
@@ -2002,8 +2130,16 @@ class DBFuncTool(BulkQueryTools):
             metadata_rows: List[Dict[str, Any]] = []
             if metadata is not None and getattr(metadata, "num_rows", 1) != 0:
                 metadata_rows = self._metadata_search_rows(metadata)
+            if metadata_rows and policy:
+                flags = policy.filter_visible([self._cached_candidate(row, connector) for row in metadata_rows])
+                if fts:
+                    # Visibility does not expand views. Only request verified base-table samples.
+                    metadata = metadata.filter(
+                        [visible and row.get("table_type") == "table" for row, visible in zip(metadata_rows, flags)]
+                    )
+                metadata_rows = [row for row, visible in zip(metadata_rows, flags) if visible]
             if metadata_rows and self._additional_scoped_patterns:
-                connector = self._get_connector(datasource, database)
+                connector = connector or self._get_connector(datasource, database)
                 metadata_rows = [
                     row
                     for row in metadata_rows
@@ -2022,14 +2158,29 @@ class DBFuncTool(BulkQueryTools):
             if not metadata_rows:
                 return FuncToolResult(success=1, result=result_dict)
 
+            if fts:
+                sample_rows_for_search_results = getattr(self.schema_rag, "sample_rows_for_search_results", None)
+                sample_values = (
+                    sample_rows_for_search_results(
+                        metadata, require_verified_samples=bool(policy or self._additional_scoped_patterns)
+                    )
+                    if not redact_samples and callable(sample_rows_for_search_results)
+                    else None
+                )
+
             for metadata_row in metadata_rows:
                 description = self._semantic_description_for_row(metadata_row)
                 if description:
                     metadata_row["description"] = description
 
-            sample_rows_by_table = {} if redact_samples else self._sample_rows_by_table(sample_values)
+            sample_rows_by_table = (
+                {} if redact_samples else self._sample_rows_by_table(sample_values, tables_only=policy is not None)
+            )
             result_dict["metadata"] = [
-                self._search_table_result_row(metadata_row, sample_rows_by_table) for metadata_row in metadata_rows
+                self._search_table_result_row(
+                    row, sample_rows_by_table if not policy or row.get("table_type") == "table" else {}
+                )
+                for row in metadata_rows
             ]
             return FuncToolResult(result=result_dict)
         except Exception as e:
@@ -2051,6 +2202,41 @@ class DBFuncTool(BulkQueryTools):
             scope["impersonation"] = (datasource_id or source, identity.mode, identity.target)
         return scope
 
+    def _cached_metadata_filter(
+        self, datasource: Optional[str], database: Optional[str], context: dict, *, catalog: Optional[str] = None
+    ) -> tuple["MetadataFilter | None", BaseSqlConnector | None]:
+        """Cache reads need a live session only when the provider asks for one."""
+        from datus.tools.policy_runtime import PolicyRuntime
+
+        runtime = PolicyRuntime(self.agent_config)
+        source = self._resolve_policy_datasource(datasource)
+        connector = None
+        with ExitStack() as stack:
+
+            def resolve() -> BaseSqlConnector:
+                nonlocal connector
+                db = self._normalize_identifier_part(database)
+                if catalog and not db:
+                    _, db, _ = self._normalize_namespace_args(catalog, datasource=datasource)
+                connector = self._get_connector(datasource, db)
+                identity = self._resolve_impersonation(datasource, connector)
+                stack.enter_context(adapter_impersonation_scope(connector, identity, sql_policy=True))
+                return connector
+
+            policy = runtime.bind_metadata_filter(
+                connector=None, datasource=source, policy_context=context, resolve_connector=resolve
+            )
+            return policy, connector
+
+    def _table_snapshot_scope(self, query: dict) -> dict:
+        """Continuations may omit filters. Revalidate against the saved route."""
+        scope = self._catalog_snapshot_scope(query)
+        policy, _ = self._cached_metadata_filter(
+            query.get("datasource"), query.get("database"), scope["policy"], catalog=query.get("catalog")
+        )
+        scope["metadata_policy_fingerprint"] = policy.fingerprint if policy else None
+        return scope
+
     def _catalog_snapshot_store(self) -> SnapshotStore:
         if "_catalog_pages" not in self.__dict__:
             self._catalog_pages = SnapshotStore()
@@ -2064,6 +2250,8 @@ class DBFuncTool(BulkQueryTools):
         offset: int,
         snapshot_id: Optional[str],
         query: dict,
+        *,
+        metadata_policy_fingerprint: Optional[str] = None,
     ) -> FuncToolResult:
         if page_size is None and snapshot_id is None and offset == 0:
             return FuncToolResult(result=items)
@@ -2071,14 +2259,18 @@ class DBFuncTool(BulkQueryTools):
         validate_page(size, offset)
         store = self._catalog_snapshot_store()
         if snapshot_id:
-            items = store.read(snapshot_id, name, self._catalog_snapshot_scope, query)
+            scope_for = self._table_snapshot_scope if name == "list_tables" else self._catalog_snapshot_scope
+            items = store.read(snapshot_id, name, scope_for, query)
         else:
             if offset:
                 raise ValueError("Read the first page before supplying offset; continue with snapshot_id")
             items = sorted(
                 items, key=lambda x: (x.get("type", ""), x.get("qualified_name", "")) if isinstance(x, dict) else x
             )
-            snapshot_id = store.save(name, items, self._catalog_snapshot_scope(query), query)
+            scope = self._catalog_snapshot_scope(query)
+            if name == "list_tables":
+                scope["metadata_policy_fingerprint"] = metadata_policy_fingerprint
+            snapshot_id = store.save(name, items, scope, query)
         rows = [{"name": item} if isinstance(item, str) else item for item in items]
         page = list_page(rows, snapshot_id, size, offset)
         return FuncToolResult(result=deepcopy(page))
@@ -2310,7 +2502,7 @@ class DBFuncTool(BulkQueryTools):
             )
             connector = self._get_connector(datasource, database)
             result = []
-            with self._metadata_impersonation_scope(datasource, connector):
+            with self._metadata_access(datasource, connector) as policy:
                 with mcp_step("db.list_tables"):
                     for tb in connector.get_tables(catalog, database, schema_name):
                         result.append({"type": "table", "qualified_name": tb})
@@ -2339,7 +2531,26 @@ class DBFuncTool(BulkQueryTools):
                         logger.debug(f"get_materialized_views unavailable on {connector.dialect}: {e}")
 
             filtered_result = self._filter_table_entries(result, catalog, database, schema_name, connector)
-            return self._catalog_page("list_tables", filtered_result, page_size, offset, None, query)
+            if policy and filtered_result:
+                levels = self._determine_field_order(connector)[:-1]
+                if not levels:
+                    # Without adapter capabilities, keep unknown prefixes out of the table name.
+                    levels = ("catalog", "database", "schema")
+                candidates = [
+                    self._listing_candidate(entry["qualified_name"], catalog, database, schema_name, connector, levels)
+                    for entry in filtered_result
+                ]
+                flags = policy.filter_visible(candidates)
+                filtered_result = [entry for entry, visible in zip(filtered_result, flags) if visible]
+            return self._catalog_page(
+                "list_tables",
+                filtered_result,
+                page_size,
+                offset,
+                None,
+                query,
+                metadata_policy_fingerprint=policy.fingerprint if policy else None,
+            )
         except Exception as e:
             return FuncToolResult(success=0, error=str(e))
 
@@ -2428,7 +2639,7 @@ class DBFuncTool(BulkQueryTools):
             # are correctly split into schema="raw", table="stage" before passing
             # to the connector (avoids DuckDB treating "raw" as a catalog).
             connector = self._get_connector(datasource, coordinate.database)
-            with self._metadata_impersonation_scope(datasource, connector), mcp_step("db.describe_table"):
+            with self._metadata_inspection(datasource, connector, coordinate), mcp_step("db.describe_table"):
                 column_result = connector.get_schema(
                     catalog_name=coordinate.catalog,
                     database_name=coordinate.database,
@@ -2503,6 +2714,8 @@ class DBFuncTool(BulkQueryTools):
             logger.debug(f"describe_table succeeded for {table_name}, returning {len(columns)} columns")
             return FuncToolResult(result=result_data)
 
+        except DatusException as exc:
+            return FuncToolResult(success=0, error=self._policy_error_text(exc))
         except Exception as e:
             import traceback
 
@@ -4074,13 +4287,15 @@ class DBFuncTool(BulkQueryTools):
                 )
             # Get tables with DDL
             connector = self._get_connector(datasource, coordinate.database)
-            with self._metadata_impersonation_scope(datasource, connector):
+            with self._metadata_inspection(datasource, connector, coordinate) as policy:
                 tables_with_ddl = connector.get_tables_with_ddl(
                     catalog_name=coordinate.catalog,
                     database_name=coordinate.database,
                     schema_name=coordinate.schema,
                     tables=[coordinate.table],
                 )
+                if policy and tables_with_ddl:
+                    self._check_ddl_result(policy, connector, coordinate, tables_with_ddl)
 
             if not tables_with_ddl:
                 return FuncToolResult(success=0, error=f"Table '{table_name}' not found or no DDL available")

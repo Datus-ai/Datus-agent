@@ -230,6 +230,9 @@ class FilesystemPolicy:
     # perfectly willing to write.
     allowlist: Optional[PathAllowlist] = None
     allowlist_provider: Optional[Callable[[], Optional[PathAllowlist]]] = None
+    session_tmp_dir: Optional[Path] = None
+    map_virtual_tmp: bool = False
+    session_tmp_dir_provider: Optional[Callable[[], Optional[Path]]] = None
 
 
 class CompositeHooks(AgentHooks):
@@ -773,6 +776,8 @@ class PermissionHooks(AgentHooks):
         operation     zone                      normal          auto            dangerous
         ============  ========================  ==============  ==============  ==============
         read          INTERNAL / WHITELIST      bypass          bypass          bypass
+        read          SESSION_TMP               bypass          bypass          bypass
+        write         SESSION_TMP               rule lookup     rule lookup     rule lookup
         read          HIDDEN                    tool not-found  tool not-found  tool not-found
         read          EXTERNAL (interactive)    ASK(path bucket) ASK(path bucket) bypass
         read          EXTERNAL (strict)         tool fail       tool fail       tool fail
@@ -824,8 +829,15 @@ class PermissionHooks(AgentHooks):
             # The required path is validated by the tool; there is no file to authorize.
             return False
         try:
+            from datus.tools.func_tool import bash_sandbox
+
+            scratch = policy.session_tmp_dir_provider() if policy.session_tmp_dir_provider else policy.session_tmp_dir
             resolved = classify_path(
                 path_arg,
+                session_tmp_dir=scratch,
+                map_virtual_tmp=bash_sandbox.maps_virtual_tmp(scratch)
+                if policy.session_tmp_dir_provider
+                else policy.map_virtual_tmp,
                 root_path=policy.root_path,
                 current_node=policy.current_node,
                 datus_home=policy.datus_home,
@@ -842,6 +854,10 @@ class PermissionHooks(AgentHooks):
         # Unknown operations must never inherit the internal-path read bypass.
         is_write = capability is None or capability.access != "read"
         profile = getattr(self.permission_manager, "active_profile", None) or "normal"
+
+        if resolved.zone == PathZone.SESSION_TMP:
+            # Writes must still honor profile rules and explicit node overrides.
+            return not is_write and tool_name in {"read_file", "read_image", "glob", "grep"}
 
         if resolved.zone in (PathZone.INTERNAL, PathZone.WHITELIST):
             if (

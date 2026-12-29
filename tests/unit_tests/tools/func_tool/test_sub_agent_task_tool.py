@@ -777,17 +777,25 @@ class TestBuildTaskDescription:
         desc = task_tool._build_task_description()
         assert "Sales data specialist" in desc
 
-    def test_explore_description_contains_directions(self, task_tool):
-        """Explore description lists 3 exploration directions."""
-        desc = task_tool._build_task_description()
+    def test_explore_description_contains_directions(self, mock_agent_config):
+        """Describe Explore's scope and limits even when it is the only delegate."""
+        tool = SubAgentTaskTool(mock_agent_config, allowed_subagents=["explore"])
+        desc = tool.available_tools()[0].description
         assert "Schema+Sample" in desc
         assert "Knowledge" in desc
         assert "File" in desc
+        assert "no separate hidden knowledge store" in desc
+        assert "no semantic-layer metric execution tools (list_metrics, get_metric, query_metrics)" in desc
+        assert "no built-in tools to run Bash or Python or write files" in desc
+        assert "Ordinary data questions and focused lookups can stay in the current agent" in desc
+        assert "Returns JSON with {response, tokens_used}." in desc
 
     def test_explore_description_contains_prompt_examples(self, task_tool):
         """Explore description includes prompt examples for each direction."""
-        desc = task_tool._build_task_description()
-        assert "Prompt example:" in desc
+        desc = BUILTIN_SUBAGENT_DESCRIPTIONS["explore"]
+        assert desc in task_tool._build_task_description()
+        assert desc.count("Prompt example:") == 3
+        assert "Prompt example: 'Find indexed reference SQL and related definitions" in desc
 
     def test_guidelines_bound_parallel_explore(self, task_tool):
         """Small tasks stay focused; parallel discovery requires independent needs."""

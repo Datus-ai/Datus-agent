@@ -489,7 +489,7 @@ async def test_selected_skill_reference_can_be_read_with_an_explicit_file_resour
     config = _configure(
         real_agent_config,
         skills=["selected"],
-        tools=["filesystem_tools.read_file"],
+        tools=["filesystem_tools.read_file", "filesystem_tools.glob", "filesystem_tools.grep"],
         scoped_context={"project_files": [".datus/skills/selected/references/**"]},
     )
     mock_llm_create.reset(
@@ -499,6 +499,8 @@ async def test_selected_skill_reference_can_be_read_with_an_explicit_file_resour
                 tool_calls=[
                     MockToolCall("load_skill", {"skill_name": "selected"}),
                     MockToolCall("read_file", {"path": ".datus/skills/selected/references/rules.md"}),
+                    MockToolCall("glob", {"path": str(skill), "pattern": "SKILL.md"}),
+                    MockToolCall("grep", {"path": str(skill), "pattern": "Research rules"}),
                 ],
             )
         ]
@@ -510,6 +512,10 @@ async def test_selected_skill_reference_can_be_read_with_an_explicit_file_resour
         loaded = mock_llm_create.tool_results[1]["output"]
         assert loaded["success"] == 1, loaded
         assert "preceding fiscal quarter" in str(loaded["result"])
+        expected = ".datus/skills/selected/SKILL.md"
+        assert mock_llm_create.tool_results[2]["output"]["result"]["files"] == [expected]
+        matches = mock_llm_create.tool_results[3]["output"]["result"]["matches"]
+        assert [row["file"] for row in matches] == [expected]
     finally:
         await node.aclose()
 
@@ -2186,3 +2192,61 @@ async def test_plan_cancel_reports_runtime_close_timeout_without_masking_rollbac
     assert result.success is False
     assert result.error == expected
     assert warnings.count(warning) == 2
+
+
+@pytest.mark.asyncio
+async def test_current_archive_is_read_only_and_respects_turn_scope(real_agent_config, mock_llm_create):
+    from datus.schemas.agent_models import ScopedContext
+    from datus.utils.exceptions import ToolScopeDenied
+    from datus.utils.tool_archive import parse_archived_marker
+
+    node = create_interactive_node(
+        "research",
+        _configure(
+            real_agent_config,
+            tools=["filesystem_tools.read_file", "filesystem_tools.glob", "filesystem_tools.grep"],
+            scoped_context={"project_files": ["reports/**"]},
+        ),
+        execution_mode="workflow",
+    )
+    try:
+        node.relocate_session(scope="tenant", session_subdir="parent")
+        archive = node._get_archive()
+        entry = parse_archived_marker(archive.archive("quarterly report", 1, "output"))["path"]
+        parent = archive.dir.parent.parent / "data"
+        sibling = archive.dir.parent.parent / "sibling/data"
+        for directory in (parent, sibling):
+            directory.mkdir(parents=True)
+            (directory / "private.txt").write_text("quarterly secret")
+        (archive.dir / "alias.txt").symlink_to(sibling / "private.txt")
+        mock_llm_create.reset(
+            responses=[
+                MockLLMResponse(
+                    content="Reviewed",
+                    tool_calls=[
+                        MockToolCall("read_file", {"path": entry}),
+                        MockToolCall("glob", {"path": str(archive.dir), "pattern": "**/*.txt"}),
+                        MockToolCall("grep", {"path": str(archive.dir), "pattern": "quarterly"}),
+                    ],
+                )
+            ]
+        )
+        await _run(node)
+        assert node.result.success is True, node.result.error
+        read, glob, grep = [call["output"] for call in mock_llm_create.tool_results]
+        assert read["result"] == "quarterly report"
+        assert glob["result"]["files"] == [entry]
+        assert [row["file"] for row in grep["result"]["matches"]] == [entry]
+        fs = node.filesystem_func_tool
+        assert not fs.write_file(entry, "changed").success
+        assert not node.execution_scope.allows_file(Path(entry))
+        for path in (parent / "private.txt", sibling / "private.txt", archive.dir / "alias.txt"):
+            with pytest.raises(ToolScopeDenied, match="100006"):
+                await node._host.call_tool("filesystem_tools.read_file", {"path": str(path)})
+        node.execution_scope.prepare(ScopedContext(project_files=[]))
+        with pytest.raises(ToolScopeDenied, match="100006"):
+            await node._host.call_tool("filesystem_tools.glob", {"path": str(archive.dir), "pattern": "*"})
+        assert not fs.read_file(entry).success
+        assert not fs.grep("quarterly", str(archive.dir)).result["matches"]
+    finally:
+        await node.aclose()

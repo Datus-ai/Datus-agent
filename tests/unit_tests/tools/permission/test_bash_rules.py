@@ -809,3 +809,28 @@ def test_bash_confirmation_timeout_is_inherited_and_explicitly_overridable():
 
     assert base.merge_with(command_override).confirmation_timeout_seconds == 45
     assert base.merge_with(timeout_override).confirmation_timeout_seconds == 90
+
+
+@pytest.mark.parametrize("command", ["command -v datus", "command -V ls", "datus --help", "datus -h"])
+def test_normal_exact_inspection(command):
+    from datus.tools.permission.profiles import NORMAL
+
+    assert evaluate_bash_command(command, NORMAL.bash_commands).level == PermissionLevel.ALLOW
+
+
+@pytest.mark.parametrize("command", ["command rm x", "command -p rm x", "command -vx rm", "env", "python -c 'pass'"])
+def test_inspection_does_not_lift_safety_ceiling(command):
+    decision = evaluate_bash_command(command, BashCommandRules(allow=["*:*"]))
+    assert decision.level == PermissionLevel.ASK
+    assert decision.safety_forced
+
+
+@pytest.mark.parametrize(
+    "command", ["datus hello --help", "datus hello -h", "datus --help extra", "find .", "datus hello --dry-run"]
+)
+def test_normal_only_allows_core_help(command):
+    from datus.tools.permission.profiles import NORMAL
+
+    decision = evaluate_bash_command(command, NORMAL.bash_commands)
+    assert decision.level == PermissionLevel.ASK
+    assert decision.bucket == ("datus hello" if command.startswith("datus hello") else argv(command)[0])

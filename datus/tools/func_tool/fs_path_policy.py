@@ -7,8 +7,7 @@ Path classification policy shared between ``FilesystemFuncTool`` and the
 permission / generation hooks.
 
 A single ``classify_path()`` pure function assigns every filesystem path the
-tool sees to one of four zones (``INTERNAL``/``WHITELIST``/``HIDDEN``/
-``EXTERNAL``). The same classification is then enforced in two places:
+tool sees to a filesystem zone. The same classification is then enforced in two places:
 
 1. ``FilesystemFuncTool`` — visibility and early-return for ``HIDDEN``/bounds.
 2. ``PermissionHooks`` — force ``ASK`` for ``EXTERNAL`` and short-circuit
@@ -38,6 +37,7 @@ class PathZone(str, Enum):
     """Classification of a filesystem path relative to the project root."""
 
     INTERNAL = "internal"
+    SESSION_TMP = "session_tmp"
     WHITELIST = "whitelist"
     HIDDEN = "hidden"
     EXTERNAL = "external"
@@ -65,6 +65,20 @@ class ResolvedPath:
     zone: PathZone
     display: str
     read_only: bool = False
+    # Scratch paths are lexical: host access must use no-follow directory descriptors.
+    session_tmp_dir: Optional[Path] = None
+    # Search descendants can be shadowed even when the seed itself is visible.
+    tmp_anchors: Tuple[Path, ...] = ()
+
+
+def virtual_tmp_alias(relative: Path, anchors: Tuple[Path, ...]) -> Optional[Path]:
+    """Check mount names without resolving any user-controlled suffix."""
+    virtual = Path("/tmp")
+    alias = virtual / relative
+    host_path = virtual.resolve() / relative
+    if any(alias.is_relative_to(anchor) or host_path.is_relative_to(anchor) for anchor in anchors):
+        return None
+    return alias
 
 
 def _normalize_allow_roots(raw: Any) -> Tuple[Path, ...]:
@@ -245,6 +259,8 @@ def classify_path(
     datus_home: Optional[Path] = None,
     session_data_dir: Optional[Path] = None,
     allowlist: Optional[PathAllowlist] = None,
+    session_tmp_dir: Optional[Path] = None,
+    map_virtual_tmp: bool = False,
 ) -> ResolvedPath:
     """Classify ``path`` into a ``PathZone`` relative to ``root_path``.
 
@@ -270,6 +286,9 @@ def classify_path(
             compact pass owns the directory contents. Other session_ids'
             directories stay ``EXTERNAL`` even though they live under the
             same ``sessions/`` root.
+        session_tmp_dir: Private host directory for this sandbox session. Child
+            components remain lexical until opened with no-follow descriptors.
+        map_virtual_tmp: Map an absolute /tmp path only for a bwrap namespace.
         allowlist: Operator-configured extra roots (``agent.filesystem
             .allow_read`` / ``allow_write``). Matching paths become
             ``WHITELIST`` (read-only for ``read``-only anchors) instead of
@@ -291,6 +310,32 @@ def classify_path(
         expanded = Path(os.path.expanduser(candidate_input))
         if not expanded.is_absolute():
             expanded = root_resolved / expanded
+
+    builtin_skills = _builtin_skills_root()
+    if session_tmp_dir is not None:
+        # Match real mount points lexically first. Resolving /tmp/foo here would
+        # follow unrelated host symlinks, or dereference a link planted by Bash.
+        scratch = Path(session_tmp_dir)
+        virtual = Path("/tmp")
+        anchors = [scratch, root_resolved, home_resolved / "skills", session_data_dir, builtin_skills]
+        if allowlist:
+            anchors.extend(allowlist.anchors())
+        direct = expanded.is_relative_to(scratch)
+        mapped = map_virtual_tmp and Path(candidate_input).is_relative_to(virtual)
+        if direct or mapped:
+            rel = expanded.relative_to(scratch if direct else virtual)
+            tmp_anchors = tuple(a for a in anchors if a is not None)
+            alias = virtual_tmp_alias(rel, tmp_anchors) if map_virtual_tmp else None
+            if direct or alias is not None:
+                display = str(alias or scratch / rel)
+                if ".." in rel.parts:
+                    return ResolvedPath(raw, expanded, PathZone.HIDDEN, display)
+                read_only = (
+                    allowlist is not None
+                    and not any(scratch.is_relative_to(a) for a in allowlist.write)
+                    and any(scratch.is_relative_to(a) for a in allowlist.read)
+                )
+                return ResolvedPath(raw, scratch / rel, PathZone.SESSION_TMP, display, read_only, scratch, tmp_anchors)
 
     resolved = expanded.resolve(strict=False)
 
@@ -325,7 +370,6 @@ def classify_path(
     # silently reject valid writes.
     matched_writable = any(_is_relative_to(resolved, anchor) for anchor in writable_whitelist)
     matched_session_data = session_data_anchor is not None and _is_relative_to(resolved, session_data_anchor)
-    builtin_skills = _builtin_skills_root()
     matched_builtin_skill = builtin_skills is not None and _is_relative_to(resolved, builtin_skills)
     if matched_writable:
         zone = PathZone.WHITELIST

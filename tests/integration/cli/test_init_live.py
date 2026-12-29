@@ -199,6 +199,22 @@ def test_scoped_init_supplements_existing_documents(tmp_path, monkeypatch, reque
 @pytest.mark.skipif(os.environ.get("DATUS_RUN_LIVE_INIT_SCALE") != "1", reason="Explicit live scale opt-in required")
 def test_init_large_catalog_in_one_loop(tmp_path, monkeypatch, request):
     run = _run_deepseek_init(tmp_path, monkeypatch, request, scale=True)
+    # Review a draft of the selected catalog in the session's virtual /tmp.
+    # The live workspace and archived 20k-table inventory must stay distinct.
+    from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+
+    scratch = tmp_path / "review"
+    scratch.mkdir()
+    files = FilesystemFuncTool(root_path=str(run.workspace), strict=True, session_tmp_dir=scratch, map_virtual_tmp=True)
+    selection = "\n".join(run.report["requested_tables"])
+    draft = "/tmp/catalog/selection.txt"
+    assert files.write_file(draft, "Draft\n" + selection).success == 1
+    assert files.edit_file(draft, "Draft", "Reviewed").success == 1
+    assert files.glob("catalog/*.txt", "/tmp").result["files"] == [draft]
+    assert files.grep("^Reviewed$", "/tmp").result["matches"] == [{"file": draft, "line": 1, "content": "Reviewed"}]
+    assert files.read_file(draft).result == "Reviewed\n" + selection
+    assert "Keep this user-owned instruction verbatim." in files.read_file(str(run.workspace / "AGENTS.md")).result
+    assert not (run.workspace / "catalog/selection.txt").exists()
     checked = {c["table"].split(".")[-1] for c in run.metadata_checks if c["success"]}
     assert set(run.report["requested_tables"]) <= checked, "The requested per-table structure checks must actually run"
     archives = run.report["archives"]

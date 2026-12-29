@@ -1031,6 +1031,24 @@ class TestFilesystemZoneProfileMatrix:
         await hooks.on_tool_start(self._ctx_for("hello.md"), MagicMock(), self._tool("read_file"))
         mock_broker.request.assert_not_called()
 
+    @pytest.mark.parametrize("profile", ["normal", "auto", "dangerous"])
+    @pytest.mark.asyncio
+    async def test_private_tmp_write_follows_profile(self, mock_broker, tmp_path, profile):
+        from dataclasses import replace
+
+        reads = ("read_file", "read_image", "glob", "grep")
+        writes = ("write_file", "edit_file", "delete_file")
+        hooks, _, _ = self._build(mock_broker, tmp_path, profile=profile, registered_tools=reads + writes, strict=True)
+        hooks.permission_manager = PermissionManager(global_config=get_profile(profile), active_profile=profile)
+        hooks.fs_policy = replace(hooks.fs_policy, session_tmp_dir=tmp_path / "scratch", map_virtual_tmp=True)
+        mock_broker.request = AsyncMock(return_value="y")
+        for name in reads:
+            await hooks.on_tool_start(self._ctx_for("/tmp/report"), MagicMock(), self._tool(name))
+        mock_broker.request.assert_not_called()
+        for name in writes:
+            await hooks.on_tool_start(self._ctx_for("/tmp/report"), MagicMock(), self._tool(name))
+        assert mock_broker.request.await_count == (len(writes) if profile == "normal" else 0)
+
     @pytest.mark.asyncio
     async def test_internal_write_normal_asks(self, mock_broker, tmp_path):
         """Writing inside the project under normal profile must prompt.

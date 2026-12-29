@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 import pytest_asyncio
@@ -23,19 +24,31 @@ def model_server():
 
 
 @pytest.fixture(scope="module")
-def chat_agent_config(tmp_path_factory, model_server):
+def title_server():
+    with ModelServer().running() as server:
+        yield server
+
+
+@pytest.fixture(scope="module")
+def chat_agent_config(tmp_path_factory, model_server, title_server):
     from datus.utils.path_manager import reset_path_manager
 
     reset_path_manager()
     config = product_config(tmp_path_factory.mktemp("chat_acceptance"), model_server.url)
     config.current_datasource = "sales"
+    config.models["titles"] = replace(config.active_model(), base_url=title_server.url)
+    config.api_config["title_model"] = "custom/titles"
     with isolated_connectors():
         yield config
     reset_path_manager()
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_server):
+async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_server, title_server):
+    from datus.api.services.background_drain import drain_background_tasks
+
+    title_offset = len(title_server.requests)
+    title_server.enqueue(answer("Total order amount"))
     model_server.enqueue(
         tool_call("execute_sql", {"sql": "SELECT SUM(amount) total FROM orders"}), answer("Total: 350.")
     )
@@ -55,17 +68,31 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     )
     assert find_event(parse_sse_body(followup.text), "end") is not None, followup.text
     assert "What is the total order amount?" in json.dumps(model_server.requests[-1]["messages"])
+    await drain_background_tasks()
     history = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
     assert "350" in json.dumps(history), history
     sessions = (await chat_client.get("/api/v1/chat/sessions")).json()
-    assert sid in json.dumps(sessions)
+    item = next(row for row in sessions["data"]["sessions"] if row["session_id"] == sid)
+    assert item["user_query"] == "What is the total order amount?"
+    [title_request] = title_server.requests[title_offset:]
+    assert not title_request.get("tools")
+    assert item["display_name"] == history["data"]["display_name"] == "Total order amount"
+
+    page = (await chat_client.get("/api/v1/chat/history/page", params={"session_id": sid, "limit": 1})).json()
+    assert page["success"] is True
+    assert page["data"]["display_name"] == "Total order amount"
+    assert page["data"]["has_more"] is True
+    assert [turn["text"] for turn in page["data"]["turns"]] == ["What was the previous total?"]
+    assert "350 USD" in json.dumps(page["data"]["messages"])
+
     deleted = await chat_client.delete(f"/api/v1/chat/sessions/{sid}")
     assert deleted.json()["success"], deleted.text
     assert sid not in json.dumps((await chat_client.get("/api/v1/chat/sessions")).json())
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_chat_history_is_isolated_by_user(chat_client, model_server):
+async def test_chat_history_is_isolated_by_user(chat_client, model_server, title_server):
+    title_server.enqueue(answer("Private question"))
     model_server.enqueue(answer("A private answer for the owner."))
     response = await chat_client.post(
         "/api/v1/chat/stream",

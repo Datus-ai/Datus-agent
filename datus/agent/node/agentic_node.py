@@ -93,12 +93,14 @@ logger = get_logger(__name__)
 # Bound waiting for datasource leases; their release worker never writes sessions.
 _DATABASE_CLOSE_TIMEOUT = 5.0
 
-_MERMAID_GUIDANCE = (
-    "For final answers to the user only: give a complete explanation in words. When a complex probability tree, "
-    "process or data lineage is much clearer visually, you may add one small flowchart TD in a fenced mermaid "
-    "code block. Use short labels and only established facts and values. Skip diagrams for simple answers or "
-    "plain-text requests. Respect all configured rules and output formats. No HTML, directives, front matter, "
-    "links or interactions."
+_VISUALIZATION_GUIDANCE = (
+    "For final chat answers, lead with verified findings in words. Skip visuals and visualization skills for simple "
+    "or plain-text answers. After analysis, if a visual helps and chat-visualization is listed in <available_skills>, "
+    'call load_skill(skill_name="chat-visualization") and follow its guidance before choosing or drawing the chart. '
+    "Read only the references and examples needed for this visual. Use a fenced code block: "
+    "mermaid for lineage and dependencies, static svg for join grain or mix comparisons, or strict echarts JSON "
+    "for trends, distributions and signed contributions. Preserve units, missing values and evidence limits. "
+    "Respect configured output formats. No HTML, directives, front matter, scripts, links or external resources."
 )
 
 
@@ -120,7 +122,7 @@ class AgenticNode(Node):
     DEFAULT_SUBAGENTS = "explore"
 
     # Set by a rendering host on an individual node before streaming.
-    supports_mermaid: bool = False
+    supports_visualizations: bool = False
 
     # Model responses already present in the request being sent, and the model
     # it goes to; set by the context rewriter and stored with its usage.
@@ -1495,10 +1497,10 @@ class AgenticNode(Node):
     ) -> str:
         """Append presentation guidance outside the shared session snapshot."""
         prompt = self._get_session_system_prompt(prompt_version=prompt_version, template_context=template_context)
-        if not self.supports_mermaid:
+        if not self.supports_visualizations:
             return prompt
 
-        return f"{prompt}\n\n{_MERMAID_GUIDANCE}"
+        return f"{prompt}\n\n{_VISUALIZATION_GUIDANCE}"
 
     def _get_session_system_prompt(
         self,
@@ -1801,27 +1803,40 @@ class AgenticNode(Node):
         from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
         from datus.tools.func_tool.fs_path_policy import PathZone
 
-        filesystem = getattr(self, "filesystem_func_tool", None)
-        if not isinstance(filesystem, FilesystemFuncTool):
-            return base_prompt
         names = self._visible_tool_names()
+        proxied = set(getattr(self, "proxied_tool_names", None) or ())
         readers = [name for name in ("read_file", "glob", "grep", "read_image") if name in names]
+        reader_list = ", ".join(f"`{name}`" for name in readers)
         can_write = bool(names & {"write_file", "edit_file"})
-        if not readers and not can_write:
-            return base_prompt
-
         agent_config = getattr(self, "agent_config", None)
+        vscode = getattr(agent_config, "_client_source", None) == "vscode"
+        bash = getattr(self, "bash_tool", None)
+        sandbox = getattr(bash, "sandbox_settings", None)
+        sandbox_line = ""
+        if "bash" in names and "bash" not in proxied and getattr(sandbox, "enabled", False):
+            cwd = "." if vscode else bash.workspace_root
+            sandbox_line = f"- Bash sandbox ({sandbox.mode}), writable working directory: `{cwd}`."
+            local_readers = [name for name in readers if name not in proxied]
+            if local_readers and not vscode:
+                sandbox_line += f" Use {', '.join(f'`{name}`' for name in local_readers)} for session archives and skill references."
+
+        filesystem = getattr(self, "filesystem_func_tool", None)
+        if not isinstance(filesystem, FilesystemFuncTool) or not (readers or can_write):
+            return f"{base_prompt}\n\nFilesystem context:\n{sandbox_line}" if sandbox_line else base_prompt
+
         label = "Working directory (`.`, writable)" if can_write else "Working directory (`.`)"
         header = f"Filesystem context:\n- {label}"
         relative_paths = "Relative file paths start here."
-        if getattr(agent_config, "_client_source", None) == "vscode":
-            return f"{base_prompt}\n\n{header}. {relative_paths}"
+        if vscode:
+            return f"{base_prompt}\n\n{header}. {relative_paths}" + (f"\n{sandbox_line}" if sandbox_line else "")
 
         root = filesystem.workspace_root
         archive = filesystem.session_data_dir
         configured = self._configured_filesystem_allowlist()
         mounted = filesystem.configured_path_allowlist
         lines = [f"{header}: `{root}`. {relative_paths}"]
+        if sandbox_line:
+            lines.append(sandbox_line)
 
         listed = {root}
         project_root = getattr(agent_config, "project_root", None)
@@ -1841,10 +1856,10 @@ class AgenticNode(Node):
                     listed.add(project)
 
         if readers and archive is not None:
-            reader_list = ", ".join(f"`{name}`" for name in readers)
             lines.append(
                 f"- Current session archive (read-only): `{archive}`. "
-                f"Use {reader_list} to read it. Do not rely on `bash` to access it."
+                "Stores oversized tool inputs and outputs and compacted conversation history for this session. "
+                f"Use {reader_list} to read referenced archive files when needed. Do not rely on `bash` to access it."
             )
             listed.add(archive)
 
@@ -3590,6 +3605,7 @@ class AgenticNode(Node):
                 # at execute time. Returns None until a session id exists → the
                 # tool falls back to in-memory truncation.
                 output_dir_provider=self._bash_output_dir,
+                session_tmp_dir_provider=self._session_tmp_dir,
                 # Shared mutable settings: /sandbox on|off flips ``enabled`` on
                 # the AgentConfig object and this tool sees it next call.
                 sandbox_settings=getattr(self.agent_config, "bash_sandbox", None),
@@ -3600,6 +3616,19 @@ class AgenticNode(Node):
         except Exception as e:
             logger.error(f"Failed to setup bash tool: {e}")
             self.bash_tool = None
+
+    def _session_tmp_dir(self) -> Optional[Path]:
+        """Resolve at use time so relocation, child identities and sandbox toggles take effect."""
+        from datus.tools.func_tool import bash_sandbox
+
+        settings = getattr(self.agent_config, "bash_sandbox", None)
+        if not getattr(self, "session_id", None) or getattr(settings, "enabled", False) is not True:
+            return None
+        if not bash_sandbox.is_available():
+            return None
+        return bash_sandbox.session_tmp_dir(
+            Path(self.agent_config.project_root), Path(self.session_manager.session_dir), self.session_id
+        )
 
     def _bash_output_dir(self) -> Optional[Path]:
         """Session data dir for bash output offload, or None if unavailable.
@@ -4749,6 +4778,7 @@ class AgenticNode(Node):
             path_allowlist = self._configured_filesystem_allowlist()
         kwargs.setdefault("report_search_paths", getattr(self.agent_config, "_client_source", None) != "vscode")
         kwargs.setdefault("read_only", type(self).FILESYSTEM_READ_ONLY)
+        kwargs.setdefault("session_tmp_dir_provider", self._session_tmp_dir)
         kwargs.setdefault("path_allowlist_provider", lambda: self._with_loaded_skill_roots(path_allowlist))
         return (tool_cls or FilesystemFuncTool)(
             root_path=root_path,
@@ -4839,6 +4869,7 @@ class AgenticNode(Node):
                 datus_home=_Path(path_manager.datus_home),
                 strict=self._resolve_filesystem_strict(),
                 session_data_dir=session_data_dir,
+                session_tmp_dir_provider=self._session_tmp_dir,
                 allowlist=self._resolve_filesystem_allowlist(),
                 allowlist_provider=self._resolve_filesystem_allowlist,
             )

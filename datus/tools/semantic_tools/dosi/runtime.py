@@ -72,6 +72,7 @@ from datus.tools.semantic_tools.models import (
     ValidationIssue,
     ValidationResult,
 )
+from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
@@ -367,6 +368,7 @@ class DosiRuntime:
                 metrics.append(
                     MetricDefinition(
                         name=row["name"],
+                        display_name=normalize_display_name(row.get("display_name")) or None,
                         description=row.get("description") or None,
                         type=("window" if isinstance(window, dict) else row.get("kind")),
                         # Metric-level dimension discovery belongs to

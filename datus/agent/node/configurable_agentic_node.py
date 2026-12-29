@@ -217,6 +217,7 @@ class ConfigurableAgenticNode(AgenticNode):
             is_subagent=is_subagent,
             session_id=session_id,
         )
+        self.execution_scope.session_data_dir_provider = self._resolve_session_data_dir
         self._tool_set = self.tool_set_class(self)
         self._host = AgentRuntimeHost(
             self._call_host_tool,

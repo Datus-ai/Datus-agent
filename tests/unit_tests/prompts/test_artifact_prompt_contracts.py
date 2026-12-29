@@ -139,6 +139,7 @@ def test_visual_artifact_prompt_slug_matches_mounted_schema(visual_node_factory,
     node = make_node(requested_slug, "semantic_tools.*")
     schemas = {tool.name: tool.params_json_schema for tool in node.tools if tool.name in tool_names}
     prompt = node._get_session_system_prompt()
+    assert re.search(r"`display_name`.*card titles.*logical names in queries.*actual result keys.*`dataKey`", prompt)
     expects_slug = requested_slug is None
 
     for name in tool_names:

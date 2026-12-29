@@ -18,6 +18,7 @@ from datus.schemas.agent_spec import AgentSpec
 from datus.storage.metric.store import MetricRAG
 from datus.storage.reference_sql.store import ReferenceSqlRAG
 from datus.tools.func_tool.database import DBFuncTool
+from datus.tools.func_tool.fs_path_policy import PathZone
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
 from datus.utils.exceptions import DatusException
 
@@ -460,3 +461,148 @@ def test_runtime_subject_filter_reaches_real_rag_reads_inside_a_parent_override(
         with scope.activate():
             assert {row["name"] for row in search()} == {"Allowed"}
         assert {row["name"] for row in search()} == {"Allowed", "Private"}
+
+
+def test_archive_reads_allow_reordered_grants_but_deny_narrower_turns(real_agent_config, tmp_path):
+    scope = _scope(
+        real_agent_config,
+        {
+            "datasource": real_agent_config.current_datasource,
+            "tables": "schools,satscores",
+            "metrics": "Sales,Finance",
+            "sqls": "Daily,Monthly",
+            "project_files": ["reports/**", "public/**"],
+        },
+    )
+    scope.session_data_dir_provider = lambda: str(tmp_path)
+    entry = tmp_path / "result.txt"
+    entry.write_text("quarterly report")
+    fs = _filesystem(scope)
+    scope.prepare(
+        ScopedContext(
+            tables=" satscores, schools ",
+            metrics="Finance\nSales",
+            sqls="Monthly, Daily",
+            project_files=["public/**", "reports/**"],
+        )
+    )
+    assert fs.read_file(str(entry)).result == "quarterly report"
+    scope.prepare(ScopedContext(tables="schools"))
+    assert not fs.read_file(str(entry)).success
+
+
+def test_archive_reads_follow_permitted_datasources_not_the_default(real_agent_config, tmp_path):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["secondary"] = real_agent_config.current_db_config()
+    scope = _scope(real_agent_config, {"tables_by_datasource": {primary: "*", "secondary": "*"}})
+    scope.session_data_dir_provider = lambda: str(tmp_path)
+    entry = tmp_path / "result.txt"
+    scope.prepare(ScopedContext(datasource="secondary"))
+    assert scope.allows_read_reference(entry)
+    scope.prepare(ScopedContext(datasource="secondary", tables_by_datasource={"secondary": "*"}))
+    assert not scope.allows_read_reference(entry)
+
+    # prepare() rejects undeclared sources, so exercise the ungrouped archive guard directly.
+    ungrouped = _scope(real_agent_config, {"datasource": "", "tables_by_datasource": None})
+    ungrouped.session_data_dir_provider = lambda: str(tmp_path)
+    assert ungrouped.allows_read_reference(entry)
+    ungrouped.effective = ScopedContext(datasource=primary)
+    assert not ungrouped.allows_read_reference(entry)
+
+
+def test_hidden_skill_reference_is_read_only_and_does_not_expose_other_paths(real_agent_config):
+    scope = _scope(real_agent_config, {"project_files": [".datus/**"]})
+    skill = scope.root / ".datus/team-skills"
+    skill.mkdir(parents=True)
+    (skill / "rule.md").write_text("fiscal quarter")
+    scope.host_read_roots = (skill,)
+    fs = _filesystem(scope)
+    assert fs.read_file(".datus/team-skills/rule.md").result == "fiscal quarter"
+    assert not fs.write_file(".datus/team-skills/rule.md", "changed").success
+    for path in (".datus/memory/MEMORY.md", ".datus/other/private.md", ".env"):
+        private = scope.root / path
+        private.parent.mkdir(parents=True, exist_ok=True)
+        private.write_text("private fiscal data")
+        assert fs._classify(path).zone == PathZone.HIDDEN
+        assert not fs.read_file(path).success
+    (skill / "escape.md").symlink_to(scope.root / ".datus/other/private.md")
+    rule = str(Path(".datus/team-skills/rule.md"))
+    assert fs.glob("*.md", ".datus/team-skills").result["files"] == [rule]
+    assert [row["file"] for row in fs.grep("fiscal", ".datus/team-skills").result["matches"]] == [rule]
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_reference_search_stays_in_one_read_only_root(real_agent_config, tmp_path, semantic):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    scope = _scope(real_agent_config, {"datasource": real_agent_config.current_datasource})
+    skill, other = tmp_path / "selected", tmp_path / "other"
+    skill.mkdir()
+    other.mkdir()
+    scope.host_read_roots = (skill, other)
+    rule = skill / "rule.md"
+    rule.write_text("fiscal quarter")
+    (other / "private.md").write_text("private quarter")
+    (skill / "escape").symlink_to(other, target_is_directory=True)
+    draft = SemanticAuthoringDraft(scope) if semantic else None
+    try:
+        fs = (
+            ScopedSemanticFilesystem(
+                execution_scope=draft.filesystem_scope, reference_scope=scope, root_path=str(draft.root), strict=True
+            )
+            if draft
+            else _filesystem(scope)
+        )
+        for method in ("glob", "grep"):
+            scope.require_tool_scope(f"filesystem_tools.{method}", {"path": str(skill)})
+        assert fs.glob("**/*.md", str(skill)).result["files"] == [str(rule)]
+        assert [row["file"] for row in fs.grep("quarter", str(skill)).result["matches"]] == [str(rule)]
+        assert fs.read_file(str(rule)).result == "fiscal quarter"
+        assert not fs.read_file(str(skill / "escape/private.md")).success
+        assert not scope.allows_file(rule)
+        scope.prepare(ScopedContext(project_files=[]))
+        assert fs.glob("**/*.md", str(skill)).result["files"] == [str(rule)]
+        for tool, key in (
+            ("filesystem_tools.edit_file", "path"),
+            ("db_tools.load_file_as_table", "file_path"),
+            ("db_tools.export_query", "output_file"),
+            ("semantic_tools.upsert_osi_metrics", "path"),
+        ):
+            with pytest.raises(DatusException, match="100006"):
+                scope.require_tool_scope(tool, {key: str(rule)})
+        assert not fs.write_file(str(rule), "modified").success
+        assert rule.read_text() == "fiscal quarter"
+    finally:
+        if draft:
+            draft.close()
+
+
+@pytest.mark.parametrize("method", ["glob", "grep"])
+def test_draft_search_feedback_uses_logical_paths(real_agent_config, method):
+    from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
+
+    scope = _scope(
+        real_agent_config, {"datasource": real_agent_config.current_datasource, "project_files": ["subject/**"]}
+    )
+    draft = SemanticAuthoringDraft(scope)
+    try:
+        fs = ScopedSemanticFilesystem(
+            execution_scope=draft.filesystem_scope, reference_scope=scope, root_path=str(draft.root), strict=True
+        )
+        search = getattr(fs, method)
+        failed = search("missing", "subject/missing")
+        assert not failed.success
+        assert "subject/missing" in failed.error
+        assert str(draft.root) not in failed.error
+        (draft.root / "subject").mkdir(exist_ok=True)
+        assert search("absent", "subject").result["searched_path"] == "subject"
+        for tool, field in (
+            ("filesystem_tools.read_file", "path"),
+            ("filesystem_tools.edit_file", "path"),
+            ("semantic_tools.upsert_osi_metrics", "path"),
+            ("semantic_tools.validate_semantic", "semantic_model_file"),
+        ):
+            with pytest.raises(DatusException, match="100006"):
+                scope.require_tool_scope(tool, {field: str(draft.root / "subject/model.yml")})
+    finally:
+        draft.close()
