@@ -373,6 +373,8 @@ class ConfigurableScope:
     def _archive_grants(self, scope: ScopedContext) -> dict[str, Any]:
         """Ignore selection order while preserving datasource boundaries and subject path order."""
         grants = scope.model_dump()
+        grants.pop("datasource", None)
+        grants["datasources"] = set(self._sources(scope))
         for field in ("tables", "metrics", "sqls"):
             grants[field] = set(self._tokens(grants[field]))
         for field in ("tables_by_datasource", "legacy_subjects_by_datasource"):
@@ -512,7 +514,7 @@ class ScopedAgentFilesystem(FilesystemFuncTool):
         if seed.read_only and self.execution_scope.allows_read_reference(seed.resolved):
             if not item.is_relative_to(seed.resolved):
                 return PathZone.EXTERNAL
-            if zone == PathZone.EXTERNAL and self.execution_scope.allows_read_reference(item):
+            if zone in {PathZone.EXTERNAL, PathZone.HIDDEN} and self.execution_scope.allows_read_reference(item):
                 return PathZone.WHITELIST
         return zone
 

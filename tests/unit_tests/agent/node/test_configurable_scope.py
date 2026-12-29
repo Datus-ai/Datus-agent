@@ -491,6 +491,25 @@ def test_archive_reads_allow_reordered_grants_but_deny_narrower_turns(real_agent
     assert not fs.read_file(str(entry)).success
 
 
+def test_archive_reads_follow_permitted_datasources_not_the_default(real_agent_config, tmp_path):
+    primary = real_agent_config.current_datasource
+    real_agent_config.services.datasources["secondary"] = real_agent_config.current_db_config()
+    scope = _scope(real_agent_config, {"tables_by_datasource": {primary: "*", "secondary": "*"}})
+    scope.session_data_dir_provider = lambda: str(tmp_path)
+    entry = tmp_path / "result.txt"
+    scope.prepare(ScopedContext(datasource="secondary"))
+    assert scope.allows_read_reference(entry)
+    scope.prepare(ScopedContext(datasource="secondary", tables_by_datasource={"secondary": "*"}))
+    assert not scope.allows_read_reference(entry)
+
+    # prepare() rejects undeclared sources, so exercise the ungrouped archive guard directly.
+    ungrouped = _scope(real_agent_config, {"datasource": "", "tables_by_datasource": None})
+    ungrouped.session_data_dir_provider = lambda: str(tmp_path)
+    assert ungrouped.allows_read_reference(entry)
+    ungrouped.effective = ScopedContext(datasource=primary)
+    assert not ungrouped.allows_read_reference(entry)
+
+
 def test_hidden_skill_reference_is_read_only_and_does_not_expose_other_paths(real_agent_config):
     scope = _scope(real_agent_config, {"project_files": [".datus/**"]})
     skill = scope.root / ".datus/team-skills"
@@ -503,9 +522,13 @@ def test_hidden_skill_reference_is_read_only_and_does_not_expose_other_paths(rea
     for path in (".datus/memory/MEMORY.md", ".datus/other/private.md", ".env"):
         private = scope.root / path
         private.parent.mkdir(parents=True, exist_ok=True)
-        private.write_text("private")
+        private.write_text("private fiscal data")
         assert fs._classify(path).zone == PathZone.HIDDEN
         assert not fs.read_file(path).success
+    (skill / "escape.md").symlink_to(scope.root / ".datus/other/private.md")
+    rule = str(Path(".datus/team-skills/rule.md"))
+    assert fs.glob("*.md", ".datus/team-skills").result["files"] == [rule]
+    assert [row["file"] for row in fs.grep("fiscal", ".datus/team-skills").result["matches"]] == [rule]
 
 
 @pytest.mark.parametrize("semantic", [False, True])
