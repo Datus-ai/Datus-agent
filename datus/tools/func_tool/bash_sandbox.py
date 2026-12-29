@@ -254,6 +254,19 @@ class SandboxPolicy:
     deny_network: bool = False
     session_tmp_dir: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        if self.session_tmp_dir is None:
+            return
+        # Check the final grants even when a caller constructs the policy directly.
+        scratch = Path(self.session_tmp_dir)
+        tmp = Path("/tmp")
+        real_tmp = tmp.resolve()
+        for root in self.readable_roots:
+            if tmp.is_relative_to(root) or real_tmp.is_relative_to(root):
+                raise SandboxUnavailableError(f"Read-only root covers private /tmp: {root}")
+            if scratch.is_relative_to(root):
+                raise SandboxUnavailableError("Session scratch must be outside shared readable roots")
+
 
 _last_cleanup: Dict[Path, float] = {}
 
@@ -302,6 +315,16 @@ def _clean_stale_sessions(root: Path, active: Path) -> None:
                 logger.debug("Skipping stale session scratch directory: %s", exc)
 
 
+def _under_system_read_root(path: Path) -> bool:
+    if sys.platform == "darwin":
+        roots = _MACOS_SYSTEM_READ_ROOTS
+    elif sys.platform.startswith("linux"):
+        roots = _LINUX_SYSTEM_READ_DIRS
+    else:
+        return False
+    return any(path.is_relative_to(os.path.realpath(root)) for root in roots)
+
+
 def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> Path:
     """The session store contributes identity only. Never place scratch files there."""
     override = os.environ.get("DATUS_SESSION_SCRATCH_ROOT")
@@ -309,6 +332,8 @@ def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> P
     if not root.is_absolute():
         raise PermissionError("Session scratch root must be absolute")
     root = root.parent.resolve() / root.name
+    if _under_system_read_root(root):
+        raise PermissionError("Session scratch must be outside system read roots")
     session_dir = session_dir.expanduser().resolve(strict=False)
     if root.is_relative_to(session_dir):
         raise PermissionError("Session scratch must be outside session storage")
@@ -403,9 +428,13 @@ def build_policy(
         if not stat.S_ISDIR(session_tmp_dir.lstat().st_mode):
             raise SandboxUnavailableError("Invalid session scratch directory")
         scratch = str(session_tmp_dir.resolve())
+        if _under_system_read_root(Path(scratch)):
+            raise SandboxUnavailableError("Session scratch must be outside system read roots")
         if any(Path(scratch).is_relative_to(root) for root in writable):
             raise SandboxUnavailableError("Session scratch must be outside shared writable roots")
         writable.append(scratch)
+    else:
+        writable = _normalize_roots([*writable, tempfile.gettempdir(), *_BWRAP_TMPFS_DIRS])
 
     # Exact duplicates are intentional (e.g. Airflow DAG folders). A writable
     # ancestor would silently override a narrower explicit read-only grant.
@@ -413,8 +442,6 @@ def build_policy(
     for root in explicit_reads:
         if root not in writable and any(Path(root).is_relative_to(parent) for parent in writable):
             raise SandboxUnavailableError(f"Explicit read-only root nested under a writable root: {root}")
-    if scratch is None:
-        writable = _normalize_roots([*writable, tempfile.gettempdir(), *_BWRAP_TMPFS_DIRS])
     runtime = [sys.prefix, sys.base_prefix]
     for path in (_builtin_skills_root(), trusted_datus_cli()):
         if path and not any(path.is_relative_to(prefix) for prefix in runtime):

@@ -133,7 +133,7 @@ class _ScratchFile:
             data = stream.read(max_bytes + 1 if max_bytes is not None else -1)
         if max_bytes is not None and len(data) > max_bytes:
             raise _FileTooLargeError(self.display)
-        return data.decode(encoding)
+        return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
 
     def unlink(self) -> None:
         with self.directory(parent=True) as parent:

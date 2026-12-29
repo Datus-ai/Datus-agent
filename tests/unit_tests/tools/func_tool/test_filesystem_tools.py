@@ -1205,6 +1205,16 @@ def test_scratch_walk_uses_only_local_regular_ignore_files(scratch_tool):
     ]
 
 
+def test_scratch_crlf_read_can_be_used_for_edit(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "file.txt").write_bytes(b"alpha\r\nbeta\r\n")
+    path = "/tmp/file.txt"
+    content = tool.read_file(path).result
+    assert content == "alpha\nbeta\n"
+    assert tool.edit_file(path, content, "updated\n").success == 1
+    assert (scratch / "file.txt").read_bytes() == b"updated\n"
+
+
 def test_scratch_read_and_grep_bound_growth_after_stat(scratch_tool, monkeypatch):
     from contextlib import contextmanager
 
