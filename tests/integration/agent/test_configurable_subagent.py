@@ -26,6 +26,10 @@ SEMANTIC_PROPOSAL_CAPABILITIES = (
 @pytest.mark.skipif(not os.getenv("DEEPSEEK_API_KEY"), reason="DEEPSEEK_API_KEY is not configured")
 @pytest.mark.parametrize("query_database", [False, True], ids=["instructions-json", "sqlite-tool-json"])
 async def test_configurable_subagent_real_model(nightly_agent_config, query_database):
+    from pathlib import Path
+
+    from datus.utils.exceptions import ToolScopeDenied
+
     config = nightly_agent_config
     declaration = {
         "node_class": "configurable",
@@ -42,6 +46,15 @@ async def test_configurable_subagent_real_model(nightly_agent_config, query_data
     node.max_turns = 3
     node.input = create_node_input(prompt, node)
     try:
+        scope = node.execution_scope
+        sessions = Path(node.session_manager.session_dir)
+        archive = sessions / node.session_id / "data"
+        scope.require_tool_scope("filesystem_tools.glob", {"path": str(archive), "pattern": "**/*.json"})
+        with pytest.raises(ToolScopeDenied):
+            scope.require_tool_scope("filesystem_tools.write_file", {"path": str(archive / "result.json")})
+        with pytest.raises(ToolScopeDenied):
+            scope.require_tool_scope("filesystem_tools.glob", {"path": str(sessions / "other" / "data")})
+
         actions = [action async for action in node.execute_stream()]
         assert node.result.success is True, node.result.error
         calls = [action for action in actions if action.role == ActionRole.TOOL]

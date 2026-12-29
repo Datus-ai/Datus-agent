@@ -61,6 +61,7 @@ from datus.cli.action_display.tool_content import (
     _format_read_query_output_verbose,
     _format_result_only_markup,
     _format_value_markup,
+    _metric_page_from_text,
     calc_duration,
     extract_args,
     format_generic_preview,
@@ -1298,7 +1299,22 @@ class TestBuildListMetricsText:
         )
 
     def test_compact_counts_the_metric_lines(self):
-        page = "Sales:\n- orders -- Order count\n- revenue -- Net revenue\nFinance:\n- margin"
+        from datus.tools.func_tool.semantic_tools import render_metric_list
+
+        page = render_metric_list(
+            [
+                {"name": "orders", "display_name": "Purchases", "description": "Order count", "path": ["Sales"]},
+                {"name": "revenue", "description": "Net revenue", "path": ["Sales"]},
+                {"name": "margin", "display_name": "Profit (net)", "path": ["Finance"]},
+            ],
+            total=3,
+            has_more=False,
+            next_offset=None,
+        )
+        assert _metric_page_from_text(page)["items"] == [{"name": "orders"}, {"name": "revenue"}, {"name": "margin"}]
+        rendered = "\n".join(_build_list_metrics_semantic(self._page(page), verbose=True).output_lines)
+        assert "- orders (Purchases) -- Order count" in rendered
+        assert "- margin (Profit (net))" in rendered
         assert _build_list_metrics_semantic(self._page(page), verbose=False).compact_result == "3 metrics"
 
     def test_compact_reports_the_next_page(self):
@@ -1311,10 +1327,10 @@ class TestBuildListMetricsText:
         assert _build_list_metrics_semantic(self._page("no metrics"), verbose=False).compact_result == "no metrics"
 
     def test_verbose_shows_the_page_as_returned(self):
-        page = "Sales:\n- orders -- Order count"
+        page = "Sales:\n- orders (Purchases) -- Order count"
         rendered = "\n".join(_build_list_metrics_semantic(self._page(page), verbose=True).output_lines)
         assert "Sales:" in rendered
-        assert "- orders -- Order count" in rendered
+        assert "- orders (Purchases) -- Order count" in rendered
 
 
 @pytest.mark.ci

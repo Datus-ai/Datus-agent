@@ -1955,10 +1955,12 @@ _METRIC_LIST_MORE = re.compile(r"^more: (\d+)(?: of (\d+))? metrics shown; call 
 def _metric_page_from_text(text: str) -> dict:
     """A ``list_metrics`` text page read back as the envelope older records hold:
     one item per ``- name`` line, and the ``more:`` line's total and next offset."""
+    from datus.tools.func_tool.semantic_tools import metric_list_item_name
+
     items, total, next_offset = [], None, None
     for line in text.splitlines():
         if line.startswith("- "):
-            items.append({"name": line[2:].split(" -- ", 1)[0]})
+            items.append({"name": metric_list_item_name(line)})
         elif match := _METRIC_LIST_MORE.match(line):
             total = int(match.group(2)) if match.group(2) else None
             next_offset = int(match.group(3))

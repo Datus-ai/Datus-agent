@@ -438,10 +438,15 @@ def build_policy(
 
     # Exact duplicates are intentional (e.g. Airflow DAG folders). A writable
     # ancestor would silently override a narrower explicit read-only grant.
-    explicit_reads = _normalize_roots(settings.allow_read)
-    for root in explicit_reads:
+    # Check missing paths too: a command could create them under the writable ancestor.
+    explicit_reads = []
+    for raw in settings.allow_read:
+        if not raw:
+            continue
+        root = os.path.realpath(os.path.expanduser(str(raw)))
         if root not in writable and any(Path(root).is_relative_to(parent) for parent in writable):
             raise SandboxUnavailableError(f"Explicit read-only root nested under a writable root: {root}")
+        explicit_reads.append(root)
     runtime = [sys.prefix, sys.base_prefix]
     for path in (_builtin_skills_root(), trusted_datus_cli()):
         if path and not any(path.is_relative_to(prefix) for prefix in runtime):

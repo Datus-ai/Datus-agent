@@ -152,13 +152,22 @@ class TestBuildPolicy:
 
     def test_missing_dirs_filtered_out(self, tmp_path, workspace):
         missing = tmp_path / "does_not_exist"
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
         policy = build_policy(
             SandboxSettings(allow_read=[str(missing)], allow_write=[str(missing)]),
             workspace,
             dynamic_write_dirs=[missing],
+            session_tmp_dir=scratch,
         )
         assert str(missing) not in policy.writable_roots
         assert str(missing) not in policy.readable_roots
+
+    def test_missing_read_only_root_under_workspace_fails_closed(self, workspace):
+        missing = workspace / "missing-ref"
+        assert not missing.exists()
+        with pytest.raises(SandboxUnavailableError, match="read-only.*missing-ref"):
+            build_policy(SandboxSettings(allow_read=[str(missing)]), workspace)
 
     def test_dynamic_write_dirs_and_extra_read_dirs_merged(self, tmp_path, workspace):
         output_dir = tmp_path / "session_out"

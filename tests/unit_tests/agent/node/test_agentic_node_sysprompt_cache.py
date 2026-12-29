@@ -196,7 +196,8 @@ class TestGetSessionSystemPrompt:
         before = node._get_session_system_prompt()
         assert f"Project resources (read-only): `{project}`" in before
         assert f"Current session archive (read-only): `{archive}`" in before
-        assert "Use `grep` to read" in before
+        assert "Stores oversized tool inputs and outputs and compacted conversation history" in before
+        assert "Use `grep` to read referenced archive files" in before
         assert "writable" not in before
         assert node._get_session_system_prompt() == before
 
@@ -216,6 +217,65 @@ class TestGetSessionSystemPrompt:
         assert str(tmp_path) not in vscode
         assert node._get_session_system_prompt() == vscode
         assert node.build_count == 4
+
+    @pytest.mark.parametrize("with_files", [False, True])
+    def test_bash_sandbox_toggles_rebuild_snapshot(self, session_manager, tmp_path, with_files):
+        from datus.tools.func_tool.bash_sandbox import SandboxSettings
+        from datus.tools.func_tool.bash_tool import BashTool
+
+        config = _agent_config()
+        node = _FinalizedSnapshotNode(session_manager, config)
+        settings = SandboxSettings()
+        node.bash_tool = BashTool(str(tmp_path), ["*"], sandbox_settings=settings)
+        node.tools = node.bash_tool.available_tools()
+        if with_files:
+            files = FilesystemFuncTool(root_path=str(tmp_path))
+            node.filesystem_func_tool = files
+            node.tools.extend(tool for tool in files.available_tools() if tool.name == "glob")
+
+        assert "Bash sandbox" not in node._get_session_system_prompt()
+        settings.enabled = True
+        normal = node._get_session_system_prompt()
+        assert "Bash sandbox (normal)" in normal
+        assert f"writable working directory: `{tmp_path.resolve()}`" in normal
+        line = next(line for line in normal.splitlines() if "Bash sandbox" in line)
+        assert ("`glob`" in line) == with_files
+        assert "`read_file`" not in line
+        assert node._get_session_system_prompt() == normal
+        settings.mode = "strict"
+        assert "Bash sandbox (strict)" in node._get_session_system_prompt()
+        settings.enabled = False
+        assert "Bash sandbox" not in node._get_session_system_prompt()
+        assert node.build_count == 4
+
+    @pytest.mark.parametrize(
+        "client, proxied, expected_guidance",
+        [
+            ("web", {"bash"}, None),
+            ("vscode", set(), ""),
+            ("web", {"glob", "grep"}, ""),
+            ("web", {"glob"}, " Use `grep` for session archives and skill references."),
+        ],
+        ids=["proxied-bash", "vscode", "proxied-readers", "mixed-readers"],
+    )
+    def test_bash_sandbox_describes_only_local_tools(
+        self, session_manager, tmp_path, client, proxied, expected_guidance
+    ):
+        node = _FinalizedSnapshotNode(session_manager, _agent_config())
+        node.agent_config._client_source = client
+        node.proxied_tool_names = proxied
+        node.tools = [SimpleNamespace(name=name) for name in ("bash", "glob", "grep")]
+        node.bash_tool = SimpleNamespace(
+            workspace_root=tmp_path, sandbox_settings=SimpleNamespace(enabled=True, mode="normal")
+        )
+
+        prompt = node._inject_filesystem_runtime_context("BASE")
+        lines = [line for line in prompt.splitlines() if "Bash sandbox" in line]
+        if expected_guidance is None:
+            assert lines == []
+        else:
+            cwd = "." if client == "vscode" else tmp_path
+            assert lines == [f"- Bash sandbox (normal), writable working directory: `{cwd}`.{expected_guidance}"]
 
     def test_first_turn_builds_and_persists(self, session_manager):
         node = _SnapshotNode(session_manager, _agent_config())

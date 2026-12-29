@@ -207,12 +207,12 @@ class ConfigurableToolSet:
                     error = getattr(context, "_datus_configurable_argument_error", None)
                     if error:
                         return {"success": 0, "error": error, "result": None}
+                    draft = self.node._semantic_draft
                     try:
                         with self.node.execution_scope.activate():
-                            self.node.execution_scope.require_tool_scope(identity, json.loads(arguments or "{}"))
-                            draft = self.node._semantic_draft
+                            args = json.loads(arguments or "{}")
+                            self.node.execution_scope.require_tool_scope(identity, args)
                             if draft is not None and not draft.published:
-                                args = json.loads(arguments or "{}")
                                 for key in ("path", "semantic_model_file"):
                                     value = args.get(key)
                                     if isinstance(value, str) and value:
@@ -225,14 +225,19 @@ class ConfigurableToolSet:
                                         if path.is_absolute() and path.is_relative_to(draft.live_root):
                                             args[key] = str(draft.root / path.relative_to(draft.live_root))
                                 arguments = json.dumps(args)
-                            return await invoke(context, arguments)
+                            result = await invoke(context, arguments)
+                            if draft is not None and isinstance(result, dict) and isinstance(result.get("error"), str):
+                                # Native file edits can surface OS errors containing the mapped filename.
+                                result = {**result, "error": draft.paths.diagnostic(result["error"])}
+                            return result
                     except (InteractionCancelled, PermissionDeniedException):
                         raise
                     except Exception as exc:
                         # Keep scope failures visible to the model, just
                         # like a native tool's failed result. Cancellation still
                         # propagates, and a failed guard never invokes the tool.
-                        return {"success": 0, "error": str(exc), "result": None}
+                        message = draft.paths.diagnostic(str(exc)) if draft is not None else str(exc)
+                        return {"success": 0, "error": message, "result": None}
 
                 return checked
 

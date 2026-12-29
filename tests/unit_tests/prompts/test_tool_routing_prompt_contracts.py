@@ -138,6 +138,15 @@ def test_wait_for_metric_definition_only_when_both_tools_are_available(tmp_path,
     assert (instruction in prompt) is (missing_tool is None)
 
 
+@pytest.mark.parametrize(("template", "version"), [("chat_system", "1.2"), ("ask_metrics_system", "1.0")])
+def test_metric_workflow_selects_and_presents_business_labels(tmp_path, template, version):
+    manager = PromptManager(path_manager=DatusPathManager(tmp_path / "home"))
+    prompt = manager.render_template(template, version=version, tool_names=["query_metrics"])
+    assert re.search(r"most specific metric .*`display_name`.*description", prompt)
+    assert re.search(r"`display_name`.*table headers.*logical identifiers in queries", prompt)
+    assert re.search(r"dedicated catalog metric .*`display_name`.*fixed comparison", prompt)
+
+
 @pytest.mark.parametrize("rendered_turn", TURN_CASES, indirect=True)
 def test_positive_tool_instructions_use_exposed_tools(rendered_turn):
     name, mode, patterns, scoped, version, prompt, tools = rendered_turn
@@ -272,6 +281,8 @@ def test_ontology_prompt_interprets_nulls_and_pages_without_requerying(rendered_
     _, _, _, _, _, prompt, _ = rendered_turn
     rules = " ".join(prompt.split("## Tool Rules", 1)[1].split("## ", 1)[0].split()).lower()
     expectations = {
+        "metric selection considers the business label": r"most specific metric .*`display_name`.*description",
+        "user labels preserve logical query names": r"`display_name`.*table headers.*logical identifiers in queries",
         "joined NULL needs evidence of a missing match": r"(non-null joined key|match indicator)",
         "blank metric has multiple possible causes": r"(null inputs?|undefined calculation|zero denominator)",
         "blank metric is not replaced with zero": r"(?:do not|never) substitute zero",

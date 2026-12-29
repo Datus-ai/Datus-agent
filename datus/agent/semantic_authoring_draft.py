@@ -10,7 +10,8 @@ import copy
 import hashlib
 import json
 import tempfile
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -23,6 +24,7 @@ from datus.storage.semantic_model.artifact_file import (
 )
 from datus.tools.semantic_tools.dosi.config import DosiConfig
 from datus.tools.semantic_tools.dosi.engine import EngineHandle, document_kind, plan_ontologies
+from datus.tools.semantic_tools.public_paths import SemanticPaths
 
 
 def digest(content: bytes) -> str:
@@ -39,8 +41,11 @@ class SemanticDraftScope:
     def allows_file(self, path: Path) -> bool:
         return self.draft.scope.allows_file(self.draft.live_path(path))
 
-    def allows_host_read(self, path: Path) -> bool:
-        return self.draft.scope.allows_host_read(path)
+    def allows_read_reference(self, path: Path) -> bool:
+        return self.draft.scope.allows_read_reference(path)
+
+    def allows_search_seed(self, path: Path) -> bool:
+        return self.draft.scope.allows_search_seed(self.draft.live_path(path))
 
 
 class SemanticAuthoringDraft:
@@ -55,6 +60,7 @@ class SemanticAuthoringDraft:
         self.live_root = scope.root
         self._temp = tempfile.TemporaryDirectory(prefix="datus-semantic-draft-")
         self.root = Path(self._temp.name).resolve()
+        self.paths = SemanticPaths(self.root, self.live_root)
         self.config = copy.copy(scope.config)
         self.config.path_manager = copy.copy(scope.config.path_manager)
         self.config._project_root = self.root
@@ -96,6 +102,9 @@ class SemanticAuthoringDraft:
             else []
         )
 
+    def public_path(self, path: str | Path) -> str:
+        return self.paths.public_path(path)
+
     def live_path(self, path: str | Path) -> Path:
         path = Path(path)
         if path.is_absolute() and path.is_relative_to(self.root):
@@ -130,14 +139,20 @@ class SemanticAuthoringDraft:
             return baseline is not None
 
     def _contents(self, files: dict[str, str]) -> dict[str, bytes]:
-        contents = {name: (self.root / name).read_bytes() for name in self.baseline}
+        def read(name: str) -> bytes:
+            try:
+                return (self.root / name).read_bytes()
+            except OSError as exc:
+                raise OSError(f"Cannot read {name}: {exc.strerror or self.paths.diagnostic(str(exc))}") from exc
+
+        contents = {name: read(name) for name in self.baseline}
         # Newly planned semantic models are not present in the original snapshot.
         models = self.root / "subject/semantic_models"
         for path in models.rglob("*") if models.is_dir() else ():
             if path.is_file() and path.suffix.lower() in {".yaml", ".yml", ".json"}:
                 name = path.relative_to(self.root).as_posix()
                 self.path(name)
-                contents[name] = path.read_bytes()
+                contents[name] = read(name)
         for name, text in files.items():
             self.path(name)
             if PurePosixPath(name).parent != PurePosixPath("subject/ontology") or Path(name).suffix not in {
@@ -164,6 +179,19 @@ class SemanticAuthoringDraft:
                 raise PermissionError(
                     "Ontology artifacts exist outside scoped_context.project_files; the full mapping inventory is required for publication"
                 )
+
+    @contextmanager
+    def _validation_workspace(self) -> Iterator[tuple[Path, SemanticPaths]]:
+        with tempfile.TemporaryDirectory(prefix="datus-bundle-validation-") as directory:
+            root = Path(directory).resolve()
+            paths = SemanticPaths(root, self.root, self.live_root)
+            try:
+                yield root, paths
+            except Exception as exc:
+                message = paths.diagnostic(str(exc))
+                if message == str(exc):
+                    raise
+                raise ValueError(message) from exc
 
     def inspect(
         self,
@@ -227,8 +255,7 @@ class SemanticAuthoringDraft:
                 or self._reference_path(name, doc["semantic_model_ref"]) in changed_models
             )
         )
-        with tempfile.TemporaryDirectory(prefix="datus-bundle-validation-") as directory:
-            root = Path(directory).resolve()
+        with self._validation_workspace() as (root, paths):
             for name, body in contents.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,7 +319,7 @@ class SemanticAuthoringDraft:
                         mapping_references=list(binding.references),
                     )
                 ).get()
-                notes.extend(str(note) for note in native.warnings)
+                notes.extend(paths.diagnostic(str(note)) for note in native.warnings)
                 if name == mapping_file:
                     selected_engine = native
             if selected_engine is None:

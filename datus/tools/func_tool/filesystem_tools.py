@@ -877,6 +877,18 @@ class FilesystemFuncTool(BaseTool):
 
         return patterns
 
+    def _walk_item_zone(self, seed: ResolvedPath, item: Path) -> PathZone:
+        """Check resolved children before following directory links or opening files."""
+        # These are host paths. Only a scratch seed may enter the descriptor-based /tmp walk.
+        return classify_path(
+            str(item),
+            root_path=self._root_resolved,
+            current_node=self._current_node,
+            datus_home=self._datus_home,
+            session_data_dir=self._session_data_dir,
+            allowlist=self.path_allowlist,
+        ).zone
+
     def _walk_files(self, seed: ResolvedPath, include_pattern: str = "") -> Iterator[Path]:
         """Walk a directory tree yielding files.
 
@@ -993,14 +1005,7 @@ class FilesystemFuncTool(BaseTool):
                         # level itself).
                         item_is_hidden = False
                         if seed_is_project_relative:
-                            item_zone = classify_path(
-                                str(item_resolved),
-                                root_path=self._root_resolved,
-                                current_node=self._current_node,
-                                datus_home=self._datus_home,
-                                session_data_dir=self._session_data_dir,
-                                allowlist=self.path_allowlist,
-                            ).zone
+                            item_zone = self._walk_item_zone(seed, item_resolved)
                             if item_zone == PathZone.EXTERNAL:
                                 # Symlink escape from project tree; skip.
                                 continue

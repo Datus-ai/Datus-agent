@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # Bump when unchanged YAML must be projected again after a KB schema change.
-PROJECTION_VERSION = "v2"
+PROJECTION_VERSION = "v3"
 _STATE_FILE = "semantic_sync_state.json"
 _lock = threading.Lock()
 

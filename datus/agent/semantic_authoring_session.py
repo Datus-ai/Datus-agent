@@ -878,7 +878,8 @@ class SemanticAuthoringSession:
                     scope=validation_scope,
                     semantic_model_name=model_name,
                 )
-                self.generation_evidence.record_validation_result(validation_result)
+                # SemanticTools already recorded the physical artifact. Never
+                # resolve its project-relative public result against process CWD.
                 if not self._tool_succeeded(validation_result):
                     raise RuntimeError(
                         f"validate_semantic failed before reconciling the semantic model: {self._tool_error(validation_result)}"

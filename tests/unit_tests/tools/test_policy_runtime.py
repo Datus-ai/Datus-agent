@@ -110,12 +110,15 @@ def config(policy_context: dict[str, Any] | None = None) -> SimpleNamespace:
     )
 
 
-def runtime_with(fake: Any, monkeypatch: pytest.MonkeyPatch) -> PolicyRuntime:
+def runtime_with(fake: Any, monkeypatch: pytest.MonkeyPatch, profile=None) -> PolicyRuntime:
     monkeypatch.setattr(
         "datus.tools.policy_runtime.collect_plugin_policy_runtime_factories",
         lambda active: {"sql-policy": lambda profile: fake},
     )
-    return PolicyRuntime(config())
+    cfg = config()
+    if profile is not None:
+        cfg.get_plugin_profile = lambda _: profile
+    return PolicyRuntime(cfg)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -226,13 +229,12 @@ def test_no_policy_runtime_is_pass_through(monkeypatch):
 def test_effective_snapshot_without_provider_fails_closed(monkeypatch):
     monkeypatch.setattr("datus.tools.policy_runtime.collect_plugin_policy_runtime_factories", lambda active: {})
     runtime = PolicyRuntime(config())
+    context = {"sql_policy": {"version": "v1", "policies": {}}}
     with pytest.raises(DatusException, match="no implementation is loaded"):
-        runtime.before_sql_read(
-            "SELECT 1",
-            datasource="warehouse",
-            dialect="duckdb",
-            policy_context={"sql_policy": {"version": "v1", "policies": {}}},
-        )
+        runtime.before_sql_read("SELECT 1", datasource="warehouse", dialect="duckdb", policy_context=context)
+    with pytest.raises(DatusException) as denied:
+        runtime.bind_metadata_filter(connector=None, datasource="warehouse", policy_context=context)
+    assert denied.value.code is ErrorCode.POLICY_DENIED
 
 
 @pytest.mark.parametrize("active_names", [None, {"sql-policy"}])
@@ -312,8 +314,10 @@ def test_empty_legacy_metric_provider_needs_no_connection(monkeypatch):
     "sql",
     [
         "SHOW TABLES",
+        "SELECT * FROM information_schema.tables",
         "SHOW CREATE TABLE main.orders",
         "DESCRIBE main.orders",
+        'DESCRIBE main."orders"',
         "DESCRIBE main.orders /*!50000 WHERE 1 = 1 */",
         "DESCRIBE SELECT * FROM orders",
         "PRAGMA storage_info('orders')",
@@ -321,9 +325,12 @@ def test_empty_legacy_metric_provider_needs_no_connection(monkeypatch):
         "EXPLAIN ANALYZE SELECT * FROM orders",
     ],
 )
-def test_bound_policy_rewrites_metadata_and_query_bodies(monkeypatch, sql):
+@pytest.mark.parametrize("capable", [False, True], ids=["legacy", "metadata-visibility"])
+def test_bound_policy_rewrites_metadata_and_query_bodies(monkeypatch, sql, capable):
     bound = SimpleNamespace(target=object(), rewrite_sql=Mock(return_value="SELECT 1"), verify_context=Mock())
     provider = FakeRuntime()
+    if capable:
+        provider.supports_metadata_visibility = True
     provider.bind_read = Mock(return_value=bound)
     runtime = runtime_with(provider, monkeypatch)
 
@@ -334,6 +341,93 @@ def test_bound_policy_rewrites_metadata_and_query_bodies(monkeypatch, sql):
     bound.rewrite_sql.assert_called_once_with(sql, bound.target)
     assert decision.allowed and decision.sql == "SELECT 1"
     assert decision.verify_context is bound.verify_context
+
+
+@pytest.mark.parametrize("source", ["profile", "row_filters", "row_selectors"])
+def test_legacy_metadata_rejects_mapping_before_binding(monkeypatch, source):
+    provider = FakeRuntime()
+    bound = SimpleNamespace(
+        target="sqlite", rewrite_sql=Mock(return_value="SELECT 1 FROM orders"), verify_context=Mock()
+    )
+    provider.bind_read = Mock(return_value=bound)
+    profile = {"policies": [{"condition": {"operator": " IN_MAPPING "}}]} if source == "profile" else {}
+    snapshot = {"policies": {source: [{"mapping": {"table": {"table": "grants"}}}]}}
+    runtime = runtime_with(provider, monkeypatch, profile)
+    context = {} if profile else {"sql_policy": snapshot}
+    kwargs = dict(connector=connector(), datasource="warehouse", policy_context=context)
+    with pytest.raises(DatusException) as metadata:
+        runtime.bind_metadata_filter(**kwargs)
+    assert metadata.value.code is ErrorCode.POLICY_DENIED
+    provider.bind_read.assert_not_called()
+
+    decision = runtime.before_sql_read("SELECT * FROM orders", dialect="sqlite", **kwargs)
+    bound.rewrite_sql.assert_called_once_with("SELECT * FROM orders", bound.target)
+    assert decision.allowed and decision.sql == "SELECT 1 FROM orders"
+
+
+@pytest.mark.parametrize("snapshot_kind", [None, "row_filters", "row_selectors"])
+def test_legacy_mapping_follows_effective_datasource(monkeypatch, snapshot_kind):
+    provider = FakeRuntime()
+    bound = SimpleNamespace(target="sqlite", rewrite_sql=Mock(return_value="SELECT 1"), verify_context=Mock())
+    provider.bind_read = Mock(return_value=bound)
+    rule = {"condition": {"operator": "in_mapping"}, "applies_to": {"datasources": ["A"]}}
+    runtime = runtime_with(provider, monkeypatch, {"policies": [rule]})
+    context = {}
+    protected, unrestricted = "A", "B"
+    if snapshot_kind:
+        protected, unrestricted = "B", "A"
+        effective = {"target": {"datasource": protected}, "mapping": {"table": {"table": "grants"}}}
+        context = {"sql_policy": {"policies": {snapshot_kind: [effective]}}}
+
+    kwargs = dict(connector=connector(), policy_context=context)
+    for source in (protected, None, ""):
+        with pytest.raises(DatusException) as denied:
+            runtime.bind_metadata_filter(datasource=source, **kwargs)
+        assert denied.value.code is ErrorCode.POLICY_DENIED
+    assert runtime.bind_metadata_filter(datasource=unrestricted, **kwargs) is None
+    provider.bind_read.assert_not_called()
+
+    for source in (protected, unrestricted):
+        bound.rewrite_sql.reset_mock()
+        decision = runtime.before_sql_read("SELECT 1", dialect="sqlite", datasource=source, **kwargs)
+        assert decision.allowed and decision.sql == "SELECT 1"
+        bound.rewrite_sql.assert_called_once_with("SELECT 1", bound.target)
+
+
+def test_metadata_fast_path_validates_without_binding(monkeypatch):
+    provider = FakeRuntime()
+    provider.supports_metadata_visibility = True
+    provider.requires_metadata_filtering = Mock(return_value=False)
+    provider.bind_read = Mock()
+    runtime = runtime_with(provider, monkeypatch)
+    assert runtime.bind_metadata_filter(connector=None, datasource="other", policy_context={}) is None
+    provider.requires_metadata_filtering.assert_called_once_with({}, datasource="other")
+    for source, context in [("other", {"access_mode": "denied"}), ("other", []), (None, {})]:
+        with pytest.raises(DatusException) as denied:
+            runtime.bind_metadata_filter(connector=None, datasource=source, policy_context=context)
+        assert denied.value.code is ErrorCode.POLICY_DENIED
+    provider.requires_metadata_filtering.side_effect = ValueError("invalid policy mode")
+    with pytest.raises(DatusException) as invalid:
+        runtime.bind_metadata_filter(connector=None, datasource="other", policy_context={"row_filter": {}})
+    assert invalid.value.code is ErrorCode.POLICY_DENIED
+    provider.bind_read.assert_not_called()
+
+
+@pytest.mark.parametrize("answer", [[], [True, False], [1], ValueError("private metadata")])
+def test_metadata_batch_fails_closed_on_invalid_decisions(monkeypatch, answer):
+    provider = FakeRuntime()
+    provider.supports_metadata_visibility = True
+    provider.requires_metadata_filtering = Mock(return_value=True)
+    visibility = Mock(side_effect=answer) if isinstance(answer, Exception) else Mock(return_value=answer)
+    provider.bind_read = Mock(
+        return_value=SimpleNamespace(metadata_fingerprint="a" * 64, metadata_visibility=visibility)
+    )
+    runtime = runtime_with(provider, monkeypatch)
+    bound = runtime.bind_metadata_filter(connector=connector(), datasource="warehouse", policy_context={})
+    with pytest.raises(DatusException) as denied:
+        bound.filter_visible(["orders"])
+    assert denied.value.code is ErrorCode.POLICY_DENIED
+    assert "private metadata" not in str(denied.value)
 
 
 def test_runtime_chains_sql_and_result_hooks(monkeypatch):

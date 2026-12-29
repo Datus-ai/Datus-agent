@@ -1130,6 +1130,15 @@ def scratch_tool(tmp_path):
     ), scratch
 
 
+def test_project_walk_does_not_follow_links_into_scratch(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "note.txt").write_text("needle")
+    (tool.workspace_root / "linked").symlink_to(scratch)
+    assert tool.glob("**/*.txt", ".").result["files"] == []
+    assert tool.grep("needle", ".").result["matches"] == []
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == ["/tmp/note.txt"]
+
+
 def test_session_tmp_round_trip(scratch_tool):
     tool, scratch = scratch_tool
     (scratch.parent / ".gitignore").write_text("*.txt\n")

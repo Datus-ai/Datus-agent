@@ -8,6 +8,7 @@ read from disk each time (no in-memory state).
 
 import json
 import os
+import sqlite3
 import uuid
 from collections import Counter
 from functools import lru_cache
@@ -60,6 +61,7 @@ from datus.utils.config_utils import coerce_positive_int
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
 from datus.utils.message_utils import merge_assistant_response
+from datus.utils.session_read_timing import read_stage
 from datus.utils.time_utils import now_utc_iso
 
 logger = get_logger(__name__)
@@ -445,6 +447,7 @@ class ChatService:
             session_mgr = SessionManager(
                 session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
             )
+            read_stage("directory")
             all_ids = session_mgr.list_sessions(sort_by_modified=True)
             if subagent_id is not None:
                 all_ids = [sid for sid in all_ids if session_matches_agent(sid, subagent_id)]
@@ -455,7 +458,9 @@ class ChatService:
             sessions = []
             for sid in page_ids:
                 try:
-                    info = session_mgr.get_session_info(sid)
+                    read_stage("stat")
+                    info = session_mgr.get_session_info(sid, summary_only=True)
+                    read_stage("assemble")
                     if not info.get("exists", False):
                         continue
                     created_at = info.get("created_at") or ""
@@ -577,7 +582,12 @@ class ChatService:
                 await drain_cleanup(node.aclose(), logger=logger, message="Failed to close compaction node")
 
     def get_history(
-        self, session_id: str, user_id: Optional[str] = None, *, window: Optional[tuple[int, int]] = None
+        self,
+        session_id: str,
+        user_id: Optional[str] = None,
+        *,
+        window: Optional[tuple[int, int]] = None,
+        read_conn: sqlite3.Connection | None = None,
     ) -> Result[ChatHistoryData]:
         """Get chat history messages for a session."""
         try:
@@ -586,16 +596,22 @@ class ChatService:
                 session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
             )
             bounds = {"min_id": window[0], "max_id": window[1]} if window else {}
-            raw_messages = session_manager.get_session_messages(session_id, include_archive=True, **bounds)
-            tool_results = session_manager.get_tool_result_contents(session_id, **bounds)
-            tool_calls = session_manager.get_tool_call_contents(session_id, **bounds)
-            node_responses = session_manager.get_node_response_contents(session_id, **bounds)
+            read_stage("messages_sql")
+            raw_messages = session_manager.get_session_messages(
+                session_id, include_archive=True, read_conn=read_conn, **bounds
+            )
+            read_stage("display")
+            tool_results = session_manager.get_tool_result_contents(session_id, read_conn=read_conn, **bounds)
+            tool_calls = session_manager.get_tool_call_contents(session_id, read_conn=read_conn, **bounds)
+            node_responses = session_manager.get_node_response_contents(session_id, read_conn=read_conn, **bounds)
+            read_stage("metadata")
             response_context = _history_response_context(self.agent_config, session_id, session_manager)
 
-            display_name = session_manager.load_session_meta(session_id, SESSION_DISPLAY_NAME_KEY)
+            display_name = session_manager.load_session_meta(session_id, SESSION_DISPLAY_NAME_KEY, read_conn=read_conn)
             if not raw_messages:
                 return Result[ChatHistoryData](success=True, data=ChatHistoryData(display_name=display_name))
 
+            read_stage("render")
             sse_messages: List[SSEMessagePayload] = []
             event_id = 0
             # Subagent sessions nest under this one, in the user's scope. Only that
@@ -623,7 +639,7 @@ class ChatService:
             if window and child_sessions and subagent_dir:
                 from datus.api.services.history_pagination import subagent_run_offsets
 
-                offsets = subagent_run_offsets(session_manager, session_id, window[0])
+                offsets = subagent_run_offsets(session_manager, session_id, window[0], read_conn=read_conn)
                 if offsets is None:
                     child_sessions.clear()
                 else:
@@ -744,7 +760,8 @@ class ChatService:
             )
             from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY, DatabaseExecutionContext
 
-            raw_context = session_manager.load_session_meta(session_id, EXECUTION_CONTEXT_META_KEY)
+            read_stage("metadata")
+            raw_context = session_manager.load_session_meta(session_id, EXECUTION_CONTEXT_META_KEY, read_conn=read_conn)
             context = None
             if raw_context:
                 try:

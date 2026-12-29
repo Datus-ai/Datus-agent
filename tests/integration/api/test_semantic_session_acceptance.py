@@ -56,6 +56,9 @@ async def test_http_semantic_generation_finishes_and_releases_session(
             "a09_dataset",
         ),
         tool_call(
+            "validate_semantic", {"scope": "semantic_model", "semantic_model_name": "a09_revenue"}, "a09_validate"
+        ),
+        tool_call(
             "upsert_osi_metrics", {"path": target, "metrics_json": json.dumps([_revenue_metric()])}, "a09_metric"
         ),
         tool_call(
@@ -100,7 +103,9 @@ async def test_http_semantic_generation_finishes_and_releases_session(
         for message in model_server.requests[offset:][-1]["messages"]
         if message["role"] == "tool"
     ]
-    dataset_reply, metric_reply, delivery_reply = replies
+    dataset_reply, validation_reply, metric_reply, delivery_reply = replies
+    assert validation_reply["success"] == 1, validation_reply
+    assert validation_reply["result"]["semantic_model_file"] == target
     assert dataset_reply["success"] == metric_reply["success"] == delivery_reply["success"] == 1, replies
     assert dataset_reply["result"]["semantic_model_file"] == metric_reply["result"]["semantic_model_file"] == target
     assert delivery_reply["result"]["status"] == "generated"

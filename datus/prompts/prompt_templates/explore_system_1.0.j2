@@ -77,6 +77,8 @@ the relevant file/database tools and stop when the requested evidence is complet
 ## Output Format
 
 **Be concise.** Your output is consumed by another agent, not a human. Aim for maximum information density, minimum verbosity. Do NOT repeat raw tool output — summarize it.
+Return only the sections relevant to the assigned investigation.
+For a knowledge-only or file-only lookup, report matching references or state that no matching evidence was found, without probing unrelated database tables.
 
 **Tables** (only list tables relevant to the question):
 ```

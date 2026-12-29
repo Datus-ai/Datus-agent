@@ -219,17 +219,23 @@ class TestGetReferenceSQL:
 
 class TestSearchSemanticObjects:
     def test_success(self, build_tools):
-        tools, _, _, semantic_rag = build_tools(
-            semantic_cfg={
-                "size": 2,
-                "search_return": [{"kind": "table", "name": "orders", "description": "orders table"}],
-            }
-        )
+        rows = [
+            {"kind": "dataset", "name": "orders", "display_name": " Purchases "},
+            {"kind": "field", "name": "id", "display_name": "  "},
+            {"kind": "relationship", "name": "buyer", "display_name": None},
+        ]
+        tools, *_ = build_tools(semantic_cfg={"size": len(rows), "search_return": rows})
 
         result = tools.search_semantic_objects("orders table")
 
         assert result.success == 1
-        assert len(result.result) == 1
+        assert result.result == [
+            {"kind": "dataset", "name": "orders", "display_name": "Purchases"},
+            {"kind": "field", "name": "id"},
+            {"kind": "relationship", "name": "buyer"},
+        ]
+        assert rows[0]["display_name"] == " Purchases "
+        assert rows[1]["display_name"] == "  "
 
     def test_with_kinds_filter(self, build_tools):
         tools, _, _, semantic_rag = build_tools(
@@ -707,10 +713,11 @@ def test_collect_sql_entries_handles_exception(build_context_search_tools):
 )
 def test_search_metrics_passes_filters(build_context_search_tools, raw, expected):
     metric = {"subject_path": ["Revenue", "Sales", "Total Revenue"], "name": "total_revenue"}
+    hit = {**metric, "ai_context_json": raw, "display_name": " Net sales "}
     tools, metric_rag, _, _ = build_context_search_tools(
         metric_cfg={
             "entries": METRIC_ENTRIES,
-            "search_return": [{**metric, "ai_context_json": raw}],
+            "search_return": [hit],
         }
     )
 
@@ -722,8 +729,14 @@ def test_search_metrics_passes_filters(build_context_search_tools, raw, expected
 
     assert result.success == 1
     assert result.result == [
-        {**metric, **expected, "scope_reference": '@Metrics Revenue.Sales."Total Revenue".total_revenue'}
+        {
+            **metric,
+            **expected,
+            "display_name": "Net sales",
+            "scope_reference": '@Metrics Revenue.Sales."Total Revenue".total_revenue',
+        }
     ]
+    assert hit["display_name"] == " Net sales "
     metric_rag.search_metrics.assert_called_once_with(
         query_text="revenue",
         subject_path=["Revenue", "Sales"],
@@ -734,7 +747,7 @@ def test_search_metrics_passes_filters(build_context_search_tools, raw, expected
 @pytest.mark.parametrize("path", [[], ["Sales,Finance"], ["Sales/Finance"], ["Sales*"], ['Sales"North']])
 def test_search_metrics_keeps_hits_without_a_representable_scope(build_context_search_tools, path):
     metric = {"subject_path": path, "name": "total_revenue"}
-    tools, *_ = build_context_search_tools(metric_cfg={"search_return": [metric]})
+    tools, *_ = build_context_search_tools(metric_cfg={"search_return": [{**metric, "display_name": 123}]})
 
     result = tools.search_metrics("total_revenue")
 

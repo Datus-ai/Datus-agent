@@ -13,17 +13,24 @@ Skill-specific context (``SKILL_NAME`` / ``SKILL_DIR`` env vars, etc.) is
 injected by the caller through ``extra_env``.
 """
 
+import errno
 import fnmatch
 import hashlib
 import os
+import posixpath
+import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional
 
 from agents import Tool
@@ -33,7 +40,7 @@ from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.permission.bash_rules import contains_shell_metachars, split_pipeline
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.loggings import get_logger
-from datus.utils.tool_archive import build_archived_marker, make_single_line_preview
+from datus.utils.tool_archive import build_archived_marker, is_archived_output, make_single_line_preview
 
 logger = get_logger(__name__)
 
@@ -165,6 +172,7 @@ class BashTool:
         # restarts the counter at 0 against the same reused offload dir) never
         # overwrites an earlier instance's archive — stale ``[DATUS_ARCHIVED]``
         # markers would otherwise point at the wrong payload.
+        self._bash_output_lock = threading.Lock()
         self._bash_output_seq = 0
         self._bash_output_token = uuid.uuid4().hex[:8]
         self._tool_context: Any = None
@@ -226,7 +234,9 @@ class BashTool:
                 error=f"Command not allowed. Allowed patterns: {', '.join(self.allowed_patterns) or '(none)'}",
             )
 
-        sandbox_active = self._sandbox_active()
+        # A runtime toggle applies to the next invocation, never halfway through this one.
+        sandbox_settings = deepcopy(self.sandbox_settings)
+        sandbox_active = sandbox_settings is not None and sandbox_settings.enabled
         if sandbox_active and not bash_sandbox.is_available():
             # Fail closed: with the sandbox switched on, running unprotected
             # would silently drop the guarantee the user asked for.
@@ -256,19 +266,19 @@ class BashTool:
         runtime_read_dirs = execution_context.sandbox_read_dirs if execution_context is not None else []
 
         try:
-            argv = self._build_spawn_argv(spawn_command)
+            argv = self._build_spawn_argv(spawn_command, sandbox_active=sandbox_active)
         except ValueError as e:
             return FuncToolResult(success=0, error=f"Invalid command syntax: {e}")
 
         logger.debug("Executing command (identity=%s, timeout=%ss): %s", self.identity, effective_timeout, command)
         output_dir = self._resolve_output_dir()
+        policy = None
         if sandbox_active:
             try:
                 scratch = self.session_tmp_dir_provider() if self.session_tmp_dir_provider else None
                 policy = bash_sandbox.build_policy(
-                    self.sandbox_settings,
+                    sandbox_settings,
                     workspace_root=self.workspace_root,
-                    dynamic_write_dirs=[output_dir] if output_dir else [],
                     extra_read_dirs=self.sandbox_read_dirs,
                     runtime_read_dirs=runtime_read_dirs,
                     session_tmp_dir=scratch,
@@ -280,19 +290,10 @@ class BashTool:
             except (bash_sandbox.SandboxUnavailableError, OSError) as e:
                 return FuncToolResult(success=0, error=f"Sandbox wrapping failed; command NOT executed: {e}")
         try:
+            env = self._get_safe_env(invocation_env, strict=sandbox_active and sandbox_settings.is_strict)
             if output_dir is not None:
-                # Preferred path: stream the child's output straight to disk so
-                # a huge output never buffers in memory; decide by file size
-                # afterwards. Timeout is handled inside so the partial file is
-                # still surfaced.
-                return self._execute_with_redirect(
-                    argv,
-                    command,
-                    output_dir,
-                    effective_timeout,
-                    invocation_env=invocation_env,
-                )
-            return self._execute_in_memory(argv, effective_timeout, invocation_env=invocation_env)
+                return self._execute_with_redirect(argv, command, output_dir, effective_timeout, env, policy)
+            return self._execute_in_memory(argv, effective_timeout, env, policy)
         except subprocess.TimeoutExpired:
             logger.error("Command timed out (identity=%s): %s", self.identity, command)
             return FuncToolResult(success=0, error=f"Command timed out after {effective_timeout} seconds")
@@ -321,7 +322,7 @@ class BashTool:
             cls._bash_path_resolved = True
         return cls._bash_path_cache
 
-    def _shell_prefix(self) -> str:
+    def _shell_prefix(self, *, sandbox_active: bool) -> str:
         """Hardening prefix prepended to every ``bash -c`` command.
 
         - ``shopt -u extglob``: disable extended globs so a malicious filename
@@ -345,11 +346,11 @@ class BashTool:
         py = sys.executable or shutil.which("python3")
         if py:
             parts.append(f'python() {{ {shlex.quote(py)} "$@"; }}')
-        if self._sandbox_active() and (cli := bash_sandbox.trusted_datus_cli()):
+        if sandbox_active and (cli := bash_sandbox.trusted_datus_cli()):
             parts.append(f'datus() {{ {shlex.quote(str(cli))} "$@"; }}')
         return "; ".join(parts) + "; "
 
-    def _build_spawn_argv(self, command: str) -> List[str]:
+    def _build_spawn_argv(self, command: str, *, sandbox_active: bool) -> List[str]:
         """Build the argv to spawn for ``command``.
 
         Real-shell path: ``[bash, -c, <prefix><command>]``. Falls back to the
@@ -359,7 +360,7 @@ class BashTool:
         """
         bash_path = self._resolve_bash()
         if bash_path:
-            return [bash_path, "-c", self._shell_prefix() + command]
+            return [bash_path, "-c", self._shell_prefix(sandbox_active=sandbox_active) + command]
 
         # Legacy fallback: no shell interpretation.
         argv = shlex.split(command)
@@ -368,11 +369,7 @@ class BashTool:
         return argv
 
     def _resolve_output_dir(self) -> Optional[Path]:
-        """Resolve the offload directory lazily, tolerating any provider error.
-
-        Returns ``None`` (→ in-memory fallback) when no provider is wired, the
-        provider yields nothing, or the directory can't be created.
-        """
+        """Resolve the archive path without touching it until publication."""
         if self._output_dir_provider is None:
             return None
         try:
@@ -380,15 +377,7 @@ class BashTool:
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("bash output_dir_provider raised: %s", exc)
             return None
-        if not raw:
-            return None
-        path = Path(raw)
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:  # pragma: no cover - defensive
-            logger.debug("bash output dir mkdir failed (%s): %s", path, exc)
-            return None
-        return path
+        return Path(raw) if raw else None
 
     def _execute_with_redirect(
         self,
@@ -396,91 +385,101 @@ class BashTool:
         command: str,
         output_dir: Path,
         timeout: int,
-        invocation_env: Optional[Dict[str, str]] = None,
+        env: Dict[str, str],
+        policy: Optional[bash_sandbox.SandboxPolicy],
     ) -> FuncToolResult:
-        """Run the command with stdout/stderr redirected to a file on disk.
-
-        stderr is merged into the stdout file (``stderr=STDOUT``) so interleaved
-        output keeps its real order. After the process exits the file size
-        decides the outcome:
-
-        - empty      → delete the file, return an empty result;
-        - <= threshold → read the (small) content back, delete the file;
-        - > threshold  → read only a head preview, keep the file and return a
-          ``[DATUS_ARCHIVED]`` marker so the model can ``read_file(<path>)``.
-        """
-        seq = self._bash_output_seq
-        self._bash_output_seq += 1
+        """Capture merged output privately. Only publish a completed oversized result."""
+        with self._bash_output_lock:
+            seq = self._bash_output_seq
+            self._bash_output_seq += 1
         cmd_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()[:8]
-        path = output_dir / f"{seq:06d}_{self._bash_output_token}_bash_{cmd_hash}.txt"
+        final_path = output_dir / f"{seq:06d}_{self._bash_output_token}_bash_{cmd_hash}.txt"
 
-        timed_out = False
-        returncode = 0
-        with open(path, "wb") as fh:
-            proc = subprocess.Popen(
-                argv,
-                shell=False,
-                cwd=str(self.workspace_root),
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                env=self._get_safe_env(invocation_env),
-                # New session/process group so a timeout can kill the whole
-                # pipeline (all stages), not just the bash launcher.
-                start_new_session=(os.name == "posix"),
-            )
-            try:
-                returncode = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # The tree is killed but the file holds whatever it wrote so far.
-                timed_out = True
-                logger.error("Command timed out (identity=%s): %s", self.identity, command)
-                self._kill_process_tree(proc)
+        error = None
+        # TemporaryDirectory cleans up on every exit, including spawn and read failures.
+        with tempfile.TemporaryDirectory(prefix="datus_bash_", ignore_cleanup_errors=True) as staging:
+            mode = Path(staging).lstat().st_mode
+            if not stat.S_ISDIR(mode) or (os.name == "posix" and stat.S_IMODE(mode) != 0o700):
+                return FuncToolResult(success=0, error="Unsafe bash staging directory")
+            with tempfile.NamedTemporaryFile(dir=staging, suffix=".tmp", delete=False) as fh:
+                path = Path(fh.name)
+                proc = subprocess.Popen(
+                    argv,
+                    shell=False,
+                    cwd=str(self.workspace_root),
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=(os.name == "posix"),
+                )
                 try:
-                    # Reap the launcher so it doesn't linger as a zombie.
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:  # pragma: no cover - kill already sent
-                    pass
+                    returncode = proc.wait(timeout=timeout)
+                    if returncode:
+                        error = f"Command exited with code {returncode}"
+                except subprocess.TimeoutExpired:
+                    error = f"Command timed out after {timeout} seconds"
+                    logger.error("Command timed out (identity=%s): %s", self.identity, command)
+                    self._kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:  # pragma: no cover - kill already sent
+                        pass
+                    returncode = None
 
-        result_str = self._result_from_output_file(path)
+            try:
+                output = self._result_from_output_file(path, final_path)
+            except OSError as exc:
+                prefix = f"{error}. " if error else ""
+                return FuncToolResult(success=0, error=f"{prefix}Failed to process bash output: {exc}")
 
-        if timed_out:
-            return FuncToolResult(
-                success=0,
-                error=f"Command timed out after {timeout} seconds",
-                result=result_str or None,
-            )
-        if returncode != 0:
-            return FuncToolResult(
-                success=0,
-                error=f"Command exited with code {returncode}",
-                result=result_str or None,
-            )
-        return FuncToolResult(success=1, result=result_str)
+        output = self._sandbox_diagnostic(output, policy, returncode)
+        if error:
+            return FuncToolResult(success=0, error=error, result=output or None)
+        return FuncToolResult(success=1, result=output)
 
-    def _result_from_output_file(self, path: Path) -> str:
-        """Turn the on-disk output file into a model-facing result string.
-
-        Never loads more than ``BASH_ARCHIVE_PREVIEW_CHARS`` into memory for an
-        oversized file.
-        """
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return ""
-
+    def _result_from_output_file(self, path: Path, final_path: Path) -> str:
+        """Read inline output or publish it before handing out its marker."""
+        size = path.stat().st_size
         if size == 0:
-            self._safe_unlink(path)
             return ""
         if size <= BASH_ARCHIVE_THRESHOLD:
-            content = path.read_text(encoding="utf-8", errors="replace")
-            self._safe_unlink(path)
-            return content
-        # Oversized: read only the head for the inline preview; keep the file.
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return path.read_text(encoding="utf-8", errors="replace")
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
             head = fh.read(BASH_ARCHIVE_PREVIEW_CHARS)
         preview = make_single_line_preview(head, BASH_ARCHIVE_PREVIEW_CHARS)
-        return build_archived_marker(path, preview)
+        self._publish_archive(path, final_path)
+        return build_archived_marker(final_path, preview)
+
+    @staticmethod
+    def _publish_archive(path: Path, final_path: Path) -> None:
+        output_dir = final_path.parent
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(path, final_path)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+
+        # Prefer a sibling outside the glob-visible archive. A mount point or
+        # read-only parent requires staging the copy on the destination itself.
+        parent = output_dir.parent
+        try:
+            directory = parent if parent.stat().st_dev == output_dir.stat().st_dev else output_dir
+            temp = tempfile.NamedTemporaryFile(dir=directory, prefix="datus_bash_", suffix=".tmp", delete=False)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise
+            temp = tempfile.NamedTemporaryFile(dir=output_dir, prefix="datus_bash_", suffix=".tmp", delete=False)
+        try:
+            with temp, path.open("rb") as source:
+                shutil.copyfileobj(source, temp, length=64 * 1024)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp.name, final_path)
+        finally:
+            BashTool._safe_unlink(Path(temp.name))
 
     @staticmethod
     def _safe_unlink(path: Path) -> None:
@@ -489,11 +488,55 @@ class BashTool:
         except OSError:  # pragma: no cover - best effort cleanup
             pass
 
+    @staticmethod
+    def _sandbox_diagnostic(
+        output: str, policy: Optional[bash_sandbox.SandboxPolicy], returncode: Optional[int]
+    ) -> str:
+        """Interpret only concrete diagnostics, without probing paths on the host."""
+        if not policy or not output or is_archived_output(output):
+            return output
+        mechanism = bash_sandbox.detect_mechanism()
+        if mechanism == bash_sandbox.MECHANISM_SEATBELT:
+            if not re.search(r"(?:^|: |\[Errno 1\] )Operation not permitted(?:$|: )", output, re.MULTILINE):
+                return output
+        elif mechanism == bash_sandbox.MECHANISM_BWRAP and returncode:
+            roots = (
+                *policy.writable_roots,
+                *policy.readable_roots,
+                *bash_sandbox._LINUX_SYSTEM_READ_DIRS,
+                "/proc",
+                "/dev",
+                *bash_sandbox._BWRAP_TMPFS_DIRS,
+            )
+            for line in output.splitlines():
+                if line.endswith(": No such file or directory"):
+                    operand = line.removesuffix(": No such file or directory").rsplit(": ", 1)[-1]
+                    operand = operand.removeprefix("cannot access ")
+                elif "[Errno 2] No such file or directory: " in line:
+                    operand = line.partition("[Errno 2] No such file or directory: ")[2]
+                else:
+                    continue
+                operand = operand.strip("'\"")
+                if not operand.startswith("/"):
+                    continue
+                missing = PurePosixPath(posixpath.normpath("/" + operand.lstrip("/")))
+                if not any(missing.is_relative_to(root) for root in roots):
+                    break
+            else:
+                return output
+        else:
+            return output
+        return (
+            f"{output}\n[Bash sandbox] The requested access may be outside the bash sandbox. "
+            f"Writable working directory: `{policy.cwd}`. Use `read_file` or `glob` for session archives and skill references."
+        )
+
     def _execute_in_memory(
         self,
         argv: List[str],
         timeout: int,
-        invocation_env: Optional[Dict[str, str]] = None,
+        env: Dict[str, str],
+        policy: Optional[bash_sandbox.SandboxPolicy],
     ) -> FuncToolResult:
         """Fallback path (no offload dir): capture output in memory + truncate."""
         proc = subprocess.Popen(
@@ -503,7 +546,7 @@ class BashTool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=self._get_safe_env(invocation_env),
+            env=env,
             # Detach the child from the agent's stdin. Without this the child
             # inherits datus's terminal stdin and any command that reads it
             # (``cat``, ``read``, ``python`` awaiting input, an interactive
@@ -535,6 +578,7 @@ class BashTool:
         if len(output) > MAX_OUTPUT_SIZE:
             output = output[:MAX_OUTPUT_SIZE] + f"\n... [truncated, total {len(output)} chars]"
 
+        output = self._sandbox_diagnostic(output, policy, proc.returncode)
         if proc.returncode != 0:
             return FuncToolResult(
                 success=0,
@@ -646,10 +690,7 @@ class BashTool:
 
         return False
 
-    def _sandbox_active(self) -> bool:
-        return self.sandbox_settings is not None and self.sandbox_settings.enabled
-
-    def _get_safe_env(self, invocation_env: Optional[Dict[str, str]] = None) -> dict:
+    def _get_safe_env(self, invocation_env: Optional[Dict[str, str]] = None, *, strict: bool = False) -> dict:
         """Build the environment for command execution.
 
         Starts from ``os.environ`` and overlays ``self.extra_env`` so callers
@@ -662,7 +703,7 @@ class BashTool:
         it in a multi-tenant deployment. ``extra_env`` still applies: it is
         the caller's deliberate, per-tool injection.
         """
-        if self._sandbox_active() and self.sandbox_settings.is_strict:
+        if strict:
             env = bash_sandbox.strict_env(os.environ)
         else:
             env = os.environ.copy()
@@ -677,7 +718,7 @@ class BashTool:
             "Do not rely on ``/tmp`` to preserve files between calls or make them accessible to ``read_file``. "
             "Save intermediate files you need again in the current writable working directory."
         )
-        if not self._sandbox_active() or self.session_tmp_dir_provider is None:
+        if not self.sandbox_settings or not self.sandbox_settings.enabled or self.session_tmp_dir_provider is None:
             return warning
         mechanism = bash_sandbox.detect_mechanism()
         if mechanism not in (bash_sandbox.MECHANISM_BWRAP, bash_sandbox.MECHANISM_SEATBELT):
