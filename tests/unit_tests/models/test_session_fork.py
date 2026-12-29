@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from datus.api.services.chat_service import ChatService
 from datus.api.services.chat_task_manager import ChatTaskManager
 from datus.api.services.history_pagination import get_history_content, get_history_page
 from datus.models.history_archive import HistoryArchive, HistoryArchiveReadError
-from datus.models.session_fork import SessionNotReady, fork_session
+from datus.models.session_fork import ForkPoint, SessionNotReady, fork_session
 from datus.models.session_manager import SessionManager, _open_sqlite
 from datus.utils.tool_archive import ToolArchive
 
@@ -494,3 +495,92 @@ async def test_mid_publication_collision_preserves_competing_file(tmp_path, monk
     assert winner.read_text() == "winner"
     assert manager.list_sessions() == ["source"]
     assert not list(tmp_path.glob(".fork-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [False, True])
+async def test_fork_at_history_prompt_keeps_only_complete_runs(tmp_path, compact):
+    service = ChatService(
+        SimpleNamespace(session_dir=str(tmp_path), datasource_configs={}), task_manager=ChatTaskManager()
+    )
+    manager = SessionManager(session_dir=str(tmp_path), scope="alice")
+    root = Path(manager.session_dir)
+    sid, tid = "chat_session_source", "chat_session_copy"
+    session = manager.get_session(sid)
+    child = SessionManager(session_dir=str(root / sid))
+    tools = ToolArchive("test", sid, base_dir=root / sid / "data")
+    kept = []
+
+    for n in (1, 2):
+        await child.get_session("nested").add_items(turn(n))
+        marker = tools.archive(f"output {n}", n, "output")
+        messages = [
+            turn(n)[0],
+            {"role": "assistant", "content": "checking"},
+            {"type": "function_call", "name": "task", "call_id": "a", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "a",
+                "output": json.dumps({"result": {"session_id": "nested"}}),
+            },
+            {"role": "assistant", "content": [{"type": "tool_use", "name": "lookup", "id": "b", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "content": marker}]},
+            turn(n)[1],
+        ]
+        await session.add_items(messages)
+        manager.save_session_meta(sid, f"execution_context.turn.{n}", json.dumps({"datasource": f"db{n}"}))
+        manager.save_user_message_context(sid, {"table_paths": [f"table{n}"]})
+        if n == 1:
+            kept = messages
+    await child.get_session("unrelated").add_items(turn(3))
+    child.close_all_sessions()
+    manager.save_session_meta(sid, "execution_context", json.dumps({"datasource": "future"}))
+    if compact:
+        await session.replace_items([{"role": "assistant", "content": "summary knows answer 2"}])
+        await session.add_items(turn(3))
+        await session.replace_items([{"role": "assistant", "content": "summary knows answer 3"}])
+
+    page = get_history_page(service, sid, "alice", 1, None, turn=1)
+    first = page.turns[0]
+    point = ForkPoint(first.index, first.message_id)
+    fork_session(manager, sid, tid, "kept", fork_point=point)
+    manager.close_all_sessions()
+    manager.delete_session(sid)
+    copied = manager.get_session(tid)
+    assert await copied.get_items() == json.loads(json.dumps(kept).replace(sid, tid))
+    assert [p.read_text() for p in (root / tid / "data").glob("*.txt")] == ["output 1"]
+    nested = SessionManager(session_dir=str(root / tid))
+    assert nested.list_sessions() == ["nested"]
+    assert await nested.get_session("nested").get_items() == turn(1)
+    nested.close_all_sessions()
+    assert manager.load_session_meta(tid, "execution_context.turn.2") is None
+    restored = get_history_page(service, tid, "alice", 10, None)
+    assert restored.total_turns == 1
+    assert restored.execution_context["datasource"] == "db1"
+    assert restored.messages[0].at_context.table_paths == ["table1"]
+    await copied.add_items(turn(4))
+    await copied.replace_items([{"role": "assistant", "content": "new summary"}])
+    assert [t.text for t in get_history_page(service, tid, "alice", 10, None).turns] == ["question 1", "question 4"]
+    manager.close_all_sessions()
+
+
+@pytest.mark.asyncio
+async def test_edit_fork_excludes_prompt_and_rejects_stale_or_open_turns(tmp_path):
+    manager = SessionManager(session_dir=str(tmp_path))
+    session = manager.get_session("chat")
+    await session.add_items(
+        turn(1) + [turn(2)[0], {"type": "function_call", "name": "lookup", "call_id": "open"}, turn(2)[1]]
+    )
+    first, second = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"chat:{i}")) for i in (1, 3)]
+    for point in [ForkPoint(2, first), ForkPoint(3, second), ForkPoint(2, second), ForkPoint(0, first)]:
+        with pytest.raises(SessionNotReady):
+            fork_session(manager, "chat", "invalid", "copy", fork_point=point)
+    assert not manager.session_exists("invalid")
+    fork_session(manager, "chat", "earlier", "edit", fork_point=ForkPoint(2, second, True))
+    assert await manager.get_session("earlier").get_items() == turn(1)
+    fork_session(manager, "chat", "empty", "edit", fork_point=ForkPoint(1, first, True))
+    assert not manager.get_session_info("empty").get("first_user_message")
+    assert await manager.get_session("empty").get_items() == []
+    await manager.get_session("empty").add_items(turn(9))
+    assert manager.get_session_info("empty")["first_user_message"] == "question 9"
+    manager.close_all_sessions()
