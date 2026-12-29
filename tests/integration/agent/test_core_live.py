@@ -139,6 +139,7 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
     from datus.schemas.action_history import ActionHistoryManager
     from datus.schemas.gen_skill_agentic_node_models import SkillCreatorNodeInput
     from datus.tools.skill_tools.skill_manager import SkillManager
+    from datus.utils.tool_archive import parse_archived_marker
 
     node = create_interactive_node("gen_skill", live_product, execution_mode="workflow")
     assert node.db_func_tool.read_only is True
@@ -167,6 +168,18 @@ async def test_skill_creator_writes_loadable_project_skill(live_product):
     loaded, message, content = SkillManager(agent_config=live_product).load_skill("order-check", "chat")
     assert loaded, message
     assert "select sum(amount) from orders" in content.lower()
+
+    # Repeat the generated skill to exercise offload regardless of the model's response length.
+    skill = (live_product.path_manager.project_skills_dir / "order-check" / "SKILL.md").read_text()
+    copies = 8000 // len(skill) + 1
+    check = node.bash_tool.bash(
+        f"python -c \"from pathlib import Path; print(Path('.datus/skills/order-check/SKILL.md').read_text() * {copies})\""
+    )
+    assert check.success == 1, check.error
+    path = parse_archived_marker(check.result)["path"]
+    assert Path(path).parent == node.filesystem_func_tool.session_data_dir
+    assert node.filesystem_func_tool.read_file(path).result == skill * copies + "\n"
+    assert node.filesystem_func_tool.write_file(path, "overwrite").success == 0
 
 
 @pytest.mark.asyncio
