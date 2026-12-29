@@ -17,6 +17,7 @@ execution:
         - tests/unit_tests/gateway/test_bridge.py
         - tests/unit_tests/models/test_base.py
         - tests/unit_tests/models/test_session_fork.py
+        - tests/unit_tests/models/test_streaming_completion.py
     - id: skill-payloads
       paths:
         - datus/resources/skills/
