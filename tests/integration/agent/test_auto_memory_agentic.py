@@ -154,6 +154,28 @@ class TestAutoMemoryLoadAndInherit:
             "chat node must NOT see the custom agent's memory (per-node workspace isolation)"
         )
 
+        from datus.agent.node.analytics_agentic_node import AnalyticsExplorerAgenticNode
+        from datus.tools.func_tool.semantic_tools import SemanticTools
+        from datus.tools.semantic_tools.dosi.engine import datasource_has_ontology
+
+        explorer = AnalyticsExplorerAgenticNode(
+            node_id="nightly_explorer_ontology_prune",
+            description="analytics explorer without ontology",
+            node_type=NodeType.TYPE_ANALYTICS_EXPLORER,
+            agent_config=config,
+        )
+        explorer._refresh_turn_tools(None)
+        assert not (explorer._visible_tool_names() & set(SemanticTools.ONTOLOGY_TOOL_NAMES))
+        assert explorer.semantic_tools.ontology_enabled is True
+        assert (
+            datasource_has_ontology(
+                str(config.path_manager.semantic_models_dir / config.current_datasource),
+                str(config.path_manager.ontology_dir),
+                path_allowed=explorer._allows_semantic_inventory_path,
+            )
+            is False
+        )
+
 
 @pytest.mark.nightly
 @pytest.mark.product_e2e
