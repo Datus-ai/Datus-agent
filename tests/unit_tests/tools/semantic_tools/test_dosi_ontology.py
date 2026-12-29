@@ -163,6 +163,19 @@ class TestOntologyDiscovery:
         assert datasource_has_ontology(str(retail_dir), str(ontology_dir)) is False
         assert datasource_has_ontology(str(retail_dir), str(tmp_path / "absent")) is False
 
+    def test_datasource_has_ontology_requires_authorized_mapping_and_references(self, tmp_path, ontology_binding):
+        models, ontologies = _layout(tmp_path)
+        files = {
+            (models / "aviation.yaml").resolve(),
+            (ontologies / "aviation-aviation.mapping.yaml").resolve(),
+            (ontologies / "aviation.ontology.yaml").resolve(),
+        }
+        assert datasource_has_ontology(str(models), str(ontologies), path_allowed=files.__contains__)
+        for denied in files:
+            allowed = files - {denied}
+            assert not datasource_has_ontology(str(models), str(ontologies), path_allowed=allowed.__contains__), denied
+        assert FakeEngine.instances == []
+
     def test_an_inline_mapping_gives_every_datasource_an_ontology(self, tmp_path):
         retail_dir, ontology_dir = _layout(tmp_path, models=("orders",), ontologies=(), datasource="retail_db")
         ontology_dir.mkdir(parents=True)

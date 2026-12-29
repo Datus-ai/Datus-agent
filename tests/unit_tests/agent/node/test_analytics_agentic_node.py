@@ -7,6 +7,23 @@ from datus.agent.node.node_factory import create_interactive_node, create_node_i
 from datus.configuration.node_type import NodeType
 from datus.schemas.chat_agentic_node_models import ChatNodeInput
 
+ONTOLOGY_TOOLS = {"describe_concept", "find_concept_paths", "select_records"}
+
+
+def _bind_ontology(config, datasource):
+    models = config.path_manager.semantic_models_dir / datasource
+    models.mkdir(parents=True, exist_ok=True)
+    (models / "sales.yaml").write_text("version: 0.2.0.dev0\nname: sales\ndatasets: []\n")
+    ontology = config.path_manager.ontology_dir
+    ontology.mkdir(parents=True, exist_ok=True)
+    (ontology / "shop.yaml").write_text("version: 0.2.0.dev0\nname: Shop\nontology: []\n")
+    (ontology / "sales.mapping.yaml").write_text(
+        "version: 0.2.0.dev0\nname: sales_mapping\n"
+        "ontology_ref: {name: Shop, iri: ./shop.yaml}\n"
+        f"semantic_model_ref: {{name: sales, iri: ../semantic_models/{datasource}/sales.yaml}}\n"
+        "concept_mappings: []\n"
+    )
+
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
 @pytest.mark.parametrize("factory", ["interactive", "workflow"])
@@ -99,6 +116,7 @@ def test_analytics_defaults_and_wildcards_respect_type_policy(real_agent_config,
     from datus.tools.registry.contracts import tool_definition
     from datus.tools.registry.subagent_policy import tool_reference
 
+    _bind_ontology(real_agent_config, real_agent_config.current_datasource)
     config = {"node_class": kind, "subagents": ""}
     if tools is not None:
         config["tools"] = tools
@@ -127,17 +145,58 @@ def test_analytics_defaults_and_wildcards_respect_type_policy(real_agent_config,
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
 def test_analytics_mounts_select_records_only_scope(real_agent_config, mock_llm_create, kind):
+    from datus.tools.permission.permission_config import PermissionConfig, PermissionRule
     from datus.tools.registry.contracts import tool_definition
 
+    real_agent_config.restrict_tool_visibility = True
     real_agent_config.agentic_nodes = {
         "analyst": {"node_class": kind, "tools": "semantic_tools.select_records", "subagents": ""}
     }
     node = create_interactive_node("analyst", real_agent_config, execution_mode="workflow")
+    assert not ONTOLOGY_TOOLS.intersection(node._visible_tool_names())
+    _bind_ontology(real_agent_config, real_agent_config.current_datasource)
+    denied = PermissionConfig(
+        rules=[PermissionRule(tool="semantic_tools", pattern="select_records", permission="deny")]
+    )
+    node.permission_manager.switch_profile("dangerous", user_overrides=denied)
+    node._prepare_turn_tools()
+    assert not ONTOLOGY_TOOLS.intersection(node._visible_tool_names())
+    node.permission_manager.switch_profile("dangerous")
     for _ in range(2):
+        node._prepare_turn_tools()
         definitions = [tool_definition(tool) for tool in node.tools]
         data_tools = {d.tool_id for d in definitions if d.access != "session" and d.category != "skills"}
         assert data_tools == {"semantic_tools.select_records"}
         node._rebuild_tools()
+
+
+@pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])
+def test_analytics_ontology_follows_turn_datasource_without_creating_models(real_agent_config, mock_llm_create, kind):
+    from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+    _bind_ontology(real_agent_config, "other")
+    current = real_agent_config.current_datasource
+    empty_dir = real_agent_config.path_manager.semantic_models_dir / current
+    real_agent_config.agentic_nodes = {"analyst": {"node_class": kind, "tools": "semantic_tools.*", "subagents": ""}}
+    node = create_interactive_node("analyst", real_agent_config, execution_mode="workflow")
+    assert not ONTOLOGY_TOOLS.intersection(node._visible_tool_names())
+    assert {"list_metrics", "query_metrics", "get_metric"} <= node._visible_tool_names()
+    assert node.semantic_tools.ontology_enabled is True
+    assert not empty_dir.exists()
+
+    apply_proxy_tools(node, ["semantic_tools.*"])
+    query = next(tool for tool in node.tools if tool.name == "query_metrics")
+    for datasource in ("other", current, "other"):
+        real_agent_config.set_runtime_db_context(datasource=datasource)
+        node._refresh_turn_tools(None)
+        expected = ONTOLOGY_TOOLS if datasource == "other" else set()
+        assert node._visible_tool_names() & ONTOLOGY_TOOLS == expected
+        assert node.proxied_tool_names & ONTOLOGY_TOOLS == expected
+        assert all(node.tool_registry.get(name) == "semantic_tools" for name in expected)
+        assert next(tool for tool in node.tools if tool.name == "query_metrics") is query
+        assert "validate_semantic" not in node._visible_tool_names()
+        assert node.semantic_tools.ontology_enabled is True
+        assert not empty_dir.exists()
 
 
 @pytest.mark.parametrize("kind", ["analytics_explorer", "analytics_builder"])

@@ -667,13 +667,17 @@ class ChatAgenticNode(AgenticNode):
         # Compare against the actual list so restoring a grant remounts it.
         added = [tool for tool in candidates if tool.name not in mounted]
         self._context_search_tool_names = available
+        self._apply_turn_tool_changes(removed, added)
+
+    def _apply_turn_tool_changes(self, removed: set[str], added: list[Tool]) -> None:
+        """Update discovered tools without replacing wrappers on unchanged tools."""
         if not removed and not added:
             return
         self.tools[:] = [tool for tool in self.tools if tool.name not in removed]
         self._mount_missing_tools(added)
         self._populate_tool_registry()
         patterns = getattr(self, "proxy_tool_patterns", None)
-        if patterns and added:
+        if patterns:
             from datus.tools.proxy.proxy_tool import apply_proxy_tools
 
             apply_proxy_tools(

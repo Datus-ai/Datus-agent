@@ -515,6 +515,7 @@ class FilesystemFuncTool(BaseTool):
     def read_file(self, path: str, offset: int = 0, limit: int = 0) -> FuncToolResult:
         """
         Read the contents of a file.
+        If a project path is uncertain, confirm it with `glob` first instead of guessing common filenames.
 
         Args:
             path: Path to the file. Relative paths are resolved under the
@@ -1102,7 +1103,9 @@ class FilesystemFuncTool(BaseTool):
 
         Args:
             pattern: Glob pattern to match (e.g., "*.py", "**/*.yaml", "src/**/*.ts").
-            path: Starting directory for the search. Defaults to workspace root ".".
+            path: Start at the workspace root "." (default) or a subdirectory. Avoid climbing
+                to parent directories with "..". Strict mode rejects paths resolving outside
+                the workspace unless they fall under an explicit allowlist root or session scratch.
 
         Returns:
             dict: A dictionary with the execution result, containing these keys:
