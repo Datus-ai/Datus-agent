@@ -167,11 +167,22 @@ Most conversation content arrives in `message` events.
 | Event     | When | `data` shape |
 |-----------|------|--------------|
 | `session` | Once, immediately after the session is created | `SessionData` |
+| `title` | Once a generated name has been saved for a new conversation | `{session_id, title}` |
 | `message` | Repeatedly, for every action produced by the agent | `MessageData` |
 | `error`   | The run failed. An `end` event may follow. | `ErrorData` |
 | `ping`    | Every ~10 s while the task is idle but still running | `{}` |
 | `final_answer` | Only when requested and a complete answer is available. Blocks are ordered. | `{session_id, run_id, blocks: string[]}` |
 | `end`     | The stream ended. Check for a preceding `error`. This event alone does not guarantee a complete answer. | `EndData` |
+
+For a new Chat or Subagent session, the service can name the conversation from the opening
+question. The title follows the user's language independently of the response language.
+Set `agent.api.title_model` to a model reference for this one auxiliary call. By default it
+uses the selected model. The call has no tools or conversation history.
+
+Render `display_name` when available and keep `user_query` as the fallback. Apply a
+replayed `title` only if there is no name yet. Manual names take precedence. When
+`end.title_pending` is true, title generation may finish after the stream closes.
+Refresh the session list once after the five-second generation window.
 
 #### `SessionData`
 

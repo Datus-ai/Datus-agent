@@ -1201,8 +1201,17 @@ class SessionManager:
             [(session_id, *row) for row in rows],
         )
 
-    def rename_session(self, session_id: str, display_name: str) -> bool:
-        """Write only the custom label. Unlike auxiliary metadata, failures must reach the caller."""
+    def has_display_name(self, session_id: str) -> bool:
+        """Check for a name before spending a model call. Propagate read errors to skip generation."""
+        self._validate_session_id(session_id)
+        path = Path(self.session_dir, f"{session_id}.db")
+        if not path.is_file():
+            return False
+        with session_read_snapshot(path) as conn:
+            return SESSION_DISPLAY_NAME_KEY in self._read_session_labels(conn, session_id)
+
+    def rename_session(self, session_id: str, display_name: str, *, generated: bool = False) -> bool:
+        """Manual names always win, including a rename while title generation is in flight."""
         self._validate_session_id(session_id)
         path = Path(self.session_dir, f"{session_id}.db")
         if not path.is_file():
@@ -1216,7 +1225,18 @@ class SessionManager:
 
             version = conn.execute("PRAGMA data_version").fetchone()
             before = path.stat()
-            self._upsert_meta(conn, session_id, SESSION_DISPLAY_NAME_KEY, display_name)
+            if generated:
+                if not self._table_exists(conn, "session_meta"):
+                    return False
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO session_meta (session_id, key, value) "
+                    "SELECT session_id, ?, ? FROM session_meta WHERE session_id = ? AND key = ?",
+                    (SESSION_DISPLAY_NAME_KEY, display_name, session_id, SESSION_TITLE_KEY),
+                )
+                if not inserted.rowcount:
+                    return False
+            else:
+                self._upsert_meta(conn, session_id, SESSION_DISPLAY_NAME_KEY, display_name)
             conn.commit()
             if conn.execute("PRAGMA data_version").fetchone() != version:
                 return True

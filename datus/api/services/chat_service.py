@@ -45,6 +45,7 @@ from datus.api.services.chat_task_manager import (
     _should_include_final_response,
     _should_skip_duplicate_assistant_message,
 )
+from datus.api.services.session_title_service import opening_question
 from datus.api.services.turn_stats import resolve_subagent
 from datus.configuration.agent_config import AgentConfig
 from datus.models.history_archive import TASK_CHILD_UNAVAILABLE, HistoryArchiveReadError, task_child_session_id
@@ -365,6 +366,7 @@ class ChatService:
                 policy_context=policy_context,
                 stats_context=stats_context,
                 on_turn_end=on_turn_end,
+                title_question=opening_question(request),
                 **({"tool_binder": tool_binder} if tool_binder is not None else {}),
             )
         except (ValueError, DatusException) as e:
