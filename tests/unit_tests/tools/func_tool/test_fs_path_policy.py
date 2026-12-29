@@ -550,11 +550,16 @@ def test_scratch_in_read_only_allowlist_stays_read_only(project, tmp_path):
     shared = tmp_path / "shared"
     scratch = shared / "session"
     allowlist = PathAllowlist(read=(shared,))
+    writable = PathAllowlist(read=(shared,), write=(shared,))
     for path in (str(scratch / "note"), "/tmp/note"):
         result = classify_path(
             path, root_path=project, session_tmp_dir=scratch, map_virtual_tmp=True, allowlist=allowlist
         )
-        assert result.resolved == scratch / "note" and result.read_only
+        assert result.resolved == scratch / "note" and result.read_only is True
+        result = classify_path(
+            path, root_path=project, session_tmp_dir=scratch, map_virtual_tmp=True, allowlist=writable
+        )
+        assert result.resolved == scratch / "note" and result.read_only is False
 
 
 def test_real_mounts_under_virtual_tmp_keep_their_own_zones(tmp_path):

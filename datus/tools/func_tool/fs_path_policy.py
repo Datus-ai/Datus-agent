@@ -330,7 +330,11 @@ def classify_path(
                 display = str(alias or scratch / rel)
                 if ".." in rel.parts:
                     return ResolvedPath(raw, expanded, PathZone.HIDDEN, display)
-                read_only = allowlist is not None and any(scratch.is_relative_to(a) for a in allowlist.read)
+                read_only = (
+                    allowlist is not None
+                    and not any(scratch.is_relative_to(a) for a in allowlist.write)
+                    and any(scratch.is_relative_to(a) for a in allowlist.read)
+                )
                 return ResolvedPath(raw, scratch / rel, PathZone.SESSION_TMP, display, read_only, scratch, tmp_anchors)
 
     resolved = expanded.resolve(strict=False)
