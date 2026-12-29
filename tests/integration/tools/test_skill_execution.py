@@ -22,6 +22,7 @@ it does not modify):
 """
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -97,10 +98,18 @@ class TestRealLLMSkillExecution:
     @pytest.mark.asyncio
     @pytest.mark.timeout(300)
     async def test_agent_invokes_local_skill(self, llm_agent_config):
-        """N924-SKILL: the agent loads a local skill and reaches a terminal status."""
+        """N924-SKILL: a text client can run a report but cannot load a renderer-only skill."""
         from datus.agent.node.chat_agentic_node import ChatAgenticNode
         from datus.schemas.action_history import ActionHistoryManager
         from datus.schemas.chat_agentic_node_models import ChatNodeInput
+
+        guide = Path(llm_agent_config.home) / "skills" / "chat-visualization"
+        guide.mkdir()
+        (guide / "SKILL.md").write_text(
+            "---\nname: chat-visualization\ndescription: Plot query results\nrequires_visualizations: true\n---\n"
+            "Plot verified results only.",
+            encoding="utf-8",
+        )
 
         node = ChatAgenticNode(
             node_id="nightly_skill_exec",
@@ -118,6 +127,19 @@ class TestRealLLMSkillExecution:
             f"Node must own a PermissionManager for skill gating, got {type(node.permission_manager).__name__}"
         )
         node.permission_manager.approve_for_session("skills", "*")
+
+        # Session approval must not bypass a host capability change, even for a previously loaded skill.
+        node.supports_visualizations = True
+        assert guide.name in node._get_available_skills_context()
+        loaded = node.skill_func_tool.load_skill(guide.name)
+        assert loaded.success == 1
+        assert "Plot verified results only." in loaded.result
+
+        node.supports_visualizations = False
+        available = node._get_available_skills_context()
+        assert guide.name not in available
+        assert "report-generator" in available
+        assert node.skill_func_tool.load_skill(guide.name).success == 0
 
         action_manager = ActionHistoryManager()
         await run_skill_stream(node, action_manager)
