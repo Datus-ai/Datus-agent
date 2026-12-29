@@ -249,9 +249,13 @@ class TestAPIChatN9:
         assert end_ev["data"]["session_id"] == sid
         assert end_ev["data"]["action_count"] > 0
 
-        # session list
+        # A generated name is optional, but must be durable before it is announced.
         body = (await chat_client.get("/api/v1/chat/sessions")).json()
-        assert sid in [s["session_id"] for s in body["data"].get("sessions", [])]
+        row = next(s for s in body["data"]["sessions"] if s["session_id"] == sid)
+        assert row["user_query"] == "How many schools are there in total?"
+        for title in find_events(events, "title"):
+            assert title["data"] == {"session_id": sid, "title": row["display_name"]}
+            assert session_ev["id"] < title["id"] < end_ev["id"]
 
         # history
         body = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
@@ -341,6 +345,7 @@ class TestAPIChatN9:
             json={"message": "Which of those columns stores the county name?", "session_id": sid},
         )
         events2 = parse_sse_body(r2.text)
+        assert not find_events(events2, "title")
         [end] = find_events(events2, "end")
         assert end["data"]["session_id"] == sid
         assert end["data"]["action_count"] > 0
