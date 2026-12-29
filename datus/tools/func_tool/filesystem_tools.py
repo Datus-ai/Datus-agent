@@ -1105,7 +1105,8 @@ class FilesystemFuncTool(BaseTool):
             pattern: Glob pattern to match (e.g., "*.py", "**/*.yaml", "src/**/*.ts").
             path: Start at the workspace root "." (default) or a subdirectory. Avoid climbing
                 to parent directories with "..". Strict mode rejects paths resolving outside
-                the workspace unless they fall under an explicit allowlist root or session scratch.
+                the workspace unless they fall under a permitted whitelist root, such as the current
+                session's archive, skill directories, configured allowlist roots, or session scratch.
 
         Returns:
             dict: A dictionary with the execution result, containing these keys:
