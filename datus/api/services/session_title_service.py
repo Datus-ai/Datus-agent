@@ -101,6 +101,10 @@ async def generate_session_title(
                     save_llm_trace=False,
                 ),
             )
+            # A local length check cannot bound the cost of an unbounded request.
+            if not getattr(model, "supports_output_limit", True):
+                return None
+
             result = await model.generate_with_tools(
                 prompt=(
                     f"Question: {json.dumps(question, ensure_ascii=False)}\n"

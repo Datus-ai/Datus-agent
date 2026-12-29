@@ -177,7 +177,9 @@ Most conversation content arrives in `message` events.
 For a new Chat or Subagent session, the service can name the conversation from the opening
 question. The title follows the user's language independently of the response language.
 Set `agent.api.title_model` to a model reference for this one auxiliary call. By default it
-uses the selected model. The call has no tools or conversation history.
+uses the selected model. The call has no tools or conversation history. If the resolved
+title model cannot enforce the 256-token output limit (e.g. Codex), the service skips
+the call and leaves the opening question as the label.
 
 Render `display_name` when available and keep `user_query` as the fallback. Apply a
 replayed `title` only if there is no name yet. Manual names take precedence. When
