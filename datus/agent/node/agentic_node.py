@@ -93,12 +93,12 @@ logger = get_logger(__name__)
 # Bound waiting for datasource leases; their release worker never writes sessions.
 _DATABASE_CLOSE_TIMEOUT = 5.0
 
-_MERMAID_GUIDANCE = (
-    "For final answers to the user only: give a complete explanation in words. When a complex probability tree, "
-    "process or data lineage is much clearer visually, you may add one small flowchart TD in a fenced mermaid "
-    "code block. Use short labels and only established facts and values. Skip diagrams for simple answers or "
-    "plain-text requests. Respect all configured rules and output formats. No HTML, directives, front matter, "
-    "links or interactions."
+_VISUALIZATION_GUIDANCE = (
+    "For final chat answers, lead with verified findings in words. When a visual helps, use a fenced code block: "
+    "mermaid for lineage and dependencies, static svg for join grain or mix comparisons, or strict echarts JSON "
+    "for trends, distributions and signed contributions. Preserve units, missing values and evidence limits. "
+    "Use available visualization guidance after analysis. Skip visuals for simple or plain-text answers. "
+    "Respect configured output formats. No HTML, directives, front matter, scripts, links or external resources."
 )
 
 
@@ -120,7 +120,7 @@ class AgenticNode(Node):
     DEFAULT_SUBAGENTS = "explore"
 
     # Set by a rendering host on an individual node before streaming.
-    supports_mermaid: bool = False
+    supports_visualizations: bool = False
 
     # Model responses already present in the request being sent, and the model
     # it goes to; set by the context rewriter and stored with its usage.
@@ -1495,10 +1495,10 @@ class AgenticNode(Node):
     ) -> str:
         """Append presentation guidance outside the shared session snapshot."""
         prompt = self._get_session_system_prompt(prompt_version=prompt_version, template_context=template_context)
-        if not self.supports_mermaid:
+        if not self.supports_visualizations:
             return prompt
 
-        return f"{prompt}\n\n{_MERMAID_GUIDANCE}"
+        return f"{prompt}\n\n{_VISUALIZATION_GUIDANCE}"
 
     def _get_session_system_prompt(
         self,
