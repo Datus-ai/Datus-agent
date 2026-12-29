@@ -151,6 +151,7 @@ class SemanticModelingNodeResult(SemanticNodeResult):
             "semantic_model_selection_required",
             "semantic_model_target_invalid",
             "semantic_model_inline_in_mapping",
+            "semantic_model_referenced_by_ontology",
         ]
     ] = Field(default=None, description="Actionable target prerequisite when status is blocked")
     skip_reason: Optional[Literal["no_semantic_change"]] = Field(

@@ -32,7 +32,7 @@ def file_context(tmp_path):
 
 @pytest.mark.asyncio
 async def test_each_semantic_edit_keeps_strict_file_boundaries(file_context, tmp_path):
-    """All four real SDK tools reject external targets before parsing or writing."""
+    """All real SDK tools reject external targets before parsing or writing."""
     target = tmp_path / "outside.yml"
     target.write_text("name: untouched\n")
     editor = SemanticModelEditingTools(file_context.workspace)
@@ -561,3 +561,42 @@ def test_disk_errors_preserve_the_original_revision(bound_editor, monkeypatch, m
     assert result.success == 0 and "disk full" in result.error
     assert target.read_bytes() == original
     editor.workspace.target_state.require_current_revision(target)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "profile,override,expected",
+    [
+        ("normal", None, "ask"),
+        ("auto", None, "ask"),
+        ("dangerous", None, "allow"),
+        ("auto", "allow", "allow"),
+        ("dangerous", "deny", "deny"),
+    ],
+)
+async def test_whole_model_deletion_honors_internal_path_rules(file_context, profile, override, expected):
+    editor = SemanticModelEditingTools(file_context.workspace)
+    tool = next(tool for tool in editor.available_tools() if tool.name == "delete_osi_semantic_model")
+    registry = ToolRegistry()
+    registry.register_tools("semantic_tools", [tool])
+    config = (
+        get_profile(profile)
+        if not override
+        else PermissionConfig(rules=[PermissionRule(tool="semantic_tools", pattern=tool.name, permission=override)])
+    )
+    manager = PermissionManager(global_config=config, active_profile=profile)
+    assert manager.check_permission("semantic_tools", tool.name, "semantic_modeling") == expected
+    hooks = PermissionHooks(
+        SimpleNamespace(request=AsyncMock()),
+        manager,
+        "semantic_modeling",
+        registry,
+        fs_policy=FilesystemPolicy(root_path=file_context._root_resolved, current_node="semantic_modeling"),
+        non_interactive=True,
+    )
+    ctx = SimpleNamespace(tool_arguments='{"path":"model.yml"}')
+    if expected == "allow":
+        await hooks.on_tool_start(ctx, None, tool)
+    else:
+        with pytest.raises(PermissionDeniedException):
+            await hooks.on_tool_start(ctx, None, tool)

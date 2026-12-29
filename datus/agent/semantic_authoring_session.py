@@ -12,6 +12,7 @@ import json
 from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 from pathlib import Path
+from threading import Condition
 from typing import Annotated, Any, Callable, Hashable, Iterator, List, Literal, Optional, TypedDict
 
 import yaml
@@ -45,6 +46,7 @@ SemanticBlockerCode = Literal[
     "semantic_model_selection_required",
     "semantic_model_target_invalid",
     "semantic_model_inline_in_mapping",
+    "semantic_model_referenced_by_ontology",
 ]
 DeliveryRevision = tuple[str | None, str | None, tuple[str, ...], str | None, bool]
 _READ_TOOLS = frozenset({"query_metrics", "get_metric", "list_metrics"})
@@ -70,6 +72,7 @@ AUTHORING_TOOL_NAMES = frozenset(
         "delete_osi_datasets",
         "upsert_osi_metrics",
         "delete_osi_metrics",
+        "delete_osi_semantic_model",
         "verify_semantic_outputs",
     }
 )
@@ -79,6 +82,7 @@ AUTHORING_MUTATION_TOOL_IDS = frozenset(
         "semantic_tools.delete_osi_datasets",
         "semantic_tools.upsert_osi_metrics",
         "semantic_tools.delete_osi_metrics",
+        "semantic_tools.delete_osi_semantic_model",
         "filesystem_tools.edit_file",
     }
 )
@@ -158,6 +162,10 @@ class SemanticAuthoringSession:
         self._scope_metric_baseline: bytes | None = None
         self.kb_sync_attempted = False
         self._plugin_draft_state = plugin_draft_state
+        self._turn_condition = Condition()
+        self._turn_closed = False
+        self._active_deletions = 0
+        self.delete_target_allowed = False
         self._host_has_net_changes = host_has_net_changes or self.has_net_changes
         self._submitted_delivery: tuple[dict[str, Any], DeliveryRevision] | None = None
         self._failed_calls: dict[_FailureKey, FuncToolResult] = {}
@@ -181,6 +189,13 @@ class SemanticAuthoringSession:
         from datus.tools.func_tool.semantic_verification_tools import SemanticVerificationTools
 
         self._runtime_db_context = runtime_db_context
+        self.delete_target_allowed = (
+            self.node_name == "semantic_modeling"
+            and self.authoring_scope == "full"
+            and self._plugin_draft_state is None
+            and artifact_live_path is None
+            and database_config is None
+        )
         self.osi_target_tools.integrity_config = database_config if database_config is not None else self.agent_config
         try:
             self.semantic_tools = SemanticTools(
@@ -189,7 +204,9 @@ class SemanticAuthoringSession:
                 generation_evidence=self.generation_evidence,
                 runtime_db_context_provider=runtime_db_context,
                 warehouse_dry_run_provider=self.warehouse_dry_run,
-                semantic_model_path_provider=lambda: self.osi_target_state.selected_path,
+                semantic_model_path_provider=lambda: (
+                    None if self.osi_target_state.artifact_deleted else self.osi_target_state.selected_path
+                ),
                 semantic_metric_names_provider=self.validation_metric_names,
                 initialize_runtime=self.path_allowed is None,
                 enforce_metric_scope=self.path_allowed is not None,
@@ -226,6 +243,10 @@ class SemanticAuthoringSession:
             )
             self.semantic_model_workspace = self.filesystem_func_tool.workspace
             self.semantic_model_workspace.agent_config = self.agent_config
+            self.semantic_model_workspace.path_allowed = self.path_allowed
+            self.semantic_model_workspace.delete_precondition = self._require_deletion
+            self.semantic_model_workspace.delete_admission = self._delete_admission
+            self.semantic_model_workspace.notify_deletion = self._record_deletion
             # Reject before locking a discarded draft path. The artifact lock
             # can create missing directories and load a legacy model.
             self.semantic_model_workspace.resolve_target = self.resolve_edit_target
@@ -264,7 +285,8 @@ class SemanticAuthoringSession:
             tools.extend(
                 t
                 for t in self.semantic_model_editing_tools.available_tools()
-                if self.authoring_scope != "datasets" or t.name not in {"upsert_osi_metrics", "delete_osi_metrics"}
+                if (self.authoring_scope != "datasets" or t.name not in {"upsert_osi_metrics", "delete_osi_metrics"})
+                and (t.name != "delete_osi_semantic_model" or self.delete_target_allowed)
             )
         tools.extend(self.semantic_plan_file_tool.available_tools())
         if self.semantic_verification_tools is not None:
@@ -273,6 +295,8 @@ class SemanticAuthoringSession:
 
     def _target_revision(self) -> tuple[str, str] | None:
         path = self.osi_target_state.selected_path
+        if path and self.osi_target_state.artifact_deleted:
+            return path, "<deleted>"
         return (path, self.osi_target_state.artifact_sha256) if path else None
 
     def mount_read_boundary(self, tool: FunctionTool) -> FunctionTool:
@@ -284,7 +308,8 @@ class SemanticAuthoringSession:
         mounted = copy(tool)
         note = (
             "In semantic authoring, before selecting a target this reads existing authorized models in the active "
-            "datasource. Once a target is selected, it reads only that target draft."
+            "datasource. Once a target is selected, it reads only that target draft. "
+            "After whole-file deletion, it reads the remaining live datasource models."
             if name in _READ_TOOLS
             else "Supply semantic_model_file to resolve an existing model, or omit it to use the active target."
         )
@@ -330,12 +355,12 @@ class SemanticAuthoringSession:
     def _target_precondition(
         self, name: str, datasource: str | None = None, *, semantic_model_file: str = ""
     ) -> FuncToolResult | None:
-        if semantic_model_file:
+        state = self.osi_target_state
+        if semantic_model_file and not state.artifact_deleted:
             try:
                 self.osi_target_tools.resolve_target(semantic_model_file)
             except (ValueError, OSError) as exc:
                 return FuncToolResult(success=0, error=str(exc), result={"code": "semantic_model_target_invalid"})
-        state = self.osi_target_state
         if state.selected is None:
             if name in _READ_TOOLS:
                 return None
@@ -346,6 +371,11 @@ class SemanticAuthoringSession:
             if datasource and datasource != active:
                 code = "semantic_model_datasource_mismatch"
                 message = f"Use the selected semantic model's active datasource {active!r} or omit datasource."
+            elif state.artifact_deleted:
+                if name in _READ_TOOLS:
+                    return None
+                code = "semantic_model_target_invalid"
+                message = "The model was deleted. Skip validation and verification and submit the delivery."
             else:
                 try:
                     self._selected_osi_artifact()
@@ -374,7 +404,7 @@ class SemanticAuthoringSession:
         catalog_read = identity.rsplit(".", 1)[-1] in _READ_TOOLS
         revision = self._target_revision()
         version: Hashable = (context, revision)
-        if revision is not None:
+        if revision is not None and not (catalog_read and self.osi_target_state.artifact_deleted):
             path = Path(revision[0]).resolve()
             allowed = self.path_allowed is None or self.path_allowed(path)
             try:
@@ -452,6 +482,8 @@ class SemanticAuthoringSession:
         self.osi_target_state.reset()
         self.osi_target_tools.invalidate_inventory()
         self.reset_completion()
+        with self._turn_condition:
+            self._turn_closed = False
 
     def reset_completion(self) -> None:
         self._reconciled_sha256 = ""
@@ -485,10 +517,14 @@ class SemanticAuthoringSession:
             path = Path(selected_path)
             if self.path_allowed is not None and not self.path_allowed(path):
                 raise PermissionError("Semantic model is outside scoped_context.project_files")
-            try:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            except FileNotFoundError:
-                pass  # A selected, planned path can still be absent.
+            if self.osi_target_state.artifact_deleted:
+                # Never read a concurrent replacement, including a dangling symlink.
+                digest = "<recreated>" if path.is_symlink() or path.resolve() != path or path.exists() else "<deleted>"
+            else:
+                try:
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                except FileNotFoundError:
+                    pass  # A planned model may not have been written yet.
         touched_metrics = tuple(sorted(self.osi_target_state.touched_metric_names))
         return selected_path, digest, touched_metrics, plugin["draft_id"], plugin["has_changes"]
 
@@ -536,6 +572,8 @@ class SemanticAuthoringSession:
             path = Path(selected_path) if selected_path else None
             if path is not None and self.path_allowed is not None and not self.path_allowed(path):
                 raise PermissionError("Semantic model is outside scoped_context.project_files")
+            if self.osi_target_state.artifact_deleted:
+                self._selected_deleted_osi_artifact()
             with semantic_artifact_lock(path, load_before_lock=False) if path is not None else nullcontext():
                 self.semantic_plan_file_tool.require_open_turn()
                 plugin = self.plugin_draft_state()
@@ -562,7 +600,7 @@ class SemanticAuthoringSession:
                 }
                 self.semantic_plan_file_tool.require_open_turn()
                 self._submitted_delivery = (payload, revision)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             return FuncToolResult(success=0, error=f"Cannot bind delivery to the current draft: {exc}")
         return FuncToolResult(result={"status": status})
 
@@ -579,7 +617,52 @@ class SemanticAuthoringSession:
         self.osi_target_state.record_selected_write()
         self._reconciled_sha256 = ""
 
+    def _require_deletion(self) -> None:
+        self.semantic_plan_file_tool.require_open_turn()
+        if not self.delete_target_allowed or self.authoring_scope != "full":
+            raise ValueError("Whole-model deletion requires full built-in semantic_modeling.")
+        if self._turn_closed or self._reconciled_sha256:
+            raise ValueError("Semantic authoring is closed for this turn.")
+        if self.semantic_plan_file_tool.saved_plan_path:
+            raise ValueError("Cannot delete a model with an accepted plan.")
+        state = self.osi_target_state
+        state.require_editable()
+        if state.artifact_snapshot_path and not state.artifact_snapshot_existed:
+            raise ValueError("Cannot delete a model created in this turn.")
+
+    @contextmanager
+    def _delete_admission(self) -> Iterator[None]:
+        with self._turn_condition:
+            self._require_deletion()
+            self._active_deletions += 1
+        try:
+            yield
+        finally:
+            with self._turn_condition:
+                self._active_deletions -= 1
+                self._turn_condition.notify_all()
+
+    def close_turn_for_rollback(self) -> None:
+        # Cancelling asyncio.to_thread does not stop its worker.
+        with self._turn_condition:
+            self._turn_closed = True
+            self._turn_condition.wait_for(lambda: not self._active_deletions)
+
+    def _invalidate_catalog(self) -> None:
+        self.osi_target_tools.invalidate_inventory()
+        if self.semantic_tools is not None:
+            self.semantic_tools.invalidate_runtime()
+
+    def _record_deletion(self, path: Path) -> None:
+        from datus.tools.semantic_tools.dosi.engine import evict_shared_engine_handles
+
+        self.osi_target_state.record_selected_delete(path)
+        self.generation_evidence.record_artifact_mutation(path)
+        evict_shared_engine_handles(path)
+        self._invalidate_catalog()
+
     def rollback(self) -> bool:
+        self.close_turn_for_rollback()
         # After successful KB reconciliation, retain the matching artifact if a
         # later plugin step fails. Restoring only YAML would diverge from the KB.
         if self._reconciled_sha256:
@@ -592,11 +675,17 @@ class SemanticAuthoringSession:
         # An editor already inside its artifact lock can still be recording the snapshot.
         lock = (
             semantic_artifact_lock(target, load_before_lock=False)
-            if self.semantic_plan_file_tool.turn_cancelled and target is not None and target.parent.is_dir()
+            if self.semantic_plan_file_tool.turn_cancelled
+            and not self.osi_target_state.artifact_deleted
+            and target is not None
+            and target.parent.is_dir()
             else nullcontext()
         )
         with lock:
-            restored = self.semantic_model_workspace.rollback_failed_authoring()
+            try:
+                restored = self.semantic_model_workspace.rollback_failed_authoring()
+            finally:
+                self._invalidate_catalog()
             if self.semantic_plan_file_tool.turn_cancelled and self.osi_target_state.artifact_snapshot_path:
                 raise RuntimeError("Could not restore the semantic model snapshot after cancelling the plan.")
             return restored
@@ -744,6 +833,8 @@ class SemanticAuthoringSession:
         if not state.artifact_snapshot_path:
             # A metric touch may request KB reconciliation without any file write.
             return False
+        if state.artifact_deleted:
+            return True
         path = Path(state.artifact_snapshot_path)
         try:
             content = path.read_bytes()
@@ -770,6 +861,8 @@ class SemanticAuthoringSession:
         if self.authoring_scope != "datasets":
             return
         state = self.osi_target_state
+        if state.artifact_deleted:
+            raise RuntimeError("Datasets-only semantic_modeling cannot delete a semantic model.")
         if not state.artifact_snapshot_path or state.artifact_snapshot_content is None:
             return
         target_path = state.artifact_snapshot_path
@@ -820,10 +913,38 @@ class SemanticAuthoringSession:
             )
         return semantic_model_file, resolved, model_name
 
+    def _selected_deleted_osi_artifact(self) -> tuple[str, str, str]:
+        state = self.osi_target_state
+        selected = state.selected
+        if (
+            not state.artifact_deleted
+            or not selected
+            or not state.selected_path
+            or not selected.get("semantic_model_file")
+        ):
+            raise RuntimeError("The deleted semantic-model target is incomplete.")
+        target = Path(state.selected_path)
+        if self.path_allowed is not None and not self.path_allowed(target):
+            raise PermissionError("Semantic model is outside scoped_context.project_files")
+        if target.is_symlink() or target.resolve() != target or target.exists():
+            raise RuntimeError("The deleted semantic model was recreated concurrently.")
+        return selected["semantic_model_file"], str(target), str(selected.get("semantic_model_name") or "").strip()
+
     def snapshot(self, semantic_model_file: str = "") -> dict[str, Any]:
         """Resolve an optional exact file and return its complete document for runtime logic."""
         if semantic_model_file:
             self.osi_target_tools.resolve_target(semantic_model_file)
+        if self.osi_target_state.artifact_deleted:
+            public_path, _, model_name = self._selected_deleted_osi_artifact()
+            return {
+                "semantic_model_file": public_path,
+                "semantic_model_name": model_name,
+                "artifact_sha256": "<deleted>",
+                "document": None,
+                "deleted": True,
+                "business_validation": [],
+                "changed": True,
+            }
         public_path, resolved, model_name = self._selected_osi_artifact()
         if self.path_allowed is not None and not self.path_allowed(Path(resolved)):
             raise PermissionError("Semantic model is outside scoped_context.project_files")
@@ -841,6 +962,8 @@ class SemanticAuthoringSession:
         """Apply host-owned identities before binding evidence to the final bytes."""
         with self._finalization_step("prepare"):
             self._enforce_authoring_scope()
+            if self.osi_target_state.artifact_deleted:
+                return self.snapshot()
             self.snapshot()
             _, resolved, _ = self._selected_osi_artifact()
             if self._reconciled_sha256:
@@ -857,6 +980,8 @@ class SemanticAuthoringSession:
         """Validate the current artifact, preserving touched-metric compile requirements."""
         with self._finalization_step("revalidate"):
             self._enforce_authoring_scope()
+            if self.osi_target_state.artifact_deleted:
+                return self.snapshot()
             self.snapshot()
             _, resolved, model_name = self._selected_osi_artifact()
             metric_names = self.generation_tools.extract_osi_metric_names(resolved)
@@ -920,6 +1045,30 @@ class SemanticAuthoringSession:
             return self._reconcile_validated_artifact(prepared, snapshot)
 
     def _reconcile_validated_artifact(self, prepared: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+        if self.osi_target_state.artifact_deleted:
+            from datus.agent.node.semantic_authoring import find_semantic_model_references
+            from datus.storage.semantic_model.reconcile import prune_deleted_semantic_artifact
+            from datus.tools.semantic_tools.dosi.engine import evict_shared_engine_handles
+
+            _, resolved, name = self._selected_deleted_osi_artifact()
+            target = Path(resolved)
+            with (
+                self.semantic_model_workspace.identity_mutation_lock(target),
+                semantic_artifact_lock(target, load_before_lock=False),
+            ):
+                self._selected_deleted_osi_artifact()
+                if prepared["artifact_sha256"] != "<deleted>" or snapshot["artifact_sha256"] != "<deleted>":
+                    raise RuntimeError("The semantic model changed before knowledge-base reconciliation")
+                check = find_semantic_model_references(self.agent_config, target, name, path_allowed=self.path_allowed)
+                if check.blocked:
+                    raise RuntimeError("Ontology or mapping references cannot be ruled out before finalizing deletion.")
+                self.kb_sync_attempted = True
+                prune_deleted_semantic_artifact(self.agent_config, self.agent_config.current_datasource, resolved)
+                self._reconciled_sha256 = "<deleted>"
+                evict_shared_engine_handles(target)
+                self._invalidate_catalog()
+                self.generation_evidence.mark_kb_sync()
+                return self.snapshot()
         _, resolved, _ = self._selected_osi_artifact()
         revision = snapshot["artifact_sha256"]
         with semantic_artifact_lock(Path(resolved), load_before_lock=False):

@@ -960,6 +960,15 @@ _SHARED_HANDLES: dict[str, EngineHandle] = {}
 _SHARED_HANDLES_LOCK = threading.Lock()
 
 
+def evict_shared_engine_handles(model_path: str | Path) -> int:
+    """Drop every configuration of a model, releasing native objects outside the lock."""
+    target = str(Path(model_path).resolve())
+    with _SHARED_HANDLES_LOCK:
+        keys = [key for key in _SHARED_HANDLES if json.loads(key).get("semantic_model_path") == target]
+        removed = [_SHARED_HANDLES.pop(key) for key in keys]
+    return len(removed)
+
+
 def shared_engine_handle(config: DosiConfig) -> EngineHandle:
     """Reuse native engines across tools, discovery and standalone API requests."""
     values = config.model_dump(mode="json")

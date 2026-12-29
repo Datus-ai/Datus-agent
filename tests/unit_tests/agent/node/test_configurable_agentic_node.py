@@ -1965,12 +1965,12 @@ async def test_configurable_node_retries_unrestored_live_snapshot_before_reset(
     state.record_artifact_snapshot(target, original)
     node.semantic_plan_file_tool.cancel_turn()
 
-    def fail_restore(*args):
+    def fail_restore(*args, **kwargs):
         raise OSError("Temporary snapshot restore failure")
 
     try:
         with monkeypatch.context() as patcher:
-            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            patcher.setattr(semantic_model_workspace, "atomic_write_bytes", fail_restore)
             with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
                 await node._before_stream(ctx)
             assert target.read_bytes() == edited

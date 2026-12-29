@@ -1070,7 +1070,7 @@ class TestFilesystemZoneProfileMatrix:
         mock_broker.request.assert_not_called()
 
     @pytest.mark.parametrize("profile", ["normal", "auto"])
-    @pytest.mark.parametrize("tool_name", ["delete_osi_metrics", "delete_osi_datasets"])
+    @pytest.mark.parametrize("tool_name", ["delete_osi_metrics", "delete_osi_datasets", "delete_osi_semantic_model"])
     @pytest.mark.asyncio
     async def test_internal_osi_delete_asks_in_non_dangerous_profiles(self, mock_broker, tmp_path, profile, tool_name):
         hooks, _, project = self._build(

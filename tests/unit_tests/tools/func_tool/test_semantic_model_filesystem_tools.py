@@ -773,6 +773,7 @@ class TestSemanticModelFilesystemTools:
             "edit_file",
             "upsert_osi_metrics",
             "delete_osi_metrics",
+            "delete_osi_semantic_model",
             "upsert_osi_datasets",
             "delete_osi_datasets",
             "glob",
@@ -1822,7 +1823,7 @@ metrics:
 
         assert extensions[0]["data"] == {"source_type": "query", "v": "1.3"}
 
-    def test_failed_metric_authoring_rollback_returns_false_on_invalid_snapshot(self, tmp_path):
+    def test_failed_metric_authoring_rollback_preserves_non_utf8_snapshot(self, tmp_path):
         target = tmp_path / "subject" / "semantic_models" / "warehouse" / "sales.yml"
         target.parent.mkdir(parents=True)
         target.write_text("name: model\ndatasets: []\n", encoding="utf-8")
@@ -1834,8 +1835,9 @@ metrics:
             osi_target_state=state,
         )
 
-        assert tool.workspace.rollback_failed_authoring() is False
-        assert state.artifact_snapshot_content == b"\xff"
+        assert tool.workspace.rollback_failed_authoring() is True
+        assert target.read_bytes() == b"\xff"
+        assert state.artifact_snapshot_content is None
 
     def test_failed_metric_authoring_rollback_returns_false_on_write_error(self, tmp_path, monkeypatch):
         target = tmp_path / "subject" / "semantic_models" / "warehouse" / "sales.yml"
@@ -1849,7 +1851,7 @@ metrics:
             osi_target_state=state,
         )
         monkeypatch.setattr(
-            "datus.tools.func_tool.semantic_model_workspace.atomic_write_text",
+            "datus.tools.func_tool.semantic_model_workspace.atomic_write_bytes",
             Mock(side_effect=OSError("disk full")),
         )
 

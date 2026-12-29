@@ -133,6 +133,7 @@ _NORMAL_RULES = [
     _rule("semantic_tools", "upsert_osi_datasets", PermissionLevel.ASK),
     _rule("semantic_tools", "delete_osi_metrics", PermissionLevel.ASK),
     _rule("semantic_tools", "delete_osi_datasets", PermissionLevel.ASK),
+    _rule("semantic_tools", "delete_osi_semantic_model", PermissionLevel.ASK),
     # persistent memory: ALLOW. add_memory/edit_memory only touch a single
     # hidden MEMORY.md with no external reach — gating
     # benign self-notes behind a prompt would fire on routine "remember this"

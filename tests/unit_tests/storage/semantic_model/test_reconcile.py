@@ -9,7 +9,7 @@ import json
 import shutil
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -671,3 +671,104 @@ def test_transient_storage_error_stops_at_cause_cycle():
     error = ValueError("bad input")
     error.__cause__ = error
     assert not is_transient_storage_error(error)
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_prune_deleted_model_only_removes_its_own_projection(project, monkeypatch, fail_cleanup):
+    from datus.storage.semantic_model import subject_cleanup
+    from datus.storage.semantic_model.reconcile import prune_deleted_semantic_artifact
+    from datus.storage.semantic_model.sync_state import load_compile_failures, update_compile_failures
+
+    config, root = project
+    orders, users, _ = _seed(config, root)
+    datasets = SemanticDatasetRAG(config)
+    update_compile_failures(config, DATASOURCE, {}, {str(orders): {"error": "bad model"}})
+    orders.unlink()
+    users.unlink()  # An unrelated missing model still belongs to its own reconciliation.
+    if fail_cleanup:
+        monkeypatch.setattr(subject_cleanup, "finish_cleanup", Mock(side_effect=OSError("cleanup failed")))
+    prune_deleted_semantic_artifact(config, DATASOURCE, str(orders))
+    assert datasets.list_artifact_rows(str(orders)) == []
+    assert [row["name"] for row in datasets.list_artifact_rows(str(users))] == ["users"]
+    assert _metric_names(config) == {"user_count"}
+    assert _node(config, ["sales", "users"])["name"] == "users"
+    assert str(orders) not in load_digests(config, DATASOURCE)
+    assert str(orders) not in load_compile_failures(config, DATASOURCE)
+    if fail_cleanup:
+        assert str(orders) in json.loads(subject_cleanup._path(config).read_text())[DATASOURCE]
+    else:
+        assert _node(config, ["sales", "orders"]) is None
+
+
+@pytest.mark.parametrize("failure", ["metric_delete", "silent_upsert", "dataset_restore", "missing_subject"])
+def test_delete_compensates_kb_before_yaml_rollback(project, mock_llm_create, monkeypatch, failure):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.storage.subject_tree.store import SUBJECT_ID_COLUMN_NAME, SubjectTreeStore
+
+    config, root = project
+    orders, _, _ = _seed(config, root)
+    orders.chmod(0o640)
+    original = orders.read_bytes()
+    node = SemanticModelingAgenticNode(config)
+    session = node.authoring_session
+    result = node.semantic_model_editing_tools.delete_osi_semantic_model(str(orders))
+    assert result.success == 1, result.error
+    assert not orders.exists()
+    assert result.result["deleted_metrics"] == ["order_count", "order_total"]
+    datasets = SemanticDatasetRAG(config)
+    metrics = MetricRAG(config)
+    delete = MetricRAG.delete_artifact_rows
+    deleted = []
+
+    def fail_after_delete(rag, path):
+        delete(rag, path)
+        if not deleted:
+            deleted.append((path, datasets.list_artifact_rows(path)))
+            raise OSError("metric deletion failed")
+
+    monkeypatch.setattr(MetricRAG, "delete_artifact_rows", fail_after_delete)
+    if failure == "silent_upsert":
+        monkeypatch.setattr(MetricRAG, "upsert_batch", lambda self, rows: None)
+    if failure == "dataset_restore":
+        monkeypatch.setattr(SemanticDatasetRAG, "restore_artifact_rows", Mock(side_effect=OSError("disk full")))
+    if failure == "missing_subject":
+        monkeypatch.setattr(SubjectTreeStore, "get_full_paths", lambda self, nodes: {})
+    expected = {"missing_subject": "subject_path", "metric_delete": "metric deletion failed"}.get(
+        failure, "Incomplete restoration"
+    )
+    with pytest.raises((OSError, RuntimeError), match=expected):
+        session.finalize()
+    assert deleted == ([] if failure == "missing_subject" else [(str(orders), [])])
+    assert session.rollback()
+    assert orders.read_bytes() == original
+    assert orders.stat().st_mode & 0o777 == 0o640
+    assert str(orders) not in load_digests(config, DATASOURCE)
+    assert [row["name"] for row in datasets.list_artifact_rows(str(orders))] == (
+        [] if failure == "dataset_restore" else ["orders"]
+    )
+    rows = metrics.list_artifact_rows(str(orders))
+    assert {row["name"] for row in rows} == (set() if failure == "silent_upsert" else {"order_count", "order_total"})
+    tree = get_subject_tree_store(project=config.project_name, datasource_id=DATASOURCE)
+    for row in rows:
+        assert tree.get_full_path(row[SUBJECT_ID_COLUMN_NAME]) == ["sales", "orders"]
+
+
+def test_prune_matches_normalized_paths_without_rewriting_storage_keys(project):
+    from datus.storage.semantic_model.reconcile import prune_deleted_semantic_artifact
+
+    config, root = project
+    target = root / DATASOURCE / "sales.yaml"
+    target.write_text(_model("sales", {"revenue": ["accounts", "daily"]}))
+    stored = f"{target.parent}/./{target.name}"
+    _fake_sync(config)(stored)
+    metrics, datasets = MetricRAG(config), SemanticDatasetRAG(config)
+    assert [row["name"] for row in metrics.list_artifact_rows(stored)] == ["revenue"]
+    assert [row["name"] for row in datasets.list_artifact_rows(stored)] == ["sales"]
+    for invalid in (target.name, str(root / OTHER / target.name), str(target)):
+        with pytest.raises(ValueError, match="absent absolute"):
+            prune_deleted_semantic_artifact(config, DATASOURCE, invalid)
+    target.unlink()
+    prune_deleted_semantic_artifact(config, DATASOURCE, str(target))
+    assert metrics.list_artifact_rows(stored) == []
+    assert datasets.list_artifact_rows(stored) == []
+    assert _node(config, ["accounts"]) is None

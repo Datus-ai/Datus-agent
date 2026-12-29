@@ -161,7 +161,13 @@ def test_unified_dosi_node_composes_existing_authoring_surfaces(real_agent_confi
     assert node.tool_registry.get("verify_semantic_outputs") == "semantic_tools"
     from datus.tools.registry.contracts import tool_definition
 
-    for name in ("upsert_osi_metrics", "delete_osi_metrics", "upsert_osi_datasets", "delete_osi_datasets"):
+    for name in (
+        "upsert_osi_metrics",
+        "delete_osi_metrics",
+        "upsert_osi_datasets",
+        "delete_osi_datasets",
+        "delete_osi_semantic_model",
+    ):
         mounted = next(tool for tool in node.tools if tool.name == name)
         assert tool_definition(mounted).tool_id == f"semantic_tools.{name}"
         assert node.tool_registry.get(name) == "semantic_tools"
@@ -381,7 +387,7 @@ def test_datasets_only_scope_hides_metric_mutations_and_updates_prompt(real_agen
 
     tool_names = {tool.name for tool in node.tools}
     assert {"upsert_osi_datasets", "delete_osi_datasets", "edit_file"}.issubset(tool_names)
-    assert {"upsert_osi_metrics", "delete_osi_metrics"}.isdisjoint(tool_names)
+    assert {"upsert_osi_metrics", "delete_osi_metrics", "delete_osi_semantic_model"}.isdisjoint(tool_names)
 
     prompt = node._get_system_prompt(template_context=node._prepare_template_context(node.input))
     assert "This run is datasets-only" in prompt
@@ -863,6 +869,15 @@ async def test_exhausted_blocker_retry_preserves_authoring_diagnostic(
                 "status": "blocked",
                 "blocker_code": "semantic_model_required",
                 "output": "A semantic model is required",
+            },
+            "blocked",
+            False,
+        ),
+        (
+            {
+                "status": "blocked",
+                "blocker_code": "semantic_model_referenced_by_ontology",
+                "output": "An ontology mapping still references the selected model.",
             },
             "blocked",
             False,
@@ -1736,12 +1751,12 @@ async def test_modeling_retries_unrestored_snapshot_before_reset(real_agent_conf
     node.input = SemanticNodeInput(user_message="Start the next modeling turn")
     ctx = StreamRunContext(node.input, ActionHistoryManager())
 
-    def fail_restore(*args):
+    def fail_restore(*args, **kwargs):
         raise OSError("Temporary snapshot restore failure")
 
     try:
         with monkeypatch.context() as patcher:
-            patcher.setattr(semantic_model_workspace, "atomic_write_text", fail_restore)
+            patcher.setattr(semantic_model_workspace, "atomic_write_bytes", fail_restore)
             with pytest.raises(RuntimeError, match="Could not restore the semantic model snapshot before starting"):
                 await node._before_stream(ctx)
             assert target.read_bytes() == edited

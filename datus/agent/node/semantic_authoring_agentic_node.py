@@ -4,6 +4,8 @@
 
 """Shared runtime for semantic authoring agentic nodes."""
 
+import asyncio
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, AsyncGenerator, ClassVar, Dict, List, Literal, Optional
 
@@ -122,14 +124,24 @@ class SemanticAuthoringAgenticNode(AgenticNode):
 
         async with semantic_authoring_guard(self.agent_config):
             try:
-                async for action in super().execute_stream(action_history_manager):
-                    yield action
+                async with aclosing(super().execute_stream(action_history_manager)) as stream:
+                    async for action in stream:
+                        yield action
             finally:
                 result = getattr(self, "result", None)
-                if not (result is not None and getattr(result, "success", False)):
+                session = getattr(self, "authoring_session", None)
+                if session is not None:
+                    await asyncio.to_thread(session.close_turn_for_rollback)
+                if not (result is not None and getattr(result, "success", False)) or (
+                    session is not None and session.osi_target_state.artifact_deleted and not session._reconciled_sha256
+                ):
                     workspace = getattr(self, "semantic_model_workspace", None)
                     try:
-                        if workspace is not None and workspace.rollback_failed_authoring():
+                        if session is not None:
+                            restored = await asyncio.to_thread(session.rollback)
+                        else:
+                            restored = workspace is not None and workspace.rollback_failed_authoring()
+                        if restored:
                             logger.info("Rolled back authored artifact after terminal generation failure")
                     except Exception:
                         logger.exception("Failed to roll back authored artifact after terminal generation failure")
@@ -138,6 +150,9 @@ class SemanticAuthoringAgenticNode(AgenticNode):
         """Reset request-local authoring state before the first model turn."""
         await super()._before_stream(ctx)
         self.result = None
+        if session := getattr(self, "authoring_session", None):
+            session.begin_turn()
+            return
         self.generation_evidence.reset()
         self.osi_target_state.reset()
         if self.osi_target_tools is not None:
