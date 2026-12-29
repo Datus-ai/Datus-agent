@@ -25,6 +25,9 @@ from datus.models.session_manager import SessionManager
         ("اعرض المبيعات حسب المنطقة", "المبيعات حسب المنطقة"),
         ("Покажи продажи за июнь", "Продажи за июнь"),
         ("Show daily sales", "Daily sales"),
+        ("Show C# sales", "C# sales"),
+        ("Compare net_order_total by region", "Net_order_total by region"),
+        ("Explain COUNT(*) in SQL", "SQL COUNT(*)"),
     ],
 )
 def test_title_preserves_question_language(question, title):
@@ -43,6 +46,7 @@ def test_title_preserves_question_language(question, title):
         ("¿Cuáles son las ventas?", "Sales overview"),
         ("先月の売上を教えて", "Monthly sales"),
         ("Show sales", "**Sales**"),
+        ("Show C# sales", "C# **sales**"),
         ("Show daily sales", "Daily _sales_"),
         ("Show sales", "`Sales`"),
         ("分析销售趋势", "# 销售趋势"),

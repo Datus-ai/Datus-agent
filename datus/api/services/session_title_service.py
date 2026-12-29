@@ -9,6 +9,8 @@ import re
 import unicodedata
 from dataclasses import replace
 
+from markdown_it import MarkdownIt
+
 from datus.api.models.cli_models import StreamChatInput
 from datus.configuration.agent_config import AgentConfig
 from datus.models.base import LLMBaseModel
@@ -48,8 +50,14 @@ def _validate_title(question: str, output: str) -> str | None:
     title = unicodedata.normalize("NFC", output).strip().strip("\"'“”").strip()
     if not title or len(title) > 64 or len(title.splitlines()) != 1 or "\x00" in title:
         return None
+
+    # A plain term such as C# or order_id can contain Markdown delimiters.
     if any(marker in title for marker in "*_`#"):
-        return None
+        tokens = MarkdownIt("commonmark").parse(title)
+        if [token.type for token in tokens] != ["paragraph_open", "inline", "paragraph_close"]:
+            return None
+        if any(child.type != "text" for child in tokens[1].children or ()):
+            return None
 
     # Requiring source vocabulary also catches translations between languages
     # sharing a script. Keep non-Latin prose even when identifiers dominate.
