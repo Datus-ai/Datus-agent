@@ -8,7 +8,6 @@ import base64
 import copy
 import io
 import json
-from unittest.mock import patch
 
 import httpx
 import pytest
@@ -93,10 +92,8 @@ def make_model(route, fake, monkeypatch):
     if route == "codex":
         from datus.models.codex_model import CodexModel
 
-        with patch("datus.models.codex_model.OAuthManager"):
-            model = CodexModel(ModelConfig(type="codex", model="gpt-test", api_key="", auth_type="oauth"))
-        monkeypatch.setattr(model, "_refresh_client_token", lambda: None)
-        monkeypatch.setattr(model, "_get_responses_model", lambda: fake)
+        model = CodexModel(ModelConfig(type="codex", model="gpt-test", api_key="test"))
+        monkeypatch.setattr(model, "_get_responses_model", lambda initial_token: fake)
         monkeypatch.setattr(model, "_codex_model_settings", lambda *args: ModelSettings())
     elif route == "deepseek":
         from datus.models.deepseek_model import DeepSeekModel

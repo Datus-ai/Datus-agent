@@ -4,6 +4,8 @@
 
 """Unit tests for OAuth manager."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -11,7 +13,7 @@ import pytest
 
 from datus.auth.oauth_manager import OAuthManager
 from datus.auth.token_storage import TokenStorage
-from datus.utils.exceptions import DatusException
+from datus.utils.exceptions import DatusException, ErrorCode
 
 
 @pytest.fixture
@@ -98,18 +100,69 @@ class TestRefreshTokens:
         loaded = manager.token_storage.load()
         assert loaded["access_token"] == "new_tok"
 
+    @pytest.mark.parametrize("rotation", [{}, {"refresh_token": None}, {"refresh_token": ""}])
     @patch("datus.auth.oauth_manager.httpx.post")
-    def test_preserves_refresh_token_when_not_rotated(self, mock_post, manager):
+    def test_preserves_refresh_token_when_not_rotated(self, mock_post, manager, rotation):
         manager.token_storage.save({"access_token": "old", "refresh_token": "rt_original"})
 
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {"access_token": "new_tok"}
+        mock_response.json.return_value = {"access_token": "new_tok", **rotation}
         mock_response.raise_for_status = MagicMock()
         mock_post.return_value = mock_response
 
         tokens = manager.refresh_tokens()
         assert tokens["refresh_token"] == "rt_original"
+        assert manager.token_storage.load()["refresh_token"] == "rt_original"
+
+    @pytest.mark.parametrize("token", [None, "", "  ", 42])
+    @patch("datus.auth.oauth_manager.httpx.post")
+    def test_invalid_stored_refresh_token(self, post, manager, token):
+        manager.token_storage.save({"access_token": "old", "refresh_token": token})
+        with pytest.raises(DatusException) as exc:
+            manager.refresh_tokens()
+        assert exc.value.code == ErrorCode.OAUTH_NO_REFRESH_TOKEN
+        post.assert_not_called()
+
+    @pytest.mark.parametrize("token", [None, "", "  ", 42])
+    @patch("datus.auth.oauth_manager.httpx.post")
+    def test_invalid_access_token_does_not_replace_credentials(self, post, manager, token):
+        manager.token_storage.save({"access_token": "old", "refresh_token": "original"})
+        before = manager.token_storage.load()
+        post.return_value.json.return_value = {"access_token": token, "refresh_token": "rotated"}
+        with pytest.raises(DatusException) as exc:
+            manager.refresh_tokens()
+        assert exc.value.code == ErrorCode.OAUTH_AUTH_FAILED
+        assert manager.token_storage.load() == before
+
+    @patch("datus.auth.oauth_manager.httpx.post")
+    def test_concurrent_401_reuses_rotated_token(self, post, manager, tmp_path):
+        manager.token_storage.save({"access_token": "old", "refresh_token": "rt"})
+        alias = tmp_path / "nested"
+        alias.mkdir()
+        other = OAuthManager(TokenStorage(str(alias / ".." / "auth.json")))
+        independent = OAuthManager(TokenStorage(str(tmp_path / "other.json")))
+        started, release = Event(), Event()
+
+        def rotate(*args, **kwargs):
+            started.set()
+            assert release.wait(timeout=5)
+            return httpx.Response(
+                200, request=httpx.Request("POST", args[0]), json={"access_token": "fresh", "refresh_token": "rotated"}
+            )
+
+        post.side_effect = rotate
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(manager.refresh_tokens, failed_token="old")
+            try:
+                assert started.wait(timeout=5)
+                assert other._refresh_lock.locked()
+                assert not independent._refresh_lock.locked()
+                second = pool.submit(other.refresh_tokens, failed_token="old")
+            finally:
+                release.set()
+            assert first.result()["access_token"] == second.result()["access_token"] == "fresh"
+        post.assert_called_once()
 
     def test_raises_without_refresh_token(self, manager):
         manager.token_storage.save({"access_token": "tok"})

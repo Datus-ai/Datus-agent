@@ -11,16 +11,20 @@ import os
 import re
 import time
 import uuid
-from contextlib import aclosing, nullcontext
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from contextlib import aclosing, contextmanager, nullcontext
+from dataclasses import replace
+from inspect import iscoroutinefunction
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Union
 from urllib.parse import urlparse
 
 from agents import ItemHelpers, ModelSettings, Runner, SQLiteSession, Tool, WebSearchTool
 from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
 from agents.run import RunConfig
+from openai import AuthenticationError
 from openai.types.shared import Reasoning
 
+from datus.auth.codex_token_provider import resolve_codex_token_provider
 from datus.auth.oauth_config import CODEX_API_BASE_URL
 from datus.auth.oauth_manager import OAuthManager
 from datus.configuration.agent_config import ModelConfig
@@ -28,7 +32,6 @@ from datus.models.base import LLMBaseModel
 from datus.models.mcp_result_extractors import extract_sql_contexts
 from datus.models.mcp_utils import multiple_mcp_servers
 from datus.models.observed_model import ObservedResponsesModel
-from datus.models.request_capacity import ContextCapacityError
 from datus.models.tool_preflight import ToolPreflightAgent as Agent
 from datus.observability.manager import get_observability_manager
 from datus.observability.model_call import current_model_call, native_model_call
@@ -104,6 +107,17 @@ def _system_prompt_first(system_instructions, input):
     return "", [message, *ItemHelpers.input_to_new_input_list(input)]
 
 
+@contextmanager
+def _provider_errors() -> Iterator[None]:
+    """Keep provider internals out of user-facing errors while preserving the cause."""
+    try:
+        yield
+    except DatusException:
+        raise
+    except Exception as exc:
+        raise DatusException(ErrorCode.MODEL_REQUEST_FAILED, message="Codex token provider failed") from exc
+
+
 class _CodexResponsesModel(ObservedResponsesModel):
     """OpenAIResponsesModel subclass that fixes Codex returning output:[] in response.completed.
 
@@ -118,6 +132,34 @@ class _CodexResponsesModel(ObservedResponsesModel):
     """
 
     _datus_impl = "codex"
+
+    def __init__(self, codex: "CodexModel", initial_token: str | None = None):
+        super().__init__(model=codex.model_name, openai_client=codex._get_async_client())
+        self._codex = codex
+        self._initial_token = initial_token
+        self._datus_capacity = codex.request_capacity()
+
+    async def _fetch_response(self, system_instructions, input, model_settings, *args, **kwargs):
+        """Retry only response acquisition, before the SDK consumes any stream events."""
+        base_headers = {
+            key: value
+            for key, value in (model_settings.extra_headers or {}).items()
+            if key.lower() not in {"authorization", "chatgpt-account-id"}
+        }
+        # Each runner owns this adapter. Consume the preflight token only once.
+        token, self._initial_token = self._initial_token, None
+        if token is None:
+            token = await self._codex._aget_access_token()
+        for attempt in range(2):
+            headers = {**base_headers, **self._codex._auth_headers(token)}
+            settings = replace(model_settings, extra_headers=headers)
+            try:
+                return await super()._fetch_response(system_instructions, input, settings, *args, **kwargs)
+            except AuthenticationError:
+                if attempt or self._codex.auth_mode == "static_api_key":
+                    # Preserve HTTP metadata until the observed model finishes the call.
+                    raise
+                token = await self._codex._aget_access_token(failed_token=token)
 
     async def get_response(self, system_instructions, input, *args, **kwargs):
         system_instructions, input = _system_prompt_first(system_instructions, input)
@@ -162,12 +204,23 @@ class CodexModel(LLMBaseModel):
     # model ceiling without introducing unsupported wire parameters.
     supports_output_limit = False
 
-    def __init__(self, model_config: ModelConfig, **kwargs):
+    def __init__(self, model_config: ModelConfig, *, model_extra: dict[str, Any] | None = None, **kwargs):
         super().__init__(model_config)
         self.model_name = model_config.model
         self._base_url = model_config.base_url or CODEX_API_BASE_URL
-        self.oauth_manager = OAuthManager()
+        model_extra = model_extra or {}
+        self._token_provider = resolve_codex_token_provider(model_config, model_extra)
         self._config_api_key = self._resolve_config_api_key(model_config.api_key)
+        self.oauth_manager = None
+        if self._token_provider is not None:
+            self.auth_mode = "external_provider"
+        elif self._config_api_key:
+            self.auth_mode = "static_api_key"
+        elif {"llm_connection_id", "has_oauth_refresh_token", "oauth_expires_at"}.intersection(model_extra):
+            raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR, message="Missing Codex connection credentials")
+        else:
+            self.auth_mode = "local_cli_oauth"
+            self.oauth_manager = OAuthManager()
         self._client = None
         self._async_client = None
         # Cache of conversation -> UUIDv7 prompt_cache_key. Generated once per
@@ -198,8 +251,9 @@ class CodexModel(LLMBaseModel):
     @staticmethod
     def _resolve_config_api_key(api_key: str | None) -> str | None:
         """Return the config api_key if it looks like a real token, else None."""
-        if not api_key or not api_key.strip():
+        if not isinstance(api_key, str) or not api_key.strip():
             return None
+        api_key = api_key.strip()
         # Skip unresolved env-var placeholders like ${CODEX_OAUTH_TOKEN}
         if api_key.startswith("${") and api_key.endswith("}"):
             return None
@@ -207,54 +261,60 @@ class CodexModel(LLMBaseModel):
             return None
         return api_key
 
+    @staticmethod
+    def _validated_token(token: str) -> str:
+        if not isinstance(token, str) or not token.strip():
+            raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR, message="Missing Codex access token")
+        return token
+
     def _get_access_token(self) -> str:
-        """Return a valid access token: config api_key first, then OAuthManager."""
-        if self._config_api_key:
-            return self._config_api_key
-        return self.oauth_manager.get_access_token()
+        if self._token_provider is not None:
+            with _provider_errors():
+                return self._validated_token(self._token_provider.get_access_token())
+        if self.oauth_manager is not None:
+            return self._validated_token(self.oauth_manager.get_access_token())
+        return self._config_api_key
+
+    def _refresh_client_token(self, failed_token: str) -> str:
+        """Return the replacement for this request without mutating shared clients."""
+        if self._token_provider is not None:
+            with _provider_errors():
+                return self._validated_token(self._token_provider.refresh_access_token(failed_token=failed_token))
+        if self.oauth_manager is None:
+            raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR)
+        tokens = self.oauth_manager.refresh_tokens(failed_token=failed_token)
+        return self._validated_token(tokens.get("access_token"))
+
+    async def _aget_access_token(self, failed_token: str | None = None) -> str:
+        if failed_token is None:
+            get_token = getattr(self._token_provider, "aget_access_token", None)
+            if iscoroutinefunction(get_token):
+                with _provider_errors():
+                    return self._validated_token(await get_token())
+            return await asyncio.to_thread(self._get_access_token)
+        refresh = getattr(self._token_provider, "arefresh_access_token", None)
+        if iscoroutinefunction(refresh):
+            with _provider_errors():
+                return self._validated_token(await refresh(failed_token=failed_token))
+        return await asyncio.to_thread(self._refresh_client_token, failed_token)
 
     def _get_client(self):
-        """Get sync OpenAI client, creating or refreshing token as needed."""
         if self._client is None:
             from openai import OpenAI
 
-            self._client = OpenAI(
-                api_key=self._get_access_token(),
-                base_url=self._base_url,
-            )
-        else:
-            # Ensure token is current on cached client
-            self._client.api_key = self._get_access_token()
+            # Credentials are supplied via per-request headers on both transports.
+            self._client = OpenAI(api_key="request-scoped", base_url=self._base_url)
         return self._client
 
     def _get_async_client(self):
-        """Get async OpenAI client, creating or refreshing token as needed."""
         if self._async_client is None:
             from openai import AsyncOpenAI
 
-            self._async_client = AsyncOpenAI(
-                api_key=self._get_access_token(),
-                base_url=self._base_url,
-            )
-        else:
-            # Ensure token is current on cached client
-            self._async_client.api_key = self._get_access_token()
+            self._async_client = AsyncOpenAI(api_key="request-scoped", base_url=self._base_url)
         return self._async_client
 
-    def _get_responses_model(self) -> _CodexResponsesModel:
-        """Create a _CodexResponsesModel for use with the Agent SDK."""
-        async_client = self._get_async_client()
-        model = _CodexResponsesModel(model=self.model_name, openai_client=async_client)
-        model._datus_capacity = self.request_capacity()
-        return model
-
-    def _refresh_client_token(self):
-        """Refresh the token on existing clients."""
-        token = self._get_access_token()
-        if self._client is not None:
-            self._client.api_key = token
-        if self._async_client is not None:
-            self._async_client.api_key = token
+    def _get_responses_model(self, initial_token: str | None = None) -> _CodexResponsesModel:
+        return _CodexResponsesModel(self, initial_token)
 
     @staticmethod
     def _generate_uuid7() -> str:
@@ -306,7 +366,14 @@ class CodexModel(LLMBaseModel):
             cache[seed] = self._generate_uuid7()
         return cache[seed]
 
-    def _chatgpt_account_id(self) -> Optional[str]:
+    def _auth_headers(self, token: str) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {token}"}
+        if account_id := self._chatgpt_account_id(token):
+            headers["chatgpt-account-id"] = account_id
+        return headers
+
+    @staticmethod
+    def _chatgpt_account_id(token: str) -> Optional[str]:
         """Extract the ChatGPT account id from the OAuth access-token JWT.
 
         The official Codex client sends it as the ``chatgpt-account-id`` header;
@@ -314,7 +381,6 @@ class CodexModel(LLMBaseModel):
         the client ``prompt_cache_key``.
         """
         try:
-            token = self._get_access_token()
             payload = token.split(".")[1]
             payload += "=" * (-len(payload) % 4)
             data = json.loads(base64.urlsafe_b64decode(payload))
@@ -341,9 +407,9 @@ class CodexModel(LLMBaseModel):
         when the request also carries the codex *identity headers*
         (``originator``/``session_id``/``thread_id``/``chatgpt-account-id``) and
         a real-timestamp UUIDv7 key. Without them it replaces the key with a
-        random server UUID and caching collapses. We replicate that header set
-        (via ``extra_headers``) and the ``prompt_cache_key`` (``extra_args``);
-        both reuse one stable UUIDv7 per conversation.
+        random server UUID and caching collapses. The session headers and
+        ``prompt_cache_key`` reuse one stable UUIDv7 per conversation. The
+        account header is added alongside the bearer token at request time.
         """
         key = self._stable_prompt_cache_key(agent_name, session)
 
@@ -353,9 +419,6 @@ class CodexModel(LLMBaseModel):
             "thread_id": key,
             "x-client-request-id": key,
         }
-        account_id = self._chatgpt_account_id()
-        if account_id:
-            extra_headers["chatgpt-account-id"] = account_id
 
         return ModelSettings(
             reasoning=self._resolve_reasoning(),
@@ -412,10 +475,22 @@ class CodexModel(LLMBaseModel):
         # Wrap string/other types into a user message list
         return [{"role": "user", "content": str(prompt)}]
 
-    def _generate_direct_response(self, create_kwargs, *, json_output=False, retry_of=None):
+    def _generate_direct_response(self, create_kwargs, *, json_output=False):
         create_kwargs = self.check_request(create_kwargs, "max_output_tokens")
         if "reasoning" not in create_kwargs and (reasoning := self._resolve_reasoning()) is not None:
             create_kwargs["reasoning"] = reasoning.model_dump(exclude_none=True)
+        token = self._get_access_token()
+        retry_of = None
+        for attempt in range(2):
+            try:
+                return self._send_direct_response(create_kwargs, token, json_output, retry_of)
+            except AuthenticationError as exc:
+                if attempt or self.auth_mode == "static_api_key":
+                    raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR) from exc
+                retry_of = getattr(exc, "_datus_model_call_id", None)
+                token = self._refresh_client_token(token)
+
+    def _send_direct_response(self, create_kwargs: dict, token: str, json_output: bool, retry_of: str | None):
         client = self._get_client()
         with native_model_call(
             model=self.model_name,
@@ -426,7 +501,7 @@ class CodexModel(LLMBaseModel):
         ) as call:
             if retry_of:
                 call.fields["retry_of"] = retry_of
-            stream = client.responses.create(**create_kwargs)
+            stream = client.responses.create(**create_kwargs, extra_headers=self._auth_headers(token))
             call.response(stream, streaming=True)
             try:
                 text = self._consume_stream_text(stream)
@@ -449,7 +524,6 @@ class CodexModel(LLMBaseModel):
         Returns:
             Generated text response
         """
-        self._refresh_client_token()
         input_data = self._convert_prompt_to_input(prompt)
 
         create_kwargs = {
@@ -464,24 +538,9 @@ class CodexModel(LLMBaseModel):
 
         try:
             return self._generate_direct_response(create_kwargs)
-        except ContextCapacityError:
+        except DatusException:
             raise
         except Exception as e:
-            from openai import AuthenticationError
-
-            if isinstance(e, AuthenticationError):
-                logger.info("Got 401, refreshing OAuth token and retrying...")
-                self.oauth_manager.refresh_tokens()
-                self._refresh_client_token()
-                try:
-                    return self._generate_direct_response(
-                        create_kwargs, retry_of=getattr(e, "_datus_model_call_id", None)
-                    )
-                except AuthenticationError as retry_e:
-                    raise DatusException(
-                        ErrorCode.MODEL_AUTHENTICATION_ERROR,
-                        message_args={"error_detail": f"Codex auth failed after token refresh: {retry_e}"},
-                    ) from retry_e
             raise DatusException(
                 ErrorCode.MODEL_REQUEST_FAILED,
                 message=f"Codex generate failed: {e}",
@@ -497,9 +556,6 @@ class CodexModel(LLMBaseModel):
         Returns:
             Parsed JSON response as a dictionary
         """
-        import json
-
-        self._refresh_client_token()
         input_data = self._convert_prompt_to_input(prompt)
 
         create_kwargs: Dict[str, Any] = {
@@ -530,7 +586,7 @@ class CodexModel(LLMBaseModel):
 
         try:
             return self._generate_direct_response(create_kwargs, json_output=True)
-        except ContextCapacityError:
+        except DatusException:
             raise
         except json.JSONDecodeError as e:
             raise DatusException(
@@ -538,26 +594,6 @@ class CodexModel(LLMBaseModel):
                 message_args={"error_detail": f"Invalid JSON from Codex: {e}"},
             ) from e
         except Exception as e:
-            from openai import AuthenticationError
-
-            if isinstance(e, AuthenticationError):
-                logger.info("Got 401 in generate_with_json_output, refreshing OAuth token and retrying...")
-                self.oauth_manager.refresh_tokens()
-                self._refresh_client_token()
-                try:
-                    return self._generate_direct_response(
-                        create_kwargs, json_output=True, retry_of=getattr(e, "_datus_model_call_id", None)
-                    )
-                except AuthenticationError as retry_e:
-                    raise DatusException(
-                        ErrorCode.MODEL_AUTHENTICATION_ERROR,
-                        message_args={"error_detail": f"Codex auth failed after token refresh: {retry_e}"},
-                    ) from retry_e
-                except json.JSONDecodeError as json_e:
-                    raise DatusException(
-                        ErrorCode.MODEL_INVALID_RESPONSE,
-                        message_args={"error_detail": f"Invalid JSON from Codex after retry: {json_e}"},
-                    ) from json_e
             raise DatusException(
                 ErrorCode.MODEL_REQUEST_FAILED,
                 message=f"Codex generate_with_json_output failed: {e}",
@@ -578,8 +614,7 @@ class CodexModel(LLMBaseModel):
         from datus.cli.provider_model_catalog import resolve_model_details
 
         await asyncio.to_thread(resolve_model_details)
-        self._refresh_client_token()
-        responses_model = self._get_responses_model()
+        responses_model = self._get_responses_model(initial_token=await self._aget_access_token())
 
         async with multiple_mcp_servers(mcp_servers or {}) as connected_servers:
             agent_name = kwargs.get("agent_name", "codex_agent")
@@ -616,24 +651,10 @@ class CodexModel(LLMBaseModel):
 
             try:
                 result = await _run_streamed_to_completion(agent, prompt)
-            except ContextCapacityError:
-                raise
             except MaxTurnsExceeded as e:
                 raise DatusException(ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}) from e
-            except Exception as e:
-                from openai import AuthenticationError
-
-                if isinstance(e, AuthenticationError):
-                    logger.info("Got 401 in generate_with_tools, refreshing OAuth token...")
-                    self.oauth_manager.refresh_tokens()
-                    self._refresh_client_token()
-                    # Don't retry the full run — tool calls may have had side effects.
-                    # Raise a retriable error so the caller can decide.
-                    raise DatusException(
-                        ErrorCode.MODEL_AUTHENTICATION_ERROR,
-                        message_args={"error_detail": "Codex auth failed; token refreshed, please retry"},
-                    ) from e
-                raise
+            except AuthenticationError as exc:
+                raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR) from exc
 
             if session and hasattr(session, "store_run_usage"):
                 try:
@@ -682,8 +703,7 @@ class CodexModel(LLMBaseModel):
         if action_history_manager is None:
             action_history_manager = ActionHistoryManager()
 
-        self._refresh_client_token()
-        responses_model = self._get_responses_model()
+        responses_model = self._get_responses_model(initial_token=await self._aget_access_token())
 
         async with multiple_mcp_servers(mcp_servers or {}) as connected_servers:
             agent_name = kwargs.get("agent_name", "codex_agent")
@@ -929,26 +949,17 @@ class CodexModel(LLMBaseModel):
                                 action_history_manager.add_action(action)
                                 yield action
 
-            except ContextCapacityError:
+            except DatusException:
                 raise
             except MaxTurnsExceeded as e:
                 raise DatusException(ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": max_turns}) from e
+            except AuthenticationError as exc:
+                raise DatusException(ErrorCode.MODEL_AUTHENTICATION_ERROR) from exc
             except Exception as e:
                 from datus.cli.execution_state import ExecutionInterrupted
 
                 if isinstance(e, ExecutionInterrupted):
                     raise
-
-                from openai import AuthenticationError
-
-                if isinstance(e, AuthenticationError):
-                    logger.info("Got 401 in generate_with_tools_stream, refreshing OAuth token...")
-                    self.oauth_manager.refresh_tokens()
-                    self._refresh_client_token()
-                    raise DatusException(
-                        ErrorCode.MODEL_AUTHENTICATION_ERROR,
-                        message_args={"error_detail": "Codex auth failed; token refreshed, please retry"},
-                    ) from e
                 raise DatusException(
                     ErrorCode.MODEL_REQUEST_FAILED,
                     message=f"Codex streaming failed: {e}",

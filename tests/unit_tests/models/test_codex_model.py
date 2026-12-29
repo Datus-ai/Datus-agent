@@ -4,14 +4,41 @@
 
 """Unit tests for Codex model."""
 
+import asyncio
+import base64
+import copy
 import json
+import threading
+from dataclasses import asdict
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
-from datus.configuration.agent_config import ModelConfig, load_model_config
-from datus.utils.exceptions import DatusException
+from datus.auth.codex_token_provider import clear_codex_token_provider_factory, register_codex_token_provider_factory
+from datus.configuration.agent_config import AgentConfig, ModelConfig, load_model_config
+from datus.utils.exceptions import DatusException, ErrorCode
+
+
+def _jwt(account: str) -> str:
+    data = {"https://api.openai.com/auth": {"chatgpt_account_id": account}}
+    payload = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    return f"h.{payload}.s"
+
+
+@pytest.fixture
+def external_provider():
+    from datus.models.base import LLMBaseModel
+
+    provider = MagicMock(spec=["get_access_token", "refresh_access_token"])
+    provider.lock = threading.Lock()
+    register_codex_token_provider_factory(lambda config, extra: provider if extra.get("llm_connection_id") else None)
+    try:
+        yield provider
+    finally:
+        clear_codex_token_provider_factory()
+        LLMBaseModel._MODEL_CACHE.clear()
 
 
 def _mock_stream(output_text: str):
@@ -68,6 +95,193 @@ class TestCodexModelInit:
         assert _CODEX_DEFAULT_MAX_TOKENS == 16384
 
 
+class TestCodexExternalProvider:
+    def test_connection_cache_and_serialization(self, external_provider, tmp_path, model_config):
+        from datus.models.base import LLMBaseModel
+
+        model_config.api_key = "initial"
+        metadata = {"llm_connection_id": "a", "has_oauth_refresh_token": True, "oauth_expires_at": 123}
+        cfg = AgentConfig(
+            nodes={},
+            home=str(tmp_path),
+            target="team/primary",
+            models={"team/primary": asdict(model_config), "default": asdict(model_config)},
+            model_extras={"team/primary": metadata, "default": {**metadata, "llm_connection_id": "b"}},
+            services={"datasources": {}},
+            skip_init_dirs=True,
+        )
+        external_provider.get_access_token.return_value = "current"
+        first = LLMBaseModel.create_model(cfg, "default")
+        assert first._get_access_token() == "current"
+        assert cfg.get_model_extra("team/primary") == {}
+        assert cfg.get_model_extra("custom/team/primary") == metadata
+        for alias in [None, "  default ", "team/primary", "custom/team/primary"]:
+            assert LLMBaseModel.create_model(cfg, alias) is first
+        assert LLMBaseModel.create_model(cfg, "custom/default") is not first
+        assert asdict(copy.deepcopy(cfg))["model_extras"]["team/primary"] == metadata
+
+        previous = first
+        for key, value in [("has_oauth_refresh_token", False), ("oauth_expires_at", 456)]:
+            cfg.model_extras[cfg.target][key] = value
+            current = LLMBaseModel.create_model(cfg)
+            assert current is not previous
+            previous = current
+        cfg.models[cfg.target].api_key = "changed"
+        changed = LLMBaseModel.create_model(cfg)
+        assert changed is not previous
+        clear_codex_token_provider_factory()
+        assert LLMBaseModel.create_model(cfg)._get_access_token() == "changed"
+        cfg.set_active_provider_model("codex", model_config.model, persist=False)
+        assert cfg.get_model_extra("default") == {}
+        assert cfg.get_model_extra(None) == {}
+        assert cfg.get_model_extra("custom/team/primary")["llm_connection_id"] == "a"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_requests_keep_their_own_credentials(self, external_provider, model_config):
+        from agents import ModelSettings
+        from openai import AsyncOpenAI
+
+        from datus.models.codex_model import CodexModel
+
+        model = CodexModel(model_config, model_extra={"llm_connection_id": "remote"})
+        external_provider.aget_access_token = AsyncMock(side_effect=[_jwt("a"), _jwt("b")])
+        external_provider.arefresh_access_token = AsyncMock(return_value="opaque")
+        settings = ModelSettings(extra_headers={"ChatGPT-Account-Id": "stale"})
+        first_started, second_started = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def respond(request):
+            sent.append((request.headers["authorization"], request.headers.get("chatgpt-account-id")))
+            if len(sent) == 1:
+                first_started.set()
+                await second_started.wait()
+                return httpx.Response(401, json={"error": {"message": "expired"}})
+            second_started.set()
+            return httpx.Response(200, json={"id": "resp_ok", "object": "response", "output": []})
+
+        async with AsyncOpenAI(
+            api_key="unused", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        ) as client:
+            model._async_client = client
+            sdk = model._get_responses_model()
+            async with asyncio.timeout(5):
+                first = asyncio.create_task(sdk._fetch_response("", "first", settings, [], None, []))
+                await first_started.wait()
+                await sdk._fetch_response("", "second", settings, [], None, [])
+                await first
+        assert sent == [(f"Bearer {_jwt('a')}", "a"), (f"Bearer {_jwt('b')}", "b"), ("Bearer opaque", None)]
+        external_provider.arefresh_access_token.assert_awaited_once_with(failed_token=_jwt("a"))
+        assert settings.extra_headers == {"ChatGPT-Account-Id": "stale"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("native_async", [False, True])
+    async def test_preflight_failure_leaves_session_unchanged(
+        self, model_config, external_provider, tmp_path, streaming, native_async
+    ):
+        from agents import Runner, SQLiteSession
+
+        from datus.models.codex_model import CodexModel
+
+        error = RuntimeError("provider unavailable")
+        if native_async:
+            external_provider.aget_access_token = AsyncMock(side_effect=error)
+        else:
+            external_provider.get_access_token.side_effect = error
+        model = CodexModel(model_config, model_extra={"llm_connection_id": "remote"})
+        session = SQLiteSession("preflight", tmp_path / "session.db")
+        try:
+            with patch.object(Runner, "run_streamed", wraps=Runner.run_streamed) as run:
+                with pytest.raises(DatusException) as exc:
+                    if streaming:
+                        async for _ in model.generate_with_tools_stream("unsent", session=session):
+                            pytest.fail("No action should be emitted")
+                    else:
+                        await model.generate_with_tools("unsent", session=session)
+                assert exc.value.code == ErrorCode.MODEL_REQUEST_FAILED
+                assert await session.get_items() == []
+                run.assert_not_called()
+        finally:
+            session.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [DatusException(ErrorCode.OAUTH_AUTH_FAILED), asyncio.CancelledError()])
+    async def test_provider_preserves_known_errors(self, model_config, external_provider, error):
+        from datus.models.codex_model import CodexModel
+
+        external_provider.aget_access_token = AsyncMock(side_effect=error)
+        model = CodexModel(model_config, model_extra={"llm_connection_id": "remote"})
+        with pytest.raises(type(error)) as exc:
+            await model._aget_access_token()
+        assert exc.value is error
+
+    @pytest.mark.parametrize("method", ["generate", "generate_with_json_output"])
+    @pytest.mark.parametrize("failure", ["get", "empty", "refresh"])
+    @patch("datus.models.codex_model.OAuthManager")
+    def test_provider_failure_never_falls_back(self, oauth, external_provider, model_config, failure, method):
+        from openai import AuthenticationError
+
+        from datus.models.codex_model import CodexModel
+
+        model_config.api_key = "stale"
+        model = CodexModel(model_config, model_extra={"llm_connection_id": "a"})
+        model._client = MagicMock()
+        model._client.responses.create.side_effect = AuthenticationError(
+            "Unauthorized", response=MagicMock(status_code=401, headers={}), body=None
+        )
+        if failure == "get":
+            external_provider.get_access_token.side_effect = RuntimeError("unavailable")
+        else:
+            external_provider.get_access_token.return_value = "" if failure == "empty" else "issued"
+            external_provider.refresh_access_token.side_effect = RuntimeError("unavailable")
+        with pytest.raises(DatusException) as exc:
+            getattr(model, method)("hello")
+        expected = ErrorCode.MODEL_AUTHENTICATION_ERROR if failure == "empty" else ErrorCode.MODEL_REQUEST_FAILED
+        assert exc.value.code == expected
+        oauth.assert_not_called()
+        if failure == "refresh":
+            external_provider.refresh_access_token.assert_called_once_with(failed_token="issued")
+            model._client.responses.create.assert_called_once()
+        else:
+            model._client.responses.create.assert_not_called()
+
+    @pytest.mark.parametrize("method", ["generate", "generate_with_json_output"])
+    @pytest.mark.parametrize("second_401", [False, True])
+    def test_direct_request_snapshot(self, model_config, external_provider, method, second_401):
+        from openai import OpenAI
+
+        from datus.models.codex_model import CodexModel
+
+        model_config.api_key = "stale"
+        model = CodexModel(model_config, model_extra={"llm_connection_id": "remote"})
+        external_provider.get_access_token.return_value = _jwt("current")
+        external_provider.refresh_access_token.return_value = _jwt("fresh")
+        sent = []
+
+        def respond(request):
+            sent.append((request.headers["authorization"], request.headers["chatgpt-account-id"]))
+            model._client.api_key = "another-request"
+            if len(sent) == 1 or second_401:
+                return httpx.Response(401, json={"error": {"message": "expired"}})
+            delta = {"type": "response.output_text.delta", "delta": '{"ok":true}'}
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(delta)}\n\n"
+            )
+
+        with OpenAI(api_key="unused", http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+            model._client = client
+            if second_401:
+                with pytest.raises(DatusException) as exc:
+                    getattr(model, method)("test")
+                assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+            else:
+                expected = '{"ok":true}' if method == "generate" else {"ok": True}
+                assert getattr(model, method)("test") == expected
+        assert sent == [(f"Bearer {_jwt(account)}", account) for account in ("current", "fresh")]
+        external_provider.get_access_token.assert_called_once()
+        external_provider.refresh_access_token.assert_called_once_with(failed_token=_jwt("current"))
+
+
 class TestCodexReasoningEffort:
     @pytest.mark.parametrize(
         "options, expected",
@@ -103,6 +317,46 @@ class TestCodexReasoningEffort:
 
 
 class TestCodexModelGenerate:
+    @pytest.mark.parametrize("method", ["generate", "generate_with_json_output"])
+    @patch("datus.models.codex_model.OAuthManager")
+    def test_static_401_does_not_use_local_oauth(self, oauth, model_config, method):
+        from openai import AuthenticationError
+
+        from datus.models.codex_model import CodexModel
+
+        model_config.api_key = "static"
+        model = CodexModel(model_config)
+        model._client = MagicMock()
+        model._client.responses.create.side_effect = AuthenticationError(
+            "Unauthorized", response=MagicMock(status_code=401, headers={}), body=None
+        )
+        with pytest.raises(DatusException) as exc:
+            getattr(model, method)("hello")
+        assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+        oauth.assert_not_called()
+        model._client.responses.create.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "key, extra",
+        [
+            ("", {"llm_connection_id": "remote"}),
+            ("  ", {"llm_connection_id": "remote"}),
+            ("${TOKEN}", {"llm_connection_id": "remote"}),
+            ("<MISSING:TOKEN>", {"llm_connection_id": "remote"}),
+            ("", {"has_oauth_refresh_token": True}),
+            ("", {"oauth_expires_at": 100}),
+        ],
+    )
+    @patch("datus.models.codex_model.OAuthManager")
+    def test_external_connection_without_credentials(self, oauth, model_config, key, extra):
+        from datus.models.codex_model import CodexModel
+
+        model_config.api_key = key
+        with pytest.raises(DatusException) as exc:
+            CodexModel(model_config, model_extra=extra)._get_access_token()
+        assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+        oauth.assert_not_called()
+
     @pytest.mark.parametrize(
         "effort, extra",
         [(None, {}), ("off", {}), ("high", {"reasoning": {"effort": "high"}})],
@@ -130,6 +384,7 @@ class TestCodexModelGenerate:
             input=[{"role": "user", "content": "Say hello"}],
             store=False,
             stream=True,
+            extra_headers={"Authorization": "Bearer tok"},
             **extra,
         )
 
@@ -159,6 +414,7 @@ class TestCodexModelGenerate:
 
         mock_oauth = MagicMock()
         mock_oauth.get_access_token.return_value = "tok"
+        mock_oauth.refresh_tokens.return_value = {"access_token": "new"}
         mock_oauth_cls.return_value = mock_oauth
 
         model = CodexModel(model_config=model_config)
@@ -179,7 +435,8 @@ class TestCodexModelGenerate:
 
         result = model.generate("test")
         assert result == "Retried result"
-        mock_oauth.refresh_tokens.assert_called_once()
+        mock_oauth.refresh_tokens.assert_called_once_with(failed_token="tok")
+        assert mock_client.responses.create.call_args.kwargs["extra_headers"]["Authorization"] == "Bearer new"
 
 
 class TestCodexModelJsonOutput:
@@ -460,22 +717,6 @@ class TestCodexModelClientInit:
             assert isinstance(resp_model, _CodexResponsesModel)
             assert isinstance(resp_model, OpenAIResponsesModel)
             assert resp_model.model == model_config.model
-
-    @patch("datus.models.codex_model.OAuthManager")
-    def test_refresh_client_token_both_clients(self, mock_oauth_cls, model_config):
-        from datus.models.codex_model import CodexModel
-
-        mock_oauth = MagicMock()
-        mock_oauth.get_access_token.return_value = "new_tok"
-        mock_oauth_cls.return_value = mock_oauth
-
-        model = CodexModel(model_config=model_config)
-        model._client = MagicMock()
-        model._async_client = MagicMock()
-
-        model._refresh_client_token()
-        assert model._client.api_key == "new_tok"
-        assert model._async_client.api_key == "new_tok"
 
 
 class TestCodexModelGenerateNonAuthError:
@@ -986,7 +1227,7 @@ class TestCodexBuiltinWebSearchInjection:
 
         from datus.models.codex_model import CodexModel
 
-        mock_oauth_cls.return_value = MagicMock()
+        mock_oauth_cls.return_value.get_access_token.return_value = "test"
         model = CodexModel(model_config=model_config)
         model._async_client = MagicMock()
 
@@ -1015,7 +1256,7 @@ class TestCodexBuiltinWebSearchInjection:
 
         from datus.models.codex_model import CodexModel
 
-        mock_oauth_cls.return_value = MagicMock()
+        mock_oauth_cls.return_value.get_access_token.return_value = "test"
         config = ModelConfig(
             type="codex",
             api_key="",
@@ -1049,6 +1290,7 @@ class TestCodexModelJsonOutput401Retry:
 
         mock_oauth = MagicMock()
         mock_oauth.get_access_token.return_value = "tok"
+        mock_oauth.refresh_tokens.return_value = {"access_token": "new"}
         mock_oauth_cls.return_value = mock_oauth
 
         model = CodexModel(model_config=model_config)
@@ -1065,7 +1307,8 @@ class TestCodexModelJsonOutput401Retry:
 
         result = model.generate_with_json_output("test")
         assert result == {"sql": "SELECT 1"}
-        mock_oauth.refresh_tokens.assert_called_once()
+        mock_oauth.refresh_tokens.assert_called_once_with(failed_token="tok")
+        assert mock_client.responses.create.call_args.kwargs["extra_headers"]["Authorization"] == "Bearer new"
 
     @patch("datus.models.codex_model.OAuthManager")
     def test_json_output_reraises_non_auth_error(self, mock_oauth_cls, model_config):
@@ -1086,45 +1329,21 @@ class TestCodexModelJsonOutput401Retry:
 
 class TestCodexModelToolsAuth401Retry:
     @pytest.mark.asyncio
-    @patch("datus.models.codex_model.OAuthManager")
-    @patch("datus.models.codex_model.multiple_mcp_servers")
-    @patch("datus.models.codex_model.Runner")
-    @patch("datus.models.codex_model.Agent")
-    @patch("datus.models.codex_model.extract_sql_contexts")
-    async def test_generate_with_tools_401_retry(
-        self, mock_extract, mock_agent_cls, mock_runner, mock_mcp, mock_oauth_cls, model_config
-    ):
+    @patch("datus.models.codex_model.Runner.run_streamed")
+    async def test_runner_error_does_not_replay_or_refresh(self, run, model_config, mock_oauth):
         from openai import AuthenticationError
 
         from datus.models.codex_model import CodexModel
 
-        mock_oauth = MagicMock()
-        mock_oauth.get_access_token.return_value = "tok"
-        mock_oauth_cls.return_value = mock_oauth
-
-        model = CodexModel(model_config=model_config)
-        model._async_client = MagicMock()
-
-        with patch("agents.models.openai_responses.OpenAIResponsesModel"):
-            mock_mcp.return_value.__aenter__ = AsyncMock(return_value={})
-            mock_mcp.return_value.__aexit__ = AsyncMock(return_value=False)
-
-            auth_error = AuthenticationError(
-                message="Unauthorized",
-                response=MagicMock(status_code=401, headers={}),
-                body=None,
-            )
-            mock_runner.run_streamed.side_effect = auth_error
-            mock_extract.return_value = []
-
-            # After review: no longer retries full run (tool side-effects risk).
-            # Instead refreshes token and raises DatusException.
-            from datus.utils.exceptions import DatusException
-
-            with pytest.raises(DatusException, match="Authentication failed"):
-                await model.generate_with_tools(prompt="test")
-
-            mock_oauth.refresh_tokens.assert_called_once()
+        model = CodexModel(model_config)
+        run.side_effect = AuthenticationError(
+            "Unauthorized", response=MagicMock(status_code=401, headers={}), body=None
+        )
+        with pytest.raises(DatusException) as exc:
+            await model.generate_with_tools(prompt="test")
+        assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+        run.assert_called_once()
+        mock_oauth.refresh_tokens.assert_not_called()
 
 
 class TestCodexResponsesModelPatch:
@@ -1405,29 +1624,13 @@ class TestCodexCacheIdentity:
         assert k1 != model._stable_prompt_cache_key("chat", _S2())
         assert k1 != model._stable_prompt_cache_key("explore", _S1())
 
-    def test_chatgpt_account_id_decoded_from_jwt(self, model_config, mock_oauth):
-        import base64
-        import json
-
+    @pytest.mark.parametrize("token, account", [(_jwt("acct-xyz"), "acct-xyz"), ("not-a-jwt", None)])
+    def test_chatgpt_account_id(self, model_config, mock_oauth, token, account):
         model = self._model(model_config, mock_oauth)
-        payload = (
-            base64.urlsafe_b64encode(
-                json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-xyz"}}).encode()
-            )
-            .decode()
-            .rstrip("=")
-        )
-        model._get_access_token = lambda: f"hdr.{payload}.sig"
-        assert model._chatgpt_account_id() == "acct-xyz"
-
-    def test_chatgpt_account_id_none_on_bad_token(self, model_config, mock_oauth):
-        model = self._model(model_config, mock_oauth)
-        model._get_access_token = lambda: "not-a-jwt"
-        assert model._chatgpt_account_id() is None
+        assert model._chatgpt_account_id(token) == account
 
     def test_model_settings_carry_identity_headers_and_key(self, model_config, mock_oauth):
         model = self._model(model_config, mock_oauth)
-        model._get_access_token = lambda: "x.x.x"  # _chatgpt_account_id returns None
 
         class _Session:
             session_id = "sess-a"
@@ -1446,25 +1649,7 @@ class TestCodexCacheIdentity:
         assert ms.extra_body is None
         assert ms.store is False and ms.include_usage is True
 
-    def test_model_settings_includes_account_id_when_available(self, model_config, mock_oauth):
-        import base64
-        import json
-
-        model = self._model(model_config, mock_oauth)
-        payload = (
-            base64.urlsafe_b64encode(
-                json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-42"}}).encode()
-            )
-            .decode()
-            .rstrip("=")
-        )
-        model._get_access_token = lambda: f"h.{payload}.s"
-
-        class _Session:
-            session_id = "sess-b"
-
-        ms = model._codex_model_settings("chat", _Session())
-        assert ms.extra_headers["chatgpt-account-id"] == "acct-42"
+        mock_oauth.get_access_token.assert_not_called()
 
 
 def _delta_event(text: str):
@@ -1531,7 +1716,7 @@ class TestConsumeStreamText:
         payload = {"risk_level": "low", "decision": "allow"}
         events = [_delta_event(json.dumps(payload)), _completed_event("")]
         model = CodexModel(model_config=model_config)
-        with patch.object(model, "_refresh_client_token"), patch.object(model, "_get_client") as client:
+        with patch.object(model, "_get_client") as client:
             client.return_value.responses.create.return_value = events
             assert model.generate_with_json_output("judge this", output_schema={"type": "object"}) == payload
 
@@ -1558,8 +1743,7 @@ class TestCodexMidRunInsert:
             return "tool finished"
 
         with (
-            patch.object(type(model), "_get_responses_model", lambda self: stub),
-            patch.object(type(model), "_refresh_client_token", lambda self: None),
+            patch.object(type(model), "_get_responses_model", lambda self, initial_token: stub),
         ):
             async for _ in model.generate_with_tools_stream(
                 prompt="start",
@@ -1623,8 +1807,7 @@ class TestCodexMidRunInsert:
             return "tool finished"
 
         with (
-            patch.object(type(model), "_get_responses_model", lambda self: stub),
-            patch.object(type(model), "_refresh_client_token", lambda self: None),
+            patch.object(type(model), "_get_responses_model", lambda self, initial_token: stub),
         ):
             # The interrupt aborts the run, as it should.
             with pytest.raises(ExecutionInterrupted):
@@ -1670,8 +1853,7 @@ class TestCodexContextRewriterPlumbing:
             return "tool finished"
 
         with (
-            patch.object(type(model), "_get_responses_model", lambda self: stub),
-            patch.object(type(model), "_refresh_client_token", lambda self: None),
+            patch.object(type(model), "_get_responses_model", lambda self, initial_token: stub),
             patch.object(type(model), "_build_run_config", wraps=model._build_run_config) as build,
         ):
             async for _ in model.generate_with_tools_stream(
@@ -1750,10 +1932,10 @@ class TestCodexUsageExtraction:
 
 
 class TestCodexSystemPromptPlacement:
-    """Prompt caching covers a prefix of the request, so the system prompt has to lead the input."""
+    """Exercise the real SDK turn loop with a local Responses transport."""
 
     @staticmethod
-    def _model(model_config, bodies):
+    def _model(model_config, bodies, *, model_extra=None, intercept=None):
         """A Codex model on a fake transport: the first request calls a tool, later ones answer."""
         import httpx
         from openai import AsyncOpenAI
@@ -1764,6 +1946,8 @@ class TestCodexSystemPromptPlacement:
             body = json.loads(request.content)
             bodies.append(body)
             number = len(bodies)
+            if intercept and (response := intercept(request, number)) is not None:
+                return response
             item = {
                 "id": f"msg_{number}",
                 "type": "message",
@@ -1800,13 +1984,121 @@ class TestCodexSystemPromptPlacement:
             content = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content.encode())
 
-        model = CodexModel(model_config=model_config)
+        model = CodexModel(model_config=model_config, model_extra=model_extra)
         model._async_client = AsyncOpenAI(
             api_key="test",
             base_url=model_config.base_url,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
         )
         return model
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("native_async", [False, True])
+    async def test_refresh_only_failed_turn(self, model_config, external_provider, streaming, native_async):
+        from agents import function_tool
+
+        model_config.api_key = "stale"
+        bodies, sent, executed = [], [], []
+        loop_thread = threading.get_ident()
+
+        @function_tool
+        def probe() -> str:
+            """Record a side effect."""
+            executed.append("called")
+            return "tool finished"
+
+        def intercept(request, number):
+            sent.append((request.headers["authorization"], request.headers["chatgpt-account-id"]))
+            if number == 2:
+                model._async_client.api_key = "another-request"
+                return httpx.Response(401, json={"error": {"message": "expired"}})
+
+        tokens = iter([_jwt("first"), _jwt("second")])
+
+        def get():
+            assert threading.get_ident() != loop_thread
+            return next(tokens)
+
+        def refresh(failed_token):
+            assert threading.get_ident() != loop_thread
+            return _jwt("fresh")
+
+        if native_async:
+            external_provider.aget_access_token = AsyncMock(side_effect=tokens)
+            external_provider.arefresh_access_token = AsyncMock(return_value=_jwt("fresh"))
+        else:
+            external_provider.get_access_token.side_effect = get
+            external_provider.refresh_access_token.side_effect = refresh
+
+        model = self._model(model_config, bodies, model_extra={"llm_connection_id": "remote"}, intercept=intercept)
+        async with model._async_client:
+            if streaming:
+                actions = [action async for action in model.generate_with_tools_stream("hello", tools=[probe])]
+                assert actions[-1].output["raw_output"] == "answer 3"
+            else:
+                result = await model.generate_with_tools("hello", tools=[probe])
+                assert result["content"] == "answer 3"
+        assert executed == ["called"]
+        assert bodies[1] == bodies[2]
+        assert sent == [(f"Bearer {_jwt(account)}", account) for account in ("first", "second", "fresh")]
+        if native_async:
+            external_provider.arefresh_access_token.assert_awaited_once_with(failed_token=_jwt("second"))
+        else:
+            external_provider.refresh_access_token.assert_called_once_with(failed_token=_jwt("second"))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("native_async", [True, False])
+    async def test_provider_refresh_failure_stops_request(self, model_config, external_provider, native_async):
+        external_provider.get_access_token.return_value = "issued"
+        error = RuntimeError("provider unavailable")
+        if native_async:
+            external_provider.arefresh_access_token = AsyncMock(side_effect=error)
+        else:
+            external_provider.refresh_access_token.side_effect = error
+        bodies = []
+        model = self._model(
+            model_config,
+            bodies,
+            model_extra={"llm_connection_id": "remote"},
+            intercept=lambda request, number: httpx.Response(401, json={"error": {"message": "expired"}}),
+        )
+        async with model._async_client:
+            with pytest.raises(DatusException) as exc:
+                await model.generate_with_tools("hello")
+        assert exc.value.code == ErrorCode.MODEL_REQUEST_FAILED
+        assert exc.value.__cause__ is error
+        assert len(bodies) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["static", "external", "local"])
+    @patch("datus.models.codex_model.OAuthManager")
+    async def test_persistent_401_is_bounded(self, oauth, model_config, external_provider, mode):
+        model_config.api_key = "" if mode == "local" else "static"
+        extra = {"llm_connection_id": "remote"} if mode == "external" else {}
+        oauth.return_value.get_access_token.return_value = "local"
+        oauth.return_value.refresh_tokens.return_value = {"access_token": "fresh"}
+        external_provider.get_access_token.return_value = "remote"
+        external_provider.refresh_access_token.return_value = "fresh"
+        bodies = []
+        model = self._model(
+            model_config,
+            bodies,
+            model_extra=extra,
+            intercept=lambda request, number: httpx.Response(401, json={"error": {"message": "expired"}}),
+        )
+        async with model._async_client:
+            with pytest.raises(DatusException) as exc:
+                async for _ in model.generate_with_tools_stream("hello"):
+                    pytest.fail("No output should precede authentication")
+        assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+        assert len(bodies) == (1 if mode == "static" else 2)
+        if mode == "local":
+            oauth.return_value.refresh_tokens.assert_called_once_with(failed_token="local")
+        else:
+            oauth.assert_not_called()
+        expected = [call(failed_token="remote")] if mode == "external" else []
+        assert external_provider.refresh_access_token.call_args_list == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [True, False])
