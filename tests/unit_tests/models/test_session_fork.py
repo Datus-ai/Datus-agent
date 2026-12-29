@@ -13,7 +13,9 @@ from datus.api.services.history_pagination import get_history_content, get_histo
 from datus.models.history_archive import HistoryArchive, HistoryArchiveReadError
 from datus.models.session_fork import ForkPoint, SessionNotReady, fork_session
 from datus.models.session_manager import SessionManager, _open_sqlite
+from datus.utils.result_pagination import SnapshotStore, list_page
 from datus.utils.tool_archive import ToolArchive
+from datus.utils.tool_result_store import ACTIVE_RESULT_STORE, ToolResultStore
 
 
 def turn(n):
@@ -495,6 +497,69 @@ async def test_mid_publication_collision_preserves_competing_file(tmp_path, monk
     assert winner.read_text() == "winner"
     assert manager.list_sessions() == ["source"]
     assert not list(tmp_path.glob(".fork-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("blocks", [False, True])
+async def test_turn_fork_preserves_only_referenced_pagination_snapshots(tmp_path, compact, blocks):
+    manager = SessionManager(session_dir=str(tmp_path))
+    root = Path(manager.session_dir)
+    session = manager.get_session("source")
+    scope = {"policy": "sales"}
+    rows = ["orders", "products"]
+    token = ACTIVE_RESULT_STORE.set(ToolResultStore(SimpleNamespace(dir=root / "source" / "data")))
+    try:
+        store = SnapshotStore()
+        kept = store.save("list_tables", rows, scope, {})
+        later = store.save("list_tables", ["future"], scope, {})
+        first = list_page(rows, kept, 1, 0)
+        output = json.dumps({"success": 1, "result": first})
+        call = {"type": "function_call", "name": "list_tables", "call_id": "a", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "a", "output": output}
+        if blocks:
+            call = {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "name": "list_tables", "id": "a", "input": {}}],
+            }
+            content = [{"type": "text", "text": output}]
+            result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": content}]}
+
+        await session.add_items(
+            [
+                turn(1)[0],
+                call,
+                result,
+                turn(1)[1],
+                turn(2)[0],
+                {"type": "function_call", "name": "list_tables", "call_id": "b", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "b",
+                    "output": {"result": list_page(["future"], later, 1, 0)},
+                },
+                turn(2)[1],
+            ]
+        )
+        if compact:
+            await session.replace_items([{"role": "assistant", "content": "summary"}])
+
+        point = ForkPoint(1, str(uuid.uuid5(uuid.NAMESPACE_URL, "source:1")))
+        fork_session(manager, "source", "copy", "copy", fork_point=point)
+        manager.close_all_sessions()
+        manager.delete_session("source")
+        ACTIVE_RESULT_STORE.set(ToolResultStore(SimpleNamespace(dir=root / "copy" / "data")))
+        copied = SnapshotStore()
+        restored = copied.read(kept, "list_tables", scope, {})
+        assert list_page(restored, kept, 1, first["extra"]["next_offset"])["items"] == ["products"]
+        with pytest.raises(ValueError, match="unavailable"):
+            copied.read(later, "list_tables", scope, {})
+        with pytest.raises(ValueError, match="unavailable"):
+            copied.read(kept, "list_schemas", scope, {})
+        with pytest.raises(ValueError, match="unavailable"):
+            copied.read(kept, "list_tables", {"policy": "other"}, {})
+    finally:
+        ACTIVE_RESULT_STORE.reset(token)
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,8 @@ from datus.models.history_archive import (
 from datus.models.session_manager import SESSION_DISPLAY_NAME_KEY, SessionManager, _open_sqlite
 from datus.models.sqlite_session import SESSION_META_TABLE, SESSION_TITLE_KEY, DatusSQLiteSession
 from datus.schemas.database_context import EXECUTION_CONTEXT_META_KEY
+from datus.utils.result_pagination import SnapshotStore
+from datus.utils.tool_result_store import parse_result
 
 
 class SessionNotReady(ValueError):
@@ -47,8 +49,26 @@ class ForkPoint:
     before: bool = False
 
 
+def _retain_snapshots(output: Any, data_dir: Path, retained: set[Path]) -> None:
+    """Only tool results in the retained prefix can reference native pagination files."""
+    parsed = parse_result(output)
+    if isinstance(parsed, list):
+        for block in parsed:
+            if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text"):
+                _retain_snapshots(block.get("text"), data_dir, retained)
+        return
+    if not isinstance(parsed, dict):
+        return
+
+    body = parse_result(parsed.get("result", parsed))
+    extra = body.get("extra") if isinstance(body, dict) else None
+    snapshot_id = extra.get("snapshot_id") if isinstance(extra, dict) else None
+    if isinstance(snapshot_id, str):
+        retained.add(SnapshotStore.path_for(data_dir, snapshot_id))
+
+
 def _restore_prefix(
-    archive: HistoryArchive, db: sqlite3.Connection, tables: set[str], point: ForkPoint | int
+    archive: HistoryArchive, db: sqlite3.Connection, tables: set[str], point: ForkPoint | int, retained: set[Path]
 ) -> Counter[str]:
     """Replay original rows only. A compact summary can span both sides of the cut.
 
@@ -56,6 +76,7 @@ def _restore_prefix(
     the retained parent results, including a possible initial promptless run.
     """
     sid = archive.session_id
+    data_dir = archive.directory.parent / "data"
     anchor = point if isinstance(point, ForkPoint) else None
     count = point if isinstance(point, int) else point.turn_index - int(point.before)
     if count < 0 or (anchor and anchor.turn_index < 1):
@@ -90,8 +111,11 @@ def _restore_prefix(
             for call, name, output in _tool_events(item):
                 if name is not None:
                     calls[call] = name
-                elif calls.pop(call, None) == "task":
-                    child = task_child_session_id(output, archive_dir=archive.directory.parent / "data")
+                    continue
+
+                _retain_snapshots(output, data_dir, retained)
+                if calls.pop(call, None) == "task":
+                    child = task_child_session_id(output, archive_dir=data_dir)
                     if child == TASK_CHILD_UNAVAILABLE:
                         raise SessionNotReady("Task history unavailable")
                     if child:
@@ -300,7 +324,7 @@ def _copy_database(
     src_dir, dst_dir = source.with_suffix(""), target.with_suffix("")
     if sid in (".", "..") or source.is_symlink() or src_dir.is_symlink():
         raise ValueError("Unsafe session path")
-    retained = set() if point is not None else None
+    retained = None
     children = None
     before = source.stat()
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:  # noqa: TID251
@@ -328,7 +352,8 @@ def _copy_database(
             db.execute(SESSION_META_TABLE)
             archive = HistoryArchive(src, source, sid)
             if point is not None:
-                children = _restore_prefix(archive, db, tables, point)
+                retained = set()
+                children = _restore_prefix(archive, db, tables, point, retained)
             empty = isinstance(point, ForkPoint) and point.before and point.turn_index == 1
             if title is not None and not empty:
                 _check_tail(db, sid)
