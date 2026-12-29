@@ -48,11 +48,16 @@ class SnapshotStore:
         self._snapshots: dict[str, dict] = {}
 
     @staticmethod
+    def path_for(data_dir: Path, snapshot_id: str) -> Path:
+        """Locate a snapshot in an explicit session without changing the active store."""
+        return data_dir / "result_snapshots" / f"{scope_digest(snapshot_id)}.json"
+
+    @staticmethod
     def _path(snapshot_id: str) -> Path | None:
         active = ACTIVE_RESULT_STORE.get()
         if active is None:
             return None
-        return active.root.parent / "result_snapshots" / f"{scope_digest(snapshot_id)}.json"
+        return SnapshotStore.path_for(active.root.parent, snapshot_id)
 
     def save(self, tool: str, payload: Any, scope: Any, query: dict) -> str:
         snapshot_id = "snapshot:" + secrets.token_hex(16)
