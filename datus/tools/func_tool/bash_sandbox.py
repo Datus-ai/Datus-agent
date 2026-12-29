@@ -28,17 +28,28 @@ explicit allowlists only, minimal child environment). Network stays shared
 unless ``deny_network`` is set.
 """
 
+import hashlib
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 logger = get_logger(__name__)
 
@@ -241,6 +252,124 @@ class SandboxPolicy:
     # Cut network access: bwrap ``--unshare-net`` / Seatbelt ``deny network*``
     # (the latter also covers unix-domain sockets).
     deny_network: bool = False
+    session_tmp_dir: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.session_tmp_dir is None:
+            return
+        # Check the final grants even when a caller constructs the policy directly.
+        scratch = Path(self.session_tmp_dir)
+        tmp = Path("/tmp")
+        real_tmp = tmp.resolve()
+        for root in self.readable_roots:
+            if tmp.is_relative_to(root) or real_tmp.is_relative_to(root):
+                raise SandboxUnavailableError(f"Read-only root covers private /tmp: {root}")
+            if scratch.is_relative_to(root):
+                raise SandboxUnavailableError("Session scratch must be outside shared readable roots")
+
+
+_last_cleanup: Dict[Path, float] = {}
+
+
+@contextmanager
+def _session_lock(root: Path, *, cleanup: bool = False) -> Iterator[bool]:
+    """Allow concurrent activations, but only sweep when no activation is in flight."""
+    if fcntl is None:
+        yield not cleanup
+        return
+    fd = os.open(root / ".cleanup.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise PermissionError("Unsafe session scratch lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if cleanup else fcntl.LOCK_SH)
+        except BlockingIOError:
+            if not cleanup:
+                raise
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _clean_stale_sessions(root: Path, active: Path) -> None:
+    """Only sweep our own directory names, at most once per hour per process."""
+    now = time.monotonic()
+    if now - _last_cleanup.get(root, -3600) < 3600 or not shutil.rmtree.avoids_symlink_attacks:
+        return
+    with _session_lock(root, cleanup=True) as acquired:
+        if not acquired:
+            return
+        _last_cleanup[root] = now
+        cutoff = time.time() - 86400
+        for child in root.iterdir():
+            if child == active or not re.fullmatch("[0-9a-f]{64}", child.name):
+                continue
+            try:
+                info = child.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                    shutil.rmtree(child)
+            except OSError as exc:
+                logger.debug("Skipping stale session scratch directory: %s", exc)
+
+
+def _under_system_read_root(path: Path) -> bool:
+    if sys.platform == "darwin":
+        roots = _MACOS_SYSTEM_READ_ROOTS
+    elif sys.platform.startswith("linux"):
+        roots = _LINUX_SYSTEM_READ_DIRS
+    else:
+        return False
+    return any(path.is_relative_to(os.path.realpath(root)) for root in roots)
+
+
+def session_tmp_dir(project_root: Path, session_dir: Path, session_id: str) -> Path:
+    """The session store contributes identity only. Never place scratch files there."""
+    override = os.environ.get("DATUS_SESSION_SCRATCH_ROOT")
+    uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+    root = Path(override) if override else Path(tempfile.gettempdir()) / f"datus-session-tmp-{uid}"
+    if not root.is_absolute():
+        raise PermissionError("Session scratch root must be absolute")
+    root = root.parent.resolve() / root.name
+    if _under_system_read_root(root):
+        raise PermissionError("Session scratch must be outside system read roots")
+    session_dir = session_dir.expanduser().resolve(strict=False)
+    if root.is_relative_to(session_dir):
+        raise PermissionError("Session scratch must be outside session storage")
+    key = "\0".join((str(project_root.expanduser().resolve()), str(session_dir), session_id))
+    scratch = root / hashlib.sha256(key.encode()).hexdigest()
+
+    def ensure_directory(directory: Path) -> None:
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (0o077 if directory == scratch else 0o022)
+        ):
+            raise PermissionError("Unsafe session scratch directory")
+
+    ensure_directory(root)
+    with _session_lock(root):
+        ensure_directory(scratch)
+        # Directory activity cannot be redirected via a user-created marker symlink.
+        os.utime(scratch, follow_symlinks=False)
+    _clean_stale_sessions(root, scratch)
+    return scratch
+
+
+def trusted_datus_cli() -> Optional[Path]:
+    """Use the interpreter's own console script, never an arbitrary PATH match."""
+    if sys.executable:
+        entry = Path(sys.executable).with_name("datus")
+        if entry.is_absolute() and entry.is_file() and os.access(entry, os.X_OK):
+            return entry
+    return None
 
 
 def _normalize_roots(candidates: Sequence[Any]) -> List[str]:
@@ -261,12 +390,13 @@ def build_policy(
     dynamic_write_dirs: Sequence[Any] = (),
     extra_read_dirs: Sequence[str] = (),
     runtime_read_dirs: Sequence[str] = (),
+    session_tmp_dir: Optional[Path] = None,
 ) -> SandboxPolicy:
     """Merge defaults, configuration and per-call dirs into a resolved policy.
 
     Writable: workspace root, per-call dynamic dirs (session output dir), the
-    process tmp dir plus ``/tmp`` / ``/var/tmp`` (realpath'd — ``/private/*``
-    on macOS), and ``settings.allow_write``.
+    private session scratch directory and ``settings.allow_write``. Without
+    a session, retain the process temp directory and platform tmp defaults.
 
     Readable: the python interpreter prefixes (the ``python`` shim in
     ``BashTool._shell_prefix`` points at ``sys.executable``, whose venv often
@@ -291,21 +421,41 @@ def build_policy(
     if settings.is_strict:
         dynamic_write_dirs = ()
         extra_read_dirs = ()
-    writable = _normalize_roots(
-        [
-            workspace_root,
-            *dynamic_write_dirs,
-            tempfile.gettempdir(),
-            "/tmp",
-            "/var/tmp",
-            *settings.allow_write,
-        ]
-    )
+    from datus.tools.func_tool.fs_path_policy import _builtin_skills_root
+
+    writable = _normalize_roots([workspace_root, *dynamic_write_dirs, *settings.allow_write])
+    scratch = None
+    if session_tmp_dir is not None:
+        if not stat.S_ISDIR(session_tmp_dir.lstat().st_mode):
+            raise SandboxUnavailableError("Invalid session scratch directory")
+        scratch = str(session_tmp_dir.resolve())
+        if _under_system_read_root(Path(scratch)):
+            raise SandboxUnavailableError("Session scratch must be outside system read roots")
+        if any(Path(scratch).is_relative_to(root) for root in writable):
+            raise SandboxUnavailableError("Session scratch must be outside shared writable roots")
+        writable.append(scratch)
+    else:
+        writable = _normalize_roots([*writable, tempfile.gettempdir(), *_BWRAP_TMPFS_DIRS])
+
+    # Exact duplicates are intentional (e.g. Airflow DAG folders). A writable
+    # ancestor would silently override a narrower explicit read-only grant.
+    # Check missing paths too: a command could create them under the writable ancestor.
+    write_grants = set(writable) | {os.path.realpath(os.path.expanduser(str(p))) for p in settings.allow_write if p}
+    explicit_reads = []
+    for raw in settings.allow_read:
+        if not raw:
+            continue
+        root = os.path.realpath(os.path.expanduser(str(raw)))
+        if root not in write_grants and any(Path(root).is_relative_to(parent) for parent in writable):
+            raise SandboxUnavailableError(f"Explicit read-only root nested under a writable root: {root}")
+        explicit_reads.append(root)
+    runtime = [sys.prefix, sys.base_prefix]
+    for path in (_builtin_skills_root(), trusted_datus_cli()):
+        if path and not any(path.is_relative_to(prefix) for prefix in runtime):
+            runtime.append(str(path))
     readable = [
         root
-        for root in _normalize_roots(
-            [sys.prefix, sys.base_prefix, *extra_read_dirs, *runtime_read_dirs, *settings.allow_read]
-        )
+        for root in _normalize_roots([*runtime, *extra_read_dirs, *runtime_read_dirs, *explicit_reads])
         if root not in writable
     ]
     return SandboxPolicy(
@@ -313,6 +463,7 @@ def build_policy(
         writable_roots=tuple(writable),
         readable_roots=tuple(readable),
         deny_network=settings.deny_network,
+        session_tmp_dir=scratch,
     )
 
 
@@ -379,6 +530,10 @@ def _reset_detection_cache() -> None:
     _mechanism_cache = _UNSET
 
 
+def maps_virtual_tmp(scratch: Optional[Path]) -> bool:
+    return scratch is not None and detect_mechanism() == MECHANISM_BWRAP
+
+
 def is_available() -> bool:
     return detect_mechanism() is not None
 
@@ -443,6 +598,15 @@ def build_seatbelt_profile(policy: SandboxPolicy) -> str:
         f"{_sb_filters(read_subpaths, _MACOS_READ_LITERALS)}\n"
         "  )))\n"
     )
+    for root in policy.readable_roots:
+        if any(Path(root).is_relative_to(parent) for parent in policy.writable_roots):
+            # A more specific write grant (e.g. session output under datus home)
+            # still wins. This mirrors bwrap's ancestor-first mount order.
+            children = [path for path in policy.writable_roots if Path(path).is_relative_to(root)]
+            rule = f"(subpath {_sb_quote(root)})"
+            if children:
+                rule = f"(require-all {rule} (require-not (require-any {_sb_filters(children)})))"
+            profile += f"(deny file-write* {rule})\n"
     if policy.deny_network:
         profile += "(deny network*)\n"
     return profile
@@ -467,12 +631,20 @@ def _mount_args_for_system_dir(path: str) -> List[str]:
     return []
 
 
+@lru_cache(maxsize=1)
+def _supports_tmpfs_size(bwrap: str) -> bool:
+    try:
+        help_text = subprocess.check_output([bwrap, "--help"], timeout=_PROBE_TIMEOUT)
+        return b"--size " in help_text
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def build_bwrap_prefix(policy: SandboxPolicy) -> List[str]:
     """Build the ``bwrap ...`` argv prefix implementing the policy.
 
-    Mount order matters — later mounts shadow earlier ones — so read-only
-    binds come first and writable binds last (e.g. the session output dir
-    stays writable underneath the read-only datus home). Network is left
+    Mount order matters: mount ancestors before descendants so the session
+    output dir stays writable underneath the read-only datus home. Network is left
     shared and the host pid namespace is kept so ``killpg`` from
     ``BashTool._kill_process_tree`` still reaches every child.
     """
@@ -485,14 +657,22 @@ def build_bwrap_prefix(policy: SandboxPolicy) -> List[str]:
     for system_dir in _LINUX_SYSTEM_READ_DIRS:
         args.extend(_mount_args_for_system_dir(system_dir))
     args.extend(["--proc", "/proc", "--dev", "/dev"])
-    for tmp_dir in _BWRAP_TMPFS_DIRS:
-        args.extend(["--tmpfs", tmp_dir])
-    for readable in policy.readable_roots:
-        args.extend(["--ro-bind", readable, readable])
+    if policy.session_tmp_dir:
+        args.extend(["--bind", policy.session_tmp_dir, "/tmp"])
+        if _supports_tmpfs_size(bwrap):
+            args.extend(["--size", str(64 * 1024 * 1024)])
+    else:
+        args.extend(["--tmpfs", "/tmp"])
+    args.extend(["--tmpfs", "/var/tmp"])
+    # A worktree may contain its venv or the packaged skills themselves.
+    # Stable ordering keeps read binds first at equal depth.
+    mounts = [("--ro-bind", root) for root in policy.readable_roots]
     for writable in policy.writable_roots:
-        if writable in _BWRAP_TMPFS_DIRS:
+        if writable in _BWRAP_TMPFS_DIRS or writable == policy.session_tmp_dir:
             continue
-        args.extend(["--bind", writable, writable])
+        mounts.append(("--bind", writable))
+    for flag, root in sorted(mounts, key=lambda item: len(Path(item[1]).parts)):
+        args.extend([flag, root, root])
     args.extend(["--chdir", policy.cwd])
     return args
 

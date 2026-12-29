@@ -12,6 +12,7 @@ bubblewrap) — the pure argv/profile generation logic is covered by
 ``tests/unit_tests/tools/func_tool/test_bash_sandbox.py`` on every platform.
 """
 
+import shlex
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,41 @@ class TestBashToolFullChain:
         result = self._tool(workspace).bash('f=$(mktemp) && echo scratch > "$f" && cat "$f" && rm -f "$f"')
         assert result.success == 1, result.error
         assert "scratch" in result.result
+
+        from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+
+        scratch = workspace.parent / "session"
+        scratch.mkdir(mode=0o700)
+        shell = BashTool(
+            str(workspace),
+            ["*"],
+            sandbox_settings=SandboxSettings(enabled=True, mode="strict"),
+            session_tmp_dir_provider=lambda: scratch,
+        )
+        files = FilesystemFuncTool(root_path=str(workspace), strict=True, session_tmp_dir_provider=lambda: scratch)
+        written = shell.bash('echo from-shell > "$TMPDIR/note" && echo "$TMPDIR/note"')
+        assert written.success == 1, written.error
+        logical = written.result.strip()
+        assert files.read_file(logical).result == "from-shell\n"
+        assert files.edit_file(logical, "from-shell", "from-files").success == 1
+        assert shell.bash('cat "$TMPDIR/note"').result.strip() == "from-files"
+
+    def test_session_cannot_list_or_read_sibling_scratch(self, workspace, tmp_path, monkeypatch):
+        root = tmp_path / "sessions"
+        monkeypatch.setenv("DATUS_SESSION_SCRATCH_ROOT", str(root))
+        first = bash_sandbox.session_tmp_dir(workspace, tmp_path / "storage", "first")
+        second = bash_sandbox.session_tmp_dir(workspace, tmp_path / "storage", "second")
+        (first / "marker").write_text("first")
+        (second / "marker").write_text("second")
+        settings = SandboxSettings(enabled=True, mode="strict")
+        shell = BashTool(str(workspace), ["*"], sandbox_settings=settings, session_tmp_dir_provider=lambda: first)
+        assert shell.bash('cat "$TMPDIR/marker"').result.strip() == "first"
+        sibling = shlex.quote(str(second))
+        assert shell.bash(f"ls {sibling}").success == 0
+        assert shell.bash(f"cat {sibling}/marker").success == 0
+        settings.allow_read = [str(root)]
+        denied = shell.bash(f"cat {sibling}/marker")
+        assert denied.success == 0 and "Sandbox wrapping failed" in denied.error
 
 
 @pytest.fixture

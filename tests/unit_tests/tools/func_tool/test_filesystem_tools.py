@@ -1117,3 +1117,211 @@ class TestConcurrentMutationsDoNotLoseUpdates:
         with path_mutation_lock(target):
             gc.collect()
             assert str(target.resolve()) in artifact_file._ARTIFACT_LOCKS
+
+
+@pytest.fixture
+def scratch_tool(tmp_path):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    return FilesystemFuncTool(
+        root_path=str(workspace), strict=True, session_tmp_dir=scratch, map_virtual_tmp=True
+    ), scratch
+
+
+def test_project_walk_does_not_follow_links_into_scratch(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "note.txt").write_text("needle")
+    (tool.workspace_root / "linked").symlink_to(scratch)
+    assert tool.glob("**/*.txt", ".").result["files"] == []
+    assert tool.grep("needle", ".").result["matches"] == []
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == ["/tmp/note.txt"]
+
+
+def test_session_tmp_round_trip(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch.parent / ".gitignore").write_text("*.txt\n")
+    path = "/tmp/sub/file.txt"
+    assert tool.write_file(path, "needle").success == 1
+    assert (scratch / "sub/file.txt").read_text() == "needle"
+    assert tool.read_file(path).result == "needle"
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == [path]
+    assert tool.grep("needle", "/tmp/sub").result["matches"] == [{"file": path, "line": 1, "content": "needle"}]
+    assert tool.grep("needle", path).result["matches"][0]["file"] == path
+    assert tool.edit_file(path, "needle", "changed").success == 1
+    assert tool.read_file(path, limit=1).result == "1: changed"
+    assert tool.delete_file(path).success == 1
+    assert not (scratch / "sub/file.txt").exists()
+    assert tool.glob("*.txt", "/tmp").result["searched_path"] == "/tmp"
+    error = tool.grep("needle", path).error
+    assert path in error and str(scratch) not in error
+
+
+@pytest.mark.parametrize("kind", ["passwd", "workspace", "parent", "fifo", "inside"])
+def test_scratch_links_and_special_files_rejected(scratch_tool, kind):
+    import os
+
+    tool, scratch = scratch_tool
+    private = tool.workspace_root / "private"
+    private.write_text("secret")
+    link = scratch / "leak"
+    if kind == "fifo":
+        os.mkfifo(link)
+    elif kind == "inside":
+        (scratch / "own").write_text("local")
+        link.symlink_to(scratch / "own")
+    else:
+        link.symlink_to({"passwd": Path("/etc/passwd"), "workspace": private, "parent": private.parent}[kind])
+    suffix = "leak/private" if kind == "parent" else "leak"
+    for path in ("/tmp/" + suffix, str(scratch / suffix)):
+        results = [tool.read_file(path), tool.read_image(path), tool.grep(".", path), tool.glob("*", path)]
+        if kind != "passwd":
+            results.extend(
+                [tool.write_file(path, "bad"), tool.edit_file(path, "secret", "bad"), tool.delete_file(path)]
+            )
+        for result in results:
+            assert result.success == 0 and "/tmp/" + suffix in result.error
+            assert str(scratch) not in result.error
+    assert private.read_text() == "secret"
+    assert not any("leak" in name for name in tool.glob("**/*", "/tmp").result["files"])
+    assert tool.grep("secret", "/tmp").result["matches"] == []
+
+
+def test_session_tmp_respects_read_only_nodes(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "test").write_text("original")
+    tool.read_only = True
+    assert tool.read_file("/tmp/test").result == "original"
+    assert tool.write_file("/tmp/test", "new").success == 0
+    assert tool.edit_file("/tmp/test", "original", "new").success == 0
+    assert tool.delete_file("/tmp/test").success == 0
+    assert (scratch / "test").read_text() == "original"
+
+
+def test_scratch_walk_uses_only_local_regular_ignore_files(scratch_tool):
+    tool, scratch = scratch_tool
+    folder = scratch / "a/b/c"
+    folder.mkdir(parents=True)
+    (folder / "found.txt").write_text("hit")
+    (folder / "ignore.txt").write_text("hit")
+    (scratch / ".gitignore").write_text("ignore.txt\n")
+    (scratch.parent / ".gitignore").write_text("*.txt\n")
+    (folder / ".gitignore").symlink_to(scratch.parent / ".gitignore")
+    assert tool.glob("*.txt", "/tmp/a/b/c").result["files"] == ["/tmp/a/b/c/found.txt"]
+    assert tool.grep("hit", "/tmp", include="*.txt").result["matches"] == [
+        {"file": "/tmp/a/b/c/found.txt", "line": 1, "content": "hit"}
+    ]
+
+
+def test_scratch_crlf_read_can_be_used_for_edit(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "file.txt").write_bytes(b"alpha\r\nbeta\r\n")
+    path = "/tmp/file.txt"
+    content = tool.read_file(path).result
+    assert content == "alpha\nbeta\n"
+    assert tool.edit_file(path, content, "updated\n").success == 1
+    assert (scratch / "file.txt").read_bytes() == b"updated\n"
+
+
+def test_scratch_read_and_grep_bound_growth_after_stat(scratch_tool, monkeypatch):
+    from contextlib import contextmanager
+
+    from datus.tools.func_tool.filesystem_tools import _ScratchFile
+
+    tool, scratch = scratch_tool
+    tool.config.max_file_size = 3
+    target = scratch / "file.txt"
+    target.write_text("hit")
+    assert tool.read_file("/tmp/file.txt").result == "hit"
+    original_open = _ScratchFile.open
+    bytes_read = []
+
+    @contextmanager
+    def grow_before_open(self, *args, **kwargs):
+        target.write_text("hit" * 100)
+        with original_open(self, *args, **kwargs) as stream:
+            yield stream
+            bytes_read.append(stream.tell())
+
+    monkeypatch.setattr(_ScratchFile, "open", grow_before_open)
+    result = tool.read_file("/tmp/file.txt")
+    assert result.success == 0 and "File too large" in result.error
+    target.write_text("hit")
+    assert tool.grep("hit", "/tmp").result["matches"] == []
+    assert bytes_read == [4, 4]
+
+
+@pytest.mark.parametrize("method,args", [("write_file", ("new",)), ("edit_file", ("old", "new")), ("delete_file", ())])
+def test_scratch_mutations_wait_for_shared_path_lock(scratch_tool, method, args):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from datus.storage.semantic_model.artifact_file import path_mutation_lock
+
+    tool, scratch = scratch_tool
+    target = scratch / "file.txt"
+    target.write_text("old")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with path_mutation_lock(target):
+            pending = pool.submit(getattr(tool, method), "/tmp/file.txt", *args)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.2)
+            assert target.read_text() == "old"
+        assert pending.result(timeout=5).success == 1
+
+
+def test_scratch_walk_skips_unreadable_descendants_only(scratch_tool, monkeypatch):
+    import os
+
+    tool, scratch = scratch_tool
+    (scratch / "blocked").mkdir()
+    (scratch / "readable").mkdir()
+    (scratch / "readable/hit.txt").write_text("hit")
+    original_open = os.open
+
+    def deny_blocked(path, flags, *args, **kwargs):
+        if path == "blocked":
+            raise PermissionError(path)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_blocked)
+    result = tool.glob("**/*.txt", "/tmp")
+    assert result.success == 1 and result.result["files"] == ["/tmp/readable/hit.txt"]
+    assert tool.grep("hit", "/tmp").result["matches"][0]["file"] == "/tmp/readable/hit.txt"
+    assert tool.glob("*.txt", "/tmp/blocked").success == 0
+    assert tool.grep("hit", "/tmp/blocked").success == 0
+
+
+def test_scratch_glob_non_directory_prefix_returns_no_matches(scratch_tool):
+    tool, scratch = scratch_tool
+    (scratch / "file").write_text("text")
+    for prefix in ("missing", "file"):
+        result = tool.glob(f"{prefix}/*.txt", "/tmp")
+        assert result.success == 1 and result.result["files"] == []
+
+
+def test_scratch_results_round_trip_when_alias_hits_scratch_root(tmp_path):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s-") as directory:
+        scratch = Path(directory)
+        nested = scratch / scratch.name / "note.txt"
+        nested.parent.mkdir()
+        (scratch / "note.txt").write_text("outer note")
+        nested.write_text("inner note")
+        tool = FilesystemFuncTool(root_path=str(tmp_path), session_tmp_dir=scratch, map_virtual_tmp=True)
+        expected = {"/tmp/note.txt": "outer note", str(nested): "inner note"}
+        files = tool.glob("**/*.txt", "/tmp").result["files"]
+        assert {path: tool.read_file(path).result for path in files} == expected
+        assert {m["file"]: m["content"] for m in tool.grep("note", "/tmp").result["matches"]} == expected
+
+
+def test_scratch_results_round_trip_under_shadowed_mount(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    tool = FilesystemFuncTool(root_path="/tmp/datus-mount-test", session_tmp_dir=scratch, map_virtual_tmp=True)
+    host = str(scratch / "datus-mount-test/note.txt")
+    assert tool.write_file(host, "needle").result == f"File written successfully: {host}"
+    assert tool.glob("**/*.txt", "/tmp").result["files"] == [host]
+    assert tool.grep("needle", "/tmp").result["matches"] == [{"file": host, "line": 1, "content": "needle"}]
+    assert tool.read_file(host).result == "needle"

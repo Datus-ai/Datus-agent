@@ -121,6 +121,7 @@ class BashTool:
         sandbox_settings: Optional[bash_sandbox.SandboxSettings] = None,
         sandbox_read_dirs: Optional[List[str]] = None,
         execution_context_provider: Optional[Callable[[str], Optional[BashExecutionContext]]] = None,
+        session_tmp_dir_provider: Optional[Callable[[], Optional[Path]]] = None,
     ):
         """Initialize the bash tool.
 
@@ -141,6 +142,8 @@ class BashTool:
                 returns ``None``), output is captured in memory and truncated
                 at :data:`MAX_OUTPUT_SIZE` — the general-purpose fallback used
                 by MCP / standalone callers and tests.
+            session_tmp_dir_provider: Resolve the current session's private local
+                scratch directory at invocation time, only for sandboxed calls.
             sandbox_settings: Optional OS-sandbox settings SHARED with
                 ``AgentConfig`` — ``enabled`` is re-read on every call so
                 ``/sandbox on|off`` takes effect immediately. ``None`` means
@@ -159,6 +162,7 @@ class BashTool:
         self.extra_env = dict(extra_env) if extra_env else {}
         self.identity = identity
         self._output_dir_provider = output_dir_provider
+        self.session_tmp_dir_provider = session_tmp_dir_provider
         self.sandbox_settings = sandbox_settings
         self.sandbox_read_dirs = list(sandbox_read_dirs) if sandbox_read_dirs else []
         self.execution_context_provider = execution_context_provider
@@ -195,10 +199,6 @@ class BashTool:
         use absolute paths instead of relying on ``cd``. Commands cannot read
         stdin (it is closed), so interactive prompts / ``read`` return EOF
         immediately rather than hanging.
-
-        Do not rely on ``/tmp`` to preserve files between calls or make them
-        accessible to ``read_file``. Save intermediate files you need again
-        in the current writable working directory.
 
         Use ``python`` for Python checks: it uses the same interpreter as Datus,
         including its installed packages. ``python3`` resolves through PATH and
@@ -266,7 +266,7 @@ class BashTool:
         runtime_read_dirs = execution_context.sandbox_read_dirs if execution_context is not None else []
 
         try:
-            argv = self._build_spawn_argv(spawn_command)
+            argv = self._build_spawn_argv(spawn_command, sandbox_active=sandbox_active)
         except ValueError as e:
             return FuncToolResult(success=0, error=f"Invalid command syntax: {e}")
 
@@ -274,15 +274,20 @@ class BashTool:
         output_dir = self._resolve_output_dir()
         policy = None
         if sandbox_active:
-            policy = bash_sandbox.build_policy(
-                sandbox_settings,
-                workspace_root=self.workspace_root,
-                extra_read_dirs=self.sandbox_read_dirs,
-                runtime_read_dirs=runtime_read_dirs,
-            )
             try:
+                scratch = self.session_tmp_dir_provider() if self.session_tmp_dir_provider else None
+                policy = bash_sandbox.build_policy(
+                    sandbox_settings,
+                    workspace_root=self.workspace_root,
+                    extra_read_dirs=self.sandbox_read_dirs,
+                    runtime_read_dirs=runtime_read_dirs,
+                    session_tmp_dir=scratch,
+                )
+                if policy.session_tmp_dir:
+                    virtual = bash_sandbox.detect_mechanism() == bash_sandbox.MECHANISM_BWRAP
+                    invocation_env = {**(invocation_env or {}), "TMPDIR": "/tmp" if virtual else policy.session_tmp_dir}
                 argv = bash_sandbox.wrap_argv(argv, policy)
-            except bash_sandbox.SandboxUnavailableError as e:
+            except (bash_sandbox.SandboxUnavailableError, OSError) as e:
                 return FuncToolResult(success=0, error=f"Sandbox wrapping failed; command NOT executed: {e}")
         try:
             env = self._get_safe_env(invocation_env, strict=sandbox_active and sandbox_settings.is_strict)
@@ -317,7 +322,7 @@ class BashTool:
             cls._bash_path_resolved = True
         return cls._bash_path_cache
 
-    def _shell_prefix(self) -> str:
+    def _shell_prefix(self, *, sandbox_active: bool) -> str:
         """Hardening prefix prepended to every ``bash -c`` command.
 
         - ``shopt -u extglob``: disable extended globs so a malicious filename
@@ -341,9 +346,11 @@ class BashTool:
         py = sys.executable or shutil.which("python3")
         if py:
             parts.append(f'python() {{ {shlex.quote(py)} "$@"; }}')
+        if sandbox_active and (cli := bash_sandbox.trusted_datus_cli()):
+            parts.append(f'datus() {{ {shlex.quote(str(cli))} "$@"; }}')
         return "; ".join(parts) + "; "
 
-    def _build_spawn_argv(self, command: str) -> List[str]:
+    def _build_spawn_argv(self, command: str, *, sandbox_active: bool) -> List[str]:
         """Build the argv to spawn for ``command``.
 
         Real-shell path: ``[bash, -c, <prefix><command>]``. Falls back to the
@@ -353,7 +360,7 @@ class BashTool:
         """
         bash_path = self._resolve_bash()
         if bash_path:
-            return [bash_path, "-c", self._shell_prefix() + command]
+            return [bash_path, "-c", self._shell_prefix(sandbox_active=sandbox_active) + command]
 
         # Legacy fallback: no shell interpretation.
         argv = shlex.split(command)
@@ -706,6 +713,31 @@ class BashTool:
             env.update(invocation_env)
         return env
 
+    def _temporary_file_guidance(self) -> str:
+        warning = (
+            "Do not rely on ``/tmp`` to preserve files between calls or make them accessible to ``read_file``. "
+            "Save intermediate files you need again in the current writable working directory."
+        )
+        if not self.sandbox_settings or not self.sandbox_settings.enabled or self.session_tmp_dir_provider is None:
+            return warning
+        mechanism = bash_sandbox.detect_mechanism()
+        if mechanism not in (bash_sandbox.MECHANISM_BWRAP, bash_sandbox.MECHANISM_SEATBELT):
+            return warning
+        try:
+            if self.session_tmp_dir_provider() is None:
+                return warning
+        except OSError:
+            return warning
+        seatbelt = mechanism == bash_sandbox.MECHANISM_SEATBELT
+        location = "$TMPDIR" if seatbelt else "/tmp"
+        guidance = (
+            f"Files in ``{location}`` persist across bash calls in the same session and are accessible "
+            "via ``read_file``, ``glob``, and ``grep``."
+        )
+        if seatbelt:
+            guidance += " Host ``/tmp`` is separate. Use the expanded ``$TMPDIR`` path with file tools."
+        return guidance
+
     def available_tools(self) -> List[Tool]:
         """Return the tools provided by this class.
 
@@ -719,6 +751,7 @@ class BashTool:
         if not self.allowed_patterns:
             return []
         tool = trans_to_function_tool(self.bash)
+        tool.description += f"\n\n{self._temporary_file_guidance()}"
         if "*" not in self.allowed_patterns:
             tool.description = (
                 f"{tool.description}\n\nRestricted mode: only commands matching these patterns "

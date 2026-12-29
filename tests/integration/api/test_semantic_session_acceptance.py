@@ -9,6 +9,8 @@ import sqlite3
 
 import pytest
 
+from datus.tools.func_tool.fs_path_policy import PathZone
+from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.func_tool.semantic_tools import SemanticTools
 from datus.utils.query_result_text import parse_query_result_text
 from tests.helpers.product_acceptance import answer, tool_call
@@ -138,3 +140,16 @@ async def test_http_semantic_generation_finishes_and_releases_session(
     assert next_task.status == "completed"
     assert next_task.node is None
     assert not manager.has_active_tasks()
+
+    scratch = resource_project.root / sid
+    scratch.mkdir()
+    reference = scratch / "input.yml"
+    reference.write_text("name: orders")
+    files = SemanticModelFilesystemTools(
+        root_path=str(config.path_manager.project_root), session_tmp_dir=scratch, strict=True
+    )
+    resolved = files.workspace.resolve_path(str(reference))
+    assert resolved.zone == PathZone.SESSION_TMP and resolved.read_only is True
+    refused = files.edit_file(str(reference), "orders", "rewritten")
+    assert refused.success == 0 and "Read-only" in refused.error
+    assert files.read_file(str(reference)).result == "name: orders"

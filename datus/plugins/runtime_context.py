@@ -410,8 +410,8 @@ def _resolve_profile_delegates(
 def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[PreparedPluginInvocation]:
     """Prepare a managed ``datus <plugin>`` command.
 
-    Any shell command shape is accepted as long as the single plugin CLI
-    invocation sits at a top-level command position: pipelines, redirections,
+    Any shell command shape is accepted as long as each plugin CLI invocation shares
+    the same runtime and sits at a top-level command position: pipelines, redirections,
     ``;``/``&&``/``||``/newline lists, ``(...)``/``{...}`` groupings, heredocs
     and expansions all keep their original text.
 
@@ -451,18 +451,24 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
         if argv and Path(argv[0]).name == "datus":
             plugin_invocations.append((word_offset, argv))
         elif any(Path(token).name == "datus" for token in argv):
-            if argv[0] in ("cd", "ls", "grep"):
+            if argv[0] in ("cd", "ls", "grep", "which", "type", "file", "stat") or (
+                argv[0] == "command" and argv[1] in ("-v", "-V")
+            ):
                 directory_commands.append(word_offset)
                 continue
-            if argv[0] in ("/bin/ls", "/usr/bin/ls", "/bin/grep", "/usr/bin/grep"):
+            if re.fullmatch(r"/(?:usr/)?bin/(?:ls|grep|which|file|stat)", argv[0]):
                 continue
             raise PluginRuntimeContextError(
                 "Managed plugin commands must invoke `datus` directly as the command word, "
                 "not through a wrapper such as `timeout`, `env`, `xargs` or `sh -c`"
             )
 
-    if len(plugin_invocations) > 1:
-        raise PluginRuntimeContextError("A managed Bash command may invoke only one plugin CLI")
+    # Resolve every command before sharing any capability. Core help needs none.
+    runtimes = {
+        offset: runtime
+        for offset, argv in plugin_invocations
+        if (runtime := _runtime_for_plugin_argv(argv, agent_config)) is not None
+    }
 
     # Keep offsets relative to the original command, including its redirections
     # and quoting. Apply all prefixes from right to left once they are known.
@@ -474,23 +480,25 @@ def prepare_plugin_invocation(command: str, agent_config: Any) -> Optional[Prepa
         guard = f"__datus_directory_cmd_{uuid.uuid4().hex}"
         prologue = guard + _DIRECTORY_COMMAND_FUNCTION
         prefixes.update((offset, guard + " ") for offset in directory_commands)
-    if plugin_invocations:
-        offset, argv = plugin_invocations[0]
-        runtime = _runtime_for_plugin_argv(argv, agent_config)
-        if runtime is not None:
-            # Only the plugin receives the runtime context. Sibling commands
-            # must not inherit it from the shell's initial environment.
+    if runtimes:
+        runtime = next(iter(runtimes.values()))
+        encoded = runtime.encode()
+        if any(other is not runtime and other.encode() != encoded for other in runtimes.values()):
+            raise PluginRuntimeContextError("Managed invocations must use the same plugin and runtime profile")
+        # Only the plugin receives the runtime context. Sibling commands
+        # must not inherit it from the shell's initial environment.
+        internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
+        while internal_var in command:
             internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
-            while internal_var in command:
-                internal_var = f"__datus_plugin_ctx_{uuid.uuid4().hex}"
-            prologue += f'{internal_var}="${{{RUNTIME_CONTEXT_ENV}}}"; unset {RUNTIME_CONTEXT_ENV}; '
+        prologue += f'{internal_var}="${{{RUNTIME_CONTEXT_ENV}}}"; unset {RUNTIME_CONTEXT_ENV}; '
+        for offset in runtimes:
             prefixes[offset] = f'{RUNTIME_CONTEXT_ENV}="${{{internal_var}}}" '
-            env[RUNTIME_CONTEXT_ENV] = runtime.encode()
-            if runtime.plugin_path:
-                read_dirs.append(runtime.plugin_path)
-            for target in runtime.delegates.values():
-                if target.plugin_path and target.plugin_path not in read_dirs:
-                    read_dirs.append(target.plugin_path)
+        env[RUNTIME_CONTEXT_ENV] = encoded
+        if runtime.plugin_path:
+            read_dirs.append(runtime.plugin_path)
+        for target in runtime.delegates.values():
+            if target.plugin_path and target.plugin_path not in read_dirs:
+                read_dirs.append(target.plugin_path)
 
     if not prefixes:
         return None
@@ -506,12 +514,15 @@ _DIRECTORY_COMMAND_FUNCTION = r"""() {
     local program="$1" path
     shift
     case "$program" in
-        cd)
-            if [[ $(builtin type -t cd) == builtin ]]; then
-                builtin cd "$@"
+        cd|type|command)
+            if [[ "$program" == command && "$1" != -v && "$1" != -V ]]; then
+                return 126
+            fi
+            if [[ $(builtin type -t "$program") == builtin ]]; then
+                builtin "$program" "$@"
                 return
             fi ;;
-        ls|grep)
+        ls|grep|which|file|stat)
             path=$(builtin type -p -- "$program")
             case "$path" in
                 "/bin/$program"|"/usr/bin/$program") builtin command "$path" "$@"; return ;;
