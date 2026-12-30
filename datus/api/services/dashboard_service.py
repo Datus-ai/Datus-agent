@@ -27,7 +27,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from pathlib import Path
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from datus.api.models.base_models import Result
@@ -72,15 +72,30 @@ async def _run_dashboard_work(work: Callable[[], _T]) -> _T:
     if not _QUERY_SLOTS.acquire(blocking=False):
         raise _DashboardBusy("Dashboard query capacity reached. Retry later.")
     slots = _QUERY_SLOTS
+    cancelled = Event()
+
+    def run() -> _T:
+        if cancelled.is_set():
+            raise asyncio.CancelledError
+        return work()
+
     try:
-        job = _QUERY_POOL.submit(copy_context().run, work)
+        job = _QUERY_POOL.submit(copy_context().run, run)
     except BaseException:
         slots.release()
         raise
-    # Cancelling a waiter can cancel queued work, but a running driver
-    # retains its slot until its own finally block has released the lease.
+    # Cancelling a queued concurrent Future completes it immediately but leaves
+    # its work item (and request context) in the executor queue. Keep the slot
+    # until the worker dequeues and skips the job or finishes the running SQL.
     job.add_done_callback(lambda _: slots.release())
-    return await asyncio.wrap_future(job)
+    result = asyncio.wrap_future(job)
+    try:
+        return await asyncio.shield(result)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # There is no waiter left to observe a late driver failure.
+        result.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        raise
 
 
 _MAX_QUERY_ROWS = 100_000

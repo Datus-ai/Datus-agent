@@ -1451,3 +1451,35 @@ async def test_dashboard_saturation_returns_busy_before_opening_tool(monkeypatch
     )
     assert not result.success and result.errorCode == "DATASOURCE_BUSY"
     assert "capacity" in result.errorMessage
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_queries_keep_their_slots_until_dequeued(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import BoundedSemaphore, Event
+
+    from datus.api.services import dashboard_service as module
+
+    loop = asyncio.get_running_loop()
+    release = Event()
+    calls = []
+    monkeypatch.setattr(module, "_QUERY_SLOTS", BoundedSemaphore(2))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(module, "_QUERY_POOL", pool)
+        blocker = pool.submit(release.wait, 5)
+        try:
+            for _ in range(2):
+                queued = asyncio.create_task(module._run_dashboard_work(lambda: calls.append("cancelled")))
+                await asyncio.sleep(0)
+                queued.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await queued
+            for _ in range(32):
+                with pytest.raises(module._DashboardBusy):
+                    await asyncio.wait_for(module._run_dashboard_work(lambda: calls.append("overflow")), 1)
+        finally:
+            release.set()
+        await asyncio.wrap_future(blocker)
+        await loop.run_in_executor(pool, lambda: None)
+        assert not calls
+        assert await module._run_dashboard_work(lambda: "ready") == "ready"
