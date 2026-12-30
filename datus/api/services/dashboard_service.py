@@ -24,8 +24,11 @@ import asyncio
 import datetime as _dt
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from threading import BoundedSemaphore, Event
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from datus.api.models.base_models import Result
 from datus.api.models.config_models import ErrorCode as ApiErrorCode
@@ -53,6 +56,47 @@ from datus.utils.loggings import get_logger
 from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
 logger = get_logger(__name__)
+
+# One pool per process, shared by SQL and metric panels across projects.
+# Bound queued + running queries separately from the pool's worker count.
+_QUERY_POOL = ThreadPoolExecutor(thread_name_prefix="dashboard-query")
+_QUERY_SLOTS = BoundedSemaphore(128)
+_T = TypeVar("_T")
+
+
+class _DashboardBusy(Exception):
+    pass
+
+
+async def _run_dashboard_work(work: Callable[[], _T]) -> _T:
+    if not _QUERY_SLOTS.acquire(blocking=False):
+        raise _DashboardBusy("Dashboard query capacity reached. Retry later.")
+    slots = _QUERY_SLOTS
+    cancelled = Event()
+
+    def run() -> _T:
+        if cancelled.is_set():
+            raise asyncio.CancelledError
+        return work()
+
+    try:
+        job = _QUERY_POOL.submit(copy_context().run, run)
+    except BaseException:
+        slots.release()
+        raise
+    # Cancelling a queued concurrent Future completes it immediately but leaves
+    # its work item (and request context) in the executor queue. Keep the slot
+    # until the worker dequeues and skips the job or finishes the running SQL.
+    job.add_done_callback(lambda _: slots.release())
+    result = asyncio.wrap_future(job)
+    try:
+        return await asyncio.shield(result)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # There is no waiter left to observe a late driver failure.
+        result.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+        raise
+
 
 _MAX_QUERY_ROWS = 100_000
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -444,8 +488,10 @@ class DashboardService:
                 finally:
                     _close_db_tool(db_tool)
 
-            payload, _ = await asyncio.to_thread(execute)
+            payload, _ = await _run_dashboard_work(execute)
             return Result(success=True, data=SqlQueryResultEnvelope(**payload.model_dump()))
+        except _DashboardBusy as exc:
+            return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=str(exc))
         except Exception as exc:
             if isinstance(exc, DatusException) and exc.code is ErrorCode.DB_FILE_LOCKED:
                 logger.exception("Datasource is locked for metric query", query_name=query.name)
@@ -697,4 +743,7 @@ class DashboardService:
 
         # Keep the tool and its leases in the worker until SQL execution finishes,
         # even if the caller cancels the await.
-        return await asyncio.to_thread(_execute_sql_query)
+        try:
+            return await _run_dashboard_work(_execute_sql_query)
+        except _DashboardBusy as exc:
+            return Result(success=False, errorCode=ApiErrorCode.DATASOURCE_BUSY, errorMessage=str(exc))

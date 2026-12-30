@@ -221,7 +221,10 @@ def _collect_changes(old_versions: dict, names: List[str]) -> List[Tuple[str, st
     whose version actually changed are returned; a package that was
     already current is omitted.
     """
+    from datus.plugins.registry import invalidate_skill_cache
+
     importlib.invalidate_caches()
+    invalidate_skill_cache()
     after = {p.name: p.version for p in enumerate_datus_packages()}
     changes: List[Tuple[str, str, str]] = []
     for name in names:
