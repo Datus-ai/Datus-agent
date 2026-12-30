@@ -8,11 +8,23 @@ Unit tests for OpenAIModel, QwenModel, KimiModel, GeminiModel.
 CI-level: zero external deps, zero network, zero API keys.
 """
 
-from unittest.mock import patch
+import json
+from unittest.mock import Mock, patch
 
+import httpx
+import litellm
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from datus.configuration.agent_config import ModelConfig
+from datus.models.openai_model import OpenAIModel
+from datus.models.request_capacity import ContextCapacityError
+from datus.observability.config import TracingConfig
+from datus.observability.manager import get_observability_manager
+from datus.utils.exceptions import DatusException, ErrorCode
 
 
 def _make_model_config(model="gpt-4o", api_key="test-key", base_url=None):
@@ -29,43 +41,120 @@ def _make_model_config(model="gpt-4o", api_key="test-key", base_url=None):
 # ---------------------------------------------------------------------------
 
 
-class TestOpenAIModel:
-    def _make(self, model_name="gpt-4o", api_key="test-key"):
-        from datus.models.openai_model import OpenAIModel
+def _response(text="ok", *, refusal=None, **fields):
+    part = {"type": "output_text", "text": text, "annotations": []}
+    if refusal is not None:
+        part = {"type": "refusal", "refusal": refusal}
+    return httpx.Response(
+        200,
+        headers={"x-request-id": "req-native"},
+        json={
+            "id": "resp-1",
+            "object": "response",
+            "status": "completed",
+            "model": "resolved-model",
+            "output": [{"type": "message", "role": "assistant", "content": [part]}],
+            "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            **fields,
+        },
+    )
 
-        config = _make_model_config(model=model_name, api_key=api_key)
-        with patch("datus.models.openai_compatible.OpenAICompatibleModel.__init__", return_value=None):
-            instance = OpenAIModel.__new__(OpenAIModel)
-            instance.model_config = config
-            instance.model_name = model_name
-            instance.base_url = None
-        return instance
+
+@pytest.fixture
+def transport(monkeypatch):
+    # Keep the SDK, headers, timeout handling and client ownership intact.
+    handler = Mock(side_effect=lambda request: _response())
+    clients = []
+    original_init = httpx.Client.__init__
+
+    def init(client, *args, **kwargs):
+        clients.append((client, kwargs.get("verify")))
+        original_init(client, *args, **kwargs, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(httpx.Client, "__init__", init)
+    handler.clients = clients
+    return handler
+
+
+@pytest.fixture
+def generations(monkeypatch):
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.setattr(get_observability_manager(), "_adapters", [object()])
+    yield exporter
+    provider.shutdown()
+
+
+class TestOpenAIModel:
+    @pytest.fixture(autouse=True)
+    def offline(self, monkeypatch):
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        monkeypatch.setattr("datus.models.openai_compatible._load_model_specs", lambda: {})
+        monkeypatch.setattr(litellm, "model_cost", {})
+        monkeypatch.setattr(
+            litellm,
+            "completion",
+            Mock(
+                return_value=litellm.ModelResponse(
+                    model="legacy", choices=[{"message": {"role": "assistant", "content": "legacy"}}]
+                )
+            ),
+        )
+
+    def _make(self, model_name="gpt-4o", api_key="test-key", **config):
+        return OpenAIModel(ModelConfig(type="openai", model=model_name, api_key=api_key, **config))
 
     def test_get_api_key_from_config(self):
-        node = self._make(api_key="my-openai-key")
-        assert node._get_api_key() == "my-openai-key"
+        assert self._make(api_key="my-openai-key").api_key == "my-openai-key"
 
     def test_get_api_key_from_env(self, monkeypatch):
-        from datus.models.openai_model import OpenAIModel
-
-        config = _make_model_config(api_key="")
-        with patch("datus.models.openai_compatible.OpenAICompatibleModel.__init__", return_value=None):
-            instance = OpenAIModel.__new__(OpenAIModel)
-            instance.model_config = config
-            instance.model_name = "gpt-4o"
         monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-        assert instance._get_api_key() == "env-key"
+        assert self._make(api_key="").api_key == "env-key"
 
     def test_get_api_key_raises_when_missing(self, monkeypatch):
-        from datus.models.openai_model import OpenAIModel
-
-        config = _make_model_config(api_key="")
-        with patch("datus.models.openai_compatible.OpenAICompatibleModel.__init__", return_value=None):
-            instance = OpenAIModel.__new__(OpenAIModel)
-            instance.model_config = config
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         with pytest.raises(ValueError, match="OPENAI_API_KEY"):
-            instance._get_api_key()
+            self._make(api_key="")
+
+    @pytest.mark.parametrize("name", ["gpt-6-luna", "gpt-6.1-terra", "openai/gpt-6-luna"])
+    def test_native_json(self, transport, name):
+        transport.side_effect = [_response('{"answer":42}')]
+        result = self._make(name).generate_with_json_output("Give JSON", output_schema={"type": "object"})
+        assert result == {"answer": 42}
+        transport.assert_called_once()
+        request = transport.call_args.args[0]
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert json.loads(request.content) == {
+            "model": name.removeprefix("openai/"),
+            "input": [{"role": "user", "content": "Give JSON"}],
+            "store": False,
+            "text": {"format": {"type": "json_object"}},
+        }
+
+    def test_visualization_preserves_model_context(self, transport):
+        from datus.schemas.visualization import VisualizationInput
+        from datus.tools.llms_tools.visualization_tool import VisualizationTool
+
+        chart = {
+            "chart_type": "Bar",
+            "x_col": "city",
+            "y_cols": ["sales"],
+            "period": "2026 Q2",
+            "filters": ["region = west"],
+            "insight": "Reno accounted for exactly 75% of western sales.",
+        }
+        transport.side_effect = [_response(json.dumps(chart))]
+        data = VisualizationInput(data=[{"city": "Reno", "sales": 75}, {"city": "Boise", "sales": 25}])
+        result = VisualizationTool(model=self._make("gpt-6-luna")).execute_with_context(
+            data, user_question="Compare western city sales for 2026 Q2"
+        )
+        assert (result.success, result.x_col, result.y_cols) == (True, "city", ["sales"])
+        assert (result.period, result.filters, result.insight) == ("2026 Q2", ["region = west"], chart["insight"])
+        transport.assert_called_once()
+        assert transport.call_args.args[0].url.path == "/v1/responses"
 
     @pytest.mark.parametrize("model_name", ["o1-mini", "o3-mini", "o4-mini", "gpt-o4-mini"])
     def test_uses_completion_tokens_for_reasoning_models(self, model_name):
@@ -76,55 +165,329 @@ class TestOpenAIModel:
         node = self._make(model_name="gpt-4o")
         assert node._uses_completion_tokens_parameter() is False
 
-    def test_generate_transforms_max_tokens_for_reasoning(self):
-        node = self._make(model_name="o1-mini")
-        with patch(
-            "datus.models.openai_compatible.OpenAICompatibleModel.generate", return_value="response"
-        ) as mock_gen:
-            node.generate("prompt", max_tokens=1000)
-        call_kwargs = mock_gen.call_args[1]
-        assert "max_completion_tokens" in call_kwargs
-        assert "max_tokens" not in call_kwargs
-        assert call_kwargs["max_completion_tokens"] == 1000
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("o1-mini", "openai/o1-mini"),
+            ("gpt-5-turbo", "openai/gpt-5-turbo"),
+            ("kimi-k3", "openai/kimi-k3"),
+            ("Qwen3.5-397B", "openai/Qwen3.5-397B"),  # vLLM deployment alias (#532)
+        ],
+    )
+    def test_custom_endpoint_uses_legacy_parameters(self, transport, name, expected):
+        url = "https://vllm.example.com/v1"
+        model = self._make(name, base_url=url)
+        assert model.generate("prompt", max_tokens=1000, temperature=0.5) == "legacy"
+        params = litellm.completion.call_args.kwargs
+        assert params["model"] == expected
+        assert params["api_base"] == url
+        if name == "o1-mini":
+            assert params["max_completion_tokens"] == 1000
+            assert "max_tokens" not in params
+            assert "temperature" not in params and "top_p" not in params
+        else:
+            assert params["max_tokens"] == 1000
+            assert params["temperature"] == (1 if name.startswith("gpt-5") else 0.5)
+        transport.assert_not_called()
 
-    def test_generate_removes_unsupported_params_for_reasoning(self):
-        node = self._make(model_name="o1-mini")
-        with patch(
-            "datus.models.openai_compatible.OpenAICompatibleModel.generate", return_value="response"
-        ) as mock_gen:
-            node.generate("prompt", temperature=0.7, top_p=0.9, max_tokens=500)
-        call_kwargs = mock_gen.call_args[1]
-        assert "temperature" not in call_kwargs
-        assert "top_p" not in call_kwargs
+    @pytest.mark.parametrize("variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+    def test_proxy_environment_preserves_litellm(self, transport, monkeypatch, variable):
+        monkeypatch.setenv(variable, "https://relay.example.com/v1")
+        assert self._make().generate("prompt") == "legacy"
+        litellm.completion.assert_called_once()
+        transport.assert_not_called()
 
-    def test_generate_passes_through_for_normal_model(self):
-        node = self._make(model_name="gpt-4o")
-        with patch(
-            "datus.models.openai_compatible.OpenAICompatibleModel.generate", return_value="response"
-        ) as mock_gen:
-            node.generate("prompt", temperature=0.5)
-        call_kwargs = mock_gen.call_args[1]
-        assert "temperature" in call_kwargs
-        assert call_kwargs["temperature"] == 0.5
+    @pytest.mark.parametrize("name", ["kimi-k3", "anthropic/claude-sonnet-4"])
+    def test_other_providers_preserve_litellm(self, transport, name):
+        model = self._make(name, enable_thinking=True)
+        assert model.generate("prompt") == "legacy"
+        assert litellm.completion.call_args.kwargs["model"].endswith(name)
+        transport.assert_not_called()
 
     def test_generate_defers_thinking_default_to_model_config(self):
-        node = self._make(model_name="kimi-k3")
-        node.model_config.enable_thinking = True
+        node = self._make("kimi-k3", enable_thinking=True)
         with patch(
             "datus.models.openai_compatible.OpenAICompatibleModel.generate", return_value="reasoning"
         ) as mock_gen:
             node.generate("prompt")
-
         assert mock_gen.call_args.args[1] is None
 
-    def test_generate_sets_temperature_1_for_gpt5(self):
-        node = self._make(model_name="gpt-5-turbo")
-        with patch(
-            "datus.models.openai_compatible.OpenAICompatibleModel.generate", return_value="response"
-        ) as mock_gen:
-            node.generate("prompt")
-        call_kwargs = mock_gen.call_args[1]
-        assert call_kwargs.get("temperature") == 1
+    @pytest.mark.parametrize("alias", ["max_tokens", "max_completion_tokens", "max_output_tokens"])
+    def test_native_output_override(self, transport, alias):
+        model = self._make("gpt-6-luna", max_tokens=10)
+        model.generate("hi", **{alias: 16})
+        body = json.loads(transport.call_args.args[0].content)
+        assert body["max_output_tokens"] == 16
+        assert "max_tokens" not in body and "max_completion_tokens" not in body
+
+    def test_configured_and_matching_limits(self, transport):
+        model = self._make(max_tokens=72)
+        model.generate("hi", max_tokens=None)
+        model.generate("hi", max_tokens=48, max_output_tokens=48, max_completion_tokens=None)
+        assert [json.loads(call.args[0].content)["max_output_tokens"] for call in transport.call_args_list] == [72, 48]
+
+    @pytest.mark.parametrize("limit", [True, False, 0, -1, 15])
+    @pytest.mark.parametrize("configured", [True, False])
+    def test_reject_invalid_output_before_http(self, transport, configured, limit):
+        model = self._make()
+        if configured:
+            model.model_config.max_tokens = limit
+        with pytest.raises(DatusException) as exc:
+            model.generate("hi", max_output_tokens=None if configured else limit)
+        assert exc.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+        transport.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_tokens": 32, "max_completion_tokens": 64},
+            {"max_output_tokens": 64, "max_tokens": 32},
+            {"max_tokens": 32, "extra_body": {"max_output_tokens": 15}},
+            {"response_format": {"type": "json_schema"}},
+            {"response_format": {"type": "json_object"}, "text": {"format": {"type": "text"}}},
+        ],
+    )
+    def test_invalid_native_arguments(self, transport, kwargs):
+        with pytest.raises(DatusException) as exc:
+            self._make().generate("hi", **kwargs)
+        assert exc.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+        transport.assert_not_called()
+
+    def test_catalog_limit_below_minimum(self, transport, monkeypatch):
+        monkeypatch.setattr(litellm, "model_cost", {"gpt-4o": {"max_output_tokens": 8}})
+        with pytest.raises(DatusException) as exc:
+            self._make().generate("hi")
+        assert exc.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+        transport.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_official_probe(self, transport):
+        transport.side_effect = [_response("hello"), _response("  ")]
+        model = self._make("o3")
+        assert await model.test_connection(timeout=3.5) == (True, "")
+        request = transport.call_args.args[0]
+        body = json.loads(request.content)
+        assert body["input"] == [{"role": "user", "content": "hi"}]
+        assert body["max_output_tokens"] == 256
+        assert request.extensions["timeout"]["read"] == 3.5
+        assert await model.test_connection() == (False, "Empty response from model")
+
+    @pytest.mark.asyncio
+    async def test_custom_connection_probe(self, transport):
+        model = self._make(base_url="https://vllm.example.com")
+        assert await model.test_connection() == (True, "")
+        assert litellm.completion.call_args.kwargs["max_tokens"] == 1
+        transport.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "detail"), [(TimeoutError(), "Timed out after 2.0s"), (ValueError("bad"), "bad")]
+    )
+    async def test_probe_errors(self, error, detail):
+        model = self._make()
+        with patch.object(model, "generate", side_effect=error):
+            assert await model.test_connection(2.0) == (False, detail)
+
+    @pytest.mark.parametrize(
+        "name", ["gpt-3.5-turbo", "gpt-4", "gpt-4-turbo", "gpt-4o", "gpt-4.1-mini", "chatgpt-4o-latest"]
+    )
+    def test_legacy_sampling_precedence(self, transport, name):
+        model = self._make(name, temperature=0.4, top_p=0.8)
+        model.generate("hi")
+        model.generate("hi", temperature=0, top_p=0.5)
+        model.generate("hi", temperature=None, top_p=None)
+        configured, explicit, omitted = [json.loads(call.args[0].content) for call in transport.call_args_list]
+        assert (configured["temperature"], configured["top_p"]) == (0.4, 0.8)
+        assert (explicit["temperature"], explicit["top_p"]) == (0, 0.5)
+        assert "temperature" not in omitted and "top_p" not in omitted
+
+    @pytest.mark.parametrize("name", ["gpt-5-mini", "gpt-6-luna", "o3", "gpt-o4-mini", "future-model"])
+    def test_sampling_suppressed(self, transport, name):
+        self._make(name).generate("hi")
+        self._make(name, temperature=0.8).generate("hi", top_p=0.5, temperature=0.3)
+        for call in transport.call_args_list:
+            body = json.loads(call.args[0].content)
+            assert "temperature" not in body and "top_p" not in body
+
+    @pytest.mark.parametrize(
+        "name", ["presence_penalty", "frequency_penalty", "logprobs", "top_logprobs", "logit_bias", "n", "seed", "stop"]
+    )
+    def test_unsupported_native_kwargs(self, transport, name):
+        with pytest.raises(DatusException, match=name) as exc:
+            self._make("o3").generate("hi", **{name: 0})
+        assert exc.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+        transport.assert_not_called()
+
+    def test_request_options_and_client_lifecycle(self, transport, monkeypatch):
+        monkeypatch.setenv("SSL_VERIFY", "true")
+        model = self._make(base_url="https://api.openai.com/v1", ssl_verify=False, default_headers={"X-App": "datus"})
+        messages = [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "hi"}]
+        options = dict(
+            instructions="reply",
+            reasoning={"effort": "low"},
+            store=True,
+            metadata={"tag": "a"},
+            service_tier="auto",
+            safety_identifier="s",
+            prompt_cache_key="key",
+            prompt_cache_retention="24h",
+            user="tester",
+        )
+        model.generate(
+            messages,
+            timeout=4,
+            extra_headers={"X-Call": "sync"},
+            extra_query={"trace": "1"},
+            extra_body={"custom": True},
+            verbosity="low",
+            text={"format": {"type": "text"}},
+            stop=None,
+            **options,
+        )
+        request = transport.call_args.args[0]
+        assert request.headers["X-App"] == "datus" and request.headers["X-Call"] == "sync"
+        assert request.url.params["trace"] == "1"
+        assert request.extensions["timeout"]["read"] == 4
+        assert json.loads(request.content) == {
+            "model": "gpt-4o",
+            "input": messages,
+            "text": {"format": {"type": "text"}, "verbosity": "low"},
+            "custom": True,
+            **options,
+        }
+        ((client, verify),) = transport.clients
+        assert verify is False and client.is_closed
+
+    def test_rate_limit_retries_once_per_model_call(self, transport, generations):
+        transport.side_effect = [
+            httpx.Response(429, headers={"x-request-id": "req-busy"}, json={"error": {"message": "Rate limit"}}),
+            _response(),
+        ]
+        with patch("datus.models.openai_compatible.time.sleep") as sleep:
+            assert self._make().generate("hi") == "ok"
+        sleep.assert_called_once()
+        assert transport.call_count == 2
+        ((client, _),) = transport.clients
+        assert client.is_closed
+        first, second = [span.attributes for span in generations.get_finished_spans()]
+        assert first["datus.llm.model_call_id"] != second["datus.llm.model_call_id"]
+        assert first["datus.llm.status"] == "error" and second["datus.llm.status"] == "success"
+        assert first["datus.llm.remote_correlation_id"] == "req-busy"
+        assert second["datus.llm.remote_correlation_id"] == "req-native"
+
+    @pytest.mark.parametrize(
+        ("failure", "code"),
+        [
+            (httpx.Response(401, json={"error": {"message": "Unauthorized"}}), ErrorCode.MODEL_AUTHENTICATION_ERROR),
+            (httpx.Response(429, json={"error": {"message": "insufficient_quota"}}), ErrorCode.MODEL_QUOTA_EXCEEDED),
+            (httpx.ConnectError("CERTIFICATE_VERIFY_FAILED"), ErrorCode.MODEL_SSL_CERT_ERROR),
+        ],
+    )
+    def test_terminal_failure_closes_client(self, transport, generations, failure, code):
+        transport.side_effect = [failure]
+        with pytest.raises(DatusException) as exc:
+            self._make().generate("hi")
+        assert exc.value.code == code
+        transport.assert_called_once()
+        ((client, _),) = transport.clients
+        assert client.is_closed
+        (span,) = generations.get_finished_spans()
+        assert span.attributes["datus.llm.status"] == "error"
+
+    @pytest.mark.parametrize("output", [None, 1024])
+    def test_no_room_for_input_is_terminal(self, transport, generations, output):
+        with pytest.raises(ContextCapacityError, match="CONTEXT_LIMIT_EXCEEDED"):
+            self._make(context_length=2048).generate("hi", max_tokens=output)
+        transport.assert_not_called()
+        (span,) = generations.get_finished_spans()
+        assert span.attributes["datus.llm.error_type"] == "ContextCapacityError"
+
+    @pytest.mark.parametrize(
+        ("reason", "finish"),
+        [("max_output_tokens", "length"), ("content_filter", "content_filter"), (None, "incomplete")],
+    )
+    def test_incomplete_preserves_partial_text(self, transport, generations, reason, finish):
+        transport.side_effect = [_response("partial", status="incomplete", incomplete_details={"reason": reason})]
+        assert self._make().generate("hi") == "partial"
+        (span,) = generations.get_finished_spans()
+        assert span.attributes["llm.finish_reason"] == finish
+
+    @pytest.mark.parametrize(
+        ("response", "finish", "code"),
+        [
+            (
+                _response("", status="failed", error={"message": "server overloaded", "code": "server_error"}),
+                "failed",
+                ErrorCode.MODEL_API_ERROR,
+            ),
+            (_response(refusal="Cannot comply"), "content_filter", ErrorCode.MODEL_INVALID_RESPONSE),
+        ],
+    )
+    def test_response_error_records_finish_before_raising(self, transport, generations, response, finish, code):
+        transport.side_effect = [response]
+        with pytest.raises(DatusException) as exc:
+            self._make().generate("hi")
+        assert exc.value.code == code
+        transport.assert_called_once()
+        (span,) = generations.get_finished_spans()
+        assert span.attributes["llm.finish_reason"] == finish
+        assert span.attributes["llm.model_name"] == "resolved-model"
+        assert span.attributes["llm.token_count.total"] == 15
+        assert span.attributes["datus.llm.status"] == "error"
+
+    @pytest.mark.parametrize("capture", [False, True])
+    def test_refusal_text_respects_capture_including_exception_events(
+        self, transport, generations, monkeypatch, capture
+    ):
+        config = TracingConfig.from_dict({"capture_content": capture, "redact": {"patterns": ["sensitive"]}})
+        monkeypatch.setattr(get_observability_manager(), "_tracing_config", config)
+        transport.side_effect = [_response(refusal="Declined sensitive question")]
+        with pytest.raises(DatusException) as exc:
+            self._make().generate("hi")
+        assert exc.value.code == ErrorCode.MODEL_INVALID_RESPONSE
+        (span,) = generations.get_finished_spans()
+        assert "Declined sensitive question" not in span.to_json()
+        if capture:
+            assert span.attributes["output.value"] == "Declined [REDACTED] question"
+        else:
+            assert "output.value" not in span.attributes
+
+    @pytest.mark.parametrize(("prompts", "responses"), [(True, False), (False, True), (False, False)])
+    def test_generation_metadata_and_redaction(self, transport, generations, monkeypatch, prompts, responses):
+        config = TracingConfig.from_dict(
+            {"capture": {"prompts": prompts, "responses": responses}, "redact": {"patterns": ["private"]}}
+        )
+        monkeypatch.setattr(get_observability_manager(), "_tracing_config", config)
+        transport.side_effect = [_response("private output")]
+        model = self._make("gpt-6-luna")
+        with patch.object(model, "_save_llm_trace") as save:
+            assert model.generate("private input", store=None) == "private output"
+        save.assert_called_once_with([{"role": "user", "content": "private input"}], "private output", None)
+        body = json.loads(transport.call_args.args[0].content)
+        assert "max_output_tokens" not in body and body["store"] is False
+        (span,) = generations.get_finished_spans()
+        assert span.name == "llm.generate"
+        attrs = span.attributes
+        assert attrs["llm.finish_reason"] == "stop"
+        assert attrs["llm.provider"] == attrs["llm.system"] == "openai"
+        assert attrs["datus.llm.model_impl"] == "openai_responses"
+        assert attrs["datus.llm.protocol"] == "responses"
+        assert attrs["datus.llm.remote_correlation_id"] == "req-native"
+        assert attrs["datus.llm.capacity_output_source"] == "default"
+        assert attrs["datus.llm.capacity_max_output_tokens"] == 384000
+        assert [attrs[f"llm.token_count.{field}"] for field in ("prompt", "completion", "total")] == [11, 4, 15]
+        assert [attrs[f"datus.llm.{field}_tokens"] for field in ("input", "output", "total")] == [11, 4, 15]
+        assert "private" not in span.to_json()
+        if prompts:
+            assert json.loads(attrs["input.value"])[0]["content"] == "[REDACTED] input"
+            assert attrs["input.mime_type"] == "application/json"
+        else:
+            assert "input.value" not in attrs and "input.mime_type" not in attrs
+        if responses:
+            assert attrs["output.value"] == "[REDACTED] output"
+            assert attrs["output.mime_type"] == "text/plain"
+        else:
+            assert "output.value" not in attrs and "output.mime_type" not in attrs
 
 
 # ---------------------------------------------------------------------------

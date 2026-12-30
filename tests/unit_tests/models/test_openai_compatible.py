@@ -130,18 +130,29 @@ def test_catalog_failure_getters_use_surviving_capacity_metadata(catalog_unavail
 
 @pytest.mark.parametrize("output", [None, 512])
 def test_direct_generation_uses_surviving_capacity_metadata(catalog_unavailable_model, monkeypatch, output):
-    import litellm
+    import httpx
+    from openai import OpenAI
 
-    response = litellm.ModelResponse(
-        model="gpt-4o",
-        choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    completion = MagicMock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            },
+        )
     )
-    completion = MagicMock(return_value=response)
-    monkeypatch.setattr(litellm, "completion", completion)
+    client = OpenAI(api_key="test", http_client=httpx.Client(transport=httpx.MockTransport(completion)))
+    monkeypatch.setattr(catalog_unavailable_model, "_build_sync_openai_client", lambda: client)
     kwargs = {} if output is None else {"max_tokens": output}
     assert catalog_unavailable_model.generate("hello", **kwargs) == "ok"
-    assert completion.call_args.kwargs["max_tokens"] == (16384 if output is None else output)
     completion.assert_called_once()
+    request = completion.call_args.args[0]
+    assert request.url.path == "/v1/responses"
+    assert json.loads(request.content)["max_output_tokens"] == (16384 if output is None else output)
 
 
 def test_catalog_failure_preserves_smaller_output_default(catalog_unavailable_model, monkeypatch):

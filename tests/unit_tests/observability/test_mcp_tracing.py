@@ -150,27 +150,36 @@ async def test_template_to_real_sqlite(spans, tmp_path, template_store, bad_quer
 
 @pytest.mark.asyncio
 async def test_real_date_tool_uses_one_generation_per_provider_request(spans, monkeypatch):
-    import litellm
+    import httpx
+    from openai import OpenAI
 
     from datus.configuration.agent_config import ModelConfig
     from datus.models.openai_model import OpenAIModel
     from datus.tools.func_tool.date_parsing_tools import DateParsingTools
 
-    completion = Mock(
-        return_value=litellm.ModelResponse(
-            model="gpt-4o",
-            choices=[{"message": {"role": "assistant", "content": '{"dates": []}'}}],
-            usage={"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
-        )
-    )
-    monkeypatch.setattr(litellm, "completion", completion)
     # Keep request capacity checks off OpenRouter and the local catalog cache.
     monkeypatch.setattr("datus.models.openai_compatible._load_model_specs", lambda: {})
     model = OpenAIModel(ModelConfig(type="openai", model="gpt-4o", api_key="test"))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    completion = Mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "gpt-4o",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"dates": []}'}]}],
+                "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            },
+        )
+    )
+    client = OpenAI(api_key="test", http_client=httpx.Client(transport=httpx.MockTransport(completion)))
+    monkeypatch.setattr(model, "_build_sync_openai_client", lambda: client)
     tool = DateParsingTools(None, model)
     response = await wrapper(tool, "parse_temporal_expressions", False)(task_text="no dates", current_date="2026-12-12")
     assert response["success"] == 1
     completion.assert_called_once()
+    request = completion.call_args.args[0]
+    assert request.url.path == "/v1/responses"
     obs = spans.get_finished_spans()
     gens = [s for s in obs if s.attributes.get("langfuse.observation.type") == "generation"]
     assert len(gens) == 1
