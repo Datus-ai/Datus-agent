@@ -23,8 +23,13 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import re
+import sys
+from functools import lru_cache
 from pathlib import Path
+from threading import RLock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from datus.plugins.base import (
@@ -56,6 +61,20 @@ _CLI_PERMISSION_PROFILES = ("normal", "auto")
 _CLI_PERMISSION_ACTIONS = ("allow", "ask", "deny")
 
 
+# Cache only skill adapter metadata. Loading an adapter and resolving its
+# directories still happens in the requesting project's context.
+_SKILL_SCAN_LOCK = RLock()
+_SKILL_SCAN_TTL = 30
+
+
+@lru_cache(maxsize=1)
+def _skill_entries(discover, search_path, cwd, window) -> tuple:
+    entries = discover()
+    if hasattr(entries, "select"):
+        return tuple(entries.select(group="datus.skills"))
+    return tuple(entries.get("datus.skills", ()))
+
+
 def entry_points_for_group(group: str, name: Optional[str] = None) -> list:
     """Return entry points in ``group`` (optionally filtered by ``name``).
 
@@ -68,6 +87,16 @@ def entry_points_for_group(group: str, name: Optional[str] = None) -> list:
     try:
         import importlib.metadata as importlib_metadata
 
+        if group == "datus.skills":
+            # Managed installs invalidate immediately. Also bound staleness for
+            # external installs into an existing site-packages directory.
+            with _SKILL_SCAN_LOCK:
+                paths = tuple(sys.path)
+                cwd = os.getcwd() if any(not os.path.isabs(path) for path in paths) else None
+                entries = _skill_entries(
+                    importlib_metadata.entry_points, paths, cwd, int(monotonic() // _SKILL_SCAN_TTL)
+                )
+            return [ep for ep in entries if name is None or ep.name == name]
         eps = importlib_metadata.entry_points()
         if hasattr(eps, "select"):
             if name is not None:
@@ -216,6 +245,8 @@ def invalidate_plugin_cache() -> None:
     """Drop the cached manifests and resolved transformers (tests / installs)."""
     global _PLUGIN_CACHE
     _PLUGIN_CACHE = None
+    with _SKILL_SCAN_LOCK:
+        _skill_entries.cache_clear()
     _RESOLVED_TRANSFORMER_CACHE.clear()
     _RESOLVED_POLICY_RUNTIME_CACHE.clear()
 
