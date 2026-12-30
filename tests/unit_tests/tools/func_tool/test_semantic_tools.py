@@ -4062,21 +4062,45 @@ class TestNativeQueryPagination:
 
 @pytest.mark.parametrize("page_size", [None, 1])
 def test_metric_query_carries_the_executed_definition_without_policy_sql(semantic_tools, mock_runtime, page_size):
+    definition = {"description": "Orders", "expr": "count(id)", "datasets": ["sales"]}
     mock_runtime.query_metrics = AsyncMock(
-        return_value=QueryResult(columns=["orders"], data=[{"orders": 25}, {"orders": 15}], metadata={})
+        return_value=QueryResult(
+            columns=["orders"],
+            data=[{"orders": 25}, {"orders": 15}],
+            metadata={"_metric_definitions": {"orders": definition}, "sql": "private"},
+        )
     )
-    mock_runtime.describe_metric = AsyncMock(
-        return_value={"description": "Orders", "expr": "count(id)", "datasets": ["sales"], "sql": "private"}
-    )
+    mock_runtime.describe_metric = AsyncMock(return_value={"expr": "count(new_id)"})
     response = semantic_tools.query_metrics(metrics=["orders"], page_size=page_size)
     assert response.success == 1, response.error
     assert response.query_id.startswith("q_")
     assert response.row_count == 2
-    assert response.metric_definitions == {
-        "orders": {"description": "Orders", "expr": "count(id)", "datasets": ["sales"]}
-    }
+    assert response.metric_definitions == {"orders": definition}
+    assert "private" not in response.model_dump_json()
 
-    mock_runtime.describe_metric.side_effect = ValueError("unknown metric")
+    mock_runtime.query_metrics.return_value = QueryResult(columns=["orders"], data=[{"orders": 10}])
     next_query = semantic_tools.query_metrics(metrics=["orders"])
     assert next_query.success == 1, next_query.error
     assert next_query.metric_definitions == {}
+
+
+@pytest.mark.parametrize("page_size", [None, 1])
+def test_metric_query_denies_rows_when_target_changes_during_render(
+    semantic_tools, mock_runtime, monkeypatch, page_size
+):
+    revision = "before"
+    semantic_tools._target_revision_provider = lambda: revision
+    mock_runtime.query_metrics = AsyncMock(return_value=QueryResult(columns=["orders"], data=[{"orders": 25}]))
+    render = semantic_tools._render_query_result
+
+    def render_and_switch(*args, **kwargs):
+        nonlocal revision
+        text = render(*args, **kwargs)
+        revision = "after"
+        return text
+
+    monkeypatch.setattr(semantic_tools, "_render_query_result", render_and_switch)
+    response = semantic_tools.query_metrics(metrics=["orders"], page_size=page_size)
+    assert not response.success
+    assert "scope changed" in response.error
+    assert not semantic_tools._query_metrics_result_cache

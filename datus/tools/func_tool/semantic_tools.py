@@ -311,25 +311,6 @@ def _detail_labels(detail: Mapping[str, Any]) -> List[str]:
     return labels
 
 
-def _metric_definitions(runtime: DosiRuntime, metrics: list[str]) -> dict[str, dict[str, Any]]:
-    """Capture a bounded subset of the queried metrics from the same runtime, never generated policy SQL."""
-    definitions = {}
-    for name in metrics[:8]:
-        try:
-            detail = _run_async(runtime.describe_metric(name))
-            definition = {
-                key: detail[key][:1024] for key in ("description", "expr") if isinstance(detail.get(key), str)
-            }
-            datasets = detail.get("datasets")
-            if isinstance(datasets, list):
-                definition["datasets"] = [item[:160] for item in datasets[:16] if isinstance(item, str)]
-            if definition:
-                definitions[name] = definition
-        except Exception:
-            logger.debug("Metric definition unavailable for query history", exc_info=True)
-    return definitions
-
-
 def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[str]] = None) -> str:
     """One metric as get_metric shows it: one ``key: value`` line per fact, a
     fact the metric does not have left out. ``expr`` names other metrics and
@@ -2735,6 +2716,7 @@ class SemanticTools:
                 return scope_error
             if not dry_run:
                 metadata = dict(result.metadata or {})
+                definitions = metadata.pop("_metric_definitions", {})
                 notes = self._query_hints(runtime, runtime_query_kwargs, result)
                 scope_error = self._query_scope_error(metrics, authorized_scope)
                 if scope_error is not None:
@@ -2765,12 +2747,17 @@ class SemanticTools:
                         outputs=metadata.get("outputs"),
                         execution_info=metadata.get("execution_info"),
                     )
-                return QueryToolResult(
+                response = QueryToolResult(
                     result=text,
                     execution_context=execution_context,
                     row_count=self._query_data_row_count(result.data),
-                    metric_definitions=_metric_definitions(runtime, metrics),
+                    metric_definitions=definitions,
                 )
+                scope_error = self._query_scope_error(metrics, authorized_scope)
+                if scope_error is not None:
+                    self._query_metrics_result_cache.pop(cached_id, None)
+                    return scope_error
+                return response
 
             # A dry run keeps its structure: the compiled SQL and the warehouse
             # check are read by code (publish evidence, the Hub preview) as well.
