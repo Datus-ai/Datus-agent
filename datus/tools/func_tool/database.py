@@ -2451,7 +2451,8 @@ class DBFuncTool(BulkQueryTools):
     ) -> FuncToolResult:
         """
         List visible tables, views, and materialized views within scope.
-        Prefer this over SHOW TABLES or system-catalog queries.
+        Prefer this over SHOW TABLES or system-catalog queries such as `duckdb_tables()` or
+        `duckdb_views()`. Each object's `type` identifies it directly. View discovery is best-effort.
 
         A paginated `result` has the shape `{"items": [...], "total": int, "has_more": bool,
         "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
@@ -2575,7 +2576,8 @@ class DBFuncTool(BulkQueryTools):
         """
         Fetch all columns reported by the connector for a known table within scope (names, types, comments,
         and semantic model metadata when available) without SQL preview compression.
-        Prefer this over DESCRIBE or system-catalog queries.
+        Prefer this over DESCRIBE or system-catalog queries such as `information_schema.columns`
+        for column types and comments.
 
         Args:
             table_name: Table identifier to describe.

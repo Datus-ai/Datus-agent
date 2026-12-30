@@ -233,8 +233,6 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 if self.osi_target_state.artifact_snapshot_path:
                     raise RuntimeError("Could not restore the semantic model snapshot before starting a new turn.")
         await super()._before_stream(ctx)
-        self.authoring_session.reset_completion()
-        self.semantic_plan_file_tool.reset_turn()
 
     async def cancel_semantic_authoring(self) -> None:
         self.authoring_session.discard_cancelled_delivery()
@@ -497,7 +495,9 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
                 raise RuntimeError(
                     "status='generated' requires a changed semantic target or pending KB reconciliation."
                 )
-            semantic_model_files = [self._finalize_selected_osi_artifact()]
+            finalized = self._finalize_selected_osi_artifact()
+            if not self.osi_target_state.artifact_deleted:
+                semantic_model_files = [finalized]
             if plan_error := self._record_plan_outcome(completed=True):
                 response_content += (
                     f"\n\nThe model was saved, but its plan outcome could not be recorded: {plan_error}."
@@ -513,9 +513,9 @@ class SemanticModelingAgenticNode(SemanticAuthoringAgenticNode):
             status=status,
             blocker_code=payload.get("blocker_code"),
             skip_reason=payload.get("skip_reason"),
-            business_validation=self.generation_evidence.business_verification_summary(
-                self.osi_target_state.selected_path or ""
-            ),
+            business_validation=[]
+            if self.osi_target_state.artifact_deleted
+            else self.generation_evidence.business_verification_summary(self.osi_target_state.selected_path or ""),
         )
 
     def _target_was_mutated(self) -> bool:

@@ -18,7 +18,12 @@ from tests.helpers.product_acceptance import ModelServer, answer, isolated_conne
 from tests.integration.api.test_api_chat import chat_http_client, find_event, parse_sse_body
 
 DEMO = """
+from pathlib import Path
 from types import SimpleNamespace
+
+
+def skill_directory():
+    return Path(__file__).parent / "skills"
 
 
 def create_runtime(profile):
@@ -38,7 +43,11 @@ def wheel(tmp_path):
         "datus_demo_plugin/datus-plugin.yml": "manifest_version: 1\npolicy_runtime: datus_demo_plugin:create_runtime\n",
         f"{dist}/METADATA": "Metadata-Version: 2.1\nName: datus-demo-plugin\nVersion: 1.0.0\n",
         f"{dist}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-        f"{dist}/entry_points.txt": "[datus.plugins]\nwheel-demo = datus_demo_plugin\n",
+        "datus_demo_plugin/skills/demo/SKILL.md": "---\nname: demo\ndescription: Demo skill\n---\nDemo",
+        f"{dist}/entry_points.txt": (
+            "[datus.plugins]\nwheel-demo = datus_demo_plugin\n"
+            "[datus.skills]\nwheel-demo = datus_demo_plugin:skill_directory\n"
+        ),
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         for path, content in payload.items():
@@ -66,7 +75,13 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
     token = set_current_path_manager(DatusPathManager(datus_home=managed_plugin_runtime.home / ".datus"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     try:
+        monkeypatch.setattr(registry, "monotonic", lambda: 1)
+        # Warm discovery before the CLI-installed wheel becomes visible in this process.
+        assert not registry.entry_points_for_group("datus.skills", "wheel-demo")
         store.activate({"wheel-demo"})
+        (adapter,) = registry.entry_points_for_group("datus.skills", "wheel-demo")
+        skills = adapter.load()()
+        assert (skills / "demo" / "SKILL.md").is_file()
         database = tmp_path / "example.duckdb"
         with duckdb.connect(str(database)) as db:
             db.execute("CREATE TABLE example (id INTEGER)")
@@ -74,6 +89,7 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
             settings = {
                 "home": str(managed_plugin_runtime.home / ".datus"),
                 "project_name": "managed_wheel",
+                "skills": {"directories": []},
                 "project_root": str(tmp_path / "workspace"),
                 "target": "mock",
                 "models": {
@@ -93,6 +109,12 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
             path.write_text(yaml.safe_dump({"agent": {**settings, "nodes": {"chat": {"model": "mock"}}}}))
             config = AgentConfig(nodes={"chat": NodeConfig(input=None, model="mock")}, **settings)
             config.current_datasource = "warehouse"
+            assert str(skills) in config.skills_config.directories
+            other = AgentConfig(
+                nodes={"chat": NodeConfig(input=None, model="mock")},
+                **{**settings, "project_name": "other", "active_plugins": {}},
+            )
+            assert str(skills) not in other.skills_config.directories
             assert PolicyRuntime(config).runtime_names == ("wheel-demo",)
             service = DatusService(agent_config=config, project_id="managed_wheel")
             # Keep the real stream. A denied request must stop before chat task dispatch,
@@ -109,7 +131,8 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
                             "X-Datus-User-Id": "user-1",
                             "X-Datus-Policy-Context": json.dumps({"project": project}),
                         },
-                        json={"message": "Welcome me to this project.", "interactive": False},
+                        # A greeting skips the independent title request so we can count chat dispatches.
+                        json={"message": "Hello", "interactive": False},
                     )
                     assert response.status_code == 200, response.text
                     return response.text
@@ -130,6 +153,10 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
                 assert "POLICY_CONTEXT_REJECTED" in rejected, rejected
                 stream_chat.assert_called_once()
                 assert len(server.requests) == 1
+        # A CLI uninstall changes the store without editing this process's sys.path.
+        managed_plugin_runtime.run("plugin", "uninstall", "wheel-demo")
+        monkeypatch.setattr(registry, "monotonic", lambda: 32)
+        assert not registry.entry_points_for_group("datus.skills", "wheel-demo")
     finally:
         reset_path_manager(token)
         sys.modules.pop("datus_demo_plugin", None)

@@ -24,6 +24,7 @@ the one repair entry for all of them:
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import sleep
@@ -200,6 +201,112 @@ class _DatasourceStores:
         return not self.reference_sql_rag.reference_sql_storage.list_entries(
             node_id, limit=1, extra_conditions=self.reference_sql_rag._sub_agent_conditions()
         )
+
+
+def prune_deleted_semantic_artifact(agent_config: "AgentConfig", datasource: str, yaml_path: str) -> None:
+    """Remove exactly one missing model's projections, compensating before subject cleanup."""
+    from datus.storage.semantic_model.subject_cleanup import finish_cleanup, remember_cleanup
+    from datus.storage.semantic_model.sync_state import (
+        forget_digests,
+        load_compile_failures,
+        state_key,
+        update_compile_failures,
+    )
+    from datus.storage.subject_tree.store import SUBJECT_ID_COLUMN_NAME
+
+    root = Path(agent_config.project_root).resolve() / "subject/semantic_models" / datasource
+    target = Path(yaml_path)
+    normalized = _normalized(yaml_path)
+    if (
+        not datasource
+        or Path(datasource).name != datasource
+        or datasource == ".."
+        or not target.is_absolute()
+        or not Path(normalized).is_relative_to(root)
+        or target.suffix.lower() not in {".yaml", ".yml"}
+        or target.is_symlink()
+        or target.exists()
+    ):
+        raise ValueError("Expected an absent absolute model YAML path in the requested datasource.")
+    config = _config_for(agent_config, datasource)
+    stores = _DatasourceStores(config, datasource)
+
+    def snapshots(rag) -> dict[str, list[dict]]:
+        return {
+            stored: rag.list_artifact_rows(stored)
+            for stored in rag.list_artifact_paths()
+            if Path(stored).is_absolute() and _normalized(stored) == normalized
+        }
+
+    datasets = snapshots(stores.dataset_rag)
+    metrics = snapshots(stores.metric_rag)
+
+    def populate_subject_paths(rows: list[dict]) -> set[int]:
+        nodes = {row[SUBJECT_ID_COLUMN_NAME] for row in rows if row.get(SUBJECT_ID_COLUMN_NAME) is not None}
+        paths = stores.tree.get_full_paths(nodes)
+        for row in rows:
+            path = paths.get(row.get(SUBJECT_ID_COLUMN_NAME))
+            if (
+                not isinstance(path, list)
+                or not path
+                or not all(isinstance(part, str) and part.strip() for part in path)
+            ):
+                raise RuntimeError("Cannot restore metric without a complete subject_path.")
+            row["subject_path"] = path
+        return nodes
+
+    old_nodes = populate_subject_paths([row for rows in metrics.values() for row in rows])
+    matched = [yaml_path, *datasets, *metrics]
+    forget_digests(config, datasource, matched)
+    cleanup_nodes = remember_cleanup(config, datasource, yaml_path, old_nodes)
+    projections = (("dataset", stores.dataset_rag, datasets), ("metric", stores.metric_rag, metrics))
+    try:
+        for _, rag, snapshot in projections:
+            for stored in snapshot:
+                rag.delete_artifact_rows(stored)
+    except Exception as error:
+        failures = []
+        for kind, rag, snapshot in projections:
+            for stored, rows in snapshot.items():
+                try:
+                    rag.restore_artifact_rows(stored, copy.deepcopy(rows))
+                except Exception as exc:
+                    failures.append(f"{kind} restore failed: {exc}")
+
+        # Embedding stores can swallow individual upsert errors. Check both stores independently.
+        def identities(rows: list[dict]) -> Counter:
+            return Counter(
+                (row.get("id"), row.get("name"), row.get("semantic_model_name"), tuple(row.get("subject_path") or ()))
+                for row in rows
+            )
+
+        for kind, rag, snapshot in projections:
+            for stored, expected in snapshot.items():
+                try:
+                    actual = rag.list_artifact_rows(stored)
+                    if kind == "metric":
+                        populate_subject_paths(actual)
+                    if identities(actual) != identities(expected):
+                        failures.append(f"{kind} identities or subject paths differ after restore")
+                except Exception as exc:
+                    failures.append(f"{kind} verification failed: {exc}")
+        if failures:
+            raise RuntimeError(
+                f"KB deletion failed ({error}). Incomplete restoration: " + "; ".join(failures)
+            ) from error
+        raise
+
+    # Row deletion is committed. Cleanup is retryable and must not cause a YAML-only rollback.
+    try:
+        finish_cleanup(config, datasource, yaml_path, cleanup_nodes)
+    except Exception:
+        logger.warning("Subject cleanup remains pending for %s", yaml_path, exc_info=True)
+    try:
+        previous = load_compile_failures(config, datasource)
+        keys = {state_key(path) for path in matched}
+        update_compile_failures(config, datasource, previous, {k: v for k, v in previous.items() if k not in keys})
+    except Exception:
+        logger.warning("Could not clear compile failures for %s", yaml_path, exc_info=True)
 
 
 def reconcile_semantic_artifacts(

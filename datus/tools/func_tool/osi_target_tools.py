@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from threading import RLock
@@ -42,12 +43,19 @@ class OsiSemanticModelTargetState:
     artifact_snapshot_path: str = ""
     artifact_snapshot_content: Optional[bytes] = None
     artifact_snapshot_existed: bool = False
+    artifact_snapshot_mode: Optional[int] = None
+    artifact_deleted: bool = False
+
+    def require_editable(self) -> None:
+        if self.artifact_deleted:
+            raise ValueError("The semantic model was deleted. Start a new turn before authoring another change.")
 
     def clear_target(self) -> None:
         self.selected = None
         self.mode = ""
         self.artifact_sha256 = ""
         self.target_mutated = False
+        self.artifact_deleted = False
 
     def reset(self) -> None:
         self.clear_target()
@@ -55,9 +63,7 @@ class OsiSemanticModelTargetState:
         self.touched_dataset_names = []
         self.planned_dataset_names = []
         self.last_error_code = ""
-        self.artifact_snapshot_path = ""
-        self.artifact_snapshot_content = None
-        self.artifact_snapshot_existed = False
+        self.clear_artifact_snapshot()
 
     def _matches_selected_target(self, candidate: Dict[str, Any]) -> bool:
         if self.selected is None:
@@ -69,6 +75,7 @@ class OsiSemanticModelTargetState:
         )
 
     def select(self, candidate: Dict[str, Any], *, mode: str) -> None:
+        self.require_editable()
         if (
             self.target_mutated or self.touched_metric_names or self.touched_dataset_names or self.planned_dataset_names
         ) and not self._matches_selected_target(candidate):
@@ -105,6 +112,7 @@ class OsiSemanticModelTargetState:
 
     def require_selected_path(self, path: str | Path) -> Dict[str, Any]:
         """Require the exact target selected once for this authoring run."""
+        self.require_editable()
         selected = self.selected
         if selected is None:
             raise ValueError("Select an OSI semantic-model target before authoring semantic objects.")
@@ -117,6 +125,7 @@ class OsiSemanticModelTargetState:
         return selected
 
     def require_planned_path(self, path: str | Path) -> Dict[str, Any]:
+        self.require_editable()
         planned = self.planned
         if planned is None:
             raise ValueError("Plan the OSI semantic-model target before writing or editing semantic YAML.")
@@ -153,6 +162,7 @@ class OsiSemanticModelTargetState:
         self._require_revision(path)
 
     def _require_revision(self, path: str | Path) -> None:
+        self.require_editable()
         try:
             current = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         except OSError as exc:
@@ -237,11 +247,22 @@ class OsiSemanticModelTargetState:
             ):
                 self.touched_metric_names.append(str(name).strip())
 
-    def record_artifact_snapshot(self, path: str | Path, content: bytes, *, existed: bool = True) -> None:
+    def record_selected_delete(self, path: str | Path) -> None:
+        self.require_selected_path(path)
+        self.artifact_sha256 = ""
+        self.target_mutated = True
+        self.artifact_deleted = True
+
+    def record_artifact_snapshot(
+        self, path: str | Path, content: bytes, *, existed: bool = True, mode: Optional[int] = None
+    ) -> None:
         """Keep the artifact revision from before this request's first mutation."""
         if self.artifact_snapshot_path:
             return
         self.require_selected_path(path)
+        if existed and mode is None and Path(path).is_file():
+            mode = stat.S_IMODE(Path(path).stat().st_mode)
+        self.artifact_snapshot_mode = mode
         self.artifact_snapshot_path = str(Path(path).expanduser().resolve(strict=False))
         self.artifact_snapshot_content = bytes(content)
         self.artifact_snapshot_existed = bool(existed)
@@ -250,9 +271,11 @@ class OsiSemanticModelTargetState:
         self.artifact_snapshot_path = ""
         self.artifact_snapshot_content = None
         self.artifact_snapshot_existed = False
+        self.artifact_snapshot_mode = None
 
     def record_artifact_rollback(self, content: Optional[bytes]) -> None:
         """Reset request-local mutation state after restoring the original artifact."""
+        self.artifact_deleted = False
         self.artifact_sha256 = hashlib.sha256(content).hexdigest() if content is not None else ""
         self.touched_metric_names = []
         self.touched_dataset_names = []
@@ -377,6 +400,7 @@ class OsiSemanticModelTargetTools:
         semantic_model_file = semantic_model_file.strip()
         with self.selection_lock:
             state = self.target_state
+            state.require_editable()
             if semantic_model_file:
                 project_root = Path(self.agent_config.project_root)
                 selector = Path(semantic_model_file).expanduser()
@@ -569,6 +593,8 @@ class OsiSemanticModelTargetTools:
         dimension_tables: Optional[List[str]] = None,
     ) -> FuncToolResult:
         """Plan the stable name and file used by semantic_modeling."""
+        if self.target_state.artifact_deleted:
+            return FuncToolResult(success=0, error="Start a new turn to plan after deletion.")
         if not self.target_state.target_mutated:
             self.target_state.reset()
         try:
@@ -645,7 +671,7 @@ class OsiSemanticModelTargetTools:
                 status, code = "inline_in_mapping", "semantic_model_inline_in_mapping"
             else:
                 status, code = "missing", "semantic_model_required"
-            bound = self.target_state.bound
+            bound = None if self.target_state.artifact_deleted else self.target_state.bound
             if bound is not None and self.path_allowed is not None:
                 if not any(
                     model["semantic_model_file"] == bound["semantic_model_file"]
@@ -672,7 +698,7 @@ class OsiSemanticModelTargetTools:
             return FuncToolResult(success=0, error=f"Failed to list OSI semantic models: {exc}")
 
     def _bind_failure(self, code: str, error: str, **result: Any) -> FuncToolResult:
-        if not self.target_state.touched_metric_names:
+        if not self.target_state.artifact_deleted and not self.target_state.touched_metric_names:
             self.target_state.clear_target()
         self.target_state.last_error_code = code
         return FuncToolResult(success=0, error=error, result={"code": code, **result})
@@ -684,6 +710,8 @@ class OsiSemanticModelTargetTools:
         semantic_model_name: str = "",
     ) -> FuncToolResult:
         """Validate and bind one exact existing semantic model selected by the LLM."""
+        if self.target_state.artifact_deleted:
+            return FuncToolResult(success=0, error="Start a new turn to bind after deletion.")
         try:
             if not str(semantic_model_file or "").strip() and not str(semantic_model_name or "").strip():
                 return self._bind_failure(

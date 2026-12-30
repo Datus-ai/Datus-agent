@@ -266,7 +266,10 @@ class DatasourceCommands:
 
             import importlib
 
+            from datus.plugins.registry import invalidate_skill_cache
+
             importlib.invalidate_caches()
+            invalidate_skill_cache()
             db_type = package.removeprefix("datus-").replace("-", "_")
             try:
                 module = importlib.import_module(f"datus_{db_type}")

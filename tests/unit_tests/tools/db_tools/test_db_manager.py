@@ -1001,6 +1001,24 @@ class TestAutoInstallAdapterSingleFlight:
             for attr in ("_connectors", "_factories", "_metadata", "_capabilities"):
                 getattr(connector_registry, attr, {}).pop("faketype", None)
 
+    def test_register_new_adapter_refreshes_warm_skill_discovery(self, tmp_path, monkeypatch):
+        import sys
+
+        from datus.plugins import registry
+        from datus.tools.db_tools import db_manager
+
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.setattr(registry, "monotonic", lambda: 1)
+        assert not registry.entry_points_for_group("datus.skills", "installed-now")
+        dist = tmp_path / "datus_newadapter-1.0.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text("Name: datus-newadapter\nVersion: 1.0\n")
+        (dist / "entry_points.txt").write_text("[datus.skills]\ninstalled-now = datus_newadapter:skills\n")
+        monkeypatch.setitem(sys.modules, "datus_newadapter", SimpleNamespace(skills=str(tmp_path)))
+        assert db_manager._try_register_adapter_module("newadapter")
+        (entry,) = registry.entry_points_for_group("datus.skills", "installed-now")
+        assert entry.load() == str(tmp_path)
+
     def test_distinct_types_install_independently(self):
         from datus.tools.db_tools import db_manager as dm
 

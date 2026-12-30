@@ -928,3 +928,41 @@ def test_sourceless_package_manifest_is_discovered_without_running_initializatio
     manifest = registry.load_plugin_manifest("compiled")
     assert manifest.package_dir == package
     assert package.name not in sys.modules
+
+
+def test_skill_metadata_reused_until_path_change_or_install(monkeypatch, tmp_path):
+    import sys
+
+    calls = []
+
+    def discover():
+        calls.append(tuple(sys.path))
+        return importlib_metadata.EntryPoints(
+            [importlib_metadata.EntryPoint(name="demo", group="datus.skills", value=f"pkg{len(calls)}:skills")]
+        )
+
+    monkeypatch.setattr(registry, "monotonic", lambda: 0)
+    monkeypatch.setattr(importlib_metadata, "entry_points", discover)
+    first = registry.entry_points_for_group("datus.skills")
+    first.clear()
+    assert registry.entry_points_for_group("datus.skills", "demo")[0].value == "pkg1:skills"
+    assert registry.entry_points_for_group("datus.skills", "other") == []
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert registry.entry_points_for_group("datus.skills")[0].value == "pkg2:skills"
+    registry.invalidate_plugin_cache()
+    assert registry.entry_points_for_group("datus.skills")[0].value == "pkg3:skills"
+    monkeypatch.setattr(registry, "monotonic", lambda: 31)
+    assert registry.entry_points_for_group("datus.skills")[0].value == "pkg4:skills"
+
+
+def test_skill_metadata_scan_failure_is_retried(monkeypatch):
+    from unittest.mock import Mock
+
+    entry = importlib_metadata.EntryPoint(name="example", group="datus.skills", value="example:skills")
+    discover = Mock(side_effect=[OSError("busy"), importlib_metadata.EntryPoints([entry])])
+    monkeypatch.setattr(registry, "monotonic", lambda: 0)
+    monkeypatch.setattr(importlib_metadata, "entry_points", discover)
+    assert registry.entry_points_for_group("datus.skills") == []
+    assert registry.entry_points_for_group("datus.skills") == [entry]
+    assert registry.entry_points_for_group("datus.skills") == [entry]
+    assert discover.call_count == 2

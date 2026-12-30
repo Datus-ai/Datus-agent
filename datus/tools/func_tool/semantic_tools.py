@@ -1502,6 +1502,14 @@ class SemanticTools:
                 normalized["schema"] = normalized["schema_name"]
         return normalized
 
+    def invalidate_runtime(self) -> None:
+        """Discard runtime and paging state when the visible model set changes."""
+        self._runtime = None
+        self._runtime_context_key = None
+        self._runtime_load_error = None
+        self._query_metrics_result_cache.clear()
+        self._evicted_query_metrics_scopes.clear()
+
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]]) -> None:
         """Set a static runtime DB context and invalidate any runtime built for the old context."""
         normalized = self._normalize_runtime_db_context(runtime_db_context)

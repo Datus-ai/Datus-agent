@@ -4,6 +4,8 @@
 
 import copy
 import re
+import stat
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Literal
 
 import yaml
@@ -13,12 +15,13 @@ from typing_extensions import NotRequired, Required, TypedDict
 from datus.storage.metric.store import normalize_metric_name
 from datus.storage.semantic_model.artifact_file import atomic_write_text, semantic_artifact_lock
 from datus.tools.func_tool.base import FuncToolResult, load_tool_json, tool_schema, trans_to_function_tool
+from datus.tools.func_tool.fs_path_policy import PathZone
 from datus.tools.registry.contracts import tool_contract
 from datus.tools.semantic_tools.dosi.authoring import (
     materialize_derived_metric_expressions,
     validate_derived_metric_dialects,
 )
-from datus.tools.semantic_tools.dosi.model import datus_payload
+from datus.tools.semantic_tools.dosi.model import datus_payload, load_document_source
 from datus.tools.semantic_tools.exceptions import SemanticCoreException
 from datus.tools.semantic_tools.metric_identity import (
     ensure_metric_uid,
@@ -135,12 +138,165 @@ class SemanticModelEditingTools:
                 cls.delete_osi_datasets,
                 cls.upsert_osi_metrics,
                 cls.delete_osi_metrics,
+                cls.delete_osi_semantic_model,
             )
         ]
 
     def available_tools(self):
         """Convert only semantic object mutations, without exposing file operations."""
         return [trans_to_function_tool(getattr(self, name)) for name in self.all_tools_name()]
+
+    @tool_contract(access="write", direct_call=False)
+    def delete_osi_semantic_model(self, path: str) -> FuncToolResult:
+        """Delete one existing flat OSI model YAML in the active datasource.
+
+        Inline models in mappings cannot be deleted. References or an incomplete ontology/mapping
+        inventory block deletion. On success, call submit_semantic_delivery without validate_semantic.
+
+        Args:
+            path: Exact project-relative or absolute model YAML path.
+        """
+        workspace = self.workspace
+        state = workspace.target_state
+        if (
+            state is None
+            or not workspace.delete_precondition
+            or not workspace.delete_admission
+            or not workspace.notify_deletion
+        ):
+            return FuncToolResult(success=0, error="Whole-model deletion requires full built-in semantic_modeling.")
+        try:
+            workspace.delete_precondition()
+            resolved = workspace.resolve_path(path)
+            if error := workspace.reject_write_policy(resolved, select_target=False):
+                return error
+            if resolved.zone != PathZone.INTERNAL:
+                raise ValueError("Only internal project models can be deleted.")
+            target = resolved.resolved
+            if workspace.path_allowed is not None and not workspace.path_allowed(target):
+                raise ValueError("Semantic model is outside scoped_context.project_files")
+            raw = workspace.resolve_path(".").resolved / Path(path.strip()).expanduser()
+            if raw.is_symlink() or target.is_symlink() or not target.is_file():
+                raise ValueError("Deletion requires a regular, non-symlink model file.")
+            root = Path(workspace.agent_config.project_root).resolve()
+            if target.is_relative_to(root / "subject/ontology") and target.suffix.lower() in {".yml", ".yaml", ".json"}:
+                doc, _ = load_document_source(target)
+                if self._is_inline_model(doc):
+                    return self._inline_delete_error()
+            datasource = workspace.agent_config.current_datasource
+            if not datasource or Path(datasource).name != datasource or datasource == "..":
+                raise ValueError("A valid active datasource is required.")
+            directory = root / "subject/semantic_models" / datasource
+            if (
+                not target.is_relative_to(directory)
+                or "metrics" in target.relative_to(directory).parts
+                or target.suffix.lower() not in {".yml", ".yaml"}
+            ):
+                raise ValueError("Deletion requires a YAML model in the active datasource directory.")
+            if state.selected:
+                state.require_selected_revision(target)
+            with workspace.delete_admission(), workspace.identity_mutation_lock(target):
+                return self._delete_model(target, resolved.display)
+        except (OSError, ValueError, TypeError, RuntimeError, yaml.YAMLError) as exc:
+            return FuncToolResult(success=0, error=str(exc))
+
+    @staticmethod
+    def _is_inline_model(doc: dict) -> bool:
+        ref = doc.get("semantic_model_ref")
+        return isinstance(ref, dict) and isinstance(ref.get("document"), dict)
+
+    @staticmethod
+    def _inline_delete_error() -> FuncToolResult:
+        return FuncToolResult(
+            success=0,
+            error="Cannot delete a semantic model inline in an Ossie mapping.",
+            result={"code": "semantic_model_inline_in_mapping", "deleted": False},
+        )
+
+    def _delete_model(self, target: Path, display: str) -> FuncToolResult:
+        from datus.agent.node.semantic_authoring import find_semantic_model_references
+
+        workspace = self.workspace
+        state = workspace.target_state
+        if target.is_symlink() or target.resolve() != target or not target.is_file():
+            raise ValueError("The model changed before deletion.")
+        inspected = target.read_bytes()
+        try:
+            doc = yaml.safe_load(inspected)
+        except (UnicodeError, yaml.YAMLError):
+            doc = None
+        doc = doc if isinstance(doc, dict) else {}
+        if "semantic_model" in doc:
+            try:
+                upgrade_document(doc)
+            except ValueError:
+                # A malformed legacy wrapper can still identify the model being deleted.
+                pass
+        if self._is_inline_model(doc):
+            return self._inline_delete_error()
+        if doc.keys() & {"semantic_model_ref", "ontology_ref", "concept_mappings", "ontology"}:
+            raise ValueError("Cannot delete an ontology or mapping as a semantic model.")
+        name = doc.get("name")
+        if not name and isinstance(doc.get("semantic_model"), dict):
+            name = doc["semantic_model"].get("name")
+        name = name.strip() if isinstance(name, str) else ""
+        metrics = doc.get("metrics")
+        declared = (
+            [m["name"] for m in metrics if isinstance(m, dict) and m.get("name")] if isinstance(metrics, list) else []
+        )
+        check = find_semantic_model_references(
+            workspace.agent_config, target, name, path_allowed=workspace.path_allowed
+        )
+        if check.blocked:
+            reasons = ["Cannot delete the model."]
+            if check.referencing_documents:
+                reasons.append(f"Referenced by {', '.join(check.referencing_documents)}.")
+            if check.unreadable_documents:
+                reasons.append(
+                    f"Unreadable or invalid ontology/mapping documents include {', '.join(check.unreadable_documents)}."
+                )
+            if check.out_of_scope:
+                reasons.append("Ontology inventory includes documents outside the allowed scope.")
+            return FuncToolResult(
+                success=0,
+                error=" ".join(reasons),
+                result={
+                    "code": "semantic_model_referenced_by_ontology",
+                    "deleted": False,
+                    "semantic_model_file": display,
+                    "referencing_documents": check.referencing_documents,
+                    "unreadable_documents": check.unreadable_documents,
+                },
+            )
+        if target.is_symlink() or target.resolve() != target:
+            raise ValueError("The model path changed during deletion.")
+        with semantic_artifact_lock(target, load_before_lock=False):
+            workspace.delete_precondition()
+            if (
+                target.is_symlink()
+                or target.resolve() != target
+                or not target.is_file()
+                or target.read_bytes() != inspected
+            ):
+                raise ValueError("The model changed during deletion. Start a fresh turn.")
+            if error := workspace.check_write_target(target):
+                return error
+            state.record_artifact_snapshot(target, inspected, mode=stat.S_IMODE(target.stat().st_mode))
+            if name and not state.selected.get("semantic_model_name"):
+                # Finalization rechecks references using the selected identity after unlink.
+                state.selected["semantic_model_name"] = name
+            workspace.delete_precondition()
+            target.unlink()
+            workspace.notify_deletion(target)
+        return FuncToolResult(
+            result={
+                "message": "Deleted the semantic model. Submit the delivery to finalize.",
+                "semantic_model_file": display,
+                "semantic_model_name": name,
+                "deleted": True,
+                "deleted_metrics": declared,
+            }
+        )
 
     @tool_schema(strict_mode=False)
     @tool_contract(access="write", direct_call=False)
