@@ -10,14 +10,17 @@ from typing import Any
 
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.models.chatcmpl_converter import Converter
+from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.models.openai_responses import OpenAIResponsesModel
 from agents.util._json import _to_dump_compatible
+from openai import AsyncStream
 
+from datus.models.output_truncation import close_chat_stream
 from datus.observability.model_call import ModelCall, current_model_call
 
 
 class _ObservedAsyncStream:
-    """Observe provider metadata on each raw LiteLLM chunk without changing it."""
+    """Observe provider metadata on each raw Chat Completions chunk without changing it."""
 
     def __init__(self, stream: Any, call: ModelCall):
         self._stream = stream
@@ -29,8 +32,20 @@ class _ObservedAsyncStream:
 
     async def __anext__(self):
         chunk = await self._iterator.__anext__()
-        self._call.response(chunk, streaming=True)
+        if isinstance(self._stream, AsyncStream) and (
+            "remote_correlation_id" in self._call.fields or not getattr(chunk, "request_id", None)
+        ):
+            # Native streams expose headers up front. Record running usage
+            # locally and export the final total without re-exporting tools
+            # on every token. GLM may supply the first request ID mid-stream.
+            if usage := getattr(chunk, "usage", None):
+                self._call.usage(usage)
+        else:
+            self._call.response(chunk, streaming=True)
         return chunk
+
+    async def aclose(self) -> None:
+        await close_chat_stream(self._stream)
 
     def __getattr__(self, name: str):
         return getattr(self._stream, name)
@@ -77,7 +92,7 @@ class _ObservedModel:
                     yield event
 
 
-class ObservedLitellmModel(_ObservedModel, LitellmModel):
+class _ObservedChatModel(_ObservedModel):
     async def _fetch_response(
         self, system_instructions, input, model_settings, tools, output_schema, handoffs, span, tracing, *args, **kwargs
     ):
@@ -119,6 +134,17 @@ class ObservedLitellmModel(_ObservedModel, LitellmModel):
 
     def _tools_for_observation(self, definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return definitions
+
+
+class ObservedLitellmModel(_ObservedChatModel, LitellmModel):
+    pass
+
+
+class ObservedChatCompletionsModel(_ObservedChatModel, OpenAIChatCompletionsModel):
+    _datus_impl = "openai_chat_completions"
+
+    async def aclose(self) -> None:
+        await self._client.close()
 
 
 class ObservedResponsesModel(_ObservedModel, OpenAIResponsesModel):

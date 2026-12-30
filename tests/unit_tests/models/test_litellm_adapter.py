@@ -230,16 +230,6 @@ class TestGetAgentsSdkModel:
                 with pytest.raises(ImportError):
                     adapter.get_agents_sdk_model()
 
-    def test_returns_litellm_model(self):
-        # deepseek is not routed to the Responses API, so it still uses LitellmModel.
-        adapter = LiteLLMAdapter(provider="deepseek", model="deepseek-chat", api_key="key")
-        mock_model = MagicMock()
-        mock_litellm_model_cls = MagicMock(return_value=mock_model)
-        with patch("datus.models.litellm_model.DatusLitellmModel", mock_litellm_model_cls):
-            result = adapter.get_agents_sdk_model()
-        assert result is mock_model
-        mock_litellm_model_cls.assert_called_once()
-
     def test_extra_headers_not_passed_to_litellm_model_constructor(self):
         """default_headers should NOT be passed to LitellmModel constructor.
         Headers are injected via ModelSettings.extra_headers at call time instead."""
@@ -605,50 +595,66 @@ class TestGetAgentsSdkModelRouting:
         model = adapter.get_agents_sdk_model()
         assert isinstance(model, OpenAIResponsesModel)
 
-    def test_openai_compatible_custom_endpoint_keeps_litellm(self):
-        """vLLM / self-hosted OpenAI-compatible proxies should stay on the LiteLLM path."""
-        from agents.extensions.models.litellm_model import LitellmModel
-        from agents.models.openai_responses import OpenAIResponsesModel
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "provider,name,wire",
+        [
+            ("deepseek", "deepseek/deepseek-chat", "deepseek-chat"),
+            ("kimi", "moonshot/kimi-k3", "kimi-k3"),
+            ("kimi", "kimi/kimi-k2.6", "kimi-k2.6"),
+            ("qwen", "dashscope/qwen-max", "qwen-max"),
+            ("glm", "openai/glm-5", "glm-5"),
+            ("minimax", "openai/MiniMax-M2", "MiniMax-M2"),
+            ("openrouter", "openrouter/anthropic/claude-sonnet-4", "anthropic/claude-sonnet-4"),
+            ("openrouter", "openai/gpt-4o", "openai/gpt-4o"),
+            ("openai", "openai/openai/foo", "openai/foo"),
+            ("openai", "Qwen/private-vision", "Qwen/private-vision"),
+            ("openai", "z-ai/yumcode-pro", "z-ai/yumcode-pro"),
+        ],
+    )
+    async def test_native_chat_route(self, provider, name, wire):
+        from datus.models.chat_completions_model import DatusChatCompletionsModel
 
-        adapter = LiteLLMAdapter(
-            provider="openai",
-            model="Qwen3.5-397B",
-            api_key="key",
-            base_url="http://192.168.1.100:8015/v1",
-        )
+        url = "https://private.example/v1" if provider == "openai" else None
+        adapter = LiteLLMAdapter(provider, name, "test", base_url=url)
         model = adapter.get_agents_sdk_model()
-        assert isinstance(model, LitellmModel)
-        assert not isinstance(model, OpenAIResponsesModel)
-
-    def test_deepseek_still_uses_litellm(self):
-        from agents.extensions.models.litellm_model import LitellmModel
-        from agents.models.openai_responses import OpenAIResponsesModel
-
-        adapter = LiteLLMAdapter(provider="deepseek", model="deepseek-chat", api_key="sk-test")
-        model = adapter.get_agents_sdk_model()
-        assert isinstance(model, LitellmModel)
-        assert not isinstance(model, OpenAIResponsesModel)
-
-    def test_kimi_still_uses_litellm(self):
-        """Kimi/Moonshot reasoning_content replay goes through the LiteLLM path's
-        should_replay_reasoning_content hook. It must not be routed to Responses."""
-        from agents.extensions.models.litellm_model import LitellmModel
-        from agents.models.openai_responses import OpenAIResponsesModel
-
-        adapter = LiteLLMAdapter(provider="kimi", model="kimi-k2.5", api_key="sk-test")
-        model = adapter.get_agents_sdk_model()
-        assert isinstance(model, LitellmModel)
-        assert not isinstance(model, OpenAIResponsesModel)
+        try:
+            assert isinstance(model, DatusChatCompletionsModel)
+            assert model.model == wire
+            assert model.session_model == adapter.litellm_model_name
+            assert model.base_url.rstrip("/") == (
+                url or adapter.DEFAULT_BASE_URLS[provider] or "https://openrouter.ai/api/v1"
+            )
+        finally:
+            await model.aclose()
 
     @pytest.mark.parametrize(
-        ("provider", "model_name"),
-        [("deepseek", "deepseek-v4-pro"), ("kimi", "kimi-k2.6"), ("claude", "claude-sonnet-5")],
+        "provider,name",
+        [
+            ("openai", "anthropic/claude-sonnet-4"),
+            ("openai", "gemini/gemini-2.5-pro"),
+            ("gemini", "gemini-2.5-pro"),
+            ("anthropic", "claude-sonnet-4"),
+            ("claude", "kimi-for-coding"),
+        ],
     )
-    def test_litellm_models_get_reasoning_replay_hook(self, provider, model_name):
-        """Every LiteLLM-path model carries the Datus replay hook so the SDK echoes
-        each turn's own reasoning_content for DeepSeek and Kimi."""
+    def test_litellm_route_and_replay_hook(self, provider, name):
+        from datus.models.litellm_model import DatusLitellmModel
         from datus.models.reasoning_replay import should_replay_reasoning_content
 
-        adapter = LiteLLMAdapter(provider=provider, model=model_name, api_key="sk-test")
+        adapter = LiteLLMAdapter(provider, name, "test", base_url="https://proxy.example/v1")
         model = adapter.get_agents_sdk_model()
+        assert isinstance(model, DatusLitellmModel)
         assert model.should_replay_reasoning_content is should_replay_reasoning_content
+
+
+@pytest.mark.parametrize("key", ["OPENAI_API_BASE", "OPENAI_BASE_URL"])
+def test_env_endpoint_precedes_model_detection(monkeypatch, key):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://fallback.example/v1")
+    monkeypatch.setenv(key, "https://private.example/v1")
+    adapter = LiteLLMAdapter("openai", "Qwen3.5-397B", "test")
+    assert adapter.provider == "openai"
+    assert adapter.base_url == "https://private.example/v1"
+    assert adapter.is_custom_endpoint
+    assert adapter.litellm_model_name == "openai/Qwen3.5-397B"

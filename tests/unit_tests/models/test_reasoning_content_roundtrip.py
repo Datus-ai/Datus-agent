@@ -14,8 +14,13 @@ from agents import RunConfig, Runner, function_tool
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 from datus.configuration.agent_config import ModelConfig
+from datus.models.litellm_model import DatusLitellmModel
 from datus.models.openai_model import OpenAIModel
-from datus.models.reasoning_replay import REASONING_ENDPOINT_KEY, reasoning_endpoint_identity
+from datus.models.reasoning_replay import (
+    REASONING_ENDPOINT_KEY,
+    reasoning_endpoint_identity,
+    should_replay_reasoning_content,
+)
 from datus.models.sqlite_session import DatusSQLiteSession
 
 pytestmark = pytest.mark.component
@@ -35,7 +40,19 @@ async def stop_logging_worker():
 @pytest.mark.parametrize(
     "provider,model_name", [("openai", "glm-5.3"), ("glm", "glm-5.3"), ("openai", "z-ai/yumcode-pro")]
 )
-async def test_reasoning_survives_tools_and_session_restore(tmp_path, monkeypatch, streaming, provider, model_name):
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        ("native", "native"),
+        ("legacy", "native"),
+        ("native", "legacy"),
+        ("native", "other-model"),
+        ("native", "other-endpoint"),
+    ],
+)
+async def test_reasoning_survives_tools_and_session_restore(
+    tmp_path, monkeypatch, streaming, provider, model_name, source, target, chat_http
+):
     requests = []
 
     @function_tool
@@ -44,7 +61,8 @@ async def test_reasoning_survives_tools_and_session_restore(tmp_path, monkeypatc
         return f"Evidence for {section}."
 
     def respond(request):
-        assert str(request.url) == f"{ENDPOINT}/chat/completions"
+        endpoint = "https://another.example.test/v1" if len(requests) == 3 and target == "other-endpoint" else ENDPOINT
+        assert str(request.url) == f"{endpoint}/chat/completions"
         body = json.loads(request.content)
         requests.append(body)
         turn = len(requests) - 1
@@ -92,15 +110,35 @@ async def test_reasoning_survives_tools_and_session_restore(tmp_path, monkeypatc
             text="".join(f"data: {json.dumps(value)}\n\n" for value in chunks) + "data: [DONE]\n\n",
         )
 
-    config = ModelConfig(type=provider, model=model_name, api_key="test-key", base_url=ENDPOINT)
-
-    def build_agent():
-        # No explicit thinking flag: the deployment returns reasoning by default.
-        return OpenAIModel(config)._build_agent(
-            "Review the skill against source evidence.", str, False, {}, [read_section]
+    def build_agent(route):
+        config = ModelConfig(
+            type=provider,
+            model="other" if route == "other-model" else model_name,
+            api_key="test-key",
+            base_url="https://another.example.test/v1" if route == "other-endpoint" else ENDPOINT,
         )
+        model = OpenAIModel(config)
+        if route == "legacy":
+            # Use the pre-migration transport for both the upgrade and rollback cases.
+            monkeypatch.setattr(
+                model.litellm_adapter,
+                "get_agents_sdk_model",
+                lambda: DatusLitellmModel(
+                    model=model.litellm_adapter.litellm_model_name,
+                    base_url=ENDPOINT,
+                    api_key="test-key",
+                    should_replay_reasoning_content=should_replay_reasoning_content,
+                ),
+            )
+        return model._build_agent("Review the skill against source evidence.", str, False, {}, [read_section])
 
     async def run(agent, session, prompt):
+        try:
+            return await invoke(agent, session, prompt)
+        finally:
+            await agent.model.aclose()
+
+    async def invoke(agent, session, prompt):
         run_config = RunConfig(tracing_disabled=True)
         if streaming:
             result = Runner.run_streamed(agent, prompt, session=session, run_config=run_config)
@@ -110,44 +148,42 @@ async def test_reasoning_survives_tools_and_session_restore(tmp_path, monkeypatc
         return await Runner.run(agent, prompt, session=session, run_config=run_config)
 
     db_path = str(tmp_path / "session.db")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(litellm, "aclient_session", client)
-        # Isolate SDK clients so another test's cached transport cannot escape
-        # this HTTP mock or retain this client after it closes.
-        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", type(litellm.in_memory_llm_clients_cache)())
-        session = DatusSQLiteSession(create_tables=True, session_id="review", db_path=db_path)
-        try:
-            agent = build_agent()
-            result = await run(agent, session, "Review both sections.")
-            assert result.final_output == "Review complete."
-            assert len(requests) == 3
-            for request in requests:
-                assert request["model"] == model_name
-            for turn, request in enumerate(requests[1:], start=1):
-                calls = [message for message in request["messages"] if message.get("tool_calls")]
-                assert [message["reasoning_content"] for message in calls] == REASONING[:turn]
-                assert [message["tool_calls"][0]["id"] for message in calls] == [f"read_{i}" for i in range(turn)]
-                outputs = [message for message in request["messages"] if message["role"] == "tool"]
-                assert [message["tool_call_id"] for message in outputs] == [f"read_{i}" for i in range(turn)]
-            history = await session.get_items()
-            reasoning_items = [item for item in history if item.get("type") == "reasoning"]
-            assert len(reasoning_items) == 3
-            assert all(
-                item["provider_data"][REASONING_ENDPOINT_KEY] == reasoning_endpoint_identity(ENDPOINT)
-                for item in reasoning_items
-            )
-            assert "max_tokens" not in requests[0]
-        finally:
-            session.close()
+    chat_http.handler = respond
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", type(litellm.in_memory_llm_clients_cache)())
+    session = DatusSQLiteSession(create_tables=True, session_id="review", db_path=db_path)
+    try:
+        agent = build_agent(source)
+        result = await run(agent, session, "Review both sections.")
+        assert result.final_output == "Review complete."
+        assert len(requests) == 3
+        for request in requests:
+            assert request["model"] == model_name
+        for turn, request in enumerate(requests[1:], start=1):
+            calls = [message for message in request["messages"] if message.get("tool_calls")]
+            assert [message["reasoning_content"] for message in calls] == REASONING[:turn]
+            assert [message["tool_calls"][0]["id"] for message in calls] == [f"read_{i}" for i in range(turn)]
+            outputs = [message for message in request["messages"] if message["role"] == "tool"]
+            assert [message["tool_call_id"] for message in outputs] == [f"read_{i}" for i in range(turn)]
+        history = await session.get_items()
+        reasoning_items = [item for item in history if item.get("type") == "reasoning"]
+        assert len(reasoning_items) == 3
+        assert {item["provider_data"]["model"] for item in reasoning_items} == {f"openai/{model_name}"}
+        assert all(
+            item["provider_data"][REASONING_ENDPOINT_KEY] == reasoning_endpoint_identity(ENDPOINT)
+            for item in reasoning_items
+        )
+        assert "max_tokens" not in requests[0]
+    finally:
+        session.close()
 
-        # A fresh model and reopened SQLite session must retain source provenance.
-        session = DatusSQLiteSession(create_tables=True, session_id="review", db_path=db_path)
-        try:
-            result = await run(build_agent(), session, "Recheck the result.")
-            assert result.final_output == "Review complete."
-            replayed = [
-                message["reasoning_content"] for message in requests[3]["messages"] if "reasoning_content" in message
-            ]
-            assert replayed == REASONING
-        finally:
-            session.close()
+    # A fresh model and reopened SQLite session must retain source provenance.
+    session = DatusSQLiteSession(create_tables=True, session_id="review", db_path=db_path)
+    try:
+        result = await run(build_agent(target), session, "Recheck the result.")
+        assert result.final_output == "Review complete."
+        replayed = [
+            message["reasoning_content"] for message in requests[3]["messages"] if "reasoning_content" in message
+        ]
+        assert replayed == ([] if target.startswith("other-") else REASONING)
+    finally:
+        session.close()

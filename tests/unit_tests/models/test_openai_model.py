@@ -165,43 +165,39 @@ class TestOpenAIModel:
         node = self._make(model_name="gpt-4o")
         assert node._uses_completion_tokens_parameter() is False
 
-    @pytest.mark.parametrize(
-        ("name", "expected"),
-        [
-            ("o1-mini", "openai/o1-mini"),
-            ("gpt-5-turbo", "openai/gpt-5-turbo"),
-            ("kimi-k3", "openai/kimi-k3"),
-            ("Qwen3.5-397B", "openai/Qwen3.5-397B"),  # vLLM deployment alias (#532)
-        ],
-    )
-    def test_custom_endpoint_uses_legacy_parameters(self, transport, name, expected):
+    @pytest.mark.parametrize("name", ["o1-mini", "gpt-5-turbo", "kimi-k3", "Qwen3.5-397B"])
+    def test_custom_endpoint_uses_native_parameters(self, chat_http, name):
         url = "https://vllm.example.com/v1"
         model = self._make(name, base_url=url)
-        assert model.generate("prompt", max_tokens=1000, temperature=0.5) == "legacy"
-        params = litellm.completion.call_args.kwargs
-        assert params["model"] == expected
-        assert params["api_base"] == url
-        if name == "o1-mini":
+        assert model.generate("prompt", max_tokens=1000, temperature=0.5) == "done"
+        params = chat_http.bodies[0]
+        assert params["model"] == name
+        assert chat_http.requests[0].url == url + "/chat/completions"
+        if name in ("o1-mini", "gpt-5-turbo"):
             assert params["max_completion_tokens"] == 1000
             assert "max_tokens" not in params
             assert "temperature" not in params and "top_p" not in params
         else:
             assert params["max_tokens"] == 1000
-            assert params["temperature"] == (1 if name.startswith("gpt-5") else 0.5)
-        transport.assert_not_called()
+            assert params["temperature"] == 0.5
 
     @pytest.mark.parametrize("variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
-    def test_proxy_environment_preserves_litellm(self, transport, monkeypatch, variable):
+    def test_proxy_environment_selects_chat(self, chat_http, monkeypatch, variable):
         monkeypatch.setenv(variable, "https://relay.example.com/v1")
-        assert self._make().generate("prompt") == "legacy"
-        litellm.completion.assert_called_once()
-        transport.assert_not_called()
+        model = self._make("gpt-5")
+        assert model.generate("prompt") == "done"
+        assert chat_http.requests[0].url == "https://relay.example.com/v1/chat/completions"
+        assert not model.supports_builtin_web_search()
+        assert model._default_prompt_cache_key("chat") is None
+        assert model._default_prompt_cache_retention() is None
 
-    @pytest.mark.parametrize("name", ["kimi-k3", "anthropic/claude-sonnet-4"])
-    def test_other_providers_preserve_litellm(self, transport, name):
-        model = self._make(name, enable_thinking=True)
+    @pytest.mark.parametrize("name", ["gemini/gemini-2.5-pro", "anthropic/claude-sonnet-4"])
+    @pytest.mark.parametrize("endpoint", [None, "https://relay.example.com/v1"])
+    def test_other_providers_preserve_litellm(self, transport, name, endpoint):
+        model = self._make(name, enable_thinking=True, base_url=endpoint)
         assert model.generate("prompt") == "legacy"
-        assert litellm.completion.call_args.kwargs["model"].endswith(name)
+        assert litellm.completion.call_args.kwargs["model"] == name
+        assert litellm.completion.call_args.kwargs.get("api_base") == endpoint
         transport.assert_not_called()
 
     def test_generate_defers_thinking_default_to_model_config(self):
@@ -273,11 +269,10 @@ class TestOpenAIModel:
         assert await model.test_connection() == (False, "Empty response from model")
 
     @pytest.mark.asyncio
-    async def test_custom_connection_probe(self, transport):
+    async def test_custom_connection_probe(self, chat_http):
         model = self._make(base_url="https://vllm.example.com")
         assert await model.test_connection() == (True, "")
-        assert litellm.completion.call_args.kwargs["max_tokens"] == 1
-        transport.assert_not_called()
+        assert chat_http.bodies[0]["max_tokens"] == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

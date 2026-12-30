@@ -8,12 +8,10 @@ import os
 from typing import Any, Tuple
 
 import httpx
-import litellm
 import openai
 from openai.types.responses import Response
 
 from datus.configuration.agent_config import ModelConfig
-from datus.models.litellm_adapter import is_official_openai_endpoint
 from datus.models.openai_compatible import OpenAICompatibleModel, _set_observability_span_attribute
 from datus.models.request_capacity import effective_request, guard_request
 from datus.observability.manager import get_observability_manager
@@ -82,7 +80,7 @@ class OpenAIModel(OpenAICompatibleModel):
         # The hosted ``web_search`` tool is ONLY accepted by the OpenAI Responses
         # API. ``get_agents_sdk_model`` routes through ``OpenAIResponsesModel``
         # solely for the canonical ``api.openai.com`` endpoint; a custom base_url
-        # (vLLM, OpenRouter relay, Coding Plan proxy, …) falls back to the LiteLLM
+        # (vLLM, OpenRouter relay, Coding Plan proxy, …) uses the
         # ChatCompletions path, which rejects hosted tools with a ``UserError``.
         # Gate on the real route so we never inject ``WebSearchTool`` into a
         # ChatCompletions request — those endpoints use the local Tavily backend.
@@ -100,11 +98,7 @@ class OpenAIModel(OpenAICompatibleModel):
         return api_key
 
     def _uses_native_official_openai(self) -> bool:
-        base_url = self.base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
-        if not is_official_openai_endpoint(self.litellm_adapter.provider, base_url):
-            return False
-        prefix, slash, _ = self.model_name.partition("/")
-        return not slash or prefix == "openai" or prefix not in litellm.provider_list
+        return self._is_official_openai_api()
 
     def _native_openai_model_name(self) -> str:
         return self.model_name.removeprefix("openai/")
@@ -301,8 +295,8 @@ class OpenAIModel(OpenAICompatibleModel):
     def generate(self, prompt: Any, enable_thinking: bool | None = None, **kwargs) -> str:
         """Generate response with OpenAI-specific parameter handling.
 
-        Use Responses for official OpenAI calls. Other endpoints retain the
-        LiteLLM parameter handling for reasoning models and GPT-5.
+        Use Responses for official OpenAI calls. Native Chat Completions
+        handles reasoning parameters in the shared request dialect.
 
         Args:
             prompt: The input prompt to send to the model
@@ -314,6 +308,9 @@ class OpenAIModel(OpenAICompatibleModel):
         """
         if self._uses_native_official_openai():
             return self._generate_native(prompt, kwargs)
+
+        if self.litellm_adapter.uses_native_chat_completions():
+            return super().generate(prompt, enable_thinking, **kwargs)
 
         # Handle reasoning models (o1, o3, o4-mini, etc.)
         if self._uses_completion_tokens_parameter():

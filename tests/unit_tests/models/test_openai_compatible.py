@@ -19,6 +19,7 @@ from agents.usage import InputTokensDetails
 from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
 from opentelemetry.sdk.trace import TracerProvider
 
+from datus.configuration.agent_config import ModelConfig
 from datus.models.litellm_adapter import LiteLLMAdapter
 from datus.models.openai_compatible import (
     OpenAICompatibleModel,
@@ -26,6 +27,7 @@ from datus.models.openai_compatible import (
     _detect_tool_failure,
     classify_openai_compatible_error,
 )
+from datus.models.openai_model import OpenAIModel
 from datus.schemas.action_history import ActionHistory, ActionHistoryManager, ActionRole, ActionStatus
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.trace_context import TraceContext, trace_context
@@ -71,7 +73,12 @@ def _make_model(model_config=None):
 
     mock_litellm_adapter = MagicMock()
     mock_litellm_adapter.litellm_model_name = "openai/gpt-4"
-    mock_litellm_adapter.provider = "openai"
+    mock_litellm_adapter.provider = model_config.type
+    mock_litellm_adapter.base_url = model_config.base_url
+    mock_litellm_adapter.uses_native_chat_completions.return_value = False
+    mock_litellm_adapter._is_official_openai.return_value = LiteLLMAdapter(
+        model_config.type, model_config.model, model_config.api_key, model_config.base_url
+    )._is_official_openai()
     mock_litellm_adapter.is_thinking_model = False
     mock_litellm_adapter.reasoning_effort_level = None
     mock_litellm_adapter.get_agents_sdk_model.return_value = MagicMock()
@@ -378,88 +385,35 @@ class TestGenerate:
         resp.usage.total_tokens = 15
         return resp
 
-    def test_basic_generate_returns_content(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("Hello world")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp):
-            result = model.generate("Say hello")
-        assert result == "Hello world"
-
-    def test_generate_with_list_prompt(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("Response")
-        messages = [{"role": "user", "content": "test"}]
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            result = model.generate(messages)
-        assert result == "Response"
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["messages"] == messages
-
-    def test_temperature_from_kwargs(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", temperature=0.5)
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["temperature"] == 0.5
-
-    def test_temperature_from_model_config(self):
-        cfg = _make_model_config(temperature=0.3)
-        model = _make_model(cfg)
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["temperature"] == 0.3
-
-    def test_top_p_from_kwargs(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", top_p=0.9)
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["top_p"] == 0.9
-
-    def test_top_p_explicit_none_drops_from_litellm_call(self):
-        """``kwargs['top_p'] = None`` is the caller's "drop this parameter"
-        signal — used by ClaudeModel.generate to honour Anthropic's
-        "temperature and top_p cannot both be specified" rule. The parent
-        must omit top_p from the final litellm payload entirely, NOT
-        forward ``top_p=None`` and rely on the downstream library to
-        filter it (which has been observed to leak through to Anthropic
-        and trigger HTTP 400 / invalid_request_error).
-        """
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", top_p=None)
-        call_kwargs = mock_lit.call_args[1]
-        assert "top_p" not in call_kwargs, (
-            f"Explicit None in kwargs must suppress top_p; observed in call_kwargs as {call_kwargs.get('top_p')!r}."
+    @staticmethod
+    def _native(model="gpt-4", **config):
+        return OpenAIModel(
+            ModelConfig(type="openai", model=model, api_key="test", base_url="https://myapi.com/v1", **config)
         )
 
-    def test_temperature_explicit_none_drops_from_litellm_call(self):
-        """Same suppression contract for temperature, kept symmetric so
-        callers can drop either knob the same way."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", temperature=None)
-        call_kwargs = mock_lit.call_args[1]
-        assert "temperature" not in call_kwargs
+    def test_basic_generate_returns_content(self, chat_http):
+        chat_http.content = "Hello world"
+        assert self._native().generate("Say hello") == "Hello world"
 
-    def test_top_p_explicit_none_wins_over_model_config(self):
-        """An explicit ``None`` from the caller must win over a
-        ``model_config.top_p`` value — otherwise ClaudeModel's
-        suppression would silently break on configs that carry a
-        non-default top_p (e.g. anything provider-tuned)."""
-        cfg = _make_model_config(top_p=0.95)
-        model = _make_model(cfg)
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", top_p=None)
-        call_kwargs = mock_lit.call_args[1]
-        assert "top_p" not in call_kwargs
+    def test_generate_with_list_prompt(self, chat_http):
+        messages = [{"role": "user", "content": "test"}]
+        assert self._native().generate(messages) == "done"
+        assert chat_http.bodies[0]["messages"] == messages
+
+    @pytest.mark.parametrize(
+        "config,overrides,expected",
+        [
+            ({}, {}, {"temperature": 0.7, "top_p": 1.0}),
+            ({"temperature": 0.3, "top_p": 0.8}, {}, {"temperature": 0.3, "top_p": 0.8}),
+            ({}, {"temperature": 0.5, "top_p": 0.9}, {"temperature": 0.5, "top_p": 0.9}),
+            ({"temperature": 0.3, "top_p": 0.8}, {"temperature": None, "top_p": None}, {}),
+            ({}, {"temperature": None}, {"top_p": 1.0}),
+            ({}, {"top_p": None}, {"temperature": 0.7}),
+        ],
+    )
+    def test_sampling_request_overrides_config_including_explicit_none(self, chat_http, config, overrides, expected):
+        assert self._native(**config).generate("prompt", **overrides) == "done"
+        assert {key: value for key, value in chat_http.bodies[0].items() if key in ("top_p", "temperature")} == expected
 
     # ------------------------------------------------------------------
     # Provider-gated top_p suppression — Anthropic rejects requests with
@@ -513,120 +467,67 @@ class TestGenerate:
         call_kwargs = mock_lit.call_args[1]
         assert "top_p" not in call_kwargs
 
-    def test_top_p_preserved_when_litellm_provider_is_not_claude(self):
-        """Suppression must NOT bleed into other providers. OpenAI,
-        DeepSeek, Kimi, etc. retain the historical default
-        ``top_p=1.0`` for non-reasoning paths."""
-        model = _make_model()
-        # Default provider in the fixture is already "openai", but pin it
-        # explicitly so the test reads unambiguously.
-        model.litellm_adapter.provider = "openai"
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs.get("top_p") == 1.0
+    @pytest.mark.parametrize(
+        "name,model_limit,explicit,expected",
+        [
+            ("gpt-4", 4096, None, {"max_tokens": 3072}),
+            ("gpt-4", None, None, {"max_tokens": 3072}),
+            ("gpt-4", 4096, 100, {"max_tokens": 100}),
+            ("o3", 2048, None, {"max_completion_tokens": 2048}),
+        ],
+    )
+    def test_output_defaults_reserve_input_headroom_and_respect_overrides(
+        self, chat_http, name, model_limit, explicit, expected
+    ):
+        model = self._native(name, context_length=8192)
+        with patch.object(model, "max_tokens", return_value=model_limit):
+            assert model.generate("prompt", max_tokens=explicit) == "done"
+        assert {
+            key: value for key, value in chat_http.bodies[0].items() if key in ("max_tokens", "max_completion_tokens")
+        } == expected
 
-    def test_max_tokens_passed_through(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt", max_tokens=512)
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["max_tokens"] == 512
+    def test_base_url_added_when_set(self, chat_http):
+        model = self._native()
+        assert model.generate("prompt") == "done"
+        assert str(chat_http.requests[0].url) == "https://myapi.com/v1/chat/completions"
 
-    def test_max_tokens_fallback_from_model_specs(self):
-        """A model-spec output default still leaves input headroom."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with (
-            patch.object(model, "max_tokens", return_value=4096),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit,
-        ):
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["max_tokens"] == 3072
-        assert "max_completion_tokens" not in call_kwargs
+    def test_empty_content_returns_empty_string(self, chat_http):
+        chat_http.content = None
+        assert self._native().generate("prompt") == ""
 
-    def test_max_tokens_falls_back_to_registered_provider_limit(self):
-        """A provider fallback leaves half the post-margin window for input."""
-        model = _make_model()
-        model.model_config.context_length = 8192
-        mock_resp = self._mock_litellm_response("ok")
-        with (
-            patch.object(model, "max_tokens", return_value=None),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit,
-        ):
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["max_tokens"] == 3072  # (8192 context - 2048 margin) // 2
-        assert "max_completion_tokens" not in call_kwargs
+    @pytest.mark.parametrize("enabled,expected", [(True, "step by step reasoning"), (False, "")])
+    def test_enable_thinking_uses_reasoning_content(self, chat_http, enabled, expected):
+        chat_http.content = ""
+        chat_http.reasoning = "step by step reasoning"
+        assert self._native(enable_thinking=enabled).generate("prompt") == expected
 
-    def test_explicit_kwargs_override_fallback(self):
-        """Explicit max_tokens in kwargs wins over model_specs fallback."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        with (
-            patch.object(model, "max_tokens", return_value=4096),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit,
-        ):
-            model.generate("prompt", max_tokens=100)
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["max_tokens"] == 100
+    def test_observability_span_records_content_when_capture_enabled(self, chat_http):
+        import httpx
 
-    def test_max_tokens_fallback_routes_to_completion_tokens_for_reasoning(self):
-        """Reasoning models (o-series) must receive max_completion_tokens, not max_tokens."""
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("ok")
-        model._uses_completion_tokens_parameter = lambda: True
-        with (
-            patch.object(model, "max_tokens", return_value=2048),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit,
-        ):
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["max_completion_tokens"] == 2048
-        assert "max_tokens" not in call_kwargs
-
-    def test_base_url_added_when_set(self):
-        cfg = _make_model_config(base_url="https://myapi.com/v1")
-        model = _make_model(cfg)
-        mock_resp = self._mock_litellm_response("ok")
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp) as mock_lit:
-            model.generate("prompt")
-        call_kwargs = mock_lit.call_args[1]
-        assert call_kwargs["api_base"] == "https://myapi.com/v1"
-
-    def test_empty_content_returns_empty_string(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("")
-        mock_resp.choices[0].message.content = None
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp):
-            result = model.generate("prompt")
-        assert result == ""
-
-    def test_enable_thinking_uses_reasoning_content(self):
-        cfg = _make_model_config(enable_thinking=True)
-        model = _make_model(cfg)
-        mock_resp = self._mock_litellm_response("")
-        mock_resp.choices[0].message.content = ""
-        mock_resp.choices[0].message.reasoning_content = "step by step reasoning"
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp):
-            result = model.generate("prompt")
-        assert result == "step by step reasoning"
-
-    def test_observability_span_records_content_when_capture_enabled(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("")
-        mock_resp.choices[0].message.content = ""
-        mock_resp.choices[0].message.reasoning_content = "step by step reasoning"
-        mock_resp._response_headers = {"x-request-id": "raw-model-request"}
+        model = self._native()
+        chat_http.handler = lambda request: httpx.Response(
+            200,
+            headers={"x-request-id": "raw-model-request"},
+            json={
+                "id": "response",
+                "model": "gpt-4",
+                "created": 1,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "", "reasoning_content": "step by step reasoning"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
         observability = _FakeObservabilityManager({"prompts", "responses", "reasoning"})
 
         with (
             patch("datus.models.openai_compatible.get_observability_manager", return_value=observability),
             patch("datus.observability.model_call.get_observability_manager", return_value=observability),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp),
         ):
             result = model.generate("Explain", enable_thinking=True)
 
@@ -654,16 +555,15 @@ class TestGenerate:
         assert observability.span_obj.attributes["datus.llm.remote_correlation_source"] == "header:x-request-id"
         assert observability.span_obj.attributes["datus.llm.status"] == "success"
 
-    def test_observability_span_omits_content_when_capture_disabled(self):
-        model = _make_model()
-        mock_resp = self._mock_litellm_response("secret answer")
-        mock_resp._response_headers = {"x-request-id": "raw-model-request"}
+    def test_observability_span_omits_content_when_capture_disabled(self, chat_http):
+        model = self._native()
+        chat_http.content = "secret answer"
+        chat_http.headers = {"x-request-id": "raw-model-request"}
         observability = _FakeObservabilityManager()
 
         with (
             patch("datus.models.openai_compatible.get_observability_manager", return_value=observability),
             patch("datus.observability.model_call.get_observability_manager", return_value=observability),
-            patch("datus.models.openai_compatible.litellm.completion", return_value=mock_resp),
         ):
             result = model.generate("secret prompt")
 
@@ -719,20 +619,17 @@ class TestGenerateWithJsonOutput:
             model.generate_with_json_output("prompt", output_schema={"type": "object"})
         assert "output_schema" not in mock_gen.call_args.kwargs
 
-    def test_timeout_reaches_the_provider_request(self):
+    def test_timeout_reaches_the_provider_request(self, chat_http):
         """A caller-supplied transport timeout must bound the actual request.
 
         ``LLMAutoReviewer`` relies on this to cap a review: cancelling the
         awaiting task cannot stop a blocking request already in flight.
         """
-        model = _make_model()
-        resp = MagicMock()
-        resp.choices = [MagicMock()]
-        resp.choices[0].message.content = "{}"
-        resp.usage = None
-        with patch("datus.models.openai_compatible.litellm.completion", return_value=resp) as mock_lit:
-            model.generate_with_json_output("prompt", output_schema={"type": "object"}, timeout=7)
-        assert mock_lit.call_args[1]["timeout"] == 7
+        model = OpenAIModel(ModelConfig(type="openai", model="gpt-4", api_key="test", base_url="https://myapi.com/v1"))
+        chat_http.content = "{}"
+        assert model.generate_with_json_output("prompt", output_schema={"type": "object"}, timeout=7) == {}
+        assert chat_http.requests[0].extensions["timeout"]["read"] == 7
+        assert "output_schema" not in chat_http.bodies[0]
 
     def test_enable_thinking_passed_through(self):
         model = _make_model()
@@ -2501,12 +2398,13 @@ class TestClaudeTemperatureSuppression:
         kwargs = self._generate_kwargs("claude", _make_model_config(model=model_name))
         assert "temperature" not in kwargs
 
-    def test_other_providers_keep_the_default(self):
-        """Suppression must not bleed into OpenAI/DeepSeek/Kimi/..."""
-        assert self._generate_kwargs("openai")["temperature"] == 0.7
+    @pytest.mark.parametrize("overrides,expected", [({}, 0.7), ({"temperature": 0.5}, 0.5)])
+    def test_other_providers_keep_temperature(self, chat_http, overrides, expected):
+        from datus.models.deepseek_model import DeepSeekModel
 
-    def test_other_providers_keep_an_explicit_value(self):
-        assert self._generate_kwargs("deepseek", temperature=0.5)["temperature"] == 0.5
+        model = DeepSeekModel(ModelConfig(type="deepseek", model="deepseek-chat", api_key="test"))
+        assert model.generate("prompt", **overrides) == "done"
+        assert chat_http.bodies[0]["temperature"] == expected
 
     def test_anthropic_routed_provider_is_suppressed_too(self):
         """``anthropic`` is the documented alias of ``claude`` in
