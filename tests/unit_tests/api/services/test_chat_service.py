@@ -284,8 +284,17 @@ class TestChatServiceListSessionsPagination:
 
     @staticmethod
     def _fake_session_manager(ids):
+        from datus.models.session_manager import session_matches_agent
+
         fake = MagicMock()
         fake.list_sessions.return_value = list(ids)
+
+        def _fake_page(*, offset=0, limit=None, sort_by_modified=False, agent_name=None):
+            matched = [sid for sid in ids if agent_name is None or session_matches_agent(sid, agent_name)]
+            page = matched[offset : offset + limit] if limit is not None else matched[offset:]
+            return page, len(matched)
+
+        fake.list_sessions_page.side_effect = _fake_page
         fake.get_session_info.side_effect = lambda sid, *, summary_only: {
             "exists": True,
             "created_at": "2026-01-01 00:00:00",
@@ -297,12 +306,17 @@ class TestChatServiceListSessionsPagination:
         return fake
 
     def test_uses_cheap_mtime_sort_instead_of_full_scan(self, chat_svc):
-        """Ordering comes from the stat-based sort, not an eager per-file open."""
+        """Ordering comes from the stat-based page query, not an eager per-file open."""
         fake = self._fake_session_manager([])
         with patch("datus.api.services.chat_service.SessionManager", return_value=fake):
             chat_svc.list_sessions()
 
-        fake.list_sessions.assert_called_once_with(sort_by_modified=True)
+        fake.list_sessions_page.assert_called_once_with(
+            offset=0,
+            limit=_DEFAULT_SESSION_PAGE_SIZE,
+            sort_by_modified=True,
+            agent_name=None,
+        )
 
     def test_total_count_reflects_all_matching_sessions_not_just_the_page(self, chat_svc):
         ids = [f"session-{i}" for i in range(50)]

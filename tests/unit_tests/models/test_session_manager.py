@@ -785,6 +785,61 @@ class TestSessionManagerExecution:
         # The newest should be sorted-4 (highest mtime)
         assert result[0] == "sorted-4"
 
+    def test_list_sessions_page_filters_before_stat_and_orders_deep_pages(self, sm, monkeypatch):
+        """list_sessions_page skips stat() for unrelated agents and returns exact totals & ordering."""
+        for i in range(4):
+            sm.get_session(f"gen_sql_session_{i}")
+            os.utime(os.path.join(sm.session_dir, f"gen_sql_session_{i}.db"), (1000000 + i * 100, 1000000 + i * 100))
+        for i in range(6):
+            sm.get_session(f"chat_session_{i}")
+            os.utime(os.path.join(sm.session_dir, f"chat_session_{i}.db"), (2000000 + i * 100, 2000000 + i * 100))
+        sm.get_session("legacy-chat")
+        os.utime(os.path.join(sm.session_dir, "legacy-chat.db"), (2001000, 2001000))
+        with open(os.path.join(sm.session_dir, "notes.txt"), "w") as handle:
+            handle.write("ignored")
+
+        statted: list[str] = []
+        real_scandir = os.scandir
+
+        class _TrackedEntry:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name = entry.name
+
+            def stat(self, *args, **kwargs):
+                statted.append(self.name)
+                return self._entry.stat(*args, **kwargs)
+
+        class _TrackedScan:
+            def __init__(self, ctx):
+                self._ctx = ctx
+
+            def __enter__(self):
+                self._it = self._ctx.__enter__()
+                return (_TrackedEntry(e) for e in self._it)
+
+            def __exit__(self, *exc):
+                return self._ctx.__exit__(*exc)
+
+        monkeypatch.setattr(os, "scandir", lambda path: _TrackedScan(real_scandir(path)))
+
+        page, total = sm.list_sessions_page(offset=1, limit=2, sort_by_modified=True, agent_name="gen_sql")
+        assert total == 4
+        assert page == ["gen_sql_session_2", "gen_sql_session_1"]
+        assert set(statted) == {f"gen_sql_session_{i}.db" for i in range(4)}
+
+        # Deep page past total returns empty list with exact total.
+        empty_page, total_deep = sm.list_sessions_page(offset=10, limit=2, sort_by_modified=True, agent_name="gen_sql")
+        assert empty_page == []
+        assert total_deep == 4
+
+        # Default chat filter includes legacy prefix-less sessions and skips gen_sql stats.
+        statted.clear()
+        chat_page, chat_total = sm.list_sessions_page(offset=0, limit=2, sort_by_modified=True, agent_name="chat")
+        assert chat_total == 7
+        assert chat_page == ["legacy-chat", "chat_session_5"]
+        assert not any(name.startswith("gen_sql_session_") for name in statted)
+
     # -- session_exists --
 
     def test_session_exists_false_for_missing(self, sm):

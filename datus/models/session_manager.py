@@ -6,6 +6,7 @@
 
 import ast
 import asyncio
+import heapq
 import json
 import os
 import re
@@ -917,51 +918,120 @@ class SessionManager:
         )
         return new_session_id
 
-    def list_sessions(self, limit: int = None, sort_by_modified: bool = False) -> list[str]:
+    def list_sessions_page(
+        self,
+        *,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        sort_by_modified: bool = False,
+        agent_name: Optional[str] = None,
+    ) -> tuple[list[str], int]:
+        """List one page of matching session IDs alongside the exact matching total.
+
+        Filters by *agent_name* before calling ``stat`` so unrelated agent files
+        never pay a filesystem metadata lookup, and retains only the bounded
+        top ``offset + limit`` entries when sorting by modification time.
+        """
+        offset = max(offset, 0)
+        if not os.path.exists(self.session_dir):
+            return [], 0
+
+        if sort_by_modified:
+            needed = offset + limit if limit is not None else None
+            top: list[tuple[float, int, str]] = []
+            total = 0
+            try:
+                with os.scandir(self.session_dir) as entries:
+                    for index, entry in enumerate(entries):
+                        name = entry.name
+                        if not name.endswith(".db"):
+                            continue
+                        session_id = name[:-3]
+                        if agent_name is not None and not session_matches_agent(session_id, agent_name):
+                            continue
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            continue
+                        total += 1
+                        if needed == 0:
+                            continue
+                        item = (mtime, -index, session_id)
+                        if needed is None:
+                            top.append(item)
+                        elif len(top) < needed:
+                            heapq.heappush(top, item)
+                        elif item > top[0]:
+                            heapq.heapreplace(top, item)
+            except FileNotFoundError:
+                return [], 0
+
+            top.sort(reverse=True)
+            page = top[offset : offset + limit] if limit is not None else top[offset:]
+            return [sid for _, _, sid in page], total
+
+        session_ids: list[str] = []
+        total = 0
+        try:
+            with os.scandir(self.session_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".db"):
+                        continue
+                    session_id = name[:-3]
+                    if agent_name is not None and not session_matches_agent(session_id, agent_name):
+                        continue
+                    if total >= offset and (limit is None or len(session_ids) < limit):
+                        session_ids.append(session_id)
+                    total += 1
+        except FileNotFoundError:
+            return [], 0
+        return session_ids, total
+
+    def list_sessions(
+        self,
+        limit: int = None,
+        sort_by_modified: bool = False,
+        *,
+        agent_name: Optional[str] = None,
+    ) -> list[str]:
         """
         List available session IDs.
 
         Args:
             limit: Maximum number of sessions to return (None for all)
             sort_by_modified: If True, sort by file modification time (newest first). Defaults to False.
+            agent_name: Optional agent prefix filter; matching is checked before calling stat.
 
         Returns:
             List of session IDs sorted by modification time (newest first) if sort_by_modified is True
         """
-        # Check for existing database files
-        session_ids = []
-        if os.path.exists(self.session_dir):
-            if sort_by_modified:
-                # Get files with modification times
-                files_with_mtime = []
-                for filename in os.listdir(self.session_dir):
-                    if filename.endswith(".db"):
-                        filepath = os.path.join(self.session_dir, filename)
-                        try:
-                            mtime = os.path.getmtime(filepath)
-                            session_id = filename[:-3]  # Remove .db extension
-                            files_with_mtime.append((session_id, mtime))
-                        except OSError:
+        if not sort_by_modified and limit is not None:
+            if limit <= 0 or not os.path.exists(self.session_dir):
+                return []
+            session_ids: list[str] = []
+            try:
+                with os.scandir(self.session_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if not name.endswith(".db"):
                             continue
-
-                # Sort by modification time (newest first) and extract session IDs
-                files_with_mtime.sort(key=lambda x: x[1], reverse=True)
-                session_ids = [sid for sid, _ in files_with_mtime]
-
-                # Apply limit if specified
-                if limit is not None:
-                    session_ids = session_ids[:limit]
-            else:
-                for filename in os.listdir(self.session_dir):
-                    if filename.endswith(".db"):
-                        session_id = filename[:-3]  # Remove .db extension
+                        session_id = name[:-3]
+                        if agent_name is not None and not session_matches_agent(session_id, agent_name):
+                            continue
                         session_ids.append(session_id)
-
-                        # Apply limit if specified
-                        if limit is not None and len(session_ids) >= limit:
+                        if len(session_ids) >= limit:
                             break
+            except FileNotFoundError:
+                return []
+            return session_ids
 
-        return session_ids
+        page, _ = self.list_sessions_page(
+            limit=limit,
+            sort_by_modified=sort_by_modified,
+            agent_name=agent_name,
+        )
+        return page
 
     def session_exists(self, session_id: str) -> bool:
         """

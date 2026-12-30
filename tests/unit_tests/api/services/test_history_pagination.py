@@ -1387,3 +1387,112 @@ def test_page_anchors_and_replay_agree_during_rewrite(history, monkeypatch):
         page = get_history_page(service, "chat_rewrite", "alice", 1, None)
     assert questions(page) == [page.turns[0].text] == ["question 1"]
     assert questions(get_history_page(service, "chat_rewrite", "alice", 1, None)) == ["question 2"]
+
+
+def test_window_decodes_only_selected_live_turns_and_verifies_deep_pages_and_cursor_changes(history, monkeypatch):
+    service, write = history
+    messages = []
+    for n in range(1, 26):
+        messages.extend(turn(n))
+        if n == 5:
+            messages.append({"role": "user", "content": "[DATUS_COMPACT_RESUME] synthetic resume"})
+        if n == 12:
+            messages.extend(tool("t12", "execute_sql", "ok", native=True))
+    path = write("chat_bounded", messages)
+
+    decoded = 0
+    real_user_prompt = history_pagination.user_prompt
+
+    def counting_user_prompt(item):
+        nonlocal decoded
+        decoded += 1
+        return real_user_prompt(item)
+
+    monkeypatch.setattr(history_pagination, "user_prompt", counting_user_prompt)
+
+    first = get_history_page(service, "chat_bounded", "alice", 5, None)
+    assert first.total_turns == 25
+    assert [t.index for t in first.turns] == [21, 22, 23, 24, 25]
+    assert questions(first) == [f"question {n}" for n in range(21, 26)]
+    assert first.has_more and first.next_cursor
+    # Only the 5 selected turns + the 1 compact-resume candidate are decoded.
+    assert decoded == 6
+
+    # Deep paging across a fresh replica service preserves exact indices and order.
+    replica = ChatService(SimpleNamespace(session_dir=service._session_dir))
+    cursor = first.next_cursor
+    collected = [questions(first)]
+    while cursor:
+        page = get_history_page(replica, "chat_bounded", "alice", 5, cursor)
+        assert page.total_turns == 25
+        collected.append(questions(page))
+        cursor = page.next_cursor
+    assert collected == [
+        [f"question {n}" for n in range(21, 26)],
+        [f"question {n}" for n in range(16, 21)],
+        [f"question {n}" for n in range(11, 16)],
+        [f"question {n}" for n in range(6, 11)],
+        [f"question {n}" for n in range(1, 6)],
+    ]
+
+    # Target turn jumps to the exact page containing the requested turn.
+    jumped = get_history_page(replica, "chat_bounded", "alice", 5, None, turn=7)
+    assert jumped.total_turns == 25
+    assert [t.index for t in jumped.turns] == [6, 7, 8, 9, 10]
+    assert questions(jumped) == [f"question {n}" for n in range(6, 11)]
+    with pytest.raises(HistoryChangedError):
+        get_history_page(replica, "chat_bounded", "alice", 5, None, turn=0)
+    with pytest.raises(HistoryChangedError):
+        get_history_page(replica, "chat_bounded", "alice", 5, None, turn=26)
+
+    # Modifying the cursor anchor row in-place invalidates the cursor on another replica.
+    before_id = history_pagination._decode(first.next_cursor)["before"]
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "UPDATE agent_messages SET message_data=? WHERE id=?",
+            (json.dumps({"role": "user", "content": "mutated question"}), before_id),
+        )
+    with pytest.raises(HistoryChangedError):
+        get_history_page(replica, "chat_bounded", "alice", 5, first.next_cursor)
+
+
+def test_window_spans_archived_and_live_turns_with_cursor_and_target_turn(history):
+    from datus.models.history_archive import HISTORY_VERSION_KEY, HistoryArchive
+
+    service, write = history
+    path = write("chat_mixed", [msg for n in range(1, 11) for msg in turn(n)])
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS message_structure "
+            "(session_id TEXT, message_id INTEGER, user_turn_number INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_meta "
+            "(session_id TEXT, key TEXT, value TEXT, PRIMARY KEY (session_id, key))"
+        )
+        conn.execute("INSERT OR REPLACE INTO session_meta VALUES (?, ?, '1')", ("chat_mixed", HISTORY_VERSION_KEY))
+        rows = conn.execute(
+            "SELECT id, message_data, created_at FROM agent_messages WHERE session_id='chat_mixed' AND id<=12 ORDER BY id"
+        ).fetchall()
+        archive = HistoryArchive(conn, path, "chat_mixed")
+        archive.write_segment([(r[0], r[1], r[2], None) for r in rows], hidden_through=12)
+
+    # First page of 6 spans 2 archived turns (5, 6) + 4 live turns (7, 8, 9, 10).
+    first = get_history_page(service, "chat_mixed", "alice", 6, None)
+    assert first.total_turns == 10
+    assert [t.index for t in first.turns] == [5, 6, 7, 8, 9, 10]
+    assert questions(first) == [f"question {n}" for n in range(5, 11)]
+    assert first.has_more and first.next_cursor
+
+    # Cursor points at archived turn 5 and pages into archived turns 1..4.
+    second = get_history_page(service, "chat_mixed", "alice", 6, first.next_cursor)
+    assert second.total_turns == 10
+    assert [t.index for t in second.turns] == [1, 2, 3, 4]
+    assert questions(second) == [f"question {n}" for n in range(1, 5)]
+    assert not second.has_more and second.next_cursor is None
+
+    # Target turn inside archived range works cleanly.
+    jumped = get_history_page(service, "chat_mixed", "alice", 3, None, turn=2)
+    assert jumped.total_turns == 10
+    assert [t.index for t in jumped.turns] == [1, 2, 3]
+    assert questions(jumped) == ["question 1", "question 2", "question 3"]

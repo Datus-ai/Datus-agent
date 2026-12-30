@@ -9,7 +9,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack
 from itertools import chain, islice
 from pathlib import Path
@@ -19,19 +19,17 @@ from datus.api.models.cli_models import ChatHistoryPageData
 from datus.models.history_archive import (
     TASK_CALL_SHADOWED,
     TASK_CHILD_UNAVAILABLE,
-    Anchor,
     HistoryArchive,
     HistoryArchiveReadError,
-    prompt_anchor,
     task_child_session_id,
+    user_prompt,
 )
 from datus.models.session_manager import (
     SessionManager,
-    extract_user_input,
-    is_compact_resume_text,
     session_read_snapshot,
 )
 from datus.utils.artifact_output import session_user_scope
+from datus.utils.message_utils import COMPACT_RESUME_MARKER
 from datus.utils.session_read_timing import read_stage
 
 if TYPE_CHECKING:
@@ -148,32 +146,44 @@ def subagent_run_offsets(
         return dict(counts)
 
 
-def _user_turn_rows(
-    conn: sqlite3.Connection, session_id: str, snapshot: int, *, after: int = 0
-) -> Iterator[tuple[int, str]]:
-    # Exclude native tool-result bodies in SQLite before returning user prompts.
+def _live_user_turn_ids(conn: sqlite3.Connection, session_id: str, snapshot: int, *, after: int = 0) -> Iterator[int]:
+    # Exclude native tool-result bodies in SQLite and only fetch message_data
+    # when a row could decode to a synthetic compact-resume marker.
     rows = conn.execute(
-        "SELECT id,message_data FROM agent_messages WHERE session_id=? AND id>? AND id<=? "
+        "SELECT id,"
+        "CASE WHEN INSTR(message_data,?)>0 OR INSTR(message_data,'\\u')>0 THEN message_data END "
+        "FROM agent_messages WHERE session_id=? AND id>? AND id<=? "
         "AND json_extract(message_data,'$.role')='user' AND ("
         "json_type(message_data,'$.content')!='array' OR "
         "NOT EXISTS(SELECT 1 FROM json_each(message_data,'$.content') "
         "WHERE type='object' AND json_extract(value,'$.type')='tool_result') "
         "OR EXISTS(SELECT 1 FROM json_each(message_data,'$.content') "
         "WHERE type='object' AND json_extract(value,'$.type') IN ('text','input_text','output_text'))) ORDER BY id",
-        (session_id, after, snapshot),
+        (COMPACT_RESUME_MARKER, session_id, after, snapshot),
     )
     for row_id, raw in rows:
-        content = extract_user_input(json.loads(raw).get("content", ""))
-        if not is_compact_resume_text(content):
-            yield row_id, raw
+        if raw is None or user_prompt(json.loads(raw)) is not None:
+            yield row_id
 
 
-def _turn_anchors(archive: HistoryArchive, snapshot: int) -> Iterator[Anchor]:
-    yield from archive.archived_anchors(snapshot)
-    for row_id, raw in _user_turn_rows(archive.conn, archive.session_id, snapshot, after=archive.hidden_through or 0):
-        anchor = prompt_anchor(row_id, raw)
-        if anchor is not None:
-            yield anchor
+def _load_live_messages(conn: sqlite3.Connection, session_id: str, row_ids: list[int]) -> dict[int, str]:
+    loaded: dict[int, str] = {}
+    for offset in range(0, len(row_ids), 900):
+        chunk = row_ids[offset : offset + 900]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id,message_data FROM agent_messages WHERE session_id=? AND id IN ({placeholders})",
+            (session_id, *chunk),
+        )
+        loaded.update(rows)
+    return loaded
+
+
+def _turn_entries(archive: HistoryArchive, snapshot: int) -> Iterator[tuple[int, str | None, str | None]]:
+    for row_id, digest, text, _ in archive.archived_anchors(snapshot):
+        yield row_id, digest, text
+    for row_id in _live_user_turn_ids(archive.conn, archive.session_id, snapshot, after=archive.hidden_through or 0):
+        yield row_id, None, None
 
 
 def subagent_run_window(manager: SessionManager, session_id: str, skip: int, count: int) -> Optional[tuple[int, int]]:
@@ -182,7 +192,7 @@ def subagent_run_window(manager: SessionManager, session_id: str, skip: int, cou
     with session_read_snapshot(path) as conn:
         archive = HistoryArchive(conn, path, session_id)
         snapshot = archive.snapshot()
-        anchors = _turn_anchors(archive, snapshot)
+        anchors = _turn_entries(archive, snapshot)
         first = next(anchors, None)
         prefix = archive.implicit_run_start(first[0] if first else snapshot + 1)
         starts = chain(
@@ -210,6 +220,7 @@ def _window(
         archive = HistoryArchive(conn, path, session_id)
         snapshot = archive.snapshot()
         before = snapshot + 1
+        expected_anchor: Any = None
         if cursor and turn is not None:
             raise ValueError("Use either a cursor or a target turn")
         if cursor:
@@ -219,24 +230,71 @@ def _window(
             before, snapshot = saved.get("before"), saved.get("snapshot")
             if type(before) is not int or type(snapshot) is not int or not 1 <= before <= snapshot:
                 raise ValueError("Invalid history cursor")
-        turns = list(reversed(list(_turn_anchors(archive, snapshot))))
-        if cursor and not any(row_id == before and digest == saved.get("anchor") for row_id, digest, _, _ in turns):
-            raise HistoryChangedError("History changed; reload the latest messages")
-        total = len(turns)
+            expected_anchor = saved.get("anchor")
+        if turn is not None and turn < 1:
+            raise HistoryChangedError("The requested turn is no longer available")
+
+        total = 0
+        selected: list[tuple[int, str | None, str | None]] = []
+        first_index = 1
+        cursor_matched = False
+        cursor_live_found = False
+
         if turn is not None:
-            if not 1 <= turn <= total:
-                raise HistoryChangedError("The requested turn is no longer available")
             first_turn = ((turn - 1) // limit) * limit + 1
-            last_turn = min(total, first_turn + limit - 1)
-            selected = turns[total - last_turn : total - first_turn + 1]
-            before = turns[total - last_turn - 1][0] if last_turn < total else snapshot + 1
+            last_turn = first_turn + limit - 1
+            next_turn_id: int | None = None
+            for entry in _turn_entries(archive, snapshot):
+                total += 1
+                if first_turn <= total <= last_turn:
+                    selected.append(entry)
+                elif total == last_turn + 1:
+                    next_turn_id = entry[0]
+            if turn > total:
+                raise HistoryChangedError("The requested turn is no longer available")
+            first_index = first_turn
+            before = next_turn_id if next_turn_id is not None else snapshot + 1
+        elif cursor:
+            recent: deque[tuple[int, str | None, str | None]] = deque(maxlen=limit)
+            before_count = 0
+            for entry in _turn_entries(archive, snapshot):
+                total += 1
+                row_id, digest, _ = entry
+                if row_id < before:
+                    before_count += 1
+                    recent.append(entry)
+                elif row_id == before:
+                    if digest is not None:
+                        cursor_matched = digest == expected_anchor
+                    else:
+                        cursor_live_found = True
+            if cursor_live_found:
+                live_cursor = _load_live_messages(conn, session_id, [before]).get(before)
+                cursor_matched = (
+                    live_cursor is not None and hashlib.sha256(live_cursor.encode()).hexdigest() == expected_anchor
+                )
+            if not cursor_matched:
+                raise HistoryChangedError("History changed; reload the latest messages")
+            selected = list(recent)
+            first_index = before_count - len(selected) + 1
         else:
-            selected = [row for row in turns if row[0] < before][:limit]
+            recent = deque(maxlen=limit)
+            for entry in _turn_entries(archive, snapshot):
+                total += 1
+                recent.append(entry)
+            selected = list(recent)
+            first_index = total - len(selected) + 1
+
         if not selected:
             return ((1, snapshot) if not cursor and snapshot else None), False, None, total, []
-        first_id, first_digest, _, _ = selected[-1]
-        indices = {row[0]: total - index for index, row in enumerate(turns)}
-        has_more = indices[first_id] > 1
+
+        live_ids = [row_id for row_id, digest, _ in selected if digest is None]
+        live_raw = _load_live_messages(conn, session_id, live_ids) if live_ids else {}
+
+        first_id, first_digest, _ = selected[0]
+        has_more = first_index > 1
+        if has_more and first_digest is None:
+            first_digest = hashlib.sha256(live_raw[first_id].encode()).hexdigest()
         next_cursor = (
             _encode(
                 {
@@ -250,14 +308,18 @@ def _window(
             if has_more
             else None
         )
-        anchors = [
-            {
-                "message_id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{row_id}")),
-                "index": indices[row_id],
-                "text": text,
-            }
-            for row_id, _, text, _ in reversed(selected)
-        ]
+        anchors = []
+        for offset_idx, (row_id, digest, text) in enumerate(selected):
+            if digest is None:
+                prompt = user_prompt(json.loads(live_raw[row_id]))
+                text = (prompt or "")[:160]
+            anchors.append(
+                {
+                    "message_id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{row_id}")),
+                    "index": first_index + offset_idx,
+                    "text": text,
+                }
+            )
         return (first_id, min(snapshot, before - 1)), has_more, next_cursor, total, anchors
 
 

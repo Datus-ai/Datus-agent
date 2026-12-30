@@ -53,7 +53,6 @@ from datus.models.session_manager import (
     SESSION_DISPLAY_NAME_KEY,
     SessionManager,
     extract_agent_from_session_id,
-    session_matches_agent,
 )
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.artifact_output import session_user_scope
@@ -450,12 +449,12 @@ class ChatService:
                 session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
             )
             read_stage("directory")
-            all_ids = session_mgr.list_sessions(sort_by_modified=True)
-            if subagent_id is not None:
-                all_ids = [sid for sid in all_ids if session_matches_agent(sid, subagent_id)]
-
-            total_count = len(all_ids)
-            page_ids = all_ids[offset : offset + page_size]
+            page_ids, total_count = session_mgr.list_sessions_page(
+                offset=offset,
+                limit=page_size,
+                sort_by_modified=True,
+                agent_name=subagent_id,
+            )
 
             sessions = []
             for sid in page_ids:
