@@ -397,6 +397,8 @@ async def test_gemini_image_roundtrip_preserves_thought_signature(tmp_path, imag
     [
         ("deepseek", "deepseek-flash", "https://api.deepseek.com"),
         ("deepseek", "deepseek-v4-flash", "https://api.deepseek.com"),
+        ("openai", "deepseek/deepseek-flash", None),
+        ("openai", "deepseek/deepseek-v4-flash", None),
         ("openai", "Qwen/private-vision", "https://models.example/v1"),
     ],
 )
@@ -409,8 +411,12 @@ async def test_native_http_request_delivers_image_and_reasoning(
 
     from datus.models.base import LLMBaseModel
 
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    wire_name = model_name.removeprefix("deepseek/")
+    expected_endpoint = endpoint or "https://api.deepseek.com"
     # A bundled LiteLLM catalog may predate these native model ids.
-    for name in (model_name, f"deepseek/{model_name}"):
+    for name in (wire_name, f"deepseek/{wire_name}"):
         monkeypatch.delitem(litellm.model_cost, name, raising=False)
 
     requests = []
@@ -418,7 +424,7 @@ async def test_native_http_request_delivers_image_and_reasoning(
     def respond(request):
         body = json.loads(request.content)
         requests.append(body)
-        assert request.url == endpoint + "/chat/completions"
+        assert request.url == expected_endpoint + "/chat/completions"
         first = len(requests) == 1
         message = {"role": "assistant", "content": None, "reasoning_content": "Inspect the chart."}
         if first:
@@ -435,7 +441,7 @@ async def test_native_http_request_delivers_image_and_reasoning(
             "id": f"completion_{len(requests)}",
             "object": "chat.completion",
             "created": 1,
-            "model": model_name,
+            "model": wire_name,
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if first else "stop"}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
         }
@@ -480,8 +486,8 @@ async def test_native_http_request_delivers_image_and_reasoning(
         assert result.final_output == "A red chart."
         assert len(requests) == 2
         body = requests[1]
-        assert body["model"] == model_name
-        assert body.get("thinking") == ({"type": "enabled"} if provider == "deepseek" else None)
+        assert body["model"] == wire_name
+        assert body.get("thinking") == ({"type": "enabled"} if wire_name.startswith("deepseek-") else None)
         tool_call = next(message for message in body["messages"] if message.get("tool_calls"))
         assert tool_call["reasoning_content"] == "Inspect the chart."
         tool_result, image_message = body["messages"][-2:]

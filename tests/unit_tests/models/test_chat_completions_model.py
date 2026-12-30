@@ -284,23 +284,37 @@ async def test_direct_adapter_preserves_default_headers(chat_http, monkeypatch):
         assert "x-other" not in request.headers
 
 
-@pytest.mark.parametrize("verify", [False, certifi.where()])
+@pytest.mark.parametrize(
+    "configured,env,expected",
+    [
+        (False, "true", False),
+        (certifi.where(), "false", certifi.where()),
+        (None, "false", False),
+        (None, certifi.where(), certifi.where()),
+        (None, "  ", None),
+    ],
+)
 @pytest.mark.asyncio
-async def test_owned_clients_isolate_account_headers_and_honor_tls(chat_http, monkeypatch, verify):
+async def test_owned_clients_isolate_account_headers_and_honor_tls(chat_http, monkeypatch, configured, env, expected):
     monkeypatch.setenv("OPENAI_ORG_ID", "unrelated")
     monkeypatch.setenv("OPENAI_PROJECT_ID", "unrelated")
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Other: unrelated\nAuthorization: unrelated")
-    monkeypatch.setenv("SSL_VERIFY", "True")
-    model = build("glm", "glm-5", ssl_verify=verify, default_headers={"User-Agent": "custom-client", "X-Test": "yes"})
+    monkeypatch.setenv("SSL_VERIFY", env)
+    model = build(
+        "glm", "glm-5", ssl_verify=configured, default_headers={"User-Agent": "custom-client", "X-Test": "yes"}
+    )
+    # Model initialization can publish the configured value into the environment.
+    monkeypatch.setenv("SSL_VERIFY", env)
     check = model.summary_capacity_checker("summary", "continue", "responses", 512)
     assert check([{"role": "user", "content": "one"}]) > 0
     assert chat_http.clients == []
     model.generate("hello")
     await invoke(model._build_agent("hello", str, False, {}, []))
-    assert len(chat_http.clients) == 2
-    for client, tls in chat_http.clients:
+    assert len(chat_http.used_clients) == 2
+    clients = dict(chat_http.clients)
+    for client in chat_http.used_clients:
         assert client.is_closed
-        assert tls == verify
+        assert clients[client] == expected
     for request in chat_http.requests:
         assert request.headers.get_list("User-Agent") == ["custom-client"]
         assert request.headers["Authorization"] == "Bearer test"
@@ -407,7 +421,13 @@ async def test_native_glm_stream_lifecycle_and_chunk_request_id(chat_http, outco
 
 @pytest.mark.parametrize(
     "status,code",
-    [(401, ErrorCode.MODEL_AUTHENTICATION_ERROR), (429, ErrorCode.MODEL_RATE_LIMIT), (503, ErrorCode.MODEL_OVERLOADED)],
+    [
+        (401, ErrorCode.MODEL_AUTHENTICATION_ERROR),
+        (408, ErrorCode.MODEL_TIMEOUT_ERROR),
+        (429, ErrorCode.MODEL_RATE_LIMIT),
+        (503, ErrorCode.MODEL_OVERLOADED),
+        (504, ErrorCode.MODEL_TIMEOUT_ERROR),
+    ],
 )
 def test_sync_retries_only_retryable_errors_on_one_client(chat_http, monkeypatch, status, code):
     delays = []
@@ -419,6 +439,28 @@ def test_sync_retries_only_retryable_errors_on_one_client(chat_http, monkeypatch
     assert delays == ([] if status == 401 else [1, 2, 4])
     assert len(chat_http.requests) == len(delays) + 1
     assert len(chat_http.clients) == 1 and chat_http.clients[0][0].is_closed
+
+
+@pytest.mark.parametrize("status", [408, 504])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_sync_generation_recovers_from_http_timeout(chat_http, monkeypatch, status, json_output):
+    delays = []
+    monkeypatch.setattr("datus.models.openai_compatible.time", SimpleNamespace(sleep=delays.append))
+
+    def fail_once(request):
+        chat_http.handler = None
+        return httpx.Response(status, json={"error": {"message": "Gateway problem"}})
+
+    chat_http.handler = fail_once
+    model = build("openai", "private")
+    if json_output:
+        chat_http.content = '{"ok":true}'
+        assert model.generate_with_json_output("hi") == {"ok": True}
+    else:
+        assert model.generate("hi") == "done"
+    assert delays == [1]
+    assert len(chat_http.bodies) == 2
+    assert chat_http.bodies[0] == chat_http.bodies[1]
 
 
 def test_extra_body_limit_and_reasoning_take_precedence(chat_http):
@@ -436,9 +478,10 @@ def test_extra_body_limit_and_reasoning_take_precedence(chat_http):
         ("qwen", "qwen-max", "dashscope/qwen-max"),
         ("glm", "glm-5.3", "openai/glm-5.3"),
         ("minimax", "MiniMax-M2", "openai/MiniMax-M2"),
+        ("openai", "deepseek/deepseek-reasoner", "deepseek/deepseek-reasoner"),
     ],
 )
-async def test_response_reasoning_replays_without_effort(chat_http, provider, name, session_name):
+async def test_response_reasoning_replays_without_effort(chat_http, monkeypatch, provider, name, session_name):
     def respond(request):
         return httpx.Response(
             200,
@@ -462,7 +505,9 @@ async def test_response_reasoning_replays_without_effort(chat_http, provider, na
         )
 
     chat_http.handler = respond
-    model = build(provider, name)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    model = build(provider, name, base_url=None)
     result = await invoke(model._build_agent("", str, False, {}, []))
     history = result.to_input_items()
     assert history[0]["provider_data"]["model"] == session_name

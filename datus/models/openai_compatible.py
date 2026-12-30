@@ -57,6 +57,7 @@ from datus.utils.image_content import image_result_for_display, redact_image_pay
 from datus.utils.json_utils import to_str
 from datus.utils.loggings import configure_litellm_logging, get_logger
 from datus.utils.resource_utils import read_data_file_text
+from datus.utils.ssl_utils import effective_ssl_verify_for_httpx
 from datus.utils.text_utils import LitellmPlaceholderStreamFilter, strip_litellm_placeholder
 from datus.utils.trace_context import build_trace_span_attributes
 
@@ -230,6 +231,8 @@ def classify_openai_compatible_error(error: Exception) -> tuple[ErrorCode, bool]
         return ErrorCode.MODEL_SSL_CERT_ERROR, False
 
     if isinstance(error, APIError):
+        if getattr(error, "status_code", None) in (408, 504):
+            return ErrorCode.MODEL_TIMEOUT_ERROR, True
         # Handle specific HTTP status codes and error types
         if any(indicator in error_msg for indicator in ["401", "unauthorized", "authentication"]):
             return ErrorCode.MODEL_AUTHENTICATION_ERROR, False
@@ -707,12 +710,13 @@ class OpenAICompatibleModel(LLMBaseModel):
         # Keyless endpoints require an explicit per-request opt-out in the SDK.
         if not self.api_key and "authorization" not in httpx.Headers(self.default_headers):
             params["extra_headers"] = {"Authorization": openai.omit, **(params.get("extra_headers") or {})}
+        verify = effective_ssl_verify_for_httpx(self.ssl_verify)
         with openai.OpenAI(
             api_key=self.api_key or "",
             _enforce_credentials=bool(self.api_key),
             base_url=dialect.base_url,
             default_headers=self.default_headers,
-            http_client=httpx.Client(verify=self.ssl_verify) if self.ssl_verify is not None else None,
+            http_client=httpx.Client(verify=verify) if verify is not None else None,
             max_retries=0,
         ) as client:
             isolate_chat_headers(client, self.default_headers)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import urlparse
 
 from datus.utils.loggings import get_logger
+from datus.utils.ssl_utils import effective_ssl_verify_for_httpx
 
 if TYPE_CHECKING:
     from agents.models.interface import Model
@@ -131,6 +132,15 @@ class LiteLLMAdapter:
         "glm": "openai/",  # Zhipu GLM - OpenAI-compatible API
     }
 
+    # Only these qualified names imply a native route without a configured endpoint.
+    NATIVE_CHAT_PREFIXES = {
+        "deepseek": "deepseek",
+        "moonshot": "kimi",
+        "kimi": "kimi",
+        "dashscope": "qwen",
+        "openrouter": "openrouter",
+    }
+
     # Provider-specific base URLs (if not using default)
     DEFAULT_BASE_URLS = {
         "openai": None,  # Use LiteLLM default
@@ -251,10 +261,12 @@ class LiteLLMAdapter:
         Returns:
             The detected provider name
         """
-        # Only a generic route may be inferred. Qualified names can be
-        # deployment aliases or explicit LiteLLM routes.
-        if provider.lower() != "openai" or "/" in model:
+        if provider.lower() != "openai":
             return provider
+        prefix, slash, _ = model.partition("/")
+        if slash:
+            # An explicit endpoint may use deployment aliases or proxy routes.
+            return provider if base_url else self.NATIVE_CHAT_PREFIXES.get(prefix, provider)
 
         model_lower = model.lower()
 
@@ -406,14 +418,10 @@ class LiteLLMAdapter:
         return self.provider in {"deepseek", "kimi", "qwen", "glm", "minimax", "openrouter"}
 
     def native_chat_model_name(self) -> str:
-        prefixes = {
-            "deepseek": ("deepseek",),
-            "kimi": ("moonshot", "kimi"),
-            "qwen": ("dashscope",),
-            "openrouter": ("openrouter",),
-        }
         prefix, slash, name = self.model.partition("/")
-        if slash and prefix in prefixes.get(self.provider, ("openai",)):
+        if slash and self.NATIVE_CHAT_PREFIXES.get(prefix) == self.provider:
+            return name
+        if slash and prefix == "openai" and self.provider in {"openai", "glm", "minimax"}:
             return name
         return self.model
 
@@ -428,10 +436,11 @@ class LiteLLMAdapter:
         from datus.models.chat_completions_model import ChatCompletionsDialect, DatusChatCompletionsModel
 
         options: Dict[str, Any] = {}
-        if self.ssl_verify is not None:
+        verify = effective_ssl_verify_for_httpx(self.ssl_verify)
+        if verify is not None:
             import httpx
 
-            options["http_client"] = httpx.AsyncClient(verify=self.ssl_verify)
+            options["http_client"] = httpx.AsyncClient(verify=verify)
         if self.max_retries is not None:
             options["max_retries"] = self.max_retries
         client = AsyncOpenAI(

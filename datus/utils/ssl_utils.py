@@ -163,6 +163,16 @@ def resolve_ssl_verify_for_httpx(value: Union[bool, str]) -> Union[bool, str, ss
     return normalize_ssl_verify(value)
 
 
+def effective_ssl_verify_for_httpx(
+    configured: bool | str | ssl.SSLContext | None,
+) -> bool | str | ssl.SSLContext | None:
+    """Prefer resolved model TLS settings, then SSL_VERIFY, then httpx's SSL_CERT_FILE/defaults."""
+    if configured is not None:
+        return configured
+    value = os.environ.get("SSL_VERIFY", "").strip()
+    return resolve_ssl_verify_for_httpx(value) if value else None
+
+
 # Private per-process directory (0700, unguessable) that holds materialized CA
 # bundles. Created lazily so processes that never use a custom CA pay nothing.
 _ca_bundle_dir: Optional[str] = None

@@ -574,12 +574,15 @@ class TestGetAgentsSdkModelRouting:
         assert isinstance(model, ObservedLitellmModel)
         assert isinstance(model, LitellmModel)
 
-    def test_official_openai_returns_responses_model(self):
+    @pytest.mark.parametrize("name", ["gpt-5.4", "openai/gpt-4o"])
+    def test_official_openai_returns_responses_model(self, name, monkeypatch):
         """Official OpenAI endpoint routes through /v1/responses so reasoning +
         function tools coexist without chat/completions limitations."""
         from agents.models.openai_responses import OpenAIResponsesModel
 
-        adapter = LiteLLMAdapter(provider="openai", model="gpt-5.4", api_key="sk-test")
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        adapter = LiteLLMAdapter(provider="openai", model=name, api_key="sk-test")
         model = adapter.get_agents_sdk_model()
         assert isinstance(model, OpenAIResponsesModel)
 
@@ -609,6 +612,7 @@ class TestGetAgentsSdkModelRouting:
             ("openrouter", "openai/gpt-4o", "openai/gpt-4o"),
             ("openai", "openai/openai/foo", "openai/foo"),
             ("openai", "Qwen/private-vision", "Qwen/private-vision"),
+            ("openai", "Qwen/Qwen3-32B", "Qwen/Qwen3-32B"),
             ("openai", "z-ai/yumcode-pro", "z-ai/yumcode-pro"),
         ],
     )
@@ -628,6 +632,36 @@ class TestGetAgentsSdkModelRouting:
         finally:
             await model.aclose()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name,provider,endpoint",
+        [
+            ("deepseek/deepseek-reasoner", "deepseek", "https://api.deepseek.com"),
+            ("deepseek/deepseek-flash", "deepseek", "https://api.deepseek.com"),
+            ("deepseek/deepseek-v4-flash", "deepseek", "https://api.deepseek.com"),
+            ("moonshot/kimi-k3", "kimi", "https://api.moonshot.ai/v1"),
+            ("kimi/kimi-k3", "kimi", "https://api.moonshot.ai/v1"),
+            ("dashscope/qwen-max", "qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            ("openrouter/anthropic/claude-sonnet-4", "openrouter", "https://openrouter.ai/api/v1"),
+        ],
+    )
+    async def test_openai_prefixed_native_route_without_endpoint(self, monkeypatch, name, provider, endpoint):
+        from datus.models.chat_completions_model import DatusChatCompletionsModel
+
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        adapter = LiteLLMAdapter("openai", name, "test")
+        assert adapter.provider == provider
+        model = adapter.get_agents_sdk_model()
+        try:
+            assert isinstance(model, DatusChatCompletionsModel)
+            assert model.model == name.split("/", 1)[1]
+            assert model.session_model == name
+            assert model.base_url.rstrip("/") == endpoint
+        finally:
+            await model.aclose()
+
+    @pytest.mark.parametrize("base_url", [None, "https://proxy.example/v1"])
     @pytest.mark.parametrize(
         "provider,name",
         [
@@ -638,23 +672,29 @@ class TestGetAgentsSdkModelRouting:
             ("claude", "kimi-for-coding"),
         ],
     )
-    def test_litellm_route_and_replay_hook(self, provider, name):
+    def test_litellm_route_and_replay_hook(self, provider, name, base_url, monkeypatch):
         from datus.models.litellm_model import DatusLitellmModel
         from datus.models.reasoning_replay import should_replay_reasoning_content
 
-        adapter = LiteLLMAdapter(provider, name, "test", base_url="https://proxy.example/v1")
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        adapter = LiteLLMAdapter(provider, name, "test", base_url=base_url)
         model = adapter.get_agents_sdk_model()
         assert isinstance(model, DatusLitellmModel)
         assert model.should_replay_reasoning_content is should_replay_reasoning_content
 
 
 @pytest.mark.parametrize("key", ["OPENAI_API_BASE", "OPENAI_BASE_URL"])
-def test_env_endpoint_precedes_model_detection(monkeypatch, key):
+@pytest.mark.parametrize(
+    "name,expected",
+    [("Qwen3.5-397B", "openai/Qwen3.5-397B"), ("deepseek/deepseek-reasoner", "deepseek/deepseek-reasoner")],
+)
+def test_env_endpoint_precedes_model_detection(monkeypatch, key, name, expected):
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.setenv("OPENAI_API_BASE", "https://fallback.example/v1")
     monkeypatch.setenv(key, "https://private.example/v1")
-    adapter = LiteLLMAdapter("openai", "Qwen3.5-397B", "test")
+    adapter = LiteLLMAdapter("openai", name, "test")
     assert adapter.provider == "openai"
     assert adapter.base_url == "https://private.example/v1"
     assert adapter.is_custom_endpoint
-    assert adapter.litellm_model_name == "openai/Qwen3.5-397B"
+    assert adapter.litellm_model_name == expected
