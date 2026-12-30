@@ -600,6 +600,10 @@ class OpenAICompatibleModel(LLMBaseModel):
                 params["extra_headers"] = self.default_headers
 
             routed_provider = getattr(self.litellm_adapter, "provider", "")
+            # LiteLLM's bundled catalog can lag new GPT releases. Preserve explicit
+            # provider prefixes and the adapter's routing for custom endpoints.
+            if is_official_openai_endpoint(routed_provider, self.base_url) and "/" not in params["model"]:
+                params["custom_llm_provider"] = routed_provider
 
             # Neither sampling knob is ever sent to Anthropic — see
             # ``_suppresses_sampling_params`` for which providers and why.
