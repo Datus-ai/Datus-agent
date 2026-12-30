@@ -12,6 +12,7 @@ import json
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from agents import Usage
 from agents.exceptions import ModelBehaviorError
@@ -676,6 +677,47 @@ class TestGenerate:
 
 
 class TestGenerateWithJsonOutput:
+    @pytest.mark.parametrize(
+        "base_url, model_name",
+        [
+            ("https://api.openai.com/v1", "gpt-6-luna"),
+            ("https://api.openai.com/v1", "gpt-6.1-terra"),
+            ("https://proxy.example.com/v1", "team/chart-model"),
+        ],
+    )
+    def test_json_completion_routes_models_outside_the_bundled_catalog(self, base_url: str, model_name: str) -> None:
+        from datus.configuration.agent_config import ModelConfig
+        from datus.models.openai_model import OpenAIModel
+
+        model = OpenAIModel(ModelConfig(type="openai", model=model_name, api_key="test", base_url=base_url))
+        response = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-chart",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": '{"chart_type":"bar"}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+        # Exercise LiteLLM's real provider resolution and request serialization.
+        with patch.object(httpx.HTTPTransport, "handle_request", return_value=response) as send:
+            result = model.generate_with_json_output("Recommend a chart as JSON")
+
+        assert result == {"chart_type": "bar"}
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        assert str(request.url) == f"{base_url}/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == model_name
+        assert body["response_format"] == {"type": "json_object"}
+
     def test_valid_json_parsed(self):
         model = _make_model()
         with patch.object(model, "generate", return_value='{"key": "value"}'):
