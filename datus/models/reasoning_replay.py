@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import litellm
 
+from datus.models.litellm_adapter import is_known_non_thinking_model
+
 _KIMI_MARKERS = ("kimi", "moonshot", "k2.5", "k2-")
 _KIMI_REASONING_MODEL_IDS = frozenset({"kimi-for-coding"})
 REASONING_ENDPOINT_KEY = "datus_reasoning_endpoint"
@@ -76,7 +78,7 @@ def is_reasoning_echo_provider(model_name: Optional[str]) -> bool:
         return False
 
 
-def should_replay_reasoning_content(context: Any) -> bool:
+def should_replay_reasoning_content(context: Any, *, session_model: str | None = None) -> bool:
     """SDK hook: replay a stored reasoning item onto its assistant message.
 
     ``context`` is the SDK's ``ReasoningContentReplayContext`` (``model``,
@@ -85,7 +87,7 @@ def should_replay_reasoning_content(context: Any) -> bool:
     time.
 
     Both the provider-qualified model and a non-secret endpoint identity must
-    match. For unknown models, the LiteLLM transport's summary-only reasoning
+    match. For unknown models, the Chat Completions transport's summary-only reasoning
     items identify a returned Chat Completions ``reasoning_content`` field.
     Signed thinking blocks and encrypted reasoning keep their provider-specific
     handling instead. Missing endpoint provenance is rejected because another
@@ -97,7 +99,7 @@ def should_replay_reasoning_content(context: Any) -> bool:
 
     reasoning = getattr(context, "reasoning", None)
     origin_model = getattr(reasoning, "origin_model", None)
-    if origin_model != model:
+    if origin_model != model and (not session_model or origin_model != session_model):
         return False
     provider_data = getattr(reasoning, "provider_data", None)
     if not isinstance(provider_data, dict):
@@ -106,10 +108,12 @@ def should_replay_reasoning_content(context: Any) -> bool:
     current_endpoint = reasoning_endpoint_identity(getattr(context, "base_url", None))
     if origin_endpoint is None or origin_endpoint != current_endpoint:
         return False
+    if is_known_non_thinking_model(reasoning_provider_family(model), model.rsplit("/", 1)[-1]):
+        return False
     if is_reasoning_echo_provider(model):
         return True
 
-    # Only Datus' LiteLLM transport stamps this endpoint provenance. In that
+    # Datus Chat Completions transports stamp this endpoint provenance. In that
     # path the SDK puts raw reasoning_content in summary, while signed thinking
     # and other reasoning fields use content/encrypted_content. Do not require
     # a catalogue entry or an explicit reasoning_effort for an observed field.

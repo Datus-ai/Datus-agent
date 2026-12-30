@@ -162,3 +162,27 @@ class TestShouldReplayReasoningContent:
     def test_non_thinking_origins_never_replay(self, target, origin):
         """A non-thinking model cannot have produced reasoning; same-family origin is not enough."""
         assert should_replay_reasoning_content(_context(target, origin)) is False
+
+
+@pytest.mark.parametrize(
+    "origin,expected",
+    [
+        ("openai/z-ai/yumcode-pro", True),
+        ("z-ai/yumcode-pro", True),
+        ("openai/yumcode-pro", False),
+        ("other/z-ai/yumcode-pro", False),
+        (None, False),
+    ],
+)
+def test_native_replay_only_accepts_the_bound_pair(origin, expected):
+    item = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "source"}]}
+    context = _context("z-ai/yumcode-pro", origin, item=item)
+    assert should_replay_reasoning_content(context, session_model="openai/z-ai/yumcode-pro") is expected
+    context.base_url = "https://another.example/v1"
+    assert not should_replay_reasoning_content(context, session_model="openai/z-ai/yumcode-pro")
+
+
+@pytest.mark.parametrize("name", ["kimi-k2", "moonshot-v1-8k", "deepseek-chat"])
+def test_non_thinking_targets_reject_even_a_stamped_summary(name):
+    item = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "source"}]}
+    assert not should_replay_reasoning_content(_context(name, name, item=item))

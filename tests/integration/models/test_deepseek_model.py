@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 
 from datus.configuration.agent_config import AgentConfig
 from datus.models.deepseek_model import DeepSeekModel
+from datus.models.reasoning_replay import REASONING_ENDPOINT_KEY, reasoning_endpoint_identity
 from datus.models.session_manager import SessionManager
 from datus.tools.func_tool import db_function_tools
 from datus.utils.exceptions import DatusException, ErrorCode
@@ -459,6 +460,7 @@ class TestDeepSeekModel:
     @pytest.mark.asyncio
     async def test_generate_with_mcp_stream_session_acceptance(self):
         """Acceptance test for MCP streaming with session management."""
+        assert self.model.litellm_adapter.uses_native_chat_completions() is True
         session_id = f"test_acceptance_session_{uuid.uuid4().hex[:8]}"
 
         # Create session via the standalone SessionManager.
@@ -502,7 +504,12 @@ class TestDeepSeekModel:
         # Verify session management
         session_info = session_manager.get_session_info(session_id)
         assert session_info["exists"] is True
-        assert session_info["item_count"] > 0
+        items = await session.get_items()
+        assert session_info["item_count"] == len(items) > 0
+        reasoning_data = [item["provider_data"] for item in items if item.get("type") == "reasoning"]
+        for provider_data in reasoning_data:
+            assert provider_data["model"] == self.model.litellm_adapter.litellm_model_name
+            assert provider_data[REASONING_ENDPOINT_KEY] == reasoning_endpoint_identity(self.model.base_url)
 
         # Cleanup
         session_manager.delete_session(session_id)

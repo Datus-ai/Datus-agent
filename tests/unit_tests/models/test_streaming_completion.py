@@ -75,7 +75,7 @@ async def provider_http(monkeypatch):
             return httpx.Response(
                 behavior["status"], json={"error": {"type": "invalid_request_error", "message": "rejected"}}
             )
-        if body.get("stream") is False:
+        if not body.get("stream") and request.url.path.endswith("/chat/completions"):
             if behavior.get("fail_once") and len(requests) == 1:
                 return httpx.Response(500, json={"error": {"message": "temporary"}})
             message = {"role": "assistant", "content": behavior.get("content", '{"summary":"ok"}')}

@@ -2,27 +2,19 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-"""
-LiteLLM Adapter - Unified LLM calling layer.
+"""Resolve model identity and route requests to native OpenAI or LiteLLM transports."""
 
-Provides:
-1. Unified completion/chat API across all providers
-2. Model name mapping for different providers
-3. Integration with openai-agents SDK's LitellmModel
-"""
-
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import urlparse
 
 from datus.utils.loggings import get_logger
+from datus.utils.ssl_utils import effective_ssl_verify_for_httpx
 
 if TYPE_CHECKING:
     from agents.models.interface import Model
 
 logger = get_logger(__name__)
-
-# Note: SDK patches are applied in datus/models/__init__.py to ensure
-# they are applied before any agents SDK usage
 
 # Datus-maintained DENY-list of DeepSeek/Moonshot models that are known NOT to
 # support thinking/reasoning. Everything else in these two providers defaults
@@ -140,6 +132,15 @@ class LiteLLMAdapter:
         "glm": "openai/",  # Zhipu GLM - OpenAI-compatible API
     }
 
+    # Only these qualified names imply a native route without a configured endpoint.
+    NATIVE_CHAT_PREFIXES = {
+        "deepseek": "deepseek",
+        "moonshot": "kimi",
+        "kimi": "kimi",
+        "dashscope": "qwen",
+        "openrouter": "openrouter",
+    }
+
     # Provider-specific base URLs (if not using default)
     DEFAULT_BASE_URLS = {
         "openai": None,  # Use LiteLLM default
@@ -216,7 +217,9 @@ class LiteLLMAdapter:
                 over ``enable_thinking`` when set; ``None`` defers to the bool.
             default_headers: Optional custom HTTP headers (e.g., User-Agent for Coding Plan endpoints)
         """
-        # Auto-detect provider from model name if provider is generic
+        if provider.lower() == "openai" and not base_url:
+            base_url = os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+
         detected_provider = self._detect_provider_from_model(provider, model, base_url)
         self.provider = detected_provider.lower()
         self.model = model
@@ -258,10 +261,12 @@ class LiteLLMAdapter:
         Returns:
             The detected provider name
         """
-        # Skip auto-detection for providers that must not be overridden
-        # (e.g., openrouter models contain provider/ prefix that would trigger false detection)
-        if provider.lower() == "openrouter":
+        if provider.lower() != "openai":
             return provider
+        prefix, slash, _ = model.partition("/")
+        if slash:
+            # An explicit endpoint may use deployment aliases or proxy routes.
+            return provider if base_url else self.NATIVE_CHAT_PREFIXES.get(prefix, provider)
 
         model_lower = model.lower()
 
@@ -397,45 +402,65 @@ class LiteLLMAdapter:
         traffic through :class:`OpenAIResponsesModel` sidesteps the
         restriction without adding per-model branches.
         """
-        return is_official_openai_endpoint(self.provider, self.base_url)
+        return is_official_openai_endpoint(self.provider, self.base_url) and not self._has_litellm_provider_prefix()
+
+    def _has_litellm_provider_prefix(self) -> bool:
+        prefix, slash, _ = self.model.partition("/")
+        if not slash or prefix == "openai":
+            return False
+        import litellm
+
+        return prefix in litellm.provider_list
+
+    def uses_native_chat_completions(self) -> bool:
+        if self.provider == "openai":
+            return not self._is_official_openai() and not self._has_litellm_provider_prefix()
+        return self.provider in {"deepseek", "kimi", "qwen", "glm", "minimax", "openrouter"}
+
+    def native_chat_model_name(self) -> str:
+        prefix, slash, name = self.model.partition("/")
+        if slash and self.NATIVE_CHAT_PREFIXES.get(prefix) == self.provider:
+            return name
+        if slash and prefix == "openai" and self.provider in {"openai", "glm", "minimax"}:
+            return name
+        return self.model
+
+    def native_chat_base_url(self) -> Optional[str]:
+        if self.provider == "openrouter":
+            return self.base_url or "https://openrouter.ai/api/v1"
+        return self.base_url or self.DEFAULT_BASE_URLS.get(self.provider)
+
+    def _build_openai_chat_completions_model(self) -> "Model":
+        from openai import AsyncOpenAI
+
+        from datus.models.chat_completions_model import ChatCompletionsDialect, DatusChatCompletionsModel
+
+        options: Dict[str, Any] = {}
+        verify = effective_ssl_verify_for_httpx(self.ssl_verify)
+        if verify is not None:
+            import httpx
+
+            options["http_client"] = httpx.AsyncClient(verify=verify)
+        if self.max_retries is not None:
+            options["max_retries"] = self.max_retries
+        client = AsyncOpenAI(
+            api_key=self.api_key or "",
+            base_url=self.native_chat_base_url(),
+            _enforce_credentials=bool(self.api_key),
+            **options,
+        )
+        return DatusChatCompletionsModel(
+            ChatCompletionsDialect.from_adapter(self), client, default_headers=self.default_headers
+        )
 
     def get_agents_sdk_model(self) -> "Model":
-        """
-        Get an openai-agents SDK compatible Model instance.
-
-        Routing:
-
-        - **Official OpenAI** (``provider=="openai"`` and ``base_url`` on
-          ``api.openai.com``) uses :class:`OpenAIResponsesModel`, which
-          speaks the Responses API. This is the only endpoint that accepts
-          ``reasoning_effort`` together with function tools for o-series /
-          gpt-5* reasoning models.
-        - **Every other OpenAI-compatible provider** (Anthropic Claude,
-          DeepSeek, Kimi, Qwen, Gemini, OpenRouter, GLM, MiniMax, vLLM, and
-          self-hosted proxies) uses :class:`DatusLitellmModel`, which adds
-          Datus image, reasoning, and provider compatibility on top of the
-          observed SDK model.
-
-        Every LiteLLM-path model receives
-        :func:`datus.models.reasoning_replay.should_replay_reasoning_content`
-        as the SDK's ``should_replay_reasoning_content`` hook, so DeepSeek and
-        Kimi/Moonshot thinking models get each turn's own ``reasoning_content``
-        echoed back on later requests.
-
-        Returns:
-            Model instance configured for this adapter
-        """
-        try:
-            from datus.models.litellm_model import DatusLitellmModel, register_image_model_capabilities
-        except ImportError as err:
-            raise ImportError(
-                "LitellmModel not found. Please install openai-agents with litellm support: "
-                "pip install 'openai-agents[litellm]'"
-            ) from err
-
+        """Select the transport independently of the catalog and session name."""
         if self._is_official_openai():
             return self._build_openai_responses_model()
+        if self.uses_native_chat_completions():
+            return self._build_openai_chat_completions_model()
 
+        from datus.models.litellm_model import DatusLitellmModel
         from datus.models.reasoning_replay import should_replay_reasoning_content
 
         # Build model kwargs for the LiteLLM path
@@ -458,7 +483,6 @@ class LiteLLMAdapter:
         # at call time in OpenAICompatibleModel.generate_with_tools/_stream.
 
         logger.debug(f"Creating LitellmModel with model={self.litellm_model_name}")
-        register_image_model_capabilities(self.litellm_model_name)
         return DatusLitellmModel(**model_kwargs)
 
     def _build_openai_responses_model(self) -> "Model":

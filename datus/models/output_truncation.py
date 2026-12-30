@@ -4,7 +4,7 @@
 """Observe provider usage and provide explicit output-truncation checks."""
 
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing
+from contextlib import asynccontextmanager
 from inspect import isawaitable
 from typing import Any
 
@@ -91,6 +91,30 @@ def _empty_choice(choice: Any) -> bool:
     return not delta or not any(value for key, value in dict(delta).items() if key != "role")
 
 
+async def close_chat_stream(stream: Any) -> None:
+    """Support both async generators and OpenAI AsyncStream."""
+    close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+    if close:
+        result = close()
+        if isawaitable(result):
+            await result
+
+
+@asynccontextmanager
+async def _closing_chat_stream(stream: Any) -> AsyncIterator[None]:
+    try:
+        yield
+    except BaseException:
+        # Cleanup must not replace a provider error or cancellation.
+        try:
+            await close_chat_stream(stream)
+        except Exception:
+            pass
+        raise
+    else:
+        await close_chat_stream(stream)
+
+
 async def observed_chat_completion_stream(
     stream: Any,
     *,
@@ -101,7 +125,7 @@ async def observed_chat_completion_stream(
     empty = check_empty_followup
     usage = None
     try:
-        async with aclosing(stream):
+        async with _closing_chat_stream(stream):
             async for chunk in stream:
                 if received_usage := _value(chunk, "usage"):
                     usage = received_usage
@@ -133,7 +157,7 @@ async def checked_chat_completion_stream(
     usage = None
     truncated = False
     try:
-        async with aclosing(stream):
+        async with _closing_chat_stream(stream):
             async for chunk in stream:
                 if received_usage := _value(chunk, "usage"):
                     usage = received_usage

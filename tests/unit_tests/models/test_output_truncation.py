@@ -1,23 +1,21 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
 
-"""Output-limit handling through the real SDK, LiteLLM transport, and session."""
+"""Output-limit handling through the real SDK, native transport, and session."""
 
 import asyncio
 import json
 from unittest.mock import patch
 
 import httpx
-import litellm
 import pytest
 import pytest_asyncio
 from agents import AgentHooks, RunConfig, Runner, function_tool
 from agents.models.interface import ModelTracing
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from openai import AsyncOpenAI
 
 from datus.configuration.agent_config import ModelConfig
-from datus.models.litellm_model import DatusLitellmModel
+from datus.models.chat_completions_model import DatusChatCompletionsModel
 from datus.models.observed_model import ObservedResponsesModel
 from datus.models.openai_model import OpenAIModel
 from datus.models.output_truncation import (
@@ -37,7 +35,7 @@ REASONING = "Private reasoning must never become the answer."
 
 
 @pytest_asyncio.fixture
-async def service(monkeypatch):
+async def service(monkeypatch, chat_http):
     requests = []
     responses = []
 
@@ -93,15 +91,12 @@ async def service(monkeypatch):
             text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(litellm, "aclient_session", client)
-        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", type(litellm.in_memory_llm_clients_cache)())
-        model = OpenAIModel(
-            ModelConfig(type="openai", model="glm-5.3-flashx", api_key="test-key", base_url=ENDPOINT, retry_interval=0)
-        )
-        monkeypatch.setattr(model, "_build_run_config", lambda **kwargs: RunConfig(tracing_disabled=True))
-        yield model, requests, responses
-    await GLOBAL_LOGGING_WORKER.stop()
+    chat_http.handler = respond
+    model = OpenAIModel(
+        ModelConfig(type="openai", model="glm-5.3-flashx", api_key="test-key", base_url=ENDPOINT, retry_interval=0)
+    )
+    monkeypatch.setattr(model, "_build_run_config", lambda **kwargs: RunConfig(tracing_disabled=True))
+    yield model, requests, responses
     # SDK stream generators schedule their finalizers on the event loop.
     # Let those run before pytest closes this test's loop.
     await asyncio.sleep(0)
@@ -129,16 +124,13 @@ async def test_legacy_length_returns_received_text_without_automatic_continuatio
     assert len(requests) == 1
 
 
-def test_legacy_direct_generation_returns_truncated_text():
+def test_direct_generation_returns_truncated_text(chat_http):
     model = OpenAIModel(ModelConfig(type="openai", model="yumcode-pro", api_key="test", base_url=ENDPOINT))
-    response = litellm.ModelResponse(
-        model="yumcode-pro",
-        choices=[{"index": 0, "message": {"role": "assistant", "content": PARTIAL}, "finish_reason": "length"}],
-    )
-    with patch("litellm.completion", return_value=response) as send:
-        assert model.generate("Review.") == PARTIAL
-    assert send.call_count == 1
-    assert "max_tokens" not in send.call_args.kwargs
+    chat_http.content = PARTIAL
+    chat_http.finish = "length"
+    assert model.generate("Review.") == PARTIAL
+    assert len(chat_http.requests) == 1
+    assert "max_tokens" not in chat_http.bodies[0]
 
 
 @pytest.mark.asyncio
@@ -281,14 +273,14 @@ async def test_disconnect_during_empty_followup_retry_does_not_restart_runner(se
             {"finish": "stop"},
         ]
     )
-    fetch = DatusLitellmModel._fetch_response
+    fetch = DatusChatCompletionsModel._fetch_response
 
     async def disconnect_on_retry(self, *args, **kwargs):
         if len(requests) == 2:
             raise httpx.RemoteProtocolError("disconnected")
         return await fetch(self, *args, **kwargs)
 
-    monkeypatch.setattr(DatusLitellmModel, "_fetch_response", disconnect_on_retry)
+    monkeypatch.setattr(DatusChatCompletionsModel, "_fetch_response", disconnect_on_retry)
     with pytest.raises(DatusException) as caught:
         async for _ in model.generate_with_tools_stream("Build.", tools=[tool]):
             pass
@@ -316,7 +308,7 @@ async def test_cancel_during_empty_stream_backoff_stops_retry(service, write_too
         await asyncio.Event().wait()
 
     agent = model._build_agent("Build.", str, False, {}, [tool])
-    with patch("datus.models.litellm_model.asyncio") as clock:
+    with patch("datus.models.chat_completions_model.asyncio") as clock:
         clock.sleep = backoff
         result = Runner.run_streamed(agent, "Build.", run_config=RunConfig(tracing_disabled=True))
         await asyncio.wait_for(waiting.wait(), timeout=5)
@@ -528,3 +520,36 @@ async def test_native_responses_status_matches_sdk(streaming, truncated, expecte
 
 def test_responses_other_incomplete_reasons_are_not_output_exhaustion():
     assert check_responses_output({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("failure", [False, True])
+async def test_close_only_chat_stream_preserves_provider_error(checked, failure):
+    from openai import APIError
+
+    from datus.models.output_truncation import observed_chat_completion_stream
+
+    class Stream:
+        closed = False
+
+        async def __aiter__(self):
+            yield {"choices": []}
+            if failure:
+                raise APIError("provider failed", httpx.Request("GET", ENDPOINT), body=None)
+
+        async def close(self):
+            self.closed = True
+            if failure:
+                raise RuntimeError("cleanup failed")
+
+    stream = Stream()
+    events = (checked_chat_completion_stream if checked else observed_chat_completion_stream)(stream)
+    assert await anext(events) == {"choices": []}
+    if failure:
+        with pytest.raises(APIError, match="provider failed"):
+            await anext(events)
+    else:
+        with pytest.raises(StopAsyncIteration):
+            await anext(events)
+    assert stream.closed

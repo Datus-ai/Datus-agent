@@ -155,32 +155,20 @@ def test_check_records_the_estimate_of_the_complete_request():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", ["private-deployment", "z-ai/yumcode-pro"])
-async def test_custom_model_without_new_settings_reaches_transport_despite_estimated_overflow(model_name):
-    import litellm
-
+async def test_custom_model_without_new_settings_reaches_transport_despite_estimated_overflow(model_name, chat_http):
     model = OpenAIModel(
         ModelConfig(type="openai", model=model_name, api_key="test", base_url="https://proxy.example/v1")
     )
-    response = litellm.ModelResponse(
-        model=model_name,
-        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
-        usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
-    )
-    with patch("litellm.acompletion", new_callable=AsyncMock, return_value=response) as send:
-        # Requests above the former 256K fallback must reach the transport.
-        prompt = "Inspect the schema.\n" + "column_name " * 25000
+    # Requests above the former 256K fallback must reach the transport.
+    for prompt in ("Inspect the schema.\n" + "column_name " * 25000, "€" * DEFAULT_CONTEXT_LENGTH):
         result = await model.generate_with_tools(prompt, max_turns=1)
         assert result["content"] == "done"
-        assert send.await_args.kwargs["max_tokens"] is None
-        send.reset_mock()
-        result = await model.generate_with_tools("\N{EURO SIGN}" * DEFAULT_CONTEXT_LENGTH, max_turns=1)
-        assert result["content"] == "done"
-        send.assert_awaited_once()
+        assert "max_tokens" not in chat_http.bodies[-1]
+    assert len(chat_http.requests) == 2
 
 
 @pytest.mark.asyncio
-async def test_real_tool_with_type_parameter_reaches_transport():
-    import litellm
+async def test_real_tool_with_type_parameter_reaches_transport(chat_http):
     from agents import function_tool
 
     @function_tool
@@ -191,15 +179,9 @@ async def test_real_tool_with_type_parameter_reaches_transport():
     model = OpenAIModel(
         ModelConfig(type="openai", model="private-deployment", api_key="test", base_url="https://proxy.example/v1")
     )
-    response = litellm.ModelResponse(
-        model="private-deployment",
-        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}],
-        usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
-    )
-    with patch("litellm.acompletion", new_callable=AsyncMock, return_value=response) as send:
-        result = await model.generate_with_tools("hello", tools=[search], max_turns=1)
+    result = await model.generate_with_tools("hello", tools=[search], max_turns=1)
     assert result["content"] == "done"
-    assert send.await_args.kwargs["tools"][0]["function"]["parameters"]["properties"]["type"]["type"] == "string"
+    assert chat_http.bodies[0]["tools"][0]["function"]["parameters"]["properties"]["type"]["type"] == "string"
 
 
 def test_small_context_default_reserves_both_margin_and_input():
@@ -311,12 +293,11 @@ def model():
     )
 
 
-def test_direct_generation_is_blocked_before_http(model):
+def test_direct_generation_is_blocked_before_http(model, chat_http):
     model.model_config.max_tokens = 8192
-    with patch("datus.models.openai_compatible.litellm.completion") as send:
-        with pytest.raises(ContextCapacityError, match="leaves no room for input"):
-            model.generate("hello")
-    send.assert_not_called()
+    with pytest.raises(ContextCapacityError, match="leaves no room for input"):
+        model.generate("hello")
+    assert chat_http.requests == []
 
 
 def test_sdk_and_summary_output_override_reaches_settings(model):
@@ -339,9 +320,9 @@ def test_rewriter_reserves_subscription_ceiling_instead_of_smaller_request(model
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_sdk_transport_blocks_before_http_for_both_modes(model, stream):
+async def test_sdk_transport_blocks_before_http_for_both_modes(model, stream, chat_http):
     agent = model._build_agent("", str, True, {}, [])
-    with patch("litellm.acompletion", new_callable=AsyncMock) as send:
+    try:
         with pytest.raises(ContextCapacityError, match="leaves no room for input"):
             await agent.model._fetch_response(
                 "system",
@@ -354,7 +335,9 @@ async def test_sdk_transport_blocks_before_http_for_both_modes(model, stream):
                 ModelTracing.DISABLED,
                 stream=stream,
             )
-    send.assert_not_called()
+    finally:
+        await agent.model.aclose()
+    assert chat_http.requests == []
 
 
 def test_response_transport_checks_merged_extra_body():
@@ -420,30 +403,21 @@ async def test_summary_chunks_and_merge_each_fit_actual_budget(model):
 
 
 @pytest.mark.asyncio
-async def test_summary_chunks_fit_the_real_sdk_transport(model):
-    import litellm
+async def test_summary_chunks_fit_the_real_sdk_transport(model, chat_http):
 
     from datus.models.summary_chunks import bounded_summary
 
-    response = litellm.ModelResponse(
-        model="gpt-4o",
-        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "short summary"}}],
-        usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    chat_http.content = "short summary"
+    summary, _ = await bounded_summary(
+        model,
+        [{"role": "assistant", "content": "catalog entry " * 2000}],
+        instruction="Retain project decisions.",
+        prompt="Summarize progress.",
+        item_format="responses",
+        agent_name="test",
     )
-    # Exercise the real summary method, SDK converter, and transport guard.
-    # Only the external completion is replaced; an oversized planned chunk
-    # fails in the actual transport before this mock can be reached.
-    with patch("litellm.acompletion", new_callable=AsyncMock, return_value=response) as send:
-        summary, _ = await bounded_summary(
-            model,
-            [{"role": "assistant", "content": "catalog entry " * 2000}],
-            instruction="Retain project decisions.",
-            prompt="Summarize progress.",
-            item_format="responses",
-            agent_name="test",
-        )
     assert summary == "short summary"
-    assert 2 < send.await_count <= 8
+    assert 2 < len(chat_http.requests) <= 8
 
 
 @pytest.mark.asyncio
