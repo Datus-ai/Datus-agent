@@ -105,7 +105,10 @@ def _try_register_adapter_module(db_type: str) -> bool:
     import importlib
 
     try:
+        from datus.plugins.registry import invalidate_skill_cache
+
         importlib.invalidate_caches()
+        invalidate_skill_cache()
         module = importlib.import_module(f"datus_{db_type}")
     except ImportError:
         return False

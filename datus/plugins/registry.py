@@ -70,12 +70,31 @@ _SKILL_SCAN_TTL = 30
 @lru_cache(maxsize=1)
 def _skill_entries(discover, search_path, cwd, window) -> tuple:
     entries = discover()
-    if hasattr(entries, "select"):
-        return tuple(entries.select(group="datus.skills"))
-    return tuple(entries.get("datus.skills", ()))
+    skills = entries.select(group="datus.skills") if hasattr(entries, "select") else entries.get("datus.skills", ())
+    # A managed wheel can expose both a plugin and legacy skills. Remember
+    # distribution ownership, never a particular project's activation choice.
+    return tuple(
+        (
+            ep,
+            frozenset(
+                item.name
+                for item in getattr(getattr(ep, "dist", None), "entry_points", ())
+                if item.group == PLUGIN_ENTRY_POINT_GROUP
+            ),
+        )
+        for ep in skills
+    )
 
 
-def entry_points_for_group(group: str, name: Optional[str] = None) -> list:
+def invalidate_skill_cache() -> None:
+    """Refresh adapter discovery after an in-process package change."""
+    with _SKILL_SCAN_LOCK:
+        _skill_entries.cache_clear()
+
+
+def entry_points_for_group(
+    group: str, name: Optional[str] = None, *, active_plugins: Optional[Set[str]] = None
+) -> list:
     """Return entry points in ``group`` (optionally filtered by ``name``).
 
     Mirrors the py3.10 ``select`` / pre-3.10 dict-shaped fallback used across
@@ -96,7 +115,11 @@ def entry_points_for_group(group: str, name: Optional[str] = None) -> list:
                 entries = _skill_entries(
                     importlib_metadata.entry_points, paths, cwd, int(monotonic() // _SKILL_SCAN_TTL)
                 )
-            return [ep for ep in entries if name is None or ep.name == name]
+            return [
+                ep
+                for ep, owners in entries
+                if (name is None or ep.name == name) and (active_plugins is None or owners <= active_plugins)
+            ]
         eps = importlib_metadata.entry_points()
         if hasattr(eps, "select"):
             if name is not None:
@@ -245,8 +268,7 @@ def invalidate_plugin_cache() -> None:
     """Drop the cached manifests and resolved transformers (tests / installs)."""
     global _PLUGIN_CACHE
     _PLUGIN_CACHE = None
-    with _SKILL_SCAN_LOCK:
-        _skill_entries.cache_clear()
+    invalidate_skill_cache()
     _RESOLVED_TRANSFORMER_CACHE.clear()
     _RESOLVED_POLICY_RUNTIME_CACHE.clear()
 

@@ -75,6 +75,7 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
     token = set_current_path_manager(DatusPathManager(datus_home=managed_plugin_runtime.home / ".datus"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     try:
+        monkeypatch.setattr(registry, "monotonic", lambda: 1)
         # Warm discovery before the CLI-installed wheel becomes visible in this process.
         assert not registry.entry_points_for_group("datus.skills", "wheel-demo")
         store.activate({"wheel-demo"})
@@ -109,6 +110,11 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
             config = AgentConfig(nodes={"chat": NodeConfig(input=None, model="mock")}, **settings)
             config.current_datasource = "warehouse"
             assert str(skills) in config.skills_config.directories
+            other = AgentConfig(
+                nodes={"chat": NodeConfig(input=None, model="mock")},
+                **{**settings, "project_name": "other", "active_plugins": {}},
+            )
+            assert str(skills) not in other.skills_config.directories
             assert PolicyRuntime(config).runtime_names == ("wheel-demo",)
             service = DatusService(agent_config=config, project_id="managed_wheel")
             # Keep the real stream. A denied request must stop before chat task dispatch,
@@ -149,7 +155,7 @@ async def test_managed_plugin_checks_request_context(managed_plugin_runtime, whe
                 assert len(server.requests) == 1
         # A CLI uninstall changes the store without editing this process's sys.path.
         managed_plugin_runtime.run("plugin", "uninstall", "wheel-demo")
-        registry.invalidate_plugin_cache()
+        monkeypatch.setattr(registry, "monotonic", lambda: 32)
         assert not registry.entry_points_for_group("datus.skills", "wheel-demo")
     finally:
         reset_path_manager(token)
