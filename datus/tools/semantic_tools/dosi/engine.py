@@ -387,17 +387,20 @@ def confirm_no_model_files(
         return False
 
 
-def datasource_has_ontology(models_dir: str, ontology_dir: str) -> bool:
-    """Whether a mapping in ``ontology_dir`` binds a model of ``models_dir``, or carries one inline."""
+def datasource_has_ontology(models_dir: str, ontology_dir: str, *, path_allowed: PathAllowed | None = None) -> bool:
+    """Check for a visible mapping to a datasource or inline model without compiling it."""
     from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock
 
     with semantic_bundle_read_lock(models_dir, ontology_dir):
         config = DosiConfig(semantic_models_path=models_dir, ontology_dir=ontology_dir)
-        ontology_files = resolve_ontology_files(config)
+        ontology_files = _authorized_paths(resolve_ontology_files(config), path_allowed)
         if not ontology_files:
             return False
-        model_files = resolve_model_files(config) if has_model_files(config) else []
-        bindings, _ = plan_ontologies(model_files, ontology_files, models_dir)
+        try:
+            model_files = _authorized_paths(resolve_model_files(config), path_allowed)
+        except NoSemanticModelFilesError:
+            model_files = []
+        bindings, _ = plan_ontologies(model_files, ontology_files, models_dir, path_allowed=path_allowed)
         return bool(bindings)
 
 
