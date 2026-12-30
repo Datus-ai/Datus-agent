@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 from datus.api.services.history_pagination import _db_path
 from datus.models.history_archive import HistoryArchive, _archived_task_output, _tool_events, user_prompt
 from datus.models.session_manager import SessionManager, session_read_snapshot
+from datus.schemas.database_context import DatabaseExecutionContext
 from datus.utils.artifact_insight import query_lineage
 from datus.utils.artifact_output import session_user_scope
 from datus.utils.sql_utils import looks_like_sql_file_ref
@@ -63,9 +64,14 @@ def _queries(archive: HistoryArchive, directory: Path, requested: set[str]) -> I
             if not isinstance(query_id, str) or query_id not in requested or result.get("success") != 1:
                 continue
             tool, args = call
-            context = result.get("execution_context") or {}
+            raw_context = result.get("execution_context")
+            context = DatabaseExecutionContext.from_mapping(
+                raw_context if isinstance(raw_context, dict) else {}
+            ).to_dict()
             source = context.get("datasource") or args.get("datasource")
             query = dict(query_id=query_id, executed_at=created, row_count=result.get("row_count"), datasource=source)
+            if context:
+                query["execution_context"] = context
             if tool == "execute_sql":
                 sql = args.get("sql")
                 if not isinstance(sql, str) or not sql.strip():

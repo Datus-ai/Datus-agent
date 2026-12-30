@@ -21,7 +21,8 @@ async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, co
     service = ChatService(SimpleNamespace(session_dir=str(tmp_path)))
     manager = SessionManager(session_dir=str(tmp_path), scope="alice")
     session = manager.get_session("source")
-    query = QueryToolResult(row_count=3, result="private rows", execution_context={"datasource": "shop"})
+    context = {"datasource": "shop", "catalog": "retail", "database": "shop_a", "schema": "public"}
+    query = QueryToolResult(row_count=3, result="private rows", execution_context={**context, "other": "private"})
     metric = QueryToolResult(row_count=1, result="irrelevant", metric_definitions={"orders": {"expr": "count(id)"}})
     failed = QueryToolResult(success=0)
     sql = "WITH t AS (SELECT * FROM orders) SELECT * FROM t"
@@ -78,6 +79,7 @@ async def test_only_selected_successful_reads_survive_a_prefix_fork(tmp_path, co
         assert rows[1]["tables"] == ["orders"]
         assert rows[1]["sql"] == sql
         assert rows[1]["datasource"] == "shop"
+        assert rows[1]["execution_context"] == context
         assert "private rows" not in json.dumps(rows)
         fork_session(
             manager, "source", "copy", "first", fork_point=ForkPoint(1, str(uuid.uuid5(uuid.NAMESPACE_URL, "source:1")))
