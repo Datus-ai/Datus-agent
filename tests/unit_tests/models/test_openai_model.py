@@ -375,6 +375,43 @@ class TestOpenAIModel:
         assert first["datus.llm.remote_correlation_id"] == "req-busy"
         assert second["datus.llm.remote_correlation_id"] == "req-native"
 
+    @pytest.mark.parametrize("code", ["server_error", "rate_limit_exceeded"])
+    def test_failed_response_retries_with_distinct_model_calls(self, transport, generations, monkeypatch, code):
+        config = TracingConfig.from_dict({"capture_content": True})
+        monkeypatch.setattr(get_observability_manager(), "_tracing_config", config)
+        transport.side_effect = [
+            _response("", status="failed", error={"code": code, "message": "upstream glitch"}),
+            _response(),
+        ]
+        with patch("datus.models.openai_compatible.time.sleep") as sleep:
+            assert self._make().generate("hi") == "ok"
+        sleep.assert_called_once()
+        assert transport.call_count == 2
+        first, second = [span.attributes for span in generations.get_finished_spans()]
+        assert first["datus.llm.model_call_id"] != second["datus.llm.model_call_id"]
+        assert first["datus.llm.status"] == "error" and second["datus.llm.status"] == "success"
+        assert first["llm.finish_reason"] == "failed" and second["llm.finish_reason"] == "stop"
+        assert first["llm.model_name"] == "resolved-model"
+        assert first["llm.token_count.prompt"] == 11 and first["llm.token_count.completion"] == 4
+        assert first["llm.token_count.total"] == 15
+        assert first["output.value"] == "" and second["output.value"] == "ok"
+
+    @pytest.mark.parametrize("detail", ["upstream glitch", "upstream glitch (request req_401a)"])
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [("server_error", ErrorCode.MODEL_API_ERROR), ("rate_limit_exceeded", ErrorCode.MODEL_RATE_LIMIT)],
+    )
+    def test_failed_response_exhausts_retry_budget(self, transport, code, expected, detail):
+        transport.side_effect = [
+            _response("", status="failed", error={"code": code, "message": detail}) for _ in range(4)
+        ]
+        with patch("datus.models.openai_compatible.time.sleep") as sleep, pytest.raises(DatusException) as exc:
+            self._make().generate("hi")
+        assert exc.value.code == expected
+        assert transport.call_count == 4 and sleep.call_count == 3
+        ((client, _),) = transport.clients
+        assert client.is_closed
+
     @pytest.mark.parametrize(
         ("failure", "code"),
         [
@@ -416,18 +453,30 @@ class TestOpenAIModel:
         ("response", "finish", "code"),
         [
             (
-                _response("", status="failed", error={"message": "server overloaded", "code": "server_error"}),
+                _response("", status="failed", error={"message": "invalid input", "code": "invalid_prompt"}),
                 "failed",
                 ErrorCode.MODEL_API_ERROR,
             ),
+            (
+                _response("", status="failed", error={"message": "quota exhausted", "code": "rate_limit_exceeded"}),
+                "failed",
+                ErrorCode.MODEL_QUOTA_EXCEEDED,
+            ),
+            (
+                _response("", status="failed", error={"message": "Check billing", "code": "rate_limit_exceeded"}),
+                "failed",
+                ErrorCode.MODEL_QUOTA_EXCEEDED,
+            ),
+            (_response("", status="failed", error={"message": "server error"}), "failed", ErrorCode.MODEL_API_ERROR),
             (_response(refusal="Cannot comply"), "content_filter", ErrorCode.MODEL_INVALID_RESPONSE),
         ],
     )
     def test_response_error_records_finish_before_raising(self, transport, generations, response, finish, code):
         transport.side_effect = [response]
-        with pytest.raises(DatusException) as exc:
+        with patch("datus.models.openai_compatible.time.sleep") as sleep, pytest.raises(DatusException) as exc:
             self._make().generate("hi")
         assert exc.value.code == code
+        sleep.assert_not_called()
         transport.assert_called_once()
         (span,) = generations.get_finished_spans()
         assert span.attributes["llm.finish_reason"] == finish

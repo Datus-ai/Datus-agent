@@ -188,7 +188,7 @@ class OpenAIModel(OpenAICompatibleModel):
         _validate_output_limit(request.get("max_output_tokens"))
         return request
 
-    def _native_response_text(self, response: Response, span: Any) -> str:
+    def _native_response_text(self, response: Response, span: Any, endpoint: httpx.URL) -> str:
         status = getattr(response, "status", None)
         content = "" if status == "failed" else getattr(response, "output_text", None) or ""
         refusal = next(
@@ -201,12 +201,25 @@ class OpenAIModel(OpenAICompatibleModel):
             ),
             None,
         )
-        failure = None
+        failure: Exception | None = None
         if status == "failed":
             finish_reason = "failed"
             error = getattr(response, "error", None)
-            detail = getattr(error, "message", None) or getattr(error, "code", None) or "OpenAI response failed"
-            failure = DatusException(ErrorCode.MODEL_API_ERROR, message_args={"error_detail": detail})
+            code = getattr(error, "code", None)
+            detail = getattr(error, "message", None) or code or "OpenAI response failed"
+            if code in ("server_error", "rate_limit_exceeded"):
+                # The retry classifier scans the message for HTTP codes. Keep arbitrary detail
+                # in the body so a request ID containing e.g. "401" cannot override the code.
+                reason = "server error" if code == "server_error" else "rate limit"
+                if code == "rate_limit_exceeded" and any(word in detail.lower() for word in ("quota", "billing")):
+                    reason = "rate limit, quota or billing"
+                failure = openai.APIError(
+                    f"OpenAI response failed ({reason})",
+                    request=httpx.Request("POST", str(endpoint)),
+                    body=error.model_dump() if hasattr(error, "model_dump") else None,
+                )
+            else:
+                failure = DatusException(ErrorCode.MODEL_API_ERROR, message_args={"error_detail": detail})
         elif status == "incomplete":
             reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
             finish_reason = "length" if reason == "max_output_tokens" else reason or "incomplete"
@@ -260,7 +273,7 @@ class OpenAIModel(OpenAICompatibleModel):
                 call.request(effective_request(request))
                 response = client.responses.create(**request, **transport)
                 call.response(response)
-                content = self._native_response_text(response, span)
+                content = self._native_response_text(response, span, client.base_url.join("responses"))
                 self._save_llm_trace(messages, content, None)
                 return content
 

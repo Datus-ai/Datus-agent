@@ -27,6 +27,7 @@ execution:
         - datus/tools/llms_tools/
       targets:
         - tests/unit_tests/api/
+        - tests/unit_tests/models/test_openai_model.py
         - tests/unit_tests/prompts/test_prompt_version_and_snapshot_contracts.py
         - tests/unit_tests/tools/llms_tools/
     - id: datus-tools-output_tools
