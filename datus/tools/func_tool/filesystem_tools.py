@@ -1,7 +1,9 @@
 # Copyright 2025-present DatusAI, Inc.
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
+import codecs
 import inspect
+import io
 import os
 import re
 import stat
@@ -15,6 +17,13 @@ from wcmatch import glob as wc_glob
 from datus.storage.semantic_model.artifact_file import _thread_mutation_lock, path_mutation_lock
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
+from datus.tools.func_tool._grep import (
+    _DEFAULT_GREP_FILE_SIZE,
+    _MAX_GREP_MATCHES,
+    _grep_matches,
+    _grep_size_error,
+    _record_large_file,
+)
 from datus.tools.func_tool._visual_artifact_helpers import artifact_write_lock, is_intent_file
 from datus.tools.func_tool.fs_path_policy import (
     PathAllowlist,
@@ -51,7 +60,23 @@ _UNREADABLE_TABULAR_EXTENSIONS = frozenset({".xlsb", ".ods"})
 
 
 class _FileTooLargeError(ValueError):
-    """A file exceeded the byte limit at stat or during a scratch read."""
+    """A file exceeded the byte limit at stat or during a bounded read."""
+
+
+def _grep_chunks(stream: IO[bytes], limit: int) -> Iterator[str]:
+    """Translate universal newlines without reading or decoding beyond the byte budget."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    newlines = io.IncrementalNewlineDecoder(decoder=None, translate=True)
+    remaining = limit
+    while True:
+        chunk = stream.read(min(64 * 1024, remaining + 1))
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise _FileTooLargeError
+        final = not chunk
+        yield newlines.decode(decoder.decode(chunk, final=final), final=final)
+        if final:
+            return
 
 
 class _ScratchFile:
@@ -163,9 +188,11 @@ class FilesystemConfig:
         self,
         root_path: str = None,
         max_file_size: int = 200 * 1024,
+        max_grep_file_size: int = _DEFAULT_GREP_FILE_SIZE,
     ):
         self.root_path = root_path or os.getcwd()
         self.max_file_size = max_file_size
+        self.max_grep_file_size = max_grep_file_size
 
 
 def _file_mutation_lock(path: Path):
@@ -1188,21 +1215,19 @@ class FilesystemFuncTool(BaseTool):
     @tool_contract(access="read", direct_call=True)
     def grep(self, pattern: str, path: str = ".", include: str = "", case_sensitive: bool = True) -> FuncToolResult:
         """
-        Search file contents using a regular expression pattern.
+        Search a UTF-8 file or directory by regex. Files over 100 MiB fail when targeted
+        directly and are counted with sample paths when skipped in a directory search.
 
         Args:
             pattern: Regular expression pattern to search for.
-            path: Starting directory for the search. Defaults to workspace root ".".
+            path: File or starting directory. Defaults to workspace root ".".
             include: Optional glob pattern to filter files (e.g., "*.py", "*.sql").
             case_sensitive: Whether the search is case-sensitive. Defaults to True.
 
         Returns:
-            dict: A dictionary with the execution result, containing these keys:
-                  - 'success' (int): 1 for success, 0 for failure.
-                  - 'error' (Optional[str]): Error message on failure.
-                  - 'result' (Optional[dict]): Dict with 'matches' (list of {file, line, content}) and 'truncated'.
+            Up to 100 matching lines with file, line number and excerpt, a truncation
+            flag, and skipped_large_files_count and skipped_large_files when applicable.
         """
-        max_matches = 100
         try:
             seed = self._classify(path)
             if seed.zone == PathZone.HIDDEN:
@@ -1215,6 +1240,8 @@ class FilesystemFuncTool(BaseTool):
                 mode = _file_access(seed).stat().st_mode
             except FileNotFoundError:
                 return self._search_path_error("Path not found", seed)
+            except OSError:
+                return FuncToolResult(success=0, error=f"Cannot read path for grep: {seed.display}")
 
             flags = 0 if case_sensitive else re.IGNORECASE
             try:
@@ -1222,69 +1249,60 @@ class FilesystemFuncTool(BaseTool):
             except re.error as e:
                 return FuncToolResult(success=0, error=f"Invalid regex pattern: {str(e)}")
 
-            report_relative_to: Optional[Path] = None
-            if seed.zone in (PathZone.INTERNAL, PathZone.WHITELIST):
-                report_relative_to = self._root_resolved
+            single = stat.S_ISREG(mode)
+            if not single and not stat.S_ISDIR(mode):
+                return self._search_path_error("Path is not a file or directory", seed)
 
-            def _search_file(file_path: Path, reported_file: str) -> List[dict]:
+            limit = self.config.max_grep_file_size
+            matches: List[dict] = []
+            result_data: dict = {}
+
+            def _search_file(file_path: Path) -> Optional[FuncToolResult]:
                 source = _file_access(seed, file_path)
                 if isinstance(source, _ScratchFile):
                     reported_file = source.display
+                elif seed.zone in (PathZone.INTERNAL, PathZone.WHITELIST) and file_path.is_relative_to(
+                    self._root_resolved
+                ):
+                    reported_file = str(file_path.relative_to(self._root_resolved))
                 else:
-                    self._classify(str(file_path))
+                    reported_file = str(file_path)
+
                 try:
-                    if source.stat().st_size > self.config.max_file_size:
-                        return []
+                    if not single and not isinstance(source, _ScratchFile):
+                        # Only walked files still need path policy and Dosi model preparation.
+                        zone = self._classify(str(file_path)).zone
+                        if zone == PathZone.HIDDEN or (self._strict and zone == PathZone.EXTERNAL):
+                            return None
+                    if source.stat().st_size > limit:
+                        raise _FileTooLargeError
+                    with source.open("rb") as stream:
+                        found = _grep_matches(
+                            _grep_chunks(stream, limit), compiled, reported_file, _MAX_GREP_MATCHES + 1 - len(matches)
+                        )
+                    matches.extend(found)
+                except _FileTooLargeError:
+                    if single:
+                        return FuncToolResult(success=0, error=_grep_size_error(reported_file, limit))
+                    _record_large_file(result_data, reported_file)
+                except UnicodeDecodeError:
+                    if single:
+                        return FuncToolResult(success=0, error=f"Cannot grep file as UTF-8 text: {reported_file}")
                 except OSError:
-                    return []
-                try:
-                    if isinstance(source, _ScratchFile):
-                        content = source.read_text(encoding="utf-8", max_bytes=self.config.max_file_size)
-                    else:
-                        content = source.read_text(encoding="utf-8")
-                except (UnicodeDecodeError, _FileTooLargeError, OSError):
-                    return []
-                found = []
-                for line_num, line in enumerate(content.split("\n"), start=1):
-                    if compiled.search(line):
-                        found.append({"file": reported_file, "line": line_num, "content": line.rstrip()})
-                return found
+                    if single:
+                        return FuncToolResult(success=0, error=f"Cannot read file for grep: {reported_file}")
+                return None
 
-            matches: List[dict] = []
+            files = (target_path,) if single else self._walk_files(seed, include_pattern=include)
+            for file_path in files:
+                error = _search_file(file_path)
+                if error is not None:
+                    return error
+                if len(matches) > _MAX_GREP_MATCHES:
+                    break
 
-            if stat.S_ISREG(mode):
-                if report_relative_to is not None:
-                    try:
-                        reported_file = str(target_path.relative_to(report_relative_to))
-                    except ValueError:
-                        reported_file = str(target_path)
-                else:
-                    reported_file = str(target_path)
-                matches = _search_file(target_path, reported_file)[:max_matches]
-            elif stat.S_ISDIR(mode):
-                for file_path in self._walk_files(seed, include_pattern=include):
-                    if report_relative_to is not None:
-                        try:
-                            reported_file = str(file_path.relative_to(report_relative_to))
-                        except ValueError:
-                            reported_file = str(file_path)
-                    else:
-                        reported_file = str(file_path)
-
-                    for m in _search_file(file_path, reported_file):
-                        matches.append(m)
-                        if len(matches) >= max_matches:
-                            break
-                    if len(matches) >= max_matches:
-                        break
-            else:
-                return self._search_path_error("Path is not a file or directory", seed)
-
-            truncated = len(matches) >= max_matches
-            result_data: dict = {
-                "matches": matches,
-                "truncated": truncated,
-            }
+            result_data["truncated"] = len(matches) > _MAX_GREP_MATCHES
+            result_data["matches"] = matches[:_MAX_GREP_MATCHES]
             if not matches and self._report_search_paths:
                 result_data["searched_path"] = seed.display if seed.zone == PathZone.SESSION_TMP else str(target_path)
             if seed.zone == PathZone.EXTERNAL:
