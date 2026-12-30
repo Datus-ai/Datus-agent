@@ -4058,3 +4058,25 @@ class TestNativeQueryPagination:
         assert result.success == 1, result.error
         assert _text(result).row_count == 0
         assert '"returned": 0' in result.result and '"has_more": false' in result.result
+
+
+@pytest.mark.parametrize("page_size", [None, 1])
+def test_metric_query_carries_the_executed_definition_without_policy_sql(semantic_tools, mock_runtime, page_size):
+    mock_runtime.query_metrics = AsyncMock(
+        return_value=QueryResult(columns=["orders"], data=[{"orders": 25}, {"orders": 15}], metadata={})
+    )
+    mock_runtime.describe_metric = AsyncMock(
+        return_value={"description": "Orders", "expr": "count(id)", "datasets": ["sales"], "sql": "private"}
+    )
+    response = semantic_tools.query_metrics(metrics=["orders"], page_size=page_size)
+    assert response.success == 1, response.error
+    assert response.query_id.startswith("q_")
+    assert response.row_count == 2
+    assert response.metric_definitions == {
+        "orders": {"description": "Orders", "expr": "count(id)", "datasets": ["sales"]}
+    }
+
+    mock_runtime.describe_metric.side_effect = ValueError("unknown metric")
+    next_query = semantic_tools.query_metrics(metrics=["orders"])
+    assert next_query.success == 1, next_query.error
+    assert next_query.metric_definitions == {}

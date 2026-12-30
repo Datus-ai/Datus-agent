@@ -40,6 +40,7 @@ from datus.tools.db_impersonation import (
 )
 from datus.tools.func_tool.base import (
     FuncToolResult,
+    QueryToolResult,
     normalize_null,
     tool_schema,
     trans_to_function_tool,
@@ -308,6 +309,25 @@ def _detail_labels(detail: Mapping[str, Any]) -> List[str]:
     if context:
         labels.append(f"ai_context: {context}")
     return labels
+
+
+def _metric_definitions(runtime: DosiRuntime, metrics: list[str]) -> dict[str, dict[str, Any]]:
+    """Capture a bounded subset of the queried metrics from the same runtime, never generated policy SQL."""
+    definitions = {}
+    for name in metrics[:8]:
+        try:
+            detail = _run_async(runtime.describe_metric(name))
+            definition = {
+                key: detail[key][:1024] for key in ("description", "expr") if isinstance(detail.get(key), str)
+            }
+            datasets = detail.get("datasets")
+            if isinstance(datasets, list):
+                definition["datasets"] = [item[:160] for item in datasets[:16] if isinstance(item, str)]
+            if definition:
+                definitions[name] = definition
+        except Exception:
+            logger.debug("Metric definition unavailable for query history", exc_info=True)
+    return definitions
 
 
 def render_metric_detail(detail: Mapping[str, Any], subject_path: Optional[List[str]] = None) -> str:
@@ -2731,10 +2751,12 @@ class SemanticTools:
                     execution_datasource=datasource,
                 )
                 if result_page_size is not None:
-                    return self._query_result_page(cached_id, 0, result_page_size)
-                return FuncToolResult(
-                    execution_context=execution_context,
-                    result=self._render_query_result(
+                    page = self._query_result_page(cached_id, 0, result_page_size)
+                    if not page.success:
+                        return page
+                    text = page.result
+                else:
+                    text = self._render_query_result(
                         cached_id,
                         list(result.columns),
                         result.data,
@@ -2742,7 +2764,12 @@ class SemanticTools:
                         notes=notes,
                         outputs=metadata.get("outputs"),
                         execution_info=metadata.get("execution_info"),
-                    ),
+                    )
+                return QueryToolResult(
+                    result=text,
+                    execution_context=execution_context,
+                    row_count=self._query_data_row_count(result.data),
+                    metric_definitions=_metric_definitions(runtime, metrics),
                 )
 
             # A dry run keeps its structure: the compiled SQL and the warehouse
