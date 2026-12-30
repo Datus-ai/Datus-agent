@@ -447,6 +447,7 @@ async def test_unmatched_attribution_uses_original_engine(execution, datasource_
         ("starrocks", "user", "alice"),
         ("postgresql", "role", "analyst"),
         ("clickhouse", "role", "analyst"),
+        ("bigquery", "service_account", "reader@test-project.iam.gserviceaccount.com"),
     ],
 )
 async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(
@@ -490,7 +491,7 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(
             pass
 
     Driver.dialect = dialect
-    if dialect in {"postgresql", "starrocks"}:
+    if dialect in {"postgresql", "starrocks", "bigquery"}:
         Driver.impersonated_session = Driver.impersonation_scope
     manager = DBManager(config.datasource_configs)
     monkeypatch.setattr(manager, "_build_conn", lambda cfg: Driver())
@@ -601,6 +602,7 @@ async def test_impersonation_dosi_uses_asset_identity_with_profile_alias(
         ("starrocks", "starrocks", "user", "alice"),
         ("postgresql", "postgres", "role", "analyst"),
         ("clickhouse", "clickhouse", "role", "analyst"),
+        ("bigquery", "bigquery", "service_account", "reader@test-project.iam.gserviceaccount.com"),
     ],
 )
 def test_impersonation_wide_table_binding_uses_request_identity(

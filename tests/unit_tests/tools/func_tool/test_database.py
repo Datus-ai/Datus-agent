@@ -5553,6 +5553,9 @@ def impersonation_project(monkeypatch, real_agent_config):
     manager.close()
 
 
+_BIGQUERY_TARGET = "reader@test-project.iam.gserviceaccount.com"
+
+
 def impersonation_payload(status="resolved", **changes):
     decision = {
         "datasourceId": "protected-id",
@@ -5774,8 +5777,17 @@ def test_impersonation_refuses_transfer_before_either_side(impersonation_project
     assert "impersonation" in result.error.lower()
 
 
-@pytest.mark.parametrize(("dialect", "mode"), [("starrocks", "user"), ("postgresql", "role")])
-def test_impersonation_uses_session_for_policy_probe_and_query(impersonation_project, monkeypatch, dialect, mode):
+@pytest.mark.parametrize(
+    ("dialect", "mode", "target"),
+    [
+        ("starrocks", "user", "alice"),
+        ("postgresql", "role", "alice"),
+        ("bigquery", "service_account", _BIGQUERY_TARGET),
+    ],
+)
+def test_impersonation_uses_session_for_policy_probe_and_query(
+    impersonation_project, monkeypatch, dialect, mode, target
+):
     from contextlib import contextmanager
 
     from datus.tools.policy_runtime import PolicyRuntime
@@ -5816,18 +5828,80 @@ def test_impersonation_uses_session_for_policy_probe_and_query(impersonation_pro
     monkeypatch.setattr(PolicyRuntime, "before_sql_read", rewrite)
     from datus.tools.db_impersonation import db_impersonation_scope
 
-    with db_impersonation_scope(impersonation_payload(dialect=dialect, mode=mode, target="alice")):
+    with db_impersonation_scope(impersonation_payload(dialect=dialect, mode=mode, target=target)):
         result = tool.execute_read_enforced("SELECT 1", connector)
 
     assert result.success is True
     assert sessions == ["opened", "closed"]
-    assert sent == [("alias", "alice", "SELECT id FROM orders LIMIT 0"), ("alias", "alice", "SELECT 2")]
+    assert sent == [("alias", target, "SELECT id FROM orders LIMIT 0"), ("alias", target, "SELECT 2")]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing", "one matching decision"),
+        ("denied", "denied access"),
+        ("supports_impersonation", "adapter lacks impersonation support"),
+        ("impersonated_session", "adapter lacks impersonation support"),
+    ],
+)
+def test_bigquery_impersonation_refuses_before_query(impersonation_project, monkeypatch, case, reason):
+    from datus.tools.db_impersonation import db_impersonation_scope
+    from datus.utils.exceptions import ErrorCode
+
+    tool, drivers, sent = impersonation_project
+    connector = drivers["alias"]
+    connector.dialect = "bigquery"
+    tool.agent_config.services.datasources["alias"].type = "bigquery"
+    if case == "supports_impersonation":
+        monkeypatch.delattr(type(connector), "supports_impersonation")
+    if case != "impersonated_session":
+        connector.impersonated_session = connector.impersonation_scope
+    payload = impersonation_payload(
+        "denied" if case == "denied" else "resolved",
+        dialect="bigquery",
+        mode="service_account",
+        target=_BIGQUERY_TARGET,
+    )
+    if case == "missing":
+        payload["datasources"].clear()
+
+    with db_impersonation_scope(payload):
+        result = tool.execute_read_enforced("SELECT 1", connector)
+
+    assert not result.success
+    assert result.error_code == ErrorCode.DB_PERMISSION_DENIED.code
+    assert reason in result.error
+    assert sent == []
+
+
+def test_bigquery_impersonation_refuses_legacy_core(monkeypatch):
+    import datus_db_core as core
+
+    from datus.tools.db_impersonation import resolve_datasource_impersonation
+    from datus.utils.exceptions import ErrorCode
+
+    config = DbConfig(type="bigquery", datasource_id="protected-id", impersonation_required=True)
+    payload = impersonation_payload(dialect="bigquery", mode="service_account", target=_BIGQUERY_TARGET)
+    unsupported = core.DatusDbException(core.ErrorCode.COMMON_UNSUPPORTED, message="Unsupported impersonation dialect")
+    validate = Mock(side_effect=unsupported)
+    monkeypatch.setattr(core, "validate_impersonation_target", validate)
+
+    with pytest.raises(DatusException) as error:
+        resolve_datasource_impersonation(config, "alias", payload)
+
+    assert error.value.code == ErrorCode.DB_PERMISSION_DENIED
+    validate.assert_called_once_with("bigquery", core.DbImpersonation(mode="service_account", target=_BIGQUERY_TARGET))
 
 
 @pytest.mark.parametrize(
     ("db_type", "decision_dialect", "mode", "target", "refusal"),
     [
         ("postgresql", "postgres", "role", "analyst", None),
+        ("bigquery", "bigquery", "service_account", _BIGQUERY_TARGET, None),
+        ("bigquery", "bigquery", "role", _BIGQUERY_TARGET, "invalid"),
+        ("bigquery", "bigquery", "user", _BIGQUERY_TARGET, "invalid"),
+        ("bigquery", "bigquery", "service_account", "reader@example.com", "invalid"),
         ("postgresql", "postgresql", "user", "analyst", "invalid"),
         ("clickhouse", "clickhouse", "user", "analyst", "invalid"),
         ("trino", "trino", "role", "analyst", "invalid"),
@@ -5835,6 +5909,8 @@ def test_impersonation_uses_session_for_policy_probe_and_query(impersonation_pro
         ("postgresql", "postgresql", "role", "none", "invalid"),
         ("clickhouse", "clickhouse", "role", "*", "invalid"),
         ("greenplum", "postgresql", "role", "analyst", "unsupported"),
+        ("snowflake", "snowflake", "role", "analyst", "unsupported"),
+        ("mysql", "mysql", "user", "analyst", "unsupported"),
         ("gaussdb", "gaussdb", "role", "analyst", "unsupported"),
         ("hologres", "hologres", "role", "analyst", "unsupported"),
         ("dws", "dws", "role", "analyst", "unsupported"),
