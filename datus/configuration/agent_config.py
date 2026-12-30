@@ -2171,26 +2171,20 @@ class AgentConfig:
     def get_model_extra(self, model: Optional[str]) -> Dict[str, Any]:
         """Look up ``model_extras`` for the request's ``model`` string.
 
-        Accepts ``"custom/<name>"``, bare ``"<name>"``, or empty/``None``
-        (which falls back to ``self.target``). Non-custom providers
-        return an empty dict — only ``custom`` models can carry extras.
-        Always returns a dict so callers can ``.get()`` without guarding.
+        Request refs containing slashes select a provider unless explicitly
+        prefixed with ``custom/``. Empty and default refs follow the active target.
         """
         if not self.model_extras:
             return {}
 
-        name: Optional[str] = None
-        if model:
-            if "/" in model:
-                provider, _, key = model.partition("/")
-                if provider != "custom":
-                    return {}
-                name = key
-            else:
-                name = model
-        if not name:
-            name = self.target or None
-        if not name:
+        name = str(model or "default").strip()
+        if not name or name == "default":
+            if self._target_provider and self._target_model:
+                return {}
+            name = self.target
+        elif name.startswith("custom/"):
+            name = name.split("/", 1)[1]
+        elif "/" in name:
             return {}
         extras = self.model_extras.get(name)
         return dict(extras) if isinstance(extras, dict) else {}

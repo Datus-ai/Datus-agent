@@ -120,7 +120,7 @@ async def test_sdk_rejects_mcp_call_before_rpc_and_preserves_batch(scripted_agen
     )
     if provider == "codex":
         runtime = CodexModel(ModelConfig(type="codex", model="gpt-5.3-codex", api_key="test"))
-        monkeypatch.setattr(runtime, "_get_responses_model", lambda: model)
+        monkeypatch.setattr(runtime, "_get_responses_model", lambda initial_token: model)
     else:
         runtime = OpenAIModel(ModelConfig(type="openai", model="gpt-4.1-mini", api_key="test", max_retry=1))
         monkeypatch.setattr(runtime.litellm_adapter, "get_agents_sdk_model", lambda: model)

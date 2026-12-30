@@ -381,10 +381,8 @@ class TestMissingToolFeedback:
         if route == "codex":
             from datus.models.codex_model import CodexModel
 
-            with patch("datus.models.codex_model.OAuthManager"):
-                model = CodexModel(ModelConfig(type="codex", model="gpt-test", api_key="", auth_type="oauth"))
-            monkeypatch.setattr(model, "_refresh_client_token", lambda: None)
-            monkeypatch.setattr(model, "_get_responses_model", lambda: fake)
+            model = CodexModel(ModelConfig(type="codex", model="gpt-test", api_key="test"))
+            monkeypatch.setattr(model, "_get_responses_model", lambda initial_token: fake)
         else:
             from datus.models.openai_model import OpenAIModel
 

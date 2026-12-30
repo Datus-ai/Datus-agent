@@ -7,6 +7,7 @@
 Uses browser-based PKCE flow for interactive authentication.
 """
 
+import os
 import threading
 import time
 import urllib.parse
@@ -32,13 +33,19 @@ from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
+# Model cache entries may share a single file with a rotating refresh token.
+_refresh_locks: dict[str, threading.Lock] = {}
+_refresh_locks_guard = threading.Lock()
+
 
 class OAuthManager:
     """Manage OAuth authentication lifecycle for Codex API access."""
 
     def __init__(self, token_storage: Optional[TokenStorage] = None):
         self.token_storage = token_storage or TokenStorage()
-        self._refresh_lock = threading.Lock()
+        path = os.path.realpath(self.token_storage.path)
+        with _refresh_locks_guard:
+            self._refresh_lock = _refresh_locks.setdefault(path, threading.Lock())
 
     # ------------------------------------------------------------------
     # Browser PKCE flow
@@ -163,7 +170,7 @@ class OAuthManager:
 
         return tokens["access_token"]
 
-    def refresh_tokens(self) -> dict:
+    def refresh_tokens(self, failed_token: Optional[str] = None) -> dict:
         """Refresh the access token using the stored refresh token.
 
         Thread-safe: acquires the refresh lock to prevent concurrent refresh races.
@@ -172,12 +179,19 @@ class OAuthManager:
             Updated token dictionary.
         """
         with self._refresh_lock:
+            if failed_token is not None:
+                # A concurrent request may already have rotated the failed token.
+                current = self.token_storage.load()
+                if current and current.get("access_token") and current["access_token"] != failed_token:
+                    if not self.token_storage.is_expired(current):
+                        return current
             return self._refresh_tokens_unlocked()
 
     def _refresh_tokens_unlocked(self) -> dict:
         """Internal refresh implementation (caller must hold _refresh_lock)."""
         tokens = self.token_storage.load()
-        if not tokens or "refresh_token" not in tokens:
+        refresh_token = tokens.get("refresh_token") if tokens else None
+        if not isinstance(refresh_token, str) or not refresh_token.strip():
             raise DatusException(ErrorCode.OAUTH_NO_REFRESH_TOKEN)
 
         try:
@@ -186,7 +200,7 @@ class OAuthManager:
                 data={
                     "grant_type": "refresh_token",
                     "client_id": CLIENT_ID,
-                    "refresh_token": tokens["refresh_token"],
+                    "refresh_token": refresh_token,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 timeout=HTTP_TIMEOUT,
@@ -206,9 +220,15 @@ class OAuthManager:
             ) from e
         new_tokens = resp.json()
 
-        # Preserve refresh_token if the server didn't rotate it
-        if "refresh_token" not in new_tokens:
-            new_tokens["refresh_token"] = tokens["refresh_token"]
+        access_token = new_tokens.get("access_token") if isinstance(new_tokens, dict) else None
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise DatusException(
+                ErrorCode.OAUTH_AUTH_FAILED, message_args={"error_detail": "Token refresh returned no access token"}
+            )
+
+        response_refresh_token = new_tokens.get("refresh_token")
+        if not isinstance(response_refresh_token, str) or not response_refresh_token.strip():
+            new_tokens["refresh_token"] = refresh_token
 
         self.token_storage.save(new_tokens)
         logger.info("OAuth tokens refreshed successfully")

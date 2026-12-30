@@ -135,6 +135,20 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             target_config.max_tokens,
         )
 
+        model_kwargs = {}
+        if model_type == LLMProvider.CODEX:
+            from datus.auth.codex_token_provider import codex_token_provider_factory_generation
+
+            # Internal refs may resolve a slash-containing alias before a catalog provider.
+            ref = (model_name or "").strip()
+            if "/" in ref and not ref.startswith("custom/") and ref in agent_config.models:
+                ref = f"custom/{ref}"
+            model_extra = agent_config.get_model_extra(ref)
+            model_kwargs["model_extra"] = model_extra
+            # The factory can use any connection metadata, including expiry and refresh state.
+            metadata = json.dumps(model_extra, sort_keys=True, default=str).encode("utf-8")
+            cache_key += (hashlib.sha256(metadata).digest(), codex_token_provider_factory_generation())
+
         with cls._MODEL_CACHE_LOCK:
             cached = cls._MODEL_CACHE.get(cache_key)
             if cached is not None:
@@ -145,6 +159,7 @@ class LLMBaseModel(ABC):  # Changed from BaseModel to LLMBaseModel
             target_config,
             session_dir=agent_config.session_dir,
             session_scope=scope,
+            **model_kwargs,
         )
 
         with cls._MODEL_CACHE_LOCK:

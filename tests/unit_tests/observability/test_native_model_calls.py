@@ -3,7 +3,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import anthropic
 import httpx
@@ -14,6 +14,7 @@ from opentelemetry import trace
 from datus.configuration.agent_config import ModelConfig
 from datus.models.claude_model import ClaudeModel
 from datus.models.codex_model import CodexModel
+from datus.utils.exceptions import DatusException, ErrorCode
 
 pytestmark = pytest.mark.component
 
@@ -75,18 +76,13 @@ def test_codex_direct_requests_and_auth_retry_keep_each_raw_id(native_exporter, 
         max_retries=0,
         http_client=httpx.Client(transport=httpx.MockTransport(respond)),
     )
-    model = CodexModel.__new__(CodexModel)
-    model.model_name = "test-model"
-    model.model_config = ModelConfig(
-        type="codex",
-        api_key="test",
-        model="test-model",
-        context_length=262144,
-        max_tokens=8192,
-    )
-    model._get_client = lambda: client
-    model._refresh_client_token = lambda: None
-    model.oauth_manager = SimpleNamespace(refresh_tokens=Mock())
+    with patch("datus.models.codex_model.OAuthManager") as oauth:
+        model = CodexModel(
+            ModelConfig(type="codex", api_key="", model="test-model", context_length=262144, max_tokens=8192)
+        )
+    model._client = client
+    oauth.return_value.get_access_token.return_value = "expired"
+    oauth.return_value.refresh_tokens.return_value = {"access_token": "fresh"}
     try:
         result = model.generate_with_json_output("test") if json_output else model.generate("test")
     finally:
@@ -100,7 +96,46 @@ def test_codex_direct_requests_and_auth_retry_keep_each_raw_id(native_exporter, 
     assert second["datus.llm.remote_correlation_id"] == "raw-success"
     assert second["datus.llm.retry_of"] == first["datus.llm.model_call_id"]
     assert all(span.attributes["datus.llm.tools_count"] == 0 for span in spans)
-    model.oauth_manager.refresh_tokens.assert_called_once()
+    model.oauth_manager.refresh_tokens.assert_called_once_with(failed_token="expired")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("static", [True, False])
+async def test_codex_terminal_401_keeps_http_failure_metadata(exported_calls, static, monkeypatch):
+    from openai import AsyncOpenAI
+
+    monkeypatch.setattr("datus.cli.provider_model_catalog.resolve_model_details", lambda *, refresh=True: {})
+    exporter, _, _ = exported_calls
+    attempts = []
+
+    def respond(request):
+        attempts.append(request.headers["authorization"])
+        return httpx.Response(
+            401, headers={"x-request-id": f"rejected-{len(attempts)}"}, json={"error": {"message": "expired"}}
+        )
+
+    with patch("datus.models.codex_model.OAuthManager") as oauth:
+        model = CodexModel(ModelConfig(type="codex", model="test-model", api_key="static" if static else ""))
+    oauth.return_value.get_access_token.return_value = "old"
+    oauth.return_value.refresh_tokens.return_value = {"access_token": "fresh"}
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url="https://fixture.invalid/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+        model._async_client = client
+        with pytest.raises(DatusException) as exc:
+            await model.generate_with_tools("hello")
+
+    assert exc.value.code == ErrorCode.MODEL_AUTHENTICATION_ERROR
+    (attrs,) = (
+        span.attributes
+        for span in exporter.get_finished_spans()
+        if span.attributes.get("openinference.span.kind") == "LLM"
+    )
+    assert attrs["datus.llm.remote_correlation_id"] == ("rejected-1" if static else "rejected-2")
+    assert attrs["datus.llm.failure_stage"] == "after_response"
+    assert attrs["datus.llm.error_type"] == "AuthenticationError"
 
 
 @pytest.mark.asyncio
