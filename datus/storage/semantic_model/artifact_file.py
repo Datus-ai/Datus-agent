@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
@@ -204,8 +205,39 @@ def _dosi_file_lock(lock_path: Path) -> Iterator[None]:
         lock.close()
 
 
+_UNSUPPORTED_LINK_ERRORS = {
+    getattr(errno, name, -1) for name in ("EPERM", "EACCES", "EXDEV", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+}
+
+
+def _write_exclusive(target_path: Path, content: bytes, mode: int) -> None:
+    """Preserve no-overwrite on filesystems without links. Readers may see the write in progress."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target_path, flags, mode)
+    created = None
+    try:
+        created = os.fstat(fd)
+        stream = os.fdopen(fd, "wb")
+        fd = -1
+        with stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), mode)
+            else:
+                os.chmod(target_path, mode)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        with suppress(OSError):
+            if created is None or os.path.samestat(created, target_path.lstat()):
+                target_path.unlink()
+        raise
+
+
 def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int] = None, replace: bool = True) -> None:
-    """Publish bytes atomically, raising FileExistsError on collision when replace is false."""
+    """Publish via replace or hard link, falling back to exclusive creation if links are unavailable."""
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=target_path.parent)
@@ -224,7 +256,12 @@ def atomic_write_bytes(target_path: Path, content: bytes, *, mode: Optional[int]
         if replace:
             os.replace(temp_path, target_path)
         else:
-            os.link(temp_path, target_path)
+            try:
+                os.link(temp_path, target_path)
+            except OSError as exc:
+                if exc.errno not in _UNSUPPORTED_LINK_ERRORS:
+                    raise
+                _write_exclusive(target_path, content, target_mode)
             temp_path.unlink(missing_ok=True)
     except BaseException:
         if fd >= 0:

@@ -98,25 +98,43 @@ class ModelReferenceCheck:
         return bool(self.referencing_documents or self.unreadable_documents or self.out_of_scope)
 
 
-def _valid_mapping_ref(ref: Any) -> bool:
+_MAPPING_KEYS = {"semantic_model_ref", "ontology_ref", "concept_mappings"}
+
+
+def _valid_reference_document(doc: Any, expected_kind: str) -> bool:
+    from datus.tools.semantic_tools.dosi.engine import document_kind
+
+    if not isinstance(doc, dict) or doc.keys() & _MAPPING_KEYS or document_kind(doc) != expected_kind:
+        return False
+    if expected_kind == "ontology":
+        return isinstance(doc["ontology"], list) and all(isinstance(item, dict) for item in doc["ontology"])
+    return (
+        "ontology" not in doc
+        and isinstance(doc["datasets"], list)
+        and isinstance(doc["name"], str)
+        and bool(doc["name"].strip())
+    )
+
+
+def _valid_mapping_ref(ref: Any, *, expected_kind: str) -> bool:
     if not isinstance(ref, dict) or not ref.keys() & {"document", "iri", "name"}:
         return False
     for key in ("iri", "name"):
         if key in ref and (not isinstance(ref[key], str) or not ref[key].strip()):
             return False
-    return "document" not in ref or (isinstance(ref["document"], dict) and "iri" not in ref)
+    return "document" not in ref or ("iri" not in ref and _valid_reference_document(ref["document"], expected_kind))
 
 
 def _mapping_references_model(
     path: Path, doc: dict, target: Path, model_name: str, models_root: Path, path_allowed: Callable[[Path], bool] | None
 ) -> bool:
-    from datus.tools.semantic_tools.dosi.engine import _local_iri, document_kind
+    from datus.tools.semantic_tools.dosi.engine import _local_iri
     from datus.tools.semantic_tools.dosi.model import load_document_source
 
     ref = doc.get("semantic_model_ref")
     if not (
-        _valid_mapping_ref(ref)
-        and _valid_mapping_ref(doc.get("ontology_ref"))
+        _valid_mapping_ref(ref, expected_kind="model")
+        and _valid_mapping_ref(doc.get("ontology_ref"), expected_kind="ontology")
         and isinstance(doc.get("concept_mappings"), list)
         and all(isinstance(item, dict) for item in doc["concept_mappings"])
     ):
@@ -151,13 +169,7 @@ def _mapping_references_model(
         foreign, _ = load_document_source(local)
     except (OSError, TypeError, ValueError, yaml.YAMLError):
         return True
-    return not (
-        document_kind(foreign) == "model"
-        and isinstance(foreign["datasets"], list)
-        and isinstance(foreign["name"], str)
-        and foreign["name"].strip()
-        and not foreign.keys() & {"semantic_model_ref", "ontology_ref", "concept_mappings", "ontology"}
-    )
+    return not _valid_reference_document(foreign, "model")
 
 
 def find_semantic_model_references(
@@ -199,11 +211,9 @@ def find_semantic_model_references(
             kind = document_kind(doc)
             if sibling:
                 referenced = kind == "ontology"
-            elif "ontology" in doc and (
-                not isinstance(doc["ontology"], list) or not all(isinstance(item, dict) for item in doc["ontology"])
-            ):
+            elif "ontology" in doc and not _valid_reference_document(doc, "ontology"):
                 raise ValueError("Malformed ontology")
-            elif doc.keys() & {"semantic_model_ref", "concept_mappings", "ontology_ref"}:
+            elif doc.keys() & _MAPPING_KEYS:
                 referenced = _mapping_references_model(path, doc, target, model_name, models_root, path_allowed)
             elif kind == "other":
                 raise ValueError("Unrecognized ontology document")

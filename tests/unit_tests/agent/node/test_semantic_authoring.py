@@ -504,6 +504,14 @@ def test_model_deletion_resolves_mapping_identity(deletion_inventory, ref, name,
     assert check.unreadable_documents == []
 
 
+def test_model_deletion_accepts_valid_embedded_documents(deletion_inventory):
+    config, target, mapping = deletion_inventory
+    doc = _mapping({"document": {"name": "sales", "datasets": []}})
+    doc["ontology_ref"] = {"document": {"ontology": [{"name": "Order"}]}}
+    mapping.write_text(yaml.safe_dump(doc))
+    assert not semantic_authoring.find_semantic_model_references(config, target, "sales").blocked
+
+
 def test_model_deletion_requires_authorized_foreign_model(deletion_inventory, monkeypatch):
     config, target, mapping = deletion_inventory
     foreign = target.parents[1] / "crm/sales.yaml"
@@ -548,6 +556,14 @@ def test_model_deletion_requires_authorized_foreign_model(deletion_inventory, mo
         _mapping({"iri": ""}),
         _mapping({"document": []}),
         _mapping({"document": {}, "iri": "other.yml"}),
+        _mapping({"document": {"name": "other"}}),
+        _mapping({"document": {"name": "other", "datasets": "bad"}}),
+        _mapping({"document": {"datasets": []}}),
+        _mapping({"document": {"name": " ", "datasets": []}}),
+        _mapping({"document": {"name": "other", "datasets": [], "ontology_ref": {}}}),
+        _mapping({"document": {"name": "other", "datasets": [], "ontology": []}}),
+        {**_mapping({"name": "other"}), "ontology_ref": {"document": {"ontology": [None]}}},
+        {**_mapping({"name": "other"}), "ontology_ref": {"document": {"ontology": [], "concept_mappings": []}}},
         {**_mapping({"name": "other"}), "ontology_ref": "bad"},
         {**_mapping({"name": "other"}), "concept_mappings": {}},
     ],

@@ -2075,11 +2075,14 @@ async def test_plan_cancellation_restores_pre_edit_bytes_and_mode(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize("cancel_again", [False, True])
 async def test_stream_cancellation_drains_deletion_after_unlink(
-    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch, cancel_again
 ):
     import asyncio
     from threading import Event
+
+    from datus.agent.node.semantic_authoring import _semantic_authoring_lock
 
     node = _authoring_read_node(real_agent_config, "builtin", "interactive")
     target = authoring_read_model
@@ -2088,6 +2091,14 @@ async def test_stream_cancellation_drains_deletion_after_unlink(
     notify = node.semantic_model_workspace.notify_deletion
     condition = node.authoring_session._turn_condition
     wait_for = condition.wait_for
+    guard = _semantic_authoring_lock(node.agent_config)
+    rollback = node.authoring_session.rollback
+    restored_under_guard = []
+
+    def observe_rollback():
+        restored = rollback()
+        restored_under_guard.append(restored and guard.locked())
+        return restored
 
     def delayed_notification(path):
         unlinked.set()
@@ -2103,6 +2114,7 @@ async def test_stream_cancellation_drains_deletion_after_unlink(
         yield
 
     monkeypatch.setattr(node.semantic_model_workspace, "notify_deletion", delayed_notification)
+    monkeypatch.setattr(node.authoring_session, "rollback", observe_rollback)
     monkeypatch.setattr(condition, "wait_for", observe_drain)
     monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
     task = asyncio.create_task(_run(node))
@@ -2111,16 +2123,53 @@ async def test_stream_cancellation_drains_deletion_after_unlink(
         assert not target.exists()
         task.cancel()
         assert await asyncio.to_thread(closing.wait, 5)
+        if cancel_again:
+            task.cancel()
+            await asyncio.sleep(0)
         assert not task.done()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert restored_under_guard == [True]
+        assert not guard.locked()
         assert target.read_bytes() == original
         assert not node.osi_target_state.artifact_deleted
         assert not node.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [True, False])
+async def test_stream_logs_failed_restore_only_for_pending_snapshot(
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch, delete
+):
+    from datus.agent.node import semantic_authoring_agentic_node
+    from datus.agent.node.agentic_node import AgenticNode
+    from datus.tools.func_tool import semantic_model_workspace
+
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+
+    async def interrupted_stream(self, action_history_manager):
+        if delete:
+            self.semantic_model_editing_tools.delete_osi_semantic_model(str(target))
+        yield None
+        raise RuntimeError("Interrupted stream")
+
+    error = Mock()
+    monkeypatch.setattr(AgenticNode, "execute_stream", interrupted_stream)
+    monkeypatch.setattr(semantic_authoring_agentic_node.logger, "error", error)
+    monkeypatch.setattr(semantic_model_workspace, "atomic_write_bytes", Mock(side_effect=OSError("disk full")))
+    try:
+        with pytest.raises(RuntimeError, match="Interrupted stream"):
+            await _run(node)
+        assert target.exists() is not delete
+        assert node.osi_target_state.artifact_snapshot_path == (str(target.resolve()) if delete else "")
+        assert error.called is delete
+    finally:
         await node.aclose()
 
 

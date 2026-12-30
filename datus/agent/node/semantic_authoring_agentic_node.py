@@ -130,21 +130,42 @@ class SemanticAuthoringAgenticNode(AgenticNode):
             finally:
                 result = getattr(self, "result", None)
                 session = getattr(self, "authoring_session", None)
-                if session is not None:
-                    await asyncio.to_thread(session.close_turn_for_rollback)
-                if not (result is not None and getattr(result, "success", False)) or (
-                    session is not None and session.osi_target_state.artifact_deleted and not session._reconciled_sha256
-                ):
-                    workspace = getattr(self, "semantic_model_workspace", None)
-                    try:
-                        if session is not None:
-                            restored = await asyncio.to_thread(session.rollback)
-                        else:
-                            restored = workspace is not None and workspace.rollback_failed_authoring()
-                        if restored:
-                            logger.info("Rolled back authored artifact after terminal generation failure")
-                    except Exception:
-                        logger.exception("Failed to roll back authored artifact after terminal generation failure")
+
+                def _cleanup() -> None:
+                    if session is not None:
+                        session.close_turn_for_rollback()
+                    if getattr(result, "success", False) and not (
+                        session is not None
+                        and session.osi_target_state.artifact_deleted
+                        and not session._reconciled_sha256
+                    ):
+                        return
+                    if session is not None:
+                        restored = session.rollback()
+                        state = session.osi_target_state
+                    else:
+                        workspace = getattr(self, "semantic_model_workspace", None)
+                        restored = workspace is not None and workspace.rollback_failed_authoring()
+                        state = self.osi_target_state
+                    if restored:
+                        logger.info("Rolled back authored artifact after terminal generation failure")
+                    elif state.artifact_snapshot_path:
+                        logger.error("Failed to restore the semantic model snapshot after terminal generation failure")
+
+                # Keep the datasource guard until the worker has drained deletions and finished rollback.
+                cleanup_task = asyncio.create_task(asyncio.to_thread(_cleanup))
+                cancelled = False
+                try:
+                    while not cleanup_task.done():
+                        try:
+                            await asyncio.shield(cleanup_task)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    cleanup_task.result()
+                except Exception:
+                    logger.exception("Failed to roll back authored artifact after terminal generation failure")
+                if cancelled:
+                    raise asyncio.CancelledError
 
     async def _before_stream(self, ctx: StreamRunContext) -> None:
         """Reset request-local authoring state before the first model turn."""

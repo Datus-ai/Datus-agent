@@ -19,6 +19,7 @@ from datus.storage.embedding_models import EmbeddingModel
 from datus.storage.metric.store import MetricRAG
 from datus.storage.registry import clear_storage_registry, configure_storage_defaults, get_storage_defaults
 from datus.storage.semantic_dataset.store import SemanticDatasetRAG
+from datus.storage.semantic_model.reconcile import prune_deleted_semantic_artifact
 from datus.tools.func_tool.generation_tools import GenerationTools
 
 
@@ -107,6 +108,7 @@ def postgresql_agent_config(required_postgresql_storage, tmp_path, monkeypatch) 
     storage_defaults = get_storage_defaults()
     monkeypatch.setitem(embedding_models.EMBEDDING_MODELS, "semantic_model", deterministic_model)
     monkeypatch.setitem(embedding_models.EMBEDDING_MODELS, "metric", deterministic_model)
+    monkeypatch.setitem(embedding_models.EMBEDDING_MODELS, "reference_sql", deterministic_model)
     configure_storage_defaults()
     clear_storage_registry()
 
@@ -164,10 +166,11 @@ def postgresql_agent_config(required_postgresql_storage, tmp_path, monkeypatch) 
 
 @pytest.mark.nightly
 @pytest.mark.timeout(300)
-def test_postgresql_semantic_kb_reconcile_is_idempotent(postgresql_agent_config, tmp_path):
-    """Exercise insert, update, and no-op reconcile through the Agent seam."""
+def test_postgresql_semantic_kb_reconcile_is_idempotent(postgresql_agent_config):
+    """Exercise insert, update, no-op reconcile, and pruning after deletion."""
     config = postgresql_agent_config
-    artifact = tmp_path / "nightly_orders.yml"
+    artifact = config.path_manager.semantic_model_path(config.current_datasource) / "nightly_orders.yml"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text(_osi_document("Initial orders dataset", "Initial revenue metric"), encoding="utf-8")
     tools = GenerationTools(config)
 
@@ -237,3 +240,14 @@ def test_postgresql_semantic_kb_reconcile_is_idempotent(postgresql_agent_config,
     assert subject_rows[0][1] == -1
     assert subject_rows[1][1] == subject_rows[0][0]
     assert metric_rows[0][3] == subject_rows[1][0]
+
+    artifact.unlink()
+    prune_deleted_semantic_artifact(config, datasource, str(artifact))
+    assert SemanticDatasetRAG(config).list_datasets(table_name="orders") == []
+    assert MetricRAG(config).search_all_metrics() == []
+
+    for params, tables in ((vector_params, ("semantic_dataset", "metrics")), (rdb_params, ("subject_nodes",))):
+        with _connect(params) as connection:
+            for table in tables:
+                query = sql.SQL("SELECT 1 FROM {} WHERE datasource_id = %s").format(sql.Identifier(project, table))
+                assert connection.execute(query, (datasource,)).fetchall() == [], table
