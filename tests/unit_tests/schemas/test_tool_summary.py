@@ -751,6 +751,19 @@ class TestFilesystemFormatters:
         )
         assert out == "1 match"
 
+    @pytest.mark.parametrize(
+        "count, skipped, truncated, expected",
+        [
+            (0, True, False, "0 matches"),
+            (0, 1, False, "0 matches · 1 large file skipped"),
+            (12, 2, False, "12 matches · 2 large files skipped"),
+            (100, 5, True, "100 matches (truncated) · 5 large files skipped"),
+        ],
+    )
+    def test_grep_skipped_files(self, count, skipped, truncated, expected):
+        result = {"matches": [{}] * count, "truncated": truncated, "skipped_large_files_count": skipped}
+        assert _summarize("grep", {"success": 1, "result": result}) == expected
+
 
 class TestPlanFormatters:
     def test_todo_list_progress(self):

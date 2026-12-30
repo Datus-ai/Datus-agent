@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from datus.schemas.action_history import ActionHistory, ActionStatus
-from datus.schemas.tool_summary import TOOL_SUMMARY_REGISTRY, search_table_result_counts
+from datus.schemas.tool_summary import TOOL_SUMMARY_REGISTRY, grep_skip_summary, search_table_result_counts
 from datus.tools.permission.review_registry import PERMISSION_REVIEW_OUTPUT_KEY
 from datus.utils.loggings import get_logger
 from datus.utils.query_result_text import QueryResultText, omitted_rows, parse_query_result_text
@@ -2312,6 +2312,11 @@ def _build_grep(action: ActionHistory, verbose: bool) -> ToolCallContent:
                         lines.append(f"  [bold]{f}:{ln}[/bold]: [dim]{content}[/dim]")
                     if len(matches) > 30:
                         lines.append(f"  [dim]... ({len(matches) - 30} more matches)[/dim]")
+                    if skipped := grep_skip_summary(result):
+                        lines.append(f"  [dim]{skipped}[/dim]")
+                        lines.extend(
+                            f"    {_escape_markup(str(path))}" for path in result.get("skipped_large_files", [])
+                        )
                     tc.output_lines = lines
                 else:
                     tc.output_lines = _format_result_only_markup(action.output)
@@ -2328,6 +2333,8 @@ def _build_grep(action: ActionHistory, verbose: bool) -> ToolCallContent:
                     tc.compact_result = f"{len(matches)} matches in {file_count} files"
                 else:
                     tc.compact_result = f"{len(matches)} matches"
+                if skipped := grep_skip_summary(result):
+                    tc.compact_result += f" · {skipped}"
     return tc
 
 

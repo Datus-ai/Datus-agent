@@ -1607,6 +1607,27 @@ class TestBuildGlob:
 
 @pytest.mark.ci
 class TestBuildGrep:
+    @pytest.mark.parametrize(
+        "count, skipped, expected",
+        [(0, 1, "0 matches · 1 large file skipped"), (12, 2, "12 matches in 4 files · 2 large files skipped")],
+    )
+    def test_skipped_files(self, count, skipped, expected):
+        result = {
+            "matches": [{"file": f"{i % 4}.md", "line": i + 1, "content": "hit"} for i in range(count)],
+            "skipped_large_files_count": skipped,
+            "skipped_large_files": ["[large].md", "other.md"][:skipped],
+        }
+        action = _make(
+            input_data={"function_name": "grep"},
+            output_data={"raw_output": json.dumps({"success": 1, "result": result})},
+        )
+        assert _build_grep(action, verbose=False).compact_result == expected
+        verbose = "\n".join(_build_grep(action, verbose=True).output_lines)
+        assert expected.split(" · ")[1] in verbose
+        assert r"\[large].md" in verbose
+        assert ("other.md" in verbose) == (skipped == 2)
+        assert verbose.count("hit") == count
+
     def test_compact(self):
         a = _make(
             input_data={"function_name": "grep"},

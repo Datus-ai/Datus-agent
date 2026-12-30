@@ -3,6 +3,8 @@
 
 """Unit tests for datus/tools/func_tool/filesystem_tools.py"""
 
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -42,6 +44,7 @@ class TestFilesystemConfig:
     def test_default_max_file_size(self):
         cfg = FilesystemConfig()
         assert cfg.max_file_size == 200 * 1024
+        assert cfg.max_grep_file_size == 100 * 1024 * 1024
 
     def test_custom_max_file_size(self):
         cfg = FilesystemConfig(max_file_size=1024)
@@ -559,13 +562,137 @@ class TestGrep:
         assert not any("data.txt" in f for f in files)
 
     def test_grep_skips_binary_files(self, tmp_path):
-        (tmp_path / "binary.txt").write_bytes(b"\xff\xfe\x00\x01target\x00")
-        (tmp_path / "text.txt").write_text("target line\n")
+        (tmp_path / "binary.txt").write_bytes(b"target\n" + b"a" * 65536 + b"\xff")
+        (tmp_path / "text.txt").write_bytes(b"\x00target line\n")
         tool = _make_tool(str(tmp_path))
         result = tool.grep("target")
         assert result.success == 1
         files = [m["file"] for m in result.result["matches"]]
-        assert any("text.txt" in f for f in files)
+        assert "text.txt" in files
+        assert "binary.txt" not in files
+        failed = tool.grep("target", "binary.txt")
+        assert not failed.success and failed.error == "Cannot grep file as UTF-8 text: binary.txt"
+
+    def test_grep_large_markdown(self, tmp_path):
+        (tmp_path / "notes.md").write_text("x" * (201 * 1024) + "\n# Appendix\n")
+        tool = _make_tool(str(tmp_path))
+        assert "File too large" in tool.read_file("notes.md").error
+        for path in ("notes.md", "."):
+            result = tool.grep("Appendix", path)
+            assert result.result == {
+                "matches": [{"file": "notes.md", "line": 2, "content": "# Appendix"}],
+                "truncated": False,
+            }
+
+    def test_grep_byte_limit_skips_before_open_and_bounds_samples(self, tmp_path, monkeypatch):
+        tool = _make_tool(str(tmp_path))
+        tool.config.max_grep_file_size = 3
+        (tmp_path / "exact.txt").write_bytes(b"hit")
+        oversized = {f"large{i}.txt" for i in range(22)}
+        for name in oversized:
+            (tmp_path / name).write_bytes(b"hit!")
+        original_open = Path.open
+        opened = []
+
+        def track_open(path, *args, **kwargs):
+            opened.append(path.name)
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", track_open)
+        failed = tool.grep("hit", "large0.txt")
+        assert not failed.success and failed.error == (
+            "File too large to grep: large0.txt (limit=3 bytes). Use read_file with offset/limit for selected lines."
+        )
+        result = tool.grep("hit").result
+        assert result["matches"] == [{"file": "exact.txt", "line": 1, "content": "hit"}]
+        assert not result["truncated"]
+        assert result["skipped_large_files_count"] == 22
+        assert len(set(result["skipped_large_files"])) == len(result["skipped_large_files"]) == 20
+        assert set(result["skipped_large_files"]) <= oversized
+        assert not oversized.intersection(opened)
+
+    def test_grep_excludes_before_reporting_size(self, tmp_path):
+        tool = _make_tool(str(tmp_path))
+        tool.config.max_grep_file_size = 3
+        (tmp_path / ".gitignore").write_text("ignored.md\n")
+        (tmp_path / ".datus").mkdir()
+        for name in ("ignored.md", "other.txt", ".datus/private.md"):
+            (tmp_path / name).write_text("large")
+        (tmp_path / "ok.md").write_text("hit")
+        assert tool.grep("hit", include="*.md").result == {
+            "matches": [{"file": "ok.md", "line": 1, "content": "hit"}],
+            "truncated": False,
+        }
+
+    @pytest.mark.parametrize("failure", ["growth", "io"])
+    def test_grep_discards_matches_on_late_read_failure(self, tmp_path, monkeypatch, failure):
+        from io import BytesIO
+
+        tool = _make_tool(str(tmp_path))
+        target = tmp_path / "changed.md"
+        target.write_text("hit\n")
+        limit = 65536
+        tool.config.max_grep_file_size = limit
+        original_open = Path.open
+        reads = []
+
+        class ChangingFile(BytesIO):
+            def read(self, size=-1):
+                if self.tell() and failure == "io":
+                    raise OSError("read failed")
+                return super().read(size)
+
+        @contextmanager
+        def open_file(path, mode="r", **kwargs):
+            if path != target or mode != "rb":
+                with original_open(path, mode, **kwargs) as stream:
+                    yield stream
+                return
+            with ChangingFile(b"hit\n".ljust(limit) + b"\xffmore") as stream:
+                try:
+                    yield stream
+                finally:
+                    reads.append(stream.tell())
+
+        monkeypatch.setattr(Path, "open", open_file)
+        failed = tool.grep("hit", target.name)
+        assert not failed.success
+        result = tool.grep("hit").result
+        assert result["matches"] == [] and not result["truncated"]
+        if failure == "growth":
+            assert "File too large to grep: changed.md" in failed.error
+            assert result["skipped_large_files_count"] == 1
+            assert result["skipped_large_files"] == [target.name]
+            assert reads == [limit + 1] * 2
+        else:
+            assert "Cannot read file for grep: changed.md" in failed.error
+            assert "skipped_large_files_count" not in result and "skipped_large_files" not in result
+            assert reads == [limit] * 2
+
+    def test_grep_streaming_newlines_and_utf8(self, tmp_path):
+        target = tmp_path / "lines.md"
+        # Split a three-byte character at the first boundary and CRLF at the second.
+        data = b"x" * 65535 + "€".encode() + b"\n"
+        target.write_bytes(data.ljust(2 * 65536 - 1, b"y") + b"\r\nthird\rfourth")
+        tool = _make_tool(str(tmp_path))
+        matches = tool.grep("€$|^third$|^fourth$", target.name).result["matches"]
+        assert [(m["line"], m["content"][-1]) for m in matches] == [(1, "€"), (3, "d"), (4, "h")]
+        assert len(matches[0]["content"]) <= 1000 and matches[0]["content"].startswith("...")
+        target.write_bytes(b"one\r\ntwo\r")
+        assert tool.grep("^$", target.name).result["matches"] == [{"file": target.name, "line": 3, "content": ""}]
+
+    def test_grep_centers_long_excerpt(self, tmp_path):
+        (tmp_path / "long.md").write_text("x" * 65534 + "needle" + "y" * 2000)
+        excerpt = _make_tool(str(tmp_path)).grep("needle").result["matches"][0]["content"]
+        assert len(excerpt) <= 1000 and excerpt.startswith("...") and excerpt.endswith("...")
+        assert abs(excerpt.index("needle") + 3 - len(excerpt) // 2) <= 1
+
+    def test_grep_stops_after_confirming_truncation(self, tmp_path):
+        target = tmp_path / "many.md"
+        target.write_bytes((b"hit\n" * 101).ljust(65536) + b"\xff")
+        result = _make_tool(str(tmp_path)).grep("hit", target.name)
+        assert result.success == 1 and result.result["truncated"]
+        assert [m["line"] for m in result.result["matches"]] == list(range(1, 101))
 
     def test_grep_invalid_regex(self, tmp_path):
         tool = _make_tool(str(tmp_path))
@@ -603,12 +730,15 @@ class TestGrep:
         assert any("code.py" in f for f in files)
         assert not any("debug.log" in f for f in files)
 
-    def test_grep_truncation(self, tmp_path):
-        (tmp_path / "big.txt").write_text("\n".join([f"match line {i}" for i in range(150)]))
+    @pytest.mark.parametrize("count", [100, 101])
+    @pytest.mark.parametrize("single", [True, False])
+    def test_grep_truncation(self, tmp_path, count, single):
+        (tmp_path / "big.txt").write_text("match\n" * (count if single else count - 50))
+        (tmp_path / "other.txt").write_text("match\n" * 50)
         tool = _make_tool(str(tmp_path))
-        result = tool.grep("match")
+        result = tool.grep("match", "big.txt" if single else ".")
         assert result.success == 1
-        assert result.result["truncated"] is True
+        assert result.result["truncated"] is (count > 100)
         assert len(result.result["matches"]) == 100
 
     def test_grep_single_file(self, tmp_path):
@@ -621,6 +751,21 @@ class TestGrep:
         assert result.result["matches"][0]["line"] == 1
         assert result.result["matches"][1]["line"] == 3
         assert "searched_path" not in result.result
+
+    def test_grep_single_file_respects_original_path_policy(self, tmp_path):
+        class RelativeOnlyTool(FilesystemFuncTool):
+            def _classify(self, path):
+                seed = super()._classify(path)
+                return replace(seed, zone=PathZone.HIDDEN) if Path(path).is_absolute() else seed
+
+        target = tmp_path / "target.md"
+        target.write_text("needle")
+        tool = RelativeOnlyTool(root_path=str(tmp_path))
+        assert tool.grep("needle", target.name).result["matches"] == [
+            {"file": target.name, "line": 1, "content": "needle"}
+        ]
+        assert tool.grep("needle", str(target)).result["matches"] == []
+        assert tool.grep("needle", ".").result["matches"] == []
 
     def test_grep_single_file_no_match(self, tmp_path):
         f = tmp_path / "empty.py"
@@ -1225,12 +1370,11 @@ def test_scratch_crlf_read_can_be_used_for_edit(scratch_tool):
 
 
 def test_scratch_read_and_grep_bound_growth_after_stat(scratch_tool, monkeypatch):
-    from contextlib import contextmanager
-
     from datus.tools.func_tool.filesystem_tools import _ScratchFile
 
     tool, scratch = scratch_tool
     tool.config.max_file_size = 3
+    tool.config.max_grep_file_size = 3
     target = scratch / "file.txt"
     target.write_text("hit")
     assert tool.read_file("/tmp/file.txt").result == "hit"
@@ -1241,15 +1385,24 @@ def test_scratch_read_and_grep_bound_growth_after_stat(scratch_tool, monkeypatch
     def grow_before_open(self, *args, **kwargs):
         target.write_text("hit" * 100)
         with original_open(self, *args, **kwargs) as stream:
-            yield stream
-            bytes_read.append(stream.tell())
+            try:
+                yield stream
+            finally:
+                bytes_read.append(stream.tell())
 
     monkeypatch.setattr(_ScratchFile, "open", grow_before_open)
     result = tool.read_file("/tmp/file.txt")
     assert result.success == 0 and "File too large" in result.error
     target.write_text("hit")
-    assert tool.grep("hit", "/tmp").result["matches"] == []
-    assert bytes_read == [4, 4]
+    failed = tool.grep("hit", "/tmp/file.txt")
+    assert not failed.success and "File too large to grep: /tmp/file.txt " in failed.error
+    assert str(scratch) not in failed.error
+    target.write_text("hit")
+    result = tool.grep("hit", "/tmp").result
+    assert result["matches"] == [] and not result["truncated"]
+    assert result["skipped_large_files_count"] == 1
+    assert result["skipped_large_files"] == ["/tmp/file.txt"]
+    assert bytes_read == [4, 4, 4]
 
 
 @pytest.mark.parametrize("method,args", [("write_file", ("new",)), ("edit_file", ("old", "new")), ("delete_file", ())])
