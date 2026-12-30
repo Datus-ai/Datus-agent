@@ -9,7 +9,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack
 from itertools import chain, islice
 from pathlib import Path
@@ -27,8 +27,6 @@ from datus.models.history_archive import (
 )
 from datus.models.session_manager import (
     SessionManager,
-    extract_user_input,
-    is_compact_resume_text,
     session_read_snapshot,
 )
 from datus.utils.artifact_output import session_user_scope
@@ -162,10 +160,8 @@ def _user_turn_rows(
         "WHERE type='object' AND json_extract(value,'$.type') IN ('text','input_text','output_text'))) ORDER BY id",
         (session_id, after, snapshot),
     )
-    for row_id, raw in rows:
-        content = extract_user_input(json.loads(raw).get("content", ""))
-        if not is_compact_resume_text(content):
-            yield row_id, raw
+    # prompt_anchor applies compact-resume and provider-content rules once.
+    yield from rows
 
 
 def _turn_anchors(archive: HistoryArchive, snapshot: int) -> Iterator[Anchor]:
@@ -219,24 +215,31 @@ def _window(
             before, snapshot = saved.get("before"), saved.get("snapshot")
             if type(before) is not int or type(snapshot) is not int or not 1 <= before <= snapshot:
                 raise ValueError("Invalid history cursor")
-        turns = list(reversed(list(_turn_anchors(archive, snapshot))))
-        if cursor and not any(row_id == before and digest == saved.get("anchor") for row_id, digest, _, _ in turns):
+        # The exact total still requires a scan. Keep just one page while
+        # verifying the cursor against the same SQLite snapshot.
+        selected: deque[tuple[int, Anchor]] = deque(maxlen=limit)
+        first_turn = ((turn - 1) // limit) * limit + 1 if turn is not None else None
+        total = 0
+        verified = not cursor
+        for total, anchor in enumerate(_turn_anchors(archive, snapshot), start=1):
+            row_id, digest, _, _ = anchor
+            if first_turn is not None:
+                if first_turn <= total < first_turn + limit:
+                    selected.append((total, anchor))
+                elif total == first_turn + limit:
+                    before = row_id
+            elif row_id < before:
+                selected.append((total, anchor))
+            elif cursor and row_id == before:
+                verified = digest == saved.get("anchor")
+        if not verified:
             raise HistoryChangedError("History changed; reload the latest messages")
-        total = len(turns)
-        if turn is not None:
-            if not 1 <= turn <= total:
-                raise HistoryChangedError("The requested turn is no longer available")
-            first_turn = ((turn - 1) // limit) * limit + 1
-            last_turn = min(total, first_turn + limit - 1)
-            selected = turns[total - last_turn : total - first_turn + 1]
-            before = turns[total - last_turn - 1][0] if last_turn < total else snapshot + 1
-        else:
-            selected = [row for row in turns if row[0] < before][:limit]
+        if turn is not None and not 1 <= turn <= total:
+            raise HistoryChangedError("The requested turn is no longer available")
         if not selected:
             return ((1, snapshot) if not cursor and snapshot else None), False, None, total, []
-        first_id, first_digest, _, _ = selected[-1]
-        indices = {row[0]: total - index for index, row in enumerate(turns)}
-        has_more = indices[first_id] > 1
+        first_index, (first_id, first_digest, _, _) = selected[0]
+        has_more = first_index > 1
         next_cursor = (
             _encode(
                 {
@@ -253,10 +256,10 @@ def _window(
         anchors = [
             {
                 "message_id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session_id}:{row_id}")),
-                "index": indices[row_id],
+                "index": index,
                 "text": text,
             }
-            for row_id, _, text, _ in reversed(selected)
+            for index, (row_id, _, text, _) in selected
         ]
         return (first_id, min(snapshot, before - 1)), has_more, next_cursor, total, anchors
 
