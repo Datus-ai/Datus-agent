@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -133,6 +134,40 @@ def test_rollback_preserves_a_concurrent_model_revision(tmp_path):
     with pytest.raises(RuntimeError, match="newer contents were preserved"):
         filesystem.workspace.rollback_failed_authoring()
     assert target.read_bytes() == concurrent
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_delete_rollback_preserves_recreation_during_publish(tmp_path, monkeypatch, symlink):
+    target = tmp_path / "sales.yml"
+    original = b"name: sales\ndatasets: []\n"
+    replacement = b"name: replacement\ndatasets: []\n"
+    target.write_bytes(original)
+    state = OsiSemanticModelTargetState(selected={"absolute_path": str(target)})
+    state.record_artifact_snapshot(target, original)
+    target.unlink()
+    state.record_selected_delete(target)
+    filesystem = SemanticModelFilesystemTools(root_path=str(tmp_path), strict=True, osi_target_state=state)
+    peer = tmp_path / "peer.yml"
+    chmod = os.chmod
+
+    def recreate_during_write(path, mode):
+        chmod(path, mode)
+        # The rollback has checked for absence and is preparing the temporary file.
+        if symlink:
+            peer.write_bytes(replacement)
+            target.symlink_to(peer)
+        else:
+            target.write_bytes(replacement)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(os, "chmod", recreate_during_write)
+        with pytest.raises(RuntimeError, match="recreated concurrently"):
+            filesystem.workspace.rollback_failed_authoring()
+
+    assert target.is_symlink() is symlink
+    assert target.read_bytes() == replacement
+    assert state.artifact_snapshot_path == ""
+    assert list(tmp_path.glob("*.tmp")) == []
 
 
 @pytest.mark.parametrize("peer_edit", [False, True])

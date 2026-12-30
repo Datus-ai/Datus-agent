@@ -10,7 +10,15 @@ from datus.utils.loggings import get_logger
 
 logger = get_logger(__name__)
 
-_OSI_MUTATIONS = frozenset({"upsert_osi_datasets", "delete_osi_datasets", "upsert_osi_metrics", "delete_osi_metrics"})
+_OSI_MUTATIONS = frozenset(
+    {
+        "upsert_osi_datasets",
+        "delete_osi_datasets",
+        "upsert_osi_metrics",
+        "delete_osi_metrics",
+        "delete_osi_semantic_model",
+    }
+)
 _FILE_MUTATIONS = frozenset({"write_file", "edit_file", "delete_file"})
 
 

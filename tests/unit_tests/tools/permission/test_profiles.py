@@ -98,6 +98,7 @@ class TestNormalProfile:
         assert _resolve(config, "filesystem_tools", "write_file") == PermissionLevel.ASK
         assert _resolve(config, "semantic_tools", "delete_osi_metrics") == PermissionLevel.ASK
         assert _resolve(config, "semantic_tools", "delete_osi_datasets") == PermissionLevel.ASK
+        assert _resolve(config, "semantic_tools", "delete_osi_semantic_model") == PermissionLevel.ASK
         assert _resolve(config, "tools", "todo_write") == PermissionLevel.ASK
 
     def test_lineage_reads_allowed_and_writes_ask(self):
@@ -201,6 +202,7 @@ class TestAutoProfile:
         assert _resolve(config, "semantic_tools", "upsert_osi_metrics") == PermissionLevel.ALLOW
         assert _resolve(config, "semantic_tools", "delete_osi_metrics") == PermissionLevel.ASK
         assert _resolve(config, "semantic_tools", "delete_osi_datasets") == PermissionLevel.ASK
+        assert _resolve(config, "semantic_tools", "delete_osi_semantic_model") == PermissionLevel.ASK
 
     def test_lineage_analysis_allowed_delete_asks(self):
         assert _resolve(AUTO, "lineage_tools", "query_lineage") == PermissionLevel.ALLOW

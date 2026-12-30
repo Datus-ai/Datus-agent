@@ -804,6 +804,7 @@ class SemanticPlanFileTools:
         state = self._target_state
         if state is None or state.last_error_code or state.selected_path != str(model_path):
             raise ValueError("The semantic-model target changed during review. Submit a fresh proposal.")
+        state.require_editable()
         self._check_model_path(model_path)
 
     def _check_plan_path(self, target: Path) -> None:
@@ -1014,6 +1015,8 @@ class SemanticPlanFileTools:
                             )
                     self.require_open_turn()
                     atomic_write_text(target, prepared.new_text)
+                    # Publish acceptance before releasing the model lock to a waiting deletion.
+                    self.saved_plan_path = prepared.path
             except ValueError as exc:
                 return FuncToolResult(success=0, error=str(exc))
             except OSError as exc:
@@ -1025,7 +1028,6 @@ class SemanticPlanFileTools:
                 self._revision = max(self._revision, prepared.revision)
                 self._saved = prepared
                 self._pending_outcomes.pop(prepared.path, None)
-            self.saved_plan_path = prepared.path
             return FuncToolResult(
                 result={"path": prepared.path, "revision": prepared.revision, "counts": prepared.counts}
             )
