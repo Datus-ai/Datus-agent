@@ -68,12 +68,14 @@ class TestDeepSeekModel:
         logger.debug(f"Generated response: {result}")
 
     def test_generate_with_json_output(self):
-        """Test JSON output generation."""
-        result = self.model.generate_with_json_output("Respond with a JSON object containing a greeting message")
+        """The shared completion path must still return usable JSON on DeepSeek."""
+        result = self.model.generate_with_json_output(
+            'Compare sales of 10 units in May and 20 in June. Return a JSON object with a single "insight" string.'
+        )
 
-        assert result is not None, "Response should not be None"
         assert isinstance(result, dict), "Response should be a dictionary"
-        assert len(result) > 0, "Response should not be empty"
+        # A JSON parsing failure also returns a non-empty dictionary.
+        assert isinstance(result.get("insight"), str) and result["insight"].strip()
 
         logger.info(f"JSON response: {result}")
 
