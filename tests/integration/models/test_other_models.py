@@ -52,7 +52,7 @@ class TestOpenAIModel:
 
     def test_generate_basic(self):
         """Test basic text generation functionality."""
-        result = self.model.generate("Say hello in one word", temperature=0.1, max_tokens=10)
+        result = self.model.generate("Say hello in one word", temperature=0.1, max_tokens=32)
 
         assert result is not None, "Response should not be None"
         assert isinstance(result, str), "Response should be a string"
