@@ -53,7 +53,6 @@ from datus.models.session_manager import (
     SESSION_DISPLAY_NAME_KEY,
     SessionManager,
     extract_agent_from_session_id,
-    session_matches_agent,
 )
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.artifact_output import session_user_scope
@@ -410,7 +409,7 @@ class ChatService:
         below: only the requested page pays the per-file ``get_session_info``
         cost (an individual sqlite open), so cost no longer scales with the
         user's total lifetime session count. Ordering ids by file mtime here
-        (via ``sort_by_modified``, a cheap ``stat`` pass) is a proxy for the
+        (via a streaming ``stat`` pass) is a proxy for the
         final ``last_updated``-based sort applied to the enriched page below;
         the two can disagree at page boundaries in rare cases, which is an
         accepted tradeoff for avoiding an eager full-directory sqlite scan.
@@ -426,8 +425,8 @@ class ChatService:
         the ``api`` section of agent.yml.
 
         Note that only the *sqlite enrichment* is page-bounded. Listing the
-        directory and stat-ing each file for the mtime sort still costs one
-        ``stat`` per session, so that pass scales with the total; it is orders
+        directory and stat-ing each matching file for the mtime sort still costs one
+        ``stat`` per matching session, so that pass scales with the total; it is orders
         of magnitude cheaper than the per-file sqlite open it replaces.
         """
         try:
@@ -450,12 +449,9 @@ class ChatService:
                 session_dir=self._session_dir, scope=session_user_scope(self.agent_config, user_id)
             )
             read_stage("directory")
-            all_ids = session_mgr.list_sessions(sort_by_modified=True)
-            if subagent_id is not None:
-                all_ids = [sid for sid in all_ids if session_matches_agent(sid, subagent_id)]
-
-            total_count = len(all_ids)
-            page_ids = all_ids[offset : offset + page_size]
+            page_ids, total_count = session_mgr.list_session_page(
+                offset=offset, limit=page_size, subagent_id=subagent_id
+            )
 
             sessions = []
             for sid in page_ids:

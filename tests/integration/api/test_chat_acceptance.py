@@ -58,15 +58,15 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     assert response.status_code == 200
     events = parse_sse_body(response.text)
     assert find_event(events, "error") is None, response.text
-    assert find_event(events, "end") is not None
     sid = find_event(events, "session")["data"]["session_id"]
+    assert find_event(events, "end")["data"]["session_id"] == sid
     assert "350" in json.dumps(model_server.requests[-1]["messages"])
 
     model_server.enqueue(answer("The previous total is 350 USD."))
     followup = await chat_client.post(
         "/api/v1/chat/stream", json={"message": "What was the previous total?", "session_id": sid, "interactive": False}
     )
-    assert find_event(parse_sse_body(followup.text), "end") is not None, followup.text
+    assert find_event(parse_sse_body(followup.text), "end")["data"]["session_id"] == sid, followup.text
     assert "What is the total order amount?" in json.dumps(model_server.requests[-1]["messages"])
     await drain_background_tasks()
     history = (await chat_client.get("/api/v1/chat/history", params={"session_id": sid})).json()
@@ -84,6 +84,19 @@ async def test_chat_http_sql_multiturn_history_and_delete(chat_client, model_ser
     assert page["data"]["has_more"] is True
     assert [turn["text"] for turn in page["data"]["turns"]] == ["What was the previous total?"]
     assert "350 USD" in json.dumps(page["data"]["messages"])
+
+    earlier = await chat_client.get(
+        "/api/v1/chat/history/page", params={"session_id": sid, "limit": 1, "cursor": page["data"]["next_cursor"]}
+    )
+    first = earlier.json()["data"]
+    assert first["total_turns"] == page["data"]["total_turns"] == 2
+    assert first["has_more"] is False
+    assert [turn["text"] for turn in first["turns"]] == [item["user_query"]]
+    past_end = await chat_client.get(
+        "/api/v1/chat/sessions", params={"offset": sessions["data"]["total_count"], "limit": 1}
+    )
+    assert past_end.json()["data"]["sessions"] == []
+    assert past_end.json()["data"]["total_count"] == sessions["data"]["total_count"]
 
     deleted = await chat_client.delete(f"/api/v1/chat/sessions/{sid}")
     assert deleted.json()["success"], deleted.text
@@ -144,7 +157,7 @@ async def test_stop_releases_session_for_the_next_request(chat_client, chat_datu
     )
     events = parse_sse_body(response.text)
     assert find_event(events, "error") is None, response.text
-    assert find_event(events, "end") is not None
+    assert find_event(events, "end")["data"]["session_id"] == sid
     await chat_client.delete(f"/api/v1/chat/sessions/{sid}")
 
 
@@ -224,7 +237,7 @@ async def test_http_running_session_consumes_queued_message_once(resource_projec
         "/api/v1/chat/stream",
         json={"message": "Continue after the queue drained.", "session_id": sid, "interactive": False},
     )
-    assert find_event(parse_sse_body(followup.text), "end") is not None, followup.text
+    assert find_event(parse_sse_body(followup.text), "end")["data"]["session_id"] == sid, followup.text
     assert find_event(parse_sse_body(followup.text), "error") is None, followup.text
 
 
@@ -642,9 +655,9 @@ async def test_http_repeated_turns_do_not_accumulate_nodes_or_replay(resource_pr
             )
         )
         await manager.wait_all_tasks()
-        for response in responses:
+        for expected_sid, response in zip(ids, responses, strict=True):
             assert response.status_code == 200
-            assert find_event(parse_sse_body(response.text), "end") is not None, response.text
+            assert find_event(parse_sse_body(response.text), "end")["data"]["session_id"] == expected_sid, response.text
             assert "350" in response.text
         tasks = [manager.get_task(sid) for sid in ids]
         assert [(task.session_id, task.node) for task in tasks] == [(sid, None) for sid in ids]
