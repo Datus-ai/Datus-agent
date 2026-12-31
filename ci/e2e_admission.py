@@ -136,7 +136,33 @@ def variant_ids(params):
     return set(variants)
 
 
+def _include_inherited_tests(tree):
+    """Resolve pytest's subclass IDs on the same AST used for assertion and scenario checks."""
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    for cls in classes.values():
+        if not cls.name.startswith("Test") or len(cls.bases) != 1 or not isinstance(cls.bases[0], ast.Name):
+            continue
+        base = classes.get(cls.bases[0].id)
+        if not base or base.bases or base.decorator_list or base.lineno >= cls.lineno:
+            continue
+        # Only plain local method containers. Assignments can shadow a test or
+        # change its marks, and arbitrary class bodies require Python execution.
+        if any(
+            not isinstance(stmt, (*FUNCTIONS, ast.Pass))
+            and not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+            for stmt in base.body + cls.body
+        ):
+            continue
+        local = {stmt.name for stmt in cls.body if isinstance(stmt, FUNCTIONS)}
+        cls.body.extend(
+            stmt
+            for stmt in base.body
+            if isinstance(stmt, FUNCTIONS) and stmt.name.startswith("test_") and stmt.name not in local
+        )
+
+
 def test_definitions(tree, path):
+    _include_inherited_tests(tree)
     result = {}
     module_marks = [
         n.value

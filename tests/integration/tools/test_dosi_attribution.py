@@ -94,6 +94,22 @@ def test_a_change_by_formula_and_by_group(attribution_tool):
     ]
 
 
+def test_a_ratio_splits_its_change_between_groups_whose_own_value_did_not_move(attribution_tool):
+    formula = _explain(attribution_tool, "attribute_metrics", "avg_x")
+    assert formula.result.splitlines()[0] == "status complete"
+    assert _tree(formula) == [
+        "avg_x | 75 → 76.6667 | +1.66667 (100.0%)",
+    ]
+    # a's average stayed at 100 but its weight grew: its effect is not its own change.
+    groups = _explain(attribution_tool, "attribute_dimensions", "avg_x", dimensions=["ledger.cat"])
+    assert groups.result.splitlines()[0] == "status complete"
+    assert _tree(groups) == [
+        "avg_x by ledger.cat | 75 → 76.6667 | change +1.66667",
+        "- a | 100 → 100 | +10 (600.0%)",
+        "- b | 50 → 30 | -8.33333 (-500.0%)",
+    ]
+
+
 def test_filters_and_parameters_reach_the_engine(attribution_tool):
     filtered = _explain(
         attribution_tool,

@@ -67,6 +67,12 @@ def invalid_agent_names(config, nodes: dict[str, Any], *, plugin_tools: Iterable
         registry = SkillRegistry(config=settings, directories=directories, agent_config=config)
         return {skill.name for skill in registry.list_skills()}
 
+    def known_skill(pattern: str, *, configurable: bool) -> bool:
+        # Dynamic selectors and rules can match skills installed after startup.
+        if "*" in pattern or "?" in pattern:
+            return not configurable
+        return pattern in discovered_skills(configurable)
+
     errors = []
     for name, node in nodes.items():
         if hasattr(node, "model_dump"):
@@ -79,11 +85,10 @@ def invalid_agent_names(config, nodes: dict[str, Any], *, plugin_tools: Iterable
             if not _known_tool(pattern, choices, configurable=configurable):
                 errors.append(f"{name} unknown tool {pattern}")
         for pattern in _patterns(node.get("skills")):
-            if pattern == "*" and not configurable:
+            # The skill creator warns and removes this obsolete guide at setup.
+            if pattern == "optimize-skill" and not configurable and (node.get("node_class") or name) == "gen_skill":
                 continue
-            skills = discovered_skills(configurable)
-            known = pattern in skills if configurable else _matches(pattern, skills)
-            if not known:
+            if not known_skill(pattern, configurable=configurable):
                 errors.append(f"{name} unknown skill {pattern}")
         permissions = node.get("permissions") or {}
         rules = permissions.get("rules", []) if isinstance(permissions, dict) else None
@@ -104,9 +109,7 @@ def invalid_agent_names(config, nodes: dict[str, Any], *, plugin_tools: Iterable
             # The runtime matches category and method separately, including for deny rules.
             if any(rule.matches(category, method) for category, method in methods):
                 continue
-            if fnmatchcase("skills", rule.tool) and (
-                rule.pattern == "*" or _matches(rule.pattern, discovered_skills(configurable))
-            ):
+            if fnmatchcase("skills", rule.tool) and known_skill(rule.pattern, configurable=configurable):
                 continue
             errors.append(f"{name} unknown permission rule {rule.tool}.{rule.pattern}")
     return errors

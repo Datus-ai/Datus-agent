@@ -92,6 +92,51 @@ def test_configurable_skills_without_agent_config():
     assert invalid_agent_names(None, nodes) == ["agent unknown skill missing-review-skill"]
 
 
+def test_dynamic_skill_patterns_can_precede_skill_installation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    reader = {
+        "skills": "sql-*, report-*, chart-?, dosi-semantic-authoring",
+        "permissions": {
+            "rules": [
+                {"tool": "skills", "pattern": "admin-*", "permission": "deny"},
+                {"tool": "skill?", "pattern": "private-?", "permission": "deny"},
+                {"tool": "skills", "pattern": "dosi-semantic-authoring", "permission": "deny"},
+            ]
+        },
+    }
+    assert invalid_agent_names(None, {"reader": reader}) == [
+        "reader unknown skill dosi-semantic-authoring",
+        "reader unknown permission rule skills.dosi-semantic-authoring",
+    ]
+
+
+def test_configurable_skill_patterns_require_exact_names_even_with_matches():
+    custom = {
+        "node_class": "configurable",
+        "skills": ["dosi-query", "dosi-quer?"],
+        "permissions": {"rules": [{"tool": "skills", "pattern": "dosi-*", "permission": "deny"}]},
+    }
+    assert invalid_agent_names(None, {"custom": custom}) == [
+        "custom unknown skill dosi-quer?",
+        "custom unknown permission rule skills.dosi-*",
+    ]
+
+
+def test_only_skill_creator_accepts_the_obsolete_guide():
+    nodes = {
+        "gen_skill": {"skills": "optimize-skill"},
+        "editor": {"node_class": "gen_skill", "skills": "optimize-skill, dosi-semantic-authoring"},
+        "chat": {"skills": "optimize-skill"},
+    }
+    assert invalid_agent_names(None, nodes) == [
+        "editor unknown skill dosi-semantic-authoring",
+        "chat unknown skill optimize-skill",
+    ]
+    nodes["gen_skill"]["node_class"] = "chat"
+    assert invalid_agent_names(None, {"gen_skill": nodes["gen_skill"]}) == ["gen_skill unknown skill optimize-skill"]
+
+
 @pytest.mark.parametrize("category", ["mcp", "mcp.", "mcp__example"])
 def test_rejects_unmatchable_mcp_rule(category):
     rule = {"tool": category, "pattern": "query", "permission": "deny"}

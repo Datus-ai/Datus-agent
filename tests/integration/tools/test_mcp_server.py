@@ -362,6 +362,9 @@ class DynamicModeTestBase:
             engine = dosi_tools()["query_metrics"]
             offered = next(tool for tool in result.tools if tool.name == "query_metrics")
             assert (offered.description, offered.inputSchema) == (engine.description, engine.input_schema)
+            assert {"metrics", "group_by", "where_sql"} <= offered.inputSchema["properties"].keys()
+            schemas = {tool.name: tool.inputSchema for tool in result.tools if tool.name in ENGINE_TOOLS}
+            assert schemas == {name: dosi_tools()[name].input_schema for name in ENGINE_TOOLS}
 
     async def test_describe_table_ssb(self):
         """Verify describe_table on ssb_sqlite returns column info."""

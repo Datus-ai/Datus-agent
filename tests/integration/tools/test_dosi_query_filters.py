@@ -83,6 +83,46 @@ def _by_item(rows: list[dict]) -> dict[tuple[str, str], dict]:
     return {(row["product"], row["item"]): row for row in rows}
 
 
+@pytest.mark.parametrize(
+    "dimension,grain,mapping",
+    [
+        ("metric_time", None, "metric_time"),
+        ("metric_time", "month", "metric_time"),
+        ("scores.day", None, "scores.day"),
+        ("scores.day", "month", "scores.day"),
+        ("scores.day", "month", "day__month"),
+    ],
+)
+def test_business_verification_normalizes_native_time_dimensions(query_tool, dimension, grain, mapping):
+    """A filtered native group and its structured host query agree on the period and total."""
+    from dataclasses import asdict
+
+    from datus.tools.func_tool.generation_evidence import GenerationEvidence
+
+    evidence = GenerationEvidence()
+    query_tool.generation_evidence = evidence
+    predicate = "scores.day = DATE '2025-06-02'"
+    field = mapping.split(".")[-1]
+    column = f"{field}__{grain}" if grain and "__" not in field else field
+    group = f"DATE_TRUNC('{grain}', {dimension}) AS {column}" if grain else dimension
+    answer = query_tool.engine_tools().call(
+        "query_metrics", {"metrics": ["score_total"], "group_by": [group], "where_sql": predicate}
+    )
+    assert answer.success == 1, answer.error
+    period = "2025-06-01" if grain else "2025-06-02"
+    assert answer.result.splitlines() == ["rows: 1", "", f"{column},score_total", f"{period},25.0"]
+
+    rows = _rows(
+        query_tool.query_metrics(
+            metrics=["score_total"], dimensions=[dimension], time_granularity=grain, where=predicate
+        )
+    )
+    assert rows == [{column: period, "score_total": 25.0}]
+    # An exploratory query must not produce delivery evidence.
+    assert "business_validation" not in asdict(evidence)
+    assert evidence == GenerationEvidence()
+
+
 def test_sql_null_predicate_filters_all_groups(query_tool):
     assert _rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="  "))
     assert _rows(query_tool.query_metrics(metrics=RANKING, dimensions=PRODUCT_ITEM, where="NULL")) == []

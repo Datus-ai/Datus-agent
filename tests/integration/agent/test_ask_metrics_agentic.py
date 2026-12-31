@@ -76,6 +76,18 @@ class TestAskMetricsAgentic:
             ),
         )
 
+        from datus.tools.registry.dosi_catalog import dosi_tools
+
+        node._prepare_turn_tools()
+        mounted = {tool.name: tool.params_json_schema for tool in node.tools}
+        query = mounted["query_metrics"]["properties"]
+        for name in ("metrics", "group_by", "where_sql"):
+            assert query[name] == dosi_tools()["query_metrics"].input_schema["properties"][name]
+        assert {"get_query_metrics_result", "select_final_metric_result"}.isdisjoint(mounted)
+        prompt = node._get_system_prompt()
+        assert '<required_skill name="dosi-query">' in prompt
+        assert '<skill name="dosi-attribution">' in prompt
+
         action_manager = ActionHistoryManager()
         actions = []
         async for action in node.execute_stream(action_manager):
@@ -93,6 +105,9 @@ class TestAskMetricsAgentic:
         }
         assert {"list_metrics", "query_metrics"} <= successful_tools, successful_tools
         assert node.result.success is True, node.result.error
+        assert {tool.name: tool.params_json_schema for tool in node.tools if tool.name in dosi_tools()} == {
+            name: schema for name, schema in mounted.items() if name in dosi_tools()
+        }
 
         source = bird_school_semantic_project.current_db_config().uri.removeprefix("sqlite:///")
         with sqlite3.connect(source) as db:
