@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/skills/introduction/">
       
       
         <link rel="prev" href="../../subagent/gen_visual_dashboard/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/skills/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/skills/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/skills/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/skills/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -6005,7 +5999,7 @@ rebuilds the snapshot. Reference bodies are not automatically inlined into the p
 </span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">          </span><span class="nt">permission</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">deny</span>
 </span></code></pre></div>
 <h2 id="using-skills-in-subagents">Using Skills in Subagents<a class="headerlink" href="#using-skills-in-subagents" title="Permanent link">&para;</a></h2>
-<p>Chat exposes permitted discovered skills for on-demand <code>load_skill</code> calls; it does not inject all skill bodies. Other subagents expose optional skills through their <code>agent.yml</code> configuration or built-in defaults. Database guidance and node-required skills, such as <code>dosi-semantic-authoring</code>, are injected independently of that optional catalog.</p>
+<p>Chat exposes permitted discovered skills for on-demand <code>load_skill</code> calls; it does not inject all skill bodies. Other subagents expose optional skills through their <code>agent.yml</code> configuration or built-in defaults. Database guidance and node-required skills, such as <code>dosi-modeling</code>, are injected independently of that optional catalog.</p>
 <h3 id="enabling-skills-for-customized-subagents">Enabling Skills for Customized Subagents<a class="headerlink" href="#enabling-skills-for-customized-subagents" title="Permanent link">&para;</a></h3>
 <p>Each subagent in <code>agentic_nodes</code> supports three types of tool extensions that can be mixed together:</p>
 <table>

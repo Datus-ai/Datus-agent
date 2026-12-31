@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/integration/validation/">
       
       
         <link rel="prev" href="../mcp/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/integration/validation/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/integration/validation/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/integration/validation/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/integration/validation/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5122,7 +5116,7 @@
 <h1 id="validation">Validation<a class="headerlink" href="#validation" title="Permanent link">&para;</a></h1>
 <p>Validation is the post-deliverable guardrail for subagents that create or
 update durable resources. It is separate from generation-time checks such as
-<code>read_query</code>, <code>validate_ddl</code>, or <code>validate_semantic</code>: those tools help the
+<code>read_query</code>, <code>validate_ddl</code>, or <code>validate</code>: those tools help the
 main agent produce correct SQL or YAML before it finishes, while the validation
 hook runs after mutating tools report what they delivered.</p>
 <h2 id="where-validation-runs">Where validation runs<a class="headerlink" href="#where-validation-runs" title="Permanent link">&para;</a></h2>
@@ -5151,8 +5145,7 @@ hook runs after mutating tools report what they delivered.</p>
 </tr>
 </tbody>
 </table>
-<p>Semantic model and metric generation use their own publish gate:
-<code>validate_semantic</code> and, for metrics, <code>query_metrics(..., dry_run=True)</code>.
+<p>Semantic modeling uses <code>validate</code>. The host checks the final file and compilation of changed metrics before publishing.
 Those flows do not use <code>ValidationHook</code> targets.</p>
 <h2 id="runtime-flow">Runtime flow<a class="headerlink" href="#runtime-flow" title="Permanent link">&para;</a></h2>
 <ol>

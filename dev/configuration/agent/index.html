@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
       
       
         <link rel="prev" href="../introduction/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/configuration/agent/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/configuration/agent/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/configuration/agent/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -5751,16 +5745,14 @@ and usage in the failed result and session; reasoning is not returned as the ans
 and incomplete tool calls are not executed. Datus does not automatically retry these
 runs. Continue with the existing session when more output is needed.</p>
 <p>Tools own their result sizes. Agent calls to <code>list_tables</code>, <code>list_databases</code>,
-<code>list_schemas</code>, <code>query_metrics</code> and <code>select_records</code> default to 200 items per
+<code>list_schemas</code> default to 200 items per
 page; <code>query_lineage</code> defaults to 100. <code>page_size</code> is caller-controlled with no
 hard maximum. Continue directory/lineage results with the original tool,
-<code>snapshot_id</code>, <code>offset</code> and (for lineage) <code>section</code>. Continue metric/record
-results with the original tool, <code>result_id</code> and <code>offset</code>; this reads the cached
-rows without rerunning SQL. For catalog/lineage pages with <code>has_more=true</code>, use
+<code>snapshot_id</code>, <code>offset</code> and (for lineage) <code>section</code>. For catalog/lineage pages with <code>has_more=true</code>, use
 <code>offset=extra.next_offset</code>; <code>extra.offset</code> identifies the current page. Business
 <code>limit</code> remains independent of page size.
 Direct Python/MCP calls without pagination arguments retain their existing
-complete catalog/graph or compressed query preview. <code>execute_sql</code> and
+complete catalog/graph. <code>execute_sql</code> and
 <code>execute_reference_template</code> keep their existing compression.</p>
 <p>There is no <code>read_tool_result</code> tool or generic result projection. Historical
 archive references are recovered into files readable through <code>read_file</code> in
