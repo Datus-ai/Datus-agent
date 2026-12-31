@@ -73,7 +73,7 @@
   <!-- ===== Semantic layer asset ===== -->
   <rect x="45" y="178" width="910" height="66" rx="10" class="bar"/>
   <text x="500" y="206" text-anchor="middle" class="title-accent">Semantic Layer · the asset your team owns</text>
-  <text x="500" y="226" text-anchor="middle" class="sub">OSI semantic models &amp; metrics · verified keys · executed by the OSI-native Dosi engine</text>
+  <text x="500" y="226" text-anchor="middle" class="sub">Apache Ossie models and metrics · DOSI validates models and plans metric queries</text>
 
   <!-- Asset -> consume -->
   <line x1="500" y1="244" x2="500" y2="280" class="flow-accent" marker-end="url(#hw-ah-accent)"/>
