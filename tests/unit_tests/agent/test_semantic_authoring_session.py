@@ -1771,3 +1771,457 @@ async def test_draft_query_diagnostics_leave_sql_intact(active_draft, monkeypatc
     assert result.result["condition"] == condition
     assert result.error == f"{relative}: cannot compile"
     assert str(draft.root) not in result.model_dump_json()
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_deleting_warmed_model_reads_the_remaining_live_catalog(
+    real_agent_config, authoring_read_model, mock_llm_create, sibling
+):
+    from datus.api.services.semantic_model_diff import SemanticModelSnapshot, semantic_model_paths
+    from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
+
+    target = authoring_read_model
+    other = target.with_name("other.yaml")
+    if sibling:
+        other.write_text(target.read_text().replace("school_count", "other_count").replace("schools", "other"))
+        original = other.read_bytes()
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    session = node.authoring_session
+    root = Path(real_agent_config.project_root)
+    before = SemanticModelSnapshot.capture(root)
+    public = target.relative_to(root).as_posix()
+    assert session.list_existing_osi_semantic_models().result["count"] == 1 + int(sibling)
+    session.osi_target_tools.resolve_target(public)
+    query = node.semantic_tools.query_metrics(metrics=["school_count"])
+    assert query.success == 1, query.error
+    result_id = parse_query_result_text(query.result).result_id
+    assert node.semantic_tools.get_cached_query_metrics_result(result_id)["columns"] == ["school_count"]
+
+    deletion = node.semantic_model_editing_tools.delete_osi_semantic_model(public)
+    assert deletion.success == 1, deletion.error
+    assert deletion.result["semantic_model_name"] == "schools"
+    assert deletion.result["deleted_metrics"] == ["school_count"]
+    assert deletion.result["deleted"] is True
+    assert not target.exists()
+    assert session.list_existing_osi_semantic_models().result["bound_target"] is None
+    action = ActionHistory(
+        action_id="complete_delete",
+        role=ActionRole.TOOL,
+        action_type="delete_osi_semantic_model",
+        output=deletion.model_dump(),
+        status=ActionStatus.SUCCESS,
+    )
+    assert before.changes(semantic_model_paths(action, root)) == [
+        {"filePath": public, "changeType": "deleted", "oldText": before.files[public], "newText": None}
+    ]
+    assert not node.semantic_tools.query_metrics(result_id=result_id).success
+    missing = node.semantic_tools.get_metric("school_count")
+    assert not missing.success
+    assert missing.result["code"] == ("unknown_metric" if sibling else "no_semantic_model_files")
+    assert (
+        node.semantic_tools.get_metric("school_count", datasource="other").result["code"]
+        == "semantic_model_datasource_mismatch"
+    )
+    if sibling:
+        assert node.semantic_tools.get_metric("other_count").success == 1
+        assert other.read_bytes() == original
+    else:
+        assert not other.exists()
+        assert node.semantic_tools.get_metric("other_count").result["code"] == "no_semantic_model_files"
+    assert session.rollback()
+    assert node.semantic_tools.get_metric("school_count").success == 1
+    assert session.list_existing_osi_semantic_models().result["bound_target"]["semantic_model_name"] == "schools"
+
+
+def test_deletion_is_terminal_until_next_turn(real_agent_config, authoring_read_model, mock_llm_create):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = str(authoring_read_model)
+    editor = node.semantic_model_editing_tools
+    assert editor.delete_osi_semantic_model(target).success == 1
+    session = node.authoring_session
+    deleted = session.snapshot()
+    assert deleted["deleted"] and deleted["document"] is None and deleted["artifact_sha256"] == "<deleted>"
+    assert session.prepare_artifact() == session.validate_artifact() == deleted
+    assert not editor.delete_osi_semantic_model(target).success
+    dataset = {"name": "schools", "source": "main.schools", "fields": []}
+    assert not editor.upsert_osi_datasets(target, [dataset], create_model_name="schools").success
+    assert not node.filesystem_func_tool.edit_file(target, "schools", "other").success
+    assert not session.bind_osi_semantic_model_target("other.yaml").success
+    assert not session.plan_osi_semantic_model_target("other").success
+    assert not node.semantic_plan_file_tool.write_semantic_model_plan_file("schools", {"summary": "Plan"}).success
+    assert "deleted" in node.semantic_tools.validate_semantic(semantic_model_file=target).error
+    check = {
+        "name": "Count",
+        "metric": "school_count",
+        "reference_sql": "SELECT COUNT(*) AS n FROM schools",
+        "reference_column": "n",
+    }
+    assert "deleted" in node.semantic_verification_tools.verify_semantic_outputs([check], target).error
+    assert not authoring_read_model.exists()
+    assert session.submit_semantic_delivery("generated", "Removed schools.").success == 1
+    assert session.delivery_submission["status"] == "generated"
+    assert session.rollback()
+    assert not editor.delete_osi_semantic_model(target).success
+    session.begin_turn()
+    assert editor.delete_osi_semantic_model(target).success == 1
+
+
+@pytest.mark.parametrize("obstacle", ["created", "accepted", "datasets", "cancelled"])
+def test_deletion_requires_eligible_turn(real_agent_config, authoring_read_model, mock_llm_create, obstacle):
+    node = SemanticModelingAgenticNode(
+        real_agent_config, authoring_scope="datasets" if obstacle == "datasets" else "full"
+    )
+    editor = node.semantic_model_editing_tools
+    target = authoring_read_model
+    if obstacle == "created":
+        target = target.with_name("fresh.yml")
+        result = editor.upsert_osi_datasets(
+            str(target), [{"name": "fresh", "source": "main.schools", "fields": []}], create_model_name="fresh"
+        )
+        assert result.success == 1, result.error
+    elif obstacle == "accepted":
+        result = node.semantic_plan_file_tool.write_semantic_model_plan_file(
+            "schools", {"summary": "Keep schools"}, semantic_model_file=str(target)
+        )
+        assert result.success == 1, result.error
+    elif obstacle == "cancelled":
+        node.semantic_plan_file_tool.cancel_turn()
+    original = target.read_bytes()
+    assert not editor.delete_osi_semantic_model(str(target)).success
+    assert target.read_bytes() == original
+    assert not node.osi_target_state.artifact_deleted
+
+
+@pytest.mark.asyncio
+async def test_configurable_and_private_draft_cannot_delete_model(
+    real_agent_config, authoring_read_model, mock_llm_create, plugin_env
+):
+    node = _plugin_node(real_agent_config, plugin_env)
+    original = authoring_read_model.read_bytes()
+    try:
+        for private in (False, True):
+            if private:
+                await node._begin_semantic_draft()
+            session = node._get_semantic_authoring_session()
+            target = Path(session.agent_config.project_root) / authoring_read_model.relative_to(
+                real_agent_config.project_root
+            )
+            assert not session.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success
+            assert target.read_bytes() == original
+            assert session.osi_target_state.selected is None
+        assert authoring_read_model.read_bytes() == original
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_deletion_blocker_preserves_model_and_ontology_inventory(
+    real_agent_config, authoring_read_model, mock_llm_create, hidden
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    directory = real_agent_config.path_manager.ontology_dir
+    directory.mkdir(exist_ok=True)
+    mapping = directory / "restricted.yml"
+    mapping.write_text("semantic_model_ref: {name: schools}\nconcept_mappings: []\nontology_ref: {name: business}")
+    invalid = directory / "broken.yaml"
+    invalid.write_text("ontology: [")
+    if hidden:
+        node.semantic_model_workspace.path_allowed = lambda path: path not in {mapping, invalid}
+    original = target.read_bytes()
+    tracked = [target, mapping, invalid, directory, target.parent]
+    before = [path.stat().st_mtime_ns for path in tracked]
+    result = node.semantic_model_editing_tools.delete_osi_semantic_model(str(target))
+    assert not result.success and not result.result["deleted"]
+    assert result.result["code"] == "semantic_model_referenced_by_ontology"
+    assert result.result["referencing_documents"] == ([] if hidden else ["subject/ontology/restricted.yml"])
+    assert result.result["unreadable_documents"] == ([] if hidden else ["subject/ontology/broken.yaml"])
+    assert ("subject/ontology/broken.yaml" in result.error) is not hidden
+    assert ("subject/ontology/restricted.yml" in result.error) is not hidden
+    assert ("outside the allowed scope" in result.error) is hidden
+    assert (invalid.name in result.model_dump_json()) is not hidden
+    assert (mapping.name in result.model_dump_json()) is not hidden
+    assert node.osi_target_state.selected is None
+    assert not node.osi_target_state.artifact_snapshot_path
+    assert target.read_bytes() == original
+    assert before == [path.stat().st_mtime_ns for path in tracked]
+    assert list(target.parent.glob("*.dosi.lock")) == []
+
+
+def test_malformed_legacy_model_deletion_respects_nested_name(real_agent_config, authoring_read_model, mock_llm_create):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    original = b"version: 0.2.0.dev0\nsemantic_model: {name: legacy_sales, datasets: []}\n"
+    target.write_bytes(original)
+    mapping = real_agent_config.path_manager.ontology_dir / "business.yml"
+    mapping.parent.mkdir(exist_ok=True)
+    mapping.write_text("semantic_model_ref: {name: legacy_sales}\nconcept_mappings: []\nontology_ref: {name: business}")
+    delete = node.semantic_model_editing_tools.delete_osi_semantic_model
+    blocked = delete(str(target))
+    assert blocked.success == 0
+    assert blocked.result["referencing_documents"] == ["subject/ontology/business.yml"]
+    assert "subject/ontology/business.yml" in blocked.error
+    assert target.read_bytes() == original
+    assert node.osi_target_state.selected is None
+
+    mapping.write_text(mapping.read_text().replace("legacy_sales", "unrelated"))
+    deleted = delete(str(target))
+    assert deleted.success == 1, deleted.error
+    assert deleted.result["semantic_model_name"] == "legacy_sales"
+    assert not target.exists()
+    assert node.authoring_session.finalize() == target.relative_to(real_agent_config.project_root).as_posix()
+
+
+def test_late_reference_aborts_deletion_before_pruning(real_agent_config, authoring_read_model, mock_llm_create):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    original = target.read_bytes()
+    assert node.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success == 1
+    directory = real_agent_config.path_manager.ontology_dir
+    directory.mkdir(exist_ok=True)
+    (directory / "late.yml").write_text(
+        "semantic_model_ref: {name: schools}\nconcept_mappings: []\nontology_ref: {name: business}"
+    )
+    with pytest.raises(RuntimeError, match="Ontology"):
+        node.authoring_session.finalize()
+    assert not node.authoring_session.kb_sync_attempted
+    assert node.authoring_session.rollback()
+    assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_deletion_rollback_preserves_concurrent_recreation(
+    real_agent_config, authoring_read_model, mock_llm_create, symlink
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    assert node.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success == 1
+    assert node.authoring_session.submit_semantic_delivery("generated", "Deleted schools.").success == 1
+    destination = target.parent / "absent/new.yml"
+    if symlink:
+        target.symlink_to(destination)
+    else:
+        target.write_text("name: replacement")
+    assert node.authoring_session.delivery_state() == {"delivery": None, "delivery_stale": True}
+    assert node.authoring_session.submit_semantic_delivery("generated", "Deleted schools.").success == 0
+    with pytest.raises(RuntimeError, match="recreated"):
+        node.authoring_session.finalize()
+    with pytest.raises(RuntimeError, match="recreated"):
+        node.authoring_session.rollback()
+    if symlink:
+        assert target.readlink() == destination and not destination.parent.exists()
+    else:
+        assert target.read_text() == "name: replacement"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit", [True, False])
+async def test_model_deletion_stream_delivery_or_rollback(
+    real_agent_config, authoring_read_model, mock_llm_create, submit
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    original = target.read_bytes()
+    target.chmod(0o640)
+    responses = [MockLLMResponse(tool_calls=[MockToolCall("delete_osi_semantic_model", {"path": str(target)})])]
+    if submit:
+        responses.append(
+            MockLLMResponse(
+                tool_calls=[
+                    MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Removed schools."})
+                ]
+            )
+        )
+    responses.extend([MockLLMResponse(content="Removed schools."), MockLLMResponse(content="Removed schools.")])
+    mock_llm_create.reset(responses=responses)
+    try:
+        await _run(node)
+        assert mock_llm_create.tool_results[0]["output"]["result"]["deleted"]
+        assert node.result.success is submit
+        if submit:
+            assert node.result.status == "generated"
+            assert node.result.semantic_models == node.result.business_validation == []
+            assert not target.exists()
+            assert node.authoring_session.kb_sync_attempted
+            assert not node.osi_target_state.artifact_snapshot_path
+        else:
+            assert target.read_bytes() == original
+            assert target.stat().st_mode & 0o777 == 0o640
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_plan_cancellation_restores_pre_edit_bytes_and_mode(
+    real_agent_config, authoring_read_model, mock_llm_create
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    target.chmod(0o600)
+    original = target.read_bytes()
+    try:
+        edit = node.filesystem_func_tool.edit_file(str(target), "name: school_count", "name: new_count")
+        assert edit.success == 1, edit.error
+        target.chmod(0o644)
+        assert node.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success == 1
+        node.semantic_plan_file_tool.cancel_turn()
+        await node.cancel_semantic_authoring()
+        assert target.read_bytes() == original
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert not node.osi_target_state.artifact_deleted
+    finally:
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("cancel_again", [False, True])
+async def test_stream_cancellation_drains_deletion_after_unlink(
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch, cancel_again
+):
+    import asyncio
+    from threading import Event
+
+    from datus.agent.node.semantic_authoring import _semantic_authoring_lock
+
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    original = target.read_bytes()
+    unlinked, release, closing = Event(), Event(), Event()
+    notify = node.semantic_model_workspace.notify_deletion
+    condition = node.authoring_session._turn_condition
+    wait_for = condition.wait_for
+    guard = _semantic_authoring_lock(node.agent_config)
+    rollback = node.authoring_session.rollback
+    restored_under_guard = []
+
+    def observe_rollback():
+        restored = rollback()
+        restored_under_guard.append(restored and guard.locked())
+        return restored
+
+    def delayed_notification(path):
+        unlinked.set()
+        assert release.wait(10)
+        notify(path)
+
+    def observe_drain(predicate):
+        closing.set()
+        return wait_for(predicate)
+
+    async def stream(**kwargs):
+        await _call_authoring_tool(node, "delete_osi_semantic_model", {"path": str(target)})
+        yield
+
+    monkeypatch.setattr(node.semantic_model_workspace, "notify_deletion", delayed_notification)
+    monkeypatch.setattr(node.authoring_session, "rollback", observe_rollback)
+    monkeypatch.setattr(condition, "wait_for", observe_drain)
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
+    task = asyncio.create_task(_run(node))
+    try:
+        assert await asyncio.to_thread(unlinked.wait, 5)
+        assert not target.exists()
+        task.cancel()
+        assert await asyncio.to_thread(closing.wait, 5)
+        if cancel_again:
+            task.cancel()
+            await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert restored_under_guard == [True]
+        assert not guard.locked()
+        assert target.read_bytes() == original
+        assert not node.osi_target_state.artifact_deleted
+        assert not node.semantic_model_editing_tools.delete_osi_semantic_model(str(target)).success
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [True, False])
+async def test_stream_logs_failed_restore_only_for_pending_snapshot(
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch, delete
+):
+    from datus.agent.node import semantic_authoring_agentic_node
+    from datus.agent.node.agentic_node import AgenticNode
+    from datus.tools.func_tool import semantic_model_workspace
+
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+
+    async def interrupted_stream(self, action_history_manager):
+        if delete:
+            self.semantic_model_editing_tools.delete_osi_semantic_model(str(target))
+        yield None
+        raise RuntimeError("Interrupted stream")
+
+    error = Mock()
+    monkeypatch.setattr(AgenticNode, "execute_stream", interrupted_stream)
+    monkeypatch.setattr(semantic_authoring_agentic_node.logger, "error", error)
+    monkeypatch.setattr(semantic_model_workspace, "atomic_write_bytes", Mock(side_effect=OSError("disk full")))
+    try:
+        with pytest.raises(RuntimeError, match="Interrupted stream"):
+            await _run(node)
+        assert target.exists() is not delete
+        assert node.osi_target_state.artifact_snapshot_path == (str(target.resolve()) if delete else "")
+        assert error.called is delete
+    finally:
+        await node.aclose()
+
+
+def test_whole_model_delete_rejects_non_models_before_binding(
+    real_agent_config, authoring_read_model, mock_llm_create, tmp_path
+):
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    directory = target.parent
+    other = directory.parent / "other/model.yml"
+    metrics = directory / "metrics/item.yml"
+    outside = tmp_path / "outside.yaml"
+    inline = real_agent_config.path_manager.ontology_dir / "inline.yaml"
+    for candidate in [other, metrics, outside, inline]:
+        candidate.parent.mkdir(exist_ok=True, parents=True)
+        candidate.write_text("name: other\ndatasets: []")
+    inline.write_text("semantic_model_ref: {document: {datasets: []}}\nontology_ref: {name: o}\nconcept_mappings: []")
+    alias = directory / "alias.yml"
+    alias.symlink_to(target)
+    escaped = directory / "escape.yaml"
+    escaped.symlink_to(other)
+    delete = node.semantic_model_editing_tools.delete_osi_semantic_model
+    assert delete(str(inline)).result["code"] == "semantic_model_inline_in_mapping"
+    inline.unlink()
+    for path in ["", directory, other, metrics, outside, alias, escaped]:
+        assert not delete(str(path)).success
+    for body in ["ontology: []", "concept_mappings: []", "ontology_ref: broken", "semantic_model_ref: {}"]:
+        target.write_text(body)
+        assert not delete(str(target)).success
+        assert target.read_text() == body
+    assert node.osi_target_state.selected is None
+    assert not (directory / "absent").exists()
+    assert not delete(str(directory / "absent/missing.yml")).success
+    assert not (directory / "absent").exists()
+
+
+def test_whole_model_delete_rechecks_inspected_bytes_before_binding(
+    real_agent_config, authoring_read_model, mock_llm_create, monkeypatch
+):
+    from datus.agent.node import semantic_authoring
+
+    node = _authoring_read_node(real_agent_config, "builtin", "interactive")
+    target = authoring_read_model
+    inspect = semantic_authoring.find_semantic_model_references
+
+    def concurrent_edit(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        target.write_text("name: changed\ndatasets: []")
+        return result
+
+    monkeypatch.setattr(semantic_authoring, "find_semantic_model_references", concurrent_edit)
+    result = node.semantic_model_editing_tools.delete_osi_semantic_model(str(target))
+    assert not result.success and "changed" in result.error
+    assert target.read_text() == "name: changed\ndatasets: []"
+    assert node.osi_target_state.selected is None

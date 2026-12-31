@@ -6,6 +6,7 @@
 import asyncio
 import inspect
 import json
+import secrets
 from typing import Any, Callable, Dict, Iterable, List, Optional, TypeVar
 
 import json_repair
@@ -216,6 +217,14 @@ class FuncToolResult(BaseModel):
         if self.execution_context is None:
             result.pop("execution_context", None)
         return result
+
+
+class QueryToolResult(FuncToolResult):
+    """A successful data query. The ID travels with the original tool output, including across forks."""
+
+    query_id: str = Field(default_factory=lambda: "q_" + secrets.token_hex(6))
+    row_count: int | None = None
+    metric_definitions: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class FuncToolListResult(BaseModel):

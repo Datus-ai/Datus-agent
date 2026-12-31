@@ -285,7 +285,14 @@ class TestChatServiceListSessionsPagination:
     @staticmethod
     def _fake_session_manager(ids):
         fake = MagicMock()
-        fake.list_sessions.return_value = list(ids)
+
+        def page(*, offset, limit, subagent_id):
+            from datus.models.session_manager import session_matches_agent
+
+            matching = [sid for sid in ids if subagent_id is None or session_matches_agent(sid, subagent_id)]
+            return matching[offset : offset + limit], len(matching)
+
+        fake.list_session_page.side_effect = page
         fake.get_session_info.side_effect = lambda sid, *, summary_only: {
             "exists": True,
             "created_at": "2026-01-01 00:00:00",
@@ -302,7 +309,7 @@ class TestChatServiceListSessionsPagination:
         with patch("datus.api.services.chat_service.SessionManager", return_value=fake):
             chat_svc.list_sessions()
 
-        fake.list_sessions.assert_called_once_with(sort_by_modified=True)
+        fake.list_session_page.assert_called_once_with(offset=0, limit=_DEFAULT_SESSION_PAGE_SIZE, subagent_id=None)
 
     def test_total_count_reflects_all_matching_sessions_not_just_the_page(self, chat_svc):
         ids = [f"session-{i}" for i in range(50)]
@@ -965,7 +972,7 @@ class TestChatServiceScopePropagation:
     def _patched_sm(self):
         fake = MagicMock()
         fake.session_exists.return_value = False
-        fake.list_sessions.return_value = []
+        fake.list_session_page.return_value = ([], 0)
         fake.get_session_messages.return_value = []
         return fake
 
@@ -1338,3 +1345,31 @@ async def test_compact_returns_owned_database_lease(real_agent_config, mock_llm_
         pool.close()
         if gc_was_enabled:
             gc.enable()
+
+
+def test_session_page_filters_before_stat_and_retains_stable_ties(tmp_path):
+    from contextlib import nullcontext
+
+    sm = SessionManager(session_dir=str(tmp_path))
+    visited = []
+
+    def entry(name, modified):
+        def stat():
+            visited.append(name)
+            if modified is None:
+                raise FileNotFoundError(name)
+            return SimpleNamespace(st_mtime=modified)
+
+        return SimpleNamespace(name=name + ".db", stat=stat)
+
+    entries = [
+        entry("legacy", 5),
+        entry("other_session_a", 8),
+        entry("chat_session_deleted", None),
+        entry("chat_session_b", 5),
+        entry("chat_session_c", 10),
+    ]
+    with patch("os.scandir", return_value=nullcontext(iter(entries))):
+        page, total = sm.list_session_page(offset=1, limit=1, subagent_id="chat")
+    assert (page, total) == (["legacy"], 3)
+    assert "other_session_a" not in visited

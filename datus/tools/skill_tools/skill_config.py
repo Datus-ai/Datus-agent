@@ -56,7 +56,7 @@ def _builtin_skills_dir() -> Optional[str]:
         return None
 
 
-def _iter_entry_point_skill_directories() -> Iterator[str]:
+def _iter_entry_point_skill_directories(agent_config: Optional[Any] = None) -> Iterator[str]:
     """Discover skill directories contributed by adapter packages.
 
     Adapter packages (e.g. ``datus-hello``) expose a bundled skill
@@ -70,7 +70,11 @@ def _iter_entry_point_skill_directories() -> Iterator[str]:
         # py3.10 ``select`` / pre-3.10 dict-fallback compatibility shim.
         from datus.plugins.registry import entry_points_for_group
 
-        candidates = entry_points_for_group("datus.skills")
+        getter = getattr(agent_config, "active_plugin_names", None)
+        active = getter() if callable(getter) else None
+        if not _plugins_system_enabled(agent_config):
+            active = set()
+        candidates = entry_points_for_group("datus.skills", active_plugins=active)
     except Exception as exc:  # noqa: BLE001 - defensive: never break import
         logger.debug("datus.skills entry-point lookup failed: %s", exc)
         return
@@ -86,8 +90,8 @@ def _iter_entry_point_skill_directories() -> Iterator[str]:
             logger.debug("datus.skills entry point %r failed to resolve: %s", getattr(ep, "name", ep), exc)
 
 
-def _entry_point_skill_directories() -> List[str]:
-    return _merge_skill_directories([], _iter_entry_point_skill_directories())
+def _entry_point_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
+    return _merge_skill_directories([], _iter_entry_point_skill_directories(agent_config))
 
 
 def _plugins_system_enabled(agent_config: Optional[Any] = None) -> bool:
@@ -155,7 +159,7 @@ def _adapter_skill_directories(agent_config: Optional[Any] = None) -> List[str]:
     adapters (``datus.skills``), de-duplicated with plugins taking precedence."""
     with _directory_scan_cache():
         directories = _merge_skill_directories([], _plugin_skill_directories(agent_config))
-        return _merge_skill_directories(directories, _entry_point_skill_directories())
+        return _merge_skill_directories(directories, _entry_point_skill_directories(agent_config))
 
 
 def _iter_fallback_skill_directories(agent_config: Optional[Any]) -> Iterator[str]:

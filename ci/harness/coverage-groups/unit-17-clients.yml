@@ -39,7 +39,6 @@ execution:
         - datus/models/base.py
         - datus/models/openai_compatible.py
         - datus/models/litellm_adapter.py
-        - datus/models/sdk_patches.py
         - datus/models/observed_model.py
       targets:
         - tests/unit_tests/api/services/test_session_title_service.py

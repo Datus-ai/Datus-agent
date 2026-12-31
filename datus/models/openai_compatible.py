@@ -19,6 +19,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Union
 
 import httpx
 import litellm
+import openai
 import yaml
 from agents import ModelSettings, Runner, Tool, WebSearchTool
 from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError, RunErrorDetails
@@ -32,6 +33,7 @@ from pydantic import AnyUrl
 
 from datus.configuration.agent_config import ModelConfig
 from datus.models.base import LLMBaseModel
+from datus.models.chat_completions_model import ChatCompletionsDialect, DatusChatCompletionsModel, isolate_chat_headers
 from datus.models.litellm_adapter import (
     LiteLLMAdapter,
     is_official_anthropic_endpoint,
@@ -55,6 +57,7 @@ from datus.utils.image_content import image_result_for_display, redact_image_pay
 from datus.utils.json_utils import to_str
 from datus.utils.loggings import configure_litellm_logging, get_logger
 from datus.utils.resource_utils import read_data_file_text
+from datus.utils.ssl_utils import effective_ssl_verify_for_httpx
 from datus.utils.text_utils import LitellmPlaceholderStreamFilter, strip_litellm_placeholder
 from datus.utils.trace_context import build_trace_span_attributes
 
@@ -228,6 +231,8 @@ def classify_openai_compatible_error(error: Exception) -> tuple[ErrorCode, bool]
         return ErrorCode.MODEL_SSL_CERT_ERROR, False
 
     if isinstance(error, APIError):
+        if getattr(error, "status_code", None) in (408, 504):
+            return ErrorCode.MODEL_TIMEOUT_ERROR, True
         # Handle specific HTTP status codes and error types
         if any(indicator in error_msg for indicator in ["401", "unauthorized", "authentication"]):
             return ErrorCode.MODEL_AUTHENTICATION_ERROR, False
@@ -330,7 +335,6 @@ class OpenAICompatibleModel(LLMBaseModel):
 
         self._request_ssl_verify = self.ssl_verify if not kwargs.get("configure_ssl_env", True) else None
 
-        # Initialize LiteLLM adapter for unified LLM calls
         self.litellm_adapter = LiteLLMAdapter(
             provider=model_config.type,
             model=model_config.model,
@@ -342,6 +346,11 @@ class OpenAICompatibleModel(LLMBaseModel):
             ssl_verify=self._request_ssl_verify,
             max_retries=0 if model_config.max_retry == 1 else None,
         )
+        # Native Chat Completions clients never read LiteLLM's SSL_VERIFY.
+        if self.litellm_adapter.uses_native_chat_completions():
+            self.litellm_adapter.ssl_verify = self.ssl_verify
+        if model_config.type.lower() == "openai":
+            self.base_url = self.litellm_adapter.base_url
 
         # Context for tracing ToDo: replace it with Context object
         self.current_node = None
@@ -359,7 +368,7 @@ class OpenAICompatibleModel(LLMBaseModel):
 
     def _is_official_openai_api(self) -> bool:
         """Return True only for official OpenAI API endpoints."""
-        return is_official_openai_endpoint(self.model_config.type, self.base_url)
+        return self.litellm_adapter._is_official_openai()
 
     def _supports_cache_write_usage(self) -> bool:
         """Return whether provider-reported cache writes are billable here."""
@@ -381,13 +390,22 @@ class OpenAICompatibleModel(LLMBaseModel):
 
     def _model_supports_reasoning(self) -> bool:
         """Use LiteLLM's model metadata to decide whether to send reasoning effort."""
+        adapter = self.litellm_adapter
+        if adapter.uses_native_chat_completions():
+            dialect = ChatCompletionsDialect.from_adapter(adapter)
+            if dialect.provider in {"deepseek", "kimi"}:
+                from datus.models.litellm_adapter import is_known_non_thinking_model
+
+                return not is_known_non_thinking_model(dialect.provider, dialect.model)
+            if dialect.uses_completion_tokens:
+                return True
+            if dialect.provider == "openrouter":
+                return dialect.router_reasoning
         try:
             return bool(litellm.supports_reasoning(model=self.litellm_adapter.litellm_model_name))
         except Exception as e:
             logger.debug(f"litellm.supports_reasoning raised for {self.model_name}: {e}")
-        # Custom OpenAI-compatible endpoints may use model names absent from
-        # LiteLLM's catalog. Keep honoring an explicit /effort choice there;
-        # drop_params still removes unsupported transport parameters.
+        # The transport still filters unsupported parameters for unknown deployments.
         return True
 
     def _default_prompt_cache_key(self, agent_name: str) -> Optional[str]:
@@ -570,7 +588,7 @@ class OpenAICompatibleModel(LLMBaseModel):
         """
         Generate a response from the model with error handling and retry logic.
 
-        Uses LiteLLM for unified provider support and consistent tracing.
+        Uses the routed Chat Completions transport with shared tracing.
 
         Args:
             prompt: The input prompt (string or list of messages)
@@ -584,8 +602,11 @@ class OpenAICompatibleModel(LLMBaseModel):
         if enable_thinking is None:
             enable_thinking = self.model_config.enable_thinking
 
+        if self.litellm_adapter.uses_native_chat_completions() is True:
+            return self._generate_native_chat(prompt, enable_thinking, **kwargs)
+
         def _generate_operation():
-            # Use LiteLLM model name for unified provider support
+            # Keep the qualified name on LiteLLM routes.
             params = {
                 "model": self.litellm_adapter.litellm_model_name,
                 "api_key": self.api_key,
@@ -598,8 +619,6 @@ class OpenAICompatibleModel(LLMBaseModel):
             # Add custom headers for Coding Plan endpoints
             if self.default_headers:
                 params["extra_headers"] = self.default_headers
-
-            routed_provider = getattr(self.litellm_adapter, "provider", "")
 
             # Neither sampling knob is ever sent to Anthropic — see
             # ``_suppresses_sampling_params`` for which providers and why.
@@ -666,94 +685,10 @@ class OpenAICompatibleModel(LLMBaseModel):
             else:
                 messages = [{"role": "user", "content": str(prompt)}]
 
-            observability = get_observability_manager()
-            span_attributes = {
-                "datus.operation": "llm.generate",
-                "langfuse.observation.type": "generation",
-                "datus.model.litellm_name": params["model"],
-                "openinference.span.kind": "LLM",
-                "llm.model_name": self.model_name,
-            }
-            if routed_provider:
-                span_attributes["llm.provider"] = str(routed_provider)
-                span_attributes["llm.system"] = str(routed_provider)
-            if observability.content_enabled("prompts"):
-                span_attributes["input.value"] = json.dumps(observability.redact(messages), default=str)
-                span_attributes["input.mime_type"] = "application/json"
-
-            with (
-                observability.span("llm.generate", span_attributes) as span,
-                ModelCall(
-                    model=self.model_name,
-                    model_impl="litellm",
-                    protocol="chat_completions",
-                    endpoint=params.get("api_base", params.get("base_url")),
-                ) as call,
-            ):
-                call.bind_span(span)
-                # Use LiteLLM for unified provider support
-                uses_completion = "max_completion_tokens" in params or (
-                    hasattr(self, "_uses_completion_tokens_parameter") and self._uses_completion_tokens_parameter()
-                )
-                effective = self.check_request(
-                    {**params, "messages": messages}, "max_completion_tokens" if uses_completion else "max_tokens"
-                )
-                call.request(effective)
-                response = litellm.completion(**effective)
-                call.response(response)
-                message = response.choices[0].message
-                content = strip_litellm_placeholder(message.content)
-
-                # Handle reasoning content for reasoning models (DeepSeek R1, OpenAI O-series)
-                reasoning_content = None
-                if enable_thinking:
-                    if hasattr(message, "reasoning_content") and message.reasoning_content:
-                        reasoning_content = message.reasoning_content
-                        # If main content is empty but reasoning_content exists, use reasoning_content
-                        if not content or content.strip() == "":
-                            content = reasoning_content
-                        logger.debug(f"Found reasoning_content: {reasoning_content[:100]}...")
-
-                final_content = content or ""
-
-                if hasattr(self, "_save_llm_trace"):
-                    self._save_llm_trace(messages, final_content, reasoning_content)
-
-                # Extract usage information for LangSmith tracking
-                usage_info = {}
-                if hasattr(response, "usage") and response.usage:
-                    usage_info = {
-                        "input_tokens": getattr(response.usage, "prompt_tokens", 0),
-                        "output_tokens": getattr(response.usage, "completion_tokens", 0),
-                        "total_tokens": getattr(response.usage, "total_tokens", 0),
-                    }
-                    logger.debug(f"Token usage: {usage_info}")
-
-                finish_reason = response.choices[0].finish_reason if response.choices else None
-                response_model = response.model if hasattr(response, "model") else self.model_name
-                _set_observability_span_attribute(span, "llm.finish_reason", finish_reason)
-                _set_observability_span_attribute(span, "llm.model_name", response_model)
-                _set_observability_span_attribute(span, "llm.token_count.prompt", usage_info.get("input_tokens"))
-                _set_observability_span_attribute(span, "llm.token_count.completion", usage_info.get("output_tokens"))
-                _set_observability_span_attribute(span, "llm.token_count.total", usage_info.get("total_tokens"))
-                if observability.content_enabled("responses"):
-                    _set_observability_span_attribute(span, "output.value", to_str(observability.redact(final_content)))
-                    _set_observability_span_attribute(span, "output.mime_type", "text/plain")
-                if reasoning_content and observability.content_enabled("reasoning"):
-                    _set_observability_span_attribute(
-                        span, "datus.llm.reasoning", to_str(observability.redact(reasoning_content))
-                    )
-
-                # Return structured data for LangSmith to capture
-                return {
-                    "content": final_content or "",
-                    "usage": usage_info,
-                    "model": self.model_name,
-                    "response_metadata": {
-                        "finish_reason": finish_reason,
-                        "model": response_model,
-                    },
-                }
+            uses_completion = "max_completion_tokens" in params or (
+                hasattr(self, "_uses_completion_tokens_parameter") and self._uses_completion_tokens_parameter()
+            )
+            return self._chat_generation(params, messages, enable_thinking, uses_completion)
 
         result = self._with_retry(_generate_operation, "text generation")
 
@@ -761,6 +696,135 @@ class OpenAICompatibleModel(LLMBaseModel):
         if isinstance(result, dict):
             return result.get("content", "")
         return result
+
+    def _generate_native_chat(self, prompt: Any, enable_thinking: bool, **kwargs: Any) -> str:
+        dialect = ChatCompletionsDialect.from_adapter(self.litellm_adapter)
+        messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": str(prompt)}]
+        for key, default in (("temperature", 0.7), ("top_p", 1.0)):
+            value = getattr(self.model_config, key)
+            kwargs.setdefault(key, value if value is not None else default)
+        kwargs.setdefault("reasoning_effort", self.litellm_adapter.reasoning_effort_level)
+        params = dialect.prepare_request({**kwargs, "messages": messages})
+        messages = params.pop("messages")
+        uses_completion = dialect.uses_completion_tokens or "max_completion_tokens" in params
+        # Keyless endpoints require an explicit per-request opt-out in the SDK.
+        if not self.api_key and "authorization" not in httpx.Headers(self.default_headers):
+            params["extra_headers"] = {"Authorization": openai.omit, **(params.get("extra_headers") or {})}
+        verify = effective_ssl_verify_for_httpx(self.ssl_verify)
+        with openai.OpenAI(
+            api_key=self.api_key or "",
+            _enforce_credentials=bool(self.api_key),
+            base_url=dialect.base_url,
+            default_headers=self.default_headers,
+            http_client=httpx.Client(verify=verify) if verify is not None else None,
+            max_retries=0,
+        ) as client:
+            isolate_chat_headers(client, self.default_headers)
+            result = self._with_retry(
+                lambda: self._chat_generation(params, messages, enable_thinking, uses_completion, client),
+                "text generation",
+            )
+            return result["content"]
+
+    def _chat_generation(
+        self,
+        params: dict,
+        messages: list,
+        enable_thinking: bool,
+        uses_completion: bool,
+        client: openai.OpenAI | None = None,
+    ) -> dict:
+        """Run one checked attempt with the same tracing and output contract on both transports."""
+        routed_provider = self.litellm_adapter.provider
+        observability = get_observability_manager()
+        span_attributes = {
+            "datus.operation": "llm.generate",
+            "langfuse.observation.type": "generation",
+            "datus.model.litellm_name": self.litellm_adapter.litellm_model_name,
+            "openinference.span.kind": "LLM",
+            "llm.model_name": self.model_name,
+        }
+        if routed_provider:
+            span_attributes["llm.provider"] = str(routed_provider)
+            span_attributes["llm.system"] = str(routed_provider)
+        if observability.content_enabled("prompts"):
+            span_attributes["input.value"] = json.dumps(observability.redact(messages), default=str)
+            span_attributes["input.mime_type"] = "application/json"
+
+        with (
+            observability.span("llm.generate", span_attributes) as span,
+            ModelCall(
+                model=self.model_name,
+                model_impl="openai_chat_completions" if client else "litellm",
+                protocol="chat_completions",
+                endpoint=client.base_url if client else params.get("api_base", params.get("base_url")),
+            ) as call,
+        ):
+            call.bind_span(span)
+            effective = self.check_request(
+                {**params, "messages": messages}, "max_completion_tokens" if uses_completion else "max_tokens"
+            )
+            call.request(effective)
+            if client:
+                raw = client.chat.completions.with_raw_response.create(**effective)
+                call.response(raw)
+                response = raw.parse()
+            else:
+                response = litellm.completion(**effective)
+            call.response(response)
+            message = response.choices[0].message
+            content = strip_litellm_placeholder(message.content)
+
+            # Handle reasoning content for reasoning models (DeepSeek R1, OpenAI O-series)
+            reasoning_content = None
+            if enable_thinking:
+                if hasattr(message, "reasoning_content") and message.reasoning_content:
+                    reasoning_content = message.reasoning_content
+                    # If main content is empty but reasoning_content exists, use reasoning_content
+                    if not content or content.strip() == "":
+                        content = reasoning_content
+                    logger.debug(f"Found reasoning_content: {reasoning_content[:100]}...")
+
+            final_content = content or ""
+
+            if hasattr(self, "_save_llm_trace"):
+                self._save_llm_trace(messages, final_content, reasoning_content)
+
+            # Extract usage information for LangSmith tracking
+            usage_info = {}
+            if hasattr(response, "usage") and response.usage:
+                usage_info = {
+                    "input_tokens": getattr(response.usage, "prompt_tokens", 0),
+                    "output_tokens": getattr(response.usage, "completion_tokens", 0),
+                    "total_tokens": getattr(response.usage, "total_tokens", 0),
+                }
+                logger.debug(f"Token usage: {usage_info}")
+
+            finish_reason = response.choices[0].finish_reason if response.choices else None
+            response_model = response.model if hasattr(response, "model") else self.model_name
+            _set_observability_span_attribute(span, "llm.finish_reason", finish_reason)
+            _set_observability_span_attribute(span, "llm.model_name", response_model)
+            _set_observability_span_attribute(span, "llm.token_count.prompt", usage_info.get("input_tokens"))
+            _set_observability_span_attribute(span, "llm.token_count.completion", usage_info.get("output_tokens"))
+            _set_observability_span_attribute(span, "llm.token_count.total", usage_info.get("total_tokens"))
+            if observability.content_enabled("responses"):
+                _set_observability_span_attribute(span, "output.value", to_str(observability.redact(final_content)))
+                _set_observability_span_attribute(span, "output.mime_type", "text/plain")
+            if reasoning_content and observability.content_enabled("reasoning"):
+                _set_observability_span_attribute(
+                    span, "datus.llm.reasoning", to_str(observability.redact(reasoning_content))
+                )
+
+            # Return structured data for LangSmith to capture
+            return {
+                "content": final_content or "",
+                "usage": usage_info,
+                "model": self.model_name,
+                "response_metadata": {
+                    "finish_reason": finish_reason,
+                    "model": response_model,
+                },
+            }
 
     def generate_with_json_output(self, prompt: Any, **kwargs) -> Dict:
         """
@@ -876,13 +940,16 @@ class OpenAICompatibleModel(LLMBaseModel):
         from datus.models.request_capacity import guard_request
         from datus.models.summary_chunks import summary_input
 
-        agent = self._build_agent(instruction, str, True, {}, [], max_tokens=output_tokens)
+        if self.litellm_adapter.uses_native_chat_completions():
+            transport = ChatCompletionsDialect.from_adapter(self.litellm_adapter)
+            settings = self._model_settings("default_agent", output_tokens, [])
+        else:
+            agent = self._build_agent(instruction, str, True, {}, [], max_tokens=output_tokens)
+            transport, settings = agent.model, agent.model_settings
         capacity = self.request_capacity()
 
         def check(items: List[Any]) -> int:
-            payload = agent.model.capacity_payload(
-                instruction, summary_input(items, prompt), agent.model_settings, [], None, []
-            )
+            payload = transport.capacity_payload(instruction, summary_input(items, prompt), settings, [], None, [])
             return guard_request(capacity, payload)
 
         return check
@@ -1038,13 +1105,15 @@ class OpenAICompatibleModel(LLMBaseModel):
                 f"Wrapped output_type with AgentOutputSchema: type={output_type.__name__}, strict={strict_json_schema}"
             )
 
-        litellm_model = self.litellm_adapter.get_agents_sdk_model()
-        litellm_model._datus_capacity = self.request_capacity()
-        litellm_model.request_ssl_verify = getattr(self, "_request_ssl_verify", None)
+        settings = self._model_settings(agent_name, max_tokens, tools)
+        sdk_model = self.litellm_adapter.get_agents_sdk_model()
+        sdk_model._datus_capacity = self.request_capacity()
         max_retry = getattr(self.model_config, "max_retry", 3)
-        litellm_model.request_max_retries = 0 if max_retry == 1 else None
-        litellm_model.empty_stream_attempts = max_retry
-        litellm_model.empty_stream_retry_interval = getattr(self.model_config, "retry_interval", 2.0)
+        if isinstance(sdk_model, DatusLitellmModel):
+            sdk_model.request_ssl_verify = self._request_ssl_verify
+            sdk_model.request_max_retries = 0 if max_retry == 1 else None
+        sdk_model.empty_stream_attempts = max_retry
+        sdk_model.empty_stream_retry_interval = getattr(self.model_config, "retry_interval", 2.0)
 
         # DeepSeek requires "json" keyword in prompt for JSON mode
         final_instruction = instruction
@@ -1057,9 +1126,21 @@ class OpenAICompatibleModel(LLMBaseModel):
             "name": agent_name,
             "instructions": final_instruction,
             "output_type": actual_output_type,
-            "model": litellm_model,
+            "model": sdk_model,
+            "model_settings": settings,
         }
 
+        if connected_servers:
+            agent_kwargs["mcp_servers"] = list(connected_servers.values())
+
+        if tools:
+            agent_kwargs["tools"] = tools
+
+        agent_kwargs["hooks"] = observe_tool_hooks(hooks)
+
+        return Agent(**agent_kwargs)
+
+    def _model_settings(self, agent_name: str, max_tokens: int | None, tools: list | None) -> ModelSettings:
         # Build ModelSettings with provider-specific configurations
         model_settings_kwargs = {"include_usage": True}
 
@@ -1104,9 +1185,9 @@ class OpenAICompatibleModel(LLMBaseModel):
                 )
 
         if self.litellm_adapter.provider == "deepseek" and effort == "none":
-            # Preserve explicit off after LiteLLM maps it to thinking.disabled,
+            # Preserve explicit off when the dialect maps it to thinking.disabled,
             # so gateways cannot inject a contradictory default effort.
-            model_settings_kwargs.setdefault("extra_args", {})["extra_body"] = {"reasoning_effort": "none"}
+            model_settings_kwargs["extra_body"] = {"reasoning_effort": "none"}
 
         prompt_cache_retention = self._default_prompt_cache_retention()
         if prompt_cache_retention:
@@ -1126,17 +1207,7 @@ class OpenAICompatibleModel(LLMBaseModel):
                 existing_include.append("web_search_call.action.sources")
             model_settings_kwargs["response_include"] = existing_include
 
-        agent_kwargs["model_settings"] = ModelSettings(**model_settings_kwargs)
-
-        if connected_servers:
-            agent_kwargs["mcp_servers"] = list(connected_servers.values())
-
-        if tools:
-            agent_kwargs["tools"] = tools
-
-        agent_kwargs["hooks"] = observe_tool_hooks(hooks)
-
-        return Agent(**agent_kwargs)
+        return ModelSettings(**model_settings_kwargs)
 
     async def _generate_with_tools_internal(
         self,
@@ -1361,7 +1432,7 @@ class OpenAICompatibleModel(LLMBaseModel):
                     ) from e
 
                 # _build_agent creates a fresh transport for each streaming run.
-                if isinstance(getattr(agent, "model", None), DatusLitellmModel):
+                if isinstance(getattr(agent, "model", None), (DatusLitellmModel, DatusChatCompletionsModel)):
                     agent.model.run_usage = result.context_wrapper.usage
 
                 await tool_streams.enter_async_context(

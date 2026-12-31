@@ -2,6 +2,7 @@ execution:
   unit_rules:
     - id: leaf-models-litellm-model
       paths:
+        - datus/models/chat_completions_model.py
         - datus/models/litellm_model.py
         - datus/models/responses_model.py
         - datus/models/tool_result_stream.py

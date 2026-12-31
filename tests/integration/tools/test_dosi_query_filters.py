@@ -137,7 +137,7 @@ def test_business_verification_compares_explicit_window_queries_without_changing
             {**base, "reference_sql": "DELETE FROM main.activity_scores", "query": {"dimensions": PRODUCT_ITEM}},
         ]
     )
-    assert result.success, result.error
+    assert result.success == 1, result.error
     full_population, changed_population, scoped_population, refused_write = result.result["checks"]
     assert full_population["status"] == "passed" and full_population["reference_groups"] == 2
     assert changed_population["status"] == "failed" and changed_population["value_differences"] == 2
@@ -330,7 +330,7 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
         goal="Scores by item",
         hypothesis="Only selected items appear",
     )
-    assert saved.success, saved.error
+    assert saved.success == 1, saved.error
     actual = json.loads((tools.queries_dir / "scores.json").read_text(encoding="utf-8"))
     direct = _rows(
         query_tool,
@@ -357,11 +357,12 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
 ):
     """An artifact-only viewer has no Studio files or subject index."""
     import hashlib
+    from contextvars import ContextVar
 
     from datus.api.models.base_models import Result
     from datus.api.services.dashboard_service import DashboardService
     from datus.schemas.metric_artifact_query import MetricQueryFile
-    from datus.tools.func_tool import DashboardArtifactTools
+    from datus.tools.func_tool import DashboardArtifactTools, metric_artifact_tools
     from datus.utils.async_utils import run_async
     from datus.utils.metric_artifact_models import resolve_metric_query_snapshot
 
@@ -451,8 +452,21 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
 
     viewer.current_datasource = "window_filters"
 
+    # The request context established at version resolution must reach the
+    # actual Dosi query even when execution moves to the dashboard pool.
+    viewer_version = ContextVar("viewer_version")
+    observed_versions = []
+    execute = metric_artifact_tools.execute_published_metric_query
+
+    def observe_execution(*args, **kwargs):
+        observed_versions.append(viewer_version.get())
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(metric_artifact_tools, "execute_published_metric_query", observe_execution)
+
     async def loader(version):
         assert version == 3
+        viewer_version.set(version)
         return Result(success=True, data=(recipe, meta))
 
     with patch("datus.tools.func_tool.semantic_tools.MetricRAG"):
@@ -467,6 +481,7 @@ def test_standalone_published_metric_uses_frozen_model_after_studio_model_change
             )
         )
     assert result.success is True, result.errorMessage
+    assert observed_versions == [3]
     assert result.data.rows == [{"product": row["product"], "score_total": float(row["score_total"])} for row in direct]
     assert result.data.source == {"kind": "metric", "metric": ref}
     assert [column.name for column in result.data.columns] == ["product", "score_total"]

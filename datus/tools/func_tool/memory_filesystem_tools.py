@@ -24,6 +24,13 @@ from wcmatch import glob as wc_glob
 
 from datus.tools import BaseTool
 from datus.tools.func_tool import FuncToolResult
+from datus.tools.func_tool._grep import (
+    _DEFAULT_GREP_FILE_SIZE,
+    _MAX_GREP_MATCHES,
+    _grep_matches,
+    _grep_size_error,
+    _record_large_file,
+)
 from datus.tools.registry.contracts import tool_contract
 from datus.utils.loggings import get_logger
 
@@ -34,7 +41,20 @@ logger = get_logger(__name__)
 # whether they're on disk or in memory.
 _MAX_READ_BYTES = 200 * 1024
 _MAX_GLOB_RESULTS = 200
-_MAX_GREP_MATCHES = 100
+
+
+def _exceeds_grep_limit(body: str, limit: int) -> bool:
+    """Only count UTF-8 bytes when the character count alone is inconclusive."""
+    if len(body) > limit:
+        return True
+    if len(body) * 4 <= limit or body.isascii():
+        return False
+    chunk_size = 64 * 1024
+    for start in range(0, len(body), chunk_size):
+        limit -= len(body[start : start + chunk_size].encode("utf-8"))
+        if limit < 0:
+            return True
+    return False
 
 
 class MemoryFilesystemFuncTool(BaseTool):
@@ -211,12 +231,12 @@ class MemoryFilesystemFuncTool(BaseTool):
         case_sensitive: bool = True,
     ) -> FuncToolResult:
         """
-        Search bundle file contents using a regular expression.
+        Search a bundle file or directory by regex. Files over 100 MiB fail when targeted
+        directly and are counted with sample paths when skipped in a directory search.
 
         Args:
             pattern: Python regex applied per line.
-            path: Subdirectory to scope the search to. ``"."`` is the bundle
-                root.
+            path: File or subdirectory to search. ``"."`` is the bundle root.
             include: Optional glob filter on file names (e.g. ``"*.sql"``).
             case_sensitive: Whether the regex is case-sensitive.
 
@@ -232,10 +252,9 @@ class MemoryFilesystemFuncTool(BaseTool):
                 return FuncToolResult(success=0, error=f"Invalid regex pattern: {exc}")
 
             prefix = self._normalize_dir(path)
-            scoped = list(self._scoped_paths(prefix))
-
+            result: dict = {}
             matches: List[dict] = []
-            for full_key in scoped:
+            for full_key in self._scoped_paths(prefix):
                 if include:
                     name = full_key.rsplit("/", 1)[-1]
                     try:
@@ -246,24 +265,18 @@ class MemoryFilesystemFuncTool(BaseTool):
                             continue
 
                 body = self._files[full_key]
-                if len(body.encode("utf-8")) > _MAX_READ_BYTES:
+                if _exceeds_grep_limit(body, _DEFAULT_GREP_FILE_SIZE):
+                    if full_key == prefix:
+                        return FuncToolResult(success=0, error=_grep_size_error(full_key, _DEFAULT_GREP_FILE_SIZE))
+                    _record_large_file(result, full_key)
                     continue
-                # Same overshoot-by-one strategy as ``glob`` so a bundle
-                # with exactly ``_MAX_GREP_MATCHES`` hits isn't falsely
-                # flagged truncated. We break inside the line loop AND
-                # the outer loop once the overshoot is reached.
-                for line_num, line in enumerate(body.split("\n"), start=1):
-                    if compiled.search(line):
-                        matches.append({"file": full_key, "line": line_num, "content": line.rstrip()})
-                        if len(matches) > _MAX_GREP_MATCHES:
-                            break
+                matches.extend(_grep_matches((body,), compiled, full_key, _MAX_GREP_MATCHES + 1 - len(matches)))
                 if len(matches) > _MAX_GREP_MATCHES:
                     break
 
-            truncated = len(matches) > _MAX_GREP_MATCHES
-            if truncated:
-                matches = matches[:_MAX_GREP_MATCHES]
-            return FuncToolResult(result={"matches": matches, "truncated": truncated})
+            result["truncated"] = len(matches) > _MAX_GREP_MATCHES
+            result["matches"] = matches[:_MAX_GREP_MATCHES]
+            return FuncToolResult(result=result)
         except Exception as exc:
             logger.exception(f"MemoryFilesystemFuncTool.grep failed for {pattern} in {path}")
             return FuncToolResult(success=0, error=str(exc))

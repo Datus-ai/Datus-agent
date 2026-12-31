@@ -2760,6 +2760,8 @@ class TestDBFuncToolExecuteSql:
             result = tool.execute_sql(sql)
             assert result.success == 1, result.error
             assert result.result["original_rows"] == row_count
+            assert result.row_count == row_count
+            assert result.query_id != tool.execute_sql(sql).query_id
             rows = list(csv.DictReader(StringIO(result.result["compressed_data"])))
             if row_count == 35:
                 assert result.result["compression_type"] == "none"

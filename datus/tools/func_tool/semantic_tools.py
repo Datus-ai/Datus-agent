@@ -40,6 +40,7 @@ from datus.tools.db_impersonation import (
 )
 from datus.tools.func_tool.base import (
     FuncToolResult,
+    QueryToolResult,
     normalize_null,
     tool_schema,
     trans_to_function_tool,
@@ -1501,6 +1502,14 @@ class SemanticTools:
                 normalized["schema"] = normalized["schema_name"]
         return normalized
 
+    def invalidate_runtime(self) -> None:
+        """Discard runtime and paging state when the visible model set changes."""
+        self._runtime = None
+        self._runtime_context_key = None
+        self._runtime_load_error = None
+        self._query_metrics_result_cache.clear()
+        self._evicted_query_metrics_scopes.clear()
+
     def set_runtime_db_context(self, runtime_db_context: Optional[Mapping[str, Any]]) -> None:
         """Set a static runtime DB context and invalidate any runtime built for the old context."""
         normalized = self._normalize_runtime_db_context(runtime_db_context)
@@ -2715,6 +2724,7 @@ class SemanticTools:
                 return scope_error
             if not dry_run:
                 metadata = dict(result.metadata or {})
+                definitions = metadata.pop("_metric_definitions", {})
                 notes = self._query_hints(runtime, runtime_query_kwargs, result)
                 scope_error = self._query_scope_error(metrics, authorized_scope)
                 if scope_error is not None:
@@ -2731,10 +2741,12 @@ class SemanticTools:
                     execution_datasource=datasource,
                 )
                 if result_page_size is not None:
-                    return self._query_result_page(cached_id, 0, result_page_size)
-                return FuncToolResult(
-                    execution_context=execution_context,
-                    result=self._render_query_result(
+                    page = self._query_result_page(cached_id, 0, result_page_size)
+                    if not page.success:
+                        return page
+                    text = page.result
+                else:
+                    text = self._render_query_result(
                         cached_id,
                         list(result.columns),
                         result.data,
@@ -2742,8 +2754,18 @@ class SemanticTools:
                         notes=notes,
                         outputs=metadata.get("outputs"),
                         execution_info=metadata.get("execution_info"),
-                    ),
+                    )
+                response = QueryToolResult(
+                    result=text,
+                    execution_context=execution_context,
+                    row_count=self._query_data_row_count(result.data),
+                    metric_definitions=definitions,
                 )
+                scope_error = self._query_scope_error(metrics, authorized_scope)
+                if scope_error is not None:
+                    self._query_metrics_result_cache.pop(cached_id, None)
+                    return scope_error
+                return response
 
             # A dry run keeps its structure: the compiled SQL and the warehouse
             # check are read by code (publish evidence, the Hub preview) as well.

@@ -4,13 +4,10 @@
 """Output limits reach direct, Chat Completions and Responses API requests."""
 
 import json
-from unittest.mock import patch
 
 import httpx
-import litellm
 import pytest
 from agents import RunConfig
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 from datus.configuration.agent_config import ModelConfig
 from datus.models.openai_model import OpenAIModel
@@ -23,7 +20,9 @@ pytestmark = pytest.mark.component
 @pytest.mark.parametrize("configured_limit", [None, 1024], ids=["automatic", "configured"])
 @pytest.mark.parametrize("output_limit", [None, 512, 4000], ids=["default", "override", "summary"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_real_sdk_wire_request_sends_output_limit(monkeypatch, configured_limit, output_limit, streaming):
+async def test_real_sdk_wire_request_sends_output_limit(
+    monkeypatch, chat_http, configured_limit, output_limit, streaming
+):
     from datus.cli import provider_model_catalog as catalog
 
     monkeypatch.setattr(
@@ -72,37 +71,32 @@ async def test_real_sdk_wire_request_sends_output_limit(monkeypatch, configured_
         )
     )
     monkeypatch.setattr(model, "_build_run_config", lambda **kwargs: RunConfig(tracing_disabled=True))
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(litellm, "aclient_session", client)
-        monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", type(litellm.in_memory_llm_clients_cache)())
-        try:
-            if streaming:
-                actions = [
-                    action
-                    async for action in model.generate_with_tools_stream(
-                        "Review.", action_history_manager=ActionHistoryManager(), max_tokens=output_limit
-                    )
-                ]
-                assert any(a.output and a.output.get("raw_output") == "Reviewed." for a in actions)
-            elif output_limit == 4000:
-                result = await model.summarize_items(
-                    [{"role": "user", "content": "Earlier project findings."}],
-                    instruction="Summarize the project context.",
-                    prompt="Keep the findings needed to continue.",
-                    max_tokens=4000,
-                )
-                assert result["content"] == "Reviewed."
-            else:
-                assert (await model.generate_with_tools("Review.", max_tokens=output_limit))["content"] == "Reviewed."
-        finally:
-            await GLOBAL_LOGGING_WORKER.stop()
+    chat_http.handler = respond
+    if streaming:
+        actions = [
+            action
+            async for action in model.generate_with_tools_stream(
+                "Review.", action_history_manager=ActionHistoryManager(), max_tokens=output_limit
+            )
+        ]
+        assert any(a.output and a.output.get("raw_output") == "Reviewed." for a in actions)
+    elif output_limit == 4000:
+        result = await model.summarize_items(
+            [{"role": "user", "content": "Earlier project findings."}],
+            instruction="Summarize the project context.",
+            prompt="Keep the findings needed to continue.",
+            max_tokens=4000,
+        )
+        assert result["content"] == "Reviewed."
+    else:
+        assert (await model.generate_with_tools("Review.", max_tokens=output_limit))["content"] == "Reviewed."
     assert len(requests) == 1
     default_limit = configured_limit or 8192
     assert requests[0]["max_tokens"] == (default_limit if output_limit is None else output_limit)
     assert model.request_capacity().default_output == default_limit
 
 
-def test_direct_generation_sends_explicit_output_limit():
+def test_direct_generation_sends_explicit_output_limit(chat_http):
     model = OpenAIModel(
         ModelConfig(
             type="openai",
@@ -112,13 +106,9 @@ def test_direct_generation_sends_explicit_output_limit():
             max_tokens=1024,
         )
     )
-    response = litellm.ModelResponse(
-        model="private-deployment",
-        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Reviewed."}}],
-    )
-    with patch("litellm.completion", return_value=response) as send:
-        assert model.generate("Review.", max_tokens=512) == "Reviewed."
-    assert send.call_args.kwargs["max_tokens"] == 512
+    chat_http.content = "Reviewed."
+    assert model.generate("Review.", max_tokens=512) == "Reviewed."
+    assert chat_http.bodies[0]["max_tokens"] == 512
     assert model.request_capacity().default_output == 1024
 
 

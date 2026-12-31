@@ -467,3 +467,158 @@ def test_inline_mapping_models_skips_unreadable_and_non_mapping_files(tmp_path):
     assert [(m["semantic_model_name"], m["mapping_file"]) for m in found] == [
         ("northstar", "subject/ontology/northstar.mapping.yaml")
     ]
+
+
+@pytest.fixture
+def deletion_inventory(tmp_path):
+    config = _osi_config(tmp_path)
+    model = _write_osi_model(tmp_path, "orders.yml", "sales", [])
+    directory = tmp_path / "subject/ontology"
+    directory.mkdir()
+    config.path_manager.ontology_dir = directory
+    return config, model, directory / "business.yaml"
+
+
+def _mapping(ref):
+    return {"semantic_model_ref": ref, "concept_mappings": [], "ontology_ref": {"name": "business"}}
+
+
+@pytest.mark.parametrize(
+    "ref,name,blocked",
+    [
+        ({"iri": "../semantic_models/warehouse/orders.yml", "name": "other"}, "sales", True),
+        ({"name": "sales"}, "sales", True),
+        ({"name": "sales"}, "", True),
+        ({"name": "other"}, "sales", False),
+        ({"name": "sales", "document": {"name": "sales", "datasets": []}}, "sales", False),
+        ({"name": "sales", "iri": "../semantic_models/warehouse/missing.yml"}, "sales", True),
+        ({"name": "sales", "iri": "https://example.org/model"}, "sales", True),
+    ],
+)
+def test_model_deletion_resolves_mapping_identity(deletion_inventory, ref, name, blocked):
+    config, target, mapping = deletion_inventory
+    mapping.write_text(yaml.safe_dump(_mapping(ref)))
+    check = semantic_authoring.find_semantic_model_references(config, target, name)
+    assert check.blocked is blocked
+    assert check.referencing_documents == (["subject/ontology/business.yaml"] if blocked else [])
+    assert check.unreadable_documents == []
+
+
+def test_model_deletion_accepts_valid_embedded_documents(deletion_inventory):
+    config, target, mapping = deletion_inventory
+    doc = _mapping({"document": {"name": "sales", "datasets": []}})
+    doc["ontology_ref"] = {"document": {"ontology": [{"name": "Order"}]}}
+    mapping.write_text(yaml.safe_dump(doc))
+    assert not semantic_authoring.find_semantic_model_references(config, target, "sales").blocked
+
+
+def test_model_deletion_requires_authorized_foreign_model(deletion_inventory, monkeypatch):
+    config, target, mapping = deletion_inventory
+    foreign = target.parents[1] / "crm/sales.yaml"
+    foreign.parent.mkdir()
+    mapping.write_text(yaml.safe_dump(_mapping({"name": "sales", "iri": "../semantic_models/crm/sales.yaml"})))
+    foreign.write_text("name: sales\ndatasets: []")
+    assert not semantic_authoring.find_semantic_model_references(config, target, "sales").blocked
+    foreign.write_text("name: sales\nontology: []")
+    assert semantic_authoring.find_semantic_model_references(config, target, "sales").blocked
+    foreign.write_text("name: sales\ndatasets: []")
+    original = type(foreign).is_file
+
+    def check_access(path):
+        if path == foreign:
+            pytest.fail("Inspected an unauthorized model")
+        return original(path)
+
+    monkeypatch.setattr(type(foreign), "is_file", check_access)
+    check = semantic_authoring.find_semantic_model_references(
+        config, target, "sales", path_allowed=lambda p: p != foreign
+    )
+    assert check.referencing_documents == ["subject/ontology/business.yaml"]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        None,
+        [],
+        {"other": 1},
+        {"ontology": {}},
+        {"ontology": [None]},
+        {"ontology": ["bad"]},
+        {"concept_mappings": []},
+        {"ontology_ref": {}},
+        {"semantic_model_ref": {"name": "other"}},
+        _mapping({}),
+        _mapping("model"),
+        _mapping({"name": " "}),
+        _mapping({"name": 5}),
+        _mapping({"iri": 5}),
+        _mapping({"iri": ""}),
+        _mapping({"document": []}),
+        _mapping({"document": {}, "iri": "other.yml"}),
+        _mapping({"document": {"name": "other"}}),
+        _mapping({"document": {"name": "other", "datasets": "bad"}}),
+        _mapping({"document": {"datasets": []}}),
+        _mapping({"document": {"name": " ", "datasets": []}}),
+        _mapping({"document": {"name": "other", "datasets": [], "ontology_ref": {}}}),
+        _mapping({"document": {"name": "other", "datasets": [], "ontology": []}}),
+        {**_mapping({"name": "other"}), "ontology_ref": {"document": {"ontology": [None]}}},
+        {**_mapping({"name": "other"}), "ontology_ref": {"document": {"ontology": [], "concept_mappings": []}}},
+        {**_mapping({"name": "other"}), "ontology_ref": "bad"},
+        {**_mapping({"name": "other"}), "concept_mappings": {}},
+    ],
+)
+def test_model_deletion_blocks_incomplete_inventory(deletion_inventory, doc):
+    config, target, mapping = deletion_inventory
+    mapping.write_text(yaml.safe_dump(doc))
+    check = semantic_authoring.find_semantic_model_references(config, target, "sales")
+    assert check.unreadable_documents == ["subject/ontology/business.yaml"]
+
+
+@pytest.mark.parametrize(
+    "location,filename,body,blocked",
+    [
+        ("project", "orders.yaml", "ontology: []", True),
+        ("project", "orders.ontology.yml", "ontology: []", True),
+        ("local", "sales.json", '{"ontology":[]}', True),
+        ("local", "other.json", "ontology: []", True),
+        ("sibling", "sales.ontology.yaml", "broken: [", True),
+        ("sibling", "orders.ontology.json", "broken", True),
+        ("sibling", "orders.yaml", "ontology: []", True),
+        ("sibling", "sales.yaml", "invalid: [", False),
+        ("sibling", "other.yml", "invalid: [", False),
+        ("sibling", "other.yml", "ontology: []", False),
+    ],
+)
+def test_model_deletion_checks_paired_ontologies(deletion_inventory, location, filename, body, blocked):
+    config, target, mapping = deletion_inventory
+    directory = {"project": mapping.parent, "local": target.parent / "ontology", "sibling": target.parent}[location]
+    directory.mkdir(exist_ok=True)
+    candidate = directory / filename
+    candidate.write_text(body)
+    check = semantic_authoring.find_semantic_model_references(config, target, "sales")
+    assert check.blocked is blocked
+    assert check.unreadable_documents + check.referencing_documents == (
+        [candidate.relative_to(config.project_root).as_posix()] if blocked else []
+    )
+
+
+@pytest.mark.parametrize("failure", ["file", "directory"])
+def test_model_deletion_cannot_ignore_io_failures(deletion_inventory, monkeypatch, failure):
+    config, target, mapping = deletion_inventory
+    mapping.write_text("ontology: []")
+    owner, operation, denied = (
+        (type(mapping), "read_text", mapping)
+        if failure == "file"
+        else (semantic_authoring.os, "scandir", mapping.parent)
+    )
+    original = getattr(owner, operation)
+
+    def fail(path, *args, **kwargs):
+        if path == denied:
+            raise PermissionError("denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(owner, operation, fail)
+    check = semantic_authoring.find_semantic_model_references(config, target, "sales")
+    assert check.unreadable_documents == [denied.relative_to(config.project_root).as_posix()]

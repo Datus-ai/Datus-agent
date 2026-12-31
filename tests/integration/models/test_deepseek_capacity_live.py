@@ -172,6 +172,7 @@ def test_long_input_and_automatic_compaction(tmp_path, monkeypatch, request):
         checked = [c for c in calls if "capacity_input_tokens" in c]
         # The local estimate leans high; the provider's own count is what must fit.
         assert checked and all(c["input_tokens"] <= c["capacity_input_limit"] for c in checked)
+        assert calls and all(c.get("model_impl") == "openai_chat_completions" for c in calls)
         assert not any(c.get("error_type") for c in calls)
     finally:
         report["elapsed_seconds"] = round(time.monotonic() - started, 2)

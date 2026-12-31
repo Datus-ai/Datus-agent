@@ -70,7 +70,13 @@ from datus.tools.db_tools.database_import import (
 from datus.tools.db_tools.datasource_plan import DatasourcePlanError, plan_from_ddl
 from datus.tools.db_tools.datasource_quality import QualityChecker, summarize
 from datus.tools.db_tools.db_manager import DBManager, db_manager_instance
-from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, trans_to_function_tool, write_back_tool_args
+from datus.tools.func_tool.base import (
+    FuncToolResult,
+    QueryToolResult,
+    parse_tool_args,
+    trans_to_function_tool,
+    write_back_tool_args,
+)
 from datus.tools.func_tool.bulk_query_tools import BulkQueryTools
 from datus.tools.read_observer import ReadObservation, notify_read
 from datus.tools.registry.contracts import tool_contract
@@ -2445,7 +2451,8 @@ class DBFuncTool(BulkQueryTools):
     ) -> FuncToolResult:
         """
         List visible tables, views, and materialized views within scope.
-        Prefer this over SHOW TABLES or system-catalog queries.
+        Prefer this over SHOW TABLES or system-catalog queries such as `duckdb_tables()` or
+        `duckdb_views()`. Each object's `type` identifies it directly. View discovery is best-effort.
 
         A paginated `result` has the shape `{"items": [...], "total": int, "has_more": bool,
         "extra": {"snapshot_id": str, "offset": int, "returned": int, "next_offset": int | None}}`.
@@ -2569,7 +2576,8 @@ class DBFuncTool(BulkQueryTools):
         """
         Fetch all columns reported by the connector for a known table within scope (names, types, comments,
         and semantic model metadata when available) without SQL preview compression.
-        Prefer this over DESCRIBE or system-catalog queries.
+        Prefer this over DESCRIBE or system-catalog queries such as `information_schema.columns`
+        for column types and comments.
 
         Args:
             table_name: Table identifier to describe.
@@ -3759,10 +3767,11 @@ class DBFuncTool(BulkQueryTools):
                         preview_options["token_threshold"] = preview_token_threshold
                     with mcp_step("result.compress"):
                         rows = self.compressor.compress(rows, **preview_options)
-                return FuncToolResult(
-                    result=rows,
-                    execution_context=self.execution_context(connector, datasource),
-                )
+                context = self.execution_context(connector, datasource)
+                if sql_type == SQLType.SELECT and compress and preview_row_threshold is not None:
+                    count = rows.get("original_rows") if isinstance(rows, dict) else None
+                    return QueryToolResult(result=rows, execution_context=context, row_count=count)
+                return FuncToolResult(result=rows, execution_context=context)
             error_code = getattr(result, "error_code", None)
             if error_code == ErrorCode.DB_EXECUTION_TIMEOUT.code:
                 state = _sql_tool_state.get()

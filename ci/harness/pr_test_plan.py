@@ -18,6 +18,7 @@ SHARED_PATHS = (
     "datus/models/__init__.py",
     "datus/models/session_manager.py",
     "datus/models/sqlite_session.py",
+    "datus/models/chat_completions_model.py",
     "datus/models/litellm_model.py",
     "datus/models/responses_model.py",
     "datus/models/tool_result_stream.py",

@@ -6,6 +6,7 @@
 
 import ast
 import asyncio
+import heapq
 import json
 import os
 import re
@@ -916,6 +917,34 @@ class SessionManager:
             f"({len(kept_rows)} messages copied)"
         )
         return new_session_id
+
+    def list_session_page(self, *, offset: int, limit: int, subagent_id: str | None) -> tuple[list[str], int]:
+        """Return newest matching IDs and the exact count, without sorting the directory."""
+        total = 0
+
+        def matching() -> Iterator[tuple[str, float]]:
+            nonlocal total
+            try:
+                entries = os.scandir(self.session_dir)
+            except FileNotFoundError:
+                return
+            with entries as files:
+                for entry in files:
+                    if not entry.name.endswith(".db"):
+                        continue
+                    sid = entry.name[:-3]
+                    if subagent_id is not None and not session_matches_agent(sid, subagent_id):
+                        continue
+                    try:
+                        modified = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    total += 1
+                    yield sid, modified
+
+        # nlargest preserves directory order for equal modification times.
+        newest = heapq.nlargest(offset + limit, matching(), key=lambda item: item[1])
+        return [sid for sid, _ in newest[offset:]], total
 
     def list_sessions(self, limit: int = None, sort_by_modified: bool = False) -> list[str]:
         """

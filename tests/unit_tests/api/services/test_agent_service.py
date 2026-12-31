@@ -2479,7 +2479,13 @@ def test_editor_filesystem_catalog_matches_mounted_generic_tools(agent_type, tmp
 
 def test_semantic_editing_identities_validate_only_in_their_domain():
     """Editing identities belong to the semantic domain and require an authoring node."""
-    methods = ("upsert_osi_metrics", "delete_osi_metrics", "upsert_osi_datasets", "delete_osi_datasets")
+    methods = (
+        "upsert_osi_metrics",
+        "delete_osi_metrics",
+        "upsert_osi_datasets",
+        "delete_osi_datasets",
+        "delete_osi_semantic_model",
+    )
     for method in methods:
         new = f"semantic_tools.{method}"
         old = f"filesystem_tools.{method}"

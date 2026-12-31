@@ -371,7 +371,7 @@ async def _run_litellm_image_roundtrip(tmp_path, image_tools, monkeypatch, provi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["deepseek", "openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("provider", ["anthropic", "gemini"])
 async def test_litellm_request_carries_tool_image_as_user_content(tmp_path, image_tools, monkeypatch, provider):
     result, requests, history = await _run_litellm_image_roundtrip(tmp_path, image_tools, monkeypatch, provider)
     assert result.final_output == "A red chart."
@@ -392,19 +392,31 @@ async def test_gemini_image_roundtrip_preserves_thought_signature(tmp_path, imag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("model_name", ["deepseek-flash", "deepseek-v4-flash"])
-async def test_deepseek_http_request_delivers_image_and_reasoning(
-    tmp_path, image_tools, monkeypatch, streaming, model_name
+@pytest.mark.parametrize(
+    "provider,model_name,endpoint",
+    [
+        ("deepseek", "deepseek-flash", "https://api.deepseek.com"),
+        ("deepseek", "deepseek-v4-flash", "https://api.deepseek.com"),
+        ("openai", "deepseek/deepseek-flash", None),
+        ("openai", "deepseek/deepseek-v4-flash", None),
+        ("openai", "Qwen/private-vision", "https://models.example/v1"),
+    ],
+)
+async def test_native_http_request_delivers_image_and_reasoning(
+    tmp_path, image_tools, monkeypatch, streaming, model_name, chat_http, provider, endpoint
 ):
     """Exercise the actual provider conversion, mocking only the HTTP transport."""
     import litellm
     from agents import Runner
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
-    from datus.models.deepseek_model import DeepSeekModel
+    from datus.models.base import LLMBaseModel
 
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    wire_name = model_name.removeprefix("deepseek/")
+    expected_endpoint = endpoint or "https://api.deepseek.com"
     # A bundled LiteLLM catalog may predate these native model ids.
-    for name in (model_name, f"deepseek/{model_name}"):
+    for name in (wire_name, f"deepseek/{wire_name}"):
         monkeypatch.delitem(litellm.model_cost, name, raising=False)
 
     requests = []
@@ -412,7 +424,7 @@ async def test_deepseek_http_request_delivers_image_and_reasoning(
     def respond(request):
         body = json.loads(request.content)
         requests.append(body)
-        assert request.url == "https://api.deepseek.com/chat/completions"
+        assert request.url == expected_endpoint + "/chat/completions"
         first = len(requests) == 1
         message = {"role": "assistant", "content": None, "reasoning_content": "Inspect the chart."}
         if first:
@@ -429,7 +441,7 @@ async def test_deepseek_http_request_delivers_image_and_reasoning(
             "id": f"completion_{len(requests)}",
             "object": "chat.completion",
             "created": 1,
-            "model": model_name,
+            "model": wire_name,
             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if first else "stop"}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
         }
@@ -446,50 +458,47 @@ async def test_deepseek_http_request_delivers_image_and_reasoning(
             text=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(AsyncHTTPHandler, "create_client", lambda self, **kwargs: client)
-        handler = AsyncHTTPHandler()
-        monkeypatch.setattr(
-            "litellm.llms.custom_httpx.llm_http_handler.get_async_httpx_client", lambda **kwargs: handler
+    chat_http.handler = respond
+    model = LLMBaseModel.from_config(
+        ModelConfig(
+            type=provider,
+            base_url=endpoint,
+            model=model_name,
+            api_key="test-key",
+            enable_thinking=True,
+            context_length=1048576,
+            max_tokens=8192,
         )
-        model = DeepSeekModel(
-            ModelConfig(
-                type="deepseek",
-                model=model_name,
-                api_key="test-key",
-                enable_thinking=True,
-                context_length=1048576,
-                max_tokens=8192,
+    )
+    agent = model._build_agent("Read the image.", str, False, {}, image_tools)
+    session = DatusSQLiteSession(create_tables=True, session_id=provider, db_path=str(tmp_path / "session.db"))
+    try:
+        if streaming:
+            result = Runner.run_streamed(
+                agent, "Read chart.png", session=session, run_config=RunConfig(tracing_disabled=True)
             )
-        )
-        agent = model._build_agent("Read the image.", str, False, {}, image_tools)
-        session = DatusSQLiteSession(create_tables=True, session_id="deepseek", db_path=str(tmp_path / "session.db"))
-        try:
-            if streaming:
-                result = Runner.run_streamed(
-                    agent, "Read chart.png", session=session, run_config=RunConfig(tracing_disabled=True)
-                )
-                async for _ in result.stream_events():
-                    pass
-            else:
-                result = await Runner.run(
-                    agent, "Read chart.png", session=session, run_config=RunConfig(tracing_disabled=True)
-                )
-            assert result.final_output == "A red chart."
-            assert len(requests) == 2
-            body = requests[1]
-            assert body["model"] == model_name
-            assert body["thinking"] == {"type": "enabled"}
-            tool_call = next(message for message in body["messages"] if message.get("tool_calls"))
-            assert tool_call["reasoning_content"] == "Inspect the chart."
-            tool_result, image_message = body["messages"][-2:]
-            assert tool_result["role"] == "tool"
-            assert tool_result["tool_call_id"] == "read_chart"
-            assert "chart.png" in tool_result["content"]
-            assert image_message["role"] == "user"
-            url = image_message["content"][1]["image_url"]["url"]
-            with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as decoded:
-                assert decoded.getpixel((0, 0)) == (255, 0, 0)
-            assert model.request_capacity().check({"messages": body["messages"]}) > 0
-        finally:
-            session.close()
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(
+                agent, "Read chart.png", session=session, run_config=RunConfig(tracing_disabled=True)
+            )
+        assert result.final_output == "A red chart."
+        assert len(requests) == 2
+        body = requests[1]
+        assert body["model"] == wire_name
+        assert body.get("thinking") == ({"type": "enabled"} if wire_name.startswith("deepseek-") else None)
+        tool_call = next(message for message in body["messages"] if message.get("tool_calls"))
+        assert tool_call["reasoning_content"] == "Inspect the chart."
+        tool_result, image_message = body["messages"][-2:]
+        assert tool_result["role"] == "tool"
+        assert tool_result["tool_call_id"] == "read_chart"
+        assert "chart.png" in tool_result["content"]
+        assert image_message["role"] == "user"
+        url = image_message["content"][1]["image_url"]["url"]
+        with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as decoded:
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+        assert model.request_capacity().check({"messages": body["messages"]}) > 0
+    finally:
+        session.close()
+        await agent.model.aclose()

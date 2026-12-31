@@ -311,6 +311,11 @@
       "companion_of": null,
       "direct_call": false
     },
+    "semantic_tools.delete_osi_semantic_model": {
+      "access": "write",
+      "companion_of": null,
+      "direct_call": false
+    },
     "semantic_tools.describe_concept": {
       "access": "read",
       "companion_of": null,

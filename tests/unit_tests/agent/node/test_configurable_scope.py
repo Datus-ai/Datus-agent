@@ -577,8 +577,8 @@ def test_reference_search_stays_in_one_read_only_root(real_agent_config, tmp_pat
             draft.close()
 
 
-@pytest.mark.parametrize("method", ["glob", "grep"])
-def test_draft_search_feedback_uses_logical_paths(real_agent_config, method):
+@pytest.fixture
+def draft_search(real_agent_config):
     from datus.agent.semantic_authoring_draft import SemanticAuthoringDraft
 
     scope = _scope(
@@ -589,20 +589,61 @@ def test_draft_search_feedback_uses_logical_paths(real_agent_config, method):
         fs = ScopedSemanticFilesystem(
             execution_scope=draft.filesystem_scope, reference_scope=scope, root_path=str(draft.root), strict=True
         )
-        search = getattr(fs, method)
-        failed = search("missing", "subject/missing")
-        assert not failed.success
-        assert "subject/missing" in failed.error
-        assert str(draft.root) not in failed.error
-        (draft.root / "subject").mkdir(exist_ok=True)
-        assert search("absent", "subject").result["searched_path"] == "subject"
-        for tool, field in (
-            ("filesystem_tools.read_file", "path"),
-            ("filesystem_tools.edit_file", "path"),
-            ("semantic_tools.upsert_osi_metrics", "path"),
-            ("semantic_tools.validate_semantic", "semantic_model_file"),
-        ):
-            with pytest.raises(DatusException, match="100006"):
-                scope.require_tool_scope(tool, {field: str(draft.root / "subject/model.yml")})
+        yield fs, draft
     finally:
         draft.close()
+
+
+@pytest.mark.parametrize("method", ["glob", "grep"])
+def test_draft_search_feedback_uses_logical_paths(draft_search, method):
+    fs, draft = draft_search
+    search = getattr(fs, method)
+    failed = search("missing", "subject/missing")
+    assert not failed.success
+    assert "subject/missing" in failed.error
+    assert str(draft.root) not in failed.error
+    (draft.root / "subject").mkdir(exist_ok=True)
+    assert search("absent", "subject").result["searched_path"] == "subject"
+    for tool, field in (
+        ("filesystem_tools.read_file", "path"),
+        ("filesystem_tools.edit_file", "path"),
+        ("semantic_tools.upsert_osi_metrics", "path"),
+        ("semantic_tools.validate_semantic", "semantic_model_file"),
+    ):
+        with pytest.raises(DatusException, match="100006"):
+            draft.scope.require_tool_scope(tool, {field: str(draft.root / "subject/model.yml")})
+
+
+@pytest.mark.parametrize("relative", ["subject/semantic_models/orders.yml", "subject/live.md"])
+def test_draft_grep_keeps_single_file_errors(draft_search, relative):
+    fs, draft = draft_search
+    fs.config.max_grep_file_size = fs._references.config.max_grep_file_size = 3
+    owner = draft.root if relative.endswith(".yml") else draft.live_root
+    target = owner / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("large")
+    failed = fs.grep("hit", str(draft.root / relative))
+    assert not failed.success and f"File too large to grep: {relative} " in failed.error
+    assert str(draft.root) not in failed.error and str(draft.live_root) not in failed.error
+
+
+def test_draft_grep_merges_only_authorized_large_files(draft_search):
+    fs, draft = draft_search
+    fs.config.max_grep_file_size = fs._references.config.max_grep_file_size = 3
+    for root in (draft.root, draft.live_root):
+        (root / "subject").mkdir(exist_ok=True)
+        (root / "private.md").write_text("large")
+    (draft.root / "subject/ok.md").write_text("hit")
+    assert fs.grep("hit").result == {
+        "matches": [{"file": "subject/ok.md", "line": 1, "content": "hit"}],
+        "truncated": False,
+    }
+    for i in range(11):
+        (draft.root / f"subject/draft{i}.md").write_text("large")
+        (draft.live_root / f"subject/live{i}.md").write_text("large")
+    result = fs.grep("absent").result
+    assert result["matches"] == [] and not result["truncated"]
+    assert result["skipped_large_files_count"] == 22
+    samples = result["skipped_large_files"]
+    assert len(set(samples)) == len(samples) == 20
+    assert all(path.startswith(("subject/draft", "subject/live")) for path in samples)

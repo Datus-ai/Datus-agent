@@ -1387,3 +1387,26 @@ def test_page_anchors_and_replay_agree_during_rewrite(history, monkeypatch):
         page = get_history_page(service, "chat_rewrite", "alice", 1, None)
     assert questions(page) == [page.turns[0].text] == ["question 1"]
     assert questions(get_history_page(service, "chat_rewrite", "alice", 1, None)) == ["question 2"]
+
+
+def test_deep_window_decodes_each_prompt_once_and_preserves_target_cursor(history, monkeypatch):
+    service, write = history
+    sid = "chat_session_deep"
+    write(sid, (message for n in range(1001) for message in turn(n)))
+    manager = SessionManager(session_dir=service._session_dir, scope="alice")
+    loads = json.loads
+    decoded = 0
+
+    def count(raw, *args, **kwargs):
+        nonlocal decoded
+        decoded += 1
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", count)
+    bounds, more, cursor, total, anchors = _window(manager, sid, 10, None, 504)
+    assert decoded <= 1001
+    assert (bounds, more, total) == ((1001, 1020), True, 1001)
+    assert [anchor["index"] for anchor in anchors] == list(range(501, 511))
+    earlier = _window(manager, sid, 10, cursor, None)
+    assert earlier[0] == (981, 1000)
+    assert earlier[4][-1]["text"] == "question 499"

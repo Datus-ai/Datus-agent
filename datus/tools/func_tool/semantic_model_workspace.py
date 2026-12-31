@@ -7,13 +7,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
 
 from datus.storage.semantic_model.artifact_file import (
+    atomic_write_bytes,
     atomic_write_text,
     ontology_bundle_lock,
     ontology_dir_for_model,
@@ -24,7 +25,10 @@ from datus.tools.func_tool.fs_path_policy import PathZone, ResolvedPath
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.func_tool.osi_target_tools import OsiSemanticModelTargetState
 from datus.tools.semantic_tools.metric_identity import metric_definitions, metric_uid, prepare_metric_uids
+from datus.utils.loggings import get_logger
 from datus.utils.ossie_format import upgrade_document
+
+logger = get_logger(__name__)
 
 
 class SemanticModelWorkspace:
@@ -56,6 +60,10 @@ class SemanticModelWorkspace:
         self.target_state = target_state
         self.generation_evidence = generation_evidence
         self.agent_config: Any = None
+        self.path_allowed: Callable[[Path], bool] | None = None
+        self.delete_precondition: Callable[[], None] | None = None
+        self.delete_admission: Callable[[], AbstractContextManager[None]] | None = None
+        self.notify_deletion: Callable[[Path], None] | None = None
         self.write_precondition: Callable[[], None] | None = None
         self.resolve_target: Callable[[Path, str], None] | None = None
 
@@ -75,7 +83,9 @@ class SemanticModelWorkspace:
                 return FuncToolResult(success=0, error=str(exc))
         return self.mutation_guard_error(path)
 
-    def reject_write_policy(self, resolved: ResolvedPath, create_model_name: str = "") -> FuncToolResult | None:
+    def reject_write_policy(
+        self, resolved: ResolvedPath, create_model_name: str = "", *, select_target: bool = True
+    ) -> FuncToolResult | None:
         """Reject hidden, strict external and read-only paths before any write."""
         if not resolved.raw.strip():
             return FuncToolResult(success=0, error="An explicit semantic model path is required.")
@@ -90,7 +100,7 @@ class SemanticModelWorkspace:
                 self.write_precondition()
             except ValueError as exc:
                 return FuncToolResult(success=0, error=str(exc))
-        if self.resolve_target is not None:
+        if select_target and self.resolve_target is not None:
             # Resolve before any lock can create sidecars. Editors check the revision
             # and creation conflicts again after acquiring their locks.
             return self.check_write_target(resolved.resolved, create_model_name)
@@ -104,22 +114,51 @@ class SemanticModelWorkspace:
 
         target_path = Path(state.artifact_snapshot_path)
         original_content = state.artifact_snapshot_content
+        recreation_error = "The deleted semantic model was recreated concurrently. Its replacement was preserved."
+        if state.artifact_deleted and (target_path.is_symlink() or target_path.resolve() != target_path):
+            state.clear_artifact_snapshot()
+            raise RuntimeError(recreation_error)
         with semantic_artifact_lock(target_path, load_before_lock=False):
             try:
+                if state.artifact_deleted and (
+                    target_path.is_symlink() or target_path.resolve() != target_path or target_path.exists()
+                ):
+                    state.clear_artifact_snapshot()
+                    raise RuntimeError(recreation_error)
                 current = target_path.read_bytes() if target_path.is_file() else None
                 current_revision = hashlib.sha256(current).hexdigest() if current is not None else ""
                 if state.artifact_sha256 and current_revision != state.artifact_sha256:
                     state.clear_artifact_snapshot()
                     raise RuntimeError("The semantic model changed concurrently. Its newer contents were preserved.")
                 if state.artifact_snapshot_existed:
-                    restored_content = original_content.decode("utf-8")
-                    atomic_write_text(target_path, restored_content)
+                    atomic_write_bytes(
+                        target_path,
+                        original_content,
+                        mode=state.artifact_snapshot_mode,
+                        replace=not state.artifact_deleted,
+                    )
                     rollback_content: bytes | None = original_content
                 else:
                     target_path.unlink(missing_ok=True)
                     rollback_content = None
-            except (OSError, UnicodeDecodeError):
+            except FileExistsError as exc:
+                if not state.artifact_deleted:
+                    return False
+                state.clear_artifact_snapshot()
+                raise RuntimeError(recreation_error) from exc
+            except OSError:
                 return False
+            if state.artifact_deleted:
+                from datus.storage.semantic_model.sync_state import forget_digests
+                from datus.tools.semantic_tools.dosi.engine import evict_shared_engine_handles
+
+                # An external reconcile may have observed the temporary absence.
+                if self.agent_config is not None:
+                    try:
+                        forget_digests(self.agent_config, self.agent_config.current_datasource, [str(target_path)])
+                    except Exception:
+                        logger.warning("Could not invalidate restored semantic model digest", exc_info=True)
+                evict_shared_engine_handles(target_path)
             if self.generation_evidence is not None:
                 self.generation_evidence.record_artifact_mutation(target_path)
             state.record_artifact_rollback(rollback_content)

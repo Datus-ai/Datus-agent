@@ -77,6 +77,7 @@ def observe_live_calls(monkeypatch):
                         in {
                             "model_call_id",
                             "model",
+                            "model_impl",
                             "status",
                             "duration_ms",
                             "input_tokens",

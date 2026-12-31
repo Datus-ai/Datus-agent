@@ -86,6 +86,25 @@ def _all_metrics(engine: Any) -> List[Dict[str, Any]]:
         return engine.metrics()
 
 
+def _metric_definitions(engine: Any, metrics: list[str]) -> dict[str, dict[str, Any]]:
+    """Read bounded history evidence from the executing engine, even if its handle has since reloaded."""
+    definitions = {}
+    for name in metrics[:8]:
+        try:
+            detail = engine.metric(name)
+            definition = {
+                key: detail[key][:1024] for key in ("description", "expr") if isinstance(detail.get(key), str)
+            }
+            datasets = detail.get("datasets")
+            if isinstance(datasets, list):
+                definition["datasets"] = [item[:160] for item in datasets[:16] if isinstance(item, str)]
+            if definition:
+                definitions[name] = definition
+        except Exception:
+            logger.debug("Metric definition unavailable for query history", exc_info=True)
+    return definitions
+
+
 def _uses_window(metrics: list[str], catalog: dict[str, dict[str, Any]]) -> bool:
     """A derived metric can read a window without declaring a window of its own."""
     pending = list(metrics)
@@ -719,6 +738,7 @@ class DosiRuntime:
                 data=rows,
                 metadata={
                     "_policy_scope": self._policy_scope(policy_kwargs),
+                    "_metric_definitions": await asyncio.to_thread(_metric_definitions, engine, metrics),
                     "sql": result["sql"],
                     "dialect": result["dialect"],
                     "row_count": result["row_count"],

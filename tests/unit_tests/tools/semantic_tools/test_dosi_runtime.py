@@ -1279,6 +1279,31 @@ async def test_query_metrics_passes_scalar_and_list_params(make_runtime):
 
 
 @pytest.mark.asyncio
+async def test_metric_history_uses_the_executing_engine_across_reload(make_runtime, model_file, monkeypatch):
+    runtime = make_runtime()
+    await runtime.list_metrics()
+    original = FakeEngine.instances[-1]
+    execute = original.execute
+
+    def execute_and_edit(*args, **kwargs):
+        rows = execute(*args, **kwargs)
+        model_file.write_text(model_file.read_text() + "# Updated model\n")
+        return rows
+
+    def original_metric(name):
+        if name == "order_count":
+            raise QueryError("unavailable")
+        return {"expr": "SUM(old_amount)", "sql": "private", "datasets": ["orders"]}
+
+    monkeypatch.setattr(original, "execute", execute_and_edit)
+    monkeypatch.setattr(original, "metric", original_metric)
+    result = await runtime.query_metrics(["revenue", "order_count"])
+    current = await runtime.describe_metric("revenue")
+    assert current["expr"] == "SUM(orders.revenue)"
+    assert result.metadata["_metric_definitions"] == {"revenue": {"expr": "SUM(old_amount)", "datasets": ["orders"]}}
+
+
+@pytest.mark.asyncio
 async def test_engine_rebuilds_on_model_mtime_change(make_runtime, model_file):
     runtime = make_runtime()
     await runtime.list_metrics()

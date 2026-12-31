@@ -162,3 +162,71 @@ def two_turn_agents_model():
 def scripted_agents_model():
     """Factory for :class:`RecordingScriptedModel`."""
     return RecordingScriptedModel
+
+
+@pytest.fixture
+def chat_http(monkeypatch):
+    """Capture real sync and async SDK requests at the HTTP boundary."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    state = SimpleNamespace(
+        requests=[],
+        bodies=[],
+        clients=[],
+        used_clients=[],
+        handler=None,
+        content="done",
+        reasoning=None,
+        finish="stop",
+        headers={},
+    )
+
+    def respond(request):
+        body = json.loads(request.content)
+        state.requests.append(request)
+        state.bodies.append(body)
+        if state.handler:
+            return state.handler(request)
+        return httpx.Response(
+            200,
+            headers=state.headers,
+            json={
+                "id": "completion-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": state.finish,
+                        "message": {
+                            "role": "assistant",
+                            "content": state.content,
+                            "reasoning_content": state.reasoning,
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            },
+        )
+
+    def intercept(cls):
+        original = cls.__init__
+
+        def init(client, *args, **kwargs):
+            state.clients.append((client, kwargs.get("verify")))
+
+            def send(request):
+                state.used_clients.append(client)
+                return respond(request)
+
+            kwargs["transport"] = httpx.MockTransport(send)
+            original(client, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "__init__", init)
+
+    intercept(httpx.Client)
+    intercept(httpx.AsyncClient)
+    return state

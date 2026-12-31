@@ -885,6 +885,13 @@ def _fmt_glob(result: Any) -> str:
     return ""
 
 
+def grep_skip_summary(result: dict) -> str:
+    count = result.get("skipped_large_files_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return f"{pluralize(count, 'large file')} skipped"
+    return ""
+
+
 def _fmt_grep(result: Any) -> str:
     if isinstance(result, dict):
         matches = result.get("matches")
@@ -892,6 +899,8 @@ def _fmt_grep(result: Any) -> str:
             base = pluralize(len(matches), "match") if len(matches) == 1 else f"{len(matches)} matches"
             if result.get("truncated"):
                 base = f"{base} (truncated)"
+            if skipped := grep_skip_summary(result):
+                base = f"{base} · {skipped}"
             return base
     return ""
 

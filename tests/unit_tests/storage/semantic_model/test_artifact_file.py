@@ -12,9 +12,59 @@ from types import SimpleNamespace
 
 import pytest
 
-from datus.storage.semantic_model.artifact_file import _dosi_file_lock, semantic_artifact_lock
+from datus.storage.semantic_model.artifact_file import _dosi_file_lock, atomic_write_bytes, semantic_artifact_lock
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="Windows keeps the lock file")
+
+
+def _reject_hard_links(monkeypatch, code=errno.EPERM):
+    def fail_link(src, dst):
+        raise OSError(code, "Hard links unavailable")
+
+    monkeypatch.setattr(os, "link", fail_link)
+
+
+@posix_only
+@pytest.mark.parametrize("code", [errno.EOPNOTSUPP, errno.EPERM])
+def test_exclusive_write_without_hard_links(tmp_path, monkeypatch, code):
+    _reject_hard_links(monkeypatch, code)
+    target = tmp_path / "orders.yml"
+    content = b"name: orders\r\ndatasets: []\r\n"
+    atomic_write_bytes(target, content, mode=0o666, replace=False)
+    assert target.read_bytes() == content
+    assert target.stat().st_mode & 0o777 == 0o666
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_exclusive_write_without_hard_links_preserves_replacement(tmp_path, monkeypatch, symlink):
+    _reject_hard_links(monkeypatch)
+    target = tmp_path / "orders.yml"
+    replacement = tmp_path / "peer.yml" if symlink else target
+    replacement.write_bytes(b"concurrent")
+    if symlink:
+        target.symlink_to(replacement)
+    with pytest.raises(FileExistsError):
+        atomic_write_bytes(target, b"original", replace=False)
+    assert target.is_symlink() is symlink
+    assert target.read_bytes() == b"concurrent"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_exclusive_write_removes_incomplete_fallback(tmp_path, monkeypatch):
+    target = tmp_path / "orders.yml"
+    _reject_hard_links(monkeypatch)
+    fsync = os.fsync
+
+    def fail_publish(fd):
+        if target.exists():
+            raise OSError(errno.ENOSPC, "Disk full")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_publish)
+    with pytest.raises(OSError, match="Disk full"):
+        atomic_write_bytes(target, b"original", replace=False)
+    assert list(tmp_path.iterdir()) == []
 
 
 @posix_only

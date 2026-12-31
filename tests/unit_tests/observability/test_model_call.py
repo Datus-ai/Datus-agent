@@ -13,6 +13,8 @@ import pytest_asyncio
 from agents import Agent, ModelSettings, RunConfig, Runner, function_tool
 from openai import AsyncOpenAI
 
+from datus.models.chat_completions_model import ChatCompletionsDialect, DatusChatCompletionsModel
+from datus.models.litellm_adapter import LiteLLMAdapter
 from datus.models.observed_model import ObservedLitellmModel, ObservedResponsesModel
 from datus.observability.model_call import ModelCall, current_model_call, model_phase, observation_run
 from datus.observability.tool_calls import observe_tool_hooks
@@ -159,7 +161,7 @@ def model_endpoint():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("protocol", ["litellm", "responses"])
+@pytest.mark.parametrize("protocol", ["litellm", "responses", "native_chat"])
 @pytest.mark.component
 async def test_wire_tools_and_raw_ids_match_each_exported_generation(
     exported_calls, model_endpoint, protocol, streaming, monkeypatch
@@ -182,11 +184,13 @@ async def test_wire_tools_and_raw_ids_match_each_exported_generation(
         raise AssertionError("disabled tool ran")
 
     client = AsyncOpenAI(api_key="local-test-only", base_url=endpoint, max_retries=0)
-    model = (
-        ObservedResponsesModel("test-model", client)
-        if protocol == "responses"
-        else ObservedLitellmModel(model="openai/test-model", base_url=endpoint, api_key="local-test-only")
-    )
+    if protocol == "responses":
+        model = ObservedResponsesModel("test-model", client)
+    elif protocol == "native_chat":
+        adapter = LiteLLMAdapter("openai", "test-model", "local-test-only", base_url=endpoint)
+        model = DatusChatCompletionsModel(ChatCompletionsDialect.from_adapter(adapter), client)
+    else:
+        model = ObservedLitellmModel(model="openai/test-model", base_url=endpoint, api_key="local-test-only")
     agent = Agent(
         name="test",
         model=model,
@@ -411,15 +415,11 @@ def usage_on_every_chunk_endpoint():
 
 @pytest.mark.asyncio
 @pytest.mark.component
-async def test_litellm_usage_on_every_chunk_does_not_re_export_per_chunk(
-    exported_calls, usage_on_every_chunk_endpoint, monkeypatch
+@pytest.mark.parametrize("native", [False, True])
+async def test_usage_on_every_chunk_does_not_re_export_per_chunk(
+    exported_calls, usage_on_every_chunk_endpoint, monkeypatch, native
 ):
-    # ModelCall.response() exports when token counts change, and it runs once
-    # per chunk. A provider that reports running usage on every chunk would
-    # therefore bring the per-chunk export back -- except that LiteLLM moves
-    # usage off intermediate chunks before they reach _ObservedAsyncStream.
-    # That is a dependency's behaviour, not ours, so pin it against real
-    # LiteLLM through the production path: Runner -> ObservedLitellmModel.
+    # LiteLLM coalesces running counts. The native SDK forwards every chunk.
     exporter, _, _ = exported_calls
     endpoint, state = usage_on_every_chunk_endpoint
 
@@ -458,13 +458,19 @@ async def test_litellm_usage_on_every_chunk_does_not_re_export_per_chunk(
         state.update(content_chunks=content_chunks, usage_chunks_sent=0)
         agent = Agent(
             name="usage",
-            model=ObservedLitellmModel(model="openai/test-model", base_url=endpoint, api_key="local-test-only"),
+            model=LiteLLMAdapter("openai", "test-model", "local-test-only", base_url=endpoint).get_agents_sdk_model()
+            if native
+            else ObservedLitellmModel(model="openai/test-model", base_url=endpoint, api_key="local-test-only"),
             model_settings=ModelSettings(include_usage=True),
             tools=[lookup],
         )
-        result = Runner.run_streamed(agent, "Say x.", run_config=config)
-        async for _ in result.stream_events():
-            pass
+        try:
+            result = Runner.run_streamed(agent, "Say x.", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        finally:
+            if native:
+                await agent.model.aclose()
         assert result.final_output == "x" * content_chunks
         assert state["usage_chunks_sent"] == content_chunks + 1
         counts[content_chunks] = len(exports)

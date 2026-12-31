@@ -276,3 +276,17 @@ def test_athena_connection_preserves_typed_identity_and_result_budgets(tmp_path)
     assert connection["aws"]["profile"] == "test"
     assert isinstance(connection["page_size"], int)
     assert isinstance(connection["query_timeout_seconds"], float)
+
+
+def test_eviction_drops_all_configurations_only_for_the_deleted_model(tmp_path):
+    from datus.tools.semantic_tools.dosi.engine import evict_shared_engine_handles, shared_engine_handle
+
+    model = tmp_path / "orders.yml"
+    configs = [DosiConfig(semantic_model_path=str(model), datasource=name) for name in ("warehouse", "sales")]
+    sibling = DosiConfig(semantic_model_path=str(tmp_path / "stock.yml"))
+    handles = [shared_engine_handle(config) for config in configs]
+    retained = shared_engine_handle(sibling)
+    assert evict_shared_engine_handles(model) == 2
+    assert shared_engine_handle(sibling) is retained
+    for config, handle in zip(configs, handles):
+        assert shared_engine_handle(config) is not handle

@@ -11,6 +11,7 @@ from copy import copy
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Callable, Iterator
 
 from pydantic import Field
@@ -20,8 +21,9 @@ from datus.agent.semantic_authoring_session import AUTHORING_MUTATION_TOOL_IDS
 from datus.configuration.scoped_context_overrides import effective_subagent
 from datus.schemas.agent_models import ScopedContext, SubAgentConfig
 from datus.schemas.agent_spec import AgentSpec
+from datus.tools.func_tool._grep import _MAX_GREP_MATCHES, _MAX_SKIPPED_LARGE_FILES
 from datus.tools.func_tool.base import FuncToolResult
-from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool
+from datus.tools.func_tool.filesystem_tools import FilesystemFuncTool, _file_access
 from datus.tools.func_tool.fs_path_policy import PathAllowlist, PathZone, ResolvedPath, classify_path
 from datus.tools.func_tool.semantic_model_filesystem_tools import SemanticModelFilesystemTools
 from datus.tools.func_tool.semantic_plan_file_tools import SemanticPlanFileTools, standalone_plan_model
@@ -700,11 +702,19 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
             return FuncToolResult(success=0, error=workspace.paths.diagnostic(draft.error or reference.error or ""))
         values = []
         truncated = False
+        skipped_count = 0
+        skipped_files = []
         for result in (draft, reference):
             if result.success:
                 values.extend(result.result[key])
                 truncated |= result.result.get("truncated", False)
+                if key == "matches":
+                    skipped_count += result.result.get("skipped_large_files_count", 0)
+                    skipped_files.extend(result.result.get("skipped_large_files", []))
         merged = {key: values[:limit], "truncated": truncated or len(values) > limit}
+        if skipped_count:
+            merged["skipped_large_files_count"] = skipped_count
+            merged["skipped_large_files"] = [workspace.public_path(p) for p in skipped_files[:_MAX_SKIPPED_LARGE_FILES]]
         if not values:
             for result in (draft, reference):
                 if result.success and (searched := result.result.get("searched_path")):
@@ -725,11 +735,38 @@ class ScopedSemanticFilesystem(ScopedAgentFilesystem, SemanticModelFilesystemToo
 
     @tool_contract(access="read", direct_call=True)
     def grep(self, pattern: str, path: str = ".", include: str = "", case_sensitive: bool = True) -> FuncToolResult:
-        """Search draft contents and authorized live references without duplicate models."""
-        if self._is_reference_seed(path):
-            return self._references.grep(pattern, self._reference_path(path), include, case_sensitive)
-        result = super().grep(pattern, path, include, case_sensitive)
+        """Search a draft or authorized reference file or directory by regex. Files over 100 MiB
+        fail when targeted directly and are counted with sample paths when skipped in directories.
+        """
         if self._references is None:
-            return result
-        reference = self._references.grep(pattern, self._reference_path(path), include, case_sensitive)
-        return self._merge_search(result, reference, "matches", 100)
+            return super().grep(pattern, path, include, case_sensitive)
+
+        def is_file(tool: FilesystemFuncTool, target: str) -> bool:
+            seed = tool._classify(target)
+            if seed.zone == PathZone.HIDDEN or (tool.strict and seed.zone == PathZone.EXTERNAL):
+                return False
+            try:
+                return S_ISREG(_file_access(seed).stat().st_mode)
+            except OSError:
+                return False
+
+        ref_path = self._reference_path(path)
+        reference_only = self._is_reference_seed(path)
+        if not reference_only and is_file(self, path):
+            result = super().grep(pattern, path, include, case_sensitive)
+        elif reference_only or is_file(self._references, ref_path):
+            result = self._references.grep(pattern, ref_path, include, case_sensitive)
+        else:
+            draft = super().grep(pattern, path, include, case_sensitive)
+            reference = self._references.grep(pattern, ref_path, include, case_sensitive)
+            return self._merge_search(draft, reference, "matches", _MAX_GREP_MATCHES)
+
+        workspace = self.execution_scope.draft
+        if result.error:
+            result.error = workspace.paths.diagnostic(result.error)
+        if result.success:
+            if searched := result.result.get("searched_path"):
+                result.result["searched_path"] = workspace.public_path(searched)
+            if skipped := result.result.get("skipped_large_files"):
+                result.result["skipped_large_files"] = [workspace.public_path(p) for p in skipped]
+        return result

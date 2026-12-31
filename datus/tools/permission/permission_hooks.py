@@ -824,6 +824,7 @@ class PermissionHooks(AgentHooks):
             "delete_osi_datasets",
             "upsert_osi_metrics",
             "delete_osi_metrics",
+            "delete_osi_semantic_model",
         } and (not isinstance(path_arg, str) or not path_arg.strip()):
             # The required path is validated by the tool; there is no file to authorize.
             return False
@@ -860,8 +861,8 @@ class PermissionHooks(AgentHooks):
 
         if resolved.zone in (PathZone.INTERNAL, PathZone.WHITELIST):
             if (
-                tool_name in {"delete_osi_metrics", "delete_osi_datasets"}
-                and profile in {"normal", "auto"}
+                tool_name in {"delete_osi_metrics", "delete_osi_datasets", "delete_osi_semantic_model"}
+                and (profile in {"normal", "auto"} or tool_name == "delete_osi_semantic_model")
                 and resolved.zone == PathZone.INTERNAL
             ):
                 logger.debug(

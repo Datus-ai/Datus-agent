@@ -137,6 +137,41 @@ class TestGlob:
 
 
 class TestGrep:
+    def test_crlf_matches_end_of_line(self):
+        fs = MemoryFilesystemFuncTool({"notes.md": "first\r\nneedle\r\n"})
+        assert fs.grep("needle$", "notes.md").result["matches"] == [
+            {"file": "notes.md", "line": 2, "content": "needle"}
+        ]
+
+    def test_long_crlf_excerpt_trims_trailing_whitespace(self):
+        fs = MemoryFilesystemFuncTool({"notes.md": "x" * 2000 + "needle  \r\n"})
+        excerpt = fs.grep("needle").result["matches"][0]["content"]
+        assert excerpt.startswith("...") and excerpt.endswith("needle")
+
+    def test_bundle_grep_counts_utf8_bytes(self, monkeypatch):
+        import datus.tools.func_tool.memory_filesystem_tools as mod
+
+        monkeypatch.setattr(mod, "_DEFAULT_GREP_FILE_SIZE", 3)
+        fs = MemoryFilesystemFuncTool({"ok.md": "€", "large.md": "€!"})
+        failed = fs.grep("€", "large.md")
+        assert not failed.success and "File too large to grep: large.md (limit=3 bytes)" in failed.error
+        assert fs.grep("€").result == {
+            "matches": [{"file": "ok.md", "line": 1, "content": "€"}],
+            "truncated": False,
+            "skipped_large_files_count": 1,
+            "skipped_large_files": ["large.md"],
+        }
+
+    def test_large_markdown_preserves_lines_and_bounds_excerpt(self):
+        body = "x" * (201 * 1024) + "\n\n" + "y" * 2000 + "needle\n"
+        fs = MemoryFilesystemFuncTool({"notes.md": body})
+        assert "File too large" in fs.read_file("notes.md").error
+        for path in (".", "notes.md"):
+            matches = fs.grep("^$|needle", path).result["matches"]
+            assert [m["line"] for m in matches] == [2, 3, 4]
+            excerpt = matches[1]["content"]
+            assert len(excerpt) <= 1000 and excerpt.startswith("...") and excerpt.endswith("needle")
+
     def test_finds_match_with_line_number(self):
         fs = MemoryFilesystemFuncTool(_bundle())
         res = fs.grep(r"SUM\(amount\)", path="queries", include="*.sql")

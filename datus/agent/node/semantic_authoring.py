@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import weakref
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional
 
@@ -83,6 +85,177 @@ def _inventory_path_allowed(path: Path, path_allowed: Callable[[Path], bool] | N
         return resolved == path or path_allowed(resolved)
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+@dataclass
+class ModelReferenceCheck:
+    referencing_documents: list[str] = field(default_factory=list)
+    unreadable_documents: list[str] = field(default_factory=list)
+    out_of_scope: bool = False
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.referencing_documents or self.unreadable_documents or self.out_of_scope)
+
+
+_MAPPING_KEYS = {"semantic_model_ref", "ontology_ref", "concept_mappings"}
+
+
+def _valid_reference_document(doc: Any, expected_kind: str) -> bool:
+    from datus.tools.semantic_tools.dosi.engine import document_kind
+
+    if not isinstance(doc, dict) or doc.keys() & _MAPPING_KEYS or document_kind(doc) != expected_kind:
+        return False
+    if expected_kind == "ontology":
+        return isinstance(doc["ontology"], list) and all(isinstance(item, dict) for item in doc["ontology"])
+    return (
+        "ontology" not in doc
+        and isinstance(doc["datasets"], list)
+        and isinstance(doc["name"], str)
+        and bool(doc["name"].strip())
+    )
+
+
+def _valid_mapping_ref(ref: Any, *, expected_kind: str) -> bool:
+    if not isinstance(ref, dict) or not ref.keys() & {"document", "iri", "name"}:
+        return False
+    for key in ("iri", "name"):
+        if key in ref and (not isinstance(ref[key], str) or not ref[key].strip()):
+            return False
+    return "document" not in ref or ("iri" not in ref and _valid_reference_document(ref["document"], expected_kind))
+
+
+def _mapping_references_model(
+    path: Path, doc: dict, target: Path, model_name: str, models_root: Path, path_allowed: Callable[[Path], bool] | None
+) -> bool:
+    from datus.tools.semantic_tools.dosi.engine import _local_iri
+    from datus.tools.semantic_tools.dosi.model import load_document_source
+
+    ref = doc.get("semantic_model_ref")
+    if not (
+        _valid_mapping_ref(ref, expected_kind="model")
+        and _valid_mapping_ref(doc.get("ontology_ref"), expected_kind="ontology")
+        and isinstance(doc.get("concept_mappings"), list)
+        and all(isinstance(item, dict) for item in doc["concept_mappings"])
+    ):
+        raise ValueError("Malformed ontology mapping")
+    if "document" in ref:
+        return False
+    name = str(ref.get("name") or "").strip()
+    possible_match = bool(name and (not model_name or name == model_name))
+    iri = _local_iri(str(path), ref)
+    if not iri:
+        return possible_match
+    local = Path(iri)
+    if not _inventory_path_allowed(local, path_allowed):
+        return True
+    local = local.resolve()
+    if local == target:
+        return True
+    if not possible_match:
+        return False
+    # Only a concrete model in a datasource can disambiguate a name.
+    if not local.is_relative_to(models_root):
+        return True
+    parts = local.relative_to(models_root).parts
+    if (
+        len(parts) < 2
+        or "metrics" in parts[1:-1]
+        or local.suffix.lower() not in {".yml", ".yaml", ".json"}
+        or not local.is_file()
+    ):
+        return True
+    try:
+        foreign, _ = load_document_source(local)
+    except (OSError, TypeError, ValueError, yaml.YAMLError):
+        return True
+    return not _valid_reference_document(foreign, "model")
+
+
+def find_semantic_model_references(
+    agent_config: Any, target_path: Path, model_name: str = "", *, path_allowed: Callable[[Path], bool] | None = None
+) -> ModelReferenceCheck:
+    """Inspect the complete ontology inventory without loading or migrating any model."""
+    from datus.storage.semantic_model.artifact_file import ontology_dir_for_model
+    from datus.tools.semantic_tools.dosi.engine import document_kind
+    from datus.tools.semantic_tools.dosi.model import load_document_source
+
+    target = Path(target_path).resolve()
+    root = Path(agent_config.project_root).resolve()
+    models_root = root / "subject/semantic_models"
+    model_dir = models_root / agent_config.current_datasource
+    names = {target.stem, model_name} - {""}
+    check = ModelReferenceCheck()
+
+    def display(path: Path) -> str:
+        return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
+
+    def inspect(path: Path, sibling: bool) -> None:
+        if path == target or path.suffix.lower() not in {".yml", ".yaml", ".json"}:
+            return
+        paired = path.stem.endswith(".ontology") and path.stem.removesuffix(".ontology") in names
+        matching = paired or path.stem in names
+        if sibling and not matching:
+            return
+        if not _inventory_path_allowed(path, path_allowed):
+            if not sibling or paired:
+                check.out_of_scope = True
+            return
+        if sibling and paired:
+            check.referencing_documents.append(display(path))
+            return
+        try:
+            if not path.is_file():
+                raise ValueError("Expected a regular document")
+            doc, _ = load_document_source(path)
+            kind = document_kind(doc)
+            if sibling:
+                referenced = kind == "ontology"
+            elif "ontology" in doc and not _valid_reference_document(doc, "ontology"):
+                raise ValueError("Malformed ontology")
+            elif doc.keys() & _MAPPING_KEYS:
+                referenced = _mapping_references_model(path, doc, target, model_name, models_root, path_allowed)
+            elif kind == "other":
+                raise ValueError("Unrecognized ontology document")
+            else:
+                referenced = kind == "ontology" and matching
+            if referenced:
+                check.referencing_documents.append(display(path))
+        except (OSError, RuntimeError, ValueError, TypeError, yaml.YAMLError):
+            if not sibling:
+                check.unreadable_documents.append(display(path))
+
+    seen = set()
+    for directory, sibling in (
+        (_ontology_dir(agent_config), False),
+        (ontology_dir_for_model(target), False),
+        (model_dir / "ontology", False),
+        (target.parent, True),
+    ):
+        if directory is None:
+            continue
+        try:
+            canonical = directory.resolve()
+            if canonical in seen:
+                continue
+            seen.add(canonical)
+            try:
+                entries = os.scandir(directory)
+            except FileNotFoundError:
+                if directory.is_symlink() or directory.exists():
+                    raise
+                continue
+            with entries:
+                for entry in entries:
+                    inspect(Path(entry.path), sibling)
+        except (OSError, RuntimeError):
+            if _inventory_path_allowed(directory, path_allowed):
+                check.unreadable_documents.append(display(directory))
+            else:
+                check.out_of_scope = True
+    check.referencing_documents.sort()
+    check.unreadable_documents.sort()
+    return check
 
 
 def inline_mapping_models(
