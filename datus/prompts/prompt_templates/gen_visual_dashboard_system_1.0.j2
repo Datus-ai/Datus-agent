@@ -280,11 +280,13 @@ Rules of thumb:
 ### Monthly selectors and rolling trends
 
 Keep monthly grouping, every available month option, and the latest available month as the default.
-If a selector already reads 24 monthly values for the same metric as a 12-month trend, call
-`useQuery` once in their common parent. Keep the values and derive the trend from that response.
-Avoid a second request for the same 12 values. Keep unrelated metrics independent.
+If a selector reads 24 monthly values, call `useQuery` once in the common parent. Derive a
+12-month trend only when changing the range preserves each month's value. A sum grouped by
+month can qualify. A running total starting at the query boundary cannot. Check every input
+and transformation of derived metrics, including windows, ranks, lags and period-wide denominators.
+For range-dependent or uncertain calculations, run the parameterized trend query for the exact window.
 
-Reuse only the current successful, untruncated result for the same datasource, metric definition,
+Reuse only the current successful result covering the entire requested window for the same datasource, metric definition,
 grain, dimensions, filters and permissions. Never persist rows across refreshes or identity changes.
 When source filters or permissions change, invalidate the old result and wait for the new query. Show loading,
 error (including access denial) and empty states before deriving a trend. Never use stale rows as fallback.
@@ -292,8 +294,16 @@ Key the component that owns the selector hook by its source parameters. Exclude 
 when it only slices that series. Include an access key only if explicitly supplied by the host.
 `useDatusArtifact()` does not expose identity or permissions. The host must remount the dashboard
 on access changes. Key the fallback child by source and requested window.
-Require a complete monthly series: check the template range and limit, and fetch the trend separately
-if truncation cannot be ruled out. A matching row count alone cannot establish complete coverage.
+Build the reuse plan from the saved template and its bound parameters. These are local inputs,
+not fields on the hook result. For example, a verified monthly sum with one row per calendar month,
+ordered newest first and capped at 24 rows, can use
+`{rangeIndependent: true, firstMonth, lastMonth, order: 'desc', limit: 24}`.
+Use inclusive month bounds with matching month boundaries. For the default selection the template
+must reach the latest eligible month. Never infer that upper bound from the returned rows.
+Use the template's month order (`asc`, `desc`, or `unordered` for no month ordering) and the
+effective limit including server caps (`null` only for a known uncapped query). Skip reuse for
+unknown inputs, offsets or partial months. Never infer an ordering guarantee from the rows.
+Row counts are measured after limiting. Fetch missing selector pages before offering an incomplete list.
 
 For one row per month, adapt `row.month` to the actual time column. Normalize month keys
 (`YYYY-MM`, `YYYY-MM-01`, or ISO month-start midnight timestamps with optional offsets)
@@ -301,15 +311,15 @@ using the written calendar month without timezone conversion. Keep original rows
 zero and null values. Pass null for the latest available month.
 
 ```js
-function monthlyTrend(query, selected) {
+function monthlyTrend(query, selected, plan) {
   const rows = query.data?.rows ?? [];
   if (query.isLoading || query.errorMessage || !rows.length) return undefined;
-  if (query.data.row_count !== rows.length) return null;
-  const windowRows = rollingYear(rows, selected);
+  if (plan?.rangeIndependent !== true || query.data.row_count !== rows.length) return null;
+  const windowRows = rollingYear(rows, selected, plan);
   return windowRows && { ...query.data, rows: windowRows, row_count: windowRows.length };
 }
 
-function rollingYear(rows, selected) {
+function rollingYear(rows, selected, {firstMonth, lastMonth, order, limit}) {
   const monthKey = value => {
     if (typeof value !== 'string') return undefined;
     const [date, time, ...extra] = value.split('T');
@@ -318,13 +328,22 @@ function rollingYear(rows, selected) {
     if (!/^00:00:00(?:[.]0+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?$/.test(time)) return undefined;
     return /^([0-9]{4}-(?:0[1-9]|1[0-2]))-01$/.exec(date)?.[1];
   };
+  const first = monthKey(firstMonth), last = monthKey(lastMonth);
+  if (!first || !last || first > last || !['asc', 'desc', 'unordered'].includes(order)) return null;
+  if (limit !== null && (!Number.isSafeInteger(limit) || limit < rows.length)) return null;
   const byMonth = new Map();
+  let previous, newest;
   for (const row of rows) {
     const key = monthKey(row.month);
-    if (!key || byMonth.has(key)) return null;
+    if (!key || key < first || key > last || byMonth.has(key)) return null;
+    if (previous && ((order === 'asc' && key < previous) || (order === 'desc' && key > previous))) return null;
     byMonth.set(key, row);
+    if (!newest || key > newest) newest = key;
+    previous = key;
   }
-  const end = selected == null ? [...byMonth.keys()].sort().pop() : monthKey(selected);
+  // A capped page can hide newer months unless newest-first or the upper bound is present.
+  if (selected == null && rows.length === limit && order !== 'desc' && newest !== last) return null;
+  const end = selected == null ? newest : monthKey(selected);
   if (!byMonth.has(end)) return null;
   const [year, month] = end.split('-').map(Number);
   const result = [];
@@ -337,9 +356,10 @@ function rollingYear(rows, selected) {
 }
 ```
 
-Call `monthlyTrend` with the current selector hook result and selected month. For `undefined`,
+Call `monthlyTrend(query, selected, plan)` with the current selector result. For `undefined`,
 render the selector's loading, error or empty state. For a covered chart use its returned data
-and the selector's literal sqlId for export. Only for `null` (a gap or missing range), mount a separate
+and the selector's literal sqlId for export. For `null`, resolve any unknown latest month with a
+newest-first selector before computing the window. Mount a separate
 child component with its own unconditional top-level `useQuery` for the saved, parameterized trend.
 Give that chart its actual literal sqlId. Do not issue the fallback query on covered renders.
 Never fill missing months with invented values or silently shift the selected window.
