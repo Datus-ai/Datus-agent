@@ -15,6 +15,7 @@ into a temporary project with its own knowledge base.
 """
 
 import csv
+import hashlib
 import io
 import sqlite3
 
@@ -65,8 +66,15 @@ class TestAskMetricsAgentic:
         }
         assert {"school_count", "total_enrollment_k12"} <= metric_names, sorted(metric_names)
 
+        config = bird_school_semantic_project
+        model = config.path_manager.semantic_model_path(config.current_datasource) / "frpm.yml"
+        revision = hashlib.sha256(model.read_bytes()).hexdigest()
+        runtime = node.semantic_tools.runtime
+        assert runtime.artifact_metric_binding("school_count")["model_revision"] == revision
+
         queried = node.semantic_tools.query_metrics(metrics=["school_count", "total_enrollment_k12"])
         assert queried.success == 1, f"query_metrics failed: {queried.error}"
+        assert runtime.artifact_metric_binding("total_enrollment_k12")["model_revision"] == revision
         cached = node.semantic_tools.get_cached_query_metrics_result(parse_query_result_text(queried.result).result_id)
         assert cached["columns"] == ["school_count", "total_enrollment_k12"]
         assert cached["row_count"] == 1

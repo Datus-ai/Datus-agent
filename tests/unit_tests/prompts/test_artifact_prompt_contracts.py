@@ -322,3 +322,93 @@ def test_dashboard_render_guidance_and_canonical_jsx_use_source_neutral_hook(das
         "recommends useQuery": True,
         "legacy hook references outside compatibility notes": 0,
     }
+
+
+def test_dashboard_monthly_reuse_example(dashboard_prompt):
+    import shutil
+    import subprocess
+
+    example = re.search(r"```js\n(function monthlyTrend\(.*?\n})\n```", dashboard_prompt, re.S)
+    assert example, "The generated dashboard instructions need a runnable monthly reuse example"
+    if not shutil.which("node"):
+        pytest.skip("Node is required to execute the render example")
+    subprocess.run(
+        ["node", "-"],
+        check=True,
+        input=example[1]
+        + """
+const assert = require('node:assert/strict');
+const rows = Array.from({length: 24}, (_, i) => ({
+  month: new Date(Date.UTC(2024, i, 1)).toISOString().slice(0, 7), value: i
+})).reverse();
+const snapshot = JSON.stringify(rows);
+const query = {data: {rows, row_count: 24, columns: ['month', 'value']}};
+const plan = {rangeIndependent:true, firstMonth:'2024-01', lastMonth:'2025-12', order:'desc', limit:24};
+const view = monthlyTrend(query, null, plan);
+assert.equal(view.row_count, 12);
+assert.equal(view.columns, query.data.columns);
+assert.equal(query.data.row_count, 24);
+assert.equal(monthlyTrend({...query, isLoading:true}, null, plan), undefined);
+assert.equal(monthlyTrend({...query, errorMessage:'denied'}, null, plan), undefined);
+assert.equal(monthlyTrend({data:{rows:[]}}, null, plan), undefined);
+assert.equal(monthlyTrend(query, '2024-11', plan), null);
+assert.equal(monthlyTrend({data:{rows:rows.slice(0,12), row_count:24}}, null, plan), null);
+// One sale each month. A running total resets at the start of the requested range.
+const monthly = rows.map(r => ({month:r.month, value:1}));
+const totals = rows.map(r => ({month:r.month, value:r.value+1}));
+const response = rows => ({data:{rows, row_count:rows.length}});
+assert.deepEqual(monthlyTrend(response(monthly), null, plan).rows, monthly.slice(0,12).reverse());
+assert.equal(monthlyTrend(response(totals), null, {...plan, rangeIndependent:false}), null);
+assert.equal(monthlyTrend(response(totals), null, {...plan, rangeIndependent:undefined}), null);
+assert.equal(monthlyTrend(query, null), null);
+// 25 eligible months, but LIMIT 24 reports row_count=24 in either direction.
+const all = [...rows].reverse().concat({month:'2026-01', value:24});
+const capped = {...plan, lastMonth:'2026-01', order:'asc'};
+const oldest = response(all.slice(0,24));
+assert.equal(monthlyTrend(oldest, null, capped), null);
+assert.equal(monthlyTrend(oldest, null, {...capped, order:'unordered'}), null);
+assert.equal(monthlyTrend(oldest, '2026-01', capped), null);
+assert.deepEqual(monthlyTrend(oldest, '2025-12', capped).rows, all.slice(12,24));
+const newest = response([...all].reverse().slice(0,24));
+assert.deepEqual(monthlyTrend(newest, null, {...capped, order:'desc'}).rows, all.slice(-12));
+assert.equal(monthlyTrend(newest, null, capped), null);
+assert.deepEqual(monthlyTrend(response(all), null, {...capped, limit:null}).rows, all.slice(-12));
+const shuffled = response([...rows.slice(5), ...rows.slice(0,5)]);
+assert.deepEqual(monthlyTrend(shuffled, null, {...plan, order:'unordered', limit:10000}).rows, view.rows);
+assert.equal(monthlyTrend(shuffled, null, plan), null);
+for (const key of ['firstMonth','lastMonth','order','limit']) {
+  assert.equal(monthlyTrend(query, null, {...plan, [key]:undefined}), null);
+}
+assert.equal(monthlyTrend(query, null, {...plan, limit:12}), null);
+assert.equal(monthlyTrend(query, null, {...plan, firstMonth:'2024-02'}), null);
+assert.equal(monthlyTrend(query, null, {...plan, lastMonth:'2025-11'}), null);
+const refreshed = {data:{row_count:24,rows:rows.map(r => ({...r, value:0}))}};
+assert.equal(monthlyTrend(refreshed, null, plan).rows[11].value, 0);
+const latest = view.rows;
+assert.deepEqual(latest.map(r => r.value), [12,13,14,15,16,17,18,19,20,21,22,23]);
+const dates = rows.map(r => ({...r, month:r.month+'-01'}));
+for (const time of ['T00:00:00', 'T00:00:00Z', 'T00:00:00.000+08:00', 'T00:00:00-05:30']) {
+  const timestamps = dates.map(r => ({...r, month:r.month+time}));
+  const original = JSON.stringify(timestamps);
+  const series = monthlyTrend({data:{rows:timestamps, row_count:24}}, '2025-01-01'+time, plan);
+  assert.deepEqual(series.rows, timestamps.slice(11,23).reverse());
+  assert.equal(series.rows[11], timestamps[11]);
+  assert.equal(JSON.stringify(timestamps), original);
+}
+for (const invalid of ['02T00:00:00', '01T01:00:00', '01T00:00:00.001', '01T00:00:00+24:00']) {
+  assert.equal(rollingYear(dates, '2025-01-'+invalid, plan), null);
+}
+assert.deepEqual(rollingYear(dates, '2025-12-01', plan), dates.slice(0,12).reverse());
+assert.equal(rollingYear(dates, '2024-12', plan)[0].value, 0);
+assert.equal(rollingYear(dates, '2024-12-15', plan), null);
+assert.equal(rollingYear([...dates,rows[0]], null, plan), null);
+assert.equal(rollingYear(rows, '2024-12', plan)[0].value, 0);
+assert.equal(rollingYear(rows, '2024-11', plan), null);
+assert.equal(rollingYear(rows, '2026-01', plan), null);
+assert.equal(rollingYear(rows.filter(r => r.value !== 16), null, plan), null);
+assert.equal(rollingYear([...rows, rows[0]], null, plan), null);
+assert.equal(rollingYear([], null, plan), null);
+assert.equal(JSON.stringify(rows), snapshot);
+""",
+        text=True,
+    )

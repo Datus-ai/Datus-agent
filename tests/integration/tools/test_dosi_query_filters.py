@@ -291,8 +291,14 @@ def test_where_on_an_unselected_metric_is_refused_with_a_retry(query_tool):
 
 def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, monkeypatch):
     """A saved grouped metric agrees with native execution, including filters."""
+    import hashlib
     import json
 
+    # Reopen the warmed catalog with different source bytes but identical SQL semantics.
+    initial = query_tool.runtime.artifact_metric_binding("score_total")
+    model = Path(initial["model_path"])
+    source = model.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+    model.write_bytes(source)
     ref = {"path": ["Scores"], "name": "score_total"}
     tools = ReportArtifactTools(
         agent_config=query_tool.agent_config,
@@ -347,6 +353,8 @@ def test_metric_artifact_uses_real_engine_and_enforced_connector(query_tool, mon
     recipe = json.loads((tools.queries_dir / "scores.metric.json").read_text(encoding="utf-8"))
     assert recipe["generated_sql"] == actual["sql"]
     assert recipe["metric_tables"] == ["main.activity_scores"]
+    assert recipe["model_revision"] == hashlib.sha256(source).hexdigest() != initial["model_revision"]
+    assert (tools.queries_dir.parent / recipe["model_snapshot_path"]).read_bytes() == source
 
 
 @pytest.mark.parametrize("product", ["p2", "no_matching_product"])
@@ -705,3 +713,33 @@ def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
     model.write_text(yaml.safe_dump(document))
     result = query_tool.query_metrics(metrics=["doubled_rank"], dimensions=PRODUCT_ITEM, where="scores.item = 'b'")
     assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(query_tool, result)] == [("p1", "b", 6)]
+
+
+def test_metric_artifact_rejects_model_edit_during_policy_check(query_tool, monkeypatch):
+    """A policy decision must only be used with the model it inspected."""
+    from datus.schemas.metric_artifact_query import MetricQueryRequest
+    from datus.tools.func_tool.metric_artifact_tools import execute_metric_artifact_query
+    from datus.tools.policy_runtime import PolicyRuntime
+    from datus.tools.semantic_tools.exceptions import SemanticCoreException
+
+    ref = {"path": ["Scores"], "name": "score_total"}
+    monkeypatch.setattr(query_tool, "metric_record", lambda **kw: FuncToolResult(success=1, result=ref))
+    path = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
+    original = PolicyRuntime.before_metric_read
+
+    def replace_after_check(self, **kwargs):
+        decision = original(self, **kwargs)
+        path.write_bytes(path.read_bytes() + b"\n# changed after validation\n")
+        return decision
+
+    monkeypatch.setattr(PolicyRuntime, "before_metric_read", replace_after_check)
+    db = DBFuncTool(agent_config=query_tool.agent_config)
+    with patch.object(db, "execute_read_enforced", wraps=db.execute_read_enforced) as execute:
+        with pytest.raises(SemanticCoreException, match="changed after binding"):
+            execute_metric_artifact_query(
+                MetricQueryRequest.model_validate({"metric": ref}),
+                semantic_tools=query_tool,
+                db_tool=db,
+                project_root=Path(query_tool.agent_config.project_root),
+            )
+        execute.assert_not_called()

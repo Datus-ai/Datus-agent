@@ -1070,7 +1070,7 @@ def test_time_range_with_ambiguous_time_dimensions_delegates_to_metric_time(
             {"name": "orders.order_date", "is_time": True},
             {"name": "orders.ship_date", "is_time": True},
         ],
-        [{"name": "revenue", "datasets": ["orders"]}],
+        {},
         metrics=["revenue"],
         dimensions=[],
         time_start="2025-09-01",
@@ -1088,7 +1088,7 @@ def test_time_range_with_no_reachable_time_dimension_uses_metric_time(make_runti
     runtime = make_runtime()
     query = runtime._build_query(
         [{"name": "orders.status", "is_time": False}],
-        [{"name": "revenue", "datasets": ["orders"]}],
+        {},
         metrics=["revenue"],
         dimensions=[],
         time_start="2025-09-01",
@@ -2051,25 +2051,14 @@ def test_artifact_metric_binding_pins_model_content_and_connection(make_runtime,
 def test_artifact_metric_binding_uses_one_catalog_snapshot(make_runtime, model_file, tmp_path, monkeypatch):
     import hashlib
 
+    runtime = make_runtime()
+    original_handle = make_runtime(connection="original")._catalog()[0][0][1]
     updated = tmp_path / "updated.yaml"
     updated.write_text("# A later registry snapshot\n", encoding="utf-8")
     snapshots = [
-        (
-            (
-                (
-                    str(model_file),
-                    SimpleNamespace(
-                        profile_name="original",
-                        get=lambda: SimpleNamespace(metrics=lambda: [{"name": "revenue", "datasets": ["orders"]}]),
-                    ),
-                ),
-            ),
-            {"revenue": str(model_file)},
-            {},
-        ),
+        (((str(model_file), original_handle),), {"revenue": str(model_file)}, {}),
         (((str(updated), SimpleNamespace(profile_name="updated")),), {"revenue": str(updated)}, {}),
     ]
-    runtime = make_runtime()
     catalog = MagicMock(side_effect=snapshots)
     monkeypatch.setattr(runtime, "_catalog", catalog)
     assert runtime.artifact_metric_binding("revenue") == {
@@ -2158,3 +2147,136 @@ async def test_execution_failure_preserves_cancellation_diagnostics(make_runtime
     with pytest.raises(SemanticCoreException) as caught:
         await make_runtime().query_metrics(metrics=["order_count"])
     assert caught.value.execution_info == info
+
+
+@pytest.mark.asyncio
+async def test_dashboard_compilers_share_one_catalog_per_revision(make_runtime, model_file, monkeypatch):
+    """Independent binding and compile requests must not enumerate a model per call."""
+    reads = []
+    original = FakeEngine.metrics
+
+    def metrics(engine, *, include_hidden=False):
+        assert include_hidden
+        reads.append(engine)
+        return original(engine)
+
+    monkeypatch.setattr(FakeEngine, "metrics", metrics)
+
+    async def compile_panel():
+        runtime = make_runtime(datasource="a")
+        binding = await asyncio.to_thread(runtime.artifact_metric_binding, "revenue")
+        assert binding["datasets"] == ["orders"]
+        binding["datasets"].clear()
+        result = await runtime.compile_for_sql_execution(metrics=["revenue"], dry_run=True, where="status = 'paid'")
+        return result.metadata["sql"]
+
+    results = await asyncio.gather(*(compile_panel() for _ in range(8)))
+    assert len(set(results)) == 1
+    assert len(reads) == 1
+    assert len(reads[0].compile_calls) == 8
+
+    make_runtime(datasource="b").artifact_metric_binding("revenue")
+    assert len(reads) == 2
+    model_file.write_text(model_file.read_text() + "# next version\n")
+    assert await compile_panel() == results[0]
+    assert len(set(reads)) == len(reads) == 3
+
+
+def test_dashboard_catalog_retries_failed_read_and_keeps_hidden_metrics_private(make_runtime, monkeypatch):
+    reads = []
+
+    def metrics(engine, *, include_hidden=False):
+        reads.append(include_hidden)
+        if len(reads) == 1:
+            raise RuntimeError("transient")
+        return METRIC_ROWS if include_hidden else []
+
+    monkeypatch.setattr(FakeEngine, "metrics", metrics)
+    with pytest.raises(RuntimeError, match="transient"):
+        make_runtime().metric_artifact_paths()
+    assert make_runtime().artifact_metric_binding("revenue")["datasets"] == ["orders"]
+    assert make_runtime().list_metrics_sync() == []
+    assert reads == [True, True, False]
+
+
+def test_transient_type_error_does_not_cache_visible_only_metrics(make_runtime, monkeypatch):
+    calls = []
+
+    def metrics(engine, *, include_hidden=False):
+        calls.append(include_hidden)
+        if len(calls) == 1:
+            raise TypeError("transient decoding error")
+        return METRIC_ROWS if include_hidden else []
+
+    monkeypatch.setattr(FakeEngine, "metrics", metrics)
+    with pytest.raises(TypeError, match="transient decoding"):
+        make_runtime().metric_artifact_paths()
+    assert "revenue" in make_runtime().metric_artifact_paths()
+    assert calls == [True, True]
+
+
+def test_shared_relative_model_stays_in_original_directory(model_file, monkeypatch, make_runtime):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    monkeypatch.chdir(model_file.parent)
+    first = DosiRuntime(DosiConfig(semantic_model_path=model_file.name)).artifact_metric_binding("revenue")
+    other = model_file.parent / "other"
+    other.mkdir()
+    (other / model_file.name).write_bytes(model_file.read_bytes() + b"# different model\n")
+    monkeypatch.chdir(other)
+    assert make_runtime().artifact_metric_binding("revenue") == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relative_first", [True, False])
+async def test_binding_accepts_equivalent_paths_but_checks_revision(model_file, monkeypatch, relative_first):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
+    monkeypatch.chdir(model_file.parent)
+    paths = [model_file.name, str(model_file)]
+    if not relative_first:
+        paths.reverse()
+    first, second = (DosiRuntime(DosiConfig(semantic_model_path=p)) for p in paths)
+    first.artifact_metric_binding("revenue")
+    binding = second.artifact_metric_binding("revenue")
+    expected = (binding["model_path"], binding["model_revision"])
+    result = await second.compile_for_sql_execution(metrics=["revenue"], dry_run=True, expected_model=expected)
+    assert result.metadata["sql"]
+    assert len(FakeEngine.instances) == 1
+
+    model_file.write_bytes(model_file.read_bytes() + b"# revision changed\n")
+    with pytest.raises(SemanticCoreException, match="changed after binding"):
+        await second.query_metrics(["revenue"], dry_run=True, expected_model=expected)
+    assert not FakeEngine.instances[-1].compile_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+async def test_binding_revision_is_pinned_until_compile(make_runtime, model_file, monkeypatch, native):
+    import hashlib
+
+    runtime = make_runtime()
+    model_file.write_bytes(model_file.read_bytes().replace(b"\n", b"\r\n"))
+    original = model_file.read_bytes()
+    handle = runtime._catalog()[0][0][1]
+    read = handle.get_with_catalog
+
+    def replace_after_read():
+        result = read()
+        model_file.write_bytes(original + b"# new revision\n")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handle, "get_with_catalog", replace_after_read)
+        binding = runtime.artifact_metric_binding("revenue")
+    assert binding["model_revision"] == hashlib.sha256(original).hexdigest()
+    compile_query = runtime.compile_for_sql_execution if native else runtime.query_metrics
+    with pytest.raises(SemanticCoreException, match="changed after binding"):
+        await compile_query(
+            metrics=["revenue"],
+            dry_run=True,
+            expected_model=(binding["model_path"], binding["model_revision"]),
+        )
+    assert not any(engine.compile_calls for engine in FakeEngine.instances)

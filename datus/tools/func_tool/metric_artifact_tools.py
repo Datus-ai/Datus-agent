@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from contextlib import nullcontext
@@ -154,6 +155,9 @@ def execute_metric_artifact_query(
     model_path = Path(binding["model_path"]).resolve()
     # Absolute Studio paths are never persisted or accepted from a viewer.
     relative_path = model_path.relative_to(project_root.resolve()).as_posix()
+    model_bytes = model_path.read_bytes()
+    if hashlib.sha256(model_bytes).hexdigest() != binding["model_revision"]:
+        raise ValueError("Metric model changed after binding. Retry the query.")
     if not saved:
         allowed_dimensions = {item.get("name") for item in detail.get("dimensions", []) if isinstance(item, dict)}
         if any(item.dimension not in allowed_dimensions for item in query.filters):
@@ -204,6 +208,8 @@ def execute_metric_artifact_query(
         )
     )
     compile_query = runtime.compile_for_sql_execution if native_required else runtime.query_metrics
+    arguments["expected_model"] = (binding["model_path"], binding["model_revision"])
+    arguments["expected_ontology_signature"] = binding.get("ontology_signature")
     compiled = run_async(compile_query(**arguments))
     sql = (compiled.metadata or {}).get("sql")
     if not isinstance(sql, str) or not sql.strip():
@@ -285,7 +291,7 @@ def execute_metric_artifact_query(
         "execution_context": payload.execution_context,
         "model_path": relative_path,
         "model_revision": binding["model_revision"],
-        "model_snapshot": model_path.read_bytes().decode("utf-8"),
+        "model_snapshot": model_bytes.decode("utf-8"),
         "metric_detail": detail,
         "metric_tables": tables,
         "captured_at": payload.executed_at,

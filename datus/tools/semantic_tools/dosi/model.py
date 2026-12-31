@@ -44,7 +44,8 @@ def load_document(path: str | Path) -> dict[str, Any]:
 def load_document_source(path: str | Path) -> tuple[dict[str, Any], str]:
     """Read the exact source and its parsed model from a single file snapshot."""
     model_path = Path(path)
-    text = model_path.read_text(encoding="utf-8")
+    # Keep CRLF intact so the engine and the artifact digest use the same snapshot.
+    text = model_path.read_bytes().decode("utf-8")
     document = json.loads(text) if model_path.suffix.lower() == ".json" else load_osi_yaml(text)
     if not isinstance(document, dict):
         raise TypeError(f"OSI model {str(model_path)!r} must contain one object")
