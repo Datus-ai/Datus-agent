@@ -1564,6 +1564,7 @@ class TestGenerateWithMcpStream:
         # final_response still yielded so the caller gets a response.
         final = next(a for a in actions if a.action_type == "final_response")
         assert "max_turns=2" in final.output["raw_output"]
+        assert final.output["stop_reason"] == "max_turns"
         # Two complete tool rounds checkpointed, followed by one assistant seal.
         assert session.add_items.await_count == 3
         persisted = [item for call in session.add_items.await_args_list for item in call.args[0]]

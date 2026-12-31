@@ -368,6 +368,8 @@ def test_gen_sql_table_routing_does_not_grant_metric_access(sales_reader, node_n
 
 
 def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
+    from copy import copy
+
     reader = sales_reader
     config = reader.agent_config
     for ds, expected in (("east", 111), ("west", 777), ("east", 111)):
@@ -405,6 +407,33 @@ def test_ask_metrics_routes_two_models_in_one_session(sales_reader):
     denied = reader.list_subject_tree(datasource="private_source")
     assert denied.success == 0 and "outside the subject scope" in denied.error
     assert reader.list_subject_tree().result["entries"] == [{"path": ["east", "orders"], "metrics": ["revenue"]}]
+
+    west = copy(config)
+    west.current_datasource = "west"
+    author = SemanticModelingAgenticNode(agent_config=west, execution_mode="workflow")
+    target = "subject/semantic_models/west/west_model.yml"
+    order_count = {
+        "name": "order_count",
+        "expression": {"sql": "COUNT(order_id)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"subject_path": ["west", "orders"]}}],
+    }
+    saved = author.semantic_model_editing_tools.upsert_osi_metrics(target, [order_count], dataset="orders")
+    assert saved.success == 1, saved.error
+    assert author._finalize_selected_osi_artifact() == target
+
+    reader._prepare_turn_tools()
+    count = reader.semantic_tools.query_metrics(metrics=["orders.order_count"], datasource="west")
+    assert count.success == 1, count.error
+    count_rows = csv.DictReader(io.StringIO(parse_query_result_text(count.result).csv))
+    assert [int(row["order_count"]) for row in count_rows] == [2]
+    west_catalog = reader.semantic_tools.list_metrics(datasource="west")
+    assert west_catalog.success == 1, west_catalog.error
+    assert _catalog_names(west_catalog.result) == {"revenue", "orders.order_count"}
+    east_catalog = reader.semantic_tools.list_metrics(datasource="east")
+    assert east_catalog.success == 1, east_catalog.error
+    assert _catalog_names(east_catalog.result) == {"revenue"}
+    assert reader.semantic_tools.query_metrics(metrics=["orders.order_count"], datasource="east").success == 0
+    assert config.current_datasource == "east"
 
 
 def test_ask_metrics_refreshes_metric_catalog_on_switch(sales_reader):
@@ -449,6 +478,8 @@ async def test_ask_metrics_rechecks_startup_on_source_change(sales_reader, monke
 
 
 def test_ask_metrics_search_follows_pinned_turn_source(sales_reader):
+    from copy import copy
+
     reader = sales_reader
     reader.agent_config.set_runtime_db_context(datasource="west")
     reader._prepare_turn_tools()
@@ -456,6 +487,36 @@ def test_ask_metrics_search_follows_pinned_turn_source(sales_reader):
     assert result.success == 1, result.error
     assert [row["subject_path"] for row in result.result] == [["west", "orders"]]
     assert reader.list_subject_tree().result["entries"] == [{"path": ["west", "orders"], "metrics": ["revenue"]}]
+
+    # Return to the default while the author updates west, then pin a fresh west turn.
+    reader.agent_config.set_runtime_db_context()
+    reader._prepare_turn_tools()
+    assert reader.list_subject_tree().result["entries"] == [{"path": ["east", "orders"], "metrics": ["revenue"]}]
+    west = copy(reader.agent_config)
+    west.current_datasource = "west"
+    author = SemanticModelingAgenticNode(agent_config=west, execution_mode="workflow")
+    target = "subject/semantic_models/west/west_model.yml"
+    order_count = {
+        "name": "order_count",
+        "expression": {"sql": "COUNT(order_id)"},
+        "nonportable_extensions": [{"vendor_name": "DATUS", "data": {"subject_path": ["west", "orders"]}}],
+    }
+    saved = author.semantic_model_editing_tools.upsert_osi_metrics(target, [order_count], dataset="orders")
+    assert saved.success == 1, saved.error
+    assert author._finalize_selected_osi_artifact() == target
+
+    reader.agent_config.set_runtime_db_context(datasource="west")
+    reader._prepare_turn_tools()
+    exact = reader.context_search_tools.search_metrics("ORDERS.ORDER_COUNT")
+    assert exact.success == 1, exact.error
+    assert exact.result[0]["name"] == "orders.order_count"
+    assert exact.result[0]["subject_path"] == ["west", "orders"]
+    tree = reader.list_subject_tree()
+    assert tree.success == 1, tree.error
+    (entry,) = tree.result["entries"]
+    assert entry["path"] == ["west", "orders"]
+    assert set(entry["metrics"]) == {"revenue", "orders.order_count"}
+    assert reader.agent_config.current_datasource == "east"
 
 
 def _check_west_metrics(reader, pinned):

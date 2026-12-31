@@ -1797,3 +1797,360 @@ async def test_modeling_releases_reconciled_checkpoint_before_next_turn(real_age
         assert not node.authoring_session._reconciled_sha256
     finally:
         await node.aclose()
+
+
+async def _stop_modeling(real_agent_config, mock_llm_create, monkeypatch, stop):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.tools.permission.profiles import get_profile
+    from datus.utils.exceptions import DatusException, ErrorCode
+
+    real_agent_config.permissions_config = get_profile("dangerous")
+    real_agent_config.active_profile_name = "dangerous"
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Update order totals.", max_turns=3)
+    folder = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource)
+    folder.mkdir(exist_ok=True, parents=True)
+    target = folder / "orders.yml"
+    public = target.relative_to(real_agent_config.project_root).as_posix()
+    original = "version: 0.3.0.dev0\nname: orders\ndatasets: [{name: orders, source: orders}]\n"
+    target.write_text(original)
+    tool = MockToolCall(
+        "upsert_osi_metrics",
+        {"path": public, "dataset": "orders", "metrics_json": [{"name": "total", "expression": {"sql": "COUNT(*)"}}]},
+    )
+    calls = [tool]
+    if stop == "delete":
+        calls = [MockToolCall("delete_osi_semantic_model", {"path": public})]
+    if stop == "submitted":
+        calls.append(MockToolCall("submit_semantic_delivery", {"status": "generated", "output": "Delivered."}))
+        node._finalize_selected_osi_artifact = MagicMock(return_value=public)
+    if stop == "persistence":
+        monkeypatch.setattr(
+            "datus.agent.semantic_checkpoint.atomic_write_bytes", MagicMock(side_effect=OSError("disk full"))
+        )
+    if stop == "rollback":
+        monkeypatch.setattr(node.semantic_model_workspace, "rollback_failed_authoring", lambda: False)
+    mock_llm_create.reset(responses=[MockLLMResponse(content="Work in progress", tool_calls=calls)])
+    original_stream = mock_llm_create.generate_with_tools_stream
+    turns = []
+
+    async def stream(**kwargs):
+        turns.append(kwargs["max_turns"])
+        async for action in original_stream(**kwargs):
+            if stop == "claude" and action.action_type == "response":
+                action.output.update(stop_reason="max_turns", incomplete=True)
+            yield action
+        if stop != "claude":
+            raise DatusException(ErrorCode.MODEL_MAX_TURNS_EXCEEDED, message_args={"max_turns": 3})
+
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", stream)
+    actions = [action async for action in node.execute_stream()]
+    assert turns == [3]
+    assert all(item["output"]["success"] for item in mock_llm_create.tool_results), mock_llm_create.tool_results
+    monkeypatch.setattr(mock_llm_create, "generate_with_tools_stream", original_stream)
+    return node, actions[-1], target, original, public
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_respects_current_submission(real_agent_config, mock_llm_create, monkeypatch):
+    node, _, target, _, _ = await _stop_modeling(real_agent_config, mock_llm_create, monkeypatch, "submitted")
+    assert node.result.success and node.result.response == "Delivered."
+    assert yaml.safe_load(target.read_text())["datasets"][0]["metrics"][0]["name"] == "total"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["delete", "persistence"])
+async def test_turn_limit_without_checkpoint_rolls_back(real_agent_config, mock_llm_create, monkeypatch, stop):
+    node, _, target, original, _ = await _stop_modeling(real_agent_config, mock_llm_create, monkeypatch, stop)
+    assert target.read_text() == original
+    assert not node.result.success and not node.result.resumable
+    assert not node.checkpoints.notice()
+    assert "draft saved" not in node.result.error
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_reports_uncertain_rollback(real_agent_config, mock_llm_create, monkeypatch):
+    node, _, target, original, _ = await _stop_modeling(real_agent_config, mock_llm_create, monkeypatch, "rollback")
+    assert "could not be verified" in node.result.error and node.result.resumable
+    assert target.read_text() != original
+    assert "orders.yml" in node.checkpoints.notice()
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_refuses_concurrent_change(real_agent_config, mock_llm_create, monkeypatch):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    node, _, target, original, public = await _stop_modeling(real_agent_config, mock_llm_create, monkeypatch, "claude")
+    (checkpoint,) = node.checkpoints.directory.glob("*.json")
+    stored = checkpoint.read_bytes()
+    resumed = SemanticModelingAgenticNode(real_agent_config, session_id=node.session_id)
+    resumed.input = SemanticNodeInput(user_message="Continue")
+    await resumed._before_stream(MagicMock())
+    target.write_text(original + "# concurrent\n")
+    failed = resumed.bind_osi_semantic_model_target(public)
+    assert not failed.success and "changed" in failed.error
+    assert target.read_text().endswith("# concurrent\n") and checkpoint.read_bytes() == stored
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_lazy_recovery(real_agent_config, mock_llm_create, monkeypatch):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.api.services.chat_task_manager import _is_turn_error_action, _turn_error_message
+    from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
+
+    node, terminal, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    assert _is_turn_error_action(terminal)
+    message = _turn_error_message(terminal)
+    assert node.result.error == message
+    assert str(real_agent_config.project_root) not in message
+    assert node.result.resumable and public in message
+    converted = SubAgentTaskTool._convert_to_func_result(
+        object(), terminal.output, session_id=node.session_id, subagent_type="semantic_modeling", configurable=False
+    )
+    assert converted.result["session_id"] == node.session_id and converted.result["resumable"]
+    (checkpoint,) = node.checkpoints.directory.glob("*.json")
+    assert not node.filesystem_func_tool.read_file(str(checkpoint)).success
+    stored = checkpoint.read_bytes()
+    resumed = SemanticModelingAgenticNode(real_agent_config, session_id=node.session_id)
+    resumed.input = SemanticNodeInput(user_message="Explain the current model.")
+    mock_llm_create.reset(responses=[build_simple_response("The model has one dataset.")])
+    async for _ in resumed.execute_stream():
+        pass
+    assert resumed.result.success and resumed.result.response == "The model has one dataset."
+    assert public in resumed._build_enhanced_message(resumed.input)
+    assert target.read_text() == original and checkpoint.read_bytes() == stored
+    resumed.authoring_session.begin_turn()
+    bound = resumed.bind_osi_semantic_model_target(public)
+    assert bound.success == 1, bound.error
+    assert resumed.osi_target_state.touched_metric_names == ["orders.total"]
+    assert resumed.osi_target_state.artifact_snapshot_content == original.encode()
+    assert not resumed.generation_evidence.validation_passed
+    assert not resumed.authoring_session.delivery_submission
+    assert yaml.safe_load(target.read_text())["datasets"][0]["metrics"][0]["name"] == "total"
+    assert resumed.authoring_session.rollback()
+    assert checkpoint.read_bytes() == stored and target.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_planned_model_collision_second_exhaustion_and_delivery(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+    from datus.tools.permission.permission_config import PermissionConfig
+
+    real_agent_config.permissions_config = PermissionConfig.from_dict({"default_permission": "allow"})
+    real_agent_config.agentic_nodes[SemanticModelingAgenticNode.NODE_NAME].pop("max_turns", None)
+    node = SemanticModelingAgenticNode(real_agent_config)
+    assert node.max_turns == 300
+    node.input = SemanticNodeInput(user_message="Build a shop model.")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    await node._before_stream(ctx)
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "shop.yml"
+    public = target.relative_to(real_agent_config.project_root).as_posix()
+    editor = node.semantic_model_editing_tools
+    created = editor.upsert_osi_datasets(public, [{"name": "orders", "source": "orders"}], create_model_name="shop")
+    assert created.success == 1, created.error
+    first = target.read_bytes()
+    assert node.checkpoints.interrupt()[1]
+    assert not target.exists()
+    assert not editor.upsert_osi_datasets(public, [{"name": "returns", "source": "returns"}]).success
+    await node._before_stream(ctx)
+    target.write_bytes(first)
+    assert not node.bind_osi_semantic_model_target(public).success
+    assert target.read_bytes() == first
+    target.unlink()
+    assert node.authoring_session._target_precondition("validate_semantic", semantic_model_file=public) is None
+    assert target.read_bytes() == first
+    assert node.osi_target_state.mode == "planned"
+    assert node.osi_target_state.planned_dataset_names == ["orders"]
+    assert node.osi_target_state.touched_dataset_names == []
+    edited = editor.upsert_osi_datasets(public, [{"name": "returns", "source": "returns"}])
+    assert edited.success == 1, edited.error
+    second = target.read_bytes()
+    assert second != first and node.checkpoints.interrupt()[1]
+    assert not target.exists()
+    await node._before_stream(ctx)
+    assert node.bind_osi_semantic_model_target(semantic_model_name="shop").success == 1
+    assert target.read_bytes() == second
+    assert node.osi_target_state.planned_dataset_names == ["orders", "returns"]
+    assert node.authoring_session.submit_semantic_delivery(status="generated", output="Ready.").success == 1
+    node._finalize_selected_osi_artifact = MagicMock(return_value=public)
+    assert node._build_success_result(ctx).success is True
+    assert not node.checkpoints.notice()
+
+
+@pytest.mark.asyncio
+async def test_resume_new_model_with_repeated_create_name_and_deliver(real_agent_config, mock_llm_create):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+    from datus.agent.node.stream_run_context import StreamRunContext
+
+    node = SemanticModelingAgenticNode(real_agent_config)
+    node.input = SemanticNodeInput(user_message="Build a shop model.")
+    ctx = StreamRunContext(node.input, ActionHistoryManager())
+    target = real_agent_config.path_manager.semantic_model_path(real_agent_config.current_datasource) / "shop.yml"
+    public = target.relative_to(real_agent_config.project_root).as_posix()
+
+    def upsert(dataset, name="shop"):
+        return node.semantic_model_editing_tools.upsert_osi_datasets(
+            public, [{"name": dataset, "source": dataset}], create_model_name=name
+        )
+
+    await node._before_stream(ctx)
+    assert upsert("orders").success == 1
+    assert upsert("other").success == 0
+    assert node.checkpoints.interrupt()[1] is True
+    assert not target.exists()
+
+    await node._before_stream(ctx)
+    resumed = upsert("returns")
+    assert resumed.success == 1, resumed.error
+    assert resumed.result["created"] == ["returns"]
+    assert upsert("returns").result["unchanged"] == ["returns"]
+    assert upsert("other", name="wrong").success == 0
+    assert node.osi_target_state.planned_dataset_names == ["orders", "returns"]
+    assert node.authoring_session.submit_semantic_delivery("generated", "Ready.").success == 1
+    result = node._build_success_result(ctx)
+    assert result.success is True and result.status == "generated"
+    delivered = target.read_bytes()
+    assert [item["name"] for item in yaml.safe_load(delivered)["datasets"]] == ["orders", "returns"]
+    assert not node.checkpoints.directory.parent.exists()
+
+    await node._before_stream(ctx)
+    assert upsert("other").success == 0
+    assert target.read_bytes() == delivered
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_switch_corruption_and_plan_cancel(real_agent_config, mock_llm_create, monkeypatch):
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    (checkpoint,) = node.checkpoints.directory.glob("*.json")
+    stored = checkpoint.read_bytes()
+    other = target.with_name("returns.yml")
+    other.write_text(original.replace("orders", "returns"))
+    await node._before_stream(MagicMock())
+    assert node.bind_osi_semantic_model_target("returns.yml").success == 1
+    assert target.read_text() == original and checkpoint.read_bytes() == stored
+    await node._before_stream(MagicMock())
+    checkpoint.write_bytes(stored.replace(b"COUNT", b"WRONG"))
+    assert checkpoint.read_bytes() != stored
+    assert not node.bind_osi_semantic_model_target(public).success
+    assert target.read_text() == original
+    checkpoint.write_bytes(stored)
+    assert node.bind_osi_semantic_model_target(public).success == 1
+    node.semantic_plan_file_tool.cancel_turn()
+    await node.cancel_semantic_authoring()
+    assert not checkpoint.exists()
+    assert not node.checkpoints.directory.parent.exists()
+    assert target.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_block_deletion_recheck_and_drains_before_exhaustion(
+    real_agent_config, mock_llm_create, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from datus.storage.semantic_model.artifact_file import semantic_artifact_lock
+
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    await node._before_stream(MagicMock())
+    waiting = Event()
+    session = node.authoring_session
+
+    workspace = session.semantic_model_workspace
+    identity_lock = workspace.identity_mutation_lock
+
+    def observed_lock(*args, **kwargs):
+        waiting.set()
+        return identity_lock(*args, **kwargs)
+
+    monkeypatch.setattr(workspace, "identity_mutation_lock", observed_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with identity_lock(target), semantic_artifact_lock(target, load_before_lock=False):
+            resume = pool.submit(node.bind_osi_semantic_model_target, public)
+            assert waiting.wait(5)
+            # A deletion inside the file lock must still be able to recheck the selected target.
+            selection = session.osi_target_tools.selection_lock
+            assert selection.acquire(timeout=2)
+            selection.release()
+            interrupt = pool.submit(node.checkpoints.interrupt)
+            with session._turn_condition:
+                assert session._turn_condition.wait_for(lambda: session._turn_closed, timeout=2)
+            assert not interrupt.done()
+        assert resume.result(timeout=5).success == 0
+        assert interrupt.result(timeout=5)[1] is False
+    assert target.read_text() == original
+    assert public in node.checkpoints.notice()
+
+
+@pytest.mark.asyncio
+async def test_resume_rechecks_scope_and_writability_before_editing(real_agent_config, mock_llm_create, monkeypatch):
+    from datus.agent.node.semantic_modeling_agentic_node import SemanticModelingAgenticNode
+
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    restricted = SemanticModelingAgenticNode(real_agent_config, session_id=node.session_id, authoring_scope="datasets")
+    restricted.input = SemanticNodeInput(user_message="Update tables", authoring_scope="datasets")
+    await restricted._before_stream(MagicMock())
+    assert restricted.checkpoints.notice() == ""
+    await node._before_stream(MagicMock())
+    editor = node.semantic_model_editing_tools
+    metric = {"name": "second", "expression": {"sql": "COUNT(*)"}}
+    with monkeypatch.context() as policy:
+        policy.setattr(node.semantic_model_workspace, "path_allowed", lambda path: False)
+        rejected = editor.upsert_osi_metrics(public, [metric], dataset="orders")
+        assert rejected.success == 0 and "writable" in rejected.error
+    assert target.read_text() == original
+    assert public in node.checkpoints.notice()
+    result = editor.upsert_osi_metrics(public, [metric], dataset="orders")
+    assert result.success == 1, result.error
+    assert node.osi_target_state.touched_metric_names == ["orders.total", "orders.second"]
+    assert [m["name"] for m in yaml.safe_load(target.read_text())["datasets"][0]["metrics"]] == ["total", "second"]
+    assert node.authoring_session.rollback()
+    assert target.read_text() == original
+    assert public in node.checkpoints.notice()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_tool,level", [("upsert_osi_datasets", "deny"), ("upsert_osi_metrics", "ask")])
+@pytest.mark.parametrize("switch_mid_turn", [False, True])
+async def test_validation_resume_requires_unconditional_edit_access(
+    real_agent_config, mock_llm_create, monkeypatch, edit_tool, level, switch_mid_turn
+):
+    from datus.tools.permission.permission_config import PermissionConfig, PermissionLevel
+    from datus.tools.permission.permission_manager import PermissionManager
+
+    node, _, target, original, public = await _stop_modeling(
+        real_agent_config, mock_llm_create, monkeypatch, "exception"
+    )
+    (checkpoint,) = node.checkpoints.directory.glob("*.json")
+    saved = checkpoint.read_bytes()
+    restricted = PermissionManager(
+        PermissionConfig.from_dict(
+            {
+                "default_permission": "allow",
+                "rules": [{"tool": "semantic_tools", "pattern": edit_tool, "permission": level}],
+            }
+        )
+    )
+    if not switch_mid_turn:
+        node.permission_manager = restricted
+    await node._before_stream(MagicMock())
+    assert node._can_auto_restore_draft() is switch_mid_turn
+    node.permission_manager = restricted
+    check = node.permission_manager.check_permission
+    assert check("semantic_tools", "validate_semantic", node.get_node_name()) == PermissionLevel.ALLOW
+    assert check("semantic_tools", edit_tool, node.get_node_name()) == PermissionLevel(level)
+    result = node.semantic_tools.validate_semantic(scope="semantic_model", semantic_model_file=public)
+    assert result.success == 1, result.error
+    assert target.read_bytes() == original.encode()
+    assert node.authoring_session._target_precondition("verify_semantic_outputs", semantic_model_file=public) is None
+    assert target.read_bytes() == original.encode()
+    assert checkpoint.read_bytes() == saved

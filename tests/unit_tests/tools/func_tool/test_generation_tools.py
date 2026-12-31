@@ -395,24 +395,16 @@ metrics:
         assert result.result["exists"] is False
 
     def test_metric_found(self, generation_tools):
-        mock_storage = Mock()
-        generation_tools.metric_rag.storage = mock_storage
-        mock_storage.search_all.return_value = [{"id": "m1", "name": "revenue"}]
-
-        with patch("datus.tools.func_tool.generation_tools.eq"):
-            result = generation_tools.check_semantic_object_exists("revenue", kind="metric")
-
+        generation_tools.metric_rag.resolve_exact_metrics.return_value = [{"id": "m1", "name": "orders.revenue"}]
+        result = generation_tools.check_semantic_object_exists("orders.revenue", kind="metric")
+        generation_tools.metric_rag.resolve_exact_metrics.assert_called_once_with("orders.revenue")
+        assert result.result["name"] == "orders.revenue"
         assert result.success == 1
         assert result.result["exists"] is True
 
     def test_metric_not_found(self, generation_tools):
-        mock_storage = Mock()
-        generation_tools.metric_rag.storage = mock_storage
-        mock_storage.search_all.return_value = []
-
-        with patch("datus.tools.func_tool.generation_tools.eq"):
-            result = generation_tools.check_semantic_object_exists("unknown_metric", kind="metric")
-
+        generation_tools.metric_rag.resolve_exact_metrics.return_value = []
+        result = generation_tools.check_semantic_object_exists("unknown_metric", kind="metric")
         assert result.success == 1
         assert result.result["exists"] is False
 

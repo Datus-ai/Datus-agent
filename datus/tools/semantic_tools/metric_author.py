@@ -5,7 +5,7 @@
 """File-level metric authoring over OSI model documents.
 
 ``MetricAuthor`` reads/mutates a single metric *in place* inside its owning
-root ``metrics`` list, preserving the rest of the document (datasets,
+model or dataset ``metrics`` list, preserving the rest of the document (datasets,
 relationships, sibling metrics) and DATUS ``nonportable_extensions``. It operates on
 the raw core-schema dicts — not any compiled IR — so round-trips keep
 OSI-native fields (``expression.dialects``, ``ai_context``) intact.
@@ -30,13 +30,16 @@ from datus.utils.ossie_format import (
     CURRENT_VERSION,
     EXTENSIONS,
     extension_entries,
+    load_osi_metric_yaml,
+    load_osi_yaml,
     upgrade_document,
     upgrade_extensions,
 )
 
 from .authoring import MetricMutationResult, MetricSource
-from .dosi.model import iter_semantic_models
+from .dosi.model import iter_metrics, iter_semantic_models, split_metric_name, validate_declarations
 from .exceptions import SemanticCoreException
+from .metric_identity import prepare_metric_uids, validate_metric_uids
 from .models import ValidationIssue, ValidationResult
 
 # OSI-format constants (the on-disk authoring format these helpers operate on).
@@ -58,7 +61,8 @@ class _MetricLocation:
     docs: List[Any]  # every YAML document in the file
     doc_index: int
     model_index: int  # index in iter_semantic_models(docs[doc_index])
-    metric_index: int  # index within model["metrics"]
+    owner: list[Any]
+    metric_index: int
 
     @property
     def model(self) -> Dict[str, Any]:
@@ -66,7 +70,7 @@ class _MetricLocation:
 
     @property
     def node(self) -> Dict[str, Any]:
-        return self.model["metrics"][self.metric_index]
+        return self.owner[self.metric_index]
 
 
 def _model_files(root: str) -> List[str]:
@@ -92,7 +96,7 @@ class _DocumentSnapshot(list):
 def _read_docs(file_path: str) -> _DocumentSnapshot:
     source = Path(file_path).read_bytes()
     text = source.decode("utf-8")
-    docs = [json.loads(text)] if file_path.lower().endswith(".json") else list(yaml.safe_load_all(text))
+    docs = [json.loads(text)] if file_path.lower().endswith(".json") else load_osi_yaml(text, multiple=True)
     for doc in docs:
         upgrade_document(doc)
     return _DocumentSnapshot(docs, source)
@@ -165,9 +169,18 @@ def default_validate_document(doc: Dict[str, Any]) -> None:
     if not models:
         raise MetricAuthoringError("document must contain a semantic model")
     for model in models:
-        for metric in model.get("metrics") or []:
-            if not isinstance(metric, dict) or not str(metric.get("name") or "").strip():
-                raise MetricAuthoringError("each metric must be a mapping with a non-empty 'name'")
+        if not isinstance(model.get("datasets"), list):
+            raise MetricAuthoringError("datasets must be a list")
+        for owner in [model, *model["datasets"]]:
+            if not isinstance(owner, dict) or not isinstance(owner.get("metrics", []), list):
+                raise MetricAuthoringError("metrics must be a list of metric objects")
+            for metric in owner.get("metrics", []):
+                if (
+                    not isinstance(metric, dict)
+                    or not isinstance(metric.get("name"), str)
+                    or not metric["name"].strip()
+                ):
+                    raise MetricAuthoringError("each metric must be a mapping with a non-empty 'name'")
 
 
 def _atomic_write(file_path: str, docs: List[Any]) -> None:
@@ -238,15 +251,16 @@ class MetricAuthor:
             except (yaml.YAMLError, json.JSONDecodeError):
                 continue
             for doc_index, model_index, model in _iter_core_models(docs):
-                for metric_index, metric in enumerate(model.get("metrics") or []):
-                    if isinstance(metric, dict) and metric.get("name") == metric_name:
-                        return _MetricLocation(file_path, docs, doc_index, model_index, metric_index)
+                for name, metric, owner in iter_metrics(model):
+                    if name == metric_name:
+                        return _MetricLocation(file_path, docs, doc_index, model_index, owner, owner.index(metric))
         return None
 
     def _model_owning_dataset(self, dataset: Optional[str]) -> Optional[Tuple[str, List[Any], int, int]]:
         """Find (file_path, docs, doc_index, model_index) whose model declares ``dataset``."""
         if not dataset:
             return None
+        found = None
         for file_path in _model_files(self._require_root()):
             try:
                 docs = self._read_docs(file_path)
@@ -255,8 +269,10 @@ class MetricAuthor:
             for doc_index, model_index, model in _iter_core_models(docs):
                 for ds in model.get("datasets") or []:
                     if isinstance(ds, dict) and ds.get("name") == dataset:
-                        return file_path, docs, doc_index, model_index
-        return None
+                        if found is not None:
+                            raise self._error_cls(f"Ambiguous dataset {dataset!r}: multiple owners.")
+                        found = file_path, docs, doc_index, model_index
+        return found
 
     def _sole_model(self) -> Optional[Tuple[str, List[Any], int, int]]:
         found: List[Tuple[str, List[Any], int, int]] = []
@@ -289,13 +305,82 @@ class MetricAuthor:
 
     def _parse_node(self, source: str) -> Dict[str, Any]:
         try:
-            node = yaml.safe_load(source)
+            node = load_osi_metric_yaml(source)
         except yaml.YAMLError as exc:
             raise self._error_cls(f"Invalid YAML: {exc}") from exc
         if not isinstance(node, dict) or not node.get("name"):
             raise self._error_cls("Metric source must be a mapping with a `name` field.")
-        upgrade_extensions(node)
+        try:
+            upgrade_extensions(node)
+        except ValueError as exc:
+            raise self._error_cls(str(exc)) from exc
         return node
+
+    def _candidate(
+        self, name: str, node: dict, existing: _MetricLocation | None, *, preview: bool = False, restore: bool = False
+    ) -> tuple[str, List[Any], int, int]:
+        """Stage the same owner-aware mutation for previews and writes."""
+        if existing:
+            file_path, docs, doc_index, model_index = (
+                existing.file_path,
+                existing.docs,
+                existing.doc_index,
+                existing.model_index,
+            )
+            model = existing.model
+            short = existing.node["name"]
+            owner = existing.owner
+        else:
+            dataset, short = split_metric_name(name)
+            declared = node.get("name")
+            if restore and isinstance(declared, str) and "." in declared:
+                # A deleted legacy declaration can itself contain dots, even at the model root.
+                if name == declared:
+                    dataset, short = None, declared
+                elif name.endswith("." + declared):
+                    dataset, short = name.removesuffix("." + declared), declared
+            target = self._model_owning_dataset(dataset or _datus_hints(node).get("dataset"))
+            if dataset and not target:
+                raise self._error_cls(f"Dataset {dataset!r} does not exist.")
+            target = target or self._sole_model()
+            if target:
+                file_path, docs, doc_index, model_index = target
+                model = _core_model(docs[doc_index], model_index)
+            elif preview:
+                model = {"version": self._schema_version, "name": "authoring_preview", "datasets": []}
+                file_path, docs, doc_index, model_index = "", [model], 0, 0
+            else:
+                raise self._error_cls(
+                    "Cannot resolve a target semantic model for the new metric. Set the metric's DATUS `dataset` or ensure exactly one semantic model exists."
+                )
+            parent = (
+                next(ds for ds in model["datasets"] if isinstance(ds, dict) and ds.get("name") == dataset)
+                if dataset
+                else model
+            )
+            owner = parent.setdefault("metrics", [])
+            if not isinstance(owner, list):
+                raise self._error_cls("metrics must be a list of metric objects")
+        if not isinstance(short, str) or node["name"] != short or ("." in short and not restore):
+            raise self._error_cls(
+                f"Metric name in source (`{node['name']}`) does not match the short name of `{name}`."
+            )
+        prior = json_clone(model)
+        try:
+            if existing:
+                owner[existing.metric_index] = node
+                prepare_metric_uids(model, prior)
+            else:
+                owner.append(node)
+                if restore:
+                    # Rollback reinstates an existing declaration at its original scope.
+                    prior = model
+            validate_declarations(model, prior)
+            validate_metric_uids(model)
+        except ValueError as exc:
+            raise self._error_cls(str(exc)) from exc
+        self._validate_document(docs[doc_index])
+        return file_path, docs, doc_index, model_index
 
     def write(
         self,
@@ -304,10 +389,9 @@ class MetricAuthor:
         *,
         subject_path: Optional[List[str]] = None,
         create: bool = False,
+        restore: bool = False,
     ) -> MetricMutationResult:
         node = self._parse_node(source)
-        if node.get("name") != metric_name:
-            raise self._error_cls(f"Metric name in source (`{node.get('name')}`) does not match `{metric_name}`.")
         if subject_path is not None:
             _set_datus_hints(node, {"subject_path": list(subject_path)})
 
@@ -317,26 +401,7 @@ class MetricAuthor:
         if not create and existing is None:
             raise self._error_cls(f"Metric `{metric_name}` does not exist; use create=True.")
 
-        if existing is not None:
-            existing.model["metrics"][existing.metric_index] = node
-            file_path, docs, doc_index = (
-                existing.file_path,
-                existing.docs,
-                existing.doc_index,
-            )
-            model_index = existing.model_index
-        else:
-            target = self._model_owning_dataset(_datus_hints(node).get("dataset")) or self._sole_model()
-            if target is None:
-                raise self._error_cls(
-                    "Cannot resolve a target semantic model for the new metric. "
-                    "Set the metric's DATUS `dataset` to a dataset declared by an existing "
-                    "semantic model, or ensure exactly one semantic model exists."
-                )
-            file_path, docs, doc_index, model_index = target
-            _core_model(docs[doc_index], model_index).setdefault("metrics", []).append(node)
-
-        self._validate_document(docs[doc_index])
+        file_path, docs, doc_index, model_index = self._candidate(metric_name, node, existing, restore=restore)
         _atomic_write(file_path, docs)
         return MetricMutationResult(
             name=metric_name,
@@ -354,7 +419,7 @@ class MetricAuthor:
         if loc is None:
             raise self._error_cls(f"Metric `{metric_name}` was not found in {self._root}.")
         model_name = str(loc.model.get("name") or "") or None
-        del loc.model["metrics"][loc.metric_index]
+        del loc.owner[loc.metric_index]
         self._validate_document(loc.docs[loc.doc_index])
         _atomic_write(loc.file_path, loc.docs)
         return MetricMutationResult(
@@ -372,36 +437,9 @@ class MetricAuthor:
         try:
             node = self._parse_node(source)
             name = metric_name or str(node.get("name"))
-            # Validate the metric inside its real model context when we can
-            # resolve one, else wrap it in a minimal single-model document.
-            existing = self._locate(name) if name else None
-            if existing is not None:
-                doc = json_clone(existing.docs[existing.doc_index])
-                model = _core_model(doc, existing.model_index)
-                replaced = False
-                for idx, metric in enumerate(model.get("metrics") or []):
-                    if isinstance(metric, dict) and metric.get("name") == name:
-                        model["metrics"][idx] = node
-                        replaced = True
-                        break
-                if not replaced:
-                    model.setdefault("metrics", []).append(node)
-            else:
-                target = self._model_owning_dataset(_datus_hints(node).get("dataset")) or self._sole_model()
-                if target is not None:
-                    _file_path, docs, doc_index, model_index = target
-                    doc = json_clone(docs[doc_index])
-                    model = _core_model(doc, model_index)
-                    model.setdefault("metrics", []).append(node)
-                else:
-                    model = {
-                        "name": "authoring_preview",
-                        "datasets": [],
-                        "metrics": [node],
-                    }
-                    doc = {"version": self._schema_version, **model}
-
-            self._validate_document(doc)
+            if not metric_name and "." in name:
+                raise self._error_cls("Use a short metric declaration name without dots.")
+            self._candidate(name, node, self._locate(name), preview=True)
         except Exception as exc:  # noqa: BLE001 - surface any validation failure to the caller
             return ValidationResult(
                 valid=False,

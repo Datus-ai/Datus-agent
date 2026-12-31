@@ -34,11 +34,11 @@ from datus.storage.semantic_dataset.store import (
 from datus.tools.func_tool.base import FuncToolResult, trans_to_function_tool
 from datus.tools.func_tool.generation_evidence import GenerationEvidence
 from datus.tools.registry.contracts import tool_contract
-from datus.tools.semantic_tools.dosi.model import document_model_names
+from datus.tools.semantic_tools.dosi.model import document_model_names, iter_metrics
 from datus.tools.semantic_tools.osi_document import normalize_display_name
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
-from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
+from datus.utils.ossie_format import LEGACY_VERSION, load_osi_yaml, upgrade_document
 from datus.utils.path_manager import get_path_manager
 
 logger = get_logger(__name__)
@@ -185,9 +185,6 @@ class GenerationTools:
                 logger.debug("check_semantic_object_exists cache hit: %s", cache_key)
                 return cached.model_copy(deep=True)
 
-            # Extract the final segment as target name (e.g., "public.orders" -> "orders")
-            target_name = object_name.split(".")[-1].strip('`"[]').lower()
-
             found_object = None
 
             if normalized_kind == "table":
@@ -197,13 +194,15 @@ class GenerationTools:
                     if found_object:
                         break
             elif normalized_kind == "metric":
-                # Exact match for metric using SQL WHERE condition
-                storage = self.metric_rag.storage
-                where = And([eq("name", target_name)] + _rag_scope_conditions(self.metric_rag))
-                results = _rows_to_dicts(storage.search_all(where=where, select_fields=["id", "name"]))
+                results = self.metric_rag.resolve_exact_metrics(object_name.strip('`"[]'))
+                if len(results) > 1:
+                    return FuncToolResult(
+                        result={"exists": True, "kind": "metric", "candidates": [row["name"] for row in results]}
+                    )
                 if results:
                     found_object = results[0]
             else:
+                target_name = object_name.split(".")[-1].strip('`"[]').lower()
                 # An existence check is an exact lookup, not a similarity
                 # question: scan the field rows in scope and compare names
                 # case-insensitively rather than ranking by embedding.
@@ -266,7 +265,7 @@ class GenerationTools:
 
             file_engine(path, self.agent_config, allow_invalid=True)
             state.require_current_revision(path)
-            document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            document = load_osi_yaml(Path(path).read_text(encoding="utf-8"))
             models = [document] if isinstance(document, dict) and "datasets" in document else None
             if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict):
                 raise ValueError("The bound YAML must contain exactly one semantic model.")
@@ -274,9 +273,9 @@ class GenerationTools:
             exists = False
             if normalized_kind == "metric":
                 target_name = normalize_metric_name(object_name)
-                exists = any(
-                    isinstance(metric, dict) and normalize_metric_name(metric.get("name")) == target_name
-                    for metric in model.get("metrics") or []
+                names = [normalize_metric_name(name) for name, _, _ in iter_metrics(model)]
+                exists = target_name in names or (
+                    "." not in target_name and any(name.rsplit(".", 1)[-1] == target_name for name in names)
                 )
             elif normalized_kind == "table":
                 from datus.agent.node.semantic_authoring import _model_covers_table
@@ -670,7 +669,7 @@ class GenerationTools:
 
                     file_engine(file_path, self.agent_config, allow_invalid=True)
                 with open(file_path, "r", encoding="utf-8") as f:
-                    loaded = list(yaml.safe_load_all(f))
+                    loaded = load_osi_yaml(f.read(), multiple=True)
             except (OSError, yaml.YAMLError):
                 continue
             docs.extend(doc for doc in loaded if isinstance(doc, dict))
@@ -683,11 +682,7 @@ class GenerationTools:
             metric = doc.get("metric")
             if isinstance(metric, dict) and isinstance(metric.get("name"), str):
                 names.append(metric["name"])
-            metrics = doc.get("metrics")
-            if isinstance(metrics, list):
-                for item in metrics:
-                    if isinstance(item, dict) and isinstance(item.get("name"), str):
-                        names.append(item["name"])
+            names.extend(name for name, _, _ in iter_metrics(doc))
         return names
 
     def extract_osi_model_names(self, osi_path: str, *, load_engine: bool = True) -> List[str]:

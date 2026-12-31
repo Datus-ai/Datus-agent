@@ -15,6 +15,7 @@ allowed_agents:
 
 # Dosi Semantic Authoring
 
+Dataset-scoped metrics reference fields on their own dataset without a dataset prefix, e.g. `SUM(amount)`.
 Use this skill for modeling decisions. The node prompt owns request scope, target selection, mutation order, verification and synchronization. The active engine owns executable syntax and constraints.
 
 ## Read the active contract

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from datus_storage_postgresql.vector.backend import PgVectorTable
 
 # Python str.strip() whitespace. After lowercasing, only ASCII letters and
-# digits survive metric_lookup_key. İ and K are the two non-ASCII exceptions.
+# digits and dots survive metric_lookup_key. İ and K are the two non-ASCII exceptions.
 _STRIP_CHARS = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 _POSTGRES_IDENTIFIER_MAX_BYTES = 63
 
@@ -34,7 +34,7 @@ def metric_lookup_expression(field: str, max_query_length: int, *, postgres: boo
         folded += ' COLLATE "C"'
     lowered = f"lower({folded})"
     stripped = f"regexp_replace({lowered}, '^metric:', '')"
-    key = f"btrim(regexp_replace({stripped}, '[^0-9a-z]+', '_', 'g'), '_')"
+    key = f"btrim(regexp_replace({stripped}, '[^0-9a-z.]+', '_', 'g'), '_')"
     # An overlong key cannot match an eligible query. Keep one extra character
     # to avoid collisions and stay within the B-tree key size limit.
     return f"left({key}, {max_query_length + 1})"
@@ -54,11 +54,18 @@ def create_postgres_display_name_index(table: "PgVectorTable") -> None:
     from psycopg import sql
 
     index = _postgres_index_name(table.table_name, "display_name_hash")
+    _build_index(table, index, sql.SQL(" USING hash (display_name)"))
+
+
+def _build_index(table: "PgVectorTable", index: str, definition) -> None:
+    from psycopg import sql
+
     build = getattr(table, "_build_index_concurrently", None)
-    statement = sql.SQL("CREATE INDEX {}IF NOT EXISTS {} ON {} USING hash (display_name)").format(
+    statement = sql.SQL("CREATE INDEX {}IF NOT EXISTS {} ON {}{}").format(
         sql.SQL("CONCURRENTLY " if build else ""),
         sql.Identifier(index),
         sql.Identifier(*table.table_name.split(".")),
+        definition,
     )
     if build:
         # The adapter serializes concurrent builds and repairs invalid indexes.
@@ -74,19 +81,16 @@ def create_postgres_display_name_index(table: "PgVectorTable") -> None:
 
 
 def create_postgres_metric_indexes(table: "PgVectorTable", max_query_length: int) -> None:
-    # Use the vector handle's pool and qualified table name so the DDL targets
-    # the same physical table that the adapter searches, including any prefix.
-    table_name = table.table_name
-    with table._pool.connection() as connection:
-        for field in ("name", "id"):
-            index = _postgres_index_name(table_name, f"{field}_lookup_key_btree").replace('"', '""')
-            expression = metric_lookup_expression(field, max_query_length, postgres=True)
-            connection.execute(f'CREATE INDEX IF NOT EXISTS "{index}" ON {table_name} (({expression}))')
-        connection.commit()
+    from psycopg import sql
+
+    for field in ("name", "id"):
+        index = _postgres_index_name(table.table_name, f"{field}_lookup_key_v2_btree")
+        expression = metric_lookup_expression(field, max_query_length, postgres=True)
+        _build_index(table, index, sql.SQL(" (({}))").format(sql.SQL(expression)))
 
 
 def postgres_metric_lookup_ids(
-    table: "PgVectorTable", where: WhereExpr, keys: Set[str], max_query_length: int
+    table: "PgVectorTable", where: WhereExpr, keys: Set[str], max_query_length: int, *, strict: bool = False
 ) -> List[str]:
     """Find scoped candidates using the same expressions as the PostgreSQL indexes."""
     from psycopg import sql
@@ -105,8 +109,11 @@ def postgres_metric_lookup_ids(
     ]
     # Three matches already guarantee a tie. The caller uses the original scan
     # order for ties, so bound IDs never grow with the size of the catalog.
-    query = sql.SQL("SELECT id FROM {} WHERE ({}) AND ({}) LIMIT 3").format(
-        sql.Identifier(*table.table_name.split(".")), sql.SQL(scope), sql.SQL(" OR ").join(predicates)
+    query = sql.SQL("SELECT id FROM {} WHERE ({}) AND ({}){}").format(
+        sql.Identifier(*table.table_name.split(".")),
+        sql.SQL(scope),
+        sql.SQL(" OR ").join(predicates),
+        sql.SQL("" if strict else " LIMIT 3"),
     )
     key_values = sorted(keys)
     with table._pool.connection() as connection:

@@ -19,7 +19,8 @@ from typing import Any, Callable, Dict, Iterable, Optional
 
 import yaml
 
-from datus.utils.ossie_format import LEGACY_VERSION, upgrade_document
+from datus.tools.semantic_tools.dosi.model import iter_metrics
+from datus.utils.ossie_format import LEGACY_VERSION, load_osi_yaml, upgrade_document
 
 _SEMANTIC_AUTHORING_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _DATUS_EXTENSION_VERSION_TOKEN = "<datus_extension_version>"
@@ -282,7 +283,7 @@ def inline_mapping_models(
         if not _inventory_path_allowed(path, path_allowed):
             continue
         try:
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            document = load_osi_yaml(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
         if document_kind(document if isinstance(document, dict) else None) != "mapping":
@@ -318,7 +319,7 @@ def require_unique_model_target(
         if not resolved.is_relative_to(root):
             continue
         try:
-            document = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+            document = load_osi_yaml(resolved.read_text(encoding="utf-8"))
         except (OSError, ValueError, yaml.YAMLError):
             continue
         if isinstance(document, dict) and document.get("version") == LEGACY_VERSION:
@@ -512,7 +513,7 @@ def inspect_osi_semantic_model_inventory(
             continue
         try:
             content = absolute_path.read_bytes()
-            document = yaml.safe_load(content.decode("utf-8"))
+            document = load_osi_yaml(content.decode("utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
             issues.append(
                 {
@@ -656,11 +657,7 @@ def inspect_osi_semantic_model_inventory(
             }
             if summary:
                 relationships.append(summary)
-        metric_names = [
-            str(metric.get("name") or "").strip()
-            for metric in model.get("metrics") or []
-            if isinstance(metric, dict) and metric.get("name")
-        ]
+        metric_names = [name for name, _, _ in iter_metrics(model)]
         discovered.append(
             {
                 **identity,
