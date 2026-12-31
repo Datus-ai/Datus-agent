@@ -9,7 +9,7 @@ import os
 
 import pytest
 
-from datus.agent.node.node_factory import create_interactive_node, create_node_input
+from datus.agent.node.node_factory import create_interactive_node, create_node_input, supports_interactive_plan_mode
 from datus.schemas.action_history import ActionRole, ActionStatus
 
 SEMANTIC_PROPOSAL_CAPABILITIES = (
@@ -42,6 +42,8 @@ async def test_configurable_subagent_real_model(nightly_agent_config, query_data
     else:
         prompt = 'For the topic ontology, return exactly {"topic": "ontology", "ready": true}.'
     config.agentic_nodes["nightly_configurable"] = declaration
+    assert supports_interactive_plan_mode("nightly_configurable", config) is False
+
     node = create_interactive_node("nightly_configurable", config, execution_mode="workflow")
     node.max_turns = 3
     node.input = create_node_input(prompt, node)

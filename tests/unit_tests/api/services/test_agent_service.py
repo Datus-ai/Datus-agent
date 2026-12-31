@@ -579,6 +579,79 @@ class TestListAgents:
         builtin_agents = [a for a in result.data["agents"] if a["type"] == "builtin"]
         assert len(builtin_agents) == len(_available_builtin_subagents(real_agent_config))
 
+    async def test_malformed_type_does_not_block_agent_discovery(self, real_agent_config):
+        real_agent_config.agentic_nodes = {
+            "malformed": {"type": ["gen_sql"]},
+            "valid": {"type": "gen_sql"},
+        }
+
+        result = await AgentService().list_agents(real_agent_config)
+
+        assert result.success is True
+        agents = {agent["id"]: agent for agent in result.data["agents"]}
+        assert agents["malformed"]["supports_plan_mode"] is False
+        assert agents["valid"]["supports_plan_mode"] is True
+
+    async def test_plan_capability_matches_detail_and_effective_node(self, real_agent_config):
+        svc = AgentService()
+        real_agent_config.agentic_nodes = {
+            "reader": {"node_class": "analytics_explorer", "type": "chat"},
+            "writer": {"type": "analytics_builder"},
+            "restricted": {"type": "analytics_builder", "tools": ["filesystem_tools.read_file"]},
+            "sql_only": {"type": "gen_sql", "tools": "filesystem_tools.read_file"},
+            "legacy": {"description": "defaults to SQL"},
+            "custom": {"type": "configurable"},
+            "drafts": {
+                "type": "configurable",
+                "tools": ["filesystem_tools.write_file"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "author": {
+                "type": "configurable",
+                "tools": ["filesystem_tools.write_file", "upsert_osi_metrics"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "editor": {
+                "type": "configurable",
+                "tools": ["edit_file"],
+                "scoped_context": {"project_files": [".datus/plans/**"]},
+            },
+            "docs": {
+                "type": "configurable",
+                "tools": ["write_file"],
+                "scoped_context": {"project_files": ["docs/**"]},
+            },
+            "semantic_modeling": {"node_class": "gen_sql"},
+            "no_files": {"type": "chat", "tools": "db_tools.*"},
+            "unknown": {"type": "unknown"},
+        }
+        for config in real_agent_config.agentic_nodes.values():
+            config["created_at"] = "2026-01-01T00:00:00Z"
+
+        result = await svc.list_agents(real_agent_config)
+        agents = {agent["id"]: agent for agent in result.data["agents"]}
+        for name, expected in {
+            "gen_sql": True,
+            "ask_metrics": False,
+            "decision_analysis": False,
+            "reader": False,
+            "writer": True,
+            "restricted": False,
+            "sql_only": False,
+            "legacy": True,
+            "custom": False,
+            "drafts": True,
+            "author": False,
+            "editor": False,
+            "docs": False,
+            "semantic_modeling": False,
+            "no_files": True,
+            "unknown": False,
+        }.items():
+            detail = await svc.get_agent(name, real_agent_config)
+            assert agents[name]["supports_plan_mode"] is expected, name
+            assert detail.data["agent"]["supports_plan_mode"] is expected, name
+
     async def test_list_includes_custom_agents(self, real_agent_config):
         """list_agents includes custom agents from agentic_nodes."""
         svc = AgentService()
@@ -693,7 +766,18 @@ class TestNormalizeCreatedAt:
 class TestGetAgent:
     """Tests for get_agent — retrieve single agent config."""
 
-    EXPECTED_FIELDS = {"id", "name", "type", "description", "created_at", "tools", "rules", "catalogs", "subjects"}
+    EXPECTED_FIELDS = {
+        "id",
+        "name",
+        "type",
+        "supports_plan_mode",
+        "description",
+        "created_at",
+        "tools",
+        "rules",
+        "catalogs",
+        "subjects",
+    }
 
     async def test_get_builtin_agent_has_full_schema(self, real_agent_config):
         """Builtin agent response carries the same field set as custom agents."""
