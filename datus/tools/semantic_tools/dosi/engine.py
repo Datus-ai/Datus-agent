@@ -9,6 +9,8 @@ from __future__ import annotations
 import copy
 import fnmatch
 import glob
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -559,8 +561,15 @@ def all_metrics(engine: Any) -> list[dict[str, Any]]:
     """Internal routing and projection need even non-discoverable metrics."""
     try:
         return engine.metrics(include_hidden=True)
-    except TypeError:  # Older bindings accept no keyword arguments.
-        return engine.metrics()
+    except TypeError:
+        # Only legacy signatures may fall back. An internal failure must
+        # never publish a visible-only catalog for the whole revision.
+        signature = inspect.signature(engine.metrics)
+        try:
+            signature.bind(include_hidden=True)
+        except TypeError:
+            return engine.metrics()
+        raise
 
 
 @dataclass(frozen=True)
@@ -570,20 +579,30 @@ class MetricInfo:
     dependencies: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class MetricCatalog:
+    model_names: tuple[str, ...]
+    model_identity: tuple[str, str]
+    metrics: Mapping[str, MetricInfo]
+
+
 class _EngineRevision:
     """Pin model names and lazy routing metadata to the exact native engine."""
 
-    def __init__(self, engine: Any, document: dict[str, Any]):
+    def __init__(self, engine: Any, document: dict[str, Any], model_file: str):
         self.engine = engine
         self.model_names = tuple(document_model_names(document))
-        self._metrics: Mapping[str, MetricInfo] | None = None
+        # Inside the same before/after signature check as the engine build.
+        # Hash raw bytes because model snapshots preserve original line endings.
+        self.model_identity = (model_file, hashlib.sha256(Path(model_file).read_bytes()).hexdigest())
+        self._catalog: MetricCatalog | None = None
         self._lock = threading.Lock()
 
-    def metrics(self) -> Mapping[str, MetricInfo]:
+    def catalog(self) -> MetricCatalog:
         # A failed read can be retried. Never cache policies, query results or
         # the request-specific impersonation wrapper on a shared handle.
         with self._lock:
-            if self._metrics is None:
+            if self._catalog is None:
                 index = {}
                 for row in all_metrics(self.engine):
                     name = str(row.get("name") or "").strip()
@@ -593,8 +612,8 @@ class _EngineRevision:
                         index[name] = MetricInfo(
                             tuple(row.get("datasets") or ()), bool(row.get("window_family")), tuple(dependencies)
                         )
-                self._metrics = MappingProxyType(index)
-            return self._metrics
+                self._catalog = MetricCatalog(self.model_names, self.model_identity, MappingProxyType(index))
+            return self._catalog
 
 
 class EngineHandle:
@@ -702,9 +721,9 @@ class EngineHandle:
     def get(self) -> Any:
         return self._current()[0]
 
-    def get_with_catalog(self) -> tuple[Any, tuple[str, ...], Mapping[str, MetricInfo]]:
+    def get_with_catalog(self) -> tuple[Any, MetricCatalog]:
         engine, revision = self._current()
-        return engine, revision.model_names, revision.metrics()
+        return engine, revision.catalog()
 
     def _current(self) -> tuple[Any, _EngineRevision]:
         from datus.storage.semantic_model.artifact_file import semantic_bundle_read_lock, semantic_model_load_lock
@@ -817,7 +836,7 @@ class EngineHandle:
             findings = legacy_window_findings(document)
             if findings:
                 raise SemanticCoreException(legacy_window_error(findings))
-            return _EngineRevision(engine, document)
+            return _EngineRevision(engine, document, model_file)
         except TypeError as exc:
             if config.mapping_path and "mapping_path" in str(exc):
                 raise SemanticCoreException(

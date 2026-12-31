@@ -609,14 +609,14 @@ class DosiRuntime:
                 )
             )
         handle = dict(handles)[path]
-        _, _, catalog = handle.get_with_catalog()
-        metric = catalog.get(metric_name)
+        _, catalog = handle.get_with_catalog()
+        metric = catalog.metrics.get(metric_name)
         if metric is None:
             raise SemanticCoreException("Metric is absent from the compiled model")
         return {
             "datasets": list(metric.datasets),
             "model_path": path,
-            "model_revision": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            "model_revision": catalog.model_identity[1],
             "datasource": self.datasource or handle.profile_name or "default",
         }
 
@@ -645,13 +645,17 @@ class DosiRuntime:
         *,
         params: Optional[Dict[str, Any]] = None,
         context_filter: Optional[str] = None,
+        expected_model: tuple[str, str] | None = None,
     ) -> QueryResult:
         identity = resolve_dosi_impersonation(self.config)
         policy_kwargs = await asyncio.to_thread(self._policy_kwargs)
         binding = await asyncio.to_thread(load_binding)
         handle = await asyncio.to_thread(self._handle_for_metrics, metrics)
-        if where or context_filter:
-            engine, _, catalog = await asyncio.to_thread(handle.get_with_catalog)
+        if where or context_filter or expected_model is not None:
+            engine, snapshot = await asyncio.to_thread(handle.get_with_catalog)
+            if expected_model is not None and snapshot.model_identity != expected_model:
+                raise SemanticCoreException("Metric model changed after binding. Retry the query.")
+            catalog = snapshot.metrics
         else:
             engine = await asyncio.to_thread(handle.get)
             catalog = {}
@@ -1454,11 +1458,11 @@ class DosiRuntime:
             available_handles = []
             for model_path, handle in handles:
                 try:
-                    _, model_names, catalog = handle.get_with_catalog()
+                    _, catalog = handle.get_with_catalog()
                 except SemanticCoreException as exc:
                     logger.warning("Model %s is unavailable: %s", model_path, exc)
                     continue
-                for model_name in model_names:
+                for model_name in catalog.model_names:
                     owner = model_to_path.get(model_name)
                     if owner and owner != model_path:
                         raise AmbiguousSemanticCatalogError(
@@ -1466,7 +1470,7 @@ class DosiRuntime:
                         )
                     model_to_path[model_name] = model_path
                 available_handles.append((model_path, handle))
-                for metric_name in catalog:
+                for metric_name in catalog.metrics:
                     owner = metric_to_path.get(metric_name)
                     if owner and owner != model_path:
                         raise AmbiguousSemanticCatalogError(

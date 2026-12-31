@@ -2197,3 +2197,49 @@ def test_dashboard_catalog_retries_failed_read_and_keeps_hidden_metrics_private(
     assert make_runtime().artifact_metric_binding("revenue")["datasets"] == ["orders"]
     assert make_runtime().list_metrics_sync() == []
     assert reads == [True, True, False]
+
+
+def test_transient_type_error_does_not_cache_visible_only_metrics(make_runtime, monkeypatch):
+    calls = []
+
+    def metrics(engine, *, include_hidden=False):
+        calls.append(include_hidden)
+        if len(calls) == 1:
+            raise TypeError("transient decoding error")
+        return METRIC_ROWS if include_hidden else []
+
+    monkeypatch.setattr(FakeEngine, "metrics", metrics)
+    with pytest.raises(TypeError, match="transient decoding"):
+        make_runtime().metric_artifact_paths()
+    assert "revenue" in make_runtime().metric_artifact_paths()
+    assert calls == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False])
+async def test_binding_revision_is_pinned_until_compile(make_runtime, model_file, monkeypatch, native):
+    import hashlib
+
+    runtime = make_runtime()
+    model_file.write_bytes(model_file.read_bytes().replace(b"\n", b"\r\n"))
+    original = model_file.read_bytes()
+    handle = runtime._catalog()[0][0][1]
+    read = handle.get_with_catalog
+
+    def replace_after_read():
+        result = read()
+        model_file.write_bytes(original + b"# new revision\n")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handle, "get_with_catalog", replace_after_read)
+        binding = runtime.artifact_metric_binding("revenue")
+    assert binding["model_revision"] == hashlib.sha256(original).hexdigest()
+    compile_query = runtime.compile_for_sql_execution if native else runtime.query_metrics
+    with pytest.raises(SemanticCoreException, match="changed after binding"):
+        await compile_query(
+            metrics=["revenue"],
+            dry_run=True,
+            expected_model=(binding["model_path"], binding["model_revision"]),
+        )
+    assert not any(engine.compile_calls for engine in FakeEngine.instances)

@@ -705,3 +705,33 @@ def test_where_keeps_population_for_a_metric_composed_from_rank(query_tool):
     model.write_text(yaml.safe_dump(document))
     result = query_tool.query_metrics(metrics=["doubled_rank"], dimensions=PRODUCT_ITEM, where="scores.item = 'b'")
     assert [(r["product"], r["item"], float(r["doubled_rank"])) for r in _rows(query_tool, result)] == [("p1", "b", 6)]
+
+
+def test_metric_artifact_rejects_model_edit_during_policy_check(query_tool, monkeypatch):
+    """A policy decision must only be used with the model it inspected."""
+    from datus.schemas.metric_artifact_query import MetricQueryRequest
+    from datus.tools.func_tool.metric_artifact_tools import execute_metric_artifact_query
+    from datus.tools.policy_runtime import PolicyRuntime
+    from datus.tools.semantic_tools.exceptions import SemanticCoreException
+
+    ref = {"path": ["Scores"], "name": "score_total"}
+    monkeypatch.setattr(query_tool, "metric_record", lambda **kw: FuncToolResult(success=1, result=ref))
+    path = Path(query_tool.runtime.artifact_metric_binding("score_total")["model_path"])
+    original = PolicyRuntime.before_metric_read
+
+    def replace_after_check(self, **kwargs):
+        decision = original(self, **kwargs)
+        path.write_bytes(path.read_bytes() + b"\n# changed after validation\n")
+        return decision
+
+    monkeypatch.setattr(PolicyRuntime, "before_metric_read", replace_after_check)
+    db = DBFuncTool(agent_config=query_tool.agent_config)
+    with patch.object(db, "execute_read_enforced", wraps=db.execute_read_enforced) as execute:
+        with pytest.raises(SemanticCoreException, match="changed after binding"):
+            execute_metric_artifact_query(
+                MetricQueryRequest.model_validate({"metric": ref}),
+                semantic_tools=query_tool,
+                db_tool=db,
+                project_root=Path(query_tool.agent_config.project_root),
+            )
+        execute.assert_not_called()

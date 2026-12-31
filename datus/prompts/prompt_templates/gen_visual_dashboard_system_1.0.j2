@@ -288,6 +288,11 @@ Reuse only the current successful, untruncated result for the same datasource, m
 grain, dimensions, filters and permissions. Never persist rows across refreshes or identity changes.
 When source filters or permissions change, invalidate the old result and wait for the new query. Show loading,
 error (including access denial) and empty states before deriving a trend. Never use stale rows as fallback.
+Key the component that owns the selector hook by its source parameters and current access scope.
+Exclude the selected month when it only slices that series. Remount on scope changes to avoid showing
+old rows before hook effects run. Key the fallback child by source and requested window.
+Require a complete monthly series: check the template range and limit, and fetch the trend separately
+if truncation cannot be ruled out. A matching row count alone cannot establish complete coverage.
 
 For one row per month, adapt `row.month` to the actual time column. Normalize month keys
 (`YYYY-MM` or `YYYY-MM-01`) without local time conversion. Keep original rows for export, including
@@ -297,6 +302,7 @@ zero and null values. Pass null for the latest available month.
 function monthlyTrend(query, selected) {
   const rows = query.data?.rows ?? [];
   if (query.isLoading || query.errorMessage || !rows.length) return undefined;
+  if (query.data.row_count !== rows.length) return null;
   const windowRows = rollingYear(rows, selected);
   return windowRows && { ...query.data, rows: windowRows, row_count: windowRows.length };
 }

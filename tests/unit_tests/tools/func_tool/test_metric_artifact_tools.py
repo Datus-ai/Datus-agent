@@ -1645,3 +1645,24 @@ def test_metric_estimate_and_read_share_one_duckdb_file_lock(environment, monkey
     with pytest.raises(ValueError, match="Query rejected before execution"):
         execute_metric_artifact_query(query, semantic_tools=env.semantic, db_tool=tool, project_root=env.root)
     assert connector.connection is None
+
+
+def test_artifact_rejects_replacement_before_snapshot(environment, monkeypatch):
+    env = environment
+    bind = env.runtime.artifact_metric_binding
+
+    def replace(name):
+        result = bind(name)
+        env.model.write_bytes(env.model.read_bytes() + b"# changed\n")
+        return result
+
+    monkeypatch.setattr(env.runtime, "artifact_metric_binding", replace)
+    with pytest.raises(ValueError, match="changed after binding"):
+        execute_metric_artifact_query(
+            MetricQueryRequest.model_validate({"metric": REF}),
+            semantic_tools=env.semantic,
+            db_tool=env.db,
+            project_root=env.root,
+        )
+    assert env.runtime.calls == []
+    env.db.execute_read_enforced.assert_not_called()
