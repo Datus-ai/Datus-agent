@@ -27,7 +27,7 @@
 
 Datus handles SQL authoring and validation, semantic model and metric construction, and the generation of pipelines, reports, and dashboards. Every run and every correction settles into context, which steadily raises the accuracy of its output. The whole stack stays open and flexible: databases, BI, schedulers, LLMs, and your team's own tools all connect through standard interfaces.
 
-> **Powered by [Dosi](https://dosi.datus.ai/), the semantic layer of Datus.** Dosi is the open semantic engine built by the Datus team on [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/). Datus authors the semantic model, and Dosi compiles and executes every metric query against it, so numbers come from governed metric definitions instead of free-form SQL. [Explore Dosi →](https://dosi.datus.ai/)
+> **Powered by [DOSI by Datus](https://dosi.datus.ai/).** DOSI is a semantic layer engine built on the open [Apache Ossie (incubating)](https://ossie.apache.org/) specification, formerly Open Semantic Interchange (OSI). Datus Agent authors reusable semantic models. DOSI validates compatible models, plans metric queries against their definitions, compiles them to warehouse-native SQL, and runs supported queries on connected data sources. You can also deploy DOSI independently of Datus Agent.
 
 ## Architecture
 
@@ -41,14 +41,16 @@ The diagram reads top to bottom: who uses Datus, what the agent is made of, and 
 
 ## Dosi: the semantic layer at the core of Datus
 
-Dosi is not an add-on to Datus. It is the layer that turns "an LLM that writes SQL" into "an agent that answers with definitions your business agreed on". Datus and Dosi split the work cleanly:
+For a question such as “What was revenue last month?”, the agent identifies the metric and time range. DOSI uses the model to plan the joins and aggregation. Apache Ossie defines how the model represents that information.
 
-| | Datus Agent | [Dosi](https://dosi.datus.ai/) |
-|---|---|---|
-| **Role** | Understands intent, reads schemas and SQL history, drives the workflow | Holds the [semantic contract](https://dosi.datus.ai/semantics/) and executes it |
-| **Authoring** | `semantic_modeling` generates and validates OSI models and metrics from your warehouse | Defines the model format: datasets, relationships, [metrics](https://dosi.datus.ai/derived-metrics/), [grain](https://dosi.datus.ai/concepts/grain/) |
-| **Querying** | [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) turns a business question into a metric query | [Compiles it to SQL](https://dosi.datus.ai/query/) for 13+ dialects and runs it on your [connector](https://dosi.datus.ai/connectors/) |
-| **Explaining** | Narrates results and follow-ups in chat | [Attribution](https://dosi.datus.ai/attribution/) and [lineage](https://dosi.datus.ai/lineage/) show why a metric moved and where it comes from |
+| | Datus Agent | [DOSI](https://dosi.datus.ai/) | [Apache Ossie](https://ossie.apache.org/) |
+|---|---|---|---|
+| Role | Data engineering agent | Semantic layer engine | Semantic interchange specification |
+| Modeling | Authors and maintains models from warehouse schemas and SQL history with `semantic_modeling` | Validates compatible models against its [semantic contract](https://dosi.datus.ai/semantics/) and reads a time field’s [stored grain](https://dosi.datus.ai/concepts/grain/) from the DATUS `time_granularity` extension | Defines how to represent datasets, relationships, and [metrics](https://dosi.datus.ai/derived-metrics/). Other Ossie consumers may ignore DATUS extensions. |
+| Querying | [AskMetrics](https://docs.datus.ai/latest/subagent/ask_metrics/) turns a business question into a metric query | Plans the query, [compiles SQL](https://dosi.datus.ai/query/) and executes supported queries through a [connector](https://dosi.datus.ai/connectors/) | Specifies the definitions a query engine reads |
+| License | [Apache License 2.0](LICENSE) | [Elastic License 2.0](https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE) | Apache License 2.0 |
+
+Datus Agent explains results in chat using DOSI’s [attribution](https://dosi.datus.ai/attribution/) and [lineage](https://dosi.datus.ai/lineage/). The [DOSI coding-agent plugins](https://github.com/Datus-ai/dosi-plugins#license) are separately licensed under Apache License 2.0.
 
 What the semantic layer changes for the agent:
 

@@ -27,7 +27,7 @@
 
 Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数据管道、报告和看板的生成；每一次执行与修正都会沉淀为上下文，持续提升后续输出的准确性。整个体系在生态上保持开放与灵活：数据库、BI、调度、LLM 乃至团队自己的工具，都能以标准方式接入。
 
-> **由 [Dosi](https://dosi.datus.ai/) 驱动：Datus 的语义层。** Dosi 是 Datus 团队基于 [Apache Ossie (OSI)](https://dosi.datus.ai/concepts/what-is-osi/) 构建的开源语义引擎。Datus 负责生成语义模型，Dosi 负责编译并执行每一次指标查询，数字来自受治理的指标定义，而不是临时拼出来的 SQL。[了解 Dosi →](https://dosi.datus.ai/)
+> **由 [DOSI](https://dosi.datus.ai/) 驱动。** DOSI 是 Datus 团队基于开放规范 [Apache Ossie（孵化中）](https://ossie.apache.org/) 构建的语义层引擎。该规范原名 Open Semantic Interchange（OSI）。Datus Agent 负责编写可复用的语义模型。DOSI 校验兼容模型，依据模型中的指标定义规划查询，编译为目标数仓的 SQL，并在已连接的数据源上执行受支持的查询。DOSI 也可以独立部署。
 
 ## 架构
 
@@ -41,14 +41,16 @@ Datus 可以完成 SQL 编写与验证、语义模型与指标构建，以及数
 
 ## Dosi：Datus 的语义层核心
 
-Dosi 不是 Datus 的外挂，而是让 Agent 从“会写 SQL 的 LLM”变成“按业务共识的口径回答问题”的那一层。二者分工如下：
+以「上个月的收入是多少？」为例，Agent 识别用户要查的指标和时间范围，DOSI 依据模型规划表关联与聚合方式，Apache Ossie 规定这些信息在模型中的表达方式。
 
-| | Datus Agent | [Dosi](https://dosi.datus.ai/) |
-|---|---|---|
-| **角色** | 理解意图、读取 schema 与历史 SQL、驱动整个工作流 | 持有[语义契约](https://dosi.datus.ai/semantics/)并负责执行 |
-| **建模** | `semantic_modeling` 从数仓自动生成并校验 OSI 模型与指标 | 定义模型格式：数据集、关系、[指标](https://dosi.datus.ai/derived-metrics/)、[粒度](https://dosi.datus.ai/concepts/grain/) |
-| **查询** | [AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 把业务问题转成指标查询 | [编译成 SQL](https://dosi.datus.ai/query/)（13+ 种方言），经[连接器](https://dosi.datus.ai/connectors/)在数仓执行 |
-| **解释** | 在对话里解读结果、承接追问 | [归因](https://dosi.datus.ai/attribution/)与[血缘](https://dosi.datus.ai/lineage/)说明指标为何变化、数字从何而来 |
+| | Datus Agent | [DOSI](https://dosi.datus.ai/) | [Apache Ossie](https://ossie.apache.org/) |
+|---|---|---|---|
+| 角色 | 数据工程 Agent | 语义层引擎 | 语义模型交换规范 |
+| 建模 | 通过 `semantic_modeling`，根据数仓表结构和历史 SQL 编写、维护模型 | 按照[语义契约](https://dosi.datus.ai/semantics/)校验兼容模型，从 DATUS 扩展字段 `time_granularity` 读取时间字段的[存储粒度](https://dosi.datus.ai/concepts/grain/) | 规定数据集、关系和[指标](https://dosi.datus.ai/derived-metrics/)的表达方式。其他使用 Ossie 模型的工具可以忽略 DATUS 扩展。 |
+| 查询 | [AskMetrics](https://docs.datus.ai/zh/latest/subagent/ask_metrics/) 将业务问题转为指标查询 | 规划查询、[编译 SQL](https://dosi.datus.ai/query/)，通过[连接器](https://dosi.datus.ai/connectors/)执行受支持的查询 | 规定查询引擎读取的语义定义 |
+| 许可证 | [Apache License 2.0](LICENSE) | [Elastic License 2.0](https://github.com/Datus-ai/dosi-dist/blob/main/LICENSE) | Apache License 2.0 |
+
+Datus Agent 在对话中结合 DOSI 的[归因](https://dosi.datus.ai/attribution/)和[血缘](https://dosi.datus.ai/lineage/)解释结果。[面向编程 Agent 的 DOSI 插件](https://github.com/Datus-ai/dosi-plugins#license)单独采用 Apache License 2.0。
 
 语义层给 Agent 带来的改变：
 
