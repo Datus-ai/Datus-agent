@@ -8,7 +8,7 @@
       
       
       
-        
+        <link rel="canonical" href="https://docs.datus.ai/zh/dev/skills/introduction/">
       
       
         <link rel="prev" href="../../subagent/gen_visual_dashboard/">
@@ -18,9 +18,9 @@
       
       
         
-          
+          <link rel="alternate" href="/dev/" hreflang="en">
         
-          
+          <link rel="alternate" href="/zh/dev/" hreflang="zh">
         
       
       
@@ -57,13 +57,7 @@
 
     
     
-  <!-- datus-docs-seo -->
-<link rel="canonical" href="https://docs.datus.ai/zh/dev/skills/introduction/">
-<link rel="alternate" hreflang="en" href="https://docs.datus.ai/dev/skills/introduction/">
-<link rel="alternate" hreflang="zh-Hans" href="https://docs.datus.ai/zh/dev/skills/introduction/">
-<link rel="alternate" hreflang="x-default" href="https://docs.datus.ai/dev/skills/introduction/">
-<!-- /datus-docs-seo -->
-</head>
+  </head>
   
   
     
@@ -6091,7 +6085,7 @@
 </span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="w">          </span><span class="nt">permission</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">deny</span>
 </span></code></pre></div>
 <h2 id="subagent">在 Subagent 中使用技能<a class="headerlink" href="#subagent" title="Permanent link">&para;</a></h2>
-<p>Chat 会展示权限允许的已发现技能，供 <code>load_skill</code> 按需加载，不会注入所有技能正文。其他 Subagent 通过 <code>agent.yml</code> 配置或内置默认值提供可选技能。数据库指导和节点必需的技能（如 <code>dosi-semantic-authoring</code>）会独立注入，不依赖这个可选技能目录。</p>
+<p>Chat 会展示权限允许的已发现技能，供 <code>load_skill</code> 按需加载，不会注入所有技能正文。其他 Subagent 通过 <code>agent.yml</code> 配置或内置默认值提供可选技能。数据库指导和节点必需的技能（如 <code>dosi-modeling</code>）会独立注入，不依赖这个可选技能目录。</p>
 <h3 id="subagent_1">为自定义 Subagent 启用技能<a class="headerlink" href="#subagent_1" title="Permanent link">&para;</a></h3>
 <p><code>agentic_nodes</code> 中的每个 Subagent 支持三种工具扩展方式，可以混合使用：</p>
 <table>
